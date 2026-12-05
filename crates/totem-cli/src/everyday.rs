@@ -450,12 +450,12 @@ fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Va
     let name = &device.name;
     let reply = match sent.reply.as_ref() {
         Ok(reply) => reply,
-        // Access that may turn a device on and off may still not reach the hub's toggle.
+        // The hub toggles for whoever may turn the device on and off; this access may not.
         Err(ClientError::Api { status: 403, code, .. }) if code == "not_allowed" && plan.is_toggle() => {
             return Err(Problem::new(
                 Exit::NotAllowed,
                 "not_allowed",
-                format!("This access can't toggle {name}. Turn it on or off instead."),
+                format!("This access can't turn {name} on or off, so it can't toggle it either."),
             ));
         }
         // Toggles are decided by the hub's routines engine; a hub without one cannot.

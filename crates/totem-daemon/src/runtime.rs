@@ -2145,6 +2145,9 @@ async fn start_flow_adapter(
     // Whoever saved a routine, its unlock, garage door, cover, valve or alarm change waits
     // for a person's approval, and the engine can never answer an approval itself.
     grants.set_critical_rule(adapter.manifest().principal.clone(), CriticalRule::AskFirst);
+    // What it does because someone asked (a toggle, a scene, a routine run by hand) it does as
+    // them: their access, their mark and their approvals, never its own (decision 0008).
+    grants.allow_acting_for_callers(adapter.manifest().principal.clone());
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
     wait_adapter_ready(supervisor, &principal, adapter.wait_ready(), "flow").await?;

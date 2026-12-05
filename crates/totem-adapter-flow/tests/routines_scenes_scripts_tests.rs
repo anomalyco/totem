@@ -108,6 +108,8 @@ async fn start_engine(
     cfg: FlowEngineConfig,
 ) -> Arc<FlowEngineAdapter> {
     let engine = Arc::new(FlowEngineAdapter::new(cfg).unwrap());
+    // As the hub does: what the engine does because someone asked, it does as them.
+    supervisor.bus().grants().allow_acting_for_callers(engine.manifest().principal.clone());
     supervisor
         .start_root_adapter(Arc::clone(&engine) as Arc<dyn Adapter>)
         .unwrap();

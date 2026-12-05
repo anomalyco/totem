@@ -1035,12 +1035,11 @@ impl McpServer {
                 })),
             },
             Sent::Pending { approval_id } => pending_result(approval_id, &plan.doing),
-            // The hub's toggle is a request to the routines engine, which this access may
-            // not be allowed to reach even where it may turn the device on and off.
+            // The hub toggles for whoever may turn the device on and off; this access may not.
             Sent::Denied if plan.is_toggle() => tool_error(&json!({
                 "status": "not_allowed",
                 "message": format!(
-                    "This access can't toggle {}. Use turn_on or turn_off instead.",
+                    "This access can't turn {} on or off, so it can't toggle it either.",
                     device.name
                 ),
                 "device": device_json,

@@ -19,10 +19,11 @@
 //! - **The answer is the state the toggle left**, so the answers to toggles sent together
 //!   are the states the device passed through, one each.
 //!
-//! Whoever may activate a scene may toggle: the engine's owner and admins, members of the
-//! household, and a routine manager whose targets cover the device. A lock, garage door,
-//! cover, valve or alarm changed this way still waits for a person's approval, as every change
-//! the engine sends does.
+//! **The toggle is the caller's.** The change is sent for the one who asked (decision 0008):
+//! their access, their mark and their approvals decide it, never the engine's. Whoever may turn
+//! a device on and off may toggle it, and nobody gains anything by toggling: a guest's toggle of
+//! a valve is refused as their "on" would be, an assistant's stays marked as an assistant's, and
+//! a family member's toggle of a valve waits for the owner's approval as their "on" would.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -302,7 +303,8 @@ pub(crate) async fn toggle(
         ctx.principal().clone(),
         Origin::Adapter,
     );
-    let answer = match ctx.request(request).await {
+    // The toggle is the caller's: their access, their mark and their approvals decide it.
+    let answer = match ctx.request_for_caller(request).await {
         Ok(answer) => answer,
         Err(CoreError::LoopDetected(_)) => {
             return DeviceToggleResponse::refused(path, "loop_stopped", "The hub stopped a change that would repeat itself.");

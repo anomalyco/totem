@@ -253,8 +253,8 @@ pub struct FlowEngineConfig {
     /// while the hub runs has it at once.
     pub owners: PrincipalCheck,
     /// People who may see the routines and scenes and activate a scene, without managing
-    /// them. A scene's changes are sent by this engine, so a lock or alarm in it still waits
-    /// for a person's approval.
+    /// them. A scene's changes are sent for the one who activates it, with their access
+    /// (decision 0008), so a lock or alarm in it is decided as their own change would be.
     pub scene_users: PrincipalCheck,
     /// Maximum concurrent in-flight `EmitRequest` tasks.
     pub max_concurrent_requests: usize,
@@ -1525,6 +1525,8 @@ fn target_covered_by(candidate: &GrantTarget, allowed: &[GrantTarget]) -> bool {
 /// Live [`ScriptHost`] backed by the public `AdapterContext` API only (zero private core hooks).
 struct FlowScriptHost {
     ctx: AdapterContext,
+    /// Run by hand: its changes are sent for the one who asked (see [`send_request`]).
+    for_caller: bool,
     stats: Arc<FlowEngineStats>,
     clock: Arc<dyn FlowClock>,
     request_semaphore: Arc<Semaphore>,
@@ -1552,6 +1554,7 @@ impl FlowScriptHost {
             .and_then(|token| ctx.open_session(&token).ok());
         Self {
             ctx,
+            for_caller: false,
             stats,
             clock,
             request_semaphore,
@@ -1607,7 +1610,7 @@ impl ScriptHost for FlowScriptHost {
         };
         let _permit = permit;
         self.stats.requests_sent.fetch_add(1, Ordering::Relaxed);
-        match self.ctx.request(event).await {
+        match send_request(&self.ctx, event, self.for_caller).await {
             Ok(resp) => {
                 match resp.kind {
                     EventKind::Response { .. } => {
@@ -1750,6 +1753,8 @@ fn emit_script_run_fact(
 struct ScriptRunRequest {
     steps: Vec<ScriptStep>,
     trigger: Event,
+    /// Run by hand: its changes are sent for the one who asked (see [`send_request`]).
+    for_caller: bool,
     payload: Value,
     provenance: Provenance,
     remaining_steps: Vec<TransformSpec>,
@@ -1816,7 +1821,7 @@ fn spawn_script_run(
             tx: done_tx,
             run_id,
         };
-        let host = FlowScriptHost::new(
+        let mut host = FlowScriptHost::new(
             ctx.clone(),
             Arc::clone(&task_stats),
             Arc::clone(&clock),
@@ -1824,6 +1829,7 @@ fn spawn_script_run(
             spec.id.clone(),
             scenes,
         );
+        host.for_caller = request.for_caller;
         let emitter = ctx.principal().clone();
         let outcome = execute_script(
             &host,
@@ -1889,6 +1895,7 @@ fn spawn_script_run(
                     &request_semaphore,
                     &spec,
                     &request.trigger,
+                    request.for_caller,
                     &payload,
                     install_provenance,
                     transform_prov,
@@ -1898,6 +1905,17 @@ fn spawn_script_run(
         emit_script_run_fact(&ctx, &spec, &request.trigger, &outcome);
     });
     cancel_tx
+}
+
+/// Sends a routine's request. A routine run by hand acts for the one who ran it, with their
+/// access, their mark and their approvals (decision 0008): its changes are theirs, never the
+/// routines engine's. A routine that runs on its own trigger acts as the routines engine.
+async fn send_request(ctx: &AdapterContext, event: Event, for_caller: bool) -> Result<Event, CoreError> {
+    if for_caller {
+        ctx.request_for_caller(event).await
+    } else {
+        ctx.request(event).await
+    }
 }
 
 /// Applies the Flow's [`ExecutionMode`] to a new Script run: start it, queue it, or drop it.
@@ -2227,6 +2245,7 @@ async fn run_flow_loop(
                                         ScriptRunRequest {
                                             steps,
                                             trigger: entry.trigger.clone(),
+                                            for_caller: false,
                                             payload,
                                             provenance,
                                             remaining_steps,
@@ -2246,6 +2265,7 @@ async fn run_flow_loop(
                                 &request_semaphore,
                                 &spec,
                                 &entry.trigger,
+                                false,
                                 &payload,
                                 install_provenance,
                                 transform_prov,
@@ -2283,6 +2303,7 @@ async fn run_flow_loop(
                                 ScriptRunRequest {
                                     steps: steps.to_vec(),
                                     trigger: run.request.clone(),
+                                    for_caller: true,
                                     payload: Value::Object(serde_json::Map::new()),
                                     provenance: run.request.provenance,
                                     remaining_steps: Vec::new(),
@@ -2301,6 +2322,7 @@ async fn run_flow_loop(
                                 &request_semaphore,
                                 &spec,
                                 &run.request,
+                                true,
                                 &Value::Object(serde_json::Map::new()),
                                 install_provenance,
                                 run.request.provenance,
@@ -2357,6 +2379,7 @@ async fn run_flow_loop(
                             &request_semaphore,
                             &spec,
                             &incoming,
+                            false,
                             &payload,
                             install_provenance,
                             transform_prov,
@@ -2465,6 +2488,7 @@ async fn run_flow_loop(
                             ScriptRunRequest {
                                 steps,
                                 trigger: incoming,
+                                for_caller: false,
                                 payload,
                                 provenance,
                                 remaining_steps,
@@ -2522,6 +2546,7 @@ fn dispatch_outputs(
     request_semaphore: &Arc<Semaphore>,
     spec: &FlowSpec,
     trigger: &Event,
+    for_caller: bool,
     transformed_payload: &Value,
     install_provenance: Provenance,
     transform_provenance: Provenance,
@@ -2578,7 +2603,7 @@ fn dispatch_outputs(
                 let flow_id = spec.id.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    match req_ctx.request(out).await {
+                    match send_request(&req_ctx, out, for_caller).await {
                         Ok(resp) => match resp.kind {
                             EventKind::Response { .. } => {
                                 req_stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
@@ -3642,7 +3667,8 @@ async fn dispatch_scene_activation(
             let _permit = permit;
             states.lock()[index] = SettingState::Sent;
             stats.requests_sent.fetch_add(1, Ordering::Relaxed);
-            let outcome = match ctx.request(event).await {
+            // A scene is activated for the one who asked: each change is theirs.
+            let outcome = match ctx.request_for_caller(event).await {
                 Ok(resp) => match resp.kind {
                     EventKind::Response { .. } => {
                         stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);

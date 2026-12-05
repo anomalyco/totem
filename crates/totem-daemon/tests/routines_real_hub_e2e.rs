@@ -558,8 +558,7 @@ async fn a_routine_reads_a_lock_that_appears_after_it_started_but_cannot_unlock_
         .unwrap_or_else(|| panic!("the lock is listed: {devices}"));
     assert_eq!(front["state"]["locked"], json!(true), "{front}");
 
-    // 3. Acting is unchanged: the engine's unlock still needs a person, so it waits for an
-    // approval nobody gives here and is never sent.
+    // 3. Acting is unchanged: on its own the engine's unlock still needs a person.
     assert!(
         !matches!(
             engine_request_decision(&daemon),
@@ -567,18 +566,18 @@ async fn a_routine_reads_a_lock_that_appears_after_it_started_but_cannot_unlock_
         ),
         "a routine must never be allowed to unlock on its own"
     );
+    // Run by hand, the routine acts for the one who ran it (decision 0008): the owner's run
+    // unlocks as the owner, never as the routines engine.
     let ran = run_now(&client, addr, "unlock-front-door", false).await;
     assert_eq!(ran["ran"], json!(true), "{ran}");
-    // The decision above is what keeps the lock shut; this checks that nothing slipped
-    // through by the time later activity (the next unlock report) has been acted on.
-    home.report(FRONT_DOOR, "lock@1", json!({ "locked": false }));
-    wait_for("the next unlock report to be acted on", || {
-        home.received_at(HALL_LIGHT).len() == 2
+    wait_for("the owner's run to reach the lock", || {
+        home.received_at(FRONT_DOOR).len() == 1
     })
     .await;
-    assert!(
-        home.received_at(FRONT_DOOR).is_empty(),
-        "nothing reached the lock without approval"
+    assert_eq!(
+        home.received_at(FRONT_DOOR)[0].emitter,
+        totem_core::PrincipalId::root(),
+        "the run by hand is the owner's"
     );
 
     daemon.shutdown().await.expect("the hub stops");

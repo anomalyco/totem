@@ -262,6 +262,8 @@ async fn start_engine(supervisor: &Arc<Supervisor>, flows: Vec<FlowSpec>) -> Arc
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
         .with_manager(PrincipalId::root());
     let engine = Arc::new(FlowEngineAdapter::new(cfg).unwrap());
+    // As the hub does: what the engine does because someone asked, it does as them.
+    supervisor.bus().grants().allow_acting_for_callers(engine.manifest().principal.clone());
     supervisor
         .start_root_adapter(Arc::clone(&engine) as Arc<dyn Adapter>)
         .unwrap();
@@ -376,7 +378,8 @@ async fn run_now_runs_the_actions_and_checks_conditions_only_when_asked() {
     .await;
     let sent = &home.received_at("/home/den/lamp")[0];
     assert_eq!(sent.payload, json!({ "on": true }));
-    assert_eq!(sent.emitter.as_str(), "/adapters/flow", "sent by the routines engine");
+    // Run by hand, the routine acts for the one who ran it (decision 0008).
+    assert_eq!(sent.emitter, PrincipalId::root(), "sent as the one who ran it");
 
     // Once the sun is down, the checked run goes ahead too.
     home.report("/home/sun", "sun@1", json!({ "above_horizon": false }));
@@ -717,13 +720,13 @@ async fn a_routine_cannot_unlock_without_approval_whichever_way_it_runs() {
     assert_eq!(first.path.as_str(), "/home/entry/front");
     assert_eq!(first.principal.as_str(), "/adapters/flow");
 
-    // 2. Run by hand.
+    // 2. Run by hand: asked for as the one who ran it (decision 0008), who here holds only a
+    // grant written before the lock appeared, so a person must still approve.
     let ran = run_now(&bus, "unlock-by-hand", false).await;
     assert!(ran.ok && ran.ran, "{ran:?}");
     let second = next_ask(&asks).await;
     assert_eq!(second.path.as_str(), "/home/entry/front");
-    assert_eq!(second.principal, first.principal, "the same requester as a triggered run");
-    assert_eq!(second.reason, first.reason, "the same reason as a triggered run");
+    assert_eq!(second.principal, PrincipalId::root(), "the one who ran it asks");
 
     // 3. Through a scene that holds an unlocked door.
     home.report("/home/entry/front", "lock@1", json!({ "locked": false }));
@@ -755,8 +758,7 @@ async fn a_routine_cannot_unlock_without_approval_whichever_way_it_runs() {
     assert!(ran.ok && ran.ran, "{ran:?}");
     let third = next_ask(&asks).await;
     assert_eq!(third.path.as_str(), "/home/entry/front");
-    assert_eq!(third.principal, first.principal);
-    assert_eq!(third.reason, first.reason);
+    assert_eq!(third.principal, PrincipalId::root());
 
     // Nothing reached the lock while the approvals are pending.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -781,7 +783,7 @@ async fn a_routine_cannot_unlock_without_approval_whichever_way_it_runs() {
     .await;
     let delivered = &home.received_at("/home/entry/front")[0];
     assert_eq!(delivered.payload, json!({ "locked": false }));
-    assert_eq!(delivered.emitter.as_str(), "/adapters/flow");
+    assert_eq!(delivered.emitter, PrincipalId::root());
 
     // A tainted request cannot run a routine at all.
     let tainted = manage(

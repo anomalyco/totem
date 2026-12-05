@@ -101,6 +101,14 @@ The token is shown once. `totemd access list` shows who has access; `totemd acce
 A token keeps its role's access as described here, also when it was made by an older version of
 the hub.
 
+What a token may do directly it may do through the hub's conveniences, and nothing more. A
+toggle, a scene and a routine run by hand are changed by the hub for the person who asked, with
+that person's access: whoever may turn a device on and off may toggle it, a guest's toggle of a
+valve is refused as their "on" would be, an assistant's toggle counts and is marked as the
+assistant's own change, and a family member's toggle of a valve waits for your approval. A
+routine that runs on its own trigger acts for the hub, so its changes to the devices above wait
+for a person.
+
 ## Assistants and what they read
 
 An assistant reads the home before it acts, and much of what it reads comes from outside the
@@ -118,14 +126,15 @@ What keeps an assistant that was tricked by something it read away from what mat
 
 ## Approvals
 
-When someone with the `family` role, or a routine, asks to unlock a door, open the garage, move a
+When someone with the `family` role, or a routine that runs on its own trigger, asks to unlock a door, open the garage, move a
 cover, open a valve or change the alarm, the hub holds the request. `totem approvals` lists it,
 and the app shows it at the top of Home with who asked and why. Nothing happens until you, or
 someone with the `admin` role, choose **Allow** or **Deny**. The person who asked can never allow
 it themselves. Unanswered requests expire.
 
-A scene that includes one of these devices waits for your approval in the same way, whoever
-activates it.
+A scene, a toggle or a routine run by hand that changes one of these devices is decided for the
+person who asked: a family member's waits for your approval in the same way, a guest's or an
+assistant's is refused, and yours and an admin's go straight to the device.
 
 Your own actions, and an admin's, go straight to the device. In the app and with `totem`, your
 own actions on locks, garage doors and the alarm ask you to confirm before they are sent.

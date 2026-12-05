@@ -3,7 +3,7 @@
 //!
 //! - The owner and admins act on locks, garage doors, covers, valves and the alarm directly,
 //!   including devices that appeared after their token (the clients confirm first).
-//! - A family member's request, and a routine's, waits for the owner's approval: it is listed
+//! - A family member's request waits for the owner's approval: it is listed
 //!   by `GET /v1/approvals` (what `totem approvals` and the app read), the family member's own
 //!   token cannot allow it, and nothing reaches the device until the owner (or an admin) does.
 //! - Guests and assistants are refused. An assistant still controls everyday devices, at most
@@ -528,16 +528,16 @@ async fn every_role_against_every_protected_device_on_a_real_hub() {
     )
     .await;
     assert_eq!(outcome, "response", "{body}");
-    let before = home.received_at(lock);
-    let approval = waiting_approval(&client, addr, ROOT_TOKEN, lock).await;
-    assert_eq!(approval["principal"], json!("/adapters/flow"), "{approval}");
-    assert_eq!(home.received_at(lock), before, "the routine unlocked on its own");
-    assert!(answer(&client, addr, ROOT_TOKEN, &approval, true).await.is_success());
+    // Run by hand, a routine acts for the one who ran it (decision 0008): the owner's run
+    // unlocks as the owner would, with nothing to approve. A routine that runs on its own
+    // trigger still waits for a person (`acting_for_the_caller_e2e.rs`). `before` is what the
+    // lock had heard before the run.
     let deadline = Instant::now() + Duration::from_secs(10);
     while home.received_at(lock) == before {
-        assert!(Instant::now() < deadline, "the approved routine never unlocked");
+        assert!(Instant::now() < deadline, "the owner's run never unlocked");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(approvals(&client, addr, ROOT_TOKEN).await.is_empty(), "the owner's run waited for an approval");
 
     // An assistant controls everyday devices, at most 30 actions a minute.
     for attempt in 1..=30 {

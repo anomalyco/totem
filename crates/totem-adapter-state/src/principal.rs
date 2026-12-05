@@ -189,12 +189,7 @@ impl PrincipalRole {
             GrantEffect::Allow,
             true,
         ));
-        for denied_path in [
-            "/adapters/vault/**",
-            "/adapters/state/**",
-            "/adapters/flow/**",
-            "/system/**",
-        ] {
+        for denied_path in ["/adapters/vault/**", "/adapters/state/**", "/system/**"] {
             grants.push(rule(
                 principal,
                 BusAction::Receive,
@@ -204,20 +199,23 @@ impl PrincipalRole {
                 false,
             ));
         }
+        // Routines and scenes stay hidden from guests; the answer to their own toggle does not.
+        // Every message the routines engine answers or sends is refused but the toggle's, so a
+        // message added to the engine later is hidden too.
+        for family in guest_hidden_routine_families() {
+            grants.push(rule(
+                principal,
+                BusAction::Receive,
+                glob_target("/adapters/flow/**"),
+                SchemaPattern::Family(family),
+                GrantEffect::Deny,
+                false,
+            ));
+        }
 
         // Guests may request only explicit safe comfort families. Never a wildcard
         // schema Allow: any new family must be added deliberately.
-        for family in [
-            "switch",
-            "brightness",
-            "color_temp",
-            "thermostat",
-            "fan",
-            "media",
-            "scene",
-            "reading",
-            "state",
-        ] {
+        for family in GUEST_FAMILIES {
             grants.push(rule(
                 principal,
                 BusAction::Request,
@@ -227,17 +225,30 @@ impl PrincipalRole {
                 true,
             ));
         }
+        // A toggle is asked of the routines engine, which sends it as the guest: it reaches
+        // only what the guest may turn on and off directly (decision 0008).
+        grants.push(toggle_rule(principal));
 
-        for denied_path in ["/adapters/**", "/system/**"] {
+        // Nothing the hub's own parts answer is a comfort control: every comfort family is
+        // refused there (other families have no Allow at all).
+        for family in GUEST_FAMILIES {
             grants.push(rule(
                 principal,
                 BusAction::Request,
-                glob_target(denied_path),
-                SchemaPattern::Any,
+                glob_target("/adapters/**"),
+                SchemaPattern::Family(family.to_string()),
                 GrantEffect::Deny,
                 false,
             ));
         }
+        grants.push(rule(
+            principal,
+            BusAction::Request,
+            glob_target("/system/**"),
+            SchemaPattern::Any,
+            GrantEffect::Deny,
+            false,
+        ));
         for family in ["lock", "cover", "alarm", "security"] {
             grants.push(rule(
                 principal,
@@ -307,6 +318,8 @@ impl PrincipalRole {
         };
         for family in [
             "switch",
+            // A switch held in the hub flips itself: the same change as turning it on or off.
+            "switch.toggle.request",
             "brightness",
             "color_temp",
             "thermostat",
@@ -327,9 +340,17 @@ impl PrincipalRole {
             );
         }
 
+        // A toggle is asked of the routines engine, which sends it as the assistant, marked
+        // and counted as the assistant's own change (decision 0008); the request to the engine
+        // itself is not counted again.
+        grants.push(toggle_rule(principal).with_constraints(GrantConstraints {
+            max_rate: None,
+            ..constraints.clone()
+        }));
+
         // Seeing routines and scenes and activating a scene, as `docs/security.md` promises.
-        // The routines engine sends a scene's changes itself, so a lock or alarm in a scene
-        // still waits for a person's approval.
+        // The routines engine sends a scene's changes as the assistant (decision 0008), so a
+        // lock or alarm in a scene is refused as it would be directly.
         for schema in [
             "flow.list.request@1",
             "scene.list.request@1",
@@ -398,9 +419,62 @@ impl PrincipalRole {
                     && grant.schema == SchemaPattern::Any
                     && grant.target == glob_target("/adapters/flow/**")
             }
-            Self::Admin | Self::Guest => false,
+            // Guests reached nothing under /adapters and heard nothing from the routines engine,
+            // so they could not toggle what they may turn on and off.
+            Self::Guest => {
+                grant.effect == GrantEffect::Deny
+                    && grant.schema == SchemaPattern::Any
+                    && ((grant.action == BusAction::Request && grant.target == glob_target("/adapters/**"))
+                        || (grant.action == BusAction::Receive && grant.target == glob_target("/adapters/flow/**")))
+            }
+            Self::Admin => false,
         }
     }
+}
+
+/// The everyday families a guest may request. A switch held in the hub also flips itself on
+/// `switch.toggle.request@1`, which is the same change as turning it on or off.
+const GUEST_FAMILIES: [&str; 10] = [
+    "switch",
+    "switch.toggle.request",
+    "brightness",
+    "color_temp",
+    "thermostat",
+    "fan",
+    "media",
+    "scene",
+    "reading",
+    "state",
+];
+
+/// The routines engine's message families a guest never hears: every one but the toggle's.
+fn guest_hidden_routine_families() -> Vec<String> {
+    let mut families: Vec<String> = totem_adapter_flow::flow_management_schemas()
+        .iter()
+        .map(|schema| schema.name.family().to_string())
+        .filter(|family| !family.starts_with("device.toggle."))
+        .collect();
+    families.sort();
+    families.dedup();
+    families
+}
+
+/// The routines engine's path, where a toggle is asked for.
+const ROUTINES_ENGINE: &str = "/adapters/flow";
+
+/// The request that asks the routines engine to toggle a device.
+const TOGGLE_REQUEST: &str = "device.toggle.request@1";
+
+/// Asking the routines engine to toggle a device (and nothing else there).
+fn toggle_rule(principal: &PrincipalId) -> Grant {
+    rule(
+        principal,
+        BusAction::Request,
+        GrantTarget::ExactPath(Path::new(ROUTINES_ENGINE).expect("static routines engine path is valid")),
+        SchemaPattern::Exact(SchemaName::parse(TOGGLE_REQUEST).expect("static toggle schema is valid")),
+        GrantEffect::Allow,
+        true,
+    )
 }
 
 fn any_target() -> GrantTarget {

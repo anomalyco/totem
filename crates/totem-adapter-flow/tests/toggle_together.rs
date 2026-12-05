@@ -182,6 +182,8 @@ async fn start(member: &PrincipalId) -> Home {
         )
         .unwrap(),
     );
+    // As the hub does: what the engine does because someone asked, it does as them.
+    supervisor.bus().grants().allow_acting_for_callers(engine.manifest().principal.clone());
     supervisor.start_root_adapter(Arc::clone(&engine) as Arc<dyn Adapter>).unwrap();
     engine.wait_ready().await.unwrap();
     Home { bus, supervisor, lamps }

@@ -191,7 +191,7 @@ pub fn toggle_refusal(name: &str, answer: &Value) -> Option<(&'static str, Strin
         ),
         "not_allowed" => (
             "not_allowed",
-            format!("This access can't toggle {name}. Turn it on or off instead."),
+            format!("This access can't turn {name} on or off, so it can't toggle it either."),
         ),
         "busy" => (
             "busy",

@@ -115,16 +115,15 @@ async fn toggles_at_once_each_flip_the_switch_and_answer_the_state_they_left() {
     assert_eq!(on, TOGETHER.div_ceil(2), "each toggle answers the state it left, one after another");
     assert!(porch_light_on(&daemon), "{TOGETHER} toggles from off end on");
 
-    // An assistant role may turn things on and off but not reach the hub's toggle: it is told
-    // what to do instead, and nothing changes.
+    // An assistant role that may turn the light on and off may toggle it too: the hub toggles
+    // it as the assistant (decision 0008).
     let agent = assistant(&daemon, "/principals/kitchen-assistant", PrincipalRole::Agent);
     let (failed, body) = call(&agent, "control_device", json!({ "device": "Porch light", "action": "toggle" })).await;
-    assert!(failed, "{body}");
-    assert_eq!(body["status"], json!("not_allowed"), "{body}");
-    assert!(body["message"].as_str().unwrap().contains("turn_on or turn_off"), "{body}");
-    assert!(porch_light_on(&daemon));
-    let (failed, body) = call(&agent, "control_device", json!({ "device": "Porch light", "action": "turn_off" })).await;
     assert!(!failed, "{body}");
+    assert_eq!(body["message"], json!("Porch light is off"), "{body}");
     assert!(!porch_light_on(&daemon));
+    let (failed, body) = call(&agent, "control_device", json!({ "device": "Porch light", "action": "turn_on" })).await;
+    assert!(!failed, "{body}");
+    assert!(porch_light_on(&daemon));
     daemon.shutdown().await.unwrap();
 }
