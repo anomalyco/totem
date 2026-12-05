@@ -301,6 +301,8 @@ pub const SCENES: &[SceneEntry] = &[
             })]),
         );
     }),
+    ("home-two-cameras-dark", two_cameras_scene),
+    ("narrow-home-two-cameras-dark", two_cameras_scene),
     ("home-lock-pending-dark", |s| {
         // A connected hub: the lock is being unlocked, and the garage door refused to move.
         connected_demo_scene(s, ColorScheme::Dark);
@@ -386,6 +388,20 @@ fn connected_demo_scene(s: &mut State, scheme: ColorScheme) {
         principal: "/principals/root".to_owned(),
         grant_epoch: 1,
     };
+}
+
+/// Two cameras from the camera integration, in no room yet: the porch one answers, the garden
+/// one has stopped, and Home says so once.
+fn two_cameras_scene(s: &mut State) {
+    connected_demo_scene(s, ColorScheme::Dark);
+    let _ = update(
+        s,
+        Msg::IntegrationsLoaded(vec![serde_json::json!({
+            "id": "camera", "name": "Cameras", "state": "running",
+            "message": "1 of 2 devices is not answering: the device could not be reached"
+        })]),
+    );
+    s.selected_room = Some(crate::rooms::NO_ROOM_KEY.to_owned());
 }
 
 /// Two approvals as `GET /v1/approvals` lists them.
@@ -2316,6 +2332,26 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.selected_room.as_deref(), Some("kitchen"));
         assert!(!rt.state.room_picker_open, "choosing a room closes the sheet");
+    }
+
+    #[test]
+    fn two_cameras_each_have_a_row_and_the_one_not_answering_says_so() {
+        for (name, size) in [("home-two-cameras-dark", (1280.0, 800.0)), ("narrow-home-two-cameras-dark", (390.0, 844.0))] {
+            let (_, setup) = SCENES.iter().find(|(n, _)| *n == name).expect("the scene");
+            let mut s = State::default();
+            setup(&mut s);
+            let mut rt = Runtime::new(s, view::view, size, Env::new(true, 2.0));
+            rt.frame(0.0);
+            for path in [crate::fixtures::PORCH_CAMERA, crate::fixtures::GARDEN_CAMERA] {
+                assert!(rt.find(&format!("device-row-{path}")).is_some(), "{name}: {path} has a row");
+            }
+            let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+            assert!(
+                nodes.iter().any(|n| n["t"] == "Cameras: 1 of 2 devices is not answering. It may not update. Open integrations"),
+                "{name}: Home says one camera is not answering"
+            );
+            assert!(nodes.iter().any(|n| n["t"] == "Unavailable"), "{name}: the garden camera says it is unavailable");
+        }
     }
 
     #[test]

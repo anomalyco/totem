@@ -115,6 +115,9 @@ fn every_narrow_page_lines_up_with_its_header() {
         let window_w = 390.0;
         let left = elements
             .iter()
+            // Home's integration notice reaches 10 points left so its hover background frames
+            // the icon, which lines up with everything else.
+            .filter(|e| e.key.as_deref() != Some("home-integration-notice"))
             .filter(|e| e.rect[2] > 0.0 && e.rect[2] < window_w - 1.0)
             .filter(|e| e.rect[1] >= header[1] + header[3] && e.rect[1] < nav)
             .map(|e| e.rect[0])
