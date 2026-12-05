@@ -185,8 +185,6 @@ impl DeviceAction {
 pub struct Target<'a> {
     pub accepted: &'a [String],
     pub own: BTreeMap<&'a str, &'a Value>,
-    /// `media_player@1` volume maximum from the hub's schema descriptor (`1` or `100`).
-    pub volume_max: Option<f64>,
 }
 
 impl Target<'_> {
@@ -209,16 +207,6 @@ impl Target<'_> {
 
     fn get(&self, schema: &str) -> Option<&Value> {
         self.own.get(schema).copied()
-    }
-
-    fn volume_is_percent(&self) -> bool {
-        if let Some(max) = self.volume_max {
-            return max > 1.0;
-        }
-        self.get("media_player@1")
-            .and_then(|c| c.get("volume"))
-            .and_then(Value::as_f64)
-            .is_some_and(|s| s > 1.0)
     }
 
     fn range_keys(&self) -> RangeKeys {
@@ -306,10 +294,8 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
         }
         DeviceAction::MediaSetVolume(v) => {
             let v = v.clamp(0.0, 1.0);
+            // `media_player@1` is one shape for every player: an action, volume 0.0 to 1.0.
             if let Some(schema) = t.pick("media_player") {
-                if t.volume_is_percent() {
-                    return req(schema, json!({ "volume": (v * 100.0).round() }));
-                }
                 return req(
                     schema,
                     json!({ "action": "set_volume", "volume": (v * 100.0).round() / 100.0 }),
@@ -471,11 +457,7 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
         }
         DeviceAction::MediaSetVolume(v) => {
             if t.get("media_player@1").is_some() || t.pick("media_player").is_some() {
-                let vol = if t.volume_is_percent() {
-                    (v * 100.0).round()
-                } else {
-                    (v * 100.0).round() / 100.0
-                };
+                let vol = (v * 100.0).round() / 100.0;
                 out.push((
                     "media_player@1".to_owned(),
                     merged(t.get("media_player@1"), json!({ "volume": vol })),
@@ -778,6 +760,14 @@ mod tests {
             build_request(&t, &DeviceAction::MediaSetVolume(0.426), None).unwrap().payload,
             json!({ "action": "set_volume", "volume": 0.43 })
         );
+        // Every player takes the same words, whatever it reported before.
+        let loud = json!({ "state": "playing", "volume": 35.0 });
+        let t = target(&acc, &[("media_player@1", &loud)]);
+        assert_eq!(
+            build_request(&t, &DeviceAction::MediaSetVolume(0.5), None).unwrap().payload,
+            json!({ "action": "set_volume", "volume": 0.5 })
+        );
+        let t = target(&acc, &[]);
         let tv = strings(&["media_player@1", "tv.request@1"]);
         let t = target(&tv, &[]);
         assert_eq!(

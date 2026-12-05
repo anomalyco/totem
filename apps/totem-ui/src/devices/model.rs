@@ -785,8 +785,9 @@ fn media_view(f: &DeviceFacts<'_>) -> MediaView {
             Some(false) => Some(MediaState::Off),
             None => None,
         });
+    // `media_player@1` volume is 0.0 to 1.0 for every player.
     let volume = f64_at(m, "volume")
-        .map(normalize_fraction)
+        .map(|v| v.clamp(0.0, 1.0))
         .or_else(|| f64_at(tv, "level").map(normalize_fraction));
     let active_id = tv.and_then(|v| v.get("active_identifier")).and_then(Value::as_u64);
     let sources: Vec<MediaSource> = tv

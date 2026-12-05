@@ -286,6 +286,92 @@ pub fn button_schema() -> Schema {
     .with_description("A button press: what kind of press, and which button")
 }
 
+/// Canonical schema name for `media_player@1` (a speaker, TV or streaming box).
+pub fn media_player() -> SchemaName {
+    SchemaName::parse("media_player@1").expect("static schema valid")
+}
+
+/// Longest free text (a title, an artist, a source) a `media_player@1` payload carries.
+pub const MEDIA_TEXT_MAX_CHARS: usize = 256;
+
+/// Descriptor for `media_player@1` (retained, `SafetyClass::Standard`).
+///
+/// One shape for every player: Sonos, Cast, Apple TV, smart TVs, the generic media
+/// integration and HomeKit televisions. A fact carries `state` (`playing`, `paused`, `idle`
+/// or `off`), `volume` from `0.0` to `1.0`, `muted` and what is playing; a request carries one
+/// `action` (`play`, `pause`, `stop`, `next`, `previous`, `set_volume` with `volume`, `mute`,
+/// `unmute`, `select_source` with `source`). An integration whose device counts volume in
+/// percent or names its states its own way converts at its edge, so the app's media controls
+/// work the same on every player. A player that cannot do an action answers with an error.
+pub fn media_player_schema() -> Schema {
+    Schema::new(
+        media_player(),
+        json!({
+        "type": "object",
+        "title": "media_player@1",
+        "description": "Normalized media player state facts and control requests",
+        "oneOf": [
+            {
+                "title": "state",
+                "description": "A media_player@1 fact: the normalized state of one player",
+                "type": "object",
+                "required": ["state"],
+                "additionalProperties": false,
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["playing", "paused", "idle", "off"]
+                    },
+                    "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "muted": { "type": "boolean" },
+                    "title": { "type": "string", "maxLength": MEDIA_TEXT_MAX_CHARS },
+                    "artist": { "type": "string", "maxLength": MEDIA_TEXT_MAX_CHARS },
+                    "app": { "type": "string", "maxLength": MEDIA_TEXT_MAX_CHARS },
+                    "source": { "type": "string", "maxLength": MEDIA_TEXT_MAX_CHARS }
+                }
+            },
+            {
+                "title": "command",
+                "description": "A media_player@1 request: one action for one player",
+                "type": "object",
+                "required": ["action"],
+                "additionalProperties": false,
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "play",
+                            "pause",
+                            "stop",
+                            "next",
+                            "previous",
+                            "set_volume",
+                            "mute",
+                            "unmute",
+                            "select_source"
+                        ]
+                    },
+                    "volume": {
+                        "description": "Only set_volume accepts this parameter",
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0
+                    },
+                    "source": {
+                        "description": "Only select_source accepts this parameter",
+                        "type": "string",
+                        "maxLength": MEDIA_TEXT_MAX_CHARS
+                    }
+                }
+            }
+        ]
+    }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized media player state and control")
+}
+
 /// Descriptor for `switch@1` (retained, `SafetyClass::Standard`).
 pub fn switch_schema() -> Schema {
     Schema::new(
@@ -963,6 +1049,7 @@ pub fn shared_reading_schemas() -> Vec<Schema> {
         blind_schema(),
         color_schema(),
         button_schema(),
+        media_player_schema(),
     ]
 }
 

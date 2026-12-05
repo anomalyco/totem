@@ -475,11 +475,6 @@ const NOT_YET_SHARED: &[(&str, &str)] = &[
         "the same privacy setting as detection@1, and HomeKit devices send a different shape \
          ({event, muted, volume} where cameras send {ring_id, pressed_at, button})",
     ),
-    (
-        "media_player@1",
-        "HomeKit devices send volume 0 to 100 and their own state words and requests, where \
-         Apple TV, Cast, Sonos, TV and media send volume 0 to 1 and the shared actions",
-    ),
 ];
 
 #[test]

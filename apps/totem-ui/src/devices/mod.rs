@@ -76,23 +76,12 @@ pub fn view_for(s: &State, thing: &ThingRecord) -> DeviceView {
     model::device_view(&facts_for(s, thing), &name)
 }
 
-fn descriptor_max(s: &State, schema: &str, field: &str) -> Option<f64> {
-    s.schemas
-        .get(schema)?
-        .json_schema
-        .get("properties")?
-        .get(field)?
-        .get("maximum")?
-        .as_f64()
-}
-
 /// What the command builder needs about `thing`.
 pub fn target_for<'a>(s: &'a State, thing: &'a ThingRecord) -> Target<'a> {
     let facts = facts_for(s, thing);
     Target {
         accepted: &thing.schemas_accepted,
         own: facts.own,
-        volume_max: descriptor_max(s, "media_player@1", "volume"),
     }
 }
 

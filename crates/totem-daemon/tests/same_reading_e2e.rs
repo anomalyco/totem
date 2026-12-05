@@ -670,3 +670,106 @@ async fn a_double_press_reads_the_same_from_every_integration() {
         .collect();
     assert_eq!(kinds.len(), 1, "{kinds:?}");
 }
+
+// ---------------------------------------------------------------------------
+// media_player@1
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integration() {
+    use totem_adapter_media::{MediaDialect, PlaybackState};
+
+    let hub = Hub::start(vec![totem_adapter_sdk::schemas::media_player_schema()]).await;
+
+    // The generic media integration, reading a TV that counts volume in percent.
+    let media = totem_adapter_media::player_state_from_raw(
+        &MediaDialect::Tv,
+        &json!({ "power": "paused", "volume": 35, "mute": true }),
+    );
+    hub.report(
+        "/home/media/player",
+        "media_player@1",
+        media.to_value().expect("media payload"),
+    );
+
+    // Sonos: `GetTransportInfo` says PAUSED_PLAYBACK and `GetVolume` says 35 (percent).
+    let mut speaker = totem_adapter_sonos::SpeakerState::new("RINCON_000E58000001");
+    speaker.playback = totem_adapter_sonos::playback_from_transport_word("PAUSED_PLAYBACK");
+    speaker.volume = Some(totem_adapter_sonos::parse_volume_word("35").expect("volume"));
+    speaker.muted = Some(true);
+    hub.report(
+        "/home/sonos/player",
+        "media_player@1",
+        totem_adapter_sonos::speaker_payload(&speaker),
+    );
+
+    // Cast: a receiver status carries the level as a fraction.
+    let receiver = totem_adapter_cast::DeviceState {
+        id: "cast-1".to_string(),
+        playback: PlaybackState::Paused,
+        volume: Some(0.35),
+        muted: Some(true),
+        ..Default::default()
+    };
+    hub.report(
+        "/home/cast/player",
+        "media_player@1",
+        totem_adapter_cast::device_payload(&receiver),
+    );
+
+    // Apple TV: the AirPlay volume is a fraction.
+    let apple_tv = totem_adapter_appletv::DeviceState {
+        id: "AABBCCDDEEFF".to_string(),
+        playback: PlaybackState::Paused,
+        volume: Some(0.35),
+        muted: true,
+        ..Default::default()
+    };
+    hub.report(
+        "/home/appletv/player",
+        "media_player@1",
+        totem_adapter_appletv::device_payload(&apple_tv).expect("Apple TV payload"),
+    );
+
+    // TV: the set reports its volume in percent.
+    let mut tv = totem_adapter_tv::TvState::new(totem_adapter_tv::TvDialect::Roku);
+    tv.transport = PlaybackState::Paused;
+    tv.volume = Some(35);
+    tv.muted = Some(true);
+    hub.report(
+        "/home/tv/player",
+        "media_player@1",
+        totem_adapter_tv::player_payload(&tv),
+    );
+
+    // HomeKit `Television`: `CurrentMediaState` (E0) 1 is paused, `Volume` (119) is percent.
+    hub.report(
+        "/home/homekit/player",
+        "media_player@1",
+        homekit::report(
+            "D8",
+            json!([
+                { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                { "iid": 18, "type": "E0", "value": 1, "perms": ["pr", "ev"] },
+                { "iid": 19, "type": "137", "value": 1, "perms": ["pr", "pw", "ev"] },
+                { "iid": 20, "type": "119", "value": 35.0, "perms": ["pr", "pw", "ev"] },
+                { "iid": 21, "type": "11A", "value": 1, "perms": ["pr", "pw", "ev"] }
+            ]),
+            "media_player@1",
+        ),
+    );
+
+    let states = hub.device_states().await;
+    same_reading(
+        &states,
+        &[
+            "/home/media/player",
+            "/home/sonos/player",
+            "/home/cast/player",
+            "/home/appletv/player",
+            "/home/tv/player",
+            "/home/homekit/player",
+        ],
+        &json!({ "state": "paused", "volume": 0.35, "muted": true }),
+    );
+}

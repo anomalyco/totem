@@ -675,21 +675,7 @@ pub fn tv_schema() -> Schema {
 /// Projected from the HAP `Television` service (`D8`): `CurrentMediaState` (`E0`),
 /// `TargetMediaState` (`137`), `Volume` (`119`) and `Mute` (`11A`).
 pub fn media_player_schema() -> Schema {
-    Schema::new(
-        media_player(),
-        json!({
-            "type": "object",
-            "properties": {
-                "state": { "type": "string" },
-                "target_state": { "type": "string" },
-                "volume": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "muted": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized media transport, volume and mute state and control")
+    schemas::media_player_schema()
 }
 
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`).
@@ -1311,13 +1297,7 @@ impl WriteEncoder {
                 let key = payload.get("remote_key").and_then(Value::as_str)?;
                 Some(json!(remote_key_code(key)?))
             }
-            Self::MediaTargetState => {
-                let state = payload
-                    .get("target_state")
-                    .or_else(|| payload.get("state"))
-                    .and_then(Value::as_str)?;
-                Some(json!(media_state_code(state)?))
-            }
+            Self::MediaTargetState => Some(json!(media_action_code(payload)?)),
         }
     }
 
@@ -1471,11 +1451,13 @@ impl WriteEncoder {
                 Some(json!({ "remote_key": key }))
             }
             Self::MediaTargetState => {
-                let state = payload
-                    .get("target_state")
-                    .or_else(|| payload.get("state"))
-                    .and_then(Value::as_str)?;
-                Some(json!({ "target_state": state }))
+                // The state the television moves to, in the shared words.
+                let state = match media_action_code(payload)? {
+                    0 => "playing",
+                    1 => "paused",
+                    _ => "idle",
+                };
+                Some(json!({ "state": state }))
             }
         }
     }
@@ -2211,15 +2193,17 @@ impl Projection {
                 Value::Object(object)
             }
             "media_player" => {
+                // The shared `media_player@1`: the shared state words and volume from 0.0
+                // to 1.0. A state HAP cannot name (`unknown`) is left out, not guessed.
                 let mut object = Map::new();
-                if let Some(state) = get(FieldRole::MediaCurrentState).and_then(Value::as_u64) {
-                    object.insert("state".to_string(), json!(media_state_label(state)));
-                }
-                if let Some(state) = get(FieldRole::MediaTargetState).and_then(Value::as_u64) {
-                    object.insert("target_state".to_string(), json!(media_state_label(state)));
+                let state = get(FieldRole::MediaCurrentState)
+                    .and_then(Value::as_u64)
+                    .and_then(media_state_word);
+                if let Some(state) = state {
+                    object.insert("state".to_string(), json!(state));
                 }
                 if let Some(volume) = get(FieldRole::MediaVolume).and_then(as_number) {
-                    object.insert("volume".to_string(), json!(volume.clamp(0.0, 100.0)));
+                    object.insert("volume".to_string(), json!(percent_to_fraction(volume)));
                 }
                 if let Some(muted) = get(FieldRole::MediaMute).and_then(Value::as_bool) {
                     object.insert("muted".to_string(), json!(muted));
@@ -4235,23 +4219,23 @@ fn remote_key_code(label: &str) -> Option<u64> {
     }
 }
 
-/// Maps HAP `CurrentMediaState` (`E0`) / `TargetMediaState` (`137`) to a label.
-fn media_state_label(code: u64) -> &'static str {
+/// Maps HAP `CurrentMediaState` (`E0`) to the shared `media_player@1` state word.
+///
+/// `loading` is on its way to playing; `interrupted` has stopped for now, like a pause.
+fn media_state_word(code: u64) -> Option<&'static str> {
     match code {
-        0 => "play",
-        1 => "pause",
-        2 => "stop",
-        3 => "unknown",
-        4 => "loading",
-        5 => "interrupted",
-        _ => "unknown",
+        0 | 4 => Some("playing"),
+        1 | 5 => Some("paused"),
+        2 => Some("idle"),
+        _ => None,
     }
 }
 
-/// Inverse of [`media_state_label`], restricted to the writable `TargetMediaState`
-/// values (`0..=2`) so a Request can never send a read-only state.
-fn media_state_code(label: &str) -> Option<u64> {
-    match label {
+/// The writable HAP `TargetMediaState` (`0..=2`) a shared `media_player@1` request asks
+/// for: `play`, `pause` or `stop`. Every other action has no HAP characteristic on a
+/// television, so it is refused rather than guessed.
+fn media_action_code(payload: &Value) -> Option<u64> {
+    match payload.get("action").and_then(Value::as_str)? {
         "play" => Some(0),
         "pause" => Some(1),
         "stop" => Some(2),
@@ -6014,12 +5998,7 @@ mod tests {
         );
         assert_eq!(
             fact(&updates, &media_player()).payload,
-            json!({
-                "state": "pause",
-                "target_state": "play",
-                "volume": 35.0,
-                "muted": true
-            })
+            json!({ "state": "paused", "volume": 0.35, "muted": true })
         );
         // One HAP service, one Thing: the two schemas never straddle services.
         assert_eq!(projection.things().len(), 1);
@@ -6032,19 +6011,27 @@ mod tests {
         assert_eq!(body["characteristics"][0]["iid"], json!(17));
         assert_eq!(body["characteristics"][0]["value"], json!(8));
 
-        let (body, _) = projection
-            .write_body(&path, &media_player(), &json!({ "target_state": "stop" }))
+        // The shared `media_player@1` actions, the same the app sends to every player.
+        let (body, normalized) = projection
+            .write_body(&path, &media_player(), &json!({ "action": "stop" }))
             .expect("media target write");
         assert_eq!(body["characteristics"][0]["iid"], json!(19));
         assert_eq!(body["characteristics"][0]["value"], json!(2));
-        // A read-only media state must never be written as a target.
-        assert!(projection
-            .write_body(
-                &path,
-                &media_player(),
-                &json!({ "target_state": "loading" })
-            )
-            .is_none());
+        assert_eq!(normalized, json!({ "state": "idle" }));
+        let (body, _) = projection
+            .write_body(&path, &media_player(), &json!({ "action": "play" }))
+            .expect("play");
+        assert_eq!(body["characteristics"][0]["value"], json!(0));
+        // An action a television has no characteristic for is refused, never guessed.
+        for refused in [
+            json!({ "action": "next" }),
+            json!({ "target_state": "stop" }),
+        ] {
+            assert!(
+                projection.write_body(&path, &media_player(), &refused).is_none(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

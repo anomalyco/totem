@@ -62,7 +62,7 @@ use crate::codec::{
     validate_player_id, MediaCodec, MediaFrame, RawPlayer, TransportHealth, PLAYER_KEY_PREFIX,
 };
 use crate::schema::{
-    media_player_json_schema, media_status_json_schema, MEDIA_PLAYER_SCHEMA_TAG,
+    media_status_json_schema, MEDIA_PLAYER_SCHEMA_TAG,
     MEDIA_STATUS_SCHEMA_TAG,
 };
 use crate::transport::{HttpJsonMediaTransport, MediaTransport, MediaTransportError};
@@ -191,12 +191,8 @@ pub fn media_player_schema_name() -> Result<SchemaName, RuntimeError> {
 ///
 /// As for [`media_player_schema_name`].
 pub fn media_player_schema() -> Result<Schema, RuntimeError> {
-    Ok(
-        Schema::new(media_player_schema_name()?, media_player_json_schema())
-            .with_retained(true)
-            .with_safety(SafetyClass::Standard)
-            .with_description("Normalized media player state and control"),
-    )
+    media_player_schema_name()?;
+    Ok(totem_adapter_sdk::schemas::media_player_schema())
 }
 
 /// Returns the parsed [`SchemaName`] for `media.status@1`.

@@ -58,7 +58,7 @@ pub const MEDIA_STATUS_SCHEMA_TAG: &str = "media.status@1";
 ///
 /// The cap is in characters rather than bytes so a multi-byte title is never cut in the
 /// middle of a code point.
-pub const MAX_TEXT_CHARS: usize = 256;
+pub const MAX_TEXT_CHARS: usize = totem_adapter_sdk::schemas::MEDIA_TEXT_MAX_CHARS;
 
 /// Maximum length, in bytes, of a vendor playback-state word that is compared.
 ///
@@ -79,7 +79,11 @@ const MAX_ACTION_WORD_CHARS: usize = 32;
 /// requests it accepts. Both are documented as a `oneOf`, so a valid command no longer
 /// violates the adapter's own declared schema.
 ///
-/// The state branch requires `state` and `muted`, allows no other property, and bounds
+/// The definition is the shared one in `totem_adapter_sdk::schemas::media_player_schema`,
+/// so every media adapter (and HomeKit televisions) registers the same descriptor.
+///
+/// The state branch requires `state` (this adapter always sends `muted` too; a television
+/// that cannot say whether it is muted leaves it out), allows no other property, and bounds
 /// `volume` to `0.0..=1.0` and every text field to [`MAX_TEXT_CHARS`]. The command branch
 /// requires `action`, enumerates every accepted action word, and names only the two
 /// parameters any action takes — `volume` for `set_volume` and `source` for `select_source`.
@@ -91,66 +95,7 @@ const MAX_ACTION_WORD_CHARS: usize = 32;
 /// `retained` flag and `SafetyClass`) is built by the host module.
 #[must_use]
 pub fn media_player_json_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "title": MEDIA_PLAYER_SCHEMA_TAG,
-        "description": "Normalized media player state facts and control requests",
-        "oneOf": [
-            {
-                "title": "state",
-                "description": "A media_player@1 fact: the normalized state of one player",
-                "type": "object",
-                "required": ["state", "muted"],
-                "additionalProperties": false,
-                "properties": {
-                    "state": {
-                        "type": "string",
-                        "enum": ["playing", "paused", "idle", "off"]
-                    },
-                    "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                    "muted": { "type": "boolean" },
-                    "title": { "type": "string", "maxLength": MAX_TEXT_CHARS },
-                    "artist": { "type": "string", "maxLength": MAX_TEXT_CHARS },
-                    "app": { "type": "string", "maxLength": MAX_TEXT_CHARS },
-                    "source": { "type": "string", "maxLength": MAX_TEXT_CHARS }
-                }
-            },
-            {
-                "title": "command",
-                "description": "A media_player@1 request: one action for one player",
-                "type": "object",
-                "required": ["action"],
-                "additionalProperties": false,
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "play",
-                            "pause",
-                            "stop",
-                            "next",
-                            "previous",
-                            "set_volume",
-                            "mute",
-                            "unmute",
-                            "select_source"
-                        ]
-                    },
-                    "volume": {
-                        "description": "Only set_volume accepts this parameter",
-                        "type": "number",
-                        "minimum": 0.0,
-                        "maximum": 1.0
-                    },
-                    "source": {
-                        "description": "Only select_source accepts this parameter",
-                        "type": "string",
-                        "maxLength": MAX_TEXT_CHARS
-                    }
-                }
-            }
-        ]
-    })
+    totem_adapter_sdk::schemas::media_player_schema().json_schema
 }
 
 /// Returns the JSON Schema describing a `media.status@1` payload.
@@ -718,8 +663,8 @@ mod tests {
         assert_eq!(state["type"], "object");
         assert_eq!(
             state["required"],
-            serde_json::json!(["state", "muted"]),
-            "state and muted are always present"
+            serde_json::json!(["state"]),
+            "state is always present"
         );
         assert_eq!(
             state["properties"]["state"]["enum"],
