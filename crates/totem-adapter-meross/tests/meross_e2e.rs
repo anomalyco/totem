@@ -803,3 +803,48 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
     );
     assert!(device.relay_on());
 }
+
+/// Whether a device is listed at `path` on the harness's hub.
+fn listed(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+#[tokio::test]
+async fn an_entered_device_is_listed_as_its_type_before_it_answers_and_refuses_a_command_in_words() {
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("addr").port()
+    };
+    let config = sim_config(port).with_family(MerossFamily::Plug);
+    let app = build_meross_adapter_with_vault(config, vault_with_key()).expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    assert!(listed(&harness, SWITCH_PATH), "the plug entered is listed before it answers");
+    let response = harness
+        .request(SWITCH_PATH, schemas::switch(), json!({ "on": true }))
+        .await
+        .expect("a correlated error response");
+    assert_eq!(response.schema, schemas::adapter_error());
+    assert_eq!(response.payload["code"], json!("not_connected"), "{}", response.payload);
+}
+
+#[tokio::test]
+async fn a_device_that_answers_as_another_type_says_so_in_its_status() {
+    let device = FakeMeross::spawn(FakeKind::Garage).await;
+    let config = sim_config(device.port).with_family(MerossFamily::Plug);
+    let app = build_meross_adapter_with_vault(config, vault_with_key()).expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    let health = harness
+        .next_fact_matching("/meross-sim/connection", SchemaName::adapter_health(), Duration::from_secs(5))
+        .await
+        .expect("a status after the first poll");
+    assert_eq!(health.payload["status"], json!("degraded"), "{}", health.payload);
+    assert_eq!(
+        health.payload["reason"],
+        json!("It answered as a garage door opener, not a plug: change its type to Garage door opener in the integration's settings")
+    );
+}

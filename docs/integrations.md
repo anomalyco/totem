@@ -457,7 +457,10 @@ after the first. The configuration file below is the alternative.
 **You need:** each device's address and its device key, saved in the vault.
 
 **Devices that appear:** switches and outlets, bulbs with brightness and color, power
-readings, and garage doors (which ask you to confirm before they move).
+readings, and garage doors (which ask you to confirm before they move). Each device is listed as
+the type you chose from the moment it is added, before it answers; a power strip's other outlets
+follow when it does. A device that answers as another type says so on the integration's status
+line.
 
 ```toml
 [meross]

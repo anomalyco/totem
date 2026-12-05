@@ -493,6 +493,8 @@ pub struct MerossState {
     pub device_type: Option<String>,
     /// The device's family once known.
     pub family: Option<MerossFamily>,
+    /// What the device's own report says it is, whatever type it was entered as.
+    pub answered_as: Option<MerossFamily>,
     /// Whether the device answers `Appliance.Control.Electricity`.
     pub energy_supported: Option<bool>,
     /// Monotonic counter used to build unique message ids.
@@ -1087,6 +1089,46 @@ impl MerossCodec {
         self.family
     }
 
+    /// The device the person entered, mounted before it answers so it is listed at once, as
+    /// the type they chose: its first channel. A power strip's other outlets follow when it
+    /// answers.
+    #[must_use]
+    pub fn entered_mounts(&self) -> Vec<MerossEffect> {
+        let Some(family) = self.family else {
+            return Vec::new();
+        };
+        let Ok(key) = channel_key(MerossChannel { family, index: 0 }) else {
+            return Vec::new();
+        };
+        vec![MerossEffect::MountThing {
+            key,
+            emitted: tags(family.schema_tags()),
+            accepted: tags(family.schema_tags()),
+        }]
+    }
+
+    /// What the device answered as, in one sentence starting with "It", when that is not the
+    /// type it was entered as.
+    #[must_use]
+    pub fn answered_otherwise(&self, state: &MerossState) -> Option<String> {
+        let entered = self.family?;
+        let answered = state.answered_as?;
+        if answered == entered {
+            return None;
+        }
+        let words = |family: MerossFamily| match family {
+            MerossFamily::Plug => ("a plug", "Plug"),
+            MerossFamily::Outlet => ("a power strip", "Power strip"),
+            MerossFamily::Bulb => ("a bulb", "Bulb"),
+            MerossFamily::Garage => ("a garage door opener", "Garage door opener"),
+        };
+        let (answered_words, answered_type) = words(answered);
+        Some(format!(
+            "It answered as {answered_words}, not {}: change its type to {answered_type} in the integration's settings",
+            words(entered).0
+        ))
+    }
+
     /// Builds the 32-hex message id for one sequence number.
     #[must_use]
     pub fn message_id(&self, seq: u64) -> String {
@@ -1328,19 +1370,19 @@ impl MerossCodec {
             .map(collect_entries)
             .unwrap_or_default();
 
-        let mut family = self
-            .family
-            .or_else(|| family_from_type(device_type.as_deref()));
-        if self.family.is_none() && family == Some(MerossFamily::Plug) && toggles.len() > 1 {
-            family = Some(MerossFamily::Outlet);
+        // What the device says it is, whatever type it was entered as.
+        let mut answered_as = family_from_type(device_type.as_deref());
+        if answered_as == Some(MerossFamily::Plug) && toggles.len() > 1 {
+            answered_as = Some(MerossFamily::Outlet);
         }
-        if self.family.is_none() && !garage.is_empty() {
-            family = Some(MerossFamily::Garage);
+        if !garage.is_empty() {
+            answered_as = Some(MerossFamily::Garage);
         }
-        if self.family.is_none() && (light.is_some() || has_light_digest(digest)) {
-            family = Some(MerossFamily::Bulb);
+        if light.is_some() || has_light_digest(digest) {
+            answered_as = Some(MerossFamily::Bulb);
         }
-        let family = family.unwrap_or(MerossFamily::Plug);
+        let answered_as = answered_as.unwrap_or(MerossFamily::Plug);
+        let family = self.family.unwrap_or(answered_as);
 
         let mut channels = Vec::new();
         match family {
@@ -1404,6 +1446,7 @@ impl MerossCodec {
             device_type,
             online,
             family: Some(family),
+            answered_as: Some(answered_as),
             channels,
             energy_supported: Some(electricity.is_some()),
             authoritative: true,
@@ -1639,6 +1682,9 @@ impl MerossCodec {
         }
         if let Some(family) = snapshot.family {
             next.family = Some(family);
+        }
+        if let Some(answered_as) = snapshot.answered_as {
+            next.answered_as = Some(answered_as);
         }
         if let Some(supported) = snapshot.energy_supported {
             next.energy_supported = Some(supported);
@@ -2060,6 +2106,7 @@ struct DeviceSnapshot {
     device_type: Option<String>,
     online: Option<bool>,
     family: Option<MerossFamily>,
+    answered_as: Option<MerossFamily>,
     channels: Vec<(u32, ChannelState)>,
     energy_supported: Option<bool>,
     authoritative: bool,
