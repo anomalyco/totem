@@ -420,7 +420,10 @@ alternative.
 need their device key, saved in the vault.
 
 **Devices that appear:** switches, plugs, dimmers, and power, temperature and humidity
-readings.
+readings. Each device is listed as a switch, or a dimmer when **Dimmer** is on, from the moment
+it is added, before it answers; its readings follow when it does. A device that answers as
+something else (a dimmer, or a switch with several channels) says so on the integration's
+status line.
 
 ```toml
 [sonoff]

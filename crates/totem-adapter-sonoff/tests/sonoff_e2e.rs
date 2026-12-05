@@ -704,3 +704,48 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
     );
     assert!(device.relay()[0]);
 }
+
+/// Whether a device is listed at `path` on the harness's hub.
+fn listed(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+#[tokio::test]
+async fn an_entered_switch_is_listed_before_it_answers_and_refuses_a_command_in_words() {
+    let port = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        listener.local_addr().expect("addr").port()
+    };
+    let app = totem_adapter_sonoff::build_sonoff_adapter(config(port, "sonoff-off"))
+        .expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    assert!(listed(&harness, "/sonoff-off/switch/0"), "the switch entered is listed before it answers");
+    let response = harness
+        .request("/sonoff-off/switch/0", schemas::switch(), json!({ "on": true }))
+        .await
+        .expect("a correlated error response");
+    assert_eq!(response.schema, schemas::adapter_error());
+    assert_eq!(response.payload["code"], json!("not_connected"), "{}", response.payload);
+}
+
+#[tokio::test]
+async fn a_device_with_several_channels_entered_as_one_switch_says_so_in_its_status() {
+    let device = FakeSonoff::spawn(None, 4).await;
+    let app = totem_adapter_sonoff::build_sonoff_adapter(config(device.port, "sonoff-4ch"))
+        .expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    let health = harness
+        .next_fact_matching("/sonoff-4ch/connection", SchemaName::adapter_health(), Duration::from_secs(5))
+        .await
+        .expect("a status after the first poll");
+    assert_eq!(health.payload["status"], json!("degraded"), "{}", health.payload);
+    assert_eq!(
+        health.payload["reason"],
+        json!("It answered as a switch with 4 channels, not one switch: each channel is listed on its own")
+    );
+}

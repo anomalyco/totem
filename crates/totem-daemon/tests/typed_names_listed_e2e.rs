@@ -266,7 +266,7 @@ async fn listed(spec: Spec, group: &'static FieldSpec) -> (Vec<(String, String, 
 /// known gap to close, and leaves this list when it is: the test fails for any integration not
 /// named here. How the hub reaches a device (its connection status) does not count as listing it.
 const NOT_LISTED_UNTIL_IT_ANSWERS: &[&str] =
-    &["sonoff", "hvac", "frigate", "solar", "meross", "bambu"];
+    &["hvac", "frigate", "solar", "meross", "bambu"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_list_integration_lists_its_devices_by_the_names_given() {

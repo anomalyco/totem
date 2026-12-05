@@ -663,6 +663,57 @@ impl SonoffCodec {
         self
     }
 
+    /// The things the person's settings say the device has, mounted before it answers so the
+    /// device is listed at once: one switch, with its dimmer level when it was entered as a
+    /// dimmer. A device with several channels lists each once it answers.
+    #[must_use]
+    pub fn entered_mounts(&self) -> Vec<SonoffEffect> {
+        let mut accepted = vec![tag(SWITCH_SCHEMA_TAG)];
+        if self.dimmer {
+            accepted.push(tag(BRIGHTNESS_SCHEMA_TAG));
+        }
+        let mut mounts = vec![SonoffEffect::MountThing {
+            key: channel_key(false, 0),
+            emitted: vec![tag(SWITCH_SCHEMA_TAG)],
+            accepted,
+        }];
+        if self.dimmer {
+            mounts.push(SonoffEffect::MountThing {
+                key: brightness_key(0).expect("bounded channel index"),
+                emitted: vec![tag(BRIGHTNESS_SCHEMA_TAG)],
+                accepted: vec![tag(BRIGHTNESS_SCHEMA_TAG)],
+            });
+        }
+        mounts
+    }
+
+    /// What the device answered as, in one sentence starting with "It", when that is not what
+    /// it was entered as: a dimmer or not, one switch or several.
+    #[must_use]
+    pub fn answered_otherwise(&self, state: &SonoffState) -> Option<String> {
+        if !state.polled || state.channels.is_empty() {
+            return None;
+        }
+        if state.multi_gang {
+            return Some(format!(
+                "It answered as a switch with {} channels, not one switch: each channel is listed on its own",
+                state.channels.len()
+            ));
+        }
+        let reports_level = state.channels.values().any(|channel| channel.brightness.is_some());
+        match (self.dimmer, reports_level) {
+            (true, false) => Some(
+                "It answered as a switch without a dimmer: turn Dimmer off in the integration's settings"
+                    .to_string(),
+            ),
+            (false, true) => Some(
+                "It answered as a dimmer: turn Dimmer on in the integration's settings to set its level"
+                    .to_string(),
+            ),
+            _ => None,
+        }
+    }
+
     /// Whether this codec seals payloads.
     #[must_use]
     pub fn is_sealed(&self) -> bool {
