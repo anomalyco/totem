@@ -328,6 +328,12 @@ impl PrincipalRole {
             "fan",
             "media",
             "scene",
+            // Numbers, choices, counters and timers that live in the hub: the assistant is told
+            // it may set them, and a scene it activates puts them back as the assistant.
+            "helper.number.request",
+            "helper.select.request",
+            "helper.counter.request",
+            "helper.timer.request",
         ] {
             grants.push(
                 rule(

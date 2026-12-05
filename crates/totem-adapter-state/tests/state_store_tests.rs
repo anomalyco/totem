@@ -831,3 +831,38 @@ fn scenes_are_kept_in_the_order_first_stored_and_restored_for_the_routine_engine
     assert_eq!(names, vec!["Evening glow", "Away"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The assistant is told it can set numbers, choose options, count and run timers that live in
+/// the hub, and a scene it activates puts them back as the assistant: its role allows those
+/// changes, and each one draws on the same budget as every other change it makes.
+#[test]
+fn an_assistant_may_change_what_lives_in_the_hub_within_its_one_budget() {
+    let bus = EventBus::new("assistant-helpers-bus");
+    let assistant = principal("/principals/assistant");
+    install_role_grants(&bus, &assistant, PrincipalRole::Agent);
+    let grants = PrincipalRole::Agent.default_grants(&assistant);
+    let budget_of = |name: &SchemaName| {
+        grants
+            .iter()
+            .filter(|grant| grant.action == BusAction::Request && grant.effect == GrantEffect::Allow)
+            .find(|grant| grant.schema.matches(name))
+            .and_then(|grant| grant.constraints.max_rate)
+    };
+    let switch_budget = budget_of(&schema("switch@1")).expect("a switch change is counted");
+    for name in [
+        "helper.number.request@1",
+        "helper.select.request@1",
+        "helper.counter.request@1",
+        "helper.timer.request@1",
+    ] {
+        let name = schema(name);
+        assert!(
+            matches!(
+                evaluate(&bus, &assistant, BusAction::Request, &name, SafetyClass::Standard, None),
+                GrantDecision::Allow { .. }
+            ),
+            "{name} is allowed for the assistant"
+        );
+        assert_eq!(budget_of(&name), Some(switch_budget), "{name} shares the one budget");
+    }
+}
