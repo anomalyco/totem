@@ -562,6 +562,7 @@ async fn run_action<W: Write, E: Write>(
     err: &mut E,
 ) -> Done {
     let accepted = hub.accepted(device).await?;
+    let done_words = control::done_words(&action);
     let plan = control::plan(device, &accepted, action)
         .map_err(|cannot| Problem::usage("not_supported", cannot.0))?;
     // A toggle goes to the hub, which decides on or off one toggle at a time per device.
@@ -577,6 +578,22 @@ async fn run_action<W: Write, E: Write>(
         caused_by: None,
     };
     let sent = send_watching_approval(hub, body, &plan.doing, err).await;
+    // A group answers for each of its devices: say which did it and which did not, never
+    // "nothing changed" while some did.
+    if let Ok(reply) = sent.reply.as_ref() {
+        let group = matches!(reply.outcome.kind, EventKind::Response { .. })
+            .then(|| control::group_outcome(&reply.outcome.payload))
+            .flatten()
+            .filter(|group| !group.is_complete());
+        if let Some(group) = group {
+            let devices = hub.devices().await.unwrap_or_default();
+            let words = group.words(&device.name, done_words, |path| {
+                devices.iter().find(|d| d.path.as_str() == path).map(|d| d.name.clone())
+            });
+            let code = if group.changed.is_empty() { "device_failed" } else { "partly_done" };
+            return Err(Problem::failed(code, sanitize_terminal(&words)));
+        }
+    }
     let result = outcome(&sent, hub, device, &plan)?;
     let done = if plan.is_toggle() {
         control::toggled(&device.name, &result).ok_or_else(|| {

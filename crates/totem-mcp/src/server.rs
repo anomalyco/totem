@@ -972,6 +972,7 @@ impl McpServer {
             .find(|(d, _)| d.id == device.id)
             .map(|(_, a)| a.clone())
             .unwrap_or_default();
+        let done_words = control::done_words(&action);
         let plan = match control::plan(&device, &accepted, action) {
             Ok(plan) => plan,
             Err(cannot) => {
@@ -992,11 +993,29 @@ impl McpServer {
             .send_watching(path, schema, plan.payload.clone(), CONTROL_DEADLINE_MS, None)
             .await;
         let device_json = json!({ "id": device.id, "name": device.name, "room": device.room });
+        // A group answers for each of its devices: say which did it and which did not.
+        let group = match &sent {
+            Sent::Reply(reply) if matches!(reply.outcome.kind, EventKind::Response { .. }) => {
+                control::group_outcome(&reply.outcome.payload).filter(|g| !g.is_complete())
+            }
+            _ => None,
+        };
         let helper_refusal = match &sent {
             Sent::Reply(reply) => control::helper_refusal(&device.name, &plan, &reply.outcome.payload),
             _ => None,
         };
         let result = match sent {
+            Sent::Reply(_) if group.is_some() => {
+                let group = group.unwrap_or(control::GroupOutcome { changed: Vec::new(), not_done: Vec::new() });
+                let message = group.words(&device.name, done_words, |path| {
+                    only.iter().find(|d| d.path.as_str() == path).map(|d| d.name.clone())
+                });
+                tool_error(&json!({
+                    "status": if group.changed.is_empty() { "failed" } else { "partly_done" },
+                    "message": message,
+                    "device": device_json,
+                }))
+            }
             Sent::Reply(_) if helper_refusal.is_some() => tool_error(&json!({
                 "status": "not_accepted",
                 "message": helper_refusal.unwrap_or_default(),

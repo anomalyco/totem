@@ -280,6 +280,25 @@ pub fn toggle_refusal(name: &str, answer: &Value) -> Option<(&'static str, Strin
     })
 }
 
+/// What `action` does, as it reads after "was": `turned on`, `set`, `toggled`.
+pub fn done_words(action: &Action) -> &'static str {
+    match action {
+        Action::On => "turned on",
+        Action::Off => "turned off",
+        Action::Toggle => "toggled",
+        Action::Lock => "locked",
+        Action::Unlock => "unlocked",
+        Action::Open => "opened",
+        Action::Close => "closed",
+        Action::Arm(_) => "armed",
+        Action::Disarm => "disarmed",
+        Action::Set(..) | Action::SetValue(_) => "set",
+        Action::Choose(_) => "changed",
+        Action::Count(_) => "counted",
+        Action::Timer(_) => "changed",
+    }
+}
+
 /// Why a device cannot take an action, as a sentence with a next step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CannotDo(pub String);
@@ -656,6 +675,103 @@ fn or_list(items: &[&str]) -> String {
     }
 }
 
+/// What a group did with each of its devices, read from the group's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupOutcome {
+    /// The devices, by path, that did it.
+    pub changed: Vec<String>,
+    /// The devices, by path, that did not, each with why in words.
+    pub not_done: Vec<(String, String)>,
+}
+
+impl GroupOutcome {
+    /// Every device did it.
+    pub fn is_complete(&self) -> bool {
+        self.not_done.is_empty()
+    }
+
+    /// What happened, in words: which devices did it and which did not and why. `name_of`
+    /// names a device by its path, when the hub still has it.
+    pub fn words(&self, group: &str, done: &str, name_of: impl Fn(&str) -> Option<String>) -> String {
+        let name = |path: &str| name_of(path).unwrap_or_else(|| name_from_path(path));
+        let not_done: Vec<String> = self
+            .not_done
+            .iter()
+            .map(|(path, why)| format!("{} ({why})", name(path)))
+            .collect();
+        if self.changed.is_empty() {
+            return format!(
+                "{group} was not {done}: none of its devices did it. Not done: {}.",
+                not_done.join(", ")
+            );
+        }
+        let changed: Vec<String> = self.changed.iter().map(|path| name(path)).collect();
+        format!(
+            "{group} was only partly {done}: {} did it. Not done: {}.",
+            and_list(&changed),
+            not_done.join(", ")
+        )
+    }
+}
+
+/// A device's name from the last part of its path: `/helpers/removed-device` -> `Removed Device`.
+fn name_from_path(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .split(['-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .map(capitalize)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why a group's device did not do it, in words, from the reason the group gave.
+fn member_reason(entry: &Value) -> String {
+    let error = entry.get("error").and_then(Value::as_str).unwrap_or_default();
+    if entry.get("answered").and_then(Value::as_bool) == Some(false) || error.starts_with("sent, but") {
+        return "sent, but it did not answer in time; it may have changed".to_owned();
+    }
+    match error {
+        "member thing is not mounted" => "no longer in the hub",
+        "not sent: the time ran out first" => "not sent: the time ran out first",
+        "member is the group itself" => "it is the group itself",
+        "member is read-only" | "member state schema is not commandable" => "it only reports its state",
+        "member reports no brightness level" => "it has no brightness",
+        other if other.contains("denied") || other.contains("not allowed") => "this access may not change it",
+        _ => "it did not do it",
+    }
+    .to_owned()
+}
+
+/// What a group did, when `answer` is a group's answer (it lists its devices), else `None`.
+pub fn group_outcome(answer: &Value) -> Option<GroupOutcome> {
+    answer.get("member_count")?;
+    let results = answer.get("results")?.as_array()?;
+    let mut changed = Vec::new();
+    let mut not_done = Vec::new();
+    for entry in results {
+        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if entry.get("ok").and_then(Value::as_bool) == Some(true) {
+            changed.push(path.to_owned());
+        } else {
+            not_done.push((path.to_owned(), member_reason(entry)));
+        }
+    }
+    Some(GroupOutcome { changed, not_done })
+}
+
 /// Why a number, choice, counter or timer that lives in the hub said no, in words, from its
 /// answer. `None` when the answer is not such a refusal.
 pub fn helper_refusal(name: &str, plan: &Planned, answer: &Value) -> Option<String> {
@@ -1018,6 +1134,38 @@ mod tests {
         assert_eq!(parse_duration("1h"), Some(3600.0));
         assert_eq!(parse_duration("2 min"), Some(120.0));
         assert_eq!(parse_duration("soon"), None);
+    }
+
+    #[test]
+    fn a_group_with_a_missing_device_says_which_and_what_the_others_did() {
+        let answer = json!({
+            "delivered": 1, "failed": 1, "ok": false, "member_count": 2, "skipped": 0, "no_answer": 0,
+            "group": "/helpers/missing-member", "schema": "switch@1",
+            "results": [
+                {"ok": true, "path": "/helpers/guest-mode"},
+                {"ok": false, "path": "/helpers/removed-device", "error": "member thing is not mounted"}
+            ]
+        });
+        let names = |path: &str| if path == "/helpers/guest-mode" { Some("Guest mode".to_owned()) } else { None };
+        let outcome = group_outcome(&answer).expect("a group's answer");
+        assert_eq!(outcome.changed, ["/helpers/guest-mode"]);
+        let words = outcome.words("Missing Member", "turned on", names);
+        assert_eq!(
+            words,
+            "Missing Member was only partly turned on: Guest mode did it. Not done: Removed Device (no longer in the hub)."
+        );
+        assert!(!words.contains("nothing changed"));
+        let none = json!({"ok": false, "member_count": 1, "delivered": 0, "failed": 1,
+            "results": [{"ok": false, "path": "/helpers/gone", "error": "member thing is not mounted"}]});
+        assert_eq!(
+            group_outcome(&none).unwrap().words("Hall", "turned off", |_| None),
+            "Hall was not turned off: none of its devices did it. Not done: Gone (no longer in the hub)."
+        );
+        let slow = json!({"ok": false, "member_count": 1, "delivered": 0, "failed": 0, "no_answer": 1,
+            "results": [{"ok": false, "answered": false, "path": "/home/a", "error": "sent, but its answer did not come in time; it may have acted"}]});
+        assert!(group_outcome(&slow).unwrap().words("Hall", "turned off", |_| None).contains("A (sent, but it did not answer in time; it may have changed)"));
+        assert_eq!(group_outcome(&json!({"on": true})), None);
+        assert!(group_outcome(&json!({"ok": true, "member_count": 2, "delivered": 2, "results": []})).unwrap().is_complete());
     }
 
     #[test]
