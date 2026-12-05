@@ -9,7 +9,7 @@ use rune_theme_opencode::icons;
 use crate::devices::format::TempUnit;
 use crate::state::{AdapterSummary, ConnectionStatus, DevPanel, Msg, State, SystemTab, dispatch};
 use crate::view::{
-    GUTTER, error_banner, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
+    error_banner, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
 };
 
@@ -80,7 +80,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .px(GUTTER)
+                .px(super::page_gutter())
                 .py(20.0)
                 .child(content),
         )

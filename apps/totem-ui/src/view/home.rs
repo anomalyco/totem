@@ -117,7 +117,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
-        .px(if narrow { 14.0 } else { GUTTER })
+        .px(if narrow { super::NARROW_GUTTER } else { GUTTER })
         .py(20.0)
         .gap(20.0);
 

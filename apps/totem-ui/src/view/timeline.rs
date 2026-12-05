@@ -14,7 +14,7 @@ use crate::state::{
     human_thing_name,
 };
 use crate::view::{
-    GUTTER, HEADER_HEIGHT, INSPECTOR_WIDTH, TITLEBAR_INSET, error_banner, signal_danger,
+    HEADER_HEIGHT, INSPECTOR_WIDTH, TITLEBAR_INSET, error_banner, signal_danger,
     signal_warn,
     ty_device_title, ty_mono, ty_mono_sm, ty_section_title, workspace_header,
 };
@@ -102,7 +102,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
-        .px(if super::is_narrow() { 12.0 } else { GUTTER })
+        .px(super::page_gutter())
         .py(20.0);
 
     if let Some(note) = &s.timeline_lag_note {

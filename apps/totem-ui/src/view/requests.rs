@@ -14,7 +14,7 @@ use crate::state::{
 };
 use crate::view::controls::pill_action_button;
 use crate::view::{
-    GUTTER, error_banner, signal_danger, signal_ok, signal_warn, ty_device_title, ty_mono,
+    error_banner, signal_danger, signal_ok, signal_warn, ty_device_title, ty_mono,
     ty_mono_sm, ty_overline, workspace_header,
 };
 
@@ -51,7 +51,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
-        .px(GUTTER)
+        .px(super::page_gutter())
         .py(24.0)
         .gap(16.0);
 

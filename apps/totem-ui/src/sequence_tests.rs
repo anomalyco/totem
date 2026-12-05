@@ -93,3 +93,35 @@ fn the_lock_confirm_scene_shows_the_confirm_on_screen() {
     let (_, y) = rt.find("lock-confirm-yes-/home/entry/front-lock").expect("the confirm renders");
     assert!(y < 800.0, "the confirm is in the window, at y = {y}");
 }
+
+#[test]
+fn every_narrow_page_lines_up_with_its_header() {
+    // narrow-settings-dark, narrow-routines-light and narrow-approvals-light set their content
+    // 28 points in under a header 14 points in; narrow-activity-dark 12.
+    let mut wrong = Vec::new();
+    for name in [
+        "narrow-home-dark",
+        "narrow-settings-dark",
+        "narrow-integrations-list-dark",
+        "narrow-routines-light",
+        "narrow-approvals-light",
+        "narrow-activity-dark",
+    ] {
+        let rt = render_scene(name);
+        let elements = rt.elements();
+        let rect = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect);
+        let header = rect("workspace-header").expect("a header");
+        let nav = rect("bottom-nav").map_or(f32::MAX, |r| r[1]);
+        let window_w = 390.0;
+        let left = elements
+            .iter()
+            .filter(|e| e.rect[2] > 0.0 && e.rect[2] < window_w - 1.0)
+            .filter(|e| e.rect[1] >= header[1] + header[3] && e.rect[1] < nav)
+            .map(|e| e.rect[0])
+            .fold(f32::MAX, f32::min);
+        if (left - 14.0).abs() > 0.5 {
+            wrong.push(format!("{name}: content starts at {left}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
