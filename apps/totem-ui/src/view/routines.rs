@@ -334,7 +334,16 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         .filter(|(id, _)| id == &flow.id)
         .map(|(_, message)| message.clone());
 
+    // The name and summary are the row's Edit button: Run now and the switch beside them are
+    // buttons of their own, and a button inside a button is left out of the accessibility tree.
+    let edit_from_text = edit_id.clone();
     let mut text_col = col()
+        .key(format!("routine-edit-{}", flow.id))
+        .role("button")
+        .label(format!("Edit {}", flow.name))
+        .checked(selected)
+        .focusable(true)
+        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_from_text.clone()), tx))
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
@@ -405,10 +414,6 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
 
     row()
         .key(format!("routine-row-{}", flow.id))
-        .role("button")
-        .label(format!("Edit {}", flow.name))
-        .checked(selected)
-        .focusable(true)
         .w_full()
         .min_h(60.0)
         .px(18.0)

@@ -2355,6 +2355,27 @@ mod tests {
     }
 
     #[test]
+    fn a_routine_can_be_opened_from_the_accessibility_tree() {
+        // The row was a button holding Run now and its switch, and a button inside a button is
+        // left out, so a screen reader (and the web check) could not open a routine to edit it.
+        let (_, setup) = all_scenes().iter().find(|(n, _)| *n == "routines-list-dark").expect("scene");
+        let mut s = State::default();
+        setup(&mut s);
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+        let edit = nodes
+            .iter()
+            .find(|n| n["k"] == "button" && n["t"] == "Edit Patio lights at sunset")
+            .expect("the routine's Edit button is in the accessibility tree");
+        let [x, y, w, h] = serde_json::from_value::<[f32; 4]>(edit["r"].clone()).expect("its place");
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.routine_builder.editing_id.as_deref(), Some("flow-patio-sunset"));
+    }
+
+    #[test]
     fn disarm_cant_be_pressed_again_while_its_confirm_is_open() {
         use crate::devices::command::{ArmMode, DeviceAction};
         use crate::devices::ui::DeviceMsg;
