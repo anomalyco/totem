@@ -320,14 +320,15 @@ async fn two_cameras_work_apart_one_that_stops_answering_is_named_and_one_can_be
     let (cameras, status) = api
         .wait_for("the porch camera reads as not working", |cameras, status| {
             camera(cameras, "/cameras/porch").is_some_and(|device| device["available"] == false)
-                && status["message"].as_str().is_some_and(|message| message.starts_with("1 of 2 devices"))
+                && status["message"].as_str().is_some_and(|message| message.starts_with("Porch is not answering"))
         })
         .await;
-    assert_eq!(camera(&cameras, "/cameras/porch").unwrap()["summary"], "Offline");
+    assert_eq!(camera(&cameras, "/cameras/porch").unwrap()["summary"], "Not answering");
     assert!(working(&cameras, "/cameras/garden"), "{cameras:?}");
     assert_eq!(status["state"], "running", "{status}");
     assert_eq!(
-        status["message"], "1 of 2 devices is not answering: the device could not be reached",
+        status["message"],
+        "Porch is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right",
         "{status}"
     );
     assert!(garden.requests() > garden_before, "the garden camera is still being checked");

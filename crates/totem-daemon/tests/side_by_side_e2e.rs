@@ -33,7 +33,7 @@ use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
 const ROOT_TOKEN: &str = "totem_e2e_root_token_side_by_side_0123456";
 const VAULT_PASSPHRASE: &str = "totem-e2e-side-by-side-vault";
 const HELPER_SWITCH: &str = "/helpers/guest-mode";
-const NOTHING_ANSWERS: &str = "Could not connect: nothing is answering at that address";
+const NOTHING_ANSWERS: &str = "Kitchen is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right";
 /// Bounds a wait that should end in well under a second, so a broken hub fails instead of hanging.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 

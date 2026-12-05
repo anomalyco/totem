@@ -206,6 +206,8 @@ fn sample(field: &FieldSpec, n: u8, name: &str) -> Option<Value> {
         FieldKind::Select => field.options.first().map(|(value, _)| json!(value)),
         FieldKind::Secret if field.required => Some(json!(match field.key {
             "local_key" => format!("{n:0>16}"),
+            // A printer's access code is 8 letters and numbers.
+            "access_code" => format!("code{n:0>4}"),
             _ => format!("secret-{n}"),
         })),
         FieldKind::Text if field.required => Some(json!(match field.key {
@@ -401,6 +403,8 @@ async fn changes_keep_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
     for field in &secrets {
         let value = match field.key {
             "local_key" => "0123456789abcdef".to_string(),
+            // A printer's access code is 8 letters and numbers.
+            "access_code" => "alpha123".to_string(),
             other => format!("{other}-of-alpha"),
         };
         first[field.key] = json!(value);
@@ -456,6 +460,8 @@ async fn changes_keep_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
     for secret in &secrets {
         let wanted = match secret.key {
             "local_key" => "0123456789abcdef".to_string(),
+            // A printer's access code is 8 letters and numbers.
+            "access_code" => "alpha123".to_string(),
             other => format!("{other}-of-alpha"),
         };
         match sealed_at(&dir.0, id, &key(secret.key)) {

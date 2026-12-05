@@ -570,6 +570,14 @@
             "description": "The name a person gave the device, or its own name.",
             "type": "string"
           },
+          "not_answering_since_ms": {
+            "description": "When its integration stopped reaching it, in Unix milliseconds; absent while it answers.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "own_name": {
             "description": "The device's own name, from its integration. Always sent; empty from hubs that\npredate rooms.",
             "type": "string"
@@ -608,7 +616,7 @@
             "type": "object"
           },
           "summary": {
-            "description": "One-line state in words, for example `On, 55%`, or `No data`.",
+            "description": "One-line state in words, for example `On, 55%`, `No data`, or `Not answering` when its\nintegration cannot reach it.",
             "type": "string"
           }
         },

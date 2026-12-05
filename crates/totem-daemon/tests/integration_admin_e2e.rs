@@ -624,7 +624,10 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
         assert!(tokio::time::Instant::now() < deadline, "never read as not working: {fact}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    assert_eq!(fact["message"], "Could not connect: nothing is answering at that address");
+    assert_eq!(
+        fact["message"],
+        "Kitchen and Porch light are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right"
+    );
 
     let (_, settings) = api.get("/v1/integrations/shelly/settings").await;
     assert_eq!(settings["values"]["devices"][1]["name"], "Porch light", "the name as typed");
@@ -719,7 +722,7 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     let (status, refused) = api
         .post(
             "/v1/integrations/bambu",
-            json!({"values":{"devices":[{"name":"P1","host":"127.0.0.8","serial":"01S00A000000002","access_code":"e2e-bambu-code"}]}}),
+            json!({"values":{"devices":[{"name":"P1","host":"127.0.0.8","serial":"01S00A000000002","access_code":"e2ebambu"}]}}),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
@@ -731,14 +734,14 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     let (status, added) = api
         .post(
             "/v1/integrations/bambu",
-            json!({"values":{"devices":[{"name":"X1","host":"127.0.0.9","serial":"01S00A000000001","access_code":"e2e-bambu-code"}]}}),
+            json!({"values":{"devices":[{"name":"X1","host":"127.0.0.9","serial":"01S00A000000001","access_code":"e2ebambu"}]}}),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{added}");
     let saved = std::fs::read_to_string(dir.0.join("integrations/bambu.toml")).expect("saved file");
     assert!(saved.contains(&format!("pinned_cert_sha256 = \"{PRINTER_PIN}\"")), "{saved}");
     assert!(!saved.contains("tls_insecure"), "{saved}");
-    assert!(!saved.contains("e2e-bambu-code"), "the access code stays in the vault");
+    assert!(!saved.contains("e2ebambu"), "the access code stays in the vault");
 
     // Changing the same printer keeps its pin without connecting again.
     let asked_before = learner.asked.lock().unwrap().len();

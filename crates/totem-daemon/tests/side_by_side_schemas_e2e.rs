@@ -115,7 +115,7 @@ impl Integration {
         match self {
             Self::Wled => json!({ "devices": [{ "name": "Shelf", "host": "127.0.0.1" }] }),
             Self::Tplink => json!({
-                "devices": [{ "name": "Desk lamp", "host": "127.0.0.1", "transport": "kasa" }]
+                "devices": [{ "name": "Desk lamp", "host": "127.0.0.1", "kind": "plug", "transport": "kasa" }]
             }),
             Self::Zigbee => json!({ "host": "127.0.0.1", "port": 1 }),
             Self::Cameras => json!({ "devices": [{ "name": "Porch", "host": "127.0.0.1", "port": 1 }] }),
