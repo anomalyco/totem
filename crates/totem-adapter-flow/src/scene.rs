@@ -299,6 +299,20 @@ pub struct SceneCaptureResponse {
     /// The Scene as stored, on success, so a storage adapter can keep it across restarts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<SceneSpec>,
+    /// How many devices the Scene sets (`entries` counts settings; a device can have several).
+    #[serde(default)]
+    pub devices: usize,
+    /// Devices whose state was seen but left out, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<SceneLeftOut>,
+    /// How many states were left out because this access may not set them back. Never their
+    /// paths: those would tell the caller about devices it may not see.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub not_allowed: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Payload of `scene.remove.request@1`.
@@ -678,6 +692,89 @@ impl SceneStore {
     }
 }
 
+/// A state a device reports only as a repeat of another it also reports: `(repeat, original)`.
+/// A device kept under both is kept, counted and sent once, under the original.
+const REPEATED_STATES: &[(&str, &str)] = &[("helper.boolean@1", "switch@1")];
+
+/// Group states whose `any_on` / `all_on` say whether the group's devices agree.
+const GROUP_STATES: &[&str] = &["group.switch@1", "group.light@1"];
+
+/// Why a group was left out of a scene: putting it back would set its devices alike.
+pub const LEFT_OUT_MIXED_GROUP: &str =
+    "its devices are not all on or all off, so each of them is kept on its own instead";
+
+/// A device a scene capture left out, and why, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneLeftOut {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Whether `entry` repeats another state the same device is kept under in `entries`.
+fn is_repeat(entry: &SceneEntry, entries: &[SceneEntry]) -> bool {
+    REPEATED_STATES.iter().any(|(repeat, original)| {
+        entry.schema.as_str() == *repeat
+            && entries.iter().any(|other| {
+                other.target_path == entry.target_path && other.schema.as_str() == *original
+            })
+    })
+}
+
+/// The entries a capture keeps, and the devices it left out with why.
+///
+/// - A device kept under a state that only repeats another (a switch that lives in the hub
+///   also reports itself as a helper) is kept once.
+/// - A group whose devices are not all on or all off is left out: putting the group back would
+///   turn them all on or all off, while its devices are kept one by one.
+pub fn settle_capture(
+    cache: &SceneStateCache,
+    entries: Vec<SceneEntry>,
+) -> (Vec<SceneEntry>, Vec<SceneLeftOut>) {
+    let mut left_out: Vec<SceneLeftOut> = Vec::new();
+    let mixed_group = |path: &Path| {
+        GROUP_STATES.iter().any(|group| {
+            let Ok(schema) = SchemaName::parse(group) else {
+                return false;
+            };
+            cache.latest(path, &schema).is_some_and(|state| {
+                state.get("any_on").and_then(Value::as_bool) == Some(true)
+                    && state.get("all_on").and_then(Value::as_bool) == Some(false)
+            })
+        })
+    };
+    let kept: Vec<SceneEntry> = entries
+        .iter()
+        .filter(|entry| !is_repeat(entry, &entries))
+        .filter(|entry| {
+            if !mixed_group(&entry.target_path) {
+                return true;
+            }
+            let path = entry.target_path.as_str().to_owned();
+            if !left_out.iter().any(|out| out.path == path) {
+                left_out.push(SceneLeftOut {
+                    path,
+                    reason: LEFT_OUT_MIXED_GROUP.to_owned(),
+                });
+            }
+            false
+        })
+        .cloned()
+        .collect();
+    (kept, left_out)
+}
+
+impl SceneSpec {
+    /// How many devices this scene sets: its entries counted by device, so a device kept
+    /// under several settings (a light's on and brightness) counts once.
+    pub fn device_count(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|entry| entry.target_path.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+}
+
 /// Derived activation Requests for every resolvable Scene entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneActivationPlan {
@@ -716,6 +813,10 @@ pub fn build_scene_activation_events(
     let mut unresolved_paths: Vec<String> = Vec::new();
 
     for entry in scene.entries.iter().take(MAX_SCENE_ENTRIES) {
+        // A scene kept before repeats were dropped still sets each device once.
+        if is_repeat(entry, &scene.entries) {
+            continue;
+        }
         let Some(thing_id) = resolve_thing(&entry.target_path) else {
             unresolved = unresolved.saturating_add(1);
             let gone = entry.target_path.as_str().to_owned();
@@ -814,6 +915,66 @@ mod tests {
 
     fn any_target() -> GrantTarget {
         GrantTarget::PathGlob(PathGlob::any())
+    }
+
+    #[test]
+    fn a_scene_keeps_each_device_once_and_says_what_it_left_out() {
+        let mut cache = SceneStateCache::new(16);
+        // A switch that lives in the hub reports itself twice, as a switch and as a helper.
+        cache.observe(&fact("/helpers/guest", "switch@1", json!({ "on": true }), Origin::Human));
+        cache.observe(&fact("/helpers/guest", "helper.boolean@1", json!({ "on": true }), Origin::Human));
+        // A group whose devices differ: putting the group back would set them all alike.
+        cache.observe(&fact("/helpers/mixed", "switch@1", json!({ "on": true }), Origin::Human));
+        cache.observe(&fact(
+            "/helpers/mixed",
+            "group.switch@1",
+            json!({ "any_on": true, "all_on": false, "on_count": 1, "member_count": 2, "unknown_count": 0 }),
+            Origin::Human,
+        ));
+        // A group whose devices agree is kept like a switch.
+        cache.observe(&fact("/helpers/all", "switch@1", json!({ "on": true }), Origin::Human));
+        cache.observe(&fact(
+            "/helpers/all",
+            "group.switch@1",
+            json!({ "any_on": true, "all_on": true, "on_count": 2, "member_count": 2, "unknown_count": 0 }),
+            Origin::Human,
+        ));
+        let patterns = [
+            SchemaPattern::Exact(schema("switch@1")),
+            SchemaPattern::Exact(schema("helper.boolean@1")),
+        ];
+        let captured = cache.capture(&any_target(), &patterns, MAX_SCENE_ENTRIES);
+        assert_eq!(captured.len(), 4);
+        let (kept, left_out) = settle_capture(&cache, captured);
+        let kept: Vec<(&str, &str)> =
+            kept.iter().map(|e| (e.target_path.as_str(), e.schema.as_str())).collect();
+        assert_eq!(kept, [("/helpers/all", "switch@1"), ("/helpers/guest", "switch@1")]);
+        assert_eq!(left_out.len(), 1);
+        assert_eq!(left_out[0].path, "/helpers/mixed");
+        assert_eq!(left_out[0].reason, LEFT_OUT_MIXED_GROUP);
+
+        let twice = scene(
+            "evening",
+            vec![
+                entry("/helpers/guest", "switch@1", json!({ "on": true })),
+                entry("/helpers/guest", "helper.boolean@1", json!({ "on": true })),
+                entry("/rooms/den/lamp", "switch@1", json!({ "on": true })),
+                entry("/rooms/den/lamp", "brightness@1", json!({ "level": 0.5 })),
+            ],
+        );
+        assert_eq!(twice.device_count(), 2);
+        let cause = fact("/adapters/flow", "scene.activate.request@1", json!({}), Origin::Human);
+        let plan = build_scene_activation_events(
+            &twice,
+            &cause,
+            &PrincipalId::root(),
+            &|_| Some(ThingId::mint()),
+            &[],
+            1_000,
+        );
+        // Sent once per setting a device takes: the helper's repeat of its switch is not sent.
+        let sent: Vec<&str> = plan.events.iter().map(|e| e.schema.as_str()).collect();
+        assert_eq!(sent, ["switch@1", "switch@1", "brightness@1"]);
     }
 
     #[test]

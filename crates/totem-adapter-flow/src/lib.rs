@@ -784,6 +784,7 @@ impl FlowEngineAdapter {
             truncated: false,
             error: Some(message),
             scene: None,
+            ..SceneCaptureResponse::default()
         };
 
         if let Err(msg) = SceneSpec::validate_identity(&parsed.id, &parsed.name) {
@@ -880,7 +881,14 @@ impl FlowEngineAdapter {
         entries.retain(|entry| allowed.contains(entry.schema.as_str()));
         // Drop anything outside the caller's policy instead of failing on the first
         // uncovered path (which would echo that path back to the caller).
+        let before_policy = entries.len();
         entries.retain(|entry| self.path_allowed_for_scene(req, &entry.target_path));
+        let not_allowed = before_policy - entries.len();
+        // Each device once, and no group put back over its own devices: see `settle_capture`.
+        let (mut entries, left_out) = {
+            let cache = self.scene_cache.lock();
+            scene::settle_capture(&cache, entries)
+        };
         for entry in entries.iter_mut() {
             // The capturing request's provenance travels with every captured entry.
             entry.provenance = entry.provenance.merge_parent(&req.provenance);
@@ -895,6 +903,7 @@ impl FlowEngineAdapter {
             capture_provenance: req.provenance,
         };
         let entry_count = scene.entries.len();
+        let device_count = scene.device_count();
         let stored = scene.clone();
 
         let validated = scene.validate();
@@ -913,6 +922,9 @@ impl FlowEngineAdapter {
                     truncated,
                     error: None,
                     scene: Some(stored),
+                    devices: device_count,
+                    left_out,
+                    not_allowed,
                 }
             }
             Err(msg) => fail(parsed.id, msg),
@@ -3068,6 +3080,7 @@ impl Adapter for FlowEngineAdapter {
                                         "invalid scene.capture.request@1 payload: {err}"
                                     )),
                                     scene: None,
+                                    ..SceneCaptureResponse::default()
                                 },
                             },
                             Err(msg) => SceneCaptureResponse {
@@ -3078,6 +3091,7 @@ impl Adapter for FlowEngineAdapter {
                                 truncated: false,
                                 error: Some(msg),
                                 scene: None,
+                                ..SceneCaptureResponse::default()
                             },
                         };
                         let resp_ev = Event::response_to(

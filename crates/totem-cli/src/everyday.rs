@@ -1659,19 +1659,131 @@ fn check_scene_name(scenes: &[Value], name: &str, except_id: Option<&str>) -> Re
     Ok(())
 }
 
-/// The kinds of setting a scene keeps: what the home's devices can be asked to change, the
-/// most common first, as many as the routines engine takes. Readings such as the weather are
-/// left out, because a scene could not set them back.
-fn settable_kinds(accepted: &[Vec<String>]) -> Vec<String> {
+/// One device as a scene sees it: what it reports and what it takes.
+#[derive(Debug, Clone)]
+struct SceneRow {
+    device: Device,
+    emitted: Vec<String>,
+    accepted: Vec<String>,
+}
+
+/// What a scene keeps, before it is captured.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ScenePlan {
+    /// The kinds of setting to keep, the most common first.
+    kinds: Vec<String>,
+    /// The devices, by path, that can be kept.
+    keepable: Vec<String>,
+    /// Devices left out before the capture, by name, with why.
+    left_out: Vec<(String, String)>,
+    /// Devices that only report readings, which no scene can set back.
+    readings_only: usize,
+}
+
+/// States a device reports only as a repeat of another it also reports; kept once, as the other.
+const REPEATED_STATES: &[&str] = &["helper.boolean@1"];
+
+/// Why a timer is left out of a scene.
+const LEFT_OUT_TIMER: &str = "a timer can't be put back where it was";
+
+/// Why a device is left out when a scene would name too many kinds of setting.
+const LEFT_OUT_TOO_MANY_KINDS: &str = "a scene can keep at most 8 kinds of setting";
+
+/// What a scene can keep of each device: the states it both reports and takes back, so the
+/// scene can send back exactly what it saw. A device whose state cannot be put back is left out
+/// and said so: a timer by name, readings (sensors, meters) as a count.
+fn scene_plan(rows: &[SceneRow]) -> ScenePlan {
+    let mut plan = ScenePlan::default();
+    let mut per_device: Vec<(&SceneRow, Vec<&str>)> = Vec::new();
+    for row in rows {
+        let kinds: Vec<&str> = row
+            .emitted
+            .iter()
+            .map(String::as_str)
+            .filter(|schema| row.accepted.iter().any(|a| a == schema))
+            .filter(|schema| !REPEATED_STATES.contains(schema))
+            .filter(|schema| *schema != "name@1")
+            .collect();
+        if kinds.is_empty() {
+            if row.emitted.iter().any(|s| s == "helper.timer@1") {
+                plan.left_out.push((row.device.name.clone(), LEFT_OUT_TIMER.to_owned()));
+            } else {
+                plan.readings_only += 1;
+            }
+            continue;
+        }
+        per_device.push((row, kinds));
+    }
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for schemas in accepted {
-        for schema in schemas {
-            *counts.entry(schema.as_str()).or_default() += 1;
+    for (_, kinds) in &per_device {
+        for kind in kinds {
+            *counts.entry(kind).or_default() += 1;
         }
     }
     let mut kinds: Vec<(&str, usize)> = counts.into_iter().collect();
     kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    kinds.into_iter().take(MAX_SCENE_KINDS).map(|(k, _)| k.to_owned()).collect()
+    plan.kinds = kinds.into_iter().take(MAX_SCENE_KINDS).map(|(k, _)| k.to_owned()).collect();
+    for (row, kinds) in per_device {
+        if kinds.iter().any(|kind| plan.kinds.iter().any(|k| k == kind)) {
+            plan.keepable.push(row.device.path.as_str().to_owned());
+        } else {
+            plan.left_out.push((row.device.name.clone(), LEFT_OUT_TOO_MANY_KINDS.to_owned()));
+        }
+    }
+    plan
+}
+
+/// What a saved scene left out, one line each: what was left out before the capture, what the
+/// hub left out (with its reason), devices that could be kept but have not reported a state,
+/// settings this access may not set, and how many devices only report readings.
+fn left_out_lines(plan: &ScenePlan, kept: &[&str], capture: &Value, devices: &[Device]) -> Vec<String> {
+    let name = |path: &str| {
+        devices
+            .iter()
+            .find(|d| d.path.as_str() == path)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_owned())
+    };
+    let mut lines: Vec<String> = plan
+        .left_out
+        .iter()
+        .map(|(device, why)| format!("{device}: {why}"))
+        .collect();
+    let hub_left_out: Vec<(String, String)> = capture
+        .get("left_out")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| {
+                    Some((
+                        item.get("path")?.as_str()?.to_owned(),
+                        item.get("reason")?.as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for (path, why) in &hub_left_out {
+        lines.push(format!("{}: {why}", name(path)));
+    }
+    for path in &plan.keepable {
+        if !kept.contains(&path.as_str()) && !hub_left_out.iter().any(|(p, _)| p == path) {
+            lines.push(format!("{}: it has not reported its state yet", name(path)));
+        }
+    }
+    let not_allowed = capture.get("not_allowed").and_then(Value::as_u64).unwrap_or(0);
+    if not_allowed > 0 {
+        let what = if not_allowed == 1 { "setting" } else { "settings" };
+        lines.push(format!("{not_allowed} {what} this access may not set"));
+    }
+    if plan.readings_only > 0 {
+        let verb = if plan.readings_only == 1 { "reports" } else { "report" };
+        lines.push(format!(
+            "{} that only {verb} readings",
+            text::count(plan.readings_only, "device", "devices")
+        ));
+    }
+    lines.into_iter().map(|line| sanitize_terminal(&line)).collect()
 }
 
 /// The most kinds of setting one scene capture may name.
@@ -1682,12 +1794,20 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
     check_scene_name(scenes, name, None)?;
     let devices = hub.devices().await?;
     let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?.paths;
-    let accepted: Vec<Vec<String>> = paths
+    let rows: Vec<SceneRow> = devices
         .iter()
-        .filter(|record| devices.iter().any(|d| d.id == record.thing_id.id))
-        .map(|record| record.schemas_accepted.iter().map(|s| s.as_str().to_owned()).collect())
+        .filter_map(|device| {
+            let record = paths.iter().find(|record| record.thing_id.id == device.id)?;
+            let names = |list: &[SchemaName]| list.iter().map(|s| s.as_str().to_owned()).collect();
+            Some(SceneRow {
+                device: device.clone(),
+                emitted: names(&record.schemas_emitted),
+                accepted: names(&record.schemas_accepted),
+            })
+        })
         .collect();
-    let kinds = settable_kinds(&accepted);
+    let plan = scene_plan(&rows);
+    let kinds = plan.kinds.clone();
     if kinds.is_empty() {
         return Err(Problem::failed(
             "nothing_to_save",
@@ -1704,22 +1824,43 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
         "Scenes",
     )
     .await?;
-    let entries = result.get("entries").and_then(Value::as_u64).unwrap_or(0);
     // The answer counts settings; the saved scene says which devices they belong to.
-    let devices = if entries == 0 {
-        0
-    } else {
-        let listed = manage(hub, SCENE_LIST, json!({}), "Scenes").await?;
-        listed
-            .get("scenes")
-            .and_then(Value::as_array)
-            .and_then(|all| all.iter().find(|s| s.get("id").and_then(Value::as_str) == Some(id.as_str())))
-            .map_or(0, scene_devices)
-    };
+    let saved: Vec<String> = result
+        .get("scene")
+        .and_then(|scene| scene.get("entries"))
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("target_path").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+        .unwrap_or_default();
+    let kept: Vec<&str> = saved.iter().map(String::as_str).collect();
+    let device_count = kept.len();
+    let left_out = left_out_lines(&plan, &kept, &result, &devices);
     if hub.json {
-        return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": name }, "devices": devices }));
+        return json_out(
+            out,
+            &json!({
+                "ok": true,
+                "scene": { "id": id, "name": name },
+                "devices": device_count,
+                "left_out": left_out,
+            }),
+        );
     }
-    print(out, &saved_line(name, devices))
+    let mut text = saved_line(name, device_count);
+    if !left_out.is_empty() {
+        text.push_str("Left out:\n");
+        for line in &left_out {
+            text.push_str(&format!("  {line}\n"));
+        }
+    }
+    print(out, &text)
 }
 
 #[cfg(test)]
@@ -1913,16 +2054,54 @@ mod tests {
     }
 
     #[test]
-    fn a_scene_keeps_what_devices_can_be_set_to() {
-        let accepted = vec![
-            vec!["switch@1".to_owned()],
-            vec!["switch@1".to_owned(), "brightness@1".to_owned()],
-            vec![],
+    fn a_scene_keeps_every_device_that_can_be_put_back_and_says_what_it_left_out() {
+        let row = |path: &str, name: &str, emitted: &[&str], accepted: &[&str]| SceneRow {
+            device: device_named(path, name),
+            emitted: emitted.iter().map(|s| (*s).to_owned()).collect(),
+            accepted: accepted.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let rows = vec![
+            row("/helpers/guest", "Guest mode", &["helper.boolean@1", "switch@1", "name@1"], &["switch@1", "helper.boolean@1", "switch.toggle.request@1"]),
+            row("/helpers/porch", "Porch light", &["helper.boolean@1", "switch@1"], &["switch@1", "helper.boolean@1"]),
+            row("/helpers/volume", "Volume", &["helper.number@1", "name@1"], &["helper.number.request@1", "helper.number@1"]),
+            row("/helpers/all", "All Switches", &["group.switch@1", "switch@1"], &["switch@1"]),
+            row("/home/den/lamp", "Lamp", &["switch@1", "brightness@1"], &["switch@1", "brightness@1"]),
+            row("/helpers/tea", "Tea timer", &["helper.timer@1", "timer.finished@1"], &["helper.timer.request@1"]),
+            row("/helpers/meter", "Meter", &["utility.meter@1"], &["utility.meter.request@1"]),
+            row("/home/hall/temp", "Hall", &["temperature@1"], &[]),
         ];
-        assert_eq!(settable_kinds(&accepted), vec!["switch@1", "brightness@1"]);
-        let many: Vec<Vec<String>> = (0..12).map(|i| vec![format!("kind{i:02}@1")]).collect();
-        assert_eq!(settable_kinds(&many).len(), MAX_SCENE_KINDS);
-        assert!(settable_kinds(&[]).is_empty());
+        let plan = scene_plan(&rows);
+        assert_eq!(plan.kinds, ["switch@1", "brightness@1", "helper.number@1"]);
+        assert_eq!(plan.keepable, ["/helpers/guest", "/helpers/porch", "/helpers/volume", "/helpers/all", "/home/den/lamp"]);
+        assert_eq!(plan.left_out, [("Tea timer".to_owned(), LEFT_OUT_TIMER.to_owned())]);
+        assert_eq!(plan.readings_only, 2);
+
+        let many: Vec<SceneRow> = (0..12)
+            .map(|i| row(&format!("/home/x/d{i}"), &format!("D{i}"), &[&format!("kind{i:02}@1")], &[&format!("kind{i:02}@1")]))
+            .collect();
+        let capped = scene_plan(&many);
+        assert_eq!(capped.kinds.len(), MAX_SCENE_KINDS);
+        assert_eq!(capped.left_out.len(), 12 - MAX_SCENE_KINDS);
+        assert!(scene_plan(&[]).kinds.is_empty());
+
+        // After the capture: what was kept, what the hub left out and what had no state yet.
+        let capture = json!({
+            "left_out": [{"path": "/helpers/all", "reason": "its devices are not all on or all off, so each of them is kept on its own instead"}],
+            "not_allowed": 1
+        });
+        let kept = ["/helpers/guest", "/helpers/volume", "/home/den/lamp"];
+        let devices: Vec<Device> = rows.iter().map(|r| r.device.clone()).collect();
+        let lines = left_out_lines(&plan, &kept, &capture, &devices);
+        assert_eq!(
+            lines,
+            [
+                "Tea timer: a timer can't be put back where it was",
+                "All Switches: its devices are not all on or all off, so each of them is kept on its own instead",
+                "Porch light: it has not reported its state yet",
+                "1 setting this access may not set",
+                "2 devices that only report readings",
+            ]
+        );
     }
 
     #[test]

@@ -1168,7 +1168,7 @@ impl McpServer {
                 json!({
                     "id": s.get("id"),
                     "name": display_name(s),
-                    "devices": s.get("entries").and_then(Value::as_array).map_or(0, Vec::len),
+                    "devices": scene_devices(s),
                 })
             })
             .collect();
@@ -1213,7 +1213,7 @@ impl McpServer {
             .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what)
             .await
         {
-            Ok(result) => JsonRpcResponse::ok(id, scene_result(&name, &result)),
+            Ok(result) => JsonRpcResponse::ok(id, scene_result(&name, scene_devices(scene), &result)),
             Err(result) => JsonRpcResponse::ok(id, result),
         }
     }
@@ -1668,8 +1668,25 @@ fn same_named<'a>(devices: &'a [Device], found: &'a Device, query: &str) -> Vec<
         .collect()
 }
 
-/// What activating scene `name` did, from the routines engine's counts.
-fn scene_result(name: &str, result: &Value) -> Value {
+/// How many devices a scene sets: its entries counted by device, so a device kept under
+/// several settings (a light's on and brightness, a switch that lives in the hub and its
+/// helper state) counts once.
+fn scene_devices(scene: &Value) -> usize {
+    scene
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("target_path").and_then(Value::as_str))
+                .collect::<HashSet<_>>()
+                .len()
+        })
+}
+
+/// What activating scene `name`, which sets `devices` devices, did, from the routines
+/// engine's counts (which count settings).
+fn scene_result(name: &str, devices: usize, result: &Value) -> Value {
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (requested, confirmed) = (count("requested"), count("confirmed"));
     let counts = json!({
@@ -1686,7 +1703,8 @@ fn scene_result(name: &str, result: &Value) -> Value {
             format!("Nothing was changed: none of the devices in {name} could be reached."),
         )
     } else if confirmed == requested {
-        ("ok", format!("Activated {name}."))
+        let set = if devices == 1 { "1 device".to_owned() } else { format!("{devices} devices") };
+        ("ok", format!("Activated {name}: {set} set."))
     } else if confirmed == 0 {
         (
             "nothing_changed",
@@ -1695,11 +1713,12 @@ fn scene_result(name: &str, result: &Value) -> Value {
     } else {
         (
             "partly_done",
-            format!("{name} was only partly activated: {confirmed} of {requested} devices confirmed."),
+            format!("{name} was only partly activated: {confirmed} of {requested} settings confirmed."),
         )
     };
     body["status"] = json!(status);
     body["message"] = json!(message);
+    body["devices"] = json!(devices);
     if let (Some(target), Some(source)) = (body.as_object_mut(), counts.as_object()) {
         target.extend(source.clone());
     }
@@ -1910,6 +1929,25 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_counts_each_device_once() {
+        // A switch that lives in the hub is kept as a switch and as a helper; a light as on
+        // and brightness. A person counts each device once.
+        let scene = json!({"id": "scene-1", "name": "Evening", "entries": [
+            {"target_path": "/helpers/porch", "schema": "switch@1"},
+            {"target_path": "/helpers/porch", "schema": "helper.boolean@1"},
+            {"target_path": "/home/den/lamp", "schema": "switch@1"},
+            {"target_path": "/home/den/lamp", "schema": "brightness@1"},
+        ]});
+        assert_eq!(scene_devices(&scene), 2);
+        let text = |value: Value| -> Value {
+            serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let body = text(scene_result("Evening", 2, &json!({"requested": 3, "confirmed": 3})));
+        assert_eq!(body["devices"], 2);
+        assert_eq!(body["message"], "Activated Evening: 2 devices set.");
+    }
+
+    #[test]
     fn a_scene_that_changed_nothing_is_not_reported_as_activated() {
         let text = |value: Value| -> (bool, Value) {
             (
@@ -1917,16 +1955,16 @@ mod tests {
                 serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap(),
             )
         };
-        let (failed, body) = text(scene_result("Porch scene", &json!({"requested": 0, "confirmed": 0})));
+        let (failed, body) = text(scene_result("Porch scene", 1, &json!({"requested": 0, "confirmed": 0})));
         assert!(failed);
         assert_eq!(body["status"], "nothing_changed");
         assert!(!body["message"].as_str().unwrap().contains("Activated"));
-        let (failed, body) = text(scene_result("Evening", &json!({"requested": 3, "confirmed": 1, "rejected": 2})));
+        let (failed, body) = text(scene_result("Evening", 3, &json!({"requested": 3, "confirmed": 1, "rejected": 2})));
         assert!(!failed);
         assert_eq!(body["status"], "partly_done");
-        let (failed, body) = text(scene_result("Evening", &json!({"requested": 3, "confirmed": 3})));
+        let (failed, body) = text(scene_result("Evening", 3, &json!({"requested": 3, "confirmed": 3})));
         assert!(!failed);
-        assert_eq!(body["message"], "Activated Evening.");
+        assert_eq!(body["message"], "Activated Evening: 3 devices set.");
     }
 
     #[test]
