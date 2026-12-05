@@ -462,3 +462,20 @@ async fn principle_5_poller_driven_by_clock_tick_emits_standard_inbound_events()
 
     supervisor.shutdown_all();
 }
+
+#[tokio::test]
+async fn ticks_asked_for_while_the_clock_is_not_running_are_bounded_and_the_rest_refused() {
+    let (_adapter, driver) =
+        build_clock_adapter(ClockConfig::new(vec![TickSchedule::manual("minute").unwrap()])).unwrap();
+    // Nothing reads the queue: each tick is queued on its first poll and then waits for an
+    // answer that never comes, so the zero timeout only stops the waiting.
+    for _ in 0..totem_adapter_clock::CLOCK_QUEUE_CAPACITY {
+        let waited = tokio::time::timeout(Duration::ZERO, driver.tick("minute")).await;
+        assert!(waited.is_err(), "a tick below the bound is queued");
+    }
+    let refused = tokio::time::timeout(Duration::ZERO, driver.tick("minute"))
+        .await
+        .expect("a tick past the bound is refused at once, not queued");
+    let err = refused.expect_err("a tick past the bound is refused");
+    assert!(err.to_string().contains("not sent"), "{err}");
+}
