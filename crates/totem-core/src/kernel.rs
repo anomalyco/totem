@@ -2708,6 +2708,16 @@ fn for_each_candidate<'a, E, I, F>(
         let (subscriber_kind, registered_class) = grants.principal_meta_of(route.subscriber);
         let effective_class =
             effective_subscriber_class(route.subscriber_class, registered_class);
+        // To its registered owner a Thing is never newly mounted (as in `decide_emit`): the
+        // owner hearing a request for its own Thing is the Thing being asked, which the
+        // requester's own grant decision has already allowed. Without this a request to a
+        // Critical Thing found no handler until the hub restarted. Its `Receive` grant must
+        // still match, and Deny grants still apply.
+        let thing_mounted_at = if explicit_owner == Some(route.subscriber) {
+            Some(DateTime::<Utc>::MIN_UTC)
+        } else {
+            inputs.thing_mounted_at
+        };
         if !decide_receive(
             grants,
             route.subscriber,
@@ -2715,7 +2725,7 @@ fn for_each_candidate<'a, E, I, F>(
             inputs.event,
             inputs.now,
             inputs.schema,
-            inputs.thing_mounted_at,
+            thing_mounted_at,
         ) {
             continue;
         }
