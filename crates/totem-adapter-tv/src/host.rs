@@ -35,6 +35,17 @@
 //! module adds both from the vault at the moment the socket is opened, and writes a newly issued
 //! webOS client key or Tizen token straight back into the vault.
 //!
+//! # An older answer never overwrites a newer one
+//!
+//! The poll loop runs in its own task while request handlers send commands, each exchange on its
+//! own connection, so answers can arrive in any order: a poll round that asked before a command
+//! can finish after the command was confirmed, and of two commands to one television the older
+//! one can be answered last. Each describes the television before the newer change. Every poll
+//! round and every command is stamped per television in the SDK's [`StateFence`] when it goes
+//! out, and the updates of an answer the fence calls stale are not folded in. A superseded
+//! command is still answered; only its updates are withheld, and the next poll reports the
+//! television again.
+//!
 //! # Taint
 //!
 //! Application names, input labels and device names are written by whoever controls the
@@ -58,6 +69,7 @@ use totem_adapter_sdk::app::{
 };
 use totem_adapter_sdk::error::{SdkError, SdkResult};
 use totem_adapter_sdk::http::EgressPolicy;
+use totem_adapter_sdk::{FenceStamp, StateFence};
 use totem_adapter_sdk::pure::{AlgebraError, PureReducer, SchemaTag, ThingDelta, ThingKey};
 use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, CoreError, Event, Origin, SafetyClass, Schema,
@@ -530,12 +542,20 @@ struct Shell {
     request_timeout: Duration,
     broadcast_host: String,
     broadcast_port: u16,
+    /// Orders poll rounds and commands per television so an older answer is never folded in over
+    /// a newer one; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl Shell {
     /// Locks the pure state.
     fn lock_state(&self) -> std::sync::MutexGuard<'_, TvCodecState> {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Locks the fence.
+    fn lock_fence(&self) -> std::sync::MutexGuard<'_, StateFence> {
+        self.fence.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     /// The endpoint of one television.
@@ -626,6 +646,7 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
         request_timeout: config.request_timeout,
         broadcast_host: config.broadcast_host.clone(),
         broadcast_port: config.broadcast_port,
+        fence: Mutex::new(StateFence::new()),
     });
 
     let mut builder: AdapterAppBuilder<Arc<Shell>> =
@@ -728,8 +749,9 @@ async fn handle_media_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Hand
         .ok_or_else(|| SdkError::handler("unknown_thing", "request path is not a television"))?
         .to_owned();
 
-    let updates = perform_all(&shell, &runtime, &id, &calls).await?;
-    if !updates.is_empty() {
+    let stamp = shell.lock_fence().command_started(&id);
+    let updates = settle(&shell, &id, stamp, perform_all(&shell, &runtime, &id, &calls).await)?;
+    if let Some(updates) = updates.filter(|updates| !updates.is_empty()) {
         fold_and_publish(&shell, &runtime, updates).await?;
     }
     Ok(HandlerResponse::json(json!({
@@ -757,19 +779,22 @@ async fn handle_tv_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Handler
         .ok_or_else(|| SdkError::handler("unknown_thing", "request path is not a television"))?
         .to_owned();
 
-    let mut updates = perform_all(&shell, &runtime, &id, &calls).await?;
+    let stamp = shell.lock_fence().command_started(&id);
+    let updates = settle(&shell, &id, stamp, perform_all(&shell, &runtime, &id, &calls).await)?;
 
     // The thing reflects what was asked for before the next poll confirms it. This is an
     // acknowledgement of the request, not a claim about the television's state; see
-    // `codec::optimistic_updates`.
-    {
-        let state = shell.lock_state();
-        if let Some(tv) = state.tvs.get(&id) {
-            updates.extend(codec::optimistic_updates(&id, tv, &intent));
+    // `codec::optimistic_updates`. A command a newer one superseded acknowledges nothing.
+    if let Some(mut updates) = updates {
+        {
+            let state = shell.lock_state();
+            if let Some(tv) = state.tvs.get(&id) {
+                updates.extend(codec::optimistic_updates(&id, tv, &intent));
+            }
         }
-    }
-    if !updates.is_empty() {
-        fold_and_publish(&shell, &runtime, updates).await?;
+        if !updates.is_empty() {
+            fold_and_publish(&shell, &runtime, updates).await?;
+        }
     }
 
     Ok(HandlerResponse::json(json!({
@@ -777,6 +802,25 @@ async fn handle_tv_request(req: RequestContext<Arc<Shell>>) -> SdkResult<Handler
         "tv": id,
         "calls": calls.len(),
     })))
+}
+
+/// Settles a command in the fence and says what of its answer may be folded in.
+///
+/// `Ok(None)` when a newer command to the same television went out meanwhile: its answer, not
+/// this one, describes the television now, so this one is answered but changes nothing.
+fn settle(
+    shell: &Shell,
+    id: &str,
+    stamp: FenceStamp,
+    outcome: SdkResult<Vec<TvUpdate>>,
+) -> SdkResult<Option<Vec<TvUpdate>>> {
+    let current = shell.lock_fence().command_settled(id, stamp);
+    let updates = outcome?;
+    if current {
+        Ok(Some(updates))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Performs a planned call list and returns the updates the replies mean.
@@ -1329,8 +1373,15 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
                 continue;
             }
         };
+        // Taken before the round asks anything: a command sent after this makes its answer stale.
+        let stamp = shell.lock_fence().read_started();
         match perform_all(shell, runtime, id, &calls).await {
-            Ok(mut produced) => updates.append(&mut produced),
+            Ok(mut produced) => {
+                // A stale answer is dropped whole; the next round reports the television again.
+                if shell.lock_fence().is_current(id, stamp) {
+                    updates.append(&mut produced);
+                }
+            }
             Err(err) => {
                 reason.get_or_insert_with(|| err.to_string());
                 ok = false;

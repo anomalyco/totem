@@ -40,7 +40,7 @@ use totem_adapter_sdk::totem_core::{Adapter, PrincipalId, SchemaName};
 use totem_adapter_tv::dialect::TvDialect;
 use totem_adapter_tv::host::{
     build_tv_adapter, media_player_schema_name, status_schema_name, tv_request_schema_name,
-    tv_schema_name, TvAdapter, TvConfig, TvEndpoint,
+    tv_schema_name, TvAdapter, TvConfig, TvEndpoint, MIN_POLL_INTERVAL,
 };
 use totem_adapter_tv::wol;
 use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
@@ -280,11 +280,11 @@ fn roku_endpoint(addr: SocketAddr) -> TvEndpoint {
 // Sony Bravia: plain HTTP, JSON-RPC replies, a pre-shared key header.
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Default)]
 struct FakeBravia {
     calls: Mutex<Vec<RecordedHttp>>,
     volume: Mutex<u8>,
     power: Mutex<bool>,
+    hold: Hold,
 }
 
 impl FakeBravia {
@@ -367,6 +367,16 @@ async fn bravia_rpc(
     if let Some(object) = reply.as_object_mut() {
         object.insert("id".to_owned(), json!(id));
     }
+    // The reply was worked out when the request arrived, so a held reply describes the television
+    // at that moment. The last call of a poll round and the volume command can be held.
+    let kind = match rpc_method.as_str() {
+        "getSystemInformation" => Some(HoldTarget::PollReply),
+        "setAudioVolume" => Some(HoldTarget::CommandReply),
+        _ => None,
+    };
+    if bravia.hold.gate(kind).await {
+        bravia.hold.written();
+    }
     (StatusCode::OK, reply.to_string())
 }
 
@@ -375,6 +385,7 @@ async fn start_fake_bravia() -> (Arc<FakeBravia>, SocketAddr) {
         calls: Mutex::new(Vec::new()),
         volume: Mutex::new(30),
         power: Mutex::new(true),
+        hold: Hold::new(),
     });
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -1162,4 +1173,208 @@ async fn an_ambiguous_or_unknown_tv_request_is_refused() {
     }
 
     assert_eq!(roku.calls().len(), before);
+}
+
+// ---------------------------------------------------------------------------------------------
+// An older answer never overwrites a newer one.
+// ---------------------------------------------------------------------------------------------
+
+/// Which reply the fake television holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the last call of the next poll round.
+    PollReply,
+    /// The reply to the next command.
+    CommandReply,
+}
+
+/// Where the fake television is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the television works out its reply when the held request arrives (so it describes
+/// the television at that moment), keeps it, and writes it when the test calls
+/// [`Hold::release`]. Ordering is decided by the television and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the television hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the television for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the television once a held reply is on its way.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake television never reached {stage:?}"))
+            .expect("the fake television is running");
+    }
+
+    /// Waits, bounded, until the television receives a request sent after the held reply was
+    /// written. The integration finishes a poll round, folding its replies, before it starts the
+    /// next one, so by then the held reply has been handled.
+    async fn handled(&self) {
+        let mut rx = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            rx.wait_for(|(seen, at_release)| seen > at_release),
+        )
+        .await
+        .expect("the integration sends another request after the held reply")
+        .expect("the fake television is running");
+    }
+}
+
+/// Every `tv@1` level still queued for the television, oldest first.
+async fn queued_levels(harness: &TestHarness) -> Vec<Value> {
+    let mut levels = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(TV_PATH, tv_schema_name().expect("schema"), Duration::ZERO)
+        .await
+    {
+        levels.push(fact.payload["level"].clone());
+    }
+    levels
+}
+
+/// A poll round asks the volume (30) before a command sets it to 50, and the round's last reply
+/// reaches the integration only after the command was confirmed. The round describes the
+/// television before the command; publishing it would show the volume bouncing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let (bravia, addr) = start_fake_bravia().await;
+    let (harness, _adapter) = start_adapter(
+        config(vec![bravia_endpoint(addr)]).with_poll_interval(MIN_POLL_INTERVAL),
+    )
+    .await;
+    let _ = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| payload.get("configured_name").is_some() && payload["level"] == 0.3,
+    )
+    .await;
+
+    bravia.hold.arm(HoldTarget::PollReply);
+    bravia.hold.reached(HoldStage::Holding).await;
+    expect_ok(
+        &harness,
+        tv_request_schema_name().expect("schema"),
+        json!({ "level": 0.5 }),
+    )
+    .await;
+    bravia.hold.release();
+    bravia.hold.reached(HoldStage::Released).await;
+    bravia.hold.handled().await;
+
+    let levels = queued_levels(&harness).await;
+    let confirmed = levels
+        .iter()
+        .position(|level| *level == json!(0.5))
+        .unwrap_or_else(|| panic!("the confirmation was published: {levels:?}"));
+    assert!(
+        levels[confirmed..].iter().all(|level| *level == json!(0.5)),
+        "after the confirmed 0.5 the level was published as {levels:?}"
+    );
+    assert_eq!(*bravia.volume.lock().expect("volume"), 50);
+}
+
+/// Two volume commands race: the television answers the newer one (60) first and the older one
+/// (20) last. The volume is 60; publishing the older answer last would show 20.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let (bravia, addr) = start_fake_bravia().await;
+    let (harness, _adapter) = start_adapter(config(vec![bravia_endpoint(addr)])).await;
+    let _ = await_fact_where(
+        &harness,
+        TV_PATH,
+        tv_schema_name().expect("schema"),
+        |payload| payload.get("configured_name").is_some() && payload["level"] == 0.3,
+    )
+    .await;
+
+    bravia.hold.arm(HoldTarget::CommandReply);
+    let older = harness.request(
+        TV_PATH,
+        tv_request_schema_name().expect("schema"),
+        json!({ "level": 0.2 }),
+    );
+    let newer_then_release = async {
+        bravia.hold.reached(HoldStage::Holding).await;
+        expect_ok(
+            &harness,
+            tv_request_schema_name().expect("schema"),
+            json!({ "level": 0.6 }),
+        )
+        .await;
+        bravia.hold.release();
+    };
+    let (older, ()) = tokio::join!(older, newer_then_release);
+    older.expect("the older command is answered");
+
+    let levels = queued_levels(&harness).await;
+    assert_eq!(
+        levels.last(),
+        Some(&json!(0.6)),
+        "the volume is 60, yet the levels published were {levels:?}"
+    );
+    assert_eq!(*bravia.volume.lock().expect("volume"), 60);
 }
