@@ -22,7 +22,7 @@ use crate::input_select::InputSelectConfig;
 use crate::timer::TimerConfig;
 use crate::utility_meter::UtilityMeterConfig;
 
-/// Maximum length of a helper display name.
+/// Maximum length of a helper display name, in characters.
 pub const MAX_NAME_LEN: usize = 128;
 
 /// Maximum length of any configured path.
@@ -407,17 +407,27 @@ pub fn parse_path(raw: &str) -> HelpersResult<Path> {
     })
 }
 
-/// Validates a helper display name: non-empty, printable, and within [`MAX_NAME_LEN`].
+/// Validates a helper display name: something visible, printable, and within
+/// [`MAX_NAME_LEN`] characters (a name in any language counts by its characters, not bytes).
 pub fn validate_name(name: &str) -> HelpersResult<()> {
-    if name.trim().is_empty() {
+    let invisible = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{00ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{206f}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}'
+            )
+    };
+    if name.chars().all(invisible) {
         return Err(HelpersError::InvalidName(
             "name must not be empty".to_owned(),
         ));
     }
-    if name.len() > MAX_NAME_LEN {
+    let length = name.chars().count();
+    if length > MAX_NAME_LEN {
         return Err(HelpersError::TooMany {
             what: "name length",
-            actual: name.len(),
+            actual: length,
             max: MAX_NAME_LEN,
         });
     }
@@ -607,6 +617,18 @@ mod tests {
         assert!(validate_name("").is_err());
         assert!(validate_name(" padded ").is_err());
         assert!(validate_name("ok name").is_ok());
+    }
+
+    #[test]
+    fn a_name_in_any_language_fits_by_its_characters_and_an_invisible_one_is_refused() {
+        // Forty emoji are 160 bytes, but forty characters: well within the limit.
+        assert!(validate_name(&"💡".repeat(40)).is_ok());
+        assert!(validate_name("Bob's lamp").is_ok());
+        assert!(validate_name("غرفة النوم").is_ok());
+        assert!(validate_name(&"é".repeat(MAX_NAME_LEN)).is_ok());
+        assert!(validate_name(&"é".repeat(MAX_NAME_LEN + 1)).is_err());
+        assert!(validate_name("\u{200b}").is_err());
+        assert!(validate_name("\u{200b}\u{feff}").is_err());
     }
 
     #[test]
