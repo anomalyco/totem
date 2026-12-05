@@ -24,6 +24,8 @@ pub mod routine_choices;
 pub mod routine_edit;
 #[cfg(test)]
 mod routine_flow_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod sequence_tests;
 pub use totem_routines::model as routine_model;
 pub mod routine_snaps;
 pub use totem_routines::wire as routine_wire;

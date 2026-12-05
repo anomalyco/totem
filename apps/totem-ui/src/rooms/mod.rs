@@ -568,6 +568,17 @@ fn send(state: &mut State, op: RoomOp, method: AdminMethod, path: String, body: 
         let result = demo_hub::answer(state, &op, body.as_ref());
         return update(state, RoomsMsg::Answer { op, result });
     }
+    if state.showing_stale_state() {
+        // Nothing is sent to a hub that can't be reached: the change is turned down at once,
+        // in the words every other control uses, so no row waits on an answer that can't come.
+        let sentence = crate::devices::command::failure_sentence(
+            "hub_offline",
+            "",
+            &crate::devices::command::DeviceAction::TurnOn,
+        );
+        let result = Err(AdminFailure::unreachable(sentence));
+        return update(state, RoomsMsg::Answer { op, result });
+    }
     vec![call(op, method, path, body)]
 }
 
