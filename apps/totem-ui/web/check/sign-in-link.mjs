@@ -5,7 +5,7 @@
 // `watchAddressBar` goes before the first load (it records the address at every element the
 // page adds); `signInWithHeldApp` opens the link with the app's wasm held back, checks the
 // address bar, the history entry and every recorded address after the first script, then lets
-// the wasm load.
+// the wasm load. Once the app is up it has taken the token: the key it waited under is gone.
 
 export async function watchAddressBar(session) {
   await session.send('Page.addScriptToEvaluateOnNewDocument', {
@@ -47,12 +47,13 @@ export async function signInWithHeldApp({ p, session, url, token, expect, whileH
   for (const a of addresses.slice(first + 1)) {
     expect(!shows(a.href), `after the first script, at ${a.tag}, the address bar showed the token`);
   }
-  // The token waits for the app in memory only.
-  expect(await p.eval('typeof window.totemSignInLink === "string"'), 'the token was not kept for the app');
-  expect(!(await p.eval('JSON.stringify(localStorage)')).includes(token), 'the token was saved before the app loaded');
+  // The token waits for the app where the app keeps its connection, under a key of its own.
+  const kept = await p.eval("localStorage.getItem('totem.signInLink')");
+  expect(kept === `#token=${encodeURIComponent(token)}`, `the token was not kept for the app: ${kept}`);
   await whileHeld();
   holding = false;
   for (const requestId of held.splice(0)) await session.send('Fetch.continueRequest', { requestId });
   await session.send('Fetch.disable');
+  await p.until("localStorage.getItem('totem.signInLink') === null", 'the app to take the token', 30000);
   console.log(`    the address bar was ${href} while the app loaded (${addresses.length - first - 1} reads after the first script)`);
 }

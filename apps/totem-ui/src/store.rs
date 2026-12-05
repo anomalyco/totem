@@ -296,14 +296,22 @@ mod web {
     }
 
     /// Where the page's first script keeps a sign-in link's `#token=` once it has taken it out
-    /// of the address bar (web/index.html), until the app takes it.
-    const SIGN_IN_LINK: &str = "totemSignInLink";
+    /// of the address bar (web/index.html), until the app takes it: this key in local storage,
+    /// or this property of the window when the page has no storage.
+    const SIGN_IN_LINK_KEY: &str = "totem.signInLink";
+    const SIGN_IN_LINK_PROPERTY: &str = "totemSignInLink";
 
     /// Reads `#token=` once: from where the page's first script put it, or (a page without
     /// that script) from the address bar, removing it from there and from the history entry.
     pub fn take_fragment_token() -> Option<String> {
         let window = web_sys::window()?;
-        let key = wasm_bindgen::JsValue::from_str(SIGN_IN_LINK);
+        if let Some(storage) = storage()
+            && let Ok(Some(link)) = storage.get_item(SIGN_IN_LINK_KEY)
+        {
+            let _ = storage.remove_item(SIGN_IN_LINK_KEY);
+            return token_from_fragment(&link);
+        }
+        let key = wasm_bindgen::JsValue::from_str(SIGN_IN_LINK_PROPERTY);
         if let Some(link) = js_sys::Reflect::get(&window, &key).ok().and_then(|v| v.as_string()) {
             let _ = js_sys::Reflect::delete_property(&window, &key);
             return token_from_fragment(&link);
