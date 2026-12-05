@@ -3698,6 +3698,9 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
     {
         crate::rooms::apply_layout(state, &event.payload);
     }
+    if matches!(event.kind, EventKind::Fact) && event.schema.split('@').next() == Some("name") {
+        crate::rooms::apply_name_fact(state, &event.path, &event.payload);
+    }
 
     let mut effects = Vec::new();
     let mut skip_timeline_dup = false;

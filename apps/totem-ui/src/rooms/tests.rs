@@ -634,3 +634,33 @@ fn another_hub_starts_from_nothing() {
     let _ = app_update(&mut s, Msg::SnapshotLoaded(Box::new(snapshot)));
     assert!(s.rooms.picker.is_none() && s.rooms.layout.devices.is_empty(), "nothing of the first hub is kept");
 }
+
+/// A fact for `path` with this schema and payload, as the event stream delivers it.
+fn fact_event(path: &str, schema: &str, payload: Value) -> Msg {
+    let Msg::EventReceived(mut event) = layout_event(payload) else { unreachable!() };
+    event.path = path.to_owned();
+    event.schema = schema.to_owned();
+    event.thing_id = ThingId { id: format!("thing-{path}"), generation: 1 };
+    Msg::EventReceived(event)
+}
+
+#[test]
+fn a_name_that_arrives_after_the_devices_were_read_is_the_one_shown() {
+    // A switch just added: the app read the hub's devices on its first fact, before the hub
+    // had its name, so the hub answered with a name made from the path. The name the person
+    // typed arrives a moment later as the device's `name@1` fact.
+    let mut s = loaded();
+    assert_eq!(s.device_name("/helpers/guest-mode"), "Guest Mode");
+    let _ = app_update(&mut s, fact_event("/helpers/guest-mode", "name@1", json!({"name":"Guest mode"})));
+    assert_eq!(s.device_name("/helpers/guest-mode"), "Guest mode");
+    assert_eq!(s.own_device_name("/helpers/guest-mode"), "Guest mode");
+    // Exactly as typed, in any language; a name the person gave in the app still wins.
+    let _ = app_update(&mut s, fact_event("/shelly/porch-plug", "name@1", json!({"name":"  غرفة d’Été 🌞 "})));
+    assert_eq!(s.device_name("/shelly/porch-plug"), "غرفة d’Été 🌞");
+    s.rooms.layout.home.device_names.insert("/shelly/porch-plug".to_owned(), "Porch".to_owned());
+    let _ = app_update(&mut s, fact_event("/shelly/porch-plug", "name@1", json!({"name":"Plug"})));
+    assert_eq!((s.device_name("/shelly/porch-plug").as_str(), s.own_device_name("/shelly/porch-plug").as_str()), ("Porch", "Plug"));
+    // An empty name changes nothing.
+    let _ = app_update(&mut s, fact_event("/helpers/guest-mode", "name@1", json!({"name":"  "})));
+    assert_eq!(s.device_name("/helpers/guest-mode"), "Guest mode");
+}

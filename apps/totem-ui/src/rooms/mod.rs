@@ -284,6 +284,21 @@ pub fn on_unknown_path(state: &mut State, path: &str) -> Vec<Effect> {
     ]
 }
 
+/// A device's `name@1` fact: the name it was given where it was set up (Helpers' switches),
+/// exactly as typed. The hub only lists a device under that name once the fact is in, so a
+/// device read on its first fact can arrive with a name made from its path; this replaces it.
+pub fn apply_name_fact(state: &mut State, path: &str, payload: &Value) {
+    let Some(name) = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    else {
+        return;
+    };
+    state.rooms.layout.devices.entry(path.to_owned()).or_default().own_name = name.to_owned();
+}
+
 /// Applies the hub's retained `home.layout@1` fact.
 pub fn apply_layout(state: &mut State, payload: &Value) {
     if let Some(fact) = wire::layout_from(payload) {
