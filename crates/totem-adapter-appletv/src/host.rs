@@ -27,6 +27,16 @@
 //! itself: the handle is declared in the manifest as an opaque secret, and the host injects the
 //! bytes. An unpaired device is never sent a control frame.
 //!
+//! # An older answer never overwrites a newer one
+//!
+//! The poll loop runs in its own task while request handlers send commands, each exchange on its
+//! own connection, so answers can arrive in any order: a poll that asked before a command can be
+//! answered after the command was confirmed, and of two commands to one device the older one can
+//! be answered last. Each describes the device before the newer change. Every poll and every
+//! command is stamped per device in the SDK's [`StateFence`] when it goes out, and what an answer
+//! the fence calls stale says is not folded in. A superseded command is still answered; only its
+//! reply is withheld, and the next poll reports the device again.
+//!
 //! # Taint
 //!
 //! Titles, artists, app names and device names are written by whoever controls the device. Every
@@ -56,6 +66,7 @@ use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, CoreError, Event, Origin, SafetyClass, Schema,
     SchemaName, SchemaPattern,
 };
+use totem_adapter_sdk::StateFence;
 
 use crate::airplay::{self, AirPlayRequest};
 use crate::codec::{
@@ -445,12 +456,20 @@ struct Shell {
     poll_interval: Duration,
     request_timeout: Duration,
     companion_read_window: Duration,
+    /// Orders polls and commands per device so an older answer is never folded in over a newer
+    /// one; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl Shell {
     /// Locks the pure state.
     fn lock_state(&self) -> std::sync::MutexGuard<'_, AppleTvState> {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Locks the fence.
+    fn lock_fence(&self) -> std::sync::MutexGuard<'_, StateFence> {
+        self.fence.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     /// The endpoint of one device.
@@ -564,6 +583,7 @@ pub fn build_appletv_adapter(config: AppleTvConfig) -> SdkResult<AppleTvAdapter>
         poll_interval: config.poll_interval,
         request_timeout: config.request_timeout,
         companion_read_window: config.companion_read_window,
+        fence: Mutex::new(StateFence::new()),
     });
 
     let mut builder: AdapterAppBuilder<Arc<Shell>> =
@@ -723,11 +743,21 @@ async fn perform_all(
 ) -> SdkResult<usize> {
     let mut inputs: Vec<AppleTvInput> = Vec::new();
     let mut performed = 0usize;
+    let stamp = shell.lock_fence().command_started(device);
     for call in calls {
-        inputs.append(&mut perform(shell, device, call).await?);
+        match perform(shell, device, call).await {
+            Ok(mut produced) => inputs.append(&mut produced),
+            Err(err) => {
+                let _ = shell.lock_fence().command_settled(device, stamp);
+                return Err(err);
+            }
+        }
         performed += 1;
     }
-    if !inputs.is_empty() {
+    // False when a newer command to this device went out meanwhile: its reply, not this one,
+    // describes the device now, so this one is answered but changes nothing.
+    let current = shell.lock_fence().command_settled(device, stamp);
+    if current && !inputs.is_empty() {
         fold_and_publish(shell, runtime, inputs).await?;
     }
     Ok(performed)
@@ -909,15 +939,22 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
             }
         };
 
+        // Taken before the poll asks anything: a command sent after this makes its answer stale.
+        let stamp = shell.lock_fence().read_started();
+        let mut answers: Vec<AppleTvInput> = Vec::new();
         for call in &calls {
             match perform(shell, id, call).await {
-                Ok(mut produced) => inputs.append(&mut produced),
+                Ok(mut produced) => answers.append(&mut produced),
                 Err(err) => {
                     reason.get_or_insert_with(|| err.to_string());
                     ok = false;
                     failed = Some(id.clone());
                 }
             }
+        }
+        // A stale answer is dropped whole; the next poll reports the device again.
+        if shell.lock_fence().is_current(id, stamp) {
+            inputs.append(&mut answers);
         }
     }
 
@@ -930,7 +967,11 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
     if ok {
         runtime.connected();
     } else {
-        runtime.not_connected(reason.as_deref().unwrap_or("the device did not answer as expected"));
+        runtime.not_connected(
+            reason
+                .as_deref()
+                .unwrap_or("the device did not answer as expected"),
+        );
     }
 
     fold_and_publish(shell, runtime, inputs).await.is_ok() && ok
