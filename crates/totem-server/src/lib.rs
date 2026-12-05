@@ -1248,6 +1248,8 @@ async fn handle_list_approvals(
         index.prune_expired(now);
         index.tracked()
     };
+    // A device is named in an approval as everywhere else: by the name the person gave it.
+    let layout = rooms::current_layout(&state).await;
     let mut approvals = Vec::new();
     for mut entry in tracked {
         // The bus's pending table is the truth; the index only names candidates.
@@ -1260,7 +1262,14 @@ async fn handle_list_approvals(
                     entry.ask = live;
                     let in_flight = state.approvals.in_flight();
                     let payload = approvals::verified_payload(&entry.ask, &in_flight);
-                    approvals.push(approvals::to_pending_approval(&entry, payload));
+                    let mut pending = approvals::to_pending_approval(&entry, payload);
+                    pending.device_name = totem_routines::rooms::device_name(
+                        pending.device_path.as_str(),
+                        &pending.device_name,
+                        &layout,
+                    )
+                    .to_owned();
+                    approvals.push(pending);
                 }
             }
             None => state.approvals.index().forget(entry.ask.approval_id),
