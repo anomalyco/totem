@@ -483,6 +483,45 @@ async fn switch_group_aggregates_and_fans_out() {
     }
 }
 
+/// A group that can be switched says whether it is on the way a switch does, so it can be
+/// toggled, be a routine's trigger or condition, and be kept in a scene. Until a member has
+/// reported, it says nothing rather than "off".
+#[tokio::test]
+async fn a_switchable_group_reports_whether_it_is_on_like_a_switch() {
+    const SWITCH_GROUP: &str = "/helpers/outside_switches";
+    let group = GroupConfig::new(
+        SWITCH_GROUP,
+        "Outside Switches",
+        GroupKind::Switch,
+        vec![GroupMember::switch(LAMP_A), GroupMember::switch(LAMP_B)],
+    );
+    let fixture = fixture(group, &[LAMP_A, LAMP_B]).await;
+    common::expect_fact(&fixture.harness, SWITCH_GROUP, group_switch()).await;
+    assert_eq!(
+        common::retained_payload(&fixture.harness, SWITCH_GROUP, &switch()),
+        None,
+        "a group whose members have not reported is not off"
+    );
+
+    fixture.member_fact(LAMP_A, switch(), json!({ "on": true }));
+    let on = common::expect_fact_where(&fixture.harness, SWITCH_GROUP, switch(), |payload| {
+        payload["on"] == json!(true)
+    })
+    .await;
+    assert_eq!(on, json!({ "on": true }));
+
+    fixture.member_fact(LAMP_A, switch(), json!({ "on": false }));
+    fixture.member_fact(LAMP_B, switch(), json!({ "on": false }));
+    common::expect_fact_where(&fixture.harness, SWITCH_GROUP, switch(), |payload| {
+        payload["on"] == json!(false)
+    })
+    .await;
+
+    let lights = light_group_fixture().await;
+    lights.member_fact(LAMP_B, switch(), json!({ "on": true }));
+    common::expect_fact_where(&lights.harness, GROUP, switch(), |payload| payload["on"] == json!(true)).await;
+}
+
 #[tokio::test]
 async fn binary_sensor_group_is_read_only() {
     const SENSOR_GROUP: &str = "/helpers/downstairs_motion";
