@@ -419,7 +419,7 @@ fn plan_setting(
             if let Some(schema) = a.pick("blind") {
                 return Ok(planned(
                     schema,
-                    json!({ "target_position": value.round() as u8 }),
+                    json!({ "target_position": (value.round() / 100.0).clamp(0.0, 1.0) }),
                 ));
             }
             let Some(schema) = a.pick_any(COVER_FAMILIES) else {
@@ -529,7 +529,7 @@ mod tests {
 
         let blinds = device("Bedroom", "Blinds", DeviceKind::Cover);
         let half = plan(&blinds, &accepts(&["blind@1", "cover@1"]), Action::Set(Setting::Position, 50.0)).unwrap();
-        assert_eq!(half.payload, json!({"target_position": 50}));
+        assert_eq!(half.payload, json!({"target_position": 0.5}));
         let door = device("Garage", "Garage Door", DeviceKind::GarageDoor);
         let open = plan(&door, &accepts(&["cover.request@1"]), Action::Open).unwrap();
         assert_eq!(open.done, "Garage Door is open");

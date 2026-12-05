@@ -58,13 +58,12 @@
 //!
 //! # Privacy: `detection@1` and `doorbell.ring@1`
 //!
-//! Invariant 11 names camera events `private`, but `totem-core`'s `Schema` has no `private`
-//! flag, so these two schemas are **private-class by convention** and MUST NOT be granted to
-//! Agent-class (LLM) principals. The one hard enforcement available today is `ephemeral`,
-//! which the core does enforce (no `Storage`, no `Agent` subscriber, whatever the grants):
-//! [`camera_schemas_with_privacy`] and
-//! [`CameraAdapterConfig::with_ephemeral_analytics`] register them `ephemeral` on request, at
-//! the cost of making them live-only. See [`schemas`] for the full statement.
+//! Whether these two are kept in history is one rule for the whole hub
+//! ([`totem_adapter_sdk::schemas::CameraEventHistory`]), because Cameras, Frigate, Nest and
+//! UniFi Protect all report them under one definition. The default is live only: both are
+//! registered `ephemeral`, which the core enforces (no `Storage`, no `Agent` subscriber,
+//! whatever the grants). [`camera_schemas_with_history`] and
+//! [`CameraAdapterConfig::with_event_history`] take the hub's rule. See [`schemas`].
 //!
 //! # Everything is bounded
 //!
@@ -117,7 +116,7 @@ pub use onvif::{normalize_codec, OnvifBackend, OnvifConfig};
 pub use unavailable::UnavailableCameraBackend;
 pub use schemas::{
     availability, availability_schema, camera_info, camera_info_schema, camera_schemas,
-    camera_schemas_with_privacy, camera_stream_offer, camera_stream_offer_schema,
+    camera_schemas_with_history, camera_stream_offer, camera_stream_offer_schema,
     camera_stream_request, camera_stream_request_schema, detection, detection_schema,
     doorbell_ring, doorbell_ring_schema, motion, motion_schema, ptz_request, ptz_request_schema,
     ptz_response, ptz_response_schema, Availability, BoundingBox, CameraInfo, Detection,

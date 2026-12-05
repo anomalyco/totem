@@ -4122,6 +4122,19 @@ pub struct DaemonSection {
     /// Folder holding the web app's built files (`index.html` and its assets). When unset
     /// the hub looks next to its own binary, then in `/usr/share/totem/ui`.
     pub ui_dir: Option<PathBuf>,
+    /// Whether camera detections and doorbell rings are kept in history. One rule for the
+    /// whole hub, applied by every integration that reports them (Cameras, Frigate, Nest,
+    /// UniFi Protect, HomeKit doorbells). Off by default: they reach routines, the app and
+    /// Apple Home as they happen, and are never stored or given to an assistant.
+    pub keep_camera_events: bool,
+}
+
+impl DaemonSection {
+    /// The hub's one rule for keeping camera detections and doorbell rings in history.
+    #[must_use]
+    pub fn camera_event_history(&self) -> totem_adapter_sdk::schemas::CameraEventHistory {
+        totem_adapter_sdk::schemas::CameraEventHistory::from_keep(self.keep_camera_events)
+    }
 }
 
 impl Default for DaemonSection {
@@ -4137,6 +4150,7 @@ impl Default for DaemonSection {
             log_format: LogFormat::Human,
             safety_profile: SafetyProfile::Standard,
             ui_dir: None,
+            keep_camera_events: false,
         }
     }
 }
@@ -4154,6 +4168,7 @@ impl fmt::Debug for DaemonSection {
             .field("log_format", &self.log_format)
             .field("safety_profile", &self.safety_profile)
             .field("ui_dir", &self.ui_dir)
+            .field("keep_camera_events", &self.keep_camera_events)
             .finish()
     }
 }
@@ -6357,7 +6372,9 @@ pub struct UnifiSection {
     pub tls_server_name: Option<String>,
     /// Whether cleartext is permitted, which is only ever accepted for a loopback console.
     pub allow_cleartext_loopback: bool,
-    /// Whether `detection@1` and `doorbell.ring@1` are registered `ephemeral`.
+    /// No longer read: whether camera detections and doorbell rings are kept in history is
+    /// one rule for the hub, `[daemon] keep_camera_events`. Still accepted so an older file
+    /// loads.
     pub ephemeral_analytics: bool,
     /// Opt-in client action frames sent after the updates socket opens.
     pub subscribe_items: Vec<String>,
@@ -6641,7 +6658,9 @@ pub struct CameraDevice {
     pub max_offers_per_principal: usize,
     /// Strictly local CIDRs the camera and its bridge may be reached on.
     pub allowed_cidrs: Vec<String>,
-    /// Register `detection@1` and `doorbell.ring@1` as `ephemeral` (live-only).
+    /// No longer read: whether camera detections and doorbell rings are kept in history is
+    /// one rule for the hub, `[daemon] keep_camera_events`. Still accepted so an older file
+    /// loads.
     pub ephemeral_analytics: bool,
 }
 
@@ -7044,7 +7063,9 @@ pub struct FrigateSource {
     pub request_timeout_secs: u64,
     /// Cap on one response body, in bytes.
     pub max_response_bytes: usize,
-    /// Whether `detection@1` and `doorbell.ring@1` are registered `ephemeral`.
+    /// No longer read: whether camera detections and doorbell rings are kept in history is
+    /// one rule for the hub, `[daemon] keep_camera_events`. Still accepted so an older file
+    /// loads.
     pub ephemeral_analytics: bool,
     /// Strictly local CIDRs the source may be reached on.
     pub allowed_cidrs: Vec<String>,

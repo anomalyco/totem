@@ -1177,13 +1177,15 @@ fn build_full_demo_adapter(state: Arc<Mutex<FullDemoState>>) -> SdkResult<Adapte
     let blind_handler = move |request: RequestContext, payload: Value| {
         let state = Arc::clone(&blind_state);
         async move {
+            // The shared `blind@1` counts 0.0 fully closed to 1.0 fully open.
             let target = payload
                 .get("target_position")
-                .and_then(Value::as_u64)
+                .and_then(Value::as_f64)
+                .filter(|target| (0.0..=1.0).contains(target))
                 .ok_or_else(|| {
-                    SdkError::handler("invalid_payload", "missing integer 'target_position'")
+                    SdkError::handler("invalid_payload", "missing 'target_position' fraction")
                 })?;
-            state.lock().blind_target = Some(target);
+            state.lock().blind_target = Some((target * 100.0).round() as u64);
             let fact = json!({
                 "position": target,
                 "target_position": target,
@@ -2067,8 +2069,8 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
     // Position, target position and travel state are always present; tilt and
     // obstruction are optional HAP characteristics, so they only appear when the
     // accessory advertises them.
-    assert_eq!(blind_fact.payload["position"], json!(0));
-    assert_eq!(blind_fact.payload["target_position"], json!(0));
+    assert_eq!(blind_fact.payload["position"], json!(0.0));
+    assert_eq!(blind_fact.payload["target_position"], json!(0.0));
     assert_eq!(blind_fact.payload["state"], json!("stopped"));
     for optional in [
         "obstructed",
@@ -2084,9 +2086,9 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
             );
         }
     }
-    // A level tilt (0 arcdegrees) normalizes to the 50% midpoint.
+    // A level tilt (0 arcdegrees) normalizes to the 0.5 midpoint.
     if blind_fact.payload.get("tilt").is_some() {
-        assert_eq!(blind_fact.payload["tilt"], json!(50.0));
+        assert_eq!(blind_fact.payload["tilt"], json!(0.5));
     }
     if blind_fact.payload.get("obstructed").is_some() {
         assert_eq!(blind_fact.payload["obstructed"], json!(false));
@@ -2206,7 +2208,7 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
         .write_plan(
             &Path::new("/homekit/blind").expect("static path"),
             &blind(),
-            &json!({ "position": 75 }),
+            &json!({ "position": 0.75 }),
         )
         .expect("blind@1 write plan");
     let items = plan.body["characteristics"]
@@ -2302,7 +2304,7 @@ async fn control_round_trips_reach_the_accessory_and_change_bridge_state() {
         controller_harness.request(
             "/homekit/lamp",
             color(),
-            json!({ "hue": 120.0, "saturation": 80.0 }),
+            json!({ "hue": 120.0, "saturation": 0.8 }),
         ),
     )
     .await
@@ -2311,10 +2313,11 @@ async fn control_round_trips_reach_the_accessory_and_change_bridge_state() {
     assert!(matches!(color_response.kind, EventKind::Response { .. }));
     assert_eq!(
         color_response.payload,
-        json!({ "hue": 120.0, "saturation": 80.0 })
+        json!({ "hue": 120.0, "saturation": 0.8 })
     );
     assert_eq!(demo_state.lock().hue, 120.0);
-    assert_eq!(demo_state.lock().saturation, 80.0);
+    // The accessory sits behind the Apple Home bridge, which speaks the same `color@1`.
+    assert_eq!(demo_state.lock().saturation, 0.8);
 
     // --- Colour temperature: kelvin -> mireds, clamped into HAP 140..=500 ---
     let kelvin_response = tokio::time::timeout(
@@ -2359,12 +2362,12 @@ async fn control_round_trips_reach_the_accessory_and_change_bridge_state() {
     // --- Window covering: the write must land on TargetPosition (7C), never 6B ---
     let blind_response = tokio::time::timeout(
         CONTROL_TIMEOUT,
-        controller_harness.request("/homekit/blind", blind(), json!({ "position": 75 })),
+        controller_harness.request("/homekit/blind", blind(), json!({ "position": 0.75 })),
     )
     .await
     .expect("blind request must be bounded")
     .expect("blind request");
-    assert_eq!(blind_response.payload, json!({ "position": 75 }));
+    assert_eq!(blind_response.payload, json!({ "position": 0.75 }));
     assert_eq!(demo_state.lock().blind_target, Some(75));
     assert_eq!(
         demo_state.lock().odd_writes,

@@ -25,6 +25,7 @@
 //! [`crate::transport`] from the resolved secret and dropped. No error, log line or fact
 //! carries the secret, a response body or a network address.
 
+use totem_adapter_sdk::schemas::CameraEventHistory;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,7 +40,7 @@ use crate::pure_codec::{
     RequestPurpose, UnifiAuthKind, UnifiEffect, UnifiFact, UnifiInput, UnifiPolicy, UnifiReducer,
     MAX_SECRET_HANDLE_LEN,
 };
-use crate::schemas::{schema_name, unifi_schema_names, unifi_schemas_with_privacy};
+use crate::schemas::{schema_name, unifi_schema_names, unifi_schemas_with_history};
 use crate::transport::{
     HttpsUnifiTransport, UnifiCredential, UnifiTransport, UnifiTransportConfig, UnifiUpdateStream,
 };
@@ -144,8 +145,9 @@ pub struct UnifiAdapterConfig {
     pub tls_server_name: Option<String>,
     /// Whether cleartext is permitted, which is only ever allowed to loopback.
     pub allow_cleartext_loopback: bool,
-    /// Whether `detection@1` and `doorbell.ring@1` are registered `ephemeral`.
-    pub ephemeral_analytics: bool,
+    /// Whether `detection@1` and `doorbell.ring@1` are kept in history: the hub's one rule,
+    /// the same for every integration that reports them. Live only by default.
+    pub event_history: CameraEventHistory,
     /// Opt-in client action frames sent after the updates socket opens.
     pub subscribe_items: Vec<String>,
 }
@@ -180,7 +182,7 @@ impl Default for UnifiAdapterConfig {
             pinned_ca_pem: None,
             tls_server_name: None,
             allow_cleartext_loopback: false,
-            ephemeral_analytics: false,
+            event_history: CameraEventHistory::default(),
             subscribe_items: Vec::new(),
         }
     }
@@ -302,9 +304,9 @@ impl UnifiAdapterConfig {
         self
     }
 
-    /// Registers `detection@1` and `doorbell.ring@1` as `ephemeral`.
-    pub fn with_ephemeral_analytics(mut self, ephemeral: bool) -> Self {
-        self.ephemeral_analytics = ephemeral;
+    /// Follows the hub's rule for whether detections and doorbell rings are kept in history.
+    pub fn with_event_history(mut self, history: CameraEventHistory) -> Self {
+        self.event_history = history;
         self
     }
 
@@ -774,7 +776,7 @@ impl UnifiAdapter {
 
         let mut builder = AdapterApp::builder(config.adapter_name.clone(), &prefix)?
             .egress_local_only(config.allowed_cidrs.clone())
-            .register_schemas(unifi_schemas_with_privacy(config.ephemeral_analytics))
+            .register_schemas(unifi_schemas_with_history(config.event_history))
             .emit_schemas(unifi_schema_names())
             .allow_mount(&mount_glob)?;
         builder = if credential.is_direct() {

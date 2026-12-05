@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use crate::devices::model::{RangeKeys, ThermoMode, normalize_fraction};
+use crate::devices::model::{RangeKeys, ThermoMode};
 
 /// The three arm modes a homeowner picks between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,10 +185,6 @@ impl DeviceAction {
 pub struct Target<'a> {
     pub accepted: &'a [String],
     pub own: BTreeMap<&'a str, &'a Value>,
-    /// `color@1` saturation maximum from the hub's schema descriptor (`1` or `100`).
-    pub saturation_max: Option<f64>,
-    /// `media_player@1` volume maximum from the hub's schema descriptor (`1` or `100`).
-    pub volume_max: Option<f64>,
 }
 
 impl Target<'_> {
@@ -211,27 +207,6 @@ impl Target<'_> {
 
     fn get(&self, schema: &str) -> Option<&Value> {
         self.own.get(schema).copied()
-    }
-
-    /// Whether this device's `color@1` saturation is a percentage.
-    fn saturation_is_percent(&self) -> bool {
-        if let Some(max) = self.saturation_max {
-            return max > 1.0;
-        }
-        self.get("color@1")
-            .and_then(|c| c.get("saturation"))
-            .and_then(Value::as_f64)
-            .is_some_and(|s| s > 1.0)
-    }
-
-    fn volume_is_percent(&self) -> bool {
-        if let Some(max) = self.volume_max {
-            return max > 1.0;
-        }
-        self.get("media_player@1")
-            .and_then(|c| c.get("volume"))
-            .and_then(Value::as_f64)
-            .is_some_and(|s| s > 1.0)
     }
 
     fn range_keys(&self) -> RangeKeys {
@@ -277,17 +252,10 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
         DeviceAction::SetColorTemp(k) => req(t.pick("color_temp")?, json!({ "kelvin": k })),
         DeviceAction::SetColor { hue, saturation } => {
             let schema = t.pick("color")?;
+            // `color@1` is one scale for every integration: hue in degrees, saturation
+            // 0.0 to 1.0. Each integration converts to its device's own scale.
             let hue = round1(hue.rem_euclid(360.0));
-            let sat = saturation.clamp(0.0, 1.0);
-            // A strip that reports `h`/`s`/`v` takes the same words back.
-            if t.get("color@1").is_some_and(|c| c.get("h").is_some() || c.get("r").is_some()) {
-                return req(schema, json!({ "h": hue, "s": sat, "v": 1.0 }));
-            }
-            let sat = if t.saturation_is_percent() {
-                (sat * 100.0).round()
-            } else {
-                (sat * 100.0).round() / 100.0
-            };
+            let sat = (saturation.clamp(0.0, 1.0) * 100.0).round() / 100.0;
             req(schema, json!({ "hue": hue, "saturation": sat }))
         }
         DeviceAction::SetFanSpeed(speed) => {
@@ -326,10 +294,8 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
         }
         DeviceAction::MediaSetVolume(v) => {
             let v = v.clamp(0.0, 1.0);
+            // `media_player@1` is one shape for every player: an action, volume 0.0 to 1.0.
             if let Some(schema) = t.pick("media_player") {
-                if t.volume_is_percent() {
-                    return req(schema, json!({ "volume": (v * 100.0).round() }));
-                }
                 return req(
                     schema,
                     json!({ "action": "set_volume", "volume": (v * 100.0).round() / 100.0 }),
@@ -436,10 +402,7 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
         DeviceAction::SetColorTemp(k) => {
             out.push(("color_temp@1".to_owned(), json!({ "kelvin": k })));
             if let Some(color) = t.get("color@1") {
-                let sat_key = if color.get("s").is_some() { "s" } else { "saturation" };
-                let mut patch = Map::new();
-                patch.insert(sat_key.to_owned(), json!(0.0));
-                out.push(("color@1".to_owned(), merged(Some(color), Value::Object(patch))));
+                out.push(("color@1".to_owned(), merged(Some(color), json!({ "saturation": 0.0 }))));
             }
         }
         DeviceAction::SetColor { .. } => {
@@ -494,11 +457,7 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
         }
         DeviceAction::MediaSetVolume(v) => {
             if t.get("media_player@1").is_some() || t.pick("media_player").is_some() {
-                let vol = if t.volume_is_percent() {
-                    (v * 100.0).round()
-                } else {
-                    (v * 100.0).round() / 100.0
-                };
+                let vol = (v * 100.0).round() / 100.0;
                 out.push((
                     "media_player@1".to_owned(),
                     merged(t.get("media_player@1"), json!({ "volume": vol })),
@@ -670,11 +629,6 @@ pub fn rejection_code(reason: &Value) -> String {
     }
 }
 
-/// Normalises a saturation reported on either scale (exposed for the controls).
-pub fn saturation_fraction(raw: f64) -> f64 {
-    normalize_fraction(raw)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,7 +637,6 @@ mod tests {
         Target {
             accepted,
             own: own.iter().copied().collect(),
-            ..Target::default()
         }
     }
 
@@ -771,41 +724,22 @@ mod tests {
     }
 
     #[test]
-    fn colour_is_sent_on_the_scale_the_device_uses() {
+    fn colour_is_sent_on_the_one_shared_scale() {
+        // Whatever the device reported before, and whatever integration it comes from, a
+        // colour goes out as hue in degrees and saturation 0.0 to 1.0.
         let acc = strings(&["color@1"]);
-        let pct = json!({ "hue": 10.0, "saturation": 90.0 });
-        let t = target(&acc, &[("color@1", &pct)]);
-        assert_eq!(
-            build_request(&t, &DeviceAction::SetColor { hue: 230.0, saturation: 0.8 }, None)
-                .unwrap()
-                .payload,
-            json!({ "hue": 230.0, "saturation": 80.0 })
-        );
-        let frac = json!({ "hue": 10.0, "saturation": 0.9 });
-        let t = target(&acc, &[("color@1", &frac)]);
-        assert_eq!(
-            build_request(&t, &DeviceAction::SetColor { hue: 230.0, saturation: 0.8 }, None)
-                .unwrap()
-                .payload,
-            json!({ "hue": 230.0, "saturation": 0.8 })
-        );
-        // The hub's descriptor wins over a heuristic.
-        let mut t = target(&acc, &[]);
-        t.saturation_max = Some(100.0);
-        assert_eq!(
-            build_request(&t, &DeviceAction::SetColor { hue: 0.0, saturation: 0.5 }, None)
-                .unwrap()
-                .payload["saturation"],
-            json!(50.0)
-        );
-        let wled = json!({ "r": 255, "g": 160, "b": 0, "h": 37.65, "s": 1.0, "v": 1.0 });
-        let t = target(&acc, &[("color@1", &wled)]);
-        assert_eq!(
-            build_request(&t, &DeviceAction::SetColor { hue: 240.0, saturation: 1.0 }, None)
-                .unwrap()
-                .payload,
-            json!({ "h": 240.0, "s": 1.0, "v": 1.0 })
-        );
+        let seen = json!({ "hue": 10.0, "saturation": 0.9 });
+        let wled = json!({ "hue": 37.65, "saturation": 1.0, "r": 255, "g": 160, "b": 0 });
+        for own in [None, Some(&seen), Some(&wled)] {
+            let own: Vec<(&str, &Value)> = own.map(|v| ("color@1", v)).into_iter().collect();
+            let t = target(&acc, &own);
+            assert_eq!(
+                build_request(&t, &DeviceAction::SetColor { hue: 230.0, saturation: 0.8 }, None)
+                    .unwrap()
+                    .payload,
+                json!({ "hue": 230.0, "saturation": 0.8 })
+            );
+        }
         let ct = strings(&["color_temp@1"]);
         assert_eq!(
             build_request(&target(&ct, &[]), &DeviceAction::SetColorTemp(2700), None).unwrap().payload,
@@ -824,6 +758,13 @@ mod tests {
         assert_eq!(
             build_request(&t, &DeviceAction::MediaSetVolume(0.426), None).unwrap().payload,
             json!({ "action": "set_volume", "volume": 0.43 })
+        );
+        // Every player takes the same words, whatever it reported before.
+        let loud = json!({ "state": "playing", "volume": 35.0 });
+        let t = target(&acc, &[("media_player@1", &loud)]);
+        assert_eq!(
+            build_request(&t, &DeviceAction::MediaSetVolume(0.5), None).unwrap().payload,
+            json!({ "action": "set_volume", "volume": 0.5 })
         );
         let tv = strings(&["media_player@1", "tv.request@1"]);
         let t = target(&tv, &[]);

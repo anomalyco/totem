@@ -233,7 +233,7 @@ pub use crate::pure_codec::{
 };
 pub use crate::schemas::{
     availability, camera_status, camera_status_schema, schema_descriptor, schema_name,
-    unifi_schema_names, unifi_schemas, unifi_schemas_with_privacy, CameraStatus, UnifiSchema,
+    unifi_schema_names, unifi_schemas, unifi_schemas_with_history, CameraStatus, UnifiSchema,
     AVAILABILITY_SCHEMA, CAMERA_STATUS_SCHEMA, DETECTION_SCHEMA, DOORBELL_RING_SCHEMA,
     MOTION_SCHEMA, PRESENCE_SCHEMA, UNIFI_SAFETY_CLASS,
 };

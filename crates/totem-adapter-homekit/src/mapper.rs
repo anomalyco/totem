@@ -1867,17 +1867,19 @@ fn encode_hue(v: &Value) -> Option<Value> {
     Some(json!({ "hue": hue }))
 }
 
+/// `color@1` `saturation` (0.0..=1.0) -> HAP `Saturation` (percent).
 fn extract_saturation(v: &Value) -> Option<Value> {
     let sat = as_number(v.get("saturation").or_else(|| v.get("value")))?;
-    Some(json!(sat.clamp(0.0, 100.0)))
+    Some(json!((sat.clamp(0.0, 1.0) * 100.0).round()))
 }
 
+/// HAP `Saturation` write (percent) -> `color@1` `{"saturation": 0.0..=1.0}`.
 fn encode_saturation(v: &Value) -> Option<Value> {
     let sat = as_number(Some(v))?;
     if !(0.0..=100.0).contains(&sat) {
         return None;
     }
-    Some(json!({ "saturation": sat }))
+    Some(json!({ "saturation": sat / 100.0 }))
 }
 
 /// Extracts HAP `ColorTemperature` in mireds (HAP R2 Section 9.9, 140..=500).
@@ -2109,18 +2111,17 @@ fn extract_obstruction(v: &Value) -> Option<Value> {
     as_boolish(v.get("obstructed").or_else(|| v.get("obstruction"))).map(Value::Bool)
 }
 
+/// `blind@1` `position` (`0.0` fully closed to `1.0` fully open) -> HAP `CurrentPosition`
+/// (whole percent, 100 fully open).
 fn extract_current_position(v: &Value) -> Option<Value> {
-    let position = as_number(
-        v.get("position")
-            .or_else(|| v.get("current_position"))
-            .or_else(|| v.get("value")),
-    )?;
-    Some(json!(round_clamp_u8(position, 0.0, 100.0)))
+    let position = as_number(v.get("position").or_else(|| v.get("value")))?;
+    Some(json!(round_clamp_u8(position * 100.0, 0.0, 100.0)))
 }
 
+/// `blind@1` `target_position` (a fraction) -> HAP `TargetPosition` (whole percent).
 fn extract_target_position(v: &Value) -> Option<Value> {
     let position = as_number(v.get("target_position"))?;
-    Some(json!(round_clamp_u8(position, 0.0, 100.0)))
+    Some(json!(round_clamp_u8(position * 100.0, 0.0, 100.0)))
 }
 
 /// `blind@1` `state` -> HAP `PositionState`
@@ -2135,13 +2136,14 @@ fn extract_position_state(v: &Value) -> Option<Value> {
     }
 }
 
+/// HAP `TargetPosition` write (whole percent) -> `blind@1` `{"target_position": fraction}`.
 fn encode_target_position(v: &Value) -> Option<Value> {
     let raw = as_number(Some(v))?;
     let position = raw.round();
     if !(0.0..=100.0).contains(&position) {
         return None;
     }
-    Some(json!({ "target_position": position as u8 }))
+    Some(json!({ "target_position": position / 100.0 }))
 }
 
 fn extract_fan_active(v: &Value) -> Option<Value> {
@@ -3273,7 +3275,11 @@ impl BridgeMapper {
                     continue;
                 }
                 if let Some(new_val) = (binding.extract_state)(payload) {
-                    let changed = ch.value.as_ref() != Some(&new_val);
+                    // An event-only characteristic (a button's `ProgrammableSwitchEvent`)
+                    // reports a moment, not a level: a second single press is as new as the
+                    // first, so it is always pushed.
+                    let event_only = ch.perms.iter().all(|perm| perm == "ev");
+                    let changed = event_only || ch.value.as_ref() != Some(&new_val);
                     ch.value = Some(new_val.clone());
                     self.cached_values.insert(
                         (
@@ -4116,6 +4122,8 @@ mod tests {
 
         assert_eq!(extract_hue(&json!({ "hue": 400.0 })), Some(json!(360.0)));
         assert_eq!(extract_saturation(&json!({ "saturation": -1.0 })), Some(json!(0.0)));
+        assert_eq!(extract_saturation(&json!({ "saturation": 0.25 })), Some(json!(25.0)));
+        assert_eq!(encode_saturation(&json!(25)), Some(json!({ "saturation": 0.25 })));
 
         assert_eq!(
             extract_position_state(&json!({ "state": "opening" })),
@@ -4123,8 +4131,12 @@ mod tests {
         );
         assert_eq!(extract_position_state(&json!({ "state": "jammed" })), None);
         assert_eq!(
-            extract_current_position(&json!({ "position": 33.4 })),
+            extract_current_position(&json!({ "position": 0.334 })),
             Some(json!(33))
+        );
+        assert_eq!(
+            encode_target_position(&json!(40)),
+            Some(json!({ "target_position": 0.4 }))
         );
 
         assert_eq!(extract_fan_active(&json!({ "on": true })), Some(json!(1)));
@@ -4178,8 +4190,13 @@ mod tests {
         let mut mapper = BridgeMapper::new(BridgeMetadata::default(), ProjectionRegistry::with_builtins());
         mapper.sync_things(&tree.list());
 
-        let updates = mapper.apply_totem_event(bulb_id, &schema("color@1"), &json!({ "hue": 120.0, "saturation": 50.0 }));
+        let updates = mapper.apply_totem_event(bulb_id, &schema("color@1"), &json!({ "hue": 120.0, "saturation": 0.5 }));
         assert!(!updates.is_empty());
+        let (_, saturation_iid) = mapper.find_characteristic(bulb_id, hap_uuid::SATURATION).unwrap();
+        assert!(
+            updates.iter().any(|(_, iid, value)| *iid == saturation_iid && *value == json!(50.0)),
+            "the shared 0.5 is Apple Home's 50 percent: {updates:?}"
+        );
         let (_, hue_iid) = mapper.find_characteristic(bulb_id, hap_uuid::HUE).unwrap();
         assert!(updates.iter().any(|(aid, iid, value)| *aid
             == mapper.aid_for_thing(bulb_id).unwrap()
@@ -4864,6 +4881,31 @@ mod tests {
         let event = switch["characteristics"][0].clone();
         assert_eq!(event["perms"], json!(["ev"]));
         assert!(event.get("value").is_none());
+
+        // A press from any integration reaches Apple Home: the shared words become HAP codes.
+        let (_, event_iid) = mapper
+            .find_characteristic(button_id, hap_uuid::PROGRAMMABLE_SWITCH_EVENT)
+            .unwrap();
+        for (action, code) in [("press", 0), ("double_press", 1), ("long_press", 2)] {
+            let updates =
+                mapper.apply_totem_event(button_id, &schema("button@1"), &json!({ "action": action }));
+            assert!(
+                updates.iter().any(|(_, iid, value)| *iid == event_iid && *value == json!(code)),
+                "{action}: {updates:?}"
+            );
+        }
+        let again =
+            mapper.apply_totem_event(button_id, &schema("button@1"), &json!({ "action": "long_press" }));
+        assert!(
+            again.iter().any(|(_, iid, _)| *iid == event_iid),
+            "a second press of the same kind is a new press"
+        );
+        let own_word = mapper.apply_totem_event(
+            button_id,
+            &schema("button@1"),
+            &json!({ "action": "brightness_up" }),
+        );
+        assert!(!own_word.iter().any(|(_, iid, _)| *iid == event_iid));
     }
 
     #[test]

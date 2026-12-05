@@ -53,9 +53,10 @@
 //! - A snapshot is published as a credential-free *location*: a relative path plus query pairs
 //!   that may never name a token, a password or a user. Invariant 10 says a stored event must
 //!   not be a key, and a snapshot URL with a session token in it would be exactly that.
-//! - `detection@1` and `doorbell.ring@1` can be registered `ephemeral` with
-//!   [`FrigateAdapterConfig::with_ephemeral_analytics`], which the core does enforce: no
-//!   `Storage` and no `Agent` subscriber can receive them, whatever the grants say.
+//! - Whether `detection@1` and `doorbell.ring@1` are kept in history is the hub's one rule
+//!   ([`FrigateAdapterConfig::with_event_history`]). Live only, the default, registers them
+//!   `ephemeral`, which the core enforces: no `Storage` and no `Agent` subscriber can receive
+//!   them, whatever the grants say.
 //!
 //! # Credentials
 //!
@@ -266,7 +267,7 @@ pub use crate::reolink::{
 pub use crate::schemas::{
     availability, availability_schema, camera_snapshot, camera_snapshot_schema, detection,
     detection_schema, doorbell_ring, doorbell_ring_schema, frigate_schema_names, frigate_schemas,
-    frigate_schemas_with_privacy, motion, motion_schema, schema_descriptor, schema_name,
+    frigate_schemas_with_history, motion, motion_schema, schema_descriptor, schema_name,
     Availability, BoundingBox, CameraSnapshot, Detection, DetectionKind, DoorbellRing,
     FrigateSchema, MotionEvent, SnapshotError, AVAILABILITY_SCHEMA, CAMERA_SNAPSHOT_SCHEMA,
     DETECTION_SCHEMA, DOORBELL_RING_SCHEMA, FRIGATE_SAFETY_CLASS, MOTION_SCHEMA, SNAPSHOT_KINDS,

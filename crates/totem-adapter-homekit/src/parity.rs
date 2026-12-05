@@ -1021,12 +1021,16 @@ fn register_stateless_switch(reg: &mut ProjectionRegistry) {
         any_of_schemas: vec![state.clone()],
         excluded_if_present: Vec::new(),
         safety: SafetyClass::Standard,
-        characteristics: vec![ev_only_uint8(
-            hap_uuid::PROGRAMMABLE_SWITCH_EVENT,
-            &state,
-            &["event", "press", "value"],
-            2.0,
-        )],
+        characteristics: vec![CharacteristicRule {
+            extract_state: Arc::new(|payload: &Value| {
+                payload
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .and_then(switch_event_code)
+                    .map(|code| json!(code))
+            }),
+            ..ev_only_uint8(hap_uuid::PROGRAMMABLE_SWITCH_EVENT, &state, &[], 2.0)
+        }],
     });
 
     reg.register_rule(SchemaProjectionRule {
@@ -1039,12 +1043,23 @@ fn register_stateless_switch(reg: &mut ProjectionRegistry) {
         characteristics: vec![ro_uint8(
             hap_uuid::SERVICE_LABEL_INDEX,
             &state,
-            &["label_index", "index"],
+            &["button"],
             0.0,
             255.0,
             1,
         )],
     });
+}
+
+/// The HAP `ProgrammableSwitchEvent` code of a shared `button@1` word: `0` single, `1`
+/// double, `2` long. A remote's own word (`brightness_up`) has no HAP code.
+fn switch_event_code(action: &str) -> Option<u8> {
+    match action {
+        "press" => Some(0),
+        "double_press" => Some(1),
+        "long_press" => Some(2),
+        _ => None,
+    }
 }
 
 /// `doorbell.ring@1` -> `Doorbell` (`121`).
@@ -2001,12 +2016,12 @@ mod tests {
         assert_eq!(event.perms, vec!["ev".to_string()]);
         assert!(event.encode_write.is_none());
 
-        // 0 = single, 1 = double, 2 = long.
+        // The shared `button@1` words: 0 = single, 1 = double, 2 = long.
         let extract = Arc::clone(&event.extract_state);
-        assert_eq!(extract(&json!({ "event": 0 })), Some(json!(0)));
-        assert_eq!(extract(&json!({ "event": 1 })), Some(json!(1)));
-        assert_eq!(extract(&json!({ "event": 2 })), Some(json!(2)));
-        assert_eq!(extract(&json!({ "event": 9 })), Some(json!(2)));
+        assert_eq!(extract(&json!({ "action": "press" })), Some(json!(0)));
+        assert_eq!(extract(&json!({ "action": "double_press" })), Some(json!(1)));
+        assert_eq!(extract(&json!({ "action": "long_press" })), Some(json!(2)));
+        assert_eq!(extract(&json!({ "action": "brightness_up" })), None);
         assert_eq!(extract(&json!({})), None);
     }
 

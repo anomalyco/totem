@@ -557,7 +557,7 @@ where
                 }
             }
         })?
-        // Button Things accept `button@1` press requests.
+        // Button Things accept `button.press@1` press requests.
         .on_request_typed::<ButtonPress, _, _>(&button_glob, {
             let topology = Arc::clone(&topology);
             let slot = Arc::clone(&command_slot);
@@ -569,7 +569,7 @@ where
                     if !desired.pressed {
                         return Err(SdkError::handler(
                             "invalid_button_request",
-                            "button@1 requests must set pressed = true",
+                            "button.press@1 requests must set pressed = true",
                         ));
                     }
                     let entity =
@@ -1022,8 +1022,8 @@ fn entity_schemas(
         EntityKind::Climate => (vec![standard::thermostat()], vec![standard::thermostat()]),
         EntityKind::Cover => (vec![standard::cover()], vec![standard::cover()]),
         EntityKind::Button => (
-            vec![esphome_schemas::button()],
-            vec![esphome_schemas::button()],
+            vec![esphome_schemas::button_press()],
+            vec![esphome_schemas::button_press()],
         ),
     }
 }

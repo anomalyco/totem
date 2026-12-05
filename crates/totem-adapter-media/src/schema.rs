@@ -79,7 +79,13 @@ const MAX_ACTION_WORD_CHARS: usize = 32;
 /// requests it accepts. Both are documented as a `oneOf`, so a valid command no longer
 /// violates the adapter's own declared schema.
 ///
-/// The state branch requires `state` and `muted`, allows no other property, and bounds
+/// The registered definition is the shared one in
+/// `totem_adapter_sdk::schemas::media_player_schema`, which every media adapter (and HomeKit
+/// televisions) registers; this pure copy describes the same document, and a host test keeps
+/// the two equal.
+///
+/// The state branch requires `state` (this adapter always sends `muted` too; a television
+/// that cannot say whether it is muted leaves it out), allows no other property, and bounds
 /// `volume` to `0.0..=1.0` and every text field to [`MAX_TEXT_CHARS`]. The command branch
 /// requires `action`, enumerates every accepted action word, and names only the two
 /// parameters any action takes — `volume` for `set_volume` and `source` for `select_source`.
@@ -100,7 +106,7 @@ pub fn media_player_json_schema() -> serde_json::Value {
                 "title": "state",
                 "description": "A media_player@1 fact: the normalized state of one player",
                 "type": "object",
-                "required": ["state", "muted"],
+                "required": ["state"],
                 "additionalProperties": false,
                 "properties": {
                     "state": {
@@ -718,8 +724,8 @@ mod tests {
         assert_eq!(state["type"], "object");
         assert_eq!(
             state["required"],
-            serde_json::json!(["state", "muted"]),
-            "state and muted are always present"
+            serde_json::json!(["state"]),
+            "state is always present"
         );
         assert_eq!(
             state["properties"]["state"]["enum"],

@@ -43,6 +43,7 @@ ui_dir = "/opt/totem/ui"
 | `log_format` | `"human"` | `"human"` or `"json"` (one JSON object per line). |
 | `ui_dir` | found next to `totemd` | The web app's folder. |
 | `safety_profile` | `"standard"` | `"side_by_side_readonly"` lets only integrations that read start, and keeps Home Assistant read only. |
+| `keep_camera_events` | `false` | Keep camera detections and doorbell rings in history. Off, they reach routines and the app as they happen and are never stored. See [Security](security.md#camera-detections-and-doorbell-rings). |
 
 ## Vault
 

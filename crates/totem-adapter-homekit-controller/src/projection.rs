@@ -616,42 +616,17 @@ pub fn heater_cooler_schema() -> Schema {
 /// `ProgrammableSwitchEvent` (`73`). A stateless switch has no state to retain, so
 /// every press is an edge, never a level.
 pub fn button_schema() -> Schema {
-    Schema::new(
-        button(),
-        json!({
-            "type": "object",
-            "required": ["event"],
-            "properties": {
-                "event": { "type": "string" },
-                "index": { "type": "integer", "minimum": 1, "maximum": 255 }
-            }
-        }),
-    )
-    .with_retained(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Stateless programmable-switch press event (single/double/long)")
+    totem_adapter_sdk::schemas::button_schema()
 }
 
-/// Descriptor for `doorbell.ring@1` (non-retained, `SafetyClass::Standard`, **read-only**).
+/// Descriptor for `doorbell.ring@1` under the hub's default rule (live only, never stored).
 ///
-/// Projected from the HAP `Doorbell` service (`121`) /
-/// `ProgrammableSwitchEvent` (`73`), plus the optional `Volume` (`119`) and `Mute`
-/// (`11A`) characteristics. A ring is an edge, never a retained level.
+/// The shared definition from `totem_adapter_sdk::schemas`, projected from the HAP `Doorbell`
+/// service (`121`) / `ProgrammableSwitchEvent` (`73`). A ring is an edge, never a retained
+/// level; the chime's `Volume` and `Mute` are settings, not part of a ring. The hub passes its
+/// rule for keeping rings in history through [`crate::HomeKitControllerConfig::with_event_history`].
 pub fn doorbell_ring_schema() -> Schema {
-    Schema::new(
-        doorbell_ring(),
-        json!({
-            "type": "object",
-            "properties": {
-                "event": { "type": "string" },
-                "volume": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "muted": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Doorbell ring event with optional chime volume and mute state")
+    schemas::doorbell_ring_schema(schemas::CameraEventHistory::default())
 }
 
 /// Descriptor for `tv@1` (retained, `SafetyClass::Standard`).
@@ -688,21 +663,7 @@ pub fn tv_schema() -> Schema {
 /// Projected from the HAP `Television` service (`D8`): `CurrentMediaState` (`E0`),
 /// `TargetMediaState` (`137`), `Volume` (`119`) and `Mute` (`11A`).
 pub fn media_player_schema() -> Schema {
-    Schema::new(
-        media_player(),
-        json!({
-            "type": "object",
-            "properties": {
-                "state": { "type": "string" },
-                "target_state": { "type": "string" },
-                "volume": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "muted": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized media transport, volume and mute state and control")
+    schemas::media_player_schema()
 }
 
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`).
@@ -730,21 +691,10 @@ pub fn motion_schema() -> Schema {
 /// Descriptor for `color@1` (retained, `SafetyClass::Standard`).
 ///
 /// Projected from the HAP `Lightbulb` service (`43`) `Hue` (`13`, arcdegrees
-/// 0..=360) and `Saturation` (`2F`, percentage 0..=100) characteristics.
+/// 0..=360) and `Saturation` (`2F`, percentage 0..=100) characteristics; the shared
+/// definition counts saturation from 0.0 to 1.0, so it is converted here.
 pub fn color_schema() -> Schema {
-    Schema::new(
-        color(),
-        json!({
-            "type": "object",
-            "properties": {
-                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
-                "saturation": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized hue/saturation colour state and control")
+    totem_adapter_sdk::schemas::color_schema()
 }
 
 /// Descriptor for `fan@1` (retained, `SafetyClass::Standard`).
@@ -780,20 +730,7 @@ pub fn battery_schema() -> Schema {
 /// -> `state`. A window covering is **not** a physical security barrier, so it is kept
 /// out of the [`SafetyClass::Critical`] `cover@1` schema used for garage doors.
 pub fn blind_schema() -> Schema {
-    Schema::new(
-        blind(),
-        json!({
-            "type": "object",
-            "properties": {
-                "position": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "target_position": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "state": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized window covering position and travel state")
+    schemas::blind_schema()
 }
 
 /// Schemas this projector can accept as Totem Requests (writable HAP characteristics).
@@ -1096,12 +1033,8 @@ pub enum FieldRole {
     ButtonEvent,
     /// HAP `ServiceLabelIndex` (`CB`) -> `button@1` `index`.
     ButtonIndex,
-    /// HAP `ProgrammableSwitchEvent` (`73`) on a `Doorbell` -> `doorbell.ring@1` `event`.
+    /// HAP `ProgrammableSwitchEvent` (`73`) on a `Doorbell` -> a `doorbell.ring@1` ring.
     DoorbellEvent,
-    /// HAP `Volume` (`119`) on a `Doorbell` -> `doorbell.ring@1` `volume`.
-    DoorbellVolume,
-    /// HAP `Mute` (`11A`) on a `Doorbell` -> `doorbell.ring@1` `muted`.
-    DoorbellMute,
 
     /// HAP `Active` (`B0`) on a `Television` -> `tv@1` `on`.
     TvActive,
@@ -1140,7 +1073,7 @@ pub enum WriteEncoder {
     Brightness,
     /// `color@1` `{ hue }` -> HAP `Hue` float arcdegrees 0..=360.
     ColorHue,
-    /// `color@1` `{ saturation }` -> HAP `Saturation` float percentage 0..=100.
+    /// `color@1` `{ saturation }` (0.0..=1.0) -> HAP `Saturation` float percentage 0..=100.
     ColorSaturation,
     /// `color_temp@1` `{ mireds }` or `{ kelvin }` -> HAP `ColorTemperature` mireds.
     ColorTemperature,
@@ -1149,8 +1082,10 @@ pub enum WriteEncoder {
     /// `cover@1` `{ target_state }` / `{ position }` -> HAP `TargetDoorState`
     /// (0 open / 1 closed).
     CoverDoorTarget,
-    /// `blind@1` `{ position }` (0..=100) -> HAP `TargetPosition` 0..=100.
+    /// `blind@1` `{ position }` (0.0..=1.0) -> HAP `TargetPosition` 0..=100.
     BlindPosition,
+    /// `door@1` / `window@1` `{ position }` (whole percent) -> HAP `TargetPosition` 0..=100.
+    PercentPosition,
     /// `fan@1` `{ on }` -> HAP `Active` (1 active / 0 inactive).
     FanActive,
     /// `fan@1` `{ speed }` (0..=100) -> HAP `RotationSpeed` percentage.
@@ -1226,8 +1161,9 @@ impl WriteEncoder {
                 Some(json!(hue.clamp(0.0, 360.0)))
             }
             Self::ColorSaturation => {
+                // `color@1` counts 0.0 to 1.0; HAP `Saturation` counts percent.
                 let saturation = payload.get("saturation").and_then(as_number)?;
-                Some(json!(saturation.clamp(0.0, 100.0)))
+                Some(json!((saturation.clamp(0.0, 1.0) * 100.0).round()))
             }
             Self::ColorTemperature => Some(json!(color_temperature_mireds(payload)?)),
             Self::LockTarget => {
@@ -1238,7 +1174,8 @@ impl WriteEncoder {
                 // HAP TargetDoorState: 0 = open, 1 = closed.
                 Some(json!(u64::from(cover_target_closed(payload)?)))
             }
-            Self::BlindPosition => {
+            Self::BlindPosition => Some(json!(blind_target_percent(payload)?)),
+            Self::PercentPosition => {
                 let position = payload.get("position").and_then(as_number)?;
                 Some(json!(position.clamp(0.0, 100.0).round() as u64))
             }
@@ -1287,10 +1224,10 @@ impl WriteEncoder {
                 Some(json!(fan_direction_code(direction)?))
             }
             Self::BlindTilt => {
-                // HAP tilt angles are arcdegrees -90..=90; the normalized Totem
-                // payload is a 0..=100 percentage, so the two ends map onto the two
-                // HAP extremes rather than being silently clamped to one side.
-                let tilt = payload.get("tilt").and_then(as_number)?.clamp(0.0, 100.0);
+                // HAP tilt angles are arcdegrees -90..=90; `blind@1` tilt is a 0.0..=1.0
+                // fraction, so the two ends map onto the two HAP extremes rather than being
+                // silently clamped to one side.
+                let tilt = blind_tilt(payload)? * 100.0;
                 Some(json!(((tilt - 50.0) * 1.8).round() as i64))
             }
             Self::SecurityTarget => {
@@ -1344,13 +1281,7 @@ impl WriteEncoder {
                 let key = payload.get("remote_key").and_then(Value::as_str)?;
                 Some(json!(remote_key_code(key)?))
             }
-            Self::MediaTargetState => {
-                let state = payload
-                    .get("target_state")
-                    .or_else(|| payload.get("state"))
-                    .and_then(Value::as_str)?;
-                Some(json!(media_state_code(state)?))
-            }
+            Self::MediaTargetState => Some(json!(media_action_code(payload)?)),
         }
     }
 
@@ -1377,7 +1308,7 @@ impl WriteEncoder {
                 let saturation = payload
                     .get("saturation")
                     .and_then(as_number)?
-                    .clamp(0.0, 100.0);
+                    .clamp(0.0, 1.0);
                 Some(json!({ "saturation": saturation }))
             }
             Self::ColorTemperature => {
@@ -1394,7 +1325,10 @@ impl WriteEncoder {
                     "target_state": if closed { "closed" } else { "open" },
                 }))
             }
-            Self::BlindPosition => {
+            Self::BlindPosition => Some(json!({
+                "position": percent_to_fraction(blind_target_percent(payload)? as f64)
+            })),
+            Self::PercentPosition => {
                 let position = payload
                     .get("position")
                     .and_then(as_number)?
@@ -1446,14 +1380,9 @@ impl WriteEncoder {
                 let direction = payload.get("direction").and_then(Value::as_str)?;
                 Some(json!({ "direction": direction }))
             }
-            Self::BlindTilt => {
-                let tilt = payload
-                    .get("tilt")
-                    .and_then(as_number)?
-                    .clamp(0.0, 100.0)
-                    .round() as u64;
-                Some(json!({ "tilt": tilt }))
-            }
+            Self::BlindTilt => Some(json!({
+                "tilt": percent_to_fraction(blind_tilt(payload)? * 100.0)
+            })),
             Self::SecurityTarget => {
                 let state = payload
                     .get("target_state")
@@ -1506,11 +1435,13 @@ impl WriteEncoder {
                 Some(json!({ "remote_key": key }))
             }
             Self::MediaTargetState => {
-                let state = payload
-                    .get("target_state")
-                    .or_else(|| payload.get("state"))
-                    .and_then(Value::as_str)?;
-                Some(json!({ "target_state": state }))
+                // The state the television moves to, in the shared words.
+                let state = match media_action_code(payload)? {
+                    0 => "playing",
+                    1 => "paused",
+                    _ => "idle",
+                };
+                Some(json!({ "state": state }))
             }
         }
     }
@@ -1739,9 +1670,10 @@ impl Projection {
                     object.insert("hue".to_string(), json!(hue.clamp(0.0, 360.0)));
                 }
                 if let Some(saturation) = get(FieldRole::Saturation).and_then(as_number) {
+                    // HAP `Saturation` is a percent; `color@1` counts 0.0 to 1.0.
                     object.insert(
                         "saturation".to_string(),
-                        json!(saturation.clamp(0.0, 100.0)),
+                        json!(percent_to_fraction(saturation)),
                     );
                 }
                 if object.is_empty() {
@@ -1806,12 +1738,19 @@ impl Projection {
                 Value::Object(object)
             }
             "blind" => {
-                // HAP `CurrentPosition` / `TargetPosition` are uint8 percentages.
+                // HAP `CurrentPosition` / `TargetPosition` are uint8 percentages, 100 fully
+                // open; `blind@1` is the same direction as a `0.0..=1.0` fraction.
                 let position = get(FieldRole::BlindCurrent)?.as_u64()?.min(100);
                 let mut object = Map::new();
-                object.insert("position".to_string(), json!(position));
+                object.insert(
+                    "position".to_string(),
+                    json!(percent_to_fraction(position as f64)),
+                );
                 if let Some(target) = get(FieldRole::BlindTarget).and_then(Value::as_u64) {
-                    object.insert("target_position".to_string(), json!(target.min(100)));
+                    object.insert(
+                        "target_position".to_string(),
+                        json!(percent_to_fraction(target.min(100) as f64)),
+                    );
                 }
                 object.insert(
                     "state".to_string(),
@@ -1822,18 +1761,18 @@ impl Projection {
                 // Tilt and obstruction are optional on a real WindowCovering, so they
                 // are only reported when the accessory actually advertises them.
                 if let Some(tilt) = get(FieldRole::BlindTiltCurrent).and_then(as_number) {
-                    object.insert("tilt".to_string(), json!(tilt_to_percent(tilt)));
+                    object.insert("tilt".to_string(), json!(tilt_to_fraction(tilt)));
                 }
                 if let Some(tilt) = get(FieldRole::BlindTiltTarget).and_then(as_number) {
-                    object.insert("target_tilt".to_string(), json!(tilt_to_percent(tilt)));
+                    object.insert("target_tilt".to_string(), json!(tilt_to_fraction(tilt)));
                 }
                 if let Some(tilt) = get(FieldRole::BlindVerticalTiltCurrent).and_then(as_number) {
-                    object.insert("vertical_tilt".to_string(), json!(tilt_to_percent(tilt)));
+                    object.insert("vertical_tilt".to_string(), json!(tilt_to_fraction(tilt)));
                 }
                 if let Some(tilt) = get(FieldRole::BlindVerticalTiltTarget).and_then(as_number) {
                     object.insert(
                         "target_vertical_tilt".to_string(),
-                        json!(tilt_to_percent(tilt)),
+                        json!(tilt_to_fraction(tilt)),
                     );
                 }
                 if let Some(obstructed) = get(FieldRole::BlindObstruction).and_then(Value::as_bool)
@@ -2171,29 +2110,22 @@ impl Projection {
                 Value::Object(object)
             }
             "button" => {
+                // The shared `button@1`: `action` in the shared words, `button` from the
+                // `ServiceLabelIndex`.
                 let event = get(FieldRole::ButtonEvent)?.as_u64()?;
                 let mut object = Map::new();
-                object.insert("event".to_string(), json!(switch_event_label(event)?));
+                object.insert("action".to_string(), json!(button_action_word(event)?));
                 if let Some(index) = get(FieldRole::ButtonIndex).and_then(Value::as_u64) {
-                    object.insert("index".to_string(), json!(index.clamp(1, 255)));
+                    object.insert("button".to_string(), json!(index.clamp(1, 255)));
                 }
                 Value::Object(object)
             }
             "doorbell.ring" => {
-                let mut object = Map::new();
-                if let Some(event) = get(FieldRole::DoorbellEvent).and_then(Value::as_u64) {
-                    object.insert("event".to_string(), json!(switch_event_label(event)?));
-                }
-                if let Some(volume) = get(FieldRole::DoorbellVolume).and_then(as_number) {
-                    object.insert("volume".to_string(), json!(volume.clamp(0.0, 100.0)));
-                }
-                if let Some(muted) = get(FieldRole::DoorbellMute).and_then(Value::as_bool) {
-                    object.insert("muted".to_string(), json!(muted));
-                }
-                if object.is_empty() {
-                    return None;
-                }
-                Value::Object(object)
+                // The shared `doorbell.ring@1`: a press of a kind HAP names is a ring, stamped
+                // with its own id and the time the hub heard it.
+                let event = get(FieldRole::DoorbellEvent)?.as_u64()?;
+                switch_event_label(event)?;
+                schemas::doorbell_ring_now()
             }
             "tv" => {
                 let mut object = Map::new();
@@ -2236,15 +2168,17 @@ impl Projection {
                 Value::Object(object)
             }
             "media_player" => {
+                // The shared `media_player@1`: the shared state words and volume from 0.0
+                // to 1.0. A state HAP cannot name (`unknown`) is left out, not guessed.
                 let mut object = Map::new();
-                if let Some(state) = get(FieldRole::MediaCurrentState).and_then(Value::as_u64) {
-                    object.insert("state".to_string(), json!(media_state_label(state)));
-                }
-                if let Some(state) = get(FieldRole::MediaTargetState).and_then(Value::as_u64) {
-                    object.insert("target_state".to_string(), json!(media_state_label(state)));
+                let state = get(FieldRole::MediaCurrentState)
+                    .and_then(Value::as_u64)
+                    .and_then(media_state_word);
+                if let Some(state) = state {
+                    object.insert("state".to_string(), json!(state));
                 }
                 if let Some(volume) = get(FieldRole::MediaVolume).and_then(as_number) {
-                    object.insert("volume".to_string(), json!(volume.clamp(0.0, 100.0)));
+                    object.insert("volume".to_string(), json!(percent_to_fraction(volume)));
                 }
                 if let Some(muted) = get(FieldRole::MediaMute).and_then(Value::as_bool) {
                     object.insert("muted".to_string(), json!(muted));
@@ -3154,7 +3088,7 @@ fn plan_service(
                 aid,
                 service_iid,
                 chars.get(hap_uuid::TARGET_POSITION),
-                WriteEncoder::BlindPosition,
+                WriteEncoder::PercentPosition,
             );
         }
         // `Window` (8B) uses the same position characteristics but is deliberately not
@@ -3184,7 +3118,7 @@ fn plan_service(
                 aid,
                 service_iid,
                 chars.get(hap_uuid::TARGET_POSITION),
-                WriteEncoder::BlindPosition,
+                WriteEncoder::PercentPosition,
             );
         }
         // `Valve` (D0) covers sprinklers, irrigation zones and faucets; opening one
@@ -3479,18 +3413,6 @@ fn plan_service(
                 FieldRole::DoorbellEvent,
                 chars.get(hap_uuid_ext::PROGRAMMABLE_SWITCH_EVENT),
             );
-            add_field(
-                &mut groups,
-                doorbell_ring(),
-                FieldRole::DoorbellVolume,
-                chars.get(hap_uuid_ext::VOLUME),
-            );
-            add_field(
-                &mut groups,
-                doorbell_ring(),
-                FieldRole::DoorbellMute,
-                chars.get(hap_uuid_ext::MUTE),
-            );
         }
         // One `Television` (D8) service projects two Totem schemas: `tv@1` for the
         // device-level power/input/remote state and `media_player@1` for transport,
@@ -3657,7 +3579,6 @@ fn normalize_value(role: FieldRole, raw: &Value) -> Option<Value> {
         | FieldRole::FanLegacyOn
         | FieldRole::ValveInUse
         | FieldRole::PurifierLock
-        | FieldRole::DoorbellMute
         | FieldRole::MediaMute => as_bool(raw).map(Value::Bool),
         FieldRole::Brightness
         | FieldRole::Hue
@@ -3692,7 +3613,6 @@ fn normalize_value(role: FieldRole, raw: &Value) -> Option<Value> {
         | FieldRole::HeaterCoolingThreshold
         | FieldRole::HeaterHeatingThreshold
         | FieldRole::HeaterSpeed
-        | FieldRole::DoorbellVolume
         | FieldRole::TvBrightness
         | FieldRole::MediaVolume => as_number(raw).map(|n| json!(n)),
         FieldRole::TvConfiguredName => raw.as_str().map(|text| json!(text)),
@@ -3903,13 +3823,45 @@ fn blind_state_label(code: Option<u64>) -> &'static str {
     }
 }
 
-/// Maps a HAP tilt angle (arcdegrees, `-90..=90`) onto a `0.0..=100.0` percentage.
+/// The HAP `TargetPosition` (whole percent, 100 fully open) a `blind@1` request moves to.
+///
+/// `blind@1` counts from `0.0` fully closed to `1.0` fully open; `position` and
+/// `target_position` both mean "move to", and `action` `open` and `close` move to the ends.
+fn blind_target_percent(payload: &Value) -> Option<u64> {
+    match payload.get("action").and_then(Value::as_str) {
+        Some("open") => return Some(100),
+        Some("close") => return Some(0),
+        Some(_) => return None,
+        None => {}
+    }
+    let position = payload
+        .get("position")
+        .or_else(|| payload.get("target_position"))
+        .and_then(as_number)?;
+    Some((position.clamp(0.0, 1.0) * 100.0).round() as u64)
+}
+
+/// The tilt a `blind@1` request asks for, as a `0.0..=1.0` fraction.
+fn blind_tilt(payload: &Value) -> Option<f64> {
+    let tilt = payload
+        .get("tilt")
+        .or_else(|| payload.get("target_tilt"))
+        .and_then(as_number)?;
+    Some(tilt.clamp(0.0, 1.0))
+}
+
+/// A HAP whole percent as a `blind@1` fraction, to two decimals.
+fn percent_to_fraction(percent: f64) -> f64 {
+    (percent.clamp(0.0, 100.0)).round() / 100.0
+}
+
+/// Maps a HAP tilt angle (arcdegrees, `-90..=90`) onto a `0.0..=1.0` fraction.
 ///
 /// HAP R2 Section 9.12 pins both horizontal tilt angles to `-90..=90` arcdegrees;
-/// the normalized Totem payload is a percentage so `0` is fully tilted one way,
-/// `50` is level and `100` is fully tilted the other way.
-fn tilt_to_percent(degrees: f64) -> f64 {
-    ((degrees.clamp(-90.0, 90.0) / 1.8) + 50.0).clamp(0.0, 100.0)
+/// the `blind@1` payload is a fraction so `0.0` is fully tilted one way, `0.5` is level
+/// and `1.0` is fully tilted the other way.
+fn tilt_to_fraction(degrees: f64) -> f64 {
+    percent_to_fraction((degrees.clamp(-90.0, 90.0) / 1.8) + 50.0)
 }
 
 /// Maps HAP `TemperatureDisplayUnits` (`36`) to a label.
@@ -4147,6 +4099,16 @@ fn switch_event_label(code: u64) -> Option<&'static str> {
     }
 }
 
+/// Maps HAP `ProgrammableSwitchEvent` (`73`) to the shared `button@1` word.
+fn button_action_word(code: u64) -> Option<&'static str> {
+    match code {
+        0 => Some("press"),
+        1 => Some("double_press"),
+        2 => Some("long_press"),
+        _ => None,
+    }
+}
+
 /// Maps HAP `SleepDiscoveryMode` (`E8`) to a label.
 fn sleep_discovery_mode_label(code: u64) -> &'static str {
     match code {
@@ -4218,23 +4180,23 @@ fn remote_key_code(label: &str) -> Option<u64> {
     }
 }
 
-/// Maps HAP `CurrentMediaState` (`E0`) / `TargetMediaState` (`137`) to a label.
-fn media_state_label(code: u64) -> &'static str {
+/// Maps HAP `CurrentMediaState` (`E0`) to the shared `media_player@1` state word.
+///
+/// `loading` is on its way to playing; `interrupted` has stopped for now, like a pause.
+fn media_state_word(code: u64) -> Option<&'static str> {
     match code {
-        0 => "play",
-        1 => "pause",
-        2 => "stop",
-        3 => "unknown",
-        4 => "loading",
-        5 => "interrupted",
-        _ => "unknown",
+        0 | 4 => Some("playing"),
+        1 | 5 => Some("paused"),
+        2 => Some("idle"),
+        _ => None,
     }
 }
 
-/// Inverse of [`media_state_label`], restricted to the writable `TargetMediaState`
-/// values (`0..=2`) so a Request can never send a read-only state.
-fn media_state_code(label: &str) -> Option<u64> {
-    match label {
+/// The writable HAP `TargetMediaState` (`0..=2`) a shared `media_player@1` request asks
+/// for: `play`, `pause` or `stop`. Every other action has no HAP characteristic on a
+/// television, so it is refused rather than guessed.
+fn media_action_code(payload: &Value) -> Option<u64> {
+    match payload.get("action").and_then(Value::as_str)? {
         "play" => Some(0),
         "pause" => Some(1),
         "stop" => Some(2),
@@ -4963,7 +4925,7 @@ mod tests {
         let blind_fact = fact(&updates, &blind());
         assert_eq!(
             blind_fact.payload,
-            json!({ "position": 40, "target_position": 100, "state": "opening" })
+            json!({ "position": 0.4, "target_position": 1.0, "state": "opening" })
         );
         // A window covering is not a Critical physical barrier.
         assert!(!updates.iter().any(|u| u.schema == schemas::cover()));
@@ -4974,10 +4936,10 @@ mod tests {
             .write_body(
                 &Path::new("/homekit/patio-blind").expect("path"),
                 &blind(),
-                &json!({ "position": 75 }),
+                &json!({ "position": 0.75 }),
             )
             .expect("blind write");
-        assert_eq!(normalized, json!({ "position": 75 }));
+        assert_eq!(normalized, json!({ "position": 0.75 }));
         let items = body["characteristics"].as_array().expect("array");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["iid"], json!(10));
@@ -4988,11 +4950,23 @@ mod tests {
             .write_body(
                 &Path::new("/homekit/patio-blind").expect("path"),
                 &blind(),
-                &json!({ "position": 250 }),
+                &json!({ "position": 2.5 }),
             )
             .expect("clamped blind write");
-        assert_eq!(normalized, json!({ "position": 100 }));
+        assert_eq!(normalized, json!({ "position": 1.0 }));
         assert_eq!(body["characteristics"][0]["value"], json!(100));
+
+        // The command line and Apple Home say `target_position`; `action` moves to an end.
+        for (request, value) in [
+            (json!({ "target_position": 0.5 }), 50),
+            (json!({ "action": "close" }), 0),
+            (json!({ "action": "open" }), 100),
+        ] {
+            let (body, _) = projection
+                .write_body(&Path::new("/homekit/patio-blind").expect("path"), &blind(), &request)
+                .expect("blind write");
+            assert_eq!(body["characteristics"][0]["value"], json!(value), "{request}");
+        }
 
         for (code, label) in [
             (0u64, "closing"),
@@ -5055,7 +5029,7 @@ mod tests {
         let updates = projection.initial_updates();
         assert_eq!(
             fact(&updates, &color()).payload,
-            json!({ "hue": 120.0, "saturation": 80.0 })
+            json!({ "hue": 120.0, "saturation": 0.8 })
         );
         // 250 mireds -> 4000 K.
         assert_eq!(
@@ -5079,6 +5053,15 @@ mod tests {
         assert_eq!(items[0]["value"], json!(360.0));
         assert_eq!(items[1]["iid"], json!(12));
         assert_eq!(items[1]["value"], json!(0.0));
+
+        let plan = projection
+            .write_plan(&path, &color(), &json!({ "hue": 30.0, "saturation": 0.8 }))
+            .expect("colour write");
+        assert_eq!(
+            plan.body["characteristics"][1]["value"],
+            json!(80.0),
+            "the shared 0.8 is HAP's 80 percent"
+        );
 
         // A hue-only write skips `Saturation` and must be reported as incomplete so
         // the caller never echoes a partial retained Fact.
@@ -5890,7 +5873,7 @@ mod tests {
         let button_updates = button_projection.initial_updates();
         assert_eq!(
             fact(&button_updates, &button()).payload,
-            json!({ "event": "double_press", "index": 3 })
+            json!({ "action": "double_press", "button": 3 })
         );
         assert!(button_projection.things()[0].schemas_accepted.is_empty());
         assert!(!button_schema().retained);
@@ -5925,11 +5908,21 @@ mod tests {
         )
         .expect("doorbell projection");
         let doorbell_updates = doorbell.initial_updates();
-        assert_eq!(
-            fact(&doorbell_updates, &doorbell_ring()).payload,
-            json!({ "event": "single_press", "volume": 80.0, "muted": false })
-        );
+        // The shared `doorbell.ring@1`: an id for this press and when it was heard.
+        let ring = fact(&doorbell_updates, &doorbell_ring()).payload.clone();
+        let mut keys: Vec<&str> = ring.as_object().expect("object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["pressed_at", "ring_id"], "{ring}");
+        assert!(ring["ring_id"].as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()));
         assert!(!doorbell_ring_schema().retained);
+        // Turning the chime down is not a ring.
+        let quieter = doorbell.event_updates(&json!({
+            "characteristics": [{ "aid": 72, "iid": 10, "value": 20.0 }]
+        }));
+        assert!(
+            quieter.iter().all(|update| update.schema != doorbell_ring()),
+            "{quieter:?}"
+        );
     }
 
     #[test]
@@ -5976,12 +5969,7 @@ mod tests {
         );
         assert_eq!(
             fact(&updates, &media_player()).payload,
-            json!({
-                "state": "pause",
-                "target_state": "play",
-                "volume": 35.0,
-                "muted": true
-            })
+            json!({ "state": "paused", "volume": 0.35, "muted": true })
         );
         // One HAP service, one Thing: the two schemas never straddle services.
         assert_eq!(projection.things().len(), 1);
@@ -5994,19 +5982,27 @@ mod tests {
         assert_eq!(body["characteristics"][0]["iid"], json!(17));
         assert_eq!(body["characteristics"][0]["value"], json!(8));
 
-        let (body, _) = projection
-            .write_body(&path, &media_player(), &json!({ "target_state": "stop" }))
+        // The shared `media_player@1` actions, the same the app sends to every player.
+        let (body, normalized) = projection
+            .write_body(&path, &media_player(), &json!({ "action": "stop" }))
             .expect("media target write");
         assert_eq!(body["characteristics"][0]["iid"], json!(19));
         assert_eq!(body["characteristics"][0]["value"], json!(2));
-        // A read-only media state must never be written as a target.
-        assert!(projection
-            .write_body(
-                &path,
-                &media_player(),
-                &json!({ "target_state": "loading" })
-            )
-            .is_none());
+        assert_eq!(normalized, json!({ "state": "idle" }));
+        let (body, _) = projection
+            .write_body(&path, &media_player(), &json!({ "action": "play" }))
+            .expect("play");
+        assert_eq!(body["characteristics"][0]["value"], json!(0));
+        // An action a television has no characteristic for is refused, never guessed.
+        for refused in [
+            json!({ "action": "next" }),
+            json!({ "target_state": "stop" }),
+        ] {
+            assert!(
+                projection.write_body(&path, &media_player(), &refused).is_none(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]
@@ -6101,14 +6097,14 @@ mod tests {
         .expect("projection");
         let blind_updates = projection.initial_updates();
         let payload = fact(&blind_updates, &blind()).payload.clone();
-        assert_eq!(payload["position"], json!(60));
-        assert_eq!(payload["target_position"], json!(100));
+        assert_eq!(payload["position"], json!(0.6));
+        assert_eq!(payload["target_position"], json!(1.0));
         assert_eq!(payload["state"], json!("opening"));
         assert_eq!(payload["obstructed"], json!(true));
-        assert_eq!(payload["tilt"], json!(75.0));
+        assert_eq!(payload["tilt"], json!(0.75));
         assert_eq!(payload["target_tilt"], json!(0.0));
-        assert_eq!(payload["vertical_tilt"], json!(50.0));
-        assert_eq!(payload["target_vertical_tilt"], json!(100.0));
+        assert_eq!(payload["vertical_tilt"], json!(0.5));
+        assert_eq!(payload["target_vertical_tilt"], json!(1.0));
         assert!(
             payload.get("target_position").is_some(),
             "6B must never be read as a covering position"
@@ -6116,9 +6112,9 @@ mod tests {
 
         let path = Path::new("/homekit/patio-blind").expect("path");
         let (body, normalized) = projection
-            .write_body(&path, &blind(), &json!({ "tilt": 100 }))
+            .write_body(&path, &blind(), &json!({ "tilt": 1.0 }))
             .expect("tilt write");
-        assert_eq!(normalized, json!({ "tilt": 100 }));
+        assert_eq!(normalized, json!({ "tilt": 1.0 }));
         assert_eq!(body["characteristics"][0]["iid"], json!(14));
         assert_eq!(body["characteristics"][0]["value"], json!(90));
     }

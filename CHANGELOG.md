@@ -56,6 +56,24 @@ The first version. Totem is built from source; there are no packaged releases.
   removing one leaves the others running. A camera's password is only sent to that camera. A
   configuration with one camera keeps working unchanged.
 - The Apple Home bridge offers every device it can show by default (`scope = "/**"`).
+- Integrations that report the same kind of reading now report it the same way, so any of them
+  can run together on one hub (WLED, TP-Link and Zigbee lights, Cameras and Frigate could not):
+  a blind's position from 0 closed to 1 open, colour saturation from 0 to 1, button presses as
+  `press`, `double_press`, `long_press` and the like, media volume from 0 to 1 with `playing`,
+  `paused`, `idle` and `off`, and one shape for a doorbell ring.
+- Camera detections and doorbell rings are no longer kept in history by default, for every
+  camera integration alike. `keep_camera_events = true` under `[daemon]` keeps them. See
+  [Security](docs/security.md#camera-detections-and-doorbell-rings).
+- Helpers: a utility meter on a power reading counts the energy used over time, in kWh. It
+  used to add up the change in watts.
+- History recorded before these changes is kept as it was recorded and is not converted:
+  HomeKit blinds' positions and HomeKit television volume are whole percent (40, not 0.4);
+  Tuya, Zigbee and HomeKit light saturation is percent; WLED colour is `h`, `s` and `v`;
+  Zigbee remote presses use the remote's own words (`single`, `double`, `hold`), HomeKit presses
+  are `{event, index}`, and ESPHome button presses sent to a device appear as `button@1`;
+  HomeKit televisions' states are `play`, `pause` and `stop`; HomeKit doorbell rings are
+  `{event, volume, muted}`; Frigate, Nest and UniFi Protect detections and rings stay in
+  history; a utility meter on a power reading shows a total in `W` that is not energy.
 - Run in a real home on real equipment: Insteon, Philips Hue, Lutron Caseta, Genie Aladdin
   Connect, Home Assistant, weather, and sunrise and sunset. The others have been tested against
   simulated devices built from each maker's published protocol.

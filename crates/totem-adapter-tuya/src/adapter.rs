@@ -388,20 +388,7 @@ pub fn outlet_schema() -> Schema {
 /// Descriptor for `color@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn color_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse("color@1").expect("static color@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["hue", "saturation"],
-            "properties": {
-                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
-                "saturation": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized hue in degrees and saturation in percent")
+    totem_adapter_sdk::schemas::color_schema()
 }
 
 /// Descriptor for `fan@1` (retained, [`SafetyClass::Standard`]).
@@ -410,26 +397,10 @@ pub fn fan_schema() -> Schema {
     totem_adapter_sdk::schemas::fan_schema()
 }
 
-/// Descriptor for `blind@1` (retained, **[`SafetyClass::Critical`]**).
-///
-/// A blind is a physical barrier, so the core downgrades an unpinned path-glob grant on a newly
-/// mounted thing to `Ask` until a host pins it.
+/// Descriptor for `blind@1`: the shared definition, `0.0` fully closed to `1.0` fully open.
 #[must_use]
 pub fn blind_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse("blind@1").expect("static blind@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "tilt": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "state": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized blind position, tilt and actuation (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::blind_schema()
 }
 
 /// Descriptor for `power@1` (retained, [`SafetyClass::Standard`]).
@@ -468,8 +439,8 @@ pub fn mapped_surfaces(map: &DpMap) -> Vec<TotemSurface> {
 
 /// The descriptors for a set of surfaces.
 ///
-/// A host registers only what its mapping projects: `blind@1` is safety-critical, so claiming it
-/// without a blind data point would ask the core for a grant the deployment has no use for.
+/// A host registers only what its mapping projects, so a device without a blind data point never
+/// shows a blind.
 #[must_use]
 pub fn schemas_for_surfaces(surfaces: &[TotemSurface]) -> Vec<Schema> {
     surfaces
@@ -1409,11 +1380,12 @@ mod tests {
                 .iter()
                 .find(|schema| schema.name.as_str() == "blind@1")
                 .map(|schema| schema.safety),
-            Some(SafetyClass::Critical)
+            Some(SafetyClass::Standard),
+            "a blind shades a window; it is not a barrier"
         );
 
         let downgraded = Schema::new(
-            SchemaName::parse("blind@1").unwrap(),
+            SchemaName::parse("cover@1").unwrap(),
             serde_json::json!({ "type": "object" }),
         )
         .with_safety(SafetyClass::Standard);

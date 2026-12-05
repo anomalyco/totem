@@ -501,7 +501,7 @@ async fn a_meter_cannot_read_itself() {
 }
 
 #[tokio::test]
-async fn a_power_meter_reports_watts_from_a_power_totalizer() {
+async fn a_power_meter_counts_energy_not_watts() {
     let harness = TestHarness::new();
     harness
         .register_thing(SOLAR, vec![power_watts()], Vec::new())
@@ -521,21 +521,31 @@ async fn a_power_meter_reports_watts_from_a_power_totalizer() {
         .expect("power meter must mount");
 
     let initial = as_meter(common::expect_fact(&harness, POWER, utility_meter()).await);
-    assert_eq!(initial.unit, "W");
+    assert_eq!(initial.unit, "kWh");
 
     harness
         .emit(SOLAR, power_watts(), json!({ "watts": 500.0 }))
         .expect("source fact must be accepted");
-    let baseline = meter_with_samples(&harness, POWER, 1).await;
-    assert_close(baseline.total, 0.0, "baseline only");
-    assert_eq!(baseline.last_source_value, Some(500.0));
+    let first = meter_with_samples(&harness, POWER, 1).await;
+    assert_close(first.total, 0.0, "no time has passed at the first reading");
+    assert_eq!(first.last_source_value, Some(500.0));
 
+    // A rise from 500 W to 575 W is not 75 of anything: only the energy drawn in the moment
+    // between the two readings counts, far below a watt-hour.
     harness
         .emit(SOLAR, power_watts(), json!({ "watts": 575.0 }))
         .expect("source fact must be accepted");
-    let after = meter_with_samples(&harness, POWER, 2).await;
-    assert_close(after.total, 75.0, "delta in watts");
-    assert_eq!(after.unit, "W");
+    let second = meter_with_samples(&harness, POWER, 2).await;
+    assert!(second.total < 0.001, "counted watts as energy: {}", second.total);
+    assert_eq!(second.unit, "kWh");
+
+    // Power falling is not a counter reset.
+    harness
+        .emit(SOLAR, power_watts(), json!({ "watts": 100.0 }))
+        .expect("source fact must be accepted");
+    let third = meter_with_samples(&harness, POWER, 3).await;
+    assert!(third.total < 0.001, "a drop in power was added: {}", third.total);
+    assert_eq!(third.resets, 0);
 }
 
 // ---------------------------------------------------------------------------

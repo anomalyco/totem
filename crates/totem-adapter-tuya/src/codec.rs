@@ -33,17 +33,18 @@
 //! | switch | `switch@1` | `{"on": <bool>}` |
 //! | outlet | `outlet@1` | `{"on": <bool>, "in_use"?: <bool>}` |
 //! | brightness | `brightness@1` | `{"level": 0.0..=1.0}` |
-//! | color | `color@1` | `{"hue": 0..=360, "saturation": 0..=100}` |
+//! | color | `color@1` | `{"hue": 0..=360, "saturation": 0.0..=1.0}` (the device counts percent) |
 //! | color_temp | `color_temp@1` | `{"kelvin": 1000..=20000}` |
-//! | blind | `blind@1` | `{"position": 0.0..=1.0, "tilt"?: 0.0..=1.0}` |
+//! | blind | `blind@1` | `{"position": 0.0..=1.0, "tilt"?: 0.0..=1.0}`, 1.0 fully open |
 //! | fan | `fan@1` | `{"on": <bool>, "speed"?: 0..=100}` |
 //! | power | `power@1` | `{"watts": <number>, "volts"?, "amps"?}` |
 //!
 //! # Safety classification
 //!
-//! `blind@1` actuates a physical barrier and is registered [`SafetyClass::Critical`] by the host;
-//! see [`CRITICAL_SCHEMA_TAGS`] and `crate::adapter::validate_schemas`. Every other surface this
-//! adapter projects is an ordinary actuation surface and stays standard.
+//! Every surface this adapter projects is an ordinary actuation surface and stays standard,
+//! `blind@1` included: a blind shades a window and is not a barrier (the shared definition in
+//! `totem_adapter_sdk::schemas::blind_schema` says why). [`CRITICAL_SCHEMA_TAGS`] and
+//! `crate::adapter::validate_schemas` still refuse a barrier surface registered below critical.
 //!
 //! # Values are validated, never clamped
 //!
@@ -80,7 +81,7 @@ pub const COLOR_SCHEMA_TAG: &str = "color@1";
 /// Schema tag of a normalized colour-temperature thing.
 pub const COLOR_TEMP_SCHEMA_TAG: &str = "color_temp@1";
 
-/// Schema tag of a normalized blind thing, which is safety-critical.
+/// Schema tag of a normalized blind thing (`0.0` fully closed, `1.0` fully open).
 pub const BLIND_SCHEMA_TAG: &str = "blind@1";
 
 /// Schema tag of a fan thing.
@@ -92,9 +93,10 @@ pub const POWER_SCHEMA_TAG: &str = "power@1";
 /// Schema tags this adapter classifies as safety-critical.
 ///
 /// A host must register every one of these at `SafetyClass::Critical`; see
-/// [`is_critical_schema_tag`]. This adapter projects `blind@1` and refuses to register the others
-/// below critical, so a future barrier surface cannot be mounted as standard by accident.
-pub const CRITICAL_SCHEMA_TAGS: &[&str] = &["cover@1", "lock@1", "valve@1", "alarm@1", "blind@1"];
+/// [`is_critical_schema_tag`]. This adapter projects none of them today and refuses to register
+/// any of them below critical, so a future barrier surface cannot be mounted as standard by
+/// accident.
+pub const CRITICAL_SCHEMA_TAGS: &[&str] = &["cover@1", "lock@1", "valve@1", "alarm@1"];
 
 /// Every schema tag this adapter emits.
 pub const EMITTED_SCHEMA_TAGS: &[&str] = &[
@@ -828,17 +830,21 @@ impl TuyaCodec {
                 out.insert(binding.dp, value);
             }
             TotemSurface::Blind => {
-                let position = patch.position.ok_or_else(|| {
-                    EncodeFailure::OutOfRange("a blind command must carry a position".to_string())
-                })?;
-                let binding = self
-                    .map
-                    .binding(channel, surface, DpField::Position)
-                    .ok_or_else(|| missing(DpField::Position))?;
-                let value = binding
-                    .write_percent(position)
-                    .ok_or_else(|| out_of_range(DpField::Position))?;
-                out.insert(binding.dp, value);
+                if patch.position.is_none() && patch.tilt.is_none() {
+                    return Err(EncodeFailure::OutOfRange(
+                        "a blind command must carry a position or a tilt".to_string(),
+                    ));
+                }
+                if let Some(position) = patch.position {
+                    let binding = self
+                        .map
+                        .binding(channel, surface, DpField::Position)
+                        .ok_or_else(|| missing(DpField::Position))?;
+                    let value = binding
+                        .write_percent(position)
+                        .ok_or_else(|| out_of_range(DpField::Position))?;
+                    out.insert(binding.dp, value);
+                }
 
                 if let Some(tilt) = patch.tilt {
                     let binding = self
@@ -1039,14 +1045,17 @@ pub fn surface_payload(surface: TotemSurface, view: &ChannelView) -> Option<Valu
             .level
             .map(|level| json!({ "level": f64::from(level) / 100.0 })),
         TotemSurface::Color => match (view.hue, view.saturation) {
-            (Some(hue), Some(saturation)) => Some(json!({ "hue": hue, "saturation": saturation })),
+            (Some(hue), Some(saturation)) => Some(json!({
+                "hue": hue,
+                "saturation": f64::from(saturation.min(100)) / 100.0
+            })),
             _ => None,
         },
         TotemSurface::ColorTemp => view.kelvin.map(|kelvin| json!({ "kelvin": kelvin })),
         TotemSurface::Blind => view.position.map(|position| {
-            let mut payload = json!({ "position": f64::from(position) / 100.0 });
+            let mut payload = json!({ "position": f64::from(position.min(100)) / 100.0 });
             if let Some(tilt) = view.tilt {
-                payload["tilt"] = json!(f64::from(tilt) / 100.0);
+                payload["tilt"] = json!(f64::from(tilt.min(100)) / 100.0);
             }
             payload
         }),
@@ -1134,9 +1143,10 @@ pub fn parse_command_payload(tag: &str, payload: &Value) -> Result<CommandPatch,
             if !(0.0..=360.0).contains(&hue) {
                 return Err(unsupported("hue must be within 0..=360".to_string()));
             }
-            let saturation = number("saturation")?;
+            // `color@1` counts saturation from 0.0 to 1.0; the device counts whole percent.
+            let saturation = number("saturation")? * 100.0;
             if !(0.0..=100.0).contains(&saturation) {
-                return Err(unsupported("saturation must be within 0..=100".to_string()));
+                return Err(unsupported("saturation must be within 0.0..=1.0".to_string()));
             }
             Ok(CommandPatch {
                 hue: Some(hue.round() as u16),
@@ -1176,48 +1186,51 @@ pub fn parse_command_payload(tag: &str, payload: &Value) -> Result<CommandPatch,
             })
         }
         Some(TotemSurface::Blind) => {
-            let position = if let Some(raw) = payload.get("position") {
+            // `blind@1` counts from 0.0 fully closed to 1.0 fully open; the device counts whole
+            // percent, and a binding marked `invert` turns it round for a device that counts
+            // the other way.
+            let percent = |field: &str| -> Result<Option<u8>, AlgebraError> {
+                let Some(raw) = payload.get(field) else {
+                    return Ok(None);
+                };
                 let raw = raw
                     .as_f64()
                     .filter(|value| value.is_finite())
-                    .ok_or_else(|| unsupported("position must be a number".to_string()))?;
+                    .ok_or_else(|| unsupported(format!("{field} must be a number")))?;
                 if !(0.0..=1.0).contains(&raw) {
-                    return Err(unsupported("position must be within 0.0..=1.0".to_string()));
+                    return Err(unsupported(format!("{field} must be within 0.0..=1.0")));
                 }
-                (raw * 100.0).round().clamp(0.0, 100.0) as u8
-            } else if let Some(raw) = payload.get("target_position") {
-                let raw = raw
-                    .as_f64()
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| unsupported("target_position must be a number".to_string()))?;
-                if !(0.0..=100.0).contains(&raw) {
-                    return Err(unsupported(
-                        "target_position must be within 0..=100".to_string(),
-                    ));
-                }
-                raw.round().clamp(0.0, 100.0) as u8
-            } else {
-                return Err(unsupported(
-                    "a blind command must carry 'position' or 'target_position'".to_string(),
-                ));
+                Ok(Some((raw * 100.0).round().clamp(0.0, 100.0) as u8))
             };
-
-            let tilt = match payload.get("tilt") {
-                Some(raw) => {
-                    let raw = raw
-                        .as_f64()
-                        .filter(|value| value.is_finite())
-                        .ok_or_else(|| unsupported("tilt must be a number".to_string()))?;
-                    if !(0.0..=1.0).contains(&raw) {
-                        return Err(unsupported("tilt must be within 0.0..=1.0".to_string()));
-                    }
-                    Some((raw * 100.0).round().clamp(0.0, 100.0) as u8)
+            let action = match payload.get("action").and_then(Value::as_str) {
+                Some("open") => Some(100),
+                Some("close") => Some(0),
+                Some("stop") => {
+                    return Err(unsupported(
+                        "this blind has no stop data point; set a position instead".to_string(),
+                    ))
+                }
+                Some(other) => {
+                    return Err(unsupported(format!(
+                        "unsupported blind action '{}'; expected open or close",
+                        other.chars().take(16).collect::<String>()
+                    )))
                 }
                 None => None,
             };
+            let position = action
+                .or(percent("position")?)
+                .or(percent("target_position")?);
+            let tilt = percent("tilt")?.or(percent("target_tilt")?);
+            if position.is_none() && tilt.is_none() {
+                return Err(unsupported(
+                    "a blind command must carry 'position', 'target_position', 'tilt' or 'action'"
+                        .to_string(),
+                ));
+            }
 
             Ok(CommandPatch {
-                position: Some(position),
+                position,
                 tilt,
                 ..CommandPatch::default()
             })
@@ -1253,17 +1266,21 @@ pub fn response_payload(surface: TotemSurface, patch: &CommandPatch) -> Value {
         }),
         TotemSurface::Color => json!({
             "hue": patch.hue.unwrap_or_default(),
-            "saturation": patch.saturation.unwrap_or_default()
+            "saturation": f64::from(patch.saturation.unwrap_or_default().min(100)) / 100.0
         }),
         TotemSurface::ColorTemp => json!({ "kelvin": patch.kelvin.unwrap_or_default() }),
         TotemSurface::Blind => {
-            let mut payload = json!({
-                "position": f64::from(patch.position.unwrap_or_default()) / 100.0
-            });
-            if let Some(tilt) = patch.tilt {
-                payload["tilt"] = json!(f64::from(tilt) / 100.0);
+            let mut payload = Map::new();
+            if let Some(position) = patch.position {
+                payload.insert(
+                    "position".to_string(),
+                    json!(f64::from(position.min(100)) / 100.0),
+                );
             }
-            payload
+            if let Some(tilt) = patch.tilt {
+                payload.insert("tilt".to_string(), json!(f64::from(tilt.min(100)) / 100.0));
+            }
+            Value::Object(payload)
         }
         TotemSurface::Power => json!({ "ok": true }),
     }
@@ -1449,12 +1466,11 @@ mod tests {
 
     #[test]
     fn critical_tags_are_the_barrier_surfaces() {
-        assert!(is_critical_schema_tag(BLIND_SCHEMA_TAG));
+        assert!(!is_critical_schema_tag(BLIND_SCHEMA_TAG));
         assert!(is_critical_schema_tag("cover@1"));
         assert!(is_critical_schema_tag("lock@1"));
         assert!(!is_critical_schema_tag(SWITCH_SCHEMA_TAG));
         assert!(!is_critical_schema_tag(POWER_SCHEMA_TAG));
-        assert!(TotemSurface::Blind.is_critical());
     }
 
     #[test]
@@ -1653,7 +1669,7 @@ mod tests {
             TuyaInput::Command {
                 key: key("channel/0"),
                 schema: schema(COLOR_SCHEMA_TAG),
-                payload: json!({ "hue": 120.0, "saturation": 100.0 }),
+                payload: json!({ "hue": 120.0, "saturation": 1.0 }),
                 now_s: 1,
             },
         );
@@ -1662,7 +1678,7 @@ mod tests {
             other => panic!("expected a send request, got {other:?}"),
         };
         assert_eq!(plan.dps[&5], DpValue::Text("00ff00".to_string()));
-        assert_eq!(plan.response, json!({ "hue": 120, "saturation": 100 }));
+        assert_eq!(plan.response, json!({ "hue": 120, "saturation": 1.0 }));
     }
 
     #[test]
@@ -1742,11 +1758,16 @@ mod tests {
 
         let patch = parse_command_payload(
             COLOR_SCHEMA_TAG,
-            &json!({ "hue": 359.6, "saturation": 100.0 }),
+            &json!({ "hue": 359.6, "saturation": 1.0 }),
         )
         .unwrap();
         assert_eq!(patch.hue, Some(360));
         assert_eq!(patch.saturation, Some(100));
+        assert!(parse_command_payload(
+            COLOR_SCHEMA_TAG,
+            &json!({ "hue": 10.0, "saturation": 80.0 })
+        )
+        .is_err(), "saturation is 0.0 to 1.0, never percent");
         assert!(parse_command_payload(
             COLOR_SCHEMA_TAG,
             &json!({ "hue": 400.0, "saturation": 1.0 })
@@ -1771,9 +1792,14 @@ mod tests {
         let patch = parse_command_payload(BLIND_SCHEMA_TAG, &json!({ "position": 0.5 })).unwrap();
         assert_eq!(patch.position, Some(50));
         let patch =
-            parse_command_payload(BLIND_SCHEMA_TAG, &json!({ "target_position": 25 })).unwrap();
+            parse_command_payload(BLIND_SCHEMA_TAG, &json!({ "target_position": 0.25 })).unwrap();
         assert_eq!(patch.position, Some(25));
-        assert!(parse_command_payload(BLIND_SCHEMA_TAG, &json!({ "position": 1.5 })).is_err());
+        let patch = parse_command_payload(BLIND_SCHEMA_TAG, &json!({ "action": "open" })).unwrap();
+        assert_eq!(patch.position, Some(100));
+        let patch = parse_command_payload(BLIND_SCHEMA_TAG, &json!({ "tilt": 0.3 })).unwrap();
+        assert_eq!((patch.position, patch.tilt), (None, Some(30)));
+        assert!(parse_command_payload(BLIND_SCHEMA_TAG, &json!({ "position": 50 })).is_err());
+        assert!(parse_command_payload(BLIND_SCHEMA_TAG, &json!({ "action": "stop" })).is_err());
         assert!(parse_command_payload(BLIND_SCHEMA_TAG, &json!({})).is_err());
 
         assert!(parse_command_payload(POWER_SCHEMA_TAG, &json!({ "watts": 1.0 })).is_err());

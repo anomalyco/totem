@@ -127,8 +127,9 @@ use crate::backend::{
     MAX_EVENTS_PER_POLL,
 };
 use crate::error::{CameraError, CameraResult};
+use totem_adapter_sdk::schemas::CameraEventHistory;
 use crate::schemas::{
-    availability, availability_schema, camera_info, camera_schemas_with_privacy,
+    availability, availability_schema, camera_info, camera_schemas_with_history,
     camera_stream_offer, camera_stream_request, detection, doorbell_ring, motion, ptz_request,
     ptz_response, Availability, PtzRequest, StreamRequest, MIN_OFFER_TTL_SECS,
 };
@@ -278,11 +279,10 @@ pub struct CameraAdapterConfig {
     /// ONVIF backend configured with a username and password MUST be paired with this
     /// declaration. The handle is an opaque name, never the credential itself.
     pub camera_secret_handle: Option<String>,
-    /// When `true`, `detection@1` and `doorbell.ring@1` are registered `ephemeral`, so no
-    /// `Storage` and no `Agent` subscriber can ever receive them. See
-    /// [`crate::schemas::camera_schemas_with_privacy`] for why this is the only hard
-    /// enforcement available until `totem-core` grows a `private` label.
-    pub ephemeral_analytics: bool,
+    /// Whether `detection@1` and `doorbell.ring@1` are kept in history: the hub's one rule,
+    /// the same for every integration that reports them. Live only by default. See
+    /// [`crate::schemas::camera_schemas_with_history`].
+    pub event_history: CameraEventHistory,
 }
 
 impl CameraAdapterConfig {
@@ -305,7 +305,7 @@ impl CameraAdapterConfig {
             registry: None,
             egress_cidrs: LOCAL_EGRESS_CIDRS.iter().map(|c| c.to_string()).collect(),
             camera_secret_handle: None,
-            ephemeral_analytics: false,
+            event_history: CameraEventHistory::default(),
         };
         config.validate()?;
         Ok(config)
@@ -444,15 +444,13 @@ impl CameraAdapterConfig {
         Ok(self)
     }
 
-    /// Registers `detection@1` and `doorbell.ring@1` as `ephemeral` when `enabled`.
+    /// Follows the hub's rule for whether detections and doorbell rings are kept in history.
     ///
-    /// `ephemeral` is the only privacy enforcement `totem-core` offers for these two schemas
-    /// today: no `Storage` and no `Agent` subscriber can receive them, whatever grants exist.
-    /// The cost is that they never reach storage either, so detections and doorbell presses
-    /// become live-only. Both schemas are private-class by convention and MUST NOT be granted
-    /// to Agent-class principals; see [`crate::schemas`].
-    pub fn with_ephemeral_analytics(mut self, enabled: bool) -> Self {
-        self.ephemeral_analytics = enabled;
+    /// Live only (the default) registers both `ephemeral`: no `Storage` and no `Agent`
+    /// subscriber can receive them, whatever grants exist. The hub passes the same rule to
+    /// every integration that reports them, so their definitions never differ.
+    pub fn with_event_history(mut self, history: CameraEventHistory) -> Self {
+        self.event_history = history;
         self
     }
 
@@ -803,7 +801,7 @@ impl CameraAdapter {
             // The manifest's egress rule and the policy a backend must use come from the same
             // list, so the capability-diff gate sees exactly what the adapter may dial.
             .egress_local_only(self.config.egress_cidrs.clone())
-            .register_schemas(camera_schemas_with_privacy(self.config.ephemeral_analytics))
+            .register_schemas(camera_schemas_with_history(self.config.event_history))
             .register_schema(availability_schema())
             .emit_schemas(emitted.clone())
             .accept_schemas(accepted.clone())

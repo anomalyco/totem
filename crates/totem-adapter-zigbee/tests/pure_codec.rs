@@ -235,7 +235,7 @@ fn the_payload_shapes_match_the_workspace_conventions() {
     );
     assert_eq!(
         upsert(&deltas, "lamp/color"),
-        Some(&json!({ "hue": 120.0, "saturation": 50.0 }))
+        Some(&json!({ "hue": 120.0, "saturation": 0.5 }))
     );
     assert_eq!(
         upsert(&deltas, "lamp/availability"),
@@ -249,23 +249,31 @@ fn cover_and_blind_positions_are_normalized_with_zero_closed() {
     let (_, deltas) = codec()
         .decode_frame(
             &state,
-            frame("zigbee2mqtt/blind", r#"{"position":0,"tilt":100}"#),
+            frame("zigbee2mqtt/blind", r#"{"position":40,"tilt":100}"#),
         )
         .expect("state decodes");
     assert_eq!(
         upsert(&deltas, "blind/cover"),
-        Some(&json!({ "position": 0.0, "tilt": 1.0 }))
+        Some(&json!({ "position": 0.4, "tilt": 1.0 }))
     );
     assert_eq!(
         upsert(&deltas, "blind/blind"),
-        Some(&json!({ "position": 0.0, "tilt": 1.0 }))
+        Some(&json!({ "position": 0.4, "tilt": 1.0 }))
     );
 }
 
 #[test]
 fn a_stateless_button_emits_an_event_and_never_state() {
     let state = discovered(FULL_INVENTORY);
-    for action in ["single", "double", "hold", "release"] {
+    for (action, shared) in [
+        ("single", json!({ "action": "press" })),
+        ("double", json!({ "action": "double_press" })),
+        ("hold", json!({ "action": "hold_press" })),
+        ("release", json!({ "action": "hold_release" })),
+        ("2_single", json!({ "action": "press", "button": 2 })),
+        ("button_3_double", json!({ "action": "double_press", "button": 3 })),
+        ("brightness_up", json!({ "action": "brightness_up" })),
+    ] {
         let (_, deltas) = codec()
             .decode_frame(
                 &state,
@@ -283,7 +291,7 @@ fn a_stateless_button_emits_an_event_and_never_state() {
         let (event_key, schema, payload) = event.expect("a press is an event");
         assert_eq!(event_key.as_str(), "remote/button");
         assert_eq!(schema.as_str(), "button@1");
-        assert_eq!(payload, &json!({ "action": action }));
+        assert_eq!(payload, &shared, "{action}");
         assert!(upsert(&deltas, "remote/button").is_none());
     }
 }
@@ -321,6 +329,48 @@ fn commands_round_trip_through_the_stream_adapter_trait() {
         Some(&json!({ "on": false }))
     );
     assert_eq!(next.device_count(), state.device_count());
+}
+
+#[test]
+fn a_colour_command_turns_the_shared_saturation_into_the_bridge_percent() {
+    let state = discovered(FULL_INVENTORY);
+    let published = StreamAdapter::encode_command(
+        &codec(),
+        &state,
+        &key("lamp/color"),
+        command("color@1", json!({ "hue": 200.0, "saturation": 0.8 })),
+    )
+    .expect("command encodes");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&published.payload).expect("json"),
+        json!({ "color": { "hue": 200.0, "saturation": 80.0 } })
+    );
+    assert!(
+        StreamAdapter::encode_command(
+            &codec(),
+            &state,
+            &key("lamp/color"),
+            command("color@1", json!({ "hue": 200.0, "saturation": 80.0 })),
+        )
+        .is_err(),
+        "a percent is refused, never sent as a fraction of one"
+    );
+}
+
+#[test]
+fn a_blind_moves_to_a_target_position() {
+    let state = discovered(FULL_INVENTORY);
+    let published = StreamAdapter::encode_command(
+        &codec(),
+        &state,
+        &key("blind/blind"),
+        command("blind@1", json!({ "target_position": 0.25 })),
+    )
+    .expect("command encodes");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&published.payload).expect("json"),
+        json!({ "position": 25 })
+    );
 }
 
 #[test]

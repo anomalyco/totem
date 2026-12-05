@@ -75,6 +75,26 @@ The vault is locked with a key. You choose how the hub gets it:
 Backups contain the vault and its key file, and are themselves locked with your backup
 passphrase.
 
+## Camera detections and doorbell rings
+
+When a camera sees a person, a package, a vehicle or a pet, or someone presses a doorbell, the
+hub passes it on as it happens: routines run, the app shows it and Apple Home rings. By default
+the hub never keeps these in its history and never gives them to an assistant, whatever access
+the assistant has. Motion and a camera's status are kept as usual; a UniFi Protect camera's
+status includes the time of its last ring.
+
+One setting decides this for the whole hub, for every integration that reports detections or
+rings: Cameras, Frigate, Nest, UniFi Protect and HomeKit doorbells. To keep them in history:
+
+```toml
+[daemon]
+keep_camera_events = true
+```
+
+Restart the hub to apply it. With it on, detections and rings are stored with the rest of the
+history and an assistant with access to the camera can read them. The `ephemeral_analytics`
+setting some camera integrations had is no longer read.
+
 ## Where integrations may connect
 
 Each integration may contact only the addresses you list in its `allowed_cidrs` or

@@ -534,8 +534,8 @@ fn project_cover(facts: &Facts<'_>, p: &mut Projection) {
         return;
     };
     let position = facts.num(family, "position").map(|raw| {
-        // `cover@1` is 0..=1; `blind@1`, `door@1`, `window@1` are integer percent.
-        if family == "cover" {
+        // `cover@1` and `blind@1` are 0..=1; `door@1` and `window@1` are integer percent.
+        if family == "cover" || family == "blind" {
             raw.clamp(0.0, 1.0)
         } else {
             (raw / 100.0).clamp(0.0, 1.0)
@@ -1355,7 +1355,7 @@ mod tests {
         let blind = record("/home/bedroom/blind", &["blind@1"], &[], None);
         let d = device(
             &blind,
-            &[("blind", json!({"position": 40, "state": "stopped"}))],
+            &[("blind", json!({"position": 0.4, "state": "stopped"}))],
         );
         assert_eq!(d.kind, DeviceKind::Cover);
         assert_eq!(d.summary, "Open, 40%");

@@ -30,6 +30,7 @@
 //! read-only: it accepts no Request, exposes no actuator, and never moves a camera head, so
 //! there is nothing here for [`SafetyClass::Critical`] to protect.
 
+use totem_adapter_sdk::schemas::CameraEventHistory;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -178,7 +179,7 @@ pub fn schema_descriptor(schema: UnifiSchema) -> Schema {
 
 /// Every schema descriptor this adapter registers on startup.
 pub fn unifi_schemas() -> Vec<Schema> {
-    unifi_schemas_with_privacy(false)
+    unifi_schemas_with_history(CameraEventHistory::default())
 }
 
 /// Every schema name this adapter emits.
@@ -189,16 +190,15 @@ pub fn unifi_schema_names() -> Vec<SchemaName> {
         .collect()
 }
 
-/// Every schema descriptor, optionally marking the analytics schemas `ephemeral`.
+/// Every schema descriptor, with `detection@1` and `doorbell.ring@1` kept in history or not
+/// as the hub's one rule says.
 ///
-/// `detection@1` and `doorbell.ring@1` are **private-class by convention**, exactly as
-/// `totem-adapter-camera` documents them: invariant 11 names camera events `private`, and
-/// `totem-core`'s `Schema` has no `private` flag, so they must not be granted to Agent-class
-/// principals. The one hard enforcement the core does offer is `ephemeral`, which keeps them
-/// away from `Storage` and `Agent` subscribers whatever the grants say — at the cost of
-/// making detections and rings live-only. `motion@1` is never touched here: its descriptor
-/// must stay identical to the Home Assistant bridge's.
-pub fn unifi_schemas_with_privacy(ephemeral_analytics: bool) -> Vec<Schema> {
+/// Cameras, Frigate, Nest and UniFi Protect all report these two under one definition, so
+/// whether they are kept is decided once for the hub ([`CameraEventHistory`]), never per
+/// integration. Live only (the default) registers them `ephemeral`, which keeps them away
+/// from `Storage` and `Agent` subscribers whatever the grants say. `motion@1` is never
+/// touched here: its descriptor is the shared one.
+pub fn unifi_schemas_with_history(history: CameraEventHistory) -> Vec<Schema> {
     let mut schemas = vec![
         presence_schema(),
         motion_schema(),
@@ -207,11 +207,9 @@ pub fn unifi_schemas_with_privacy(ephemeral_analytics: bool) -> Vec<Schema> {
         camera_status_schema(),
         availability_schema(),
     ];
-    if ephemeral_analytics {
-        for schema in schemas.iter_mut() {
-            if schema.name == detection() || schema.name == doorbell_ring() {
-                schema.ephemeral = true;
-            }
+    for schema in schemas.iter_mut() {
+        if schema.name == detection() || schema.name == doorbell_ring() {
+            schema.ephemeral = history.ephemeral();
         }
     }
     schemas
@@ -300,12 +298,13 @@ mod tests {
 
     #[test]
     fn privacy_mode_marks_only_the_analytics_schemas_ephemeral() {
-        let schemas = unifi_schemas_with_privacy(true);
+        let schemas = unifi_schemas_with_history(CameraEventHistory::LiveOnly);
         for schema in &schemas {
             let ephemeral = schema.name == detection() || schema.name == doorbell_ring();
             assert_eq!(schema.ephemeral, ephemeral, "{}", schema.name.as_str());
         }
-        let plain = unifi_schemas();
+        assert_eq!(schemas, unifi_schemas(), "live only is the default");
+        let plain = unifi_schemas_with_history(CameraEventHistory::Kept);
         assert!(plain.iter().all(|schema| !schema.ephemeral));
     }
 

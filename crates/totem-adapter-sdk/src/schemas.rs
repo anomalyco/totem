@@ -158,6 +158,350 @@ pub fn power_watts() -> SchemaName {
     SchemaName::parse("power.watts@1").expect("static schema valid")
 }
 
+/// Canonical schema name for `blind@1` (a window blind, shade or curtain).
+pub fn blind() -> SchemaName {
+    SchemaName::parse("blind@1").expect("static schema valid")
+}
+
+/// Descriptor for `blind@1` (retained, `SafetyClass::Standard`).
+///
+/// One scale and one direction for every integration, the same as `cover@1` and
+/// `brightness@1`: `position` and `tilt` are fractions from `0.0` fully closed to `1.0` fully
+/// open. An integration whose device counts the other way, or in percent, converts at its own
+/// edge; the app, Apple Home, the command line and routines read and write this scale only.
+///
+/// A request carries `position` or `target_position` (both mean "move to"), `tilt` or
+/// `target_tilt`, or `action` (`open`, `close` or `stop`).
+///
+/// # Why `SafetyClass::Standard`
+///
+/// A blind, shade or curtain shades a window; it does not keep anyone in or out. Things that
+/// do (garage doors, gates, barriers) are `cover@1`, which stays [`SafetyClass::Critical`].
+/// Making a blind critical would put every newly added blind behind an approval for no safety
+/// gain, and made the same blind behave differently depending on which integration it came
+/// from.
+pub fn blind_schema() -> Schema {
+    let fraction = json!({ "type": "number", "minimum": 0.0, "maximum": 1.0 });
+    Schema::new(
+        blind(),
+        json!({
+            "type": "object",
+            "properties": {
+                "position": fraction,
+                "target_position": fraction,
+                "tilt": fraction,
+                "target_tilt": fraction,
+                "vertical_tilt": fraction,
+                "target_vertical_tilt": fraction,
+                "state": {
+                    "type": "string",
+                    "enum": ["open", "closed", "opening", "closing", "stopped"]
+                },
+                "obstructed": { "type": "boolean" },
+                "hold_position": { "type": "boolean" },
+                "action": { "type": "string", "enum": ["open", "close", "stop"] }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description(
+        "Window blind position and tilt from 0.0 fully closed to 1.0 fully open",
+    )
+}
+
+/// Canonical schema name for `color@1` (a light's colour as hue and saturation).
+pub fn color() -> SchemaName {
+    SchemaName::parse("color@1").expect("static schema valid")
+}
+
+/// Descriptor for `color@1` (retained, `SafetyClass::Standard`).
+///
+/// One scale for every integration: `hue` in degrees `0.0..=360.0` and `saturation` from
+/// `0.0` (white) to `1.0` (full colour), like `brightness@1`'s level. An integration whose
+/// device counts saturation in percent, in a byte or as CIE `xy` converts at its own edge, so
+/// the app's colour controls, routines and Apple Home send and read this scale only. An
+/// integration that also knows the RGB triple may add `r`, `g` and `b` (`0..=255`).
+///
+/// A request carries `hue` and `saturation`; one of them alone keeps the other as it is,
+/// where the integration can.
+pub fn color_schema() -> Schema {
+    let channel = json!({ "type": "integer", "minimum": 0, "maximum": 255 });
+    Schema::new(
+        color(),
+        json!({
+            "type": "object",
+            "properties": {
+                "hue": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
+                "saturation": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "r": channel,
+                "g": channel,
+                "b": channel
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Light colour: hue in degrees and saturation from 0.0 to 1.0")
+}
+
+/// Canonical schema name for `button@1` (a press a remote or a programmable switch reports).
+pub fn button() -> SchemaName {
+    SchemaName::parse("button@1").expect("static schema valid")
+}
+
+/// The words a `button@1` press is reported with when the device tells them apart.
+///
+/// A remote that names its presses its own way (`brightness_up`, `scene_3`) keeps its word.
+pub const BUTTON_ACTIONS: &[&str] = &[
+    "press",
+    "double_press",
+    "triple_press",
+    "long_press",
+    "hold_press",
+    "hold_release",
+];
+
+/// Descriptor for `button@1` (not retained, `SafetyClass::Standard`).
+///
+/// A press is a moment, not a state, so it is never retained. `action` says what kind of
+/// press it was, in one of [`BUTTON_ACTIONS`] where the device tells them apart; `button`
+/// says which button of a remote with several, counting from 1, when one thing carries them
+/// all. Bluetooth, Zigbee and HomeKit remotes all report this shape, so a routine, the app
+/// and Apple Home read a press the same way whichever integration it came from.
+pub fn button_schema() -> Schema {
+    Schema::new(
+        button(),
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "maxLength": 32 },
+                "button": { "type": "integer", "minimum": 1, "maximum": 255 }
+            }
+        }),
+    )
+    .with_retained(false)
+    .with_safety(SafetyClass::Standard)
+    .with_description("A button press: what kind of press, and which button")
+}
+
+/// Canonical schema name for `media_player@1` (a speaker, TV or streaming box).
+pub fn media_player() -> SchemaName {
+    SchemaName::parse("media_player@1").expect("static schema valid")
+}
+
+/// Longest free text (a title, an artist, a source) a `media_player@1` payload carries.
+pub const MEDIA_TEXT_MAX_CHARS: usize = 256;
+
+/// Descriptor for `media_player@1` (retained, `SafetyClass::Standard`).
+///
+/// One shape for every player: Sonos, Cast, Apple TV, smart TVs, the generic media
+/// integration and HomeKit televisions. A fact carries `state` (`playing`, `paused`, `idle`
+/// or `off`), `volume` from `0.0` to `1.0`, `muted` and what is playing; a request carries one
+/// `action` (`play`, `pause`, `stop`, `next`, `previous`, `set_volume` with `volume`, `mute`,
+/// `unmute`, `select_source` with `source`). An integration whose device counts volume in
+/// percent or names its states its own way converts at its edge, so the app's media controls
+/// work the same on every player. A player that cannot do an action answers with an error.
+pub fn media_player_schema() -> Schema {
+    Schema::new(
+        media_player(),
+        json!({
+        "type": "object",
+        "title": "media_player@1",
+        "description": "Normalized media player state facts and control requests",
+        "oneOf": [
+            {
+                "title": "state",
+                "description": "A media_player@1 fact: the normalized state of one player",
+                "type": "object",
+                "required": ["state"],
+                "additionalProperties": false,
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "enum": ["playing", "paused", "idle", "off"]
+                    },
+                    "volume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "muted": { "type": "boolean" },
+                    "title": { "type": "string", "maxLength": MEDIA_TEXT_MAX_CHARS },
+                    "artist": { "type": "string", "maxLength": MEDIA_TEXT_MAX_CHARS },
+                    "app": { "type": "string", "maxLength": MEDIA_TEXT_MAX_CHARS },
+                    "source": { "type": "string", "maxLength": MEDIA_TEXT_MAX_CHARS }
+                }
+            },
+            {
+                "title": "command",
+                "description": "A media_player@1 request: one action for one player",
+                "type": "object",
+                "required": ["action"],
+                "additionalProperties": false,
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "play",
+                            "pause",
+                            "stop",
+                            "next",
+                            "previous",
+                            "set_volume",
+                            "mute",
+                            "unmute",
+                            "select_source"
+                        ]
+                    },
+                    "volume": {
+                        "description": "Only set_volume accepts this parameter",
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0
+                    },
+                    "source": {
+                        "description": "Only select_source accepts this parameter",
+                        "type": "string",
+                        "maxLength": MEDIA_TEXT_MAX_CHARS
+                    }
+                }
+            }
+        ]
+    }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Normalized media player state and control")
+}
+
+/// Canonical schema name for `detection@1` (a camera saw a person, a package, a vehicle or a
+/// pet).
+pub fn detection() -> SchemaName {
+    SchemaName::parse("detection@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `doorbell.ring@1` (someone pressed a doorbell).
+pub fn doorbell_ring() -> SchemaName {
+    SchemaName::parse("doorbell.ring@1").expect("static schema valid")
+}
+
+/// What a `detection@1` can say was seen.
+pub const DETECTION_KINDS: [&str; 4] = ["person", "package", "vehicle", "pet"];
+
+/// Longest label (a zone, a doorbell button) a camera may attach to a detection or a ring.
+pub const CAMERA_LABEL_MAX_CHARS: usize = 64;
+
+/// Whether camera detections and doorbell rings are kept in the hub's history.
+///
+/// One rule for the whole hub, set once (`[daemon] keep_camera_events`), because the hub
+/// accepts one definition per name: every integration that reports `detection@1` or
+/// `doorbell.ring@1` (Cameras, Frigate, Nest, UniFi Protect, HomeKit doorbells) registers the
+/// definition this rule picks. The default, [`CameraEventHistory::LiveOnly`], registers both
+/// `ephemeral`: the hub delivers them to routines, the app and Apple Home as they happen, and
+/// never to history or to an assistant, whatever access it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraEventHistory {
+    /// Delivered live only: never stored, never given to an assistant. The safe default.
+    #[default]
+    LiveOnly,
+    /// Kept in history like any other event.
+    Kept,
+}
+
+impl CameraEventHistory {
+    /// The rule for a hub whose setting says `keep`.
+    #[must_use]
+    pub fn from_keep(keep: bool) -> Self {
+        if keep {
+            Self::Kept
+        } else {
+            Self::LiveOnly
+        }
+    }
+
+    /// Whether the two names are registered `ephemeral` under this rule.
+    #[must_use]
+    pub fn ephemeral(self) -> bool {
+        self == Self::LiveOnly
+    }
+}
+
+/// Descriptor for `detection@1` (not retained, `SafetyClass::Standard`, `ephemeral` unless the
+/// hub keeps camera events; see [`CameraEventHistory`]).
+///
+/// A detection is a moment: replaying an old "person detected" to a new subscriber would be a
+/// false alarm, so it is never retained. `kind` is one of [`DETECTION_KINDS`], `confidence`
+/// runs from `0.0` to `1.0`, `bbox` is the box in the frame as fractions of its width and
+/// height, `zone` is the camera's own label and `observed_at` is when the camera saw it.
+pub fn detection_schema(history: CameraEventHistory) -> Schema {
+    Schema::new(
+        detection(),
+        json!({
+            "type": "object",
+            "required": ["kind", "confidence", "observed_at"],
+            "properties": {
+                "kind": { "type": "string", "enum": DETECTION_KINDS },
+                "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "bbox": {
+                    "type": ["object", "null"],
+                    "required": ["x", "y", "width", "height"],
+                    "properties": {
+                        "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "width": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "height": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                    },
+                    "additionalProperties": false
+                },
+                "zone": { "type": ["string", "null"], "maxLength": CAMERA_LABEL_MAX_CHARS },
+                "observed_at": { "type": "string", "format": "date-time" }
+            },
+            "additionalProperties": false
+        }),
+    )
+    .with_retained(false)
+    .with_ephemeral(history.ephemeral())
+    .with_safety(SafetyClass::Standard)
+    .with_description(
+        "Camera analytics detection with class, confidence, optional normalised bounding box and optional zone",
+    )
+}
+
+/// Descriptor for `doorbell.ring@1` (not retained, `SafetyClass::Standard`, `ephemeral`
+/// unless the hub keeps camera events; see [`CameraEventHistory`]).
+///
+/// One shape for every doorbell: `ring_id` names this press so a repeated report of it can be
+/// told apart from a second press, `pressed_at` is when it was pressed and `button` is the
+/// doorbell's own label for a doorbell with more than one. A chime's volume and mute are
+/// settings of the chime, not part of a ring, so they are not carried here.
+pub fn doorbell_ring_schema(history: CameraEventHistory) -> Schema {
+    Schema::new(
+        doorbell_ring(),
+        json!({
+            "type": "object",
+            "required": ["ring_id", "pressed_at"],
+            "properties": {
+                "ring_id": { "type": "string", "format": "uuid" },
+                "button": { "type": ["string", "null"], "maxLength": CAMERA_LABEL_MAX_CHARS },
+                "pressed_at": { "type": "string", "format": "date-time" }
+            },
+            "additionalProperties": false
+        }),
+    )
+    .with_retained(false)
+    .with_ephemeral(history.ephemeral())
+    .with_safety(SafetyClass::Standard)
+    .with_description("Doorbell button press reported by a camera")
+}
+
+/// A `doorbell.ring@1` payload for a press happening now, for a doorbell that reports the
+/// press but no id or time of its own (a HomeKit doorbell's switch event).
+#[must_use]
+pub fn doorbell_ring_now() -> serde_json::Value {
+    json!({
+        "ring_id": uuid::Uuid::now_v7().to_string(),
+        "pressed_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
+}
+
 /// Descriptor for `switch@1` (retained, `SafetyClass::Standard`).
 pub fn switch_schema() -> Schema {
     Schema::new(
@@ -832,6 +1176,10 @@ pub fn shared_reading_schemas() -> Vec<Schema> {
         security_system_schema(),
         battery_schema(),
         lock_schema(),
+        blind_schema(),
+        color_schema(),
+        button_schema(),
+        media_player_schema(),
     ]
 }
 

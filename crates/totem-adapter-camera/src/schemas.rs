@@ -50,15 +50,13 @@
 //! 1. `detection@1` and `doorbell.ring@1` are **private-class by convention**. They MUST NOT
 //!    be granted to Agent-class (LLM) principals, and a policy adapter that compiles grants
 //!    must not name them for an agent. This crate cannot enforce that; the grant table can.
-//! 2. The one hard enforcement available today is `ephemeral`, which the core *does* enforce:
-//!    an `ephemeral` schema is never delivered to a `Storage` or `Agent` subscriber, whatever
-//!    grants exist ([`Schema::ephemeral`]). [`camera_schemas_with_privacy`] registers
-//!    `detection@1` and `doorbell.ring@1` as `ephemeral` when asked, and
-//!    `CameraAdapterConfig::with_ephemeral_analytics(true)` makes the adapter build with
-//!    that. The cost is that those two schemas then never reach storage either, so they
-//!    become live-only: a purely real-time system, with no detection history. That is the
-//!    trade until a `private` label exists in the core; it is a documented limitation, not
-//!    an oversight.
+//! 2. The one hard enforcement available is `ephemeral`, which the core *does* enforce: an
+//!    `ephemeral` schema is never delivered to a `Storage` or `Agent` subscriber, whatever
+//!    grants exist ([`Schema::ephemeral`]). Whether the two are `ephemeral` is one rule for
+//!    the whole hub ([`CameraEventHistory`]), because Cameras, Frigate, Nest and UniFi
+//!    Protect must register the same definition. The default is live only (`ephemeral`);
+//!    a hub that keeps camera events in history says so once, for every integration.
+//!    [`camera_schemas_with_history`] builds the descriptors for a rule.
 //!
 //! `motion@1` is deliberately left alone: its descriptor must stay byte-identical to the
 //! Home Assistant bridge's, and changing its flags would make registration conflict.
@@ -94,6 +92,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use totem_adapter_sdk::schemas::CameraEventHistory;
 use totem_adapter_sdk::TypedSchema;
 use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 use totem_media_proxy::{is_valid_source_id, MAX_SOURCE_ID_LEN};
@@ -415,74 +414,21 @@ pub fn motion_schema() -> Schema {
     totem_adapter_sdk::schemas::motion_schema()
 }
 
-/// Descriptor for `detection@1` (non-retained, `SafetyClass::Standard`).
+/// Descriptor for `detection@1` under the hub's default rule (live only, never stored).
 ///
-/// Not retained: a detection is a fact about a moment, and replaying an old "person detected"
-/// to a new subscriber would be a false alarm.
-///
-/// **Private-class by convention.** Invariant 11 names camera events `private`, but
-/// `totem-core`'s [`Schema`] cannot express that label today, so this descriptor MUST NOT be
-/// granted to Agent-class (LLM) principals. [`camera_schemas_with_privacy`] can register it
-/// `ephemeral`, which the core does enforce (no Storage, no Agent), at the cost of making it
-/// live-only. See the module documentation.
+/// Defined once in [`totem_adapter_sdk::schemas::detection_schema`]; whether it is kept in
+/// history is one rule for the whole hub ([`CameraEventHistory`]), so Cameras, Frigate, Nest
+/// and UniFi Protect always register the same definition. See [`camera_schemas_with_history`].
 pub fn detection_schema() -> Schema {
-    Schema::new(
-        detection(),
-        json!({
-            "type": "object",
-            "required": ["kind", "confidence", "observed_at"],
-            "properties": {
-                "kind": { "type": "string", "enum": DETECTION_KINDS },
-                "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "bbox": {
-                    "type": ["object", "null"],
-                    "required": ["x", "y", "width", "height"],
-                    "properties": {
-                        "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                        "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                        "width": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                        "height": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
-                    },
-                    "additionalProperties": false
-                },
-                "zone": { "type": ["string", "null"], "maxLength": MAX_LABEL_LEN },
-                "observed_at": { "type": "string", "format": "date-time" }
-            },
-            "additionalProperties": false
-        }),
-    )
-    .with_retained(false)
-    .with_ephemeral(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description(
-        "Camera analytics detection with class, confidence, optional normalised bounding box and optional zone",
-    )
+    totem_adapter_sdk::schemas::detection_schema(CameraEventHistory::default())
 }
 
-/// Descriptor for `doorbell.ring@1` (non-retained, `SafetyClass::Standard`).
+/// Descriptor for `doorbell.ring@1` under the hub's default rule (live only, never stored).
 ///
-/// **Private-class by convention**, exactly like [`detection_schema`]: invariant 11 names
-/// camera events `private` and `totem-core` cannot express that label, so this descriptor
-/// MUST NOT be granted to Agent-class (LLM) principals. [`camera_schemas_with_privacy`] can
-/// register it `ephemeral`, which the core does enforce.
+/// Defined once in [`totem_adapter_sdk::schemas::doorbell_ring_schema`], like
+/// [`detection_schema`].
 pub fn doorbell_ring_schema() -> Schema {
-    Schema::new(
-        doorbell_ring(),
-        json!({
-            "type": "object",
-            "required": ["ring_id", "pressed_at"],
-            "properties": {
-                "ring_id": { "type": "string", "format": "uuid" },
-                "button": { "type": ["string", "null"], "maxLength": MAX_LABEL_LEN },
-                "pressed_at": { "type": "string", "format": "date-time" }
-            },
-            "additionalProperties": false
-        }),
-    )
-    .with_retained(false)
-    .with_ephemeral(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Doorbell button press reported by a camera")
+    totem_adapter_sdk::schemas::doorbell_ring_schema(CameraEventHistory::default())
 }
 
 /// Descriptor for `ptz.request@1` (non-retained, `SafetyClass::Standard`).
@@ -571,7 +517,7 @@ pub fn availability_schema() -> Schema {
 ///
 /// `detection@1` and `doorbell.ring@1` are **private-class by convention** (invariant 11) and
 /// MUST NOT be granted to Agent-class principals; see the module documentation and
-/// [`camera_schemas_with_privacy`] for the one hard enforcement the core offers today.
+/// [`camera_schemas_with_history`] for the hub's rule on keeping them.
 pub fn camera_schemas() -> Vec<Schema> {
     vec![
         camera_info_schema(),
@@ -585,29 +531,21 @@ pub fn camera_schemas() -> Vec<Schema> {
     ]
 }
 
-/// Returns the camera schema descriptors, optionally marking the analytics schemas
-/// `ephemeral`.
+/// Returns the camera schema descriptors, with `detection@1` and `doorbell.ring@1` kept in
+/// history or not as the hub's one rule says.
 ///
-/// `detection@1` and `doorbell.ring@1` are private-class by convention: invariant 11 says
-/// camera events must never reach an LLM adapter unless a grant names the schema, and
-/// `totem-core`'s [`Schema`] has no `private` flag, so this crate cannot express that label.
-/// When `ephemeral_analytics` is `true` both schemas are registered with
-/// [`Schema::ephemeral`] set, which the core *does* enforce: no `Storage` and no `Agent`
-/// subscriber can ever receive them, whatever grants exist. The cost is that they also never
-/// reach storage, so detections and doorbell presses become live-only.
+/// Live only ([`CameraEventHistory::LiveOnly`], the default) registers both `ephemeral`, which
+/// the core enforces: no `Storage` and no `Agent` subscriber ever receives them, whatever
+/// grants exist. Every integration that reports them takes the same rule from the hub, so
+/// their definitions never differ.
 ///
-/// `motion@1` is never touched: its descriptor must stay byte-identical to the Home Assistant
-/// bridge's, and changing a flag would make registration conflict when both adapters are
-/// mounted. [`availability@1`](availability_schema) is not part of this list either; the
-/// adapter registers it separately because its descriptor is shared with
-/// `totem-adapter-http`.
-pub fn camera_schemas_with_privacy(ephemeral_analytics: bool) -> Vec<Schema> {
+/// `motion@1` is never touched: its descriptor is the shared one. [`availability@1`](availability_schema)
+/// is not part of this list either; the adapter registers it separately.
+pub fn camera_schemas_with_history(history: CameraEventHistory) -> Vec<Schema> {
     let mut schemas = camera_schemas();
-    if ephemeral_analytics {
-        for schema in schemas.iter_mut() {
-            if schema.name == detection() || schema.name == doorbell_ring() {
-                schema.ephemeral = true;
-            }
+    for schema in schemas.iter_mut() {
+        if schema.name == detection() || schema.name == doorbell_ring() {
+            schema.ephemeral = history.ephemeral();
         }
     }
     schemas
@@ -1351,12 +1289,13 @@ mod tests {
     }
 
     #[test]
-    fn privacy_flag_marks_only_detection_and_doorbell_ephemeral() {
-        let plain = camera_schemas_with_privacy(false);
-        assert_eq!(plain, camera_schemas());
+    fn the_hub_rule_marks_only_detection_and_doorbell_ephemeral() {
+        let plain = camera_schemas_with_history(CameraEventHistory::Kept);
         assert!(plain.iter().all(|s| !s.ephemeral || s.name == camera_stream_offer()));
 
-        let guarded = camera_schemas_with_privacy(true);
+        let guarded = camera_schemas_with_history(CameraEventHistory::LiveOnly);
+        // Live only is the default.
+        assert_eq!(guarded, camera_schemas());
         assert_eq!(guarded.len(), 8);
         for schema in &guarded {
             let expected = schema.name == detection()

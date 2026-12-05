@@ -54,7 +54,7 @@ use totem_adapter_camera::{
     DetectionKind, DoorbellRing, MockCameraBackend, MotionEvent, PtzAction, PtzCommand,
     StreamBroker, StreamOffer,
 };
-use totem_adapter_sdk::schemas::adapter_error;
+use totem_adapter_sdk::schemas::{adapter_error, CameraEventHistory};
 use totem_adapter_sdk::{AdapterApp, EgressPolicy, SdkResult, TestHarness};
 use totem_core::{
     monotonic_utc_now, Adapter, AdapterContext, AdapterHandle, AdapterManifest, BusAction,
@@ -300,8 +300,8 @@ struct RigOptions {
     poll_interval: Duration,
     /// When set, every backend probe fails with this message.
     probe_failure: Option<String>,
-    /// When `true`, `detection@1` and `doorbell.ring@1` are registered `ephemeral`.
-    ephemeral_analytics: bool,
+    /// The hub's rule for keeping `detection@1` and `doorbell.ring@1` in history.
+    event_history: CameraEventHistory,
 }
 
 impl Default for RigOptions {
@@ -311,7 +311,7 @@ impl Default for RigOptions {
             events: Vec::new(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             probe_failure: None,
-            ephemeral_analytics: false,
+            event_history: CameraEventHistory::Kept,
         }
     }
 }
@@ -400,7 +400,7 @@ async fn build_rig(options: RigOptions) -> Rig {
         .expect("the camera adapter configuration validates")
         .with_poll_interval(options.poll_interval)
         .expect("the poll interval is accepted")
-        .with_ephemeral_analytics(options.ephemeral_analytics)
+        .with_event_history(options.event_history)
         .with_registry(Arc::clone(&registry));
 
     let adapter = CameraAdapter::new(config, Arc::clone(&backend) as Arc<dyn CameraBackend>)
@@ -1030,7 +1030,7 @@ async fn ephemeral_analytics_keeps_detections_and_doorbell_presses_away_from_sto
     let rig = build_rig(RigOptions {
         events,
         poll_interval: Duration::from_millis(50),
-        ephemeral_analytics: true,
+        event_history: CameraEventHistory::LiveOnly,
         ..RigOptions::default()
     })
     .await;

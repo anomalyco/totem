@@ -59,7 +59,7 @@ use super::zcl::{self, IasZoneKind};
 pub const SWITCH_SCHEMA_TAG: &str = "switch@1";
 /// Schema tag of a normalized brightness thing (`{"level": 0.0..=1.0}`).
 pub const BRIGHTNESS_SCHEMA_TAG: &str = "brightness@1";
-/// Schema tag of a colour thing (`{"hue": 0..=360, "saturation": 0..=100}`).
+/// Schema tag of a colour thing (`{"hue": 0..=360, "saturation": 0.0..=1.0}`).
 pub const COLOR_SCHEMA_TAG: &str = "color@1";
 /// Schema tag of a colour-temperature thing (`{"kelvin": <u32>, "mireds": <u32>}`).
 pub const COLOR_TEMP_SCHEMA_TAG: &str = "color_temp@1";
@@ -293,13 +293,14 @@ impl ZigbeeCapability {
 
     /// Whether this capability's schema is safety-critical.
     ///
-    /// Locks, covers and blinds actuate a physical barrier, so their schemas are declared
-    /// `SafetyClass::Critical` by `crate::schemas`. Alarm *sensors* are deliberately not
+    /// Locks and covers actuate a physical barrier, so their schemas are declared
+    /// `SafetyClass::Critical` by `crate::schemas`. A blind shades a window and is not a
+    /// barrier, so its shared `blind@1` is standard. Alarm *sensors* are deliberately not
     /// critical: they only report, and classifying them as critical would stop a newly
     /// discovered smoke or leak sensor from publishing until a host pinned it.
     #[must_use]
     pub const fn is_critical(self) -> bool {
-        matches!(self, Self::Lock | Self::Blind | Self::Cover)
+        matches!(self, Self::Lock | Self::Cover)
     }
 
     /// Whether a bus command can actuate this capability.
@@ -1477,10 +1478,16 @@ fn device_events(device: &ZigbeeDevice) -> Vec<ThingDelta> {
     let Ok(key) = capability_key(&device.slug, ZigbeeCapability::Button) else {
         return Vec::new();
     };
+    let (action, button) = shared_button_words(&action);
+    let mut payload = Map::new();
+    payload.insert("action".to_string(), json!(action));
+    if let Some(button) = button {
+        payload.insert("button".to_string(), json!(button));
+    }
     vec![ThingDelta::Emit {
         key,
         schema: tag(BUTTON_SCHEMA_TAG),
-        payload: json!({ "action": action }),
+        payload: Value::Object(payload),
     }]
 }
 
@@ -1616,9 +1623,10 @@ fn color_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
                 out.insert("hue".to_string(), json!(round1(hue.clamp(0.0, 360.0))));
             }
             if let Some(saturation) = saturation {
+                // The bridge counts saturation in percent; `color@1` counts 0.0 to 1.0.
                 out.insert(
                     "saturation".to_string(),
-                    json!(round1(saturation.clamp(0.0, 100.0))),
+                    json!(round3(saturation.clamp(0.0, 100.0) / 100.0)),
                 );
             }
             return Some(Value::Object(out));
@@ -1635,8 +1643,9 @@ fn color_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
     Some(hue_saturation_payload(xy_to_hue_saturation(x, y)))
 }
 
-fn hue_saturation_payload((hue, saturation): (f64, f64)) -> Value {
-    json!({ "hue": hue, "saturation": saturation })
+/// The `color@1` payload of a hue and a saturation percent.
+fn hue_saturation_payload((hue, saturation_percent): (f64, f64)) -> Value {
+    json!({ "hue": hue, "saturation": round3(saturation_percent / 100.0) })
 }
 
 /// Converts CIE 1931 chromaticity coordinates into hue degrees and saturation percent.
@@ -1701,10 +1710,10 @@ fn lock_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
 fn cover_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
     let position = field_f64(fields, "position")
         .filter(|position| (0.0..=100.0).contains(position))
-        .map(|position| round3(position / 100.0));
+        .map(|position| json!(round3(position / 100.0)));
     let tilt = field_f64(fields, "tilt")
         .filter(|tilt| (0.0..=100.0).contains(tilt))
-        .map(|tilt| round3(tilt / 100.0));
+        .map(|tilt| json!(round3(tilt / 100.0)));
     let word = field_str(fields, "state").and_then(cover_word);
 
     if position.is_none() && tilt.is_none() && word.is_none() {
@@ -1712,10 +1721,10 @@ fn cover_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
     }
     let mut out = Map::new();
     if let Some(position) = position {
-        out.insert("position".to_string(), json!(position));
+        out.insert("position".to_string(), position);
     }
     if let Some(tilt) = tilt {
-        out.insert("tilt".to_string(), json!(tilt));
+        out.insert("tilt".to_string(), tilt);
     }
     if let Some(word) = word {
         out.insert("state".to_string(), json!(word));
@@ -1798,6 +1807,47 @@ fn button_action(fields: &BTreeMap<String, Value>) -> Option<String> {
     Some(word)
 }
 
+/// The shared `button@1` words for a bridge action word, and the button it names.
+///
+/// Zigbee2MQTT names presses `single`, `double`, `triple`, `long`, `hold` and `release`,
+/// sometimes with the button's number (`1_single`, `button_2_double`, `single_3`). Those
+/// become the shared words with a `button`; any other word (`brightness_up`) is the remote's
+/// own and is kept as it is.
+fn shared_button_words(word: &str) -> (String, Option<u32>) {
+    let shared = |kind: &str| match kind {
+        "single" | "press" | "single_press" => Some("press"),
+        "double" | "double_press" => Some("double_press"),
+        "triple" | "triple_press" => Some("triple_press"),
+        "long" | "long_press" => Some("long_press"),
+        "hold" => Some("hold_press"),
+        "release" => Some("hold_release"),
+        _ => None,
+    };
+    if let Some(action) = shared(word) {
+        return (action.to_string(), None);
+    }
+    let tokens: Vec<&str> = word.split('_').collect();
+    let numbers: Vec<(usize, u32)> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(at, token)| token.parse::<u32>().ok().map(|n| (at, n)))
+        .collect();
+    if let [(at, number)] = numbers[..] {
+        let rest: Vec<&str> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(i, token)| *i != at && **token != "button")
+            .map(|(_, token)| *token)
+            .collect();
+        if let Some(action) = shared(&rest.join("_")) {
+            if (1..=255).contains(&number) {
+                return (action.to_string(), Some(number));
+            }
+        }
+    }
+    (word.to_string(), None)
+}
+
 /// Reads a string field.
 fn field_str<'a>(fields: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a str> {
     fields.get(name).and_then(Value::as_str)
@@ -1877,10 +1927,11 @@ fn encode_capability_command(
                 color.insert("hue".to_string(), json!(round1(hue)));
             }
             if let Some(saturation) = saturation {
-                if !(0.0..=100.0).contains(&saturation) {
-                    return Err(unsupported("saturation must be within 0.0..=100.0"));
+                // `color@1` counts saturation from 0.0 to 1.0; the bridge counts percent.
+                if !(0.0..=1.0).contains(&saturation) {
+                    return Err(unsupported("saturation must be within 0.0..=1.0"));
                 }
-                color.insert("saturation".to_string(), json!(round1(saturation)));
+                color.insert("saturation".to_string(), json!(round1(saturation * 100.0)));
             }
             Ok(json!({ "color": Value::Object(color) }))
         }
@@ -1922,12 +1973,20 @@ fn encode_capability_command(
             Ok(json!({ "state": if locked { "LOCK" } else { "UNLOCK" } }))
         }
         ZigbeeCapability::Cover | ZigbeeCapability::Blind => {
+            let blind = capability == ZigbeeCapability::Blind;
             let action = payload
                 .get("action")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let position = optional_number(payload, "position")?;
-            let tilt = optional_number(payload, "tilt")?;
+            // `blind@1` also names a move `target_position` or `target_tilt`.
+            let position = match optional_number(payload, "position")? {
+                None if blind => optional_number(payload, "target_position")?,
+                found => found,
+            };
+            let tilt = match optional_number(payload, "tilt")? {
+                None if blind => optional_number(payload, "target_tilt")?,
+                found => found,
+            };
             if action.is_some() && (position.is_some() || tilt.is_some()) {
                 return Err(unsupported(
                     "a cover command carries either 'action' or a position/tilt, never both",
@@ -2391,7 +2450,8 @@ mod tests {
         );
         assert_eq!(
             capability_state(ZigbeeCapability::Color, &fields),
-            Some(json!({ "hue": 120.0, "saturation": 50.0 }))
+            Some(json!({ "hue": 120.0, "saturation": 0.5 })),
+            "the bridge's percent is the shared 0.0 to 1.0"
         );
 
         let mut fields = BTreeMap::new();
@@ -2485,7 +2545,7 @@ mod tests {
             ThingDelta::Emit { key, schema, payload }
                 if key.as_str() == "remote/button"
                     && schema.as_str() == BUTTON_SCHEMA_TAG
-                    && payload == &json!({ "action": "double" })
+                    && payload == &json!({ "action": "double_press" })
         )));
         assert!(upsert_state(&deltas, "remote/button").is_none());
     }
@@ -2964,7 +3024,7 @@ mod tests {
         }
         assert!(ZigbeeCapability::Lock.is_critical());
         assert!(ZigbeeCapability::Cover.is_critical());
-        assert!(ZigbeeCapability::Blind.is_critical());
+        assert!(!ZigbeeCapability::Blind.is_critical());
         assert!(!ZigbeeCapability::Smoke.is_critical());
         assert!(!ZigbeeCapability::Button.is_commandable());
         assert!(ZigbeeCapability::Lock.is_commandable());
