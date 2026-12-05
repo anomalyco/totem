@@ -122,6 +122,10 @@ tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Names are compared in one Unicode form, so "Café" typed two ways is one name.
+unicode-normalization = "0.1"
+# A name's length is counted in the characters a person sees.
+unicode-segmentation = "1"
 url = "2"
 utoipa = { version = "5", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v7", "serde"] }
