@@ -23,6 +23,7 @@ pub mod config;
 pub mod config_report;
 pub mod connect;
 pub mod ha_readonly;
+pub mod home_time;
 pub mod homekit_setup;
 pub mod integrations;
 pub mod locate;

@@ -1116,7 +1116,10 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         }
         "notify" => start_notify_adapter(supervisor, grants, section!(notify), vault),
         "presence" => start_presence_adapter(supervisor, grants, section!(presence)),
-        "energy" => start_energy_adapter(supervisor, grants, section!(energy)),
+        "energy" => {
+            let home = config.daemon.home_zone().unwrap_or_default();
+            start_energy_adapter(supervisor, grants, section!(energy), &home)
+        }
         "weather" => start_weather_adapter(supervisor, grants, section!(weather), vault),
         "config" => {
             start_config_adapter(
@@ -1512,8 +1515,28 @@ impl DaemonRuntime {
             }
         }
 
+        // The home's one time zone: routines, weekdays, day headers and meter cycles read it.
+        let home_zone = config.daemon.home_zone()?;
+        totem_adapter_flow::set_default_home_zone(home_zone);
+        if let Err(err) = start_guarded_root_adapter(
+            &supervisor,
+            grants.as_ref(),
+            Arc::new(crate::home_time::HomeTimeZoneAdapter::new(home_zone)?) as Arc<dyn Adapter>,
+        ) {
+            tracing::warn!(error = %err, "the home's time zone could not be published");
+        }
+        // Routines wait until the hub has started: every integration had its first attempt,
+        // or the wait for them ran out. Then a routine that came due while the hub was down
+        // or starting runs (or is recorded as missed), and none asks for a device that is not
+        // there yet.
+        let (hub_started, routines_wait) = watch::channel(false);
         if config.flows.enabled {
-            match start_flow_adapter(&supervisor, &grants, &config.flows, &restore_report, &state_store).await {
+            let timing = RoutineTiming {
+                zone: home_zone,
+                started: routines_wait,
+                times_file: crate::home_time::routine_times_file(&config.daemon.data_dir),
+            };
+            match start_flow_adapter(&supervisor, &grants, &config.flows, &restore_report, &state_store, timing).await {
                 Ok(flow_principal) => {
                     soft_parts.push(SoftPart::running("flows", vec![flow_principal]));
                     enabled_adapters.push("flows");
@@ -1749,6 +1772,15 @@ impl DaemonRuntime {
         }
         if !enabled_adapters.contains(&"http") {
             enabled_adapters.push("http");
+        }
+
+        // The hub has started: routines listen from now on, and one clock tick lets them catch
+        // up on what came due while the hub was down or starting.
+        hub_started.send_replace(true);
+        if let Some(clock) = clock_driver.as_ref() {
+            if let Err(err) = clock.tick_all().await {
+                tracing::warn!(error = %err, "routines catch up on the clock's next tick instead");
+            }
         }
 
         // Background watcher propagating CLI/DB principal revocations onto the live
@@ -2103,8 +2135,9 @@ fn start_recorder_adapter(
     start_recorder(supervisor, config).map_err(|err| adapter_failed("recorder", err))
 }
 
-/// The state database as the routines engine's storage.
-struct StoredRoutines(Arc<StateStore>);
+/// The state database as the routines engine's storage, and the file its handled times are
+/// kept in.
+struct StoredRoutines(Arc<StateStore>, std::path::PathBuf);
 
 impl std::fmt::Debug for StoredRoutines {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2128,6 +2161,22 @@ impl totem_adapter_flow::RoutineStore for StoredRoutines {
     fn remove_scene(&self, id: &str) -> Result<(), String> {
         self.0.remove_scene(id).map(|_| ()).map_err(|err| err.to_string())
     }
+
+    fn load_schedule_marks(&self) -> Option<totem_adapter_flow::ScheduleMarks> {
+        crate::home_time::load_routine_times(&self.1)
+    }
+
+    fn save_schedule_marks(&self, marks: &totem_adapter_flow::ScheduleMarks) -> Result<(), String> {
+        crate::home_time::save_routine_times(&self.1, marks)
+    }
+}
+
+/// When the routines engine's routines run: the home's zone, whether the hub has finished
+/// starting, and where the times they last ran are kept.
+struct RoutineTiming {
+    zone: totem_adapter_flow::HomeZone,
+    started: watch::Receiver<bool>,
+    times_file: std::path::PathBuf,
 }
 
 async fn start_flow_adapter(
@@ -2136,6 +2185,7 @@ async fn start_flow_adapter(
     flows: &crate::config::FlowsSection,
     restore_report: &StartupRestoreReport,
     state_store: &Arc<StateStore>,
+    timing: RoutineTiming,
 ) -> Result<PrincipalId, DaemonError> {
     let mut merged: BTreeMap<String, FlowSpec> = BTreeMap::new();
     for flow in &restore_report.flows {
@@ -2154,7 +2204,10 @@ async fn start_flow_adapter(
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
         .with_manager(PrincipalId::root())
         // A routine or scene is written to the state database before it is answered as saved.
-        .with_store(Arc::new(StoredRoutines(Arc::clone(state_store))))
+        .with_store(Arc::new(StoredRoutines(Arc::clone(state_store), timing.times_file)))
+        // "7 AM" is the home's 7 AM, and no routine acts before the hub has started.
+        .with_time_zone(timing.zone)
+        .with_start_gate(timing.started)
         // Admins manage routines and scenes like the owner, tokens minted while the hub runs
         // included.
         .with_owners(PrincipalCheck::new(move |who| owners.acts_as_owner(who)))
@@ -2911,6 +2964,7 @@ fn start_energy_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     energy: &crate::config::EnergySection,
+    home: &totem_adapter_flow::HomeZone,
 ) -> Result<(), DaemonError> {
     let tier = TariffTier::new(
         "default",
@@ -2920,7 +2974,7 @@ fn start_energy_adapter(
     .map_err(|err| adapter_failed("energy", err))?;
     let tariff = TariffSchedule::new(
         energy.currency.clone(),
-        energy.utc_offset_minutes,
+        energy.day_offset_minutes(home, chrono::Utc::now()),
         tier,
         Vec::new(),
     )
