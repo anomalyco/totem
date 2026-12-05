@@ -17,8 +17,9 @@ pub enum HubError {
     TimedOut,
     /// The access token is missing or was not accepted (HTTP 401).
     Unauthorized,
-    /// The access token was accepted but is not allowed to do this (HTTP 403).
-    Forbidden,
+    /// The access token was accepted but is not allowed to do this (HTTP 403); `message` is
+    /// the hub's own plain sentence when it sent one (a refused change says why).
+    Forbidden { message: Option<String> },
     /// The hub does not offer an endpoint this app relies on (HTTP 404).
     NotFound,
     /// The hub refused the request; `message` is its own plain sentence when it sent one.
@@ -81,7 +82,7 @@ pub fn classify_status(status: u16, body: &str) -> HubError {
     let message = envelope_message(body).and_then(|m| plain_server_message(&m));
     match status {
         401 => HubError::Unauthorized,
-        403 => HubError::Forbidden,
+        403 => HubError::Forbidden { message },
         404 => HubError::NotFound,
         500..=599 => HubError::Refused {
             server_fault: true,
@@ -137,7 +138,8 @@ pub fn describe(err: &HubError, host: &str) -> Plain {
             "The hub didn't accept this access token.".to_owned(),
             "Run totemd token on the hub's computer and paste the token it prints.".to_owned(),
         ),
-        HubError::Forbidden => (
+        HubError::Forbidden { message: Some(message) } => (message.clone(), String::new()),
+        HubError::Forbidden { message: None } => (
             "This access token isn't allowed to do that.".to_owned(),
             "Ask the person who runs the hub for more access.".to_owned(),
         ),
@@ -312,7 +314,19 @@ mod tests {
     #[test]
     fn status_answers_map_to_kinds_without_exposing_codes() {
         let body = r#"{"error":{"code":"forbidden","message":"not permitted"}}"#;
-        assert_eq!(classify_status(403, body), HubError::Forbidden);
+        assert_eq!(
+            classify_status(403, body),
+            HubError::Forbidden { message: Some("Not permitted.".to_owned()) }
+        );
+        // A refusal's own sentence is what the person reads.
+        assert_eq!(
+            describe(&classify_status(403, body), "hub").sentence(),
+            "Not permitted."
+        );
+        assert_eq!(
+            classify_status(403, r#"{"error":{"code":"forbidden","message":"grant_denied"}}"#),
+            HubError::Forbidden { message: None }
+        );
         assert_eq!(classify_status(401, ""), HubError::Unauthorized);
         assert_eq!(classify_status(404, "<html>"), HubError::NotFound);
         assert_eq!(
@@ -364,7 +378,7 @@ mod tests {
             HubError::Unreachable,
             HubError::TimedOut,
             HubError::Unauthorized,
-            HubError::Forbidden,
+            HubError::Forbidden { message: None },
             HubError::NotFound,
             HubError::Refused {
                 server_fault: true,

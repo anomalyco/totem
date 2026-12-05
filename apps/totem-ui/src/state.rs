@@ -1042,6 +1042,9 @@ pub enum Msg {
         rollback: Option<OptimisticRollback>,
         approval_id: Option<String>,
     },
+    /// The hub refused the change sent to `path` (`POST /v1/requests` answered 403): nothing
+    /// changed, and `message` is the hub's own sentence saying why.
+    RequestRefused { path: String, message: String },
     /// A device control on Home (see [`crate::devices::ui::DeviceMsg`]).
     Device(crate::devices::ui::DeviceMsg),
     /// Settings > General: the unit every temperature is shown in. Saved for the next launch.
@@ -3592,6 +3595,23 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 generation: state.reconnect.generation,
             }]
         }
+        Msg::RequestRefused { path, message } => {
+            if is_routines_path(&path) {
+                // The hub refused to list or change routines for this token (a guest's):
+                // nothing changed, so no banner; Routines says why it is empty.
+                state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
+                state.dry_run.running = false;
+            } else {
+                if !crate::devices::ui::observe_refusal(state, &path, &message) {
+                    state.last_error = Some(message);
+                }
+                // A refusal ends any compare-and-set hold on this device so the real state
+                // wins, and takes back the value the app showed before the hub answered.
+                clear_pending_for_path(state, &path);
+                rollback_inflight(state, &path);
+            }
+            Vec::new()
+        }
         Msg::RequestFailed {
             message,
             rollback,
@@ -3685,9 +3705,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
         // Adapter management traffic never becomes thing state and never raises the banner.
         effects = apply_management_response(state, &event);
     } else {
-        if matches!(event.kind, EventKind::Rejection { .. })
-            && (event.path == FLOW_MANAGEMENT_PATH || event.path.starts_with("/adapters/flow/"))
-        {
+        if matches!(event.kind, EventKind::Rejection { .. }) && is_routines_path(&event.path) {
             // The hub refused to list or change routines for this token (a guest's): nothing
             // changed, so no banner; Routines says why it is empty.
             state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
@@ -4038,6 +4056,41 @@ fn tick_lock_confirm(state: &mut State) {
 }
 
 /// Drops every compare-and-set hold on `path`, whatever schema it was for.
+/// Whether `path` is where routines and scenes are listed and changed.
+fn is_routines_path(path: &str) -> bool {
+    path == FLOW_MANAGEMENT_PATH || path.starts_with("/adapters/flow/")
+}
+
+/// What a failed `POST /v1/requests` for `path` tells the app. A 403 is the hub refusing the
+/// change, said in its own words ([`Msg::RequestRefused`]); anything else is a request that did
+/// not get through ([`Msg::RequestFailed`]). `message` is `err` told for a person.
+pub fn request_failed(
+    path: &str,
+    err: &crate::hub_error::HubError,
+    message: String,
+    rollback: Option<OptimisticRollback>,
+) -> Msg {
+    if matches!(err, crate::hub_error::HubError::Forbidden { .. }) {
+        Msg::RequestRefused { path: path.to_owned(), message }
+    } else {
+        Msg::RequestFailed { message, rollback, approval_id: None }
+    }
+}
+
+/// [`request_failed`] for a routines or scenes management request: a refusal is said on
+/// Routines, any other failure as [`Msg::ManagementRequestFailed`].
+pub fn management_request_failed(
+    path: &str,
+    err: &crate::hub_error::HubError,
+    message: String,
+) -> Msg {
+    if matches!(err, crate::hub_error::HubError::Forbidden { .. }) {
+        Msg::RequestRefused { path: path.to_owned(), message }
+    } else {
+        Msg::ManagementRequestFailed { message }
+    }
+}
+
 fn clear_pending_for_path(state: &mut State, path: &str) {
     state.pending_sets.retain(|(pending_path, _), _| pending_path != path);
 }
@@ -5590,14 +5643,13 @@ fn cover_request_payload(state: &State, path: &str, clamped: f64) -> (&'static s
                 .any(|s| s == "blind@1" || s == "blind.request@1")
     });
     if is_blind {
-        (
-            "blind@1",
-            json!({ "target_position": (clamped * 100.0).round() as u8 }),
-        )
+        // `blind@1` counts from 0.0 fully closed to 1.0 fully open, like `cover@1`.
+        ("blind@1", json!({ "target_position": clamped }))
     } else if clamped <= 0.01 {
-        ("cover@1", json!({ "action": "close", "position": 0.0 }))
+        // An action or a position, never both: Shelly and Zigbee covers refuse the pair.
+        ("cover@1", json!({ "action": "close" }))
     } else if clamped >= 0.99 {
-        ("cover@1", json!({ "action": "open", "position": 1.0 }))
+        ("cover@1", json!({ "action": "open" }))
     } else {
         ("cover@1", json!({ "position": clamped }))
     }
@@ -6353,6 +6405,110 @@ mod tests {
             "a cover move must outlast the adapter's end-state confirmation"
         );
         assert!(body.deadline_ms > DEFAULT_REQUEST_DEADLINE_MS);
+    }
+
+    /// Shelly and Zigbee covers refuse a request carrying both an action and a position: open
+    /// and close send the action alone, anything between sends the position alone.
+    #[test]
+    fn a_cover_is_opened_and_closed_by_its_action_alone_and_moved_by_its_position_alone() {
+        let path = "/home/garage/main-door";
+        let s = connected_with_cover(path);
+        assert_eq!(cover_request_payload(&s, path, 0.0), ("cover@1", json!({ "action": "close" })));
+        assert_eq!(cover_request_payload(&s, path, 1.0), ("cover@1", json!({ "action": "open" })));
+        assert_eq!(cover_request_payload(&s, path, 0.4), ("cover@1", json!({ "position": 0.4 })));
+    }
+
+    /// `blind@1` counts from 0.0 fully closed to 1.0 fully open, like `cover@1`.
+    #[test]
+    fn a_blind_is_moved_by_a_fraction() {
+        let path = "/home/bedroom/blind";
+        let mut s = connected_with_cover(path);
+        s.things.last_mut().expect("the blind").schemas_accepted = vec!["blind@1".to_owned()];
+        assert_eq!(
+            cover_request_payload(&s, path, 0.4),
+            ("blind@1", json!({ "target_position": 0.4 }))
+        );
+        assert_eq!(
+            cover_request_payload(&s, path, 1.0),
+            ("blind@1", json!({ "target_position": 1.0 }))
+        );
+    }
+
+    const HUB_REFUSAL: &str = "Your access does not allow that change, or no one approved it. \
+                               Ask someone in the household with full access.";
+
+    fn refusal_403() -> crate::hub_error::HubError {
+        crate::hub_error::classify_status(
+            403,
+            &json!({ "error": { "code": "not_allowed", "message": HUB_REFUSAL } }).to_string(),
+        )
+    }
+
+    /// The hub answers a refused change with 403 and a sentence: the door is not shown moved,
+    /// and its row says the hub's sentence, never that the hub could not be reached.
+    #[test]
+    fn a_change_the_hub_refuses_with_403_is_a_refusal_in_its_own_words() {
+        let path = "/home/garage/main-door";
+        let mut s = connected_with_cover(path);
+        s.values.insert(
+            (path.to_owned(), "cover@1".to_owned()),
+            json!({ "position": 1.0, "state": "open" }),
+        );
+        let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
+        let effects = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
+        let Some(Effect::SendRequest { body, rollback }) = effects
+            .into_iter()
+            .find(|effect| matches!(effect, Effect::SendRequest { body, .. } if body.path == path))
+        else {
+            panic!("a cover request");
+        };
+        let err = refusal_403();
+        let message = crate::hub_error::describe(&err, "127.0.0.1:8787").sentence();
+        let _ = update(&mut s, request_failed(&body.path, &err, message, rollback));
+        assert_eq!(s.devices.failures.get(path).map(String::as_str), Some(HUB_REFUSAL));
+        assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+        assert!(s.devices.pending.is_empty());
+        assert!(!s.pending_sets.keys().any(|(pending_path, _)| pending_path == path));
+        assert_eq!(
+            s.latest_value(path, "cover@1"),
+            Some(&json!({ "position": 1.0, "state": "open" })),
+            "a refused close never leaves the door shown as closed"
+        );
+    }
+
+    /// With no row waiting on it, the refusal is the banner, in the hub's words.
+    #[test]
+    fn a_refusal_with_no_row_waiting_is_the_banner() {
+        let mut s = connected_with_cover("/home/garage/main-door");
+        let err = refusal_403();
+        let message = crate::hub_error::describe(&err, "127.0.0.1:8787").sentence();
+        let _ = update(&mut s, request_failed("/home/garage/main-door", &err, message, None));
+        assert_eq!(s.last_error.as_deref(), Some(HUB_REFUSAL));
+    }
+
+    /// Any other failure is still a failure to reach the hub.
+    #[test]
+    fn a_failure_that_is_not_a_refusal_stays_a_request_failure() {
+        let err = crate::hub_error::HubError::Unreachable;
+        assert!(matches!(
+            request_failed("/home/garage/main-door", &err, "x".to_owned(), None),
+            Msg::RequestFailed { .. }
+        ));
+        assert!(matches!(
+            management_request_failed(FLOW_MANAGEMENT_PATH, &err, "x".to_owned()),
+            Msg::ManagementRequestFailed { .. }
+        ));
+    }
+
+    /// A guest's routines list is refused with 403 now: Routines says so, with no banner.
+    #[test]
+    fn a_routines_list_refused_with_403_is_said_on_routines() {
+        let mut s = State::default();
+        let err = refusal_403();
+        let message = crate::hub_error::describe(&err, "127.0.0.1:8787").sentence();
+        let _ = update(&mut s, management_request_failed(FLOW_MANAGEMENT_PATH, &err, message));
+        assert_eq!(s.last_error, None, "no banner");
+        assert_eq!(s.routines_status.as_deref(), Some(ROUTINES_NOT_ALLOWED));
     }
 
     #[test]

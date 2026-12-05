@@ -466,15 +466,9 @@ mod native {
                     deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false);
                 }
                 Err(err) => {
-                    deliver_msg(
-                        &handle,
-                        Msg::RequestFailed {
-                            message: config.sentence(&err),
-                            rollback,
-                            approval_id: None,
-                        },
-                        false,
-                    );
+                    let message = config.sentence(&err);
+                    let msg = crate::state::request_failed(&body.path, &err, message, rollback);
+                    deliver_msg(&handle, msg, false);
                 }
             }
         });
@@ -499,7 +493,8 @@ mod native {
                 }
                 Err(err) => {
                     let message = config.sentence(&err);
-                    deliver_msg(&handle, Msg::ManagementRequestFailed { message }, false);
+                    let msg = crate::state::management_request_failed(&body.path, &err, message);
+                    deliver_msg(&handle, msg, false);
                 }
             }
         });
@@ -866,15 +861,11 @@ mod web {
             };
             match result {
                 Ok(resp) => deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false),
-                Err(err) => deliver_msg(
-                    &handle,
-                    Msg::RequestFailed {
-                        message: config.sentence(&err),
-                        rollback,
-                        approval_id: None,
-                    },
-                    false,
-                ),
+                Err(err) => {
+                    let message = config.sentence(&err);
+                    let msg = crate::state::request_failed(&body.path, &err, message, rollback);
+                    deliver_msg(&handle, msg, false)
+                }
             }
         });
     }
@@ -898,7 +889,8 @@ mod web {
                 Ok(resp) => deliver_msg(&handle, Msg::EventReceived(Box::new(resp.outcome)), false),
                 Err(err) => {
                     let message = config.sentence(&err);
-                    deliver_msg(&handle, Msg::ManagementRequestFailed { message }, false)
+                    let msg = crate::state::management_request_failed(&body.path, &err, message);
+                    deliver_msg(&handle, msg, false)
                 }
             }
         });
@@ -1111,9 +1103,16 @@ mod tests {
     fn request_failures_read_as_sentences() {
         let config = ConnectionConfig::default();
         assert_eq!(config.base_url, "http://127.0.0.1:8787");
+        // A refusal is said in the hub's own words.
         let text = config.sentence(&classify_status(
             403,
-            r#"{"error":{"code":"forbidden","message":"not permitted"}}"#,
+            r#"{"error":{"code":"forbidden","message":"Your access token does not allow that. Ask the hub owner for access."}}"#,
+        ));
+        assert_eq!(text, "Your access token does not allow that. Ask the hub owner for access.");
+        // Without a sentence a person can read, the app says it itself.
+        let text = config.sentence(&classify_status(
+            403,
+            r#"{"error":{"code":"forbidden","message":"grant_denied for principal"}}"#,
         ));
         assert_eq!(
             text,

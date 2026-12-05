@@ -473,6 +473,16 @@ pub fn observe_request_failed(state: &mut State, rollback: Option<&OptimisticRol
     true
 }
 
+/// Handles the hub refusing a device command (`403`): the row says the hub's sentence.
+/// Returns `true` when a command was waiting on that row.
+pub fn observe_refusal(state: &mut State, path: &str, message: &str) -> bool {
+    if state.devices.pending.remove(path).is_none() {
+        return false;
+    }
+    state.devices.failures.insert(path.to_owned(), message.to_owned());
+    true
+}
+
 /// Ages in-flight markers and the confirm strip by one state update.
 pub fn tick(state: &mut State) {
     state.devices.pending.retain(|_, p| {
