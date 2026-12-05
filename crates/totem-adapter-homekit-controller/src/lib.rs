@@ -97,7 +97,7 @@ use zeroize::{Zeroize, Zeroizing};
 use totem_adapter_homekit::tlv8::TlvErrorCode;
 use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
+    AdapterApp, AdapterRuntime, HandlerResponse, LastWord, RequestContext, SdkError, SdkResult,
 };
 use totem_adapter_sdk::totem_core::{Path, PrincipalKind, SchemaName, SchemaPattern};
 
@@ -290,6 +290,11 @@ impl fmt::Debug for HomeKitControllerConfig {
 struct ActiveSession {
     client: HapClient,
     projection: Arc<Projection>,
+    /// The ordered path every publish about this session's Things goes through. An accessory
+    /// never sends the writing controller an event for its own write, so a write's response and
+    /// the events around it are ordered by where the session's reader read them: whatever the
+    /// accessory said last is published last.
+    words: LastWord,
 }
 
 struct ControllerShared {
@@ -787,9 +792,10 @@ async fn handle_request(
             )
         })?;
 
-    active
+    let command = active.words.command_started(path.as_str());
+    let position = active
         .client
-        .put_characteristics(&plan.body)
+        .put_characteristics_positioned(&plan.body)
         .await
         .map_err(|error| {
             SdkError::handler(format!("homekit_{}", error.code()), error.to_string())
@@ -813,7 +819,14 @@ async fn handle_request(
     if !emits_write_fact(&schema, plan.complete) {
         return Ok(HandlerResponse::json(plan.normalized));
     }
-    if let Err(error) = request.emit_fact_caused_by(schema, plan.normalized.clone()) {
+    // Published only when nothing the reader read after this write's response was published
+    // already for the Thing.
+    let emitted = active
+        .words
+        .confirm_in_order(path.as_str(), command, position, || {
+            request.emit_fact_caused_by(schema, plan.normalized.clone())
+        });
+    if let Some(Err(error)) = emitted {
         tracing::warn!(
             path = %path,
             error = %error,
@@ -1180,13 +1193,19 @@ async fn mount_and_subscribe(
                 ))
             })?;
     }
-    emit_updates(runtime, projection.initial_updates());
+    // The snapshot was read before any push, so it comes first in the session's order.
+    let words = LastWord::new();
+    emit_updates(runtime, &words, 0, projection.initial_updates());
 
     client
         .subscribe_characteristics(projection.subscription_ids())
         .await?;
 
-    Ok(Arc::new(ActiveSession { client, projection }))
+    Ok(Arc::new(ActiveSession {
+        client,
+        projection,
+        words,
+    }))
 }
 
 async fn stream_events(
@@ -1223,14 +1242,24 @@ async fn stream_events(
             }
             () = active.client.wait_closed() => return StreamExit::Closed,
             message = events.recv() => match message {
-                Some(value) => emit_updates(runtime, active.projection.event_updates(&value)),
+                Some((position, value)) => emit_updates(
+                    runtime,
+                    &active.words,
+                    position,
+                    active.projection.event_updates(&value),
+                ),
                 None => return StreamExit::Closed,
             },
         }
     }
 }
 
-fn emit_updates(runtime: &AdapterRuntime, updates: Vec<FactUpdate>) {
+fn emit_updates(
+    runtime: &AdapterRuntime,
+    words: &LastWord,
+    position: u64,
+    updates: Vec<FactUpdate>,
+) {
     for update in updates {
         let Some(thing) = runtime.thing(update.path.as_str()) else {
             tracing::debug!(
@@ -1240,7 +1269,14 @@ fn emit_updates(runtime: &AdapterRuntime, updates: Vec<FactUpdate>) {
             );
             continue;
         };
-        if let Err(error) = thing.emit(update.schema, update.payload) {
+        let emitted = words.device_said_in_order(
+            update.path.as_str(),
+            update.schema.as_str(),
+            &update.payload,
+            position,
+            || thing.emit(update.schema.clone(), update.payload.clone()),
+        );
+        if let Some((Err(error), _)) = emitted {
             tracing::debug!(
                 path = %update.path,
                 error = %error,

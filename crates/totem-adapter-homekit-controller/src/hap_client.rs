@@ -223,7 +223,8 @@ struct HapSession {
     write_half: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
     writer: tokio::sync::Mutex<HapFrameWriter>,
     request_lock: tokio::sync::Mutex<()>,
-    pending: SyncMutex<Option<oneshot::Sender<HapClientMessage>>>,
+    /// The in-flight request's response, with the place the reader read it at.
+    pending: SyncMutex<Option<oneshot::Sender<(u64, HapClientMessage)>>>,
     poisoned: AtomicBool,
     close_tx: watch::Sender<bool>,
     cancel: CancellationToken,
@@ -248,7 +249,7 @@ impl HapSession {
         target: &str,
         content_type: Option<&str>,
         body: &[u8],
-    ) -> Result<HapClientMessage, ControllerError> {
+    ) -> Result<(u64, HapClientMessage), ControllerError> {
         if self.is_poisoned() {
             return Err(ControllerError::Closed);
         }
@@ -397,8 +398,8 @@ struct ClientInner {
     /// Overall deadline for one plaintext pairing exchange.
     plain_deadline: Duration,
     session: SyncMutex<Option<Arc<HapSession>>>,
-    event_tx: mpsc::Sender<Value>,
-    event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<Value>>>,
+    event_tx: mpsc::Sender<(u64, Value)>,
+    event_rx: tokio::sync::Mutex<Option<mpsc::Receiver<(u64, Value)>>>,
 }
 
 /// Hardened HAP-IP Controller client bound to a single accessory address.
@@ -454,7 +455,11 @@ impl HapClient {
     }
 
     /// Takes the bounded `EVENT/1.0` receiver (callable exactly once).
-    pub async fn take_event_rx(&self) -> Option<mpsc::Receiver<Value>> {
+    ///
+    /// Each push comes with the place the reader read it at, counted over every message on
+    /// the connection, so it can be ordered against a write's response
+    /// ([`HapClient::put_characteristics_positioned`]).
+    pub async fn take_event_rx(&self) -> Option<mpsc::Receiver<(u64, Value)>> {
         self.inner.event_rx.lock().await.take()
     }
 
@@ -756,16 +761,28 @@ impl HapClient {
 
     /// `PUT /characteristics` with a caller-supplied body, verifying per-item status.
     pub async fn put_characteristics(&self, payload: &Value) -> Result<(), ControllerError> {
+        self.put_characteristics_positioned(payload)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`HapClient::put_characteristics`], returning the place the reader read the response
+    /// at, in the same order as the positions [`HapClient::take_event_rx`] delivers.
+    pub async fn put_characteristics_positioned(
+        &self,
+        payload: &Value,
+    ) -> Result<u64, ControllerError> {
         let body = serde_json::to_vec(payload)?;
-        let message = self
-            .request(
+        let (position, message) = self
+            .request_positioned(
                 "PUT",
                 "/characteristics",
                 Some(CONTENT_TYPE_HAP_JSON),
                 &body,
             )
             .await?;
-        Self::ensure_characteristics_ok(&message)
+        Self::ensure_characteristics_ok(&message)?;
+        Ok(position)
     }
 
     /// `POST /pairings` with the `Remove Pairing` method (HAP R2 Section 6.9.3).
@@ -856,6 +873,21 @@ impl HapClient {
         content_type: Option<&str>,
         body: &[u8],
     ) -> Result<HapClientMessage, ControllerError> {
+        Ok(self
+            .request_positioned(method, target, content_type, body)
+            .await?
+            .1)
+    }
+
+    /// [`HapClient::request`], also saying where the reader read the response, in the order
+    /// it reads every message on the connection (responses and `EVENT/1.0` pushes alike).
+    async fn request_positioned(
+        &self,
+        method: &str,
+        target: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<(u64, HapClientMessage), ControllerError> {
         let session = self.inner.session.lock().clone();
         let Some(session) = session else {
             return Err(ControllerError::Protocol(
@@ -1002,9 +1034,10 @@ async fn reader_loop(
     session: Weak<HapSession>,
     mut read_half: OwnedReadHalf,
     mut frame_reader: HapFrameReader,
-    event_tx: mpsc::Sender<Value>,
+    event_tx: mpsc::Sender<(u64, Value)>,
 ) {
     let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut read: u64 = 0;
 
     'outer: while let Ok(Some(plaintext)) = frame_reader.read_frame(&mut read_half).await {
         if read_buf.len() + plaintext.len() > MAX_READ_BUF_BYTES {
@@ -1015,18 +1048,20 @@ async fn reader_loop(
         loop {
             match try_parse_client_message(&mut read_buf) {
                 Ok(Some(message)) if message.is_event() => {
+                    read += 1;
                     if let Ok(value) = serde_json::from_slice::<Value>(&message.body) {
                         // Bounded, non-blocking: a slow Totem consumer drops the
                         // newest push instead of stalling the encrypted stream.
-                        let _ = event_tx.try_send(value);
+                        let _ = event_tx.try_send((read, value));
                     }
                 }
                 Ok(Some(message)) => {
+                    read += 1;
                     let sender = session
                         .upgrade()
                         .and_then(|session| session.pending.lock().take());
                     if let Some(sender) = sender {
-                        let _ = sender.send(message);
+                        let _ = sender.send((read, message));
                     }
                 }
                 Ok(None) => break,
