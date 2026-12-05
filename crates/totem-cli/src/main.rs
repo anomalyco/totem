@@ -1,9 +1,9 @@
 //! `totem` binary entry point.
 //!
 //! Exit codes: 0 done, 1 failed, 2 usage, 3 can't reach the hub, 4 not signed in or not
-//! allowed, 5 not found. `totem dev` keeps its own codes: a usage error there exits 64,
-//! because `totem dev adapter diff --fail-on-escalation` uses 2 for an escalation and
-//! `totem dev adapter verify` uses 3 for a revoked package.
+//! allowed, 5 not found. `totem dev adapter` keeps its own codes, and `totem --help` says
+//! so: a usage error there exits 64, because `totem dev adapter diff --fail-on-escalation`
+//! uses 2 for an escalation and `totem dev adapter verify` uses 3 for a revoked package.
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
@@ -14,9 +14,11 @@ use totem_cli::cli::{Cli, Command, DevCommand};
 use totem_cli::format::sanitize_terminal;
 use totem_cli::problem::{Exit, Problem};
 
-/// Whether the first word that is not a flag (or a flag's value) is `dev`.
-fn is_dev(args: &[OsString]) -> bool {
+/// The words of the command line that are not flags or flags' values: `totem --url x dev
+/// adapter new` gives `dev`, `adapter`, `new`.
+fn words(args: &[OsString]) -> Vec<String> {
     let mut skip_next = false;
+    let mut out = Vec::new();
     for arg in args.iter().skip(1) {
         let text = arg.to_string_lossy();
         if skip_next {
@@ -30,22 +32,58 @@ fn is_dev(args: &[OsString]) -> bool {
         if text.starts_with('-') {
             continue;
         }
-        return text == "dev";
+        out.push(text.into_owned());
     }
-    false
+    out
 }
 
-/// The first line of a clap error, without its `error: ` prefix.
+/// Whether the command is `totem dev adapter ...`, which keeps its own exit codes.
+fn is_dev_adapter(args: &[OsString]) -> bool {
+    let words = words(args);
+    words.first().is_some_and(|w| w == "dev") && words.get(1).is_some_and(|w| w == "adapter")
+}
+
+/// One sentence for a command line clap refused: what is missing or wrong, the usage line,
+/// and where to read more.
 fn usage_message(err: &clap::Error) -> String {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
     let rendered = err.render().to_string();
-    let first = rendered.lines().next().unwrap_or("").trim();
-    let first = first.strip_prefix("error: ").unwrap_or(first);
-    let mut message = totem_cli::home::text::capitalize(first);
-    if !message.ends_with('.') {
-        message.push('.');
+    let usage = rendered
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Usage: "))
+        .map(str::to_owned);
+    // `totem dev [OPTIONS] <COMMAND>` is read with `totem dev --help`.
+    let command = usage.as_deref().map_or_else(
+        || "totem".to_owned(),
+        |usage| {
+            usage
+                .split_whitespace()
+                .take_while(|word| !word.starts_with(['[', '<', '-']))
+                .collect::<Vec<_>>()
+                .join(" ")
+        },
+    );
+    let said = match err.kind() {
+        ErrorKind::MissingRequiredArgument => match err.get(ContextKind::InvalidArg) {
+            Some(ContextValue::Strings(missing)) => {
+                let missing: Vec<&str> = missing.iter().map(|arg| arg.trim_end_matches('.')).collect();
+                format!("Missing {}", missing.join(", "))
+            }
+            _ => "Something this command needs is missing".to_owned(),
+        },
+        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand | ErrorKind::MissingSubcommand => {
+            "Say which command to run".to_owned()
+        }
+        _ => {
+            let first = rendered.lines().next().unwrap_or("").trim();
+            let first = first.strip_prefix("error: ").unwrap_or(first).trim_end_matches(['.', ':']);
+            totem_cli::home::text::capitalize(first)
+        }
+    };
+    match usage {
+        Some(usage) => format!("{said}. Use it like this: `{usage}`. Run `{command} --help` to see more."),
+        None => format!("{said}. Run `{command} --help` to see how to use it."),
     }
-    message.push_str(" Run `totem --help` to see how to use it.");
-    message
 }
 
 #[tokio::main]
@@ -61,7 +99,7 @@ async fn main() -> ExitCode {
                 let _ = err.print();
                 return ExitCode::SUCCESS;
             }
-            let code = if is_dev(&args) { 64 } else { Exit::Usage.code() };
+            let code = if is_dev_adapter(&args) { 64 } else { Exit::Usage.code() };
             if json {
                 let problem = Problem::usage("usage", usage_message(&err));
                 let _ = writeln!(io::stdout(), "{}", problem.to_json());

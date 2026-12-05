@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 /// Exit codes, shown at the end of `totem --help`.
 pub const EXIT_CODES: &str = "Exit codes: 0 done, 1 failed, 2 usage, 3 can't reach the hub, \
-4 not signed in or not allowed, 5 not found.";
+4 not signed in or not allowed, 5 not found. `totem dev adapter` keeps its own: 64 usage, 2 a \
+package asks for more than before, 3 a revoked package.";
 
 const ABOUT: &str = "Control your Totem home from the terminal.";
 

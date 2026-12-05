@@ -187,7 +187,13 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
             return lookup;
         }
         Err(message) => {
-            lookup.problem = Some(format!("{}.", first_sentence(&message)));
+            let said = format!("{}.", first_sentence(&message));
+            // A file named with --config that cannot be used is the problem to report, never
+            // a guessed address that does not answer.
+            if config_flag.is_some() {
+                lookup.config_problem = Some(said.clone());
+            }
+            lookup.problem = Some(said);
             return lookup;
         }
     };

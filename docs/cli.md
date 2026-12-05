@@ -363,7 +363,7 @@ An error about one setting of an integration names it in `field`:
 {"error":{"code":"host_not_local","field":"host","message":"Enter an address on your home network, like 192.168.1.20."}}
 ```
 
-Every other command prints exactly one JSON document, errors included. When a command
+With `--json` every command prints exactly one JSON document, errors included. When a command
 printed something and then stopped (a routine read but not saved without `--yes`), that one
 document holds both: what it read, `"ok": false` and the `error`.
 
@@ -379,6 +379,9 @@ Exit codes:
 | 3 | Can't reach the hub. |
 | 4 | Not signed in, or not allowed. |
 | 5 | Not found: no such device, routine, scene, approval or integration. |
+
+`totem dev adapter` keeps its own codes: 64 for a usage mistake, 2 when a package asks for
+more than its previous version (`diff --fail-on-escalation`), 3 for a revoked package.
 
 ## When something is wrong
 

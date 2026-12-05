@@ -152,8 +152,9 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
         ClientError::InvalidBaseUrl(_) => Problem::usage(
             "invalid_address",
             format!(
-                "\"{url}\" is not a hub address. Use a form like http://127.0.0.1:8787 with --url \
-                 or TOTEM_URL."
+                "{} is not a hub address. Use a form like http://127.0.0.1:8787 with --url or \
+                 TOTEM_URL.",
+                shown_address(url)
             ),
         ),
         ClientError::InvalidHeader(_) => Problem::usage(
@@ -198,9 +199,23 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
                 sentence(message, "The hub ran into a problem.")
             ),
         ),
+        // The hub names what it does not know (`unknown_path`, `unknown_device`) whatever
+        // the status it answers with: that is "not found" here, like every everyday command.
+        ClientError::Api { code, message, .. } if code.starts_with("unknown_") => {
+            Problem::not_found(code, sentence(message, "The hub doesn't know that."))
+        }
         ClientError::Api { code, message, .. } => {
             Problem::failed(code, sentence(message, "The hub refused the request."))
         }
+        // An address with a path reaches the hub's web page, or another server, not its API.
+        ClientError::Decode(_) if has_path(url) => Problem::usage(
+            "invalid_address",
+            format!(
+                "{} is not a hub address: it answered, but not as a Totem hub. A hub address has \
+                 no path, like http://127.0.0.1:8787.",
+                shown_address(url)
+            ),
+        ),
         ClientError::Decode(_) | ClientError::Sse(_) => Problem::failed(
             "unexpected_answer",
             "The hub sent an answer this version of totem doesn't understand. Check that totem \
@@ -213,6 +228,28 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
              command again.",
         ),
     }
+}
+
+/// `url` as it can be shown: quoted, with any `user:password@` left out, so a password typed
+/// into an address is never repeated on screen or in a log.
+fn shown_address(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return if url.contains('@') { "That address".to_owned() } else { format!("\"{url}\"") };
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("\"{scheme}://{host}{tail}\""),
+        None if tail.contains('@') => "That address".to_owned(),
+        None => format!("\"{url}\""),
+    }
+}
+
+/// Whether `url` has a path after its host (`http://hub:8787/foo`).
+fn has_path(url: &str) -> bool {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .is_some_and(|(_, path)| !path.trim_matches('/').is_empty())
 }
 
 /// `message` as a sentence (capitalised, ending in a full stop), or `fallback` when empty.
