@@ -15,7 +15,7 @@ use totem_adapter_sdk::totem_core::{
     RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern, SecretMode, SubscriberClass,
 };
 
-use crate::mapper::ProjectionRegistry;
+use crate::mapper::{is_critical_rule, ProjectionRegistry};
 use crate::mdns::{Advertiser, InMemoryAdvertiser};
 use crate::server::{serve_hap_listener, BridgeState, HomeKitBridgeConfig};
 use crate::store::PairingStore;
@@ -91,9 +91,62 @@ impl HomeKitBridgeAdapter {
     }
 
     /// Replaces the schema-to-HAP `ProjectionRegistry` with a custom or extended one.
+    ///
+    /// Every protected capability the new registry projects gets the same `Ask` grant the
+    /// built-in ones have (see [`HomeKitBridgeAdapter::protected_request_grants`]).
     pub fn with_projection_registry(mut self, registry: ProjectionRegistry) -> Self {
+        for grant in Self::protected_request_grants(&self.config.scope, &registry) {
+            let present = self.manifest.bus_grants.iter().any(|existing| {
+                existing.action == grant.action
+                    && existing.effect == grant.effect
+                    && existing.schema == grant.schema
+                    && existing.target == grant.target
+            });
+            if !present {
+                self.manifest.bus_grants.push(grant);
+            }
+        }
         self.registry = registry;
         self
+    }
+
+    /// `Ask` grants that keep Apple Home from moving a protected device by itself.
+    ///
+    /// The bridge's `Request` grant is a path glob. The core already turns it into an `Ask` for a
+    /// protected (`SafetyClass::Critical`) device mounted after the grant, but a device that was
+    /// already on the hub when Apple Home was turned on would match the glob's plain `Allow`. One
+    /// `Ask` per schema family of every critical projection (state and request schema, since a
+    /// device may accept either) outranks the `Any` allow on the same glob, so every lock, garage
+    /// door, alarm and valve command from Apple Home asks first, whatever the mount order. A grant
+    /// pinned to one device (the documented Genie Aladdin Connect exception) still outranks it.
+    pub fn protected_request_grants(scope: &PathGlob, registry: &ProjectionRegistry) -> Vec<Grant> {
+        let principal =
+            PrincipalId::new("/adapters/homekit").expect("static homekit principal valid");
+        let mut families = std::collections::BTreeSet::new();
+        for rule in registry.rules().iter().filter(|rule| is_critical_rule(rule)) {
+            for name in &rule.required_schemas {
+                families.insert(name.family().to_string());
+            }
+            for ch in &rule.characteristics {
+                families.insert(ch.state_schema.family().to_string());
+                if let Some(request) = &ch.request_schema {
+                    families.insert(request.family().to_string());
+                }
+            }
+        }
+        families
+            .into_iter()
+            .map(|family| {
+                Grant::new(
+                    principal.clone(),
+                    BusAction::Request,
+                    GrantTarget::PathGlob(scope.clone()),
+                    SchemaPattern::Family(family),
+                    GrantEffect::Ask,
+                    PrincipalId::root(),
+                )
+            })
+            .collect()
     }
 
     /// Overrides the adapter manifest (for example, to test narrower or restricted bus grants).
@@ -154,6 +207,20 @@ impl HomeKitBridgeAdapter {
                     GrantEffect::Allow,
                     PrincipalId::root(),
                 ),
+                // The names people gave devices, whatever the scope.
+                Grant::new(
+                    principal.clone(),
+                    BusAction::Receive,
+                    GrantTarget::ExactPath(
+                        Path::new(crate::labels::LAYOUT_PATH).expect("static layout path valid"),
+                    ),
+                    SchemaPattern::Exact(
+                        SchemaName::parse(crate::labels::LAYOUT_SCHEMA)
+                            .expect("static layout schema valid"),
+                    ),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ),
                 Grant::new(
                     principal.clone(),
                     BusAction::Emit,
@@ -170,7 +237,13 @@ impl HomeKitBridgeAdapter {
                     GrantEffect::Allow,
                     PrincipalId::root(),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(Self::protected_request_grants(
+                scope,
+                &ProjectionRegistry::with_builtins(),
+            ))
+            .collect(),
             sandbox: vec![
                 SandboxCapability::Egress(EgressRule::LocalOnly {
                     cidrs: vec![
@@ -248,6 +321,48 @@ impl Adapter for HomeKitBridgeAdapter {
         state.bound_port.store(local_addr.port(), Ordering::Relaxed);
         *state.bridge_thing_id.write() = bridge_thing_id;
 
+        state.report_pairing_lock();
+
+        // What each device is called and who made it. The retained facts already on the hub
+        // are taken in before the first accessory list is built, so Apple Home never sees a
+        // name that is replaced a moment later.
+        let mut label_filters: Vec<RouteFilter> = [
+            crate::labels::NAME_SCHEMA,
+            crate::labels::CAMERA_INFO_SCHEMA,
+            crate::labels::ESPHOME_INFO_SCHEMA,
+        ]
+        .into_iter()
+        .filter_map(|name| SchemaName::parse(name).ok())
+        .map(|name| {
+            RouteFilter::new(
+                GrantTarget::PathGlob(self.config.scope.clone()),
+                SchemaPattern::Exact(name),
+            )
+            .with_retained(true)
+        })
+        .collect();
+        if let (Ok(path), Ok(name)) = (
+            Path::new(crate::labels::LAYOUT_PATH),
+            SchemaName::parse(crate::labels::LAYOUT_SCHEMA),
+        ) {
+            label_filters.push(
+                RouteFilter::new(GrantTarget::ExactPath(path), SchemaPattern::Exact(name))
+                    .with_retained(true),
+            );
+        }
+        let label_subs: Vec<_> = label_filters
+            .into_iter()
+            .map(|filter| ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: 64 }))
+            .collect();
+        for sub in &label_subs {
+            while let Some(delivery) = sub.try_recv() {
+                state.apply_label_fact(&delivery.event);
+                if let Some(ack) = delivery.ack {
+                    ack.ack();
+                }
+            }
+        }
+
         // Initial Thing discovery + mDNS advertisement publish.
         state.refresh_accessories().await;
         state.publish_advertisement().await;
@@ -299,6 +414,35 @@ impl Adapter for HomeKitBridgeAdapter {
                                 break;
                             };
                             event_state.handle_bus_event(&delivery.event).await;
+                            if let Some(ack) = delivery.ack {
+                                ack.ack();
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        // A rename, a new name or a maker reported later: rebuild the accessories, which bumps
+        // `c#` when what Apple Home shows changed, so it reads the new name without re-pairing.
+        for sub in label_subs {
+            let label_state = Arc::clone(&state);
+            let mut label_shutdown = shutdown.clone();
+            event_tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = label_shutdown.changed() => {
+                            if changed.is_err() || *label_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        maybe_delivery = sub.recv() => {
+                            let Some(delivery) = maybe_delivery else {
+                                break;
+                            };
+                            if label_state.apply_label_fact(&delivery.event) {
+                                label_state.refresh_accessories().await;
+                            }
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }

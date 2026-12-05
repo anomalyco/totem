@@ -6,9 +6,31 @@ iPhone, iPad, Mac, Apple Watch or with Siri. It is off until you turn it on.
 ## Turn it on from the app
 
 1. Open **Settings > Integrations**, select **Add an integration**, then **Apple Home**.
-2. There is nothing to fill in. Select **Add**. The bridge starts, listening on port 51826 on
-   your home network.
+2. Leave the two settings as they are unless you need to change them (see
+   [Where the bridge listens](#where-the-bridge-listens)), then select **Add**.
 3. The app shows the pairing code and a QR code. Continue with [Pair](#pair) in the Home app.
+
+From a terminal, `totem integrations add homekit` does the same, and
+`totem integrations apple-home` shows the code.
+
+## Where the bridge listens
+
+The bridge listens on TCP port 51826 on every network connection of the hub's computer
+(`0.0.0.0`), so your iPhone, iPad and home hub can reach it. Everything after pairing is
+encrypted, and the bridge shows or changes no device for anything that has not paired with the
+code.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Port** (`port`) | `51826` | The TCP port. Choose another, like `51827`, when another program or a second hub on the same computer uses it. |
+| **Listen on** (`listen_address`) | empty: every network connection | To use only one network connection, this computer's address on your home network, like `192.168.1.20`. |
+
+```sh
+totem integrations change homekit --set port=51827
+```
+
+If the port is taken when you add Apple Home or the hub starts, `totem integrations` shows
+Apple Home as not working, with the reason, and the hub keeps trying.
 
 To see the code again later, select **Apple Home** in **Settings > Integrations**, then **Show
 pairing code**.
@@ -25,7 +47,8 @@ bridge_name = "Totem"
 scope = "/**"
 ```
 
-- `bind_addr` must be `0.0.0.0` so your iPhone can reach the bridge. It uses port 51826.
+- `bind_addr` is where the bridge listens: `0.0.0.0` (every network connection) or this
+  computer's address on your home network, then the port. Your iPhone must be able to reach it.
 - `scope` chooses which devices Apple Home sees. The default, `"/**"`, offers every device the
   bridge knows how to show, so you can leave it out. To offer only one integration's devices,
   name it, such as `"/hue/**"`.
@@ -68,14 +91,47 @@ sudo -u totem totemd homekit --config /etc/totem/totem.toml
 
 - Your iPhone and the hub must be on the same network, and your network must pass Bonjour
   (mDNS) between them. Some guest Wi-Fi networks and mesh systems block it.
-- A firewall on the hub's computer must allow TCP port 51826 and UDP port 5353.
+- A firewall on the hub's computer must allow the bridge's TCP port (51826 unless you chose
+  another) and UDP port 5353.
 - In Docker, the container needs the host's network. See
   [Install with Docker](install-docker.md#device-discovery-and-apple-home).
+
+## What the Home app shows
+
+Each device appears with the name you see in Totem: the name you gave it, or else its own.
+Rename a device in Totem and the bridge tells the Home app that its devices changed, so you do
+not need to pair again. The maker and model are the ones the
+device's integration reports; when it reports none, the maker is Totem and the model is the kind
+of device, such as Light or Garage door. Each device has a short serial number that stays the
+same.
+
+Apple Home has no way for a bridge to say which room a device is in, so choose rooms in the Home
+app. Moving a device to another room in Totem does not move it there.
+
+## Wrong codes
+
+Until the hub is paired, anyone on your network can try codes. After three wrong codes the
+bridge makes each next try wait, starting at 5 seconds and doubling up to an hour. After 100
+wrong codes it stops accepting new pairings for good: waiting or restarting the hub does not
+change that. `totem integrations` then shows it under Apple Home.
+
+To start again, remove Apple Home and add it again. This picks a new code:
+
+```sh
+totem integrations remove homekit --yes
+totem integrations add homekit
+totem integrations apple-home
+```
 
 ## The pairing file
 
 The pairing lives in `<data_dir>/homekit-pairings.json`. Backups include it. If you delete it,
-remove the bridge from the Home app and pair again.
+remove the bridge from the Home app and pair again. If the file is damaged, the hub says so and
+leaves it alone: delete it, restart the hub, then remove the bridge from the Home app and pair
+again.
+
+`totemd homekit` shows the code only while Apple Home is added and on. It creates nothing
+otherwise.
 
 ## Other settings
 

@@ -504,7 +504,12 @@ fn accessory_named(services: &[Value], accessory_name: &str) -> bool {
                     type_matches(
                         ch.get("type").and_then(Value::as_str).unwrap_or_default(),
                         hap_uuid::NAME,
-                    ) && ch.get("value").and_then(Value::as_str) == Some(accessory_name)
+                    ) && ch.get("value").and_then(Value::as_str).is_some_and(|shown| {
+                        // Test devices have no name of their own, so Apple Home shows words
+                        // made from the last part of their path (`front-lock` -> `Front Lock`).
+                        shown == accessory_name
+                            || shown == totem_adapter_homekit::labels::words_from_path(accessory_name)
+                    })
                 })
             })
     })
@@ -2613,7 +2618,13 @@ async fn writable_new_services_round_trip_write_read_over_an_encrypted_session()
         assert_eq!(chars["characteristics"][0]["value"], json!(true));
 
         // Security System target state. A security system is Critical, so it needs a
-        // HAP Timed Write before the write is dispatched.
+        // HAP Timed Write before the write is dispatched, and Apple Home may only change it
+        // through a grant pinned to that one device (otherwise the command asks first).
+        pin_thing(
+            &bus,
+            owner.thing_id("/rooms/entry/alarm"),
+            &[PrincipalId::new("/adapters/homekit").unwrap()],
+        );
         let (alarm_aid, alarm_target_iid) = find_char_iid(
             &accessories,
             "alarm",
@@ -3332,6 +3343,168 @@ async fn setup_payload_uri_round_trips_and_matches_the_mdns_setup_hash() {
         bounded(client.pair_setup(setup_code)).await.unwrap();
         bounded(client.pair_verify()).await.unwrap();
         assert_eq!(bounded(client.get_accessories()).await.unwrap().0, 200);
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+/// A garage door that was already on the hub when Apple Home was turned on is still protected:
+/// Apple Home never moves it by itself (docs/apple-home.md). Only a Thing-pinned grant (the
+/// documented Genie Aladdin Connect exception) lets the write through.
+#[tokio::test]
+async fn critical_write_to_a_device_older_than_the_bridge_is_refused() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-older-garage");
+        register_all_schemas(&bus, true);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        // The garage door mounts FIRST, so the bridge's path-glob grant is newer than it.
+        let owner = Arc::new(HomeThingsAdapter::new(
+            vec![ThingSpec::new(
+                "/rooms/garage/door",
+                &["cover@1"],
+                &["cover.request@1"],
+            )],
+            false,
+        ));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start garage owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // The owner hears requests for its own door (in the hub, its own grants do this).
+        pin_thing(&bus, owner.thing_id("/rooms/garage/door"), &[owner.principal()]);
+
+        let setup_code = "975-31-864";
+        let store = Arc::new(InMemoryPairingStore::new("02:6A:00:00:00:02", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser).await;
+
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-older-garage"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        let (status, accessories) = bounded(client.get_accessories()).await.unwrap();
+        assert_eq!(status, 200);
+        let (aid, target_iid) =
+            find_char_iid(&accessories, "door", hap_uuid::TARGET_DOOR_STATE).unwrap();
+
+        const DOOR_PID: u64 = 0xD00E;
+        let (prepare_status, _) =
+            bounded(client.prepare_timed_write(5_000, DOOR_PID)).await.unwrap();
+        assert_eq!(prepare_status, 200);
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": aid, "iid": target_iid, "value": 0, "pid": DOOR_PID }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 207, "the write must be refused: {put_body:?}");
+        assert_eq!(
+            put_body.expect("207 body")["characteristics"][0]["status"],
+            json!(HapStatus::InsufficientPrivileges.as_i32())
+        );
+        assert_eq!(
+            owner.requests_received.load(Ordering::SeqCst),
+            0,
+            "Apple Home must not move a garage door by itself, however old the device is"
+        );
+
+        // The documented exception still works: a grant pinned to the door lets it through.
+        let homekit_principal = PrincipalId::new("/adapters/homekit").unwrap();
+        bus.grants()
+            .add_grant(Grant::new(
+                homekit_principal,
+                BusAction::Request,
+                GrantTarget::Thing(owner.thing_id("/rooms/garage/door")),
+                SchemaPattern::Exact(SchemaName::parse("cover.request@1").unwrap()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .expect("pin the door for Apple Home");
+        let (prepare_status, _) =
+            bounded(client.prepare_timed_write(5_000, DOOR_PID + 1)).await.unwrap();
+        assert_eq!(prepare_status, 200);
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": aid, "iid": target_iid, "value": 0, "pid": DOOR_PID + 1 }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 204, "pinned write failed: {put_body:?}");
+        assert_eq!(owner.requests_received.load(Ordering::SeqCst), 1);
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+/// Apple Home shows the name the device has in Totem, not its path, and renaming it in Totem
+/// changes the name Apple Home reads and bumps `c#` (HAP R2 Section 6.4) without re-pairing.
+#[tokio::test]
+async fn apple_home_shows_the_totem_name_and_a_rename_bumps_the_configuration_number() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-names");
+        register_all_schemas(&bus, false);
+        let _ = bus
+            .schemas()
+            .register(Schema::new(schema("name@1"), json!({ "type": "object" })).with_retained(true));
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        let owner = Arc::new(HomeThingsAdapter::new(
+            vec![ThingSpec::new(
+                "/rooms/porch/porch-light",
+                &["switch@1", "name@1"],
+                &["switch.request@1"],
+            )],
+            false,
+        ));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        owner.emit_fact("/rooms/porch/porch-light", "name@1", json!({ "name": "Porch light" }));
+
+        let setup_code = "246-80-135";
+        let store = Arc::new(InMemoryPairingStore::new("02:4E:00:00:00:01", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser.clone()).await;
+
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-names"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        let (_, accessories) = bounded(client.get_accessories()).await.unwrap();
+        let (aid, name) = find_char(&accessories, "Porch light", hap_uuid::NAME)
+            .expect("the accessory carries the device's own name");
+        assert_eq!(name["value"], json!("Porch light"));
+        let (_, model) = find_char(&accessories, "Porch light", hap_uuid::MODEL).unwrap();
+        assert_eq!(model["value"], json!("Switch"));
+        let before = advertiser.latest().expect("advertised").config_number;
+
+        // Renamed in Totem: the bridge rebuilds its accessories and bumps c#.
+        owner.emit_fact("/rooms/porch/porch-light", "name@1", json!({ "name": "Front porch" }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while advertiser.latest().map(|ad| ad.config_number) == Some(before) {
+            assert!(Instant::now() < deadline, "c# never moved after a rename");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (_, accessories) = bounded(client.get_accessories()).await.unwrap();
+        let (renamed_aid, _) = find_char(&accessories, "Front porch", hap_uuid::NAME)
+            .expect("Apple Home reads the new name");
+        assert_eq!(renamed_aid, aid, "a rename keeps the accessory");
 
         supervisor.shutdown_all();
     })

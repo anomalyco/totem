@@ -67,7 +67,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -536,6 +536,10 @@ struct OriginatorEntry {
 type CharacteristicUpdate = (u64, u64, Value);
 type BroadcastTarget = (mpsc::Sender<OutboundCommand>, Vec<CharacteristicUpdate>);
 
+/// Shown on the integration when too many wrong codes were tried (see
+/// [`crate::pairing::MAX_PAIR_SETUP_ATTEMPTS`]).
+pub const PAIRING_LOCKED_REASON: &str = "Too many wrong pairing codes were tried, so it no longer accepts new pairings. To pair again with a new code, run `totem integrations remove homekit`, then `totem integrations add homekit`";
+
 /// Shared runtime state for the HAP-IP Bridge server.
 pub(crate) struct BridgeState {
     pub(crate) ctx: AdapterContext,
@@ -544,7 +548,7 @@ pub(crate) struct BridgeState {
     pub(crate) advertiser: Arc<dyn Advertiser>,
     pub(crate) mapper: RwLock<BridgeMapper>,
     pub(crate) bridge_thing_id: RwLock<Option<ThingId>>,
-    pub(crate) failed_pair_attempts: AtomicU32,
+    pub(crate) setup_attempts: crate::pairing::SetupAttempts,
     pair_setup_lease: Mutex<Option<PairSetupLeaseEntry>>,
     pair_setup_m1_cooldowns: Mutex<HashMap<IpAddr, PairSetupM1Cooldown>>,
     last_unpaired_identify: Mutex<Option<Instant>>,
@@ -600,7 +604,7 @@ impl BridgeState {
             advertiser,
             mapper: RwLock::new(mapper),
             bridge_thing_id: RwLock::new(None),
-            failed_pair_attempts: AtomicU32::new(0),
+            setup_attempts: crate::pairing::SetupAttempts::new(),
             pair_setup_lease: Mutex::new(None),
             pair_setup_m1_cooldowns: Mutex::new(HashMap::new()),
             last_unpaired_identify: Mutex::new(None),
@@ -629,6 +633,36 @@ impl BridgeState {
             return Vec::new();
         };
         session.list_paths().unwrap_or_default()
+    }
+
+    /// Takes in a fact naming a device or its maker. Returns `true` when what Apple Home shows
+    /// may have changed.
+    pub(crate) fn apply_label_fact(&self, event: &Event) -> bool {
+        if !matches!(event.kind, EventKind::Fact) {
+            return false;
+        }
+        self.mapper
+            .write()
+            .apply_label_fact(event.thing_id, &event.schema, &event.payload)
+    }
+
+    /// Tells the hub, as this integration's connection health, that the bridge stopped taking
+    /// new pairings after too many wrong codes, and how the owner starts again.
+    ///
+    /// Nothing is published while pairing works: the lock is only lifted by a new pairing file.
+    pub(crate) fn report_pairing_lock(&self) {
+        if self.store.is_paired()
+            || self.store.failed_setup_attempts() < crate::pairing::MAX_PAIR_SETUP_ATTEMPTS
+        {
+            return;
+        }
+        totem_adapter_sdk::publish_health_quietly(
+            &self.ctx,
+            &totem_adapter_sdk::HealthReport::degraded(
+                self.ctx.manifest().name.clone(),
+                PAIRING_LOCKED_REASON,
+            ),
+        );
     }
 
     /// Refreshes the dynamic Thing -> HAP mapping and bumps mDNS `c#` if topology changed.
@@ -2198,7 +2232,7 @@ async fn handle_plaintext_request(
                 .handle(
                     &req.body,
                     state.store.as_ref(),
-                    &state.failed_pair_attempts,
+                    &state.setup_attempts,
                 )
                 .await;
             if !pair_setup.is_active() {
@@ -2208,8 +2242,10 @@ async fn handle_plaintext_request(
                 // lease may now be held for the full TTL and this peer's M1 cooldown is cleared.
                 pair_setup_lease.extend();
             }
+            if kind == PairSetupRequestKind::M3 {
+                state.report_pairing_lock();
+            }
             if reply.newly_paired {
-                state.failed_pair_attempts.store(0, Ordering::Relaxed);
                 // M6 is the exact moment the FIRST controller finishes Pair-Setup, so `sf`
                 // must flip 1 -> 0 here (HAP R2 Section 6.4.1 / Table 6-7). The publish is
                 // deduplicated, so this is a no-op on the LAN if nothing changed.
@@ -2793,7 +2829,7 @@ mod tests {
     use crate::tlv8::PairingPermissions;
 
     use async_trait::async_trait;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
     use totem_adapter_sdk::totem_core::{
         Adapter, AdapterManifest, BusAction, DeliveryClass, EventBus, Grant, GrantEffect, PathGlob,
         PrincipalId, PrincipalKind, RouteFilter, Schema, SubscriberClass, Supervisor,

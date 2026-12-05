@@ -2372,6 +2372,24 @@ fn start_homekit_adapter(
     grants: &GrantTable,
     homekit: &crate::config::HomeKitSection,
 ) -> Result<(), DaemonError> {
+    // Take the port before anything else, so a port another program holds is reported by this
+    // start attempt (the integration shows it at once) instead of a moment after it was shown
+    // as running, and nothing is created for a bridge that cannot listen.
+    // Same socket options as `TcpListener::bind` (address reuse, so a restart is not refused
+    // while old connections linger), taken without awaiting.
+    let listener = (|| {
+        let socket = if homekit.bind_addr.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        #[cfg(unix)]
+        socket.set_reuseaddr(true)?;
+        socket.bind(homekit.bind_addr)?;
+        socket.listen(1024)
+    })()
+    .map_err(|err| adapter_failed("homekit", format!("{}: {err}", homekit.bind_addr)))?;
+
     // The pairing store keeps the setup code. With none configured, a strong random code
     // is generated the first time the store is created (`totemd homekit` prints it).
     let setup_code = if homekit.setup_code.trim().is_empty() {
@@ -2403,7 +2421,8 @@ fn start_homekit_adapter(
         scope: PathGlob::new(&homekit.scope)?,
         ..HomeKitBridgeConfig::default()
     };
-    let adapter = HomeKitBridgeAdapter::new(homekit.bind_addr, config, pairing_store, advertiser);
+    let adapter = HomeKitBridgeAdapter::with_listener(listener, config, pairing_store, advertiser)
+        .map_err(|err| adapter_failed("homekit", err))?;
     start_guarded_root_adapter(supervisor, grants, Arc::new(adapter) as Arc<dyn Adapter>)?;
     Ok(())
 }

@@ -467,12 +467,21 @@ async fn add<R: BufRead, W: Write, E: Write>(
         .add_integration(&entry.id, &request)
         .await
         .map_err(|e| admin_problem(hub, Some(entry), e))?;
-    let after = if entry.id == "homekit" {
+    let after = if entry.id == "homekit" { apple_home_after_add(&response.integration) } else { "" };
+    changed(hub, out, "Added", &response, after)
+}
+
+/// What to do next once Apple Home is added: scan the code while it runs, or move it to a
+/// free port when another program holds its port.
+fn apple_home_after_add(status: &IntegrationStatus) -> &'static str {
+    let port_taken = status.message.as_deref().is_some_and(|message| message.contains("port is already in use"));
+    if status.state == IntegrationState::Running {
         "\nRun `totem integrations apple-home` for the code to scan in the Home app."
+    } else if port_taken {
+        "\nTo use another port, run: totem integrations change homekit --set port=51827"
     } else {
         ""
-    };
-    changed(hub, out, "Added", &response, after)
+    }
 }
 
 /// Polls a pairing until the hub is no longer talking to the device.
@@ -817,17 +826,74 @@ pub fn qr_text(setup_uri: &str) -> Option<String> {
     )
 }
 
+/// Why the code cannot be shown, from Apple Home's saved settings (`None` when it is not
+/// added). The hub only gives the code while Apple Home is on.
+fn apple_home_unavailable(settings: Option<(bool, SettingsSource)>, hub_said: Problem) -> Problem {
+    match settings {
+        None => Problem::not_found(
+            "not_added",
+            "Apple Home is not added to this hub. To add it, run: totem integrations add homekit",
+        ),
+        Some((false, SettingsSource::App)) => Problem::failed(
+            "turned_off",
+            "Apple Home is turned off. To start it, run: totem integrations on homekit",
+        ),
+        Some((false, SettingsSource::ConfigFile)) => Problem::failed(
+            "turned_off",
+            "Apple Home is turned off in the hub's totem.toml file. Set enabled = true under [homekit] there, then restart the hub.",
+        ),
+        Some((true, _)) => hub_said,
+    }
+}
+
+/// A warning for a code shown while the bridge cannot be reached, or `None` while it runs.
+fn apple_home_not_listening(status: Option<&IntegrationStatus>) -> Option<String> {
+    let status = status?;
+    let detail = text::integration_detail(status, chrono::Utc::now().timestamp_millis());
+    let why = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+    match status.state {
+        IntegrationState::Running => None,
+        IntegrationState::Starting => Some(
+            "Apple Home is still starting. Run `totem integrations` to check it before you scan the code.".to_string(),
+        ),
+        IntegrationState::Stopped => Some(
+            "Apple Home is turned off, so the Home app cannot reach it. To start it, run: totem integrations on homekit"
+                .to_string(),
+        ),
+        IntegrationState::Failed | IntegrationState::Retrying | IntegrationState::Unknown => Some(format!(
+            "Apple Home is not working yet{why}. The Home app cannot reach it until it is; run `totem integrations` to follow it."
+        )),
+    }
+}
+
 async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
-    let details = hub.client.homekit_pairing().await.map_err(|e| {
-        let mut problem = admin_problem(hub, None, e);
-        if !hub.json {
-            problem.message.push_str(" To add Apple Home, run: totem integrations add homekit");
+    let details = match hub.client.homekit_pairing().await {
+        Ok(details) => details,
+        Err(e) => {
+            let hub_said = admin_problem(hub, None, e);
+            if hub_said.exit != problem::Exit::NotFound {
+                return Err(hub_said);
+            }
+            // The hub answers "not added" for a turned-off Apple Home too; its settings tell
+            // the two apart.
+            let settings = hub
+                .client
+                .integration_settings("homekit")
+                .await
+                .ok()
+                .map(|settings| (settings.enabled, settings.source));
+            return Err(apple_home_unavailable(settings, hub_said));
         }
-        problem
-    })?;
+    };
     if hub.json {
         return json_out(out, &json!(details));
     }
+    let status = hub
+        .client
+        .list_integrations()
+        .await
+        .ok()
+        .and_then(|list| list.integrations.into_iter().find(|status| status.id == "homekit"));
     let mut text = format!("Apple Home pairing code: {}\n", sanitize_terminal(&details.setup_code));
     if let Some(qr) = qr_text(&details.setup_uri) {
         text.push('\n');
@@ -837,6 +903,11 @@ async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
     text.push_str("\nIn the Home app, tap Add Accessory, then scan the code or type the numbers.\n");
     if details.paired {
         text.push_str("This hub is already added to Apple Home.\n");
+    }
+    if let Some(warning) = apple_home_not_listening(status.as_ref()) {
+        text.push('\n');
+        text.push_str(&warning);
+        text.push('\n');
     }
     print(out, &text)
 }
@@ -862,6 +933,46 @@ mod tests {
         let retrying = status_words("Added", &status(IntegrationState::Retrying, Some("Could not connect.")));
         assert!(retrying.starts_with("Added Weather, but it is not working yet: Could not connect."), "{retrying}");
         assert_eq!(status_words("Turned off", &status(IntegrationState::Stopped, None)), "Turned off Weather. It is turned off.");
+    }
+
+    #[test]
+    fn apple_home_says_whether_it_is_turned_off_or_not_added() {
+        let hub_said = || Problem::not_found("not_added", "not added");
+        let none = apple_home_unavailable(None, hub_said());
+        assert!(none.message.contains("totem integrations add homekit"), "{}", none.message);
+        assert_eq!(none.exit, problem::Exit::NotFound);
+        let off = apple_home_unavailable(Some((false, SettingsSource::App)), hub_said());
+        assert!(off.message.contains("turned off") && off.message.contains("totem integrations on homekit"));
+        assert!(!off.message.contains("not added"));
+        let in_file = apple_home_unavailable(Some((false, SettingsSource::ConfigFile)), hub_said());
+        assert!(in_file.message.contains("totem.toml"), "{}", in_file.message);
+    }
+
+    #[test]
+    fn adding_apple_home_on_a_taken_port_points_at_another_port() {
+        let running = status(IntegrationState::Running, None);
+        assert!(apple_home_after_add(&running).contains("apple-home"));
+        let taken = status(
+            IntegrationState::Retrying,
+            Some("Its network port is already in use by another program"),
+        );
+        let next = apple_home_after_add(&taken);
+        assert!(next.contains("--set port=") && !next.contains("apple-home"), "{next}");
+    }
+
+    #[test]
+    fn a_code_shown_while_apple_home_is_not_listening_says_so() {
+        let mut apple = status(IntegrationState::Running, None);
+        apple.id = "homekit".into();
+        apple.name = "Apple Home".into();
+        assert_eq!(apple_home_not_listening(Some(&apple)), None);
+        let mut retrying = status(
+            IntegrationState::Retrying,
+            Some("Its network port is already in use by another program"),
+        );
+        retrying.name = "Apple Home".into();
+        let warning = apple_home_not_listening(Some(&retrying)).expect("a warning");
+        assert!(warning.contains("not working yet") && warning.contains("already in use"), "{warning}");
     }
 
     #[test]

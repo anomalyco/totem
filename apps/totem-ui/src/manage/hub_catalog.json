@@ -161,7 +161,24 @@
    "add": "form",
    "state": "not_added",
    "allowed": true,
-   "fields": [],
+   "fields": [
+    {
+     "key": "port",
+     "label": "Port",
+     "kind": "number",
+     "required": false,
+     "help": "The network port the bridge listens on, usually 51826. Choose another, like 51827, when another program or a second hub on this computer already uses it.",
+     "default": 51826
+    },
+    {
+     "key": "listen_address",
+     "label": "Listen on",
+     "kind": "host",
+     "required": false,
+     "help": "Leave empty to listen on every network connection of this computer, so your iPhone can reach it. To use only one, enter this computer's address on your home network, like 192.168.1.20.",
+     "default": null
+    }
+   ],
    "steps": [
     {
      "id": "scan_code",

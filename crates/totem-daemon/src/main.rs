@@ -858,9 +858,13 @@ fn run_token(flag: Option<&Path>, args: TokenArgs) -> CliResult {
 fn run_homekit(flag: Option<&Path>) -> CliResult {
     let path = existing_config(flag)?;
     // Apple Home may have been turned on from the app rather than in totem.toml.
-    let config = totem_daemon::managed::merge_managed(&load_config(&path)?).config;
+    let merged = totem_daemon::managed::merge_managed(&load_config(&path)?);
+    let from_app = merged.managed.contains_key("homekit");
+    let config = merged.config;
     let section = config.homekit.as_ref();
-    let enabled = section.is_some_and(|hk| hk.enabled);
+    // Nothing is created for a bridge that is not added or is turned off: the code only
+    // means something once the bridge runs.
+    homekit_setup::check_added(section, from_app, &path).map_err(CliError::Runtime)?;
     let configured = section
         .map(|hk| hk.setup_code.trim().to_string())
         .unwrap_or_default();
@@ -888,20 +892,6 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
     println!("In the Home app, tap Add Accessory, then scan the code or type the numbers.");
     if details.paired {
         println!("This hub is already added to Apple Home.");
-    }
-    if !enabled {
-        println!();
-        println!(
-            "Apple Home is turned off. To turn it on, add this to {} and restart the hub:",
-            path.display()
-        );
-        println!();
-        println!("[homekit]");
-        println!("enabled = true");
-        println!(
-            "bind_addr = \"0.0.0.0:{}\"",
-            totem_daemon::config::DEFAULT_HOMEKIT_PORT
-        );
     }
     Ok(())
 }
