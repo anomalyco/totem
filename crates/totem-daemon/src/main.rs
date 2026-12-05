@@ -387,6 +387,9 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     });
     let vault_key = access::vault_key_file(&config);
     let vault_key_existed = vault_key.exists();
+    // A hub that has run before keeps its state database; a credential file made now on such a
+    // hub replaces one that went missing, which is not a first start.
+    let established = config.daemon.state_db.exists();
     let homekit_on = config.homekit.as_ref().is_some_and(|hk| hk.enabled);
 
     // Install shutdown signal listeners BEFORE startup so PID 1 catches SIGTERM
@@ -430,14 +433,28 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
         other => CliError::Runtime(other.to_string()),
     })?;
 
-    if let TokenSource::File {
-        path,
-        created: true,
-    } = daemon.token_source()
-    {
-        first_run.token_file = Some(path.clone());
+    let new_vault_key = uses_vault_key && !vault_key_existed && vault_key.exists();
+    match daemon.token_source() {
+        TokenSource::File {
+            path,
+            created: true,
+        } if established => {
+            tracing::warn!(
+                path = %path.display(),
+                "the access token file was missing, so the hub made a new one; every app must sign in again"
+            );
+            eprint!("{}", replaced_token_notice(path));
+        }
+        TokenSource::File {
+            path,
+            created: true,
+        } => first_run.token_file = Some(path.clone()),
+        _ => {}
     }
-    if uses_vault_key && !vault_key_existed && vault_key.exists() {
+    if new_vault_key && established {
+        eprintln!("The hub made a new vault key: {}", vault_key.display());
+        eprintln!("  Keep it private and include it in your backups.");
+    } else if new_vault_key {
         first_run.vault_key = Some(vault_key);
     }
     if !first_run.is_empty() {
@@ -529,6 +546,19 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
         Some(reason) => Err(CliError::Runtime(format!("the hub stopped because {reason}"))),
         None => Ok(()),
     }
+}
+
+/// What the hub says when it had to make a new access token for a hub that has run before.
+fn replaced_token_notice(path: &Path) -> String {
+    format!(
+        "The hub's access token file was missing, so the hub made a new one\n\
+         \x20 Token     {}\n\
+         \x20 Every app, phone and browser that was signed in must sign in again: run \
+         `totemd token` for a one-click link.\n\
+         \x20 To keep the old sign-ins instead, stop the hub, put the access-token file back \
+         from a backup, and start the hub again.\n",
+        path.display()
+    )
 }
 
 /// Plain name for one of the hub's own parts.
