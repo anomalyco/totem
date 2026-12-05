@@ -215,10 +215,12 @@ impl<A: PollAdapter> PollInterpreter<A> {
         // tells people in plain words; each failed poll is only a debug line here.
         let mut health = HealthTracker::new(&self.bindings.name);
 
+        let mut first_poll_failed = false;
         if self.bindings.poll_on_start {
             let polled = self
                 .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, None)
                 .await;
+            first_poll_failed = polled.is_err();
             if let Err(err) = &polled {
                 tracing::debug!(
                     adapter = %self.bindings.name,
@@ -239,6 +241,10 @@ impl<A: PollAdapter> PollInterpreter<A> {
             }
             PollSchedule::ClockBus { .. } | PollSchedule::ManualOnly => None,
         };
+        // A poll that failed is tried again with the usual backoff (5s, doubling) rather than a
+        // whole interval later; never later than the interval, and back to it once one works.
+        let mut retry = RetryBackoff::default();
+        retry.after_poll(ticker.as_mut(), first_poll_failed);
 
         loop {
             if *shutdown.borrow() {
@@ -299,6 +305,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                         );
                     }
                     note_poll(&ctx, &mut health, &polled);
+                    retry.after_poll(ticker.as_mut(), polled.is_err());
                 }
             }
         }
@@ -757,6 +764,36 @@ async fn recv_optional(sub: Option<&Subscription>) -> Option<totem_core::Deliver
     }
 }
 
+/// First wait after a failed interval poll; it doubles after each failure in a row.
+const RETRY_INITIAL: Duration = Duration::from_secs(5);
+
+/// When an interval poll is tried again after it failed.
+#[derive(Debug, Default)]
+struct RetryBackoff {
+    /// The next wait after a failure, or `None` while polls work.
+    next: Option<Duration>,
+}
+
+impl RetryBackoff {
+    /// Brings the next tick forward after a failed poll, or lets the interval run as usual
+    /// after one that worked.
+    fn after_poll(&mut self, ticker: Option<&mut tokio::time::Interval>, failed: bool) {
+        let Some(ticker) = ticker else {
+            return;
+        };
+        if !failed {
+            self.next = None;
+            return;
+        }
+        let period = ticker.period();
+        let wait = self.next.unwrap_or(RETRY_INITIAL).min(period);
+        self.next = Some(wait.saturating_mul(2));
+        if wait < period {
+            ticker.reset_after(wait);
+        }
+    }
+}
+
 /// Ticks the interval, or never resolves when the interpreter is not interval-driven.
 async fn tick_optional(ticker: &mut Option<tokio::time::Interval>) {
     match ticker {
@@ -993,6 +1030,52 @@ mod tests {
             vec![SchemaTag::new("door.state@1").expect("tag")],
         )
         .with_schedule(PollSchedule::ManualOnly)
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_is_tried_again_with_the_usual_backoff_not_a_whole_interval_later() {
+        // The device does not answer the first poll, then does.
+        let state = Arc::new(ServerState::default());
+        let app = Router::new()
+            .route(
+                "/doors",
+                get(|State(state): State<Arc<ServerState>>| async move {
+                    if state.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(Json(json!({ "doors": [{ "id": "bay-1", "open": true }] })))
+                }),
+            )
+            .with_state(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let harness = TestHarness::new();
+        let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
+        let bindings = bindings(base, SchemaName::parse("door.command@1").expect("schema"))
+            .with_schedule(PollSchedule::Interval { period: Duration::from_secs(600) });
+        let interpreter = Arc::new(PollInterpreter::new(TestPoller, bindings, broker).expect("interpreter"));
+        harness
+            .mount_adapter(Arc::clone(&interpreter) as Arc<dyn Adapter>)
+            .await
+            .expect("mount");
+        interpreter.wait_ready().await.expect("ready");
+
+        // The first poll failed; the next comes after the usual first backoff (5s), long before
+        // the ten-minute interval.
+        let fact = harness
+            .next_fact_matching(
+                "/test/doors/bay-1",
+                SchemaName::parse("door.state@1").expect("schema"),
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("polled again after the backoff");
+        assert_eq!(fact.payload, json!({ "open": true }));
+        assert_eq!(state.polls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
