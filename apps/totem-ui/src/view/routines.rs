@@ -334,7 +334,16 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         .filter(|(id, _)| id == &flow.id)
         .map(|(_, message)| message.clone());
 
+    // The name and summary are the row's Edit button: Run now and the switch beside them are
+    // buttons of their own, and a button inside a button is left out of the accessibility tree.
+    let edit_from_text = edit_id.clone();
     let mut text_col = col()
+        .key(format!("routine-edit-{}", flow.id))
+        .role("button")
+        .label(format!("Edit {}", flow.name))
+        .checked(selected)
+        .focusable(true)
+        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_from_text.clone()), tx))
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
@@ -405,10 +414,6 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
 
     row()
         .key(format!("routine-row-{}", flow.id))
-        .role("button")
-        .label(format!("Edit {}", flow.name))
-        .checked(selected)
-        .focusable(true)
         .w_full()
         .min_h(60.0)
         .px(18.0)
@@ -519,7 +524,7 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
                 .children(
                     s.routine_proposal
                         .as_ref()
-                        .map(|proposal| proposal_card(k, dark, proposal, spec)),
+                        .map(|proposal| proposal_card(s, k, dark, proposal, spec)),
                 )
                 .child(name_input)
                 .child(when_step(s, k, spec, dark))
@@ -603,8 +608,10 @@ fn prompt_bar(s: &State, k: &Kit, dark: bool) -> El {
 
 /// Transparent proposal preview: every clause the sentence produced, the questions it left open
 /// with the answers that settle them, and an explicit Apply. Nothing has changed yet.
-fn proposal_card(k: &Kit, dark: bool, proposal: &RoutineProposal, draft: &RoutineSpec) -> El {
+fn proposal_card(s: &State, k: &Kit, dark: bool, proposal: &RoutineProposal, draft: &RoutineSpec) -> El {
     let blocker = crate::routine_edit::apply_blocker(proposal, draft);
+    // What the hub lacks to run it, said now rather than only when Save is pressed.
+    let hub_lacks = crate::routine_edit::hub_lacks(s, proposal);
     let understood_nothing = !proposal.understood;
 
     let mut card = col()
@@ -704,6 +711,16 @@ fn proposal_card(k: &Kit, dark: bool, proposal: &RoutineProposal, draft: &Routin
         card = card.child(questions);
     }
 
+    if let Some(reason) = hub_lacks.filter(|_| blocker.is_none()) {
+        card = card.child(
+            text(reason)
+                .key("routine-proposal-hub-lacks")
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_base)
+                .w_full()
+                .wrap(),
+        );
+    }
     if let Some(reason) = blocker {
         card = card.child(
             text(reason)

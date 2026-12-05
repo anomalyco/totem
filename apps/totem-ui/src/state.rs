@@ -62,6 +62,13 @@ impl totem_routines::Home for State {
     fn layout(&self) -> &totem_routines::rooms::HomeLayout {
         &self.rooms.layout.home
     }
+
+    /// Connected to a hub, the devices are the hub's whole list (each connection reads it
+    /// afresh), so a routine needing an integration the hub lacks is refused when it is saved,
+    /// with what to add, just as `totem routines add` refuses it. The demo home is made up.
+    fn lists_every_device(&self) -> bool {
+        !self.preview_mode && self.connection.is_connected()
+    }
 }
 
 /// Deadline for a cover move.
@@ -1012,6 +1019,8 @@ pub enum Msg {
     ApprovalsLoaded(Vec<crate::integrations::HubApproval>),
     /// Opens or closes the room list of a narrow window.
     ToggleRoomPicker,
+    /// Closes the narrow window's room sheet (the window became wide).
+    CloseRoomPicker,
     // Multi-home switcher
     OpenHomeSwitcher,
     CloseHomeSwitcher,
@@ -1849,6 +1858,10 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::ToggleRoomPicker => {
             state.room_picker_open = !state.room_picker_open;
+            Vec::new()
+        }
+        Msg::CloseRoomPicker => {
+            state.room_picker_open = false;
             Vec::new()
         }
         Msg::SelectRoom(room) => {
@@ -2748,8 +2761,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .into_iter()
                 .next()
                 .unwrap_or_default();
+            // Sunset, unless the hub can't tell when it is: then a time of day, so a new routine
+            // doesn't open on a refusal.
+            let no_sun = totem_routines::Home::lists_every_device(state)
+                && !state.things.iter().any(|t| t.schemas_emitted.iter().any(|s| s == "sun@1"));
             let spec = RoutineSpec {
-                trigger_kind: TriggerKind::Sunset,
+                trigger_kind: if no_sun { TriggerKind::TimeOfDay } else { TriggerKind::Sunset },
                 sunset_offset_min: 0,
                 time_hour: 22,
                 time_minute: 0,
@@ -4348,6 +4365,53 @@ fn bool_field(value: &Value, key: &str) -> Option<bool> {
     value.get(key).and_then(Value::as_bool)
 }
 
+/// What the hub's answer to setting a scene means, in one or two sentences: every device
+/// changed, or how many didn't change, didn't answer in time (they may still have changed) or
+/// weren't reached before the scene's time ran out. The hub counts these; it doesn't say which.
+fn scene_set_message(payload: &Value) -> String {
+    let confirmed = count_field(payload, "confirmed");
+    let missed = count_field(payload, "rejected") + count_field(payload, "unresolved");
+    let no_answer = count_field(payload, "no_answer");
+    let not_sent = count_field(payload, "not_sent");
+    if missed == 0 && no_answer == 0 && not_sent == 0 {
+        return format!(
+            "Scene set: {confirmed} {} changed.",
+            if confirmed == 1 { "device" } else { "devices" }
+        );
+    }
+    let mut parts = Vec::new();
+    let mut first = true;
+    let mut clause = |n: usize, one: &str, many: &str| {
+        if n == 0 {
+            return;
+        }
+        let noun = if !first {
+            ""
+        } else if n == 1 {
+            "device "
+        } else {
+            "devices "
+        };
+        first = false;
+        parts.push(format!("{n} {noun}{}", if n == 1 { one } else { many }));
+    };
+    clause(missed, "didn't change", "didn't change");
+    let only_no_answer = missed == 0 && not_sent == 0;
+    clause(
+        no_answer,
+        if only_no_answer { "didn't answer in time, so it may not have changed" } else { "didn't answer in time" },
+        if only_no_answer { "didn't answer in time, so they may not have changed" } else { "didn't answer in time" },
+    );
+    clause(not_sent, "wasn't reached in time", "weren't reached in time");
+    let listed = match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    };
+    let one = missed + no_answer + not_sent == 1;
+    format!("Scene set, but {listed}. Check {} on Home.", if one { "it" } else { "them" })
+}
+
 fn count_field(value: &Value, key: &str) -> usize {
     value
         .get(key)
@@ -4600,22 +4664,7 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
         }
         SCENE_ACTIVATE_RESPONSE_SCHEMA => {
             if ok {
-                let confirmed = count_field(payload, "confirmed");
-                let rejected = count_field(payload, "rejected");
-                let unresolved = count_field(payload, "unresolved");
-                let missed = rejected + unresolved;
-                state.routines_status = Some(if missed == 0 {
-                    format!(
-                        "Scene set: {confirmed} {} changed.",
-                        if confirmed == 1 { "device" } else { "devices" }
-                    )
-                } else {
-                    format!(
-                        "Scene set, but {missed} {} change. Check {} on Home.",
-                        if missed == 1 { "device didn't" } else { "devices didn't" },
-                        if missed == 1 { "it" } else { "them" }
-                    )
-                });
+                state.routines_status = Some(scene_set_message(payload));
             } else {
                 let _ = error;
                 state.routines_status =
@@ -6797,7 +6846,8 @@ mod tests {
     #[test]
     fn saving_a_routine_without_a_live_target_is_refused_with_a_reason() {
         let mut s = connected_state();
-        s.things.clear();
+        // Only Sunrise and sunset, so a sunset routine has what it runs from and no device.
+        s.things.retain(|thing| thing.primary_path == "/astronomy/sun");
         let before = s.flows.len();
         let _ = update(&mut s, Msg::OpenNewRoutine);
         // With no discovered Things there is no hardcoded fallback group to offer, so the
@@ -7606,6 +7656,33 @@ mod tests {
             Some("Scene set, but 1 device didn't change. Check it on Home.")
         );
         assert!(s.last_error.is_none());
+    }
+
+    #[test]
+    fn a_scene_whose_device_did_not_answer_in_time_says_so() {
+        let mut s = connected_state();
+        let answer = |s: &mut State, n: &str, payload: Value| {
+            let _ = update(
+                s,
+                Msg::EventReceived(Box::new(management_event(n, SCENE_ACTIVATE_RESPONSE_SCHEMA, payload))),
+            );
+            s.routines_status.clone().unwrap_or_default()
+        };
+        assert_eq!(
+            answer(&mut s, "ev-scene-no-answer", json!({
+                "ok": true, "id": "scene-movie-night", "requested": 2, "confirmed": 1,
+                "rejected": 0, "unresolved": 0, "no_answer": 1, "not_sent": 0
+            })),
+            "Scene set, but 1 device didn't answer in time, so it may not have changed. Check it on Home."
+        );
+        assert_eq!(
+            answer(&mut s, "ev-scene-mixed", json!({
+                "ok": true, "id": "scene-movie-night", "requested": 5, "confirmed": 1,
+                "rejected": 1, "unresolved": 0, "no_answer": 2, "not_sent": 1
+            })),
+            "Scene set, but 1 device didn't change, 2 didn't answer in time and 1 wasn't reached in \
+             time. Check them on Home."
+        );
     }
 
     #[test]

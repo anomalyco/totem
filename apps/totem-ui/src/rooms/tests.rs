@@ -569,3 +569,68 @@ fn a_device_added_while_the_app_is_open_shows_without_a_reload() {
     assert!(s.things.iter().any(|t| t.primary_path == "/helpers/away"));
     assert_eq!(s.room_label_of("/helpers/away"), NO_ROOM);
 }
+
+#[test]
+fn a_reconnect_after_the_hub_restarts_keeps_open_details_pending_moves_and_the_selected_room() {
+    use crate::devices::ui::DeviceMsg;
+    const KETTLE: &str = "/home/kitchen/kettle";
+    const PLUG: &str = "/shelly/porch-plug";
+    let mut s = hub_state();
+    let mut snapshot = crate::empty_snapshot();
+    snapshot.health.bus_id = "bus-1".to_owned();
+    snapshot.paths.paths = s.things.clone();
+    let _ = app_update(&mut s, Msg::SnapshotLoaded(Box::new(snapshot.clone())));
+    hub(&mut s, RoomOp::Devices, devices_json());
+    hub(&mut s, RoomOp::List, json!({"rooms":[
+        {"id":"kitchen","name":"Kitchen","device_count":2},
+        {"id":"hallway","name":"Hallway","device_count":0}
+    ]}));
+    // A room the person made: no device's path says it.
+    let _ = app_update(&mut s, Msg::SelectRoom(Some("hallway".to_owned())));
+    assert_eq!(s.selected_room.as_deref(), Some("hallway"));
+    let _ = app_update(&mut s, Msg::Device(DeviceMsg::ToggleExpanded(KETTLE.to_owned())));
+    let fx = r(&mut s, RoomsMsg::Move { path: PLUG.to_owned(), room: Some("hallway".to_owned()) });
+    assert_eq!(calls(&fx)[0].2, "/v1/devices/d4/room", "the move is sent by the device's id");
+    r(&mut s, RoomsMsg::TogglePicker(KETTLE.to_owned()));
+    assert_eq!(s.room_id_of(PLUG).as_deref(), Some("hallway"), "the row moves at once");
+
+    // The hub restarts: the stream drops, then the app reads the same hub again. Device ids
+    // stay the same across a restart.
+    let _ = app_update(&mut s, Msg::TransportOffline(crate::hub_error::HubError::Unreachable));
+    let fx = app_update(&mut s, Msg::SnapshotLoaded(Box::new(snapshot)));
+
+    assert_eq!(s.selected_room.as_deref(), Some("hallway"), "still looking at the hallway");
+    assert!(s.devices.expanded.contains(KETTLE), "the kettle's details are still open");
+    assert_eq!(s.rooms.picker.as_ref().map(|p| p.path.as_str()), Some(KETTLE), "its room choice too");
+    assert_eq!(s.room_id_of(PLUG).as_deref(), Some("hallway"), "the move still shows while it is answered");
+    assert!(calls(&fx).iter().any(|c| c.0 == RoomOp::Devices), "the hub is read again");
+
+    // The hub reads back as it was; the move's own answer then lands on the same device.
+    hub(&mut s, RoomOp::Devices, devices_json());
+    hub(&mut s, RoomOp::List, json!({"rooms":[
+        {"id":"kitchen","name":"Kitchen","device_count":2},
+        {"id":"hallway","name":"Hallway","device_count":0}
+    ]}));
+    assert_eq!(s.room_id_of(PLUG).as_deref(), Some("hallway"), "a pending move outlasts the read");
+    hub(
+        &mut s,
+        RoomOp::Move(PLUG.to_owned()),
+        json!({"device": {"id":"d4","path":PLUG,"name":"Porch Plug","own_name":"Porch Plug",
+               "room":"Hallway","room_id":"hallway","room_source":"assigned"}}),
+    );
+    assert_eq!(s.room_id_of(PLUG).as_deref(), Some("hallway"));
+    assert_eq!(s.selected_room.as_deref(), Some("hallway"));
+}
+
+#[test]
+fn another_hub_starts_from_nothing() {
+    let mut s = hub_state();
+    let mut snapshot = crate::empty_snapshot();
+    snapshot.health.bus_id = "bus-1".to_owned();
+    let _ = app_update(&mut s, Msg::SnapshotLoaded(Box::new(snapshot.clone())));
+    hub(&mut s, RoomOp::Devices, devices_json());
+    r(&mut s, RoomsMsg::TogglePicker("/home/kitchen/kettle".to_owned()));
+    snapshot.health.bus_id = "bus-2".to_owned();
+    let _ = app_update(&mut s, Msg::SnapshotLoaded(Box::new(snapshot)));
+    assert!(s.rooms.picker.is_none() && s.rooms.layout.devices.is_empty(), "nothing of the first hub is kept");
+}

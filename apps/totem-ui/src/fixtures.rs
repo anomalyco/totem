@@ -196,6 +196,14 @@ pub fn build_preview_bundle() -> FixtureBundle {
             &[],
             "/adapters/homekit-controller",
         ),
+        // Sunrise and sunset, which the demo's sunset routines run from.
+        mk_thing(
+            11,
+            "/astronomy/sun",
+            &["sun@1", "sun.transition@1"],
+            &[],
+            "/adapters/sun",
+        ),
     ];
 
     let mut values = BTreeMap::new();
@@ -818,7 +826,51 @@ pub fn build_preview_bundle() -> FixtureBundle {
     };
     // One of every other device kind, so each Home control can be reviewed in the demo.
     crate::devices::demo::extend(&mut bundle);
+    add_two_cameras(&mut bundle);
     bundle
+}
+
+/// Paths of the demo's two cameras from the camera integration, each with its own name and
+/// sign-in; the garden one has stopped answering.
+pub const PORCH_CAMERA: &str = "/cameras/porch";
+pub const GARDEN_CAMERA: &str = "/cameras/garden";
+
+/// Two cameras the way the camera integration lists them: each its own device (and its own
+/// part of the hub), directly under the integration, so in no room until the person moves it.
+/// One answers; the other has stopped, while the first carries on.
+fn add_two_cameras(bundle: &mut FixtureBundle) {
+    let first = bundle.things.len() as u32 + 200;
+    let cameras = [
+        (PORCH_CAMERA, "camera-porch", json!({ "status": "up" })),
+        (GARDEN_CAMERA, "camera-garden", json!({ "status": "down", "reason": "the device could not be reached" })),
+    ];
+    for (i, (path, part, availability)) in cameras.into_iter().enumerate() {
+        bundle.things.push(ThingRecord {
+            thing_id: ThingId {
+                id: format!("0196a100-0000-7000-8000-00000000{:04x}", first + i as u32),
+                generation: 1,
+            },
+            primary_path: path.to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: ["camera.info@1", "availability@1", "motion@1", "detection@1", "camera.stream.offer@1"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            schemas_accepted: vec!["camera.stream.request@1".to_owned()],
+            owner: Some(format!("/adapters/{part}")),
+            created_at: "2026-12-01T08:00:00Z".to_owned(),
+            mount_timestamps: BTreeMap::new(),
+        });
+        bundle.values.insert(
+            (path.to_owned(), "camera.info@1".to_owned()),
+            json!({
+                "resolution": { "width": 1920, "height": 1080 }, "codecs": ["h264"],
+                "ptz": false, "two_way_audio": false, "backend": "onvif",
+                "observed_at": "2026-12-01T18:40:00Z"
+            }),
+        );
+        bundle.values.insert((path.to_owned(), "availability@1".to_owned()), availability);
+    }
 }
 
 /// Integration status facts for the demo home, shaped exactly like the hub's retained
@@ -831,6 +883,11 @@ fn demo_integrations() -> Vec<((String, String), Value)> {
         json!({
             "id": "hue", "name": "Philips Hue", "state": "failed",
             "message": "Could not reach the bridge at 192.0.2.10"
+        }),
+        // Two cameras, one of which has stopped answering: the other carries on.
+        json!({
+            "id": "camera", "name": "Cameras", "state": "running",
+            "message": "1 of 2 devices is not answering: the device could not be reached"
         }),
     ]
     .into_iter()
