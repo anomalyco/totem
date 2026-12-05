@@ -210,6 +210,32 @@ impl Home {
         self.totem_as(&self.root_token)
     }
 
+    /// A person who may watch everything but is refused every change.
+    fn watcher_token(&self) -> String {
+        let watcher = PrincipalId::new("/principals/watcher").unwrap();
+        self.bus
+            .grants()
+            .register_principal(watcher.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+        allow(&self.bus, &watcher, BusAction::Receive, "/**");
+        self.bus
+            .grants()
+            .add_grant(Grant::new(
+                watcher.clone(),
+                BusAction::Request,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Deny,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+        self.bus
+            .grants()
+            .mint_stream_token(&watcher, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+            .unwrap()
+            .encode_bearer()
+            .unwrap()
+    }
+
     fn agent_token(&self) -> String {
         let agent = PrincipalId::new(AGENT).unwrap();
         self.bus
@@ -296,6 +322,40 @@ async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     let wrong = run(home.totem(), &["set", "front door", "brightness", "40"]).await;
     assert_eq!(wrong.status.code(), Some(2));
     assert!(text(&wrong.stderr).contains("It can: lock, unlock"), "{}", text(&wrong.stderr));
+}
+
+#[tokio::test]
+async fn a_refused_or_unanswered_change_is_never_done_and_never_exits_0() {
+    let home = start_home().await;
+
+    // The device did not answer: totem dev request prints the answer and exits 1.
+    let args = ["dev", "request", "--path", "/home/garage/heater", "--schema", "switch@1", "--payload", r#"{"on":true}"#];
+    let raw = run(home.totem(), &args).await;
+    assert_eq!(raw.status.code(), Some(1), "{}{}", text(&raw.stdout), text(&raw.stderr));
+    assert!(text(&raw.stderr).contains("didn't answer"), "{}", text(&raw.stderr));
+    let mut json_args = vec!["--json"];
+    json_args.extend(args);
+    let raw_json = run(home.totem(), &json_args).await;
+    assert_eq!(raw_json.status.code(), Some(1));
+    let document = json_of(&raw_json);
+    assert_eq!(document["ok"], json!(false), "{document}");
+    assert_eq!(document["error"]["code"], json!("device_unreachable"), "{document}");
+
+    // A change this access may not make is refused with exit 4, never shown as done.
+    let watcher = home.watcher_token();
+    let denied = run(home.totem_as(&watcher), &["unlock", "front door"]).await;
+    assert_eq!(denied.status.code(), Some(4), "{}{}", text(&denied.stdout), text(&denied.stderr));
+    assert_eq!(text(&denied.stdout), "");
+    let denied_raw = run(
+        home.totem_as(&watcher),
+        &["--json", "dev", "request", "--path", "/home/hall/front-door", "--schema", "lock@1", "--payload", r#"{"locked":false}"#],
+    )
+    .await;
+    assert_eq!(denied_raw.status.code(), Some(4), "{}", text(&denied_raw.stdout));
+    let said = json_of(&denied_raw);
+    assert_eq!(said["error"]["code"], json!("not_allowed"), "{said}");
+    let message = said["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("grant") && !message.contains("principal"), "{message}");
 }
 
 #[tokio::test]

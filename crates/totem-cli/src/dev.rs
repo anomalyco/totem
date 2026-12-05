@@ -8,7 +8,11 @@ use totem_protocol::{
     SchemaName, StreamControl, SubmitRequestBody,
 };
 
+use totem_protocol::answer::Refusal;
+use totem_protocol::{EventKind, RejectionReason, RequestResponse};
+
 use crate::adapter::{self, AdapterOutcome};
+use crate::problem::{Exit, Problem};
 use crate::cli::DevCommand;
 use crate::format;
 use crate::CliError;
@@ -122,6 +126,9 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             };
             let resp = client.send_request(&body).await?;
             format::write_request_response(out, &resp, json)?;
+            if let Some(problem) = refusal(&resp) {
+                return Err(CliError::Refused(problem));
+            }
         }
         DevCommand::Approve(args) => {
             let expires_at = args.expires_at;
@@ -171,4 +178,39 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
     }
 
     Ok(())
+}
+
+/// The problem a request's answer stands for, when the hub or the device did not do it.
+fn refusal(resp: &RequestResponse) -> Option<Problem> {
+    let path = resp.outcome.path.as_str();
+    match &resp.outcome.kind {
+        EventKind::Rejection { reason, .. } => Some(match reason {
+            RejectionReason::Denied { .. } => Problem::new(
+                Exit::NotAllowed,
+                "not_allowed",
+                "This access token is not allowed to make that request, or no one approved it. \
+                 Ask the hub's owner for access.",
+            ),
+            RejectionReason::Timeout => Problem::failed(
+                "device_timeout",
+                format!("{path} didn't answer in time, so nothing changed."),
+            ),
+            RejectionReason::NoRoute => Problem::failed(
+                "not_connected",
+                format!("Nothing is handling {path} right now; its integration may have stopped. Run `totem status`."),
+            ),
+            RejectionReason::RateLimited { retry_after_ms } => Problem::failed(
+                "too_many_changes",
+                format!("Too many requests to {path} at once. Try again in {} s.", retry_after_ms.div_ceil(1000).max(1)),
+            ),
+            RejectionReason::LoopDetected { .. } => Problem::failed(
+                "loop_stopped",
+                format!("The hub stopped this request to {path} because it would repeat itself."),
+            ),
+        }),
+        EventKind::Response { .. } => {
+            Refusal::of(&resp.outcome.payload).map(|r| Problem::failed(r.code(), r.message(path)))
+        }
+        _ => None,
+    }
 }

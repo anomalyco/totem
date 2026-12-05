@@ -56,6 +56,10 @@ pub enum CliError {
 
     #[error("output I/O error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The hub answered, and the answer was a refusal: printed, then reported as a failure.
+    #[error("{}", .0.message)]
+    Refused(Problem),
 }
 
 impl CliError {
@@ -79,6 +83,7 @@ impl CliError {
                 problem
             }
             Self::Io(err) => Problem::failed("output_failed", format!("Couldn't write the output: {err}.")),
+            Self::Refused(problem) => problem,
         }
     }
 }
