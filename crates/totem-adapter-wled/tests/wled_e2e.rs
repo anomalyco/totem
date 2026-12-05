@@ -69,6 +69,110 @@ struct MockDevice {
     state_hits: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
     frames: broadcast::Sender<String>,
+    hold: Arc<Hold>,
+}
+/// Which reply the fake device holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the next status read (a poll).
+    PollReply,
+    /// The reply to the next command.
+    CommandReply,
+}
+
+/// Where the fake device is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the device works out its reply when the held request arrives (so it describes the
+/// device at that moment), keeps it, and writes it when the test calls [`Hold::release`].
+/// Ordering is decided by the device and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the device hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the device for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the device once a held reply has been written.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake device never reached {stage:?}"))
+            .expect("the fake device is running");
+    }
+
+    /// Waits, bounded, until the device receives a request sent after the held reply was
+    /// written. The integration reads and handles one reply before it sends its next poll
+    /// request, so by then the held reply has been handled.
+    async fn handled(&self) {
+        let mut rx = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            rx.wait_for(|(seen, at_release)| seen > at_release),
+        )
+        .await
+        .expect("the integration sends another request after the held reply")
+        .expect("the fake device is running");
+    }
 }
 
 impl MockDevice {
@@ -80,6 +184,7 @@ impl MockDevice {
             state_hits: Arc::new(AtomicUsize::new(0)),
             connections: Arc::new(AtomicUsize::new(0)),
             frames,
+            hold: Arc::new(Hold::new()),
         }
     }
 
@@ -372,9 +477,18 @@ async fn serve_connection(mut stream: TcpStream, device: MockDevice) {
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+    let kind = match (method.as_str(), path.as_str()) {
+        ("GET", "/json/state") => Some(HoldTarget::PollReply),
+        ("POST", "/json/state") => Some(HoldTarget::CommandReply),
+        _ => None,
+    };
+    let held = device.hold.gate(kind).await;
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.flush().await;
     let _ = stream.shutdown().await;
+    if held {
+        device.hold.written();
+    }
 }
 
 /// Forwards pushed frames to one connected push client until it goes away.
@@ -916,4 +1030,96 @@ async fn a_hostile_state_document_yields_only_canonical_keys() {
             "a device string must never become a {tag} payload"
         );
     }
+}
+
+const STRIP_PATH: &str = "/wled/strip";
+
+/// Boots against a polled (not pushing) controller and waits for its start-up switch state.
+async fn boot_polled(poll_interval: Duration) -> Fixture {
+    let device = MockDevice::new(fixture_state());
+    let addr = spawn_device(device.clone()).await;
+    let harness = TestHarness::new();
+    let config = WledConfig::new(format!("http://{addr}"))
+        .expect("a loopback origin is accepted")
+        .with_egress_cidrs(["127.0.0.1/32"])
+        .with_websocket(false)
+        .with_poll_interval(poll_interval)
+        .with_request_timeout(Duration::from_secs(5));
+    let app = Arc::new(build_wled_adapter(config).expect("the adapter builds"));
+    harness
+        .mount_app(Arc::clone(&app))
+        .await
+        .expect("the adapter mounts and becomes ready");
+    let start_up = fact(&harness, STRIP_PATH, schemas::switch()).await;
+    assert_eq!(start_up.payload["on"], json!(true));
+    Fixture { harness, device }
+}
+
+/// Every switch fact still queued for the strip, oldest first.
+async fn queued_switch_facts(harness: &TestHarness) -> Vec<Value> {
+    let mut published = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(STRIP_PATH, schemas::switch(), Duration::ZERO)
+        .await
+    {
+        published.push(fact.payload["on"].clone());
+    }
+    published
+}
+
+/// A poll read goes out before a command, and its reply (still `on`) reaches the integration
+/// only after the command's reply said `off`. That reply describes the strip before the command;
+/// publishing it would show the strip bouncing back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let fixture = boot_polled(Duration::from_millis(100)).await;
+    let (harness, device) = (&fixture.harness, &fixture.device);
+
+    device.hold.arm(HoldTarget::PollReply);
+    device.hold.reached(HoldStage::Holding).await;
+    harness
+        .request(STRIP_PATH, schemas::switch(), json!({ "on": false }))
+        .await
+        .expect("a command response");
+    device.hold.release();
+    device.hold.reached(HoldStage::Released).await;
+    device.hold.handled().await;
+
+    let published = queued_switch_facts(harness).await;
+    assert!(!published.is_empty(), "the confirmation was published");
+    assert!(
+        published.iter().all(|on| *on == json!(false)),
+        "after the confirmed off the strip was published as {published:?}"
+    );
+    assert_eq!(device.state()["on"], json!(false));
+}
+
+/// Two switch commands race: the controller answers the newer one (`on`) first and the older
+/// one (`off`) last. The strip is on; publishing the older answer last would show it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let fixture = boot_polled(Duration::from_secs(600)).await;
+    let (harness, device) = (&fixture.harness, &fixture.device);
+
+    device.hold.arm(HoldTarget::CommandReply);
+    let older = harness.request(STRIP_PATH, schemas::switch(), json!({ "on": false }));
+    let newer_then_release = async {
+        device.hold.reached(HoldStage::Holding).await;
+        let newer = harness
+            .request(STRIP_PATH, schemas::switch(), json!({ "on": true }))
+            .await
+            .expect("the newer command is answered");
+        device.hold.release();
+        newer
+    };
+    let (older, _newer) = tokio::join!(older, newer_then_release);
+    older.expect("the older command is answered");
+
+    // The strip was on before both commands, so nothing needs publishing, and `off` never may.
+    let published = queued_switch_facts(harness).await;
+    assert!(
+        published.iter().all(|on| *on == json!(true)),
+        "the strip is on, yet the switch facts published were {published:?}"
+    );
+    assert_eq!(device.state()["on"], json!(true));
 }
