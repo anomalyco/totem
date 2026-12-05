@@ -608,7 +608,7 @@ async fn run_action<W: Write, E: Write>(
     let accepted = hub.accepted(device).await?;
     let done_words = control::done_words(&action);
     let plan = control::plan(device, &accepted, action)
-        .map_err(|cannot| Problem::usage("not_supported", cannot.0))?;
+        .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
     // A toggle goes to the hub, which decides on or off one toggle at a time per device.
     let path = Path::new(plan.via.as_deref().unwrap_or(device.path.as_str()))
         .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;

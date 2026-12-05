@@ -385,7 +385,7 @@ Exit codes:
 | Code | Meaning |
 | --- | --- |
 | 0 | Done. |
-| 1 | Failed. |
+| 1 | Failed, or the device can't do what was asked. |
 | 2 | Usage: a mistyped command, or a name that fits more than one device. |
 | 3 | Can't reach the hub. |
 | 4 | Not signed in, or not allowed. |

@@ -331,9 +331,10 @@ async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     assert_eq!(as_json.status.code(), Some(1));
     assert_eq!(json_of(&as_json)["error"]["code"], json!("device_unreachable"));
 
-    // A device that can't do it says what it can.
+    // A device that can't do it says what it can. The command was typed right, so it is a
+    // failure (1), not a usage mistake (2).
     let wrong = run(home.totem(), &["set", "front door", "brightness", "40"]).await;
-    assert_eq!(wrong.status.code(), Some(2));
+    assert_eq!(wrong.status.code(), Some(1));
     assert!(text(&wrong.stderr).contains("It can: lock, unlock"), "{}", text(&wrong.stderr));
 }
 
