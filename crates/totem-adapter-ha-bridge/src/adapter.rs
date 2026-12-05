@@ -941,7 +941,7 @@ impl Adapter for HaBridgeAdapter {
                 Err(err) => {
                     let delay = self.config.reconnect.delay_for_attempt(reconnect_attempt);
                     reconnect_attempt = reconnect_attempt.saturating_add(1);
-                    warn!(attempt = reconnect_attempt, error = %err, "ha bridge connect failed");
+                    warn!(attempt = reconnect_attempt, error = %err, "Home Assistant did not answer; trying again");
                     self.set_status(BridgeStatus::Reconnecting {
                         attempt: reconnect_attempt,
                         last_error: err.to_string(),

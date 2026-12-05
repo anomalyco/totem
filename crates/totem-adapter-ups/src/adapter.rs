@@ -570,7 +570,7 @@ async fn run_connection(
             return;
         }
         Err(_) => {
-            tracing::warn!(endpoint = %endpoint.key(), "dial to upsd timed out");
+            tracing::warn!(endpoint = %endpoint.key(), "The UPS server did not answer in time");
             rt.device_not_connected(&endpoint.key(), "the server did not answer in time");
             let effects = shell.reduce(UpsInput::ConnectFailed {
                 endpoint: endpoint.clone(),

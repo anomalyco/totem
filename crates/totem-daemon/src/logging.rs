@@ -1,4 +1,5 @@
-//! Log output: `HH:MM:SS LEVEL message` for people, JSON lines on request.
+//! Log output: `HH:MM:SS LEVEL message` for people (debug lines add their details as
+//! `key=value`), JSON lines with every detail on request.
 //!
 //! The human format has no ANSI colour unless stderr is a terminal, so the system journal
 //! never stores escape codes, and drops a line identical to one already written in the
@@ -50,7 +51,7 @@ impl RepeatFilter {
     }
 }
 
-/// `HH:MM:SS LEVEL message key=value` formatter with repeat suppression.
+/// `HH:MM:SS LEVEL message` formatter with repeat suppression; debug lines keep `key=value`.
 pub struct HumanFormat {
     ansi: bool,
     repeats: Mutex<RepeatFilter>,
@@ -92,9 +93,18 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        let mut body = String::new();
-        ctx.format_fields(Writer::new(&mut body), event)?;
         let level = *event.metadata().level();
+        // A line people read is its sentence; the details beside it (attempts, raw errors,
+        // codes) are kept for debugging and for the JSON log.
+        let mut body = String::new();
+        if level <= Level::INFO {
+            let mut sentence = Sentence::default();
+            event.record(&mut sentence);
+            body = sentence.0;
+        }
+        if body.is_empty() {
+            ctx.format_fields(Writer::new(&mut body), event)?;
+        }
         let key = format!("{level} {body}");
         let admitted = match self.repeats.lock() {
             Ok(mut repeats) => repeats.admit(&key, Instant::now()),
@@ -105,6 +115,24 @@ where
         }
         let clock = chrono::Local::now().format("%H:%M:%S");
         writeln!(writer, "{clock} {} {body}", level_label(level, self.ansi))
+    }
+}
+
+/// The sentence of an event: its `message`, the last one when a field shares the name.
+#[derive(Default)]
+struct Sentence(String);
+
+impl tracing::field::Visit for Sentence {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = value.to_owned();
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
     }
 }
 
@@ -166,6 +194,47 @@ mod tests {
             assert!(filter.admit(&format!("line {index}"), now));
         }
         assert!(filter.seen.len() <= REPEAT_MEMORY);
+    }
+
+    /// What the human format writes for the events `emit` sends, with `level` as the filter.
+    fn written(level: &str, emit: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().map_or(Ok(bytes.len()), |mut kept| {
+                    kept.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                })
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new(level))
+            .with_writer(move || writer.clone())
+            .event_format(HumanFormat::new(false))
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        let bytes = buffer.0.lock().map(|kept| kept.clone()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn a_line_people_read_is_its_sentence_without_the_details_kept_for_debugging() {
+        let line = written("info", || {
+            tracing::warn!(attempt = 1, error = "websocket transport error: IO error", "Home Assistant did not answer");
+        });
+        assert!(line.ends_with("WARN  Home Assistant did not answer\n"), "{line:?}");
+        assert!(!line.contains("attempt=") && !line.contains("error="), "{line:?}");
+        // Debugging keeps every detail.
+        let line = written("debug", || {
+            tracing::debug!(attempt = 1, error = "connect timed out", "a reconnect failed");
+        });
+        assert!(line.contains("a reconnect failed") && line.contains("attempt=1"), "{line:?}");
     }
 
     #[test]

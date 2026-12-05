@@ -70,8 +70,9 @@ Problem       MQTT: Could not connect: the device did not answer in time
 - Service install: `journalctl -u totem -f`
 - Docker: `docker compose logs -f totem`
 
-More detail: set `log_level = "debug"` under `[daemon]` and restart. For a log collector, set
-`log_format = "json"`. The same message is not repeated more than once a minute.
+More detail: set `log_level = "debug"` under `[daemon]` and restart; debug lines also carry the
+details behind each message (attempts, the raw error) as `key=value`. For a log collector, set
+`log_format = "json"`, which keeps every detail on every line. The same message is not repeated more than once a minute.
 
 ## Health
 

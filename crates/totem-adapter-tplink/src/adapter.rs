@@ -812,7 +812,7 @@ impl Shared {
                     tracing::info!(path = %self.bus_path(&key), "A TP-Link device no longer reports one of its parts");
                 }
                 TplinkEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "The TP-Link device reported a problem");
+                    tracing::warn!(code = %code, detail = %message, "The TP-Link device reported a problem");
                 }
                 TplinkEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected rejection during a poll");

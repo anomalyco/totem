@@ -1549,7 +1549,7 @@ async fn run_matter(
                     attempt,
                     error = %err,
                     delay_ms = delay.as_millis(),
-                    "Matter sidecar connection or sync failed"
+                    "The Matter controller did not answer; trying again"
                 );
                 rt.not_connected(&err);
                 publish_status(
