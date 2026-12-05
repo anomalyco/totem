@@ -957,6 +957,25 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (requested, confirmed, rejected) = (count("requested"), count("confirmed"), count("rejected"));
     let (no_answer, not_sent) = (count("no_answer"), count("not_sent"));
+    let listed = ["refused_paths", "no_answer_paths", "not_sent_paths", "unresolved_paths"];
+    let devices = if listed.iter().any(|key| result.get(*key).is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))) {
+        hub.devices().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let names = |key: &str| names_for_paths(&devices, result.get(key).unwrap_or(&Value::Null));
+    let outcome = SceneOutcome {
+        requested,
+        confirmed,
+        rejected,
+        unresolved: count("unresolved"),
+        no_answer,
+        not_sent,
+        refused_names: names("refused_paths"),
+        no_answer_names: names("no_answer_paths"),
+        not_sent_names: names("not_sent_paths"),
+        gone_names: names("unresolved_paths"),
+    };
     if hub.json {
         return json_out(
             out,
@@ -970,11 +989,14 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 "unresolved": count("unresolved"),
                 "no_answer": no_answer,
                 "not_sent": not_sent,
+                "refused_devices": outcome.refused_names,
+                "no_answer_devices": outcome.no_answer_names,
+                "not_sent_devices": outcome.not_sent_names,
+                "gone_devices": outcome.gone_names,
             }),
         );
     }
-    let outcome = SceneOutcome { requested, confirmed, rejected, unresolved: count("unresolved"), no_answer, not_sent };
-    print(out, &activated_line(&name, scene_devices(chosen), outcome))
+    print(out, &activated_line(&name, scene_devices(chosen), &outcome))
 }
 
 /// The first device a routine changes that the hub no longer has, by its path, or `None`
@@ -1016,8 +1038,30 @@ fn scene_devices(scene: &Value) -> usize {
         })
 }
 
+/// The names of the devices at `paths` (a JSON list of paths), as people know them. A device
+/// the hub no longer has is named by the last part of its path.
+fn names_for_paths(devices: &[Device], paths: &Value) -> Vec<String> {
+    paths
+        .as_array()
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|path| {
+                    devices
+                        .iter()
+                        .find(|device| device.path.as_str() == path)
+                        .map(|device| device.name.clone())
+                        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_owned())
+                })
+                .map(|name| sanitize_terminal(&name))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// What activating a scene did, setting by setting, as the routines engine answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SceneOutcome {
     /// Settings sent to devices.
     requested: u64,
@@ -1031,28 +1075,58 @@ struct SceneOutcome {
     no_answer: u64,
     /// Settings never sent because the scene ran out of time first.
     not_sent: u64,
+    /// The devices that refused, by name.
+    refused_names: Vec<String>,
+    /// The devices sent a setting that did not answer in time, by name.
+    no_answer_names: Vec<String>,
+    /// The devices never sent their setting, by name.
+    not_sent_names: Vec<String>,
+    /// The devices that are gone, by the last part of their path.
+    gone_names: Vec<String>,
+}
+
+/// ` (A, B)` when `names` has any, else nothing.
+fn named(names: &[String]) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", names.join(", "))
+    }
 }
 
 /// The line `totem scenes activate` prints: the devices set when everything went through, and
 /// settings only when part of it did not, because then it is truly per setting.
-fn activated_line(name: &str, devices: usize, outcome: SceneOutcome) -> String {
-    let SceneOutcome { requested, confirmed, rejected, unresolved, no_answer, not_sent } = outcome;
+fn activated_line(name: &str, devices: usize, outcome: &SceneOutcome) -> String {
+    let SceneOutcome {
+        requested,
+        confirmed,
+        rejected,
+        unresolved,
+        no_answer,
+        not_sent,
+        refused_names,
+        no_answer_names,
+        not_sent_names,
+        gone_names,
+    } = outcome;
+    let (requested, confirmed, rejected, unresolved, no_answer, not_sent) =
+        (*requested, *confirmed, *rejected, *unresolved, *no_answer, *not_sent);
     if confirmed == requested && rejected == 0 && unresolved == 0 && no_answer == 0 && not_sent == 0 {
         return format!("Activated {name}: {} set\n", text::count(devices, "device", "devices"));
     }
     let total = requested.saturating_add(unresolved);
     let mut line = format!("Activated {name}: {confirmed} of {total} settings applied");
     if rejected > 0 {
-        line.push_str(&format!(", {rejected} refused"));
+        line.push_str(&format!(", {rejected} refused{}", named(refused_names)));
     }
     if no_answer > 0 {
-        line.push_str(&format!(", {no_answer} sent with no answer in time"));
+        line.push_str(&format!(", {no_answer} sent with no answer in time{}", named(no_answer_names)));
     }
     if not_sent > 0 {
-        line.push_str(&format!(", {not_sent} not sent in time"));
+        line.push_str(&format!(", {not_sent} not sent in time{}", named(not_sent_names)));
     }
     if unresolved > 0 {
-        line.push_str(&format!(", {unresolved} for devices that are gone"));
+        line.push_str(&format!(", {unresolved} for devices that are gone{}", named(gone_names)));
     }
     line.push('\n');
     line
@@ -1414,6 +1488,12 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
 mod tests {
     use super::*;
 
+    fn device_named(path: &str, name: &str) -> Device {
+        let mut device = lamp(path, None);
+        device.name = name.to_owned();
+        device
+    }
+
     fn lamp(path: &str, room: Option<&str>) -> Device {
         serde_json::from_value(json!({
             "id": uuid::Uuid::now_v7(),
@@ -1476,16 +1556,16 @@ mod tests {
     #[test]
     fn activating_a_scene_says_devices_when_all_went_through_and_settings_when_some_did_not() {
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 4, rejected: 0, unresolved: 0, no_answer: 0, not_sent: 0 }),
+            activated_line("Evening", 2, &SceneOutcome { requested: 4, confirmed: 4, rejected: 0, unresolved: 0, no_answer: 0, not_sent: 0, ..SceneOutcome::default() }),
             "Activated Evening: 2 devices set\n"
         );
         // Only part of it went through: which settings were refused is per setting.
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 3, rejected: 1, unresolved: 0, no_answer: 0, not_sent: 0 }),
+            activated_line("Evening", 2, &SceneOutcome { requested: 4, confirmed: 3, rejected: 1, unresolved: 0, no_answer: 0, not_sent: 0, ..SceneOutcome::default() }),
             "Activated Evening: 3 of 4 settings applied, 1 refused\n"
         );
         assert_eq!(
-            activated_line("Evening", 2, SceneOutcome { requested: 2, confirmed: 2, rejected: 0, unresolved: 2, no_answer: 0, not_sent: 0 }),
+            activated_line("Evening", 2, &SceneOutcome { requested: 2, confirmed: 2, rejected: 0, unresolved: 2, no_answer: 0, not_sent: 0, ..SceneOutcome::default() }),
             "Activated Evening: 2 of 4 settings applied, 2 for devices that are gone\n"
         );
         // A device that took the setting but answered late is not counted as refusing it.
@@ -1493,9 +1573,34 @@ mod tests {
             activated_line(
                 "Evening",
                 3,
-                SceneOutcome { requested: 3, confirmed: 1, rejected: 0, unresolved: 0, no_answer: 1, not_sent: 1 }
+                &SceneOutcome { requested: 3, confirmed: 1, rejected: 0, unresolved: 0, no_answer: 1, not_sent: 1, ..SceneOutcome::default() }
             ),
             "Activated Evening: 1 of 3 settings applied, 1 sent with no answer in time, 1 not sent in time\n"
+        );
+    }
+
+    #[test]
+    fn activating_a_scene_names_the_devices_that_did_not_go_through() {
+        let outcome = SceneOutcome {
+            requested: 4,
+            confirmed: 1,
+            rejected: 1,
+            unresolved: 1,
+            no_answer: 1,
+            not_sent: 1,
+            refused_names: vec!["Front door".to_owned()],
+            no_answer_names: vec!["Porch light".to_owned()],
+            not_sent_names: vec!["Hall lamp".to_owned()],
+            gone_names: vec!["old-lamp".to_owned()],
+        };
+        assert_eq!(
+            activated_line("Evening", 4, &outcome),
+            "Activated Evening: 1 of 5 settings applied, 1 refused (Front door), 1 sent with no answer in time (Porch light), 1 not sent in time (Hall lamp), 1 for devices that are gone (old-lamp)\n"
+        );
+        let devices = vec![device_named("/home/porch", "Porch light")];
+        assert_eq!(
+            names_for_paths(&devices, &json!(["/home/porch", "/home/attic/old-lamp"])),
+            vec!["Porch light".to_owned(), "old-lamp".to_owned()]
         );
     }
 
