@@ -547,7 +547,7 @@ mod openapi_paths {
             (status = 202, description = "Event accepted and routed by EventBus", body = EmitEventResponse),
             (status = 400, description = "Invalid path, unregistered schema, or causality loop", body = ApiErrorEnvelope),
             (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
-            (status = 403, description = "Denied by GrantTable or capability token scope", body = ApiErrorEnvelope),
+            (status = 403, description = "Denied by GrantTable or capability token scope; `not_owner` when the device belongs to an integration, which alone reports its facts", body = ApiErrorEnvelope),
             (status = 429, description = "Grant rate limit exceeded", body = ApiErrorEnvelope),
             (status = 503, description = "Reliable subscriber queue is full (backpressure)", body = ApiErrorEnvelope)
         )
@@ -565,6 +565,7 @@ mod openapi_paths {
             (status = 400, description = "Invalid request body, unknown path, or unregistered schema", body = ApiErrorEnvelope),
             (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
             (status = 403, description = "Capability token scope exceeded or reserved schema", body = ApiErrorEnvelope),
+            (status = 422, description = "`invalid_payload`: the device does not take that payload", body = ApiErrorEnvelope),
             (status = 429, description = "Pending request or ask limit exceeded", body = ApiErrorEnvelope)
         )
     )]

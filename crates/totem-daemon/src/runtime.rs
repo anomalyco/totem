@@ -4955,7 +4955,9 @@ impl Adapter for DaemonHttpAdapter {
         .layer(from_fn_with_state(auth_state, authorize_request))
             .layer(ConcurrencyLimitLayer::new(256));
 
-        axum::serve(listener, router)
+        // The listener answers even the requests the HTTP library refuses itself (too long an
+        // address, too large headers) in the API's error envelope.
+        axum::serve(totem_server::EnvelopeListener::new(listener), router)
             .with_graceful_shutdown(async move {
                 loop {
                     if *shutdown.borrow() {

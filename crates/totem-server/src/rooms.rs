@@ -66,11 +66,22 @@ pub(crate) async fn current_layout(state: &AppState) -> HomeLayout {
     }
 }
 
-fn not_allowed() -> AdminError {
+/// What a caller asks to change: the rooms, or a device's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Rooms,
+    DeviceNames,
+}
+
+fn not_allowed(change: Change) -> AdminError {
+    let what = match change {
+        Change::Rooms => "changing rooms",
+        Change::DeviceNames => "renaming devices",
+    };
     AdminError::new(
         StatusCode::FORBIDDEN,
         "not_allowed",
-        "Your access does not allow changing rooms. Ask someone in the household with full access.",
+        format!("Your access does not allow {what}. Ask someone in the household with full access."),
     )
 }
 
@@ -130,15 +141,15 @@ struct Changer {
     store: Arc<dyn RoomsStore>,
 }
 
-async fn changer(state: &AppState, headers: &HeaderMap) -> Result<Changer, Response> {
+async fn changer(state: &AppState, headers: &HeaderMap, change: Change) -> Result<Changer, Response> {
     let session = authenticate(state, headers).map_err(IntoResponse::into_response)?;
     let Some(store) = state.rooms.clone() else {
         return Err(not_available().into_response());
     };
     let principal = session.principal().clone();
     if principal != PrincipalId::root() && !store.may_change(&principal).await {
-        tracing::info!("refused a change to rooms from a member without access");
-        return Err(not_allowed().into_response());
+        tracing::info!(?change, "refused a change to the home's layout from a member without access");
+        return Err(not_allowed(change).into_response());
     }
     Ok(Changer { session, store })
 }
@@ -172,7 +183,7 @@ async fn handle_create_room(
     headers: HeaderMap,
     ApiJson(body): ApiJson<CreateRoomRequest>,
 ) -> Response {
-    let Changer { session, store } = match changer(&state, &headers).await {
+    let Changer { session, store } = match changer(&state, &headers, Change::Rooms).await {
         Ok(changer) => changer,
         Err(response) => return response,
     };
@@ -211,7 +222,7 @@ async fn handle_rename_room(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<RenameRoomRequest>,
 ) -> Response {
-    let Changer { session, store } = match changer(&state, &headers).await {
+    let Changer { session, store } = match changer(&state, &headers, Change::Rooms).await {
         Ok(changer) => changer,
         Err(response) => return response,
     };
@@ -241,7 +252,7 @@ async fn handle_delete_room(
     headers: HeaderMap,
     ApiPath(id): ApiPath<String>,
 ) -> Response {
-    let Changer { session, store } = match changer(&state, &headers).await {
+    let Changer { session, store } = match changer(&state, &headers, Change::Rooms).await {
         Ok(changer) => changer,
         Err(response) => return response,
     };
@@ -303,7 +314,7 @@ async fn handle_set_device_room(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<DeviceRoomRequest>,
 ) -> Response {
-    let Changer { session, store } = match changer(&state, &headers).await {
+    let Changer { session, store } = match changer(&state, &headers, Change::Rooms).await {
         Ok(changer) => changer,
         Err(response) => return response,
     };
@@ -344,7 +355,7 @@ async fn handle_rename_device(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<DeviceNameRequest>,
 ) -> Response {
-    let Changer { session, store } = match changer(&state, &headers).await {
+    let Changer { session, store } = match changer(&state, &headers, Change::DeviceNames).await {
         Ok(changer) => changer,
         Err(response) => return response,
     };

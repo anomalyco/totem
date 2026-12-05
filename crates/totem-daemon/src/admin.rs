@@ -653,6 +653,22 @@ fn spec_or_404(id: &str) -> AdminResult<(Spec, &'static str)> {
     Ok((spec, id))
 }
 
+/// The form of `id` for its settings. A part of the hub that runs on its own (device
+/// discovery) is listed with the integrations but has no settings: it is said so, never
+/// called unknown.
+fn settings_spec(id: &str) -> AdminResult<(Spec, &'static str)> {
+    if catalog::spec(id).is_none() {
+        if let Some(part) = static_id(id) {
+            return Err(err(
+                StatusCode::NOT_FOUND,
+                "no_settings",
+                format!("{} is part of the hub and has no settings to change.", display_name(part)),
+            ));
+        }
+    }
+    spec_or_404(id)
+}
+
 fn refuse_config_file(spec: &Spec) -> AdminResult<()> {
     if spec.addable() {
         return Ok(());
@@ -1798,7 +1814,7 @@ impl IntegrationAdmin for HubIntegrationAdmin {
     }
 
     async fn settings(&self, id: &str) -> AdminResult<IntegrationSettings> {
-        let (spec, id) = spec_or_404(id)?;
+        let (spec, id) = settings_spec(id)?;
         let books = self.inner.books.lock().await;
         let config = self.inner.runtime.config();
         let source = if managed::has_section(&books.base, id) {
@@ -2030,6 +2046,16 @@ impl Adapter for FoundWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_part_of_the_hub_has_no_settings_rather_than_being_unknown() {
+        let refused = super::settings_spec("discovery").err().expect("no settings");
+        assert_eq!(refused.code, "no_settings");
+        assert_eq!(refused.message, "Device discovery is part of the hub and has no settings to change.");
+        let unknown = super::settings_spec("toaster").err().expect("unknown");
+        assert_eq!(unknown.code, "unknown_integration");
+        assert!(super::settings_spec("helpers").is_ok());
+    }
+
     use super::*;
     use chrono::Utc;
 

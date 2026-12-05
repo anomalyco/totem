@@ -3267,7 +3267,7 @@
                 }
               }
             },
-            "description": "Denied by GrantTable or capability token scope"
+            "description": "Denied by GrantTable or capability token scope; `not_owner` when the device belongs to an integration, which alone reports its facts"
           },
           "429": {
             "content": {
@@ -4504,6 +4504,16 @@
               }
             },
             "description": "Capability token scope exceeded or reserved schema"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_payload`: the device does not take that payload"
           },
           "429": {
             "content": {

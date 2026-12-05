@@ -1,6 +1,7 @@
 //! `totem-server`: HTTP + SSE API surface implemented strictly as a Totem `Adapter`
 //! compiling against the public `AdapterContext` API only (zero private core hooks).
 
+mod envelope_io;
 pub mod approvals;
 pub mod devices;
 pub mod integration_admin;
@@ -54,6 +55,7 @@ use uuid::Uuid;
 
 use crate::approvals::{ApprovalIndex, InFlightRequests};
 pub use crate::integration_admin::{AdminError, AdminResult, IntegrationAdmin};
+pub use crate::envelope_io::{EnvelopeIo, EnvelopeListener};
 pub use crate::rooms::RoomsStore;
 pub use crate::ui::UiAssets;
 
@@ -407,10 +409,9 @@ fn build_router_inner(
         rooms,
         rooms_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
-    Router::new()
-        .route("/v1/hub", get(handle_hub))
-        .route("/v1/health", get(handle_health))
-        .route("/v1/openapi.json", get(handle_openapi))
+    // Every route but the three open ones checks the access token before it reads a path,
+    // a query or a body, so a caller with no token is only ever told to sign in.
+    let protected = Router::new()
         .route("/v1/events", get(handle_stream_events).post(handle_emit_event))
         .route("/v1/requests", post(handle_submit_request))
         .route("/v1/paths", get(handle_list_paths))
@@ -423,6 +424,12 @@ fn build_router_inner(
         .route("/v1/approvals/{id}", post(handle_submit_approval))
         .merge(integration_admin::routes())
         .merge(rooms::routes())
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token));
+    Router::new()
+        .route("/v1/hub", get(handle_hub))
+        .route("/v1/health", get(handle_health))
+        .route("/v1/openapi.json", get(handle_openapi))
+        .merge(protected)
         .fallback(handle_fallback)
         .method_not_allowed_fallback(handle_method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
@@ -556,7 +563,7 @@ impl Adapter for ServerAdapter {
             self.integration_admin.clone(),
             self.rooms.clone(),
         );
-        axum::serve(listener, app)
+        axum::serve(EnvelopeListener::new(listener), app)
             .with_graceful_shutdown(async move {
                 loop {
                     if *shutdown.borrow() {
@@ -965,6 +972,19 @@ pub fn remote_request_meta(headers: &HeaderMap) -> Option<RemoteRequestMeta> {
     Some(meta)
 }
 
+/// Refuses a request to a protected route whose access token is missing or not valid,
+/// before its path, query or body is read.
+async fn require_token(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    match check_token(&state, request.headers(), remote_request_meta(request.headers()).as_ref()) {
+        Ok(_) => next.run(request).await,
+        Err(err) => err.into_response(),
+    }
+}
+
 fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSession, ApiError> {
     let remote = remote_request_meta(headers);
     if let Some(meta) = remote.as_ref() {
@@ -976,6 +996,15 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSessio
             "authenticated request provenance"
         );
     }
+    check_token(state, headers, remote.as_ref())
+}
+
+/// The session the request's access token opens, without logging where it came from.
+fn check_token(
+    state: &AppState,
+    headers: &HeaderMap,
+    remote: Option<&RemoteRequestMeta>,
+) -> Result<PrincipalSession, ApiError> {
     let raw_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -999,7 +1028,7 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<PrincipalSessio
             // relayed request ever arrives carrying it, `totem-server` refuses it too rather than
             // trusting the tunnel to have done so. A relayed request must authenticate as the
             // member it claims to be, through a capability token.
-            if remote.as_ref().is_some_and(RemoteRequestMeta::is_remote) {
+            if remote.is_some_and(RemoteRequestMeta::is_remote) {
                 tracing::warn!(
                     "refusing the root bearer token on a request stamped as relayed"
                 );
@@ -1422,7 +1451,25 @@ async fn handle_emit_event(
         event = event.with_idempotency_key(key);
     }
 
-    let event_id = session.emit(event).map_err(ApiError::from_core)?;
+    // A device's facts come from the integration that owns it; a refusal for that reason
+    // says so, rather than blaming the caller's token.
+    let owned_by_another = |thing_id| {
+        session.list_paths().is_ok_and(|records| {
+            records.iter().any(|record| {
+                record.thing_id == thing_id
+                    && record.owner.as_ref().is_some_and(|owner| owner != session.principal())
+            })
+        })
+    };
+    let event_id = session.emit(event).map_err(|err| match err {
+        CoreError::Denied(_) if owned_by_another(thing_id) => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_owner",
+            "Only the integration that runs this device reports what it is doing. To change \
+             the device, send a request to /v1/requests instead.",
+        ),
+        other => ApiError::from_core(other),
+    })?;
     Ok((StatusCode::ACCEPTED, Json(EmitEventResponse { event_id })))
 }
 
@@ -1465,6 +1512,19 @@ async fn handle_submit_request(
         .approvals
         .track_request(correlation_id, event.payload.clone());
     let outcome = session.request(event).await.map_err(ApiError::from_core)?;
+    // A payload the device cannot read is the caller's mistake: say so in the envelope, in
+    // plain words, never the integration's own parser message.
+    if matches!(outcome.kind, EventKind::Response { .. })
+        && totem_protocol::answer::Refusal::of(&outcome.payload)
+            == Some(totem_protocol::answer::Refusal::NotAccepted)
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_payload",
+            "The device does not take that payload. GET /v1/schemas lists the fields each \
+             schema takes.",
+        ));
+    }
     Ok(Json(RequestResponse {
         correlation_id,
         outcome,
