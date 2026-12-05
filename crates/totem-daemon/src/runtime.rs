@@ -716,6 +716,31 @@ impl IntegrationRuntime {
         retired_owners
     }
 
+    /// Moves what each switch, number, choice, counter or timer in the hub held to the path a
+    /// rename in its settings gives it (`(from, to)`), while the helpers integration is stopped.
+    pub(crate) fn carry_helper_state(&self, moved: &[(String, String)]) {
+        let file = self.config().daemon.data_dir.join(HELPERS_STATE_FILE);
+        totem_adapter_helpers::store::HelperStore::open(file).carry(moved);
+    }
+
+    /// The primary paths of every device integration `id` has, mounted now or remembered
+    /// from an earlier start.
+    pub(crate) fn device_paths(&self, id: &str) -> Vec<String> {
+        let paths = self.context.bus.paths();
+        let mut found: std::collections::BTreeSet<String> = paths
+            .list()
+            .into_iter()
+            .filter(|record| record.owner.as_ref().is_some_and(|owner| integration_owns(id, owner)))
+            .map(|record| record.primary_path.to_string())
+            .collect();
+        for (path, known) in paths.known_identities() {
+            if known.owner.as_ref().is_some_and(|owner| integration_owns(id, owner)) {
+                found.insert(path.to_string());
+            }
+        }
+        found.into_iter().collect()
+    }
+
     /// Unmounts every Thing the removed integration `id` mounted and forgets their ids, so its
     /// devices are gone and adding it again later makes new devices.
     ///
@@ -1660,7 +1685,7 @@ impl DaemonRuntime {
             )
             .map_err(|err| http_failed(bind_addr, err.into()))?
             .with_ui(web_app.assets())
-            .with_integration_admin(Arc::new(admin))
+            .with_integration_admin(Arc::new(admin.with_rooms(hub_rooms.clone())))
             .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>)),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
@@ -4955,7 +4980,9 @@ impl Adapter for DaemonHttpAdapter {
         .layer(from_fn_with_state(auth_state, authorize_request))
             .layer(ConcurrencyLimitLayer::new(256));
 
-        axum::serve(listener, router)
+        // The listener answers even the requests the HTTP library refuses itself (too long an
+        // address, too large headers) in the API's error envelope.
+        axum::serve(totem_server::EnvelopeListener::new(listener), router)
             .with_graceful_shutdown(async move {
                 loop {
                     if *shutdown.borrow() {

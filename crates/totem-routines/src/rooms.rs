@@ -480,6 +480,8 @@ pub enum NameProblem {
     TooLong,
     /// Holds a control character (a tab, a line break).
     ControlCharacters,
+    /// The label the hub shows for devices in no room ([`NO_ROOM_LABEL`]).
+    Reserved,
 }
 
 impl NameProblem {
@@ -491,6 +493,10 @@ impl NameProblem {
             Self::ControlCharacters => {
                 format!("Use a {what} name on one line, without tabs or line breaks.")
             }
+            Self::Reserved => format!(
+                "{NO_ROOM_LABEL} is how the hub shows devices that are in no room. Choose another \
+                 name."
+            ),
         }
     }
 }
@@ -501,13 +507,126 @@ pub fn check_name(name: &str) -> Result<String, NameProblem> {
         return Err(NameProblem::ControlCharacters);
     }
     let trimmed = name.trim();
-    if trimmed.is_empty() {
+    if trimmed.chars().all(|c| c.is_whitespace() || is_invisible(c)) {
         return Err(NameProblem::Empty);
     }
     if trimmed.chars().count() > MAX_NAME_CHARS {
         return Err(NameProblem::TooLong);
     }
     Ok(trimmed.to_owned())
+}
+
+/// Checks a room's name: a name [`check_name`] accepts that is not [`NO_ROOM_LABEL`].
+fn check_room_name(name: &str) -> Result<String, NameProblem> {
+    let name = check_name(name)?;
+    let words = |text: &str| text.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+    if words(&name) == words(NO_ROOM_LABEL) {
+        return Err(NameProblem::Reserved);
+    }
+    Ok(name)
+}
+
+/// Whether `c` takes no space on screen (a zero-width space or joiner, a direction mark, a
+/// soft hyphen, a byte order mark): a name made only of these looks empty.
+pub fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+    )
+}
+
+/// The plain letters an accented Latin letter is written with when only `a` to `z` will do
+/// (`é` -> `e`, `ß` -> `ss`), or `None` for any other character.
+fn plain_letters(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĵ' => "j",
+        'ķ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'þ' => "th",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        _ => return None,
+    })
+}
+
+/// The id the hub names a device by, made from the name a person typed for it in an
+/// integration's settings: lower case `a` to `z`, digits and `-` (`Bob's lamp` ->
+/// `bob-s-lamp`, `Café strip` -> `cafe-strip`). It is never shown; the name is.
+///
+/// A name with letters the id cannot hold (`客厅`, `💡`, `Lamp 客厅`) gets a short code made
+/// from the whole name added, so two such names never share an id, and the same name always
+/// gets the same id. An id given back is the same id.
+pub fn name_id(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    let mut words = String::new();
+    let mut lost = false;
+    for c in lower.chars() {
+        if c.is_ascii_alphanumeric() {
+            words.push(c);
+            continue;
+        }
+        if let Some(plain) = plain_letters(c) {
+            words.push_str(plain);
+            continue;
+        }
+        if c.is_alphanumeric() || !(c.is_ascii() || c.is_whitespace() || is_invisible(c)) {
+            lost = true;
+        }
+        if !words.ends_with('-') && !words.is_empty() {
+            words.push('-');
+        }
+    }
+    let mut id = words.trim_end_matches('-').to_owned();
+    // Room for `-` and the eight-letter code.
+    let keep = MAX_ROOM_ID_CHARS - 9;
+    if id.len() > keep {
+        id.truncate(keep);
+        id = id.trim_end_matches('-').to_owned();
+        lost = true;
+    }
+    if !lost && !id.is_empty() {
+        return id;
+    }
+    // FNV-1a: small, stable across versions and machines.
+    let code = lower.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    if id.is_empty() {
+        format!("device-{code:08x}")
+    } else {
+        format!("{id}-{code:08x}")
+    }
 }
 
 /// Why a change to the layout was refused.
@@ -536,7 +655,7 @@ pub fn create_room(
     listed: &[ListedRoom],
     name: &str,
 ) -> Result<LayoutRoom, LayoutError> {
-    let name = check_name(name).map_err(LayoutError::InvalidName)?;
+    let name = check_room_name(name).map_err(LayoutError::InvalidName)?;
     if let Some(existing) = name_taken(listed, &name, None) {
         return Err(LayoutError::RoomExists(existing));
     }
@@ -568,7 +687,7 @@ pub fn rename_room(
     if !listed.iter().any(|room| room.id == id) && layout.room(id).is_none() {
         return Err(LayoutError::UnknownRoom(id.to_owned()));
     }
-    let name = check_name(name).map_err(LayoutError::InvalidName)?;
+    let name = check_room_name(name).map_err(LayoutError::InvalidName)?;
     if let Some(existing) = name_taken(listed, &name, Some(id)) {
         return Err(LayoutError::RoomExists(existing));
     }
@@ -968,9 +1087,64 @@ mod tests {
             NameProblem::Empty,
             NameProblem::TooLong,
             NameProblem::ControlCharacters,
+            NameProblem::Reserved,
         ] {
             let message = problem.message("room");
             assert!(!message.contains('\u{2014}') && !message.contains('\u{00b7}'));
+        }
+    }
+
+    #[test]
+    fn a_name_in_any_language_is_kept_and_an_invisible_one_is_refused() {
+        for name in ["Bob's lamp", "Café", "غرفة النوم", "客厅", "💡 Desk", "Ñandú"] {
+            assert_eq!(check_name(name), Ok(name.to_owned()), "{name}");
+        }
+        for name in ["\u{200b}", " \u{200b}\u{feff} ", "\u{2060}\u{200d}"] {
+            assert_eq!(check_name(name), Err(NameProblem::Empty), "{name:?}");
+        }
+        assert_eq!(check_name("\u{200b}Den\u{200b}"), Ok("\u{200b}Den\u{200b}".to_owned()));
+    }
+
+    #[test]
+    fn no_room_is_the_label_for_no_room_and_never_a_rooms_name() {
+        let mut layout = HomeLayout::default();
+        for name in ["No room", "no ROOM", " No  room "] {
+            assert_eq!(
+                create_room(&mut layout, &[], name),
+                Err(LayoutError::InvalidName(NameProblem::Reserved)),
+                "{name}"
+            );
+        }
+        let den = create_room(&mut layout, &[], "Den").unwrap();
+        let listed = list_rooms(&layout, &[]);
+        assert_eq!(
+            rename_room(&mut layout, &listed, &den.id, "No room"),
+            Err(LayoutError::InvalidName(NameProblem::Reserved))
+        );
+        let message = NameProblem::Reserved.message("room");
+        assert_eq!(message, "No room is how the hub shows devices that are in no room. Choose another name.");
+    }
+
+    #[test]
+    fn a_names_id_is_a_unique_plain_word_that_never_changes_on_its_own() {
+        assert_eq!(name_id("Bob's lamp"), "bob-s-lamp");
+        assert_eq!(name_id("Kitchen relay #2"), "kitchen-relay-2");
+        assert_eq!(name_id("Café Strip"), "cafe-strip");
+        assert_eq!(name_id("Straße"), "strasse");
+        // A name with no letters the id can hold gets one made from the whole name.
+        let living = name_id("غرفة النوم");
+        assert!(living.starts_with("device-") && living.len() == 15, "{living}");
+        assert_eq!(living, name_id("غرفة النوم"));
+        assert_ne!(name_id("客厅"), name_id("厨房"));
+        assert_ne!(name_id("💡"), name_id("🍳"));
+        // Letters it can hold, beside others it cannot, keep the whole name apart too.
+        assert_ne!(name_id("Lamp 客厅"), name_id("Lamp 厨房"));
+        assert!(name_id("Lamp 客厅").starts_with("lamp-"));
+        for name in ["Bob's lamp", "Café", "客厅", "Lamp 客厅", "💡 Desk", &"x".repeat(40)] {
+            let id = name_id(name);
+            assert_eq!(name_id(&id), id, "{name}: an id read back is the same id");
+            assert!(id.len() <= MAX_ROOM_ID_CHARS, "{id}");
+            assert!(id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'), "{id}");
         }
     }
 

@@ -158,6 +158,42 @@ fn json_of(out: &Output) -> Value {
 }
 
 #[tokio::test]
+async fn an_empty_room_name_never_picks_the_only_room() {
+    let home = start_home().await;
+    // The hub suggests Kitchen from a device's path; store it as the only room.
+    said(&home.run(&["rooms", "rename", "kitchen", "--to", "Kitchen"]).await);
+    for name in ["", "   ", "/", "\u{200b}"] {
+        for args in [
+            vec!["--json", "rooms", "remove", name, "--yes"],
+            vec!["--json", "rooms", "rename", name, "--to", "Den"],
+            vec!["--json", "devices", "--room", name],
+            vec!["--json", "devices", "move", "guest mode", "--to", name],
+            vec!["--json", "watch", "--room", name, "--limit", "1"],
+        ] {
+            let out = home.run(&args).await;
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out.stdout));
+            assert_eq!(json_of(&out)["error"]["code"], "empty_name", "{args:?}");
+        }
+    }
+    let rooms = json_of(&home.run(&["--json", "rooms"]).await);
+    assert_eq!(rooms["rooms"][0]["name"], "Kitchen", "{rooms}");
+    let out = home.run(&["rooms", "remove", ""]).await;
+    assert_eq!(text(&out.stderr).trim_end(), "Give the room's name, like Kitchen.");
+
+    // A room name that fits two rooms is asked about the same way everywhere, `watch` too.
+    said(&home.run(&["rooms", "add", "Guest"]).await);
+    said(&home.run(&["rooms", "add", "Guest", "Room"]).await);
+    for args in [
+        vec!["--json", "devices", "--room", "gues"],
+        vec!["--json", "watch", "--room", "gues", "--limit", "1"],
+    ] {
+        let out = home.run(&args).await;
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(json_of(&out)["error"]["code"], "ambiguous_room", "{args:?}");
+    }
+}
+
+#[tokio::test]
 async fn rooms_are_added_filled_renamed_and_removed_from_the_terminal() {
     let home = start_home().await;
 

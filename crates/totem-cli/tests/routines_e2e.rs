@@ -68,6 +68,11 @@ fn allow(bus: &EventBus, who: &PrincipalId, action: BusAction) {
 
 /// A lamp, the sun, and a routine that turns the lamp on only when it's dark.
 async fn start_hub() -> Hub {
+    start_hub_with(Vec::new()).await
+}
+
+/// The same home with `more` routines.
+async fn start_hub_with(more: Vec<FlowSpec>) -> Hub {
     let bus = EventBus::new("routines-home");
     bus.grants().set_policy_active(true);
     let root = PrincipalId::root();
@@ -144,7 +149,7 @@ async fn start_hub() -> Hub {
     let engine = Arc::new(
         FlowEngineAdapter::new(
             FlowEngineConfig::new()
-                .with_initial_flows(vec![routine])
+                .with_initial_flows(std::iter::once(routine).chain(more).collect())
                 .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
                 .with_manager(PrincipalId::root()),
         )
@@ -239,6 +244,47 @@ async fn routines_run_respects_conditions_only_when_asked() {
     assert_eq!(unknown.status.code(), Some(5));
     assert!(text(&unknown.stderr).contains("No routine is called \"porch\""), "{}", text(&unknown.stderr));
     let _ = &hub.bus;
+}
+
+/// A routine whose device was removed from the hub.
+fn attic_fan() -> FlowSpec {
+    FlowSpec {
+        id: "flow-attic-fan-1".to_string(),
+        name: None,
+        enabled: true,
+        trigger_route: TriggerRoute::new(RouteFilter::new(
+            GrantTarget::ExactPath(p("/home/clock")),
+            SchemaPattern::Exact(schema("clock.tick@1")),
+        )),
+        filter_predicates: vec![FilterPredicate::at_time_utc(4, 44)],
+        transform: TransformSpec::Identity,
+        conditions: Vec::new(),
+        emit_actions: vec![EmitAction::EmitRequest {
+            target_path: p("/home/attic/fan"),
+            schema: schema("switch@1"),
+            deadline_ms: 5_000,
+            payload_override: Some(json!({ "on": true })),
+            idempotency_key_template: None,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn a_routine_whose_device_is_gone_is_never_reported_as_run() {
+    let hub = start_hub_with(vec![attic_fan()]).await;
+    let plain = hub.totem(&["routines", "run", "attic fan 1"]).await;
+    assert_eq!(plain.status.code(), Some(1), "{}", text(&plain.stdout));
+    assert_eq!(text(&plain.stdout), "");
+    assert_eq!(
+        text(&plain.stderr),
+        "Attic fan didn't run: a device it changes is no longer in the hub (/home/attic/fan). \
+         Change the routine in the app, or add the device back.\n"
+    );
+    let as_json = hub.totem(&["--json", "routines", "run", "attic fan 1"]).await;
+    assert_eq!(as_json.status.code(), Some(1));
+    let refused: Value = serde_json::from_slice(&as_json.stdout).unwrap();
+    assert_eq!(refused["error"]["code"], json!("device_gone"));
+    assert_eq!(hub.lamp_requests(), 0);
 }
 
 #[tokio::test]

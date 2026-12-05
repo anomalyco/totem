@@ -305,9 +305,12 @@ fn index_without_an_embedded_revocation_list_is_refused() {
     assert!(stdout_of(&with_floor).is_empty());
 
     // `--json` must not become an escape hatch either.
+    // It prints the refusal as its one JSON document, and no results.
     let as_json = search(&index_path, &keys_path, "alpha", &["--json"]);
     assert_eq!(as_json.status.code(), Some(1));
-    assert!(stdout_of(&as_json).is_empty());
+    let refused: serde_json::Value = serde_json::from_str(&stdout_of(&as_json)).expect("one JSON document");
+    assert!(refused["error"]["message"].is_string(), "{refused}");
+    assert_eq!(refused.as_object().map(serde_json::Map::len), Some(1), "{refused}");
 }
 
 #[test]

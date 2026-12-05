@@ -1077,8 +1077,10 @@ async fn http_security_regressions_c1_c3_c4_c5_h5_m3_m8() {
     )
     .await;
     assert_eq!(deny_ok.status, 200);
+    // The waiting request ends refused: 403 in the error envelope, never a 200.
     let final_req = req_task.await.unwrap();
-    assert_eq!(final_req.status, 200);
+    assert_eq!(final_req.status, 403);
+    assert!(final_req.body.contains("\"not_allowed\""), "{}", final_req.body);
 
     supervisor.shutdown_all();
 }

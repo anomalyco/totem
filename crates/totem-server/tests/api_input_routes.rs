@@ -1,0 +1,314 @@
+//! What the API answers to input it cannot use: the access token is checked before anything
+//! else, every refusal is the `{"error":{"code","message"}}` envelope with a plain sentence,
+//! and each refusal says what was refused.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use totem_core::{
+    BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
+    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, Schema, SchemaName,
+    SchemaPattern, SubscriberClass, Supervisor,
+};
+use totem_routines::rooms::HomeLayout;
+use totem_server::{RoomsStore, ServerAdapter};
+
+const OWNER: &str = "/adapters/helpers";
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: Value,
+}
+
+/// Sends raw bytes and reads the whole answer.
+async fn raw(addr: SocketAddr, request: &[u8]) -> Reply {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let _ = stream.write_all(request).await;
+    let mut bytes = Vec::new();
+    let _ = stream.read_to_end(&mut bytes).await;
+    let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(bytes.len());
+    let head = String::from_utf8_lossy(&bytes[..split]).into_owned();
+    let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let rest = String::from_utf8_lossy(bytes.get(split + 4..).unwrap_or_default()).into_owned();
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        rest.split("\r\n").nth(1).unwrap_or_default().to_owned()
+    } else {
+        rest
+    };
+    Reply { status, head, body: serde_json::from_str(&body).unwrap_or(Value::Null) }
+}
+
+async fn send(addr: SocketAddr, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> Reply {
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    match body {
+        Some(body) => request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )),
+        None => request.push_str("\r\n"),
+    }
+    raw(addr, request.as_bytes()).await
+}
+
+#[derive(Default)]
+struct MemoryRooms {
+    layout: Mutex<HomeLayout>,
+    allowed: BTreeSet<String>,
+}
+
+#[async_trait]
+impl RoomsStore for MemoryRooms {
+    async fn load(&self) -> Result<HomeLayout, String> {
+        Ok(self.layout.lock().unwrap().clone())
+    }
+
+    async fn save(&self, layout: HomeLayout, _by: &PrincipalId) -> Result<(), String> {
+        *self.layout.lock().unwrap() = layout;
+        Ok(())
+    }
+
+    async fn may_change(&self, principal: &PrincipalId) -> bool {
+        self.allowed.contains(principal.as_str())
+    }
+}
+
+fn allow(bus: &EventBus, who: &PrincipalId, action: BusAction) {
+    bus.grants()
+        .add_grant(Grant::new(
+            who.clone(),
+            action,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+}
+
+fn token_for(bus: &EventBus, who: &PrincipalId) -> String {
+    bus.grants()
+        .mint_stream_token(who, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+        .unwrap()
+        .encode_bearer()
+        .unwrap()
+}
+
+struct Hub {
+    supervisor: Arc<Supervisor>,
+    addr: SocketAddr,
+    root: String,
+    guest: String,
+    /// May watch the switch but is refused every change to it.
+    watcher: String,
+    bus: Arc<EventBus>,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        self.supervisor.shutdown_all();
+    }
+}
+
+/// One switch, owned by an integration that answers every request the way an integration
+/// answers a payload it cannot read: `adapter.error@1` with `invalid_payload` and its own
+/// technical words.
+async fn start() -> Hub {
+    let bus = EventBus::new("home");
+    bus.grants().set_policy_active(true);
+    let root = PrincipalId::root();
+    let owner = PrincipalId::new(OWNER).unwrap();
+    let guest = PrincipalId::new("/principals/visitor").unwrap();
+    bus.grants().register_principal(guest.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Emit, BusAction::Receive, BusAction::Request] {
+        allow(&bus, &root, action);
+        allow(&bus, &guest, action);
+    }
+    for action in [BusAction::Emit, BusAction::Receive] {
+        allow(&bus, &owner, action);
+    }
+    let watcher = PrincipalId::new("/principals/watcher").unwrap();
+    bus.grants().register_principal(watcher.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    allow(&bus, &watcher, BusAction::Receive);
+    bus.grants()
+        .add_grant(Grant::new(
+            watcher.clone(),
+            BusAction::Request,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Deny,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let switch = SchemaName::parse("switch@1").unwrap();
+    let error = SchemaName::parse("adapter.error@1").unwrap();
+    bus.schemas().register(Schema::new(switch.clone(), json!({})).with_retained(true)).unwrap();
+    bus.schemas().register(Schema::new(error.clone(), json!({}))).unwrap();
+    bus.paths()
+        .register_owned(Path::new("/helpers/only").unwrap(), vec![switch.clone()], vec![switch], owner.clone())
+        .unwrap();
+    let requests = bus.subscribe(Route::new(
+        owner.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::new("/helpers/**").unwrap()), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let integration_bus = Arc::clone(&bus);
+    tokio::spawn(async move {
+        while let Some(delivery) = requests.recv().await {
+            let event = delivery.event;
+            if !matches!(event.kind, EventKind::Request { .. }) {
+                continue;
+            }
+            let _ = integration_bus.emit(Event::response_to(
+                &event,
+                error.clone(),
+                json!({"ok": false, "code": "invalid_payload", "message": "json serialization/deserialization error: invalid type: string \"yes\", expected a boolean"}),
+                owner.clone(),
+                Origin::Adapter,
+            ));
+        }
+    });
+    let store = Arc::new(MemoryRooms::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = ServerAdapter::with_listener(listener)
+        .unwrap()
+        .with_rooms(store as Arc<dyn RoomsStore>);
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    supervisor.start_root_adapter(Arc::new(server)).unwrap();
+    let hub = Hub { supervisor, addr, root: token_for(&bus, &root), guest: token_for(&bus, &guest),
+        watcher: token_for(&bus, &watcher),
+        bus,
+    };
+    assert_eq!(send(addr, "GET", "/v1/devices", Some(&hub.root), None).await.status, 200);
+    hub
+}
+
+impl Hub {
+    fn id_of(&self, path: &str) -> String {
+        self.bus.paths().resolve(&Path::new(path).unwrap()).unwrap().id.to_string()
+    }
+}
+
+#[tokio::test]
+async fn a_request_with_no_token_is_told_to_sign_in_before_anything_is_read() {
+    let hub = start().await;
+    let decision = r#"{"correlation_id":"0190a5c4-7d1e-7b3a-9f00-2c5e8d1a4b6f","payload_hash":"x","expires_at":"2026-01-01T00:00:00Z","approved":true}"#;
+    for (method, path, body) in [
+        ("POST", "/v1/rooms", Some("{}")),
+        ("POST", "/v1/rooms", Some("{bad")),
+        ("POST", "/v1/approvals/not-a-uuid", Some(decision)),
+        ("GET", "/v1/events?capacity=abc", None),
+        ("POST", "/v1/events", Some("{}")),
+        ("POST", "/v1/requests", Some("{}")),
+        ("PATCH", "/v1/devices/not-an-id", Some("{}")),
+        ("PUT", "/v1/devices/not-an-id/room", Some("[]")),
+        ("PATCH", "/v1/rooms/kitchen", Some("{bad")),
+    ] {
+        let reply = send(hub.addr, method, path, None, body).await;
+        assert_eq!(reply.status, 401, "{method} {path}: {}", reply.body);
+        assert_eq!(reply.body["error"]["code"], "missing_token", "{method} {path}");
+    }
+    // The open routes stay open.
+    for path in ["/v1/hub", "/v1/health", "/v1/openapi.json"] {
+        assert_eq!(send(hub.addr, "GET", path, None, None).await.status, 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_payload_the_device_cannot_read_is_a_422_in_plain_words() {
+    let hub = start().await;
+    let reply = send(
+        hub.addr,
+        "POST",
+        "/v1/requests",
+        Some(&hub.root),
+        Some(r#"{"path":"/helpers/only","schema":"switch@1","payload":{"on":"yes"}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, 422, "{}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "invalid_payload", "{}", reply.body);
+    let message = reply.body["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("serialization"), "{message}");
+    assert!(!message.contains("expected a boolean"), "{message}");
+}
+
+#[tokio::test]
+async fn a_refused_change_is_a_403_in_plain_words_never_a_200() {
+    let hub = start().await;
+    let reply = send(
+        hub.addr,
+        "POST",
+        "/v1/requests",
+        Some(&hub.watcher),
+        Some(r#"{"path":"/helpers/only","schema":"switch@1","payload":{"on":true}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "not_allowed", "{}", reply.body);
+    let message = reply.body["error"]["message"].as_str().unwrap();
+    for internal in ["grant", "principal", "denied by", "/principals/"] {
+        assert!(!message.contains(internal), "{message}");
+    }
+    assert!(message.contains("access"), "{message}");
+}
+
+#[tokio::test]
+async fn too_long_an_address_or_too_many_headers_is_answered_in_the_envelope() {
+    let hub = start().await;
+    let long = format!("GET /v1/rooms?{}=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "a".repeat(100_000));
+    let reply = raw(hub.addr, long.as_bytes()).await;
+    assert_eq!(reply.status, 414, "{}", reply.head);
+    assert_eq!(reply.body["error"]["code"], "uri_too_long", "{}", reply.head);
+    assert!(reply.head.to_ascii_lowercase().contains("content-type: application/json"), "{}", reply.head);
+
+    let big = format!("GET /v1/rooms HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n", "a".repeat(1_000_000));
+    let reply = raw(hub.addr, big.as_bytes()).await;
+    assert_eq!(reply.status, 431, "{}", reply.head);
+    assert_eq!(reply.body["error"]["code"], "headers_too_large", "{}", reply.head);
+
+    let bad = raw(hub.addr, b"GET /v1/rooms HTTP/1.1\r\nHost: x\r\nBad Header: y\r\n\r\n").await;
+    assert_eq!(bad.status, 400, "{}", bad.head);
+    assert_eq!(bad.body["error"]["code"], "bad_request", "{}", bad.head);
+
+    // The hub still answers normally afterwards.
+    assert_eq!(send(hub.addr, "GET", "/v1/rooms", Some(&hub.root), None).await.status, 200);
+}
+
+#[tokio::test]
+async fn each_refusal_says_what_was_refused() {
+    let hub = start().await;
+    let id = hub.id_of("/helpers/only");
+    let renamed = send(hub.addr, "PATCH", &format!("/v1/devices/{id}"), Some(&hub.guest), Some(r#"{"name":"Mine"}"#)).await;
+    assert_eq!(renamed.status, 403);
+    let message = renamed.body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("renaming devices"), "{message}");
+    assert!(!message.contains("rooms"), "{message}");
+    let moved = send(hub.addr, "PUT", &format!("/v1/devices/{id}/room"), Some(&hub.guest), Some(r#"{"room_id":null}"#)).await;
+    assert_eq!(moved.status, 403);
+    assert!(moved.body["error"]["message"].as_str().unwrap().contains("rooms"), "{}", moved.body);
+
+    // The hub's own token may emit, but a device's state is reported by its integration.
+    let emitted = send(
+        hub.addr,
+        "POST",
+        "/v1/events",
+        Some(&hub.root),
+        Some(r#"{"path":"/helpers/only","schema":"switch@1","payload":{"on":true}}"#),
+    )
+    .await;
+    assert_eq!(emitted.status, 403, "{}", emitted.body);
+    assert_eq!(emitted.body["error"]["code"], "not_owner", "{}", emitted.body);
+    let message = emitted.body["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("token"), "{message}");
+    assert!(message.contains("integration"), "{message}");
+}

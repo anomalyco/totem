@@ -80,8 +80,10 @@ fn allow(bus: &EventBus, who: &PrincipalId, action: BusAction, glob: &str) {
         .unwrap();
 }
 
-/// A small home: two lamps that share a name, a ceiling lamp and a front door lock, all owned
-/// by a demo integration that answers every request and reports the new state.
+/// A small home: two lamps that share a name, a ceiling lamp, a front door lock and a heater
+/// that cannot be reached, all owned by a demo integration that answers every request and
+/// reports the new state, except the heater's: for it the integration answers that the device
+/// did not answer.
 async fn start_home() -> Home {
     let bus = EventBus::new("home");
     bus.grants().set_policy_active(true);
@@ -99,7 +101,9 @@ async fn start_home() -> Home {
     bus.schemas()
         .register(Schema::new(schema("lock@1"), json!({})).with_retained(true))
         .unwrap();
+    bus.schemas().register(Schema::new(schema("adapter.error@1"), json!({}))).unwrap();
     for (path, family) in [
+        ("/home/garage/heater", "switch@1"),
         ("/home/living-room/ceiling-lamp", "switch@1"),
         ("/home/bedroom/lamp", "switch@1"),
         ("/home/patio/lamp", "switch@1"),
@@ -130,6 +134,16 @@ async fn start_home() -> Home {
         while let Some(delivery) = requests.recv().await {
             let event = &delivery.event;
             if !matches!(event.kind, EventKind::Request { .. }) {
+                continue;
+            }
+            if event.path.as_str() == "/home/garage/heater" {
+                let _ = integration_bus.emit(Event::response_to(
+                    event,
+                    schema("adapter.error@1"),
+                    json!({"ok": false, "code": "http_transport", "message": "http transport error: error sending request"}),
+                    owner.clone(),
+                    Origin::Adapter,
+                ));
                 continue;
             }
             let _ = integration_bus.emit(Event::response_to(
@@ -196,6 +210,32 @@ impl Home {
         self.totem_as(&self.root_token)
     }
 
+    /// A person who may watch everything but is refused every change.
+    fn watcher_token(&self) -> String {
+        let watcher = PrincipalId::new("/principals/watcher").unwrap();
+        self.bus
+            .grants()
+            .register_principal(watcher.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+        allow(&self.bus, &watcher, BusAction::Receive, "/**");
+        self.bus
+            .grants()
+            .add_grant(Grant::new(
+                watcher.clone(),
+                BusAction::Request,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Deny,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+        self.bus
+            .grants()
+            .mint_stream_token(&watcher, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+            .unwrap()
+            .encode_bearer()
+            .unwrap()
+    }
+
     fn agent_token(&self) -> String {
         let agent = PrincipalId::new(AGENT).unwrap();
         self.bus
@@ -248,7 +288,7 @@ async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     assert!(!shown.contains("/home/"), "no technical paths in the table: {shown}");
 
     let listed = json_of(&run(home.totem(), &["--json", "devices"]).await);
-    assert_eq!(listed["devices"].as_array().unwrap().len(), 4, "{listed}");
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 5, "{listed}");
     let in_room = json_of(&run(home.totem(), &["--json", "devices", "--room", "patio"]).await);
     assert_eq!(in_room["devices"].as_array().unwrap().len(), 1, "{in_room}");
 
@@ -266,10 +306,56 @@ async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     let toggled = run(home.totem(), &["toggle", "patio lamp"]).await;
     assert_eq!(text(&toggled.stdout), "Lamp is on\n", "{}", text(&toggled.stderr));
 
+    // A device that did not do it is never reported as done.
+    let unreachable = run(home.totem(), &["on", "heater"]).await;
+    assert_eq!(unreachable.status.code(), Some(1), "{}", text(&unreachable.stdout));
+    assert_eq!(text(&unreachable.stdout), "");
+    assert_eq!(
+        text(&unreachable.stderr),
+        "Heater didn't answer, so nothing changed. Check that it is powered and on the network, then try again.\n"
+    );
+    let as_json = run(home.totem(), &["--json", "off", "heater"]).await;
+    assert_eq!(as_json.status.code(), Some(1));
+    assert_eq!(json_of(&as_json)["error"]["code"], json!("device_unreachable"));
+
     // A device that can't do it says what it can.
     let wrong = run(home.totem(), &["set", "front door", "brightness", "40"]).await;
     assert_eq!(wrong.status.code(), Some(2));
     assert!(text(&wrong.stderr).contains("It can: lock, unlock"), "{}", text(&wrong.stderr));
+}
+
+#[tokio::test]
+async fn a_refused_or_unanswered_change_is_never_done_and_never_exits_0() {
+    let home = start_home().await;
+
+    // The device did not answer: totem dev request prints the answer and exits 1.
+    let args = ["dev", "request", "--path", "/home/garage/heater", "--schema", "switch@1", "--payload", r#"{"on":true}"#];
+    let raw = run(home.totem(), &args).await;
+    assert_eq!(raw.status.code(), Some(1), "{}{}", text(&raw.stdout), text(&raw.stderr));
+    assert!(text(&raw.stderr).contains("didn't answer"), "{}", text(&raw.stderr));
+    let mut json_args = vec!["--json"];
+    json_args.extend(args);
+    let raw_json = run(home.totem(), &json_args).await;
+    assert_eq!(raw_json.status.code(), Some(1));
+    let document = json_of(&raw_json);
+    assert_eq!(document["ok"], json!(false), "{document}");
+    assert_eq!(document["error"]["code"], json!("device_unreachable"), "{document}");
+
+    // A change this access may not make is refused with exit 4, never shown as done.
+    let watcher = home.watcher_token();
+    let denied = run(home.totem_as(&watcher), &["unlock", "front door"]).await;
+    assert_eq!(denied.status.code(), Some(4), "{}{}", text(&denied.stdout), text(&denied.stderr));
+    assert_eq!(text(&denied.stdout), "");
+    let denied_raw = run(
+        home.totem_as(&watcher),
+        &["--json", "dev", "request", "--path", "/home/hall/front-door", "--schema", "lock@1", "--payload", r#"{"locked":false}"#],
+    )
+    .await;
+    assert_eq!(denied_raw.status.code(), Some(4), "{}", text(&denied_raw.stdout));
+    let said = json_of(&denied_raw);
+    assert_eq!(said["error"]["code"], json!("not_allowed"), "{said}");
+    let message = said["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("grant") && !message.contains("principal"), "{message}");
 }
 
 #[tokio::test]
@@ -339,13 +425,13 @@ async fn zero_flags_find_the_hubs_address_and_token_like_totemd_does() {
     let status = json_of(&status);
     assert_eq!(status["hub"]["name"], json!("Totem"));
     assert_eq!(status["hub"]["address"], json!(home.url));
-    assert_eq!(status["devices"], json!(4));
+    assert_eq!(status["devices"], json!(5));
     assert_eq!(status["approvals"], json!(0));
 
     let human = run(home.bare(), &["status"]).await;
     let said = text(&human.stdout);
     assert!(said.contains("Hub           Totem"), "{said}");
-    assert!(said.contains("4 devices in 4 rooms"), "{said}");
+    assert!(said.contains("5 devices in 5 rooms"), "{said}");
 }
 
 #[tokio::test]

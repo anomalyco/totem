@@ -91,6 +91,32 @@ impl Problem {
     }
 }
 
+/// The one JSON document a `--json` run prints, from what the command `printed` and the
+/// problem it ended with.
+///
+/// A command that printed an object and then failed (a routine read but not saved) prints
+/// that object with the `error` added and `"ok": false`, so a script reads one document and
+/// still sees what was read. Anything else that failed prints the error alone. A command
+/// that succeeded without printing anything prints `{"ok": true}`.
+pub fn one_document(printed: &[u8], problem: Option<&Problem>) -> Vec<u8> {
+    let parsed: Option<Value> = serde_json::from_slice(printed).ok();
+    let document = match (problem, parsed) {
+        (None, _) if !printed.iter().all(u8::is_ascii_whitespace) => return printed.to_vec(),
+        (None, _) => json!({ "ok": true }),
+        (Some(problem), Some(Value::Object(mut object))) => {
+            object.insert("ok".into(), Value::Bool(false));
+            if let Some(error) = problem.to_json().get("error") {
+                object.insert("error".into(), error.clone());
+            }
+            Value::Object(object)
+        }
+        (Some(problem), _) => return format!("{}\n", problem.to_json()).into_bytes(),
+    };
+    let mut out = serde_json::to_vec_pretty(&document).unwrap_or_default();
+    out.push(b'\n');
+    out
+}
+
 /// How to sign in, added to every "not signed in" problem.
 pub const SIGN_IN_HINT: &str = "On the hub's machine, run `totemd token` to see the access \
      token, then pass it with --token or set TOTEM_TOKEN.";
@@ -126,8 +152,9 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
         ClientError::InvalidBaseUrl(_) => Problem::usage(
             "invalid_address",
             format!(
-                "\"{url}\" is not a hub address. Use a form like http://127.0.0.1:8787 with --url \
-                 or TOTEM_URL."
+                "{} is not a hub address. Use a form like http://127.0.0.1:8787 with --url or \
+                 TOTEM_URL.",
+                shown_address(url)
             ),
         ),
         ClientError::InvalidHeader(_) => Problem::usage(
@@ -172,9 +199,23 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
                 sentence(message, "The hub ran into a problem.")
             ),
         ),
+        // The hub names what it does not know (`unknown_path`, `unknown_device`) whatever
+        // the status it answers with: that is "not found" here, like every everyday command.
+        ClientError::Api { code, message, .. } if code.starts_with("unknown_") => {
+            Problem::not_found(code, sentence(message, "The hub doesn't know that."))
+        }
         ClientError::Api { code, message, .. } => {
             Problem::failed(code, sentence(message, "The hub refused the request."))
         }
+        // An address with a path reaches the hub's web page, or another server, not its API.
+        ClientError::Decode(_) if has_path(url) => Problem::usage(
+            "invalid_address",
+            format!(
+                "{} is not a hub address: it answered, but not as a Totem hub. A hub address has \
+                 no path, like http://127.0.0.1:8787.",
+                shown_address(url)
+            ),
+        ),
         ClientError::Decode(_) | ClientError::Sse(_) => Problem::failed(
             "unexpected_answer",
             "The hub sent an answer this version of totem doesn't understand. Check that totem \
@@ -187,6 +228,28 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
              command again.",
         ),
     }
+}
+
+/// `url` as it can be shown: quoted, with any `user:password@` left out, so a password typed
+/// into an address is never repeated on screen or in a log.
+fn shown_address(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return if url.contains('@') { "That address".to_owned() } else { format!("\"{url}\"") };
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("\"{scheme}://{host}{tail}\""),
+        None if tail.contains('@') => "That address".to_owned(),
+        None => format!("\"{url}\""),
+    }
+}
+
+/// Whether `url` has a path after its host (`http://hub:8787/foo`).
+fn has_path(url: &str) -> bool {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .is_some_and(|(_, path)| !path.trim_matches('/').is_empty())
 }
 
 /// `message` as a sentence (capitalised, ending in a full stop), or `fallback` when empty.
@@ -209,6 +272,21 @@ fn sentence(message: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_json_run_prints_one_document_whatever_happened() {
+        let refused = Problem::usage("confirm_routine", "Nothing was saved.");
+        let read: Value = serde_json::from_slice(&one_document(b"{\"saved\": false}\n", Some(&refused))).unwrap();
+        assert_eq!(read["saved"], json!(false));
+        assert_eq!(read["ok"], json!(false));
+        assert_eq!(read["error"]["code"], json!("confirm_routine"));
+
+        let alone: Value = serde_json::from_slice(&one_document(b"half a line", Some(&refused))).unwrap();
+        assert_eq!(alone, refused.to_json());
+        let nothing: Value = serde_json::from_slice(&one_document(b"", None)).unwrap();
+        assert_eq!(nothing, json!({"ok": true}));
+        assert_eq!(one_document(b"{\"a\":1}\n", None), b"{\"a\":1}\n");
+    }
 
     fn api(status: u16, code: &str, message: &str) -> ClientError {
         ClientError::Api {

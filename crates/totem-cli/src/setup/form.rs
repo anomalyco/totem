@@ -64,6 +64,12 @@ pub fn search<'a>(catalog: &'a [CatalogEntry], words: &[String]) -> Vec<&'a Cata
 pub fn find_entry<'a>(catalog: &'a [CatalogEntry], words: &[String]) -> Result<&'a CatalogEntry, Problem> {
     let query = words.join(" ");
     let wanted = find::normalize(&query);
+    if wanted.is_empty() {
+        return Err(Problem::usage(
+            "empty_name",
+            "Give the integration's name, like WLED. Run `totem integrations available` to see them all.",
+        ));
+    }
     let exact: Vec<&CatalogEntry> = catalog
         .iter()
         .filter(|e| find::normalize(&e.id) == wanted || find::normalize(&e.name) == wanted || e.id == query)

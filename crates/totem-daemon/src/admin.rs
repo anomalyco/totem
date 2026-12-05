@@ -434,6 +434,9 @@ struct Inner {
     pairings: StdMutex<BTreeMap<String, PairingSession>>,
     /// Learns a printer's certificate the first time it is added (trust on first use).
     certificates: Arc<dyn crate::cert_pin::CertificateLearner>,
+    /// Where the person's rooms and device names are kept, so a device renamed in its
+    /// integration's settings keeps them.
+    rooms: std::sync::OnceLock<Arc<crate::rooms::HubRooms>>,
 }
 
 /// Feeds the found-on-network table.
@@ -635,8 +638,19 @@ impl HubIntegrationAdmin {
                 pairings: StdMutex::new(BTreeMap::new()),
                 certificates: certificates
                     .unwrap_or_else(|| Arc::new(crate::cert_pin::RealCertificateLearner)),
+                rooms: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Keeps the person's rooms and device names with a device renamed in its integration's
+    /// settings, in `rooms`.
+    #[must_use]
+    pub(crate) fn with_rooms(self, rooms: Option<Arc<crate::rooms::HubRooms>>) -> Self {
+        if let Some(rooms) = rooms {
+            let _ = self.inner.rooms.set(rooms);
+        }
+        self
     }
 
     /// The handle [`FoundWatcher`] feeds.
@@ -651,6 +665,30 @@ fn spec_or_404(id: &str) -> AdminResult<(Spec, &'static str)> {
     let spec = catalog::spec(id).ok_or_else(unknown_integration)?;
     let id = static_id(spec.id).ok_or_else(unknown_integration)?;
     Ok((spec, id))
+}
+
+/// A part of the hub that runs on its own (device discovery): listed with the integrations,
+/// set only in totem.toml, with no form of its own.
+fn hub_part(id: &str) -> Option<&'static str> {
+    if catalog::spec(id).is_some() {
+        return None;
+    }
+    static_id(id)
+}
+
+/// The form of `id` for a change. A part of the hub has no settings to change: it is said
+/// so, never called unknown.
+fn settings_spec(id: &str) -> AdminResult<(Spec, &'static str)> {
+    if catalog::spec(id).is_none() {
+        if let Some(part) = static_id(id) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "no_settings",
+                format!("{} is part of the hub and has no settings to change.", display_name(part)),
+            ));
+        }
+    }
+    spec_or_404(id)
 }
 
 fn refuse_config_file(spec: &Spec) -> AdminResult<()> {
@@ -978,6 +1016,7 @@ impl Inner {
         values: &Validated,
         handles: &BTreeMap<String, String>,
         enabled: bool,
+        moved: &[(String, String)],
     ) -> AdminResult<IntegrationChangeResponse> {
         let id = static_id(spec.id).ok_or_else(unknown_integration)?;
         let current = self.runtime.config();
@@ -1006,6 +1045,11 @@ impl Inner {
         }
         managed::write_file(&current.daemon.data_dir, id, &contents).map_err(internal)?;
         self.runtime.stop(id).await;
+        // A switch in the hub renamed in these settings keeps what it held: moved while the
+        // integration is stopped, so it starts with it under the new path.
+        if id == "helpers" && !moved.is_empty() {
+            self.runtime.carry_helper_state(moved);
+        }
         // Whatever it mounted goes with it: a device the new settings leave out (or rename)
         // is not left listed, and a turned-off integration lists nothing. The devices that
         // stay mount again with the same ids when it starts.
@@ -1166,7 +1210,7 @@ impl Inner {
             return Err(vault_off());
         }
         let handles = self.secret_handles(&spec, &validated, &BTreeMap::new())?;
-        let result = self.apply(&mut books, &spec, &validated, &handles, true).await;
+        let result = self.apply(&mut books, &spec, &validated, &handles, true, &[]).await;
         if result.is_err() {
             self.forget_secrets(spec.id, &handles, &BTreeMap::new());
         }
@@ -1174,7 +1218,7 @@ impl Inner {
     }
 
     async fn change(&self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
-        let (spec, id) = spec_or_404(id)?;
+        let (spec, id) = settings_spec(id)?;
         let mut books = self.books.lock().await;
         if managed::has_section(&books.base, id) {
             return Err(managed_by_config_file());
@@ -1234,6 +1278,14 @@ impl Inner {
             return Err(vault_off());
         }
         let carried = self.carry_secrets(&spec, &renames, &saved_handles, &validated)?;
+        // The renamed devices' paths before the change, while the integration still has them.
+        let device_paths = if renames.is_empty() { Vec::new() } else { self.runtime.device_paths(id) };
+        let pairs: Vec<(String, String)> = renames.iter().map(|r| (r.from.clone(), r.to.clone())).collect();
+        let moved: Vec<(String, String)> = device_paths
+            .iter()
+            .map(|path| (path.clone(), crate::rooms::renamed_path(path, &pairs)))
+            .filter(|(from, to)| from != to)
+            .collect();
         let handles = if submitted.is_empty() && request.clear_secrets.is_empty() {
             saved.handles.clone()
         } else {
@@ -1247,7 +1299,7 @@ impl Inner {
                 }
             }
         };
-        let response = match self.apply(&mut books, &spec, &validated, &handles, enabled).await {
+        let response = match self.apply(&mut books, &spec, &validated, &handles, enabled, &moved).await {
             Ok(response) => response,
             Err(problem) => {
                 // The saved settings still name the old copies; drop the new ones.
@@ -1256,7 +1308,33 @@ impl Inner {
             }
         };
         self.forget_secrets(id, &saved.handles, &handles);
+        self.carry_layout(&renames, &device_paths).await;
         Ok(response)
+    }
+
+    /// Moves the room and the given name of each renamed device to its new path. A failure is
+    /// logged: the settings are already saved, and the person can put the device back.
+    async fn carry_layout(&self, renames: &[catalog::Renamed], device_paths: &[String]) {
+        let Some(rooms) = self.rooms.get() else {
+            return;
+        };
+        if renames.is_empty() {
+            return;
+        }
+        let pairs: Vec<(String, String)> = renames.iter().map(|r| (r.from.clone(), r.to.clone())).collect();
+        let mut layout = match totem_server::RoomsStore::load(rooms.as_ref()).await {
+            Ok(layout) => layout,
+            Err(err) => {
+                tracing::warn!(error = %err, "Couldn't read the home's rooms to keep a renamed device in its room.");
+                return;
+            }
+        };
+        if !crate::rooms::carry_renamed(&mut layout, device_paths, &pairs) {
+            return;
+        }
+        if let Err(err) = totem_server::RoomsStore::save(rooms.as_ref(), layout, &root()).await {
+            tracing::warn!(error = %err, "Couldn't keep a renamed device in its room.");
+        }
     }
 
     async fn remove(&self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
@@ -1582,7 +1660,7 @@ impl Inner {
                         code: problem.code,
                         message: problem.message,
                     }),
-                    Ok(()) => match self.apply(&mut books, &spec, &values, &handles, true).await {
+                    Ok(()) => match self.apply(&mut books, &spec, &values, &handles, true, &[]).await {
                         Ok(added) => Ok(from_wire(&added.integration)),
                         Err(problem) => {
                             self.forget_secrets(integration, &handles, &BTreeMap::new());
@@ -1798,9 +1876,25 @@ impl IntegrationAdmin for HubIntegrationAdmin {
     }
 
     async fn settings(&self, id: &str) -> AdminResult<IntegrationSettings> {
+        let config = self.inner.runtime.config();
+        // A part of the hub has no form: its settings are what totem.toml says, none here.
+        if let Some(part) = hub_part(id) {
+            let running = self
+                .inner
+                .runtime
+                .first_status(part, Duration::ZERO)
+                .await
+                .is_some_and(|status| status.state != IntegrationState::Stopped);
+            return Ok(IntegrationSettings {
+                id: part.to_owned(),
+                source: SettingsSource::ConfigFile,
+                enabled: running,
+                values: FieldValues::new(),
+                secrets: BTreeMap::new(),
+            });
+        }
         let (spec, id) = spec_or_404(id)?;
         let books = self.inner.books.lock().await;
-        let config = self.inner.runtime.config();
         let source = if managed::has_section(&books.base, id) {
             SettingsSource::ConfigFile
         } else if books.managed.contains_key(id) {
@@ -2030,6 +2124,16 @@ impl Adapter for FoundWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_part_of_the_hub_has_no_settings_rather_than_being_unknown() {
+        let refused = super::settings_spec("discovery").expect_err("no settings");
+        assert_eq!(refused.code, "no_settings");
+        assert_eq!(refused.message, "Device discovery is part of the hub and has no settings to change.");
+        let unknown = super::settings_spec("toaster").expect_err("unknown");
+        assert_eq!(unknown.code, "unknown_integration");
+        assert!(super::settings_spec("helpers").is_ok());
+    }
+
     use super::*;
     use chrono::Utc;
 

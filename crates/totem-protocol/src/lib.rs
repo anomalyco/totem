@@ -10,6 +10,7 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{IntoParams, Modify, OpenApi, ToSchema};
 use uuid::Uuid;
 
+pub mod answer;
 pub mod integration_admin;
 pub use integration_admin::*;
 pub mod rooms;
@@ -546,7 +547,7 @@ mod openapi_paths {
             (status = 202, description = "Event accepted and routed by EventBus", body = EmitEventResponse),
             (status = 400, description = "Invalid path, unregistered schema, or causality loop", body = ApiErrorEnvelope),
             (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
-            (status = 403, description = "Denied by GrantTable or capability token scope", body = ApiErrorEnvelope),
+            (status = 403, description = "Denied by GrantTable or capability token scope; `not_owner` when the device belongs to an integration, which alone reports its facts", body = ApiErrorEnvelope),
             (status = 429, description = "Grant rate limit exceeded", body = ApiErrorEnvelope),
             (status = 503, description = "Reliable subscriber queue is full (backpressure)", body = ApiErrorEnvelope)
         )
@@ -560,10 +561,11 @@ mod openapi_paths {
         request_body = SubmitRequestBody,
         security(("bearer_capability" = [])),
         responses(
-            (status = 200, description = "Correlated Response or synthetic Rejection event", body = RequestResponse),
+            (status = 200, description = "Correlated Response, or a synthetic Rejection event when the device did not answer in time, nothing handles it, or the hub stopped a loop or too many changes", body = RequestResponse),
             (status = 400, description = "Invalid request body, unknown path, or unregistered schema", body = ApiErrorEnvelope),
             (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
-            (status = 403, description = "Capability token scope exceeded or reserved schema", body = ApiErrorEnvelope),
+            (status = 403, description = "`not_allowed`: this access may not make that change, or no one approved it; also a reserved schema", body = ApiErrorEnvelope),
+            (status = 422, description = "`invalid_payload`: the device does not take that payload", body = ApiErrorEnvelope),
             (status = 429, description = "Pending request or ask limit exceeded", body = ApiErrorEnvelope)
         )
     )]

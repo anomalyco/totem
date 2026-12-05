@@ -12,6 +12,7 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use totem_client::{ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
+use totem_protocol::answer::Refusal;
 use totem_protocol::{
     Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
     PendingApproval, PrincipalId, RejectionReason, RequestResponse, SchemaName, StreamControl,
@@ -104,10 +105,13 @@ fn quoted_list(labels: &[String]) -> String {
 /// Resolves the device a person named, or explains which ones they might mean.
 fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
     let query = words.join(" ");
+    if find::normalize(&query).is_empty() {
+        return Err(crate::rooms::empty_name("device", "Kitchen/Lamp"));
+    }
     match find::find_device(devices, &query) {
         Found::One(device) => Ok(device),
         Found::Many(list) => {
-            let labels: Vec<String> = list.iter().map(|d| find::label(d)).collect();
+            let labels: Vec<String> = find::telling_labels(&list);
             Err(Problem::usage(
                 "ambiguous_device",
                 format!(
@@ -418,24 +422,22 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
 
 /// Turns a request's outcome into "done" or a problem.
 fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Value, Problem> {
-    let reply = sent.reply.as_ref().map_err(|e| hub.problem(e))?;
     let name = &device.name;
+    let reply = match sent.reply.as_ref() {
+        Ok(reply) => reply,
+        // The hub refuses a denied change with 403; one someone was asked to approve was not.
+        Err(ClientError::Api { status: 403, code, .. }) if code == "not_allowed" => {
+            return Err(denied(sent, name, plan));
+        }
+        Err(e) => return Err(hub.problem(e)),
+    };
+    if let Some(refusal) = Refusal::of(&reply.outcome.payload) {
+        return Err(Problem::failed(refusal.code(), refusal.message(name)));
+    }
     match &reply.outcome.kind {
         EventKind::Response { .. } => Ok(reply.outcome.payload.clone()),
         EventKind::Rejection { reason, .. } => Err(match reason {
-            RejectionReason::Denied { .. } if sent.approval.is_some() => Problem::new(
-                Exit::NotAllowed,
-                "not_approved",
-                format!("{} was not approved.", plan.doing),
-            ),
-            RejectionReason::Denied { .. } => Problem::new(
-                Exit::NotAllowed,
-                "not_allowed",
-                format!(
-                    "This access token is not allowed to control {name}. Ask the hub's owner for \
-                     access."
-                ),
-            ),
+            RejectionReason::Denied { .. } => denied(sent, name, plan),
             RejectionReason::Timeout if sent.approval.is_some() => Problem::failed(
                 "approval_expired",
                 format!("No one approved {} in time, so nothing changed.", lower_first(&plan.doing)),
@@ -468,6 +470,18 @@ fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Va
         }),
         _ => Ok(reply.outcome.payload.clone()),
     }
+}
+
+/// A change the hub refused: not approved when someone was asked, otherwise not allowed.
+fn denied(sent: &Sent, name: &str, plan: &Planned) -> Problem {
+    if sent.approval.is_some() {
+        return Problem::new(Exit::NotAllowed, "not_approved", format!("{} was not approved.", plan.doing));
+    }
+    Problem::new(
+        Exit::NotAllowed,
+        "not_allowed",
+        format!("This access token is not allowed to control {name}. Ask the hub's owner for access."),
+    )
 }
 
 fn lower_first(text: &str) -> String {
@@ -619,8 +633,16 @@ pub(crate) async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) 
             format!("{what} are not available on this hub: its routines engine is not running."),
         )
     };
+    let not_allowed = || {
+        Problem::new(
+            Exit::NotAllowed,
+            "not_allowed",
+            format!("This access token is not allowed to see or run {}. Ask the hub's owner for access.", what.to_lowercase()),
+        )
+    };
     let reply = match hub.client.send_request(&body).await {
         Ok(reply) => reply,
+        Err(ClientError::Api { status: 403, code, .. }) if code == "not_allowed" => return Err(not_allowed()),
         Err(ClientError::Api { status: 400 | 404, code, .. })
             if code == "unknown_path" || code == "unknown_device" =>
         {
@@ -630,11 +652,7 @@ pub(crate) async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) 
     };
     match &reply.outcome.kind {
         EventKind::Rejection { reason: RejectionReason::NoRoute, .. } => Err(unavailable()),
-        EventKind::Rejection { reason: RejectionReason::Denied { .. }, .. } => Err(Problem::new(
-            Exit::NotAllowed,
-            "not_allowed",
-            format!("This access token is not allowed to see or run {}. Ask the hub's owner for access.", what.to_lowercase()),
-        )),
+        EventKind::Rejection { reason: RejectionReason::Denied { .. }, .. } => Err(not_allowed()),
         EventKind::Rejection { .. } => Err(Problem::failed(
             "routines_busy",
             "The routines engine didn't answer in time. Try again.",
@@ -684,6 +702,9 @@ pub(crate) fn display_name(item: &Value) -> String {
 /// app adds to tell two routines apart), or the problem that says why there isn't one.
 pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Result<&'a Value, Problem> {
     let wanted = find::normalize(query);
+    if wanted.is_empty() {
+        return Err(Problem::usage("empty_name", format!("Give the {what}'s name.")));
+    }
     let without_number = |name: &str| {
         let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
         find::normalize(if trimmed.is_empty() { name } else { trimmed })
@@ -828,6 +849,15 @@ async fn run_routine<W: Write>(
     let chosen = pick_named(flows, query, "routine")?;
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let name = display_name(chosen);
+    if let Some(gone) = missing_target(hub, chosen).await? {
+        return Err(Problem::failed(
+            "device_gone",
+            format!(
+                "{name} didn't run: a device it changes is no longer in the hub ({gone}). Change \
+                 the routine in the app, or add the device back."
+            ),
+        ));
+    }
     let result = manage(
         hub,
         ROUTINE_RUN,
@@ -835,6 +865,12 @@ async fn run_routine<W: Write>(
         "Routines",
     )
     .await?;
+    if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(Problem::failed(
+            "routine_failed",
+            format!("{name} didn't run: the hub could not start it. Try again in a moment."),
+        ));
+    }
     let ran = result.get("ran").and_then(Value::as_bool).unwrap_or(false);
     let not_run = result.get("not_run").cloned().unwrap_or(Value::Null);
     if hub.json {
@@ -914,36 +950,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
         return print(out, &text::table(&["Scene", "Devices"], &rows));
     };
 
-    let query = scene.join(" ");
-    let wanted = find::normalize(&query);
-    let matches: Vec<&Value> = scenes
-        .iter()
-        .filter(|s| {
-            find::normalize(&display_name(s)) == wanted
-                || s.get("id").and_then(Value::as_str).is_some_and(|id| find::normalize(id) == wanted)
-        })
-        .collect();
-    let chosen = match matches.as_slice() {
-        [one] => *one,
-        [] => {
-            let names: Vec<String> = scenes.iter().map(display_name).collect();
-            let hint = if names.is_empty() {
-                " This hub has no scenes yet.".to_owned()
-            } else {
-                format!(" The scenes are: {}.", names.join(", "))
-            };
-            return Err(Problem::not_found(
-                "unknown_scene",
-                format!("No scene is called \"{query}\".{hint}"),
-            ));
-        }
-        _ => {
-            return Err(Problem::usage(
-                "ambiguous_scene",
-                format!("More than one scene is called \"{query}\". Rename one in the app."),
-            ))
-        }
-    };
+    let chosen = pick_named(&scenes, &scene.join(" "), "scene")?;
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let name = display_name(chosen);
     let result = manage(hub, SCENE_ACTIVATE, json!({ "id": id }), "Scenes").await?;
@@ -968,6 +975,29 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     }
     let outcome = SceneOutcome { requested, confirmed, rejected, unresolved: count("unresolved"), no_answer, not_sent };
     print(out, &activated_line(&name, scene_devices(chosen), outcome))
+}
+
+/// The first device a routine changes that the hub no longer has, by its path, or `None`
+/// when every one is there.
+async fn missing_target(hub: &Hub, routine: &Value) -> Result<Option<String>, Problem> {
+    let targets: Vec<&str> = routine
+        .get("emit_actions")
+        .and_then(Value::as_array)
+        .map(|actions| {
+            actions
+                .iter()
+                .filter_map(|action| action.get("target_path").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?.paths;
+    Ok(targets
+        .into_iter()
+        .find(|target| !paths.iter().any(|known| known.primary_path.as_str() == *target))
+        .map(str::to_owned))
 }
 
 /// The devices a scene sets: its entries counted by device. A device can be kept under more
@@ -1155,15 +1185,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     let room = match &args.room {
         Some(room) => {
             let rooms = hub.client.list_rooms().await.map_err(|e| hub.problem(&e))?.rooms;
-            match find::find_room(&rooms, room) {
-                Found::One(r) => Some(r.name.clone()),
-                _ => {
-                    return Err(Problem::not_found(
-                        "unknown_room",
-                        format!("No room is called \"{room}\". Run `totem rooms` to see them all."),
-                    ))
-                }
-            }
+            Some(crate::rooms::pick_room(&rooms, room)?.name.clone())
         }
         None => None,
     };
@@ -1492,6 +1514,20 @@ mod tests {
         assert_eq!(two.exit, Exit::Usage);
         let none = pick_named(&flows, "garage", "routine").unwrap_err();
         assert_eq!(none.exit, Exit::NotFound);
+    }
+
+    #[test]
+    fn an_empty_name_finds_no_routine_or_scene() {
+        // Even when the only routine or scene has no name, or a name made of separators.
+        let only = vec![json!({"id": "", "name": ""})];
+        let dashes = vec![json!({"id": "scene-1", "name": "--"})];
+        for query in ["", "  ", "-", "\u{200b}"] {
+            for items in [&only, &dashes] {
+                let refused = pick_named(items, query, "routine").unwrap_err();
+                assert_eq!(refused.exit, Exit::Usage, "{query:?}");
+                assert_eq!(refused.code, "empty_name", "{query:?}");
+            }
+        }
     }
 
     #[test]

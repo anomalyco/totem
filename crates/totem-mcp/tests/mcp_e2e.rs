@@ -684,11 +684,9 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
         is_err,
         "sticky session taint MUST block subsequent call without caused_by: {opt_out_body}"
     );
+    // The hub refuses it with 403 and a plain sentence; its internal reason stays in the hub.
     assert_eq!(opt_out_body["status"], "denied");
-    assert!(opt_out_body["reason"]["detail"]
-        .as_str()
-        .unwrap_or("")
-        .contains("tainted LLM provenance"));
+    assert!(opt_out_body["message"].as_str().unwrap_or("").contains("was refused"), "{opt_out_body}");
 
     // Step 3: Model tries passing a clean event's `caused_by` to launder taint -> STILL BLOCKED!
     let launder_resp = mcp

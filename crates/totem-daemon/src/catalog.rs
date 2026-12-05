@@ -1157,6 +1157,9 @@ pub struct Validated {
     /// Saved secrets that no longer apply to their item's settings ([`FieldSpec::only_when`]),
     /// keyed like a secret: they are dropped, never used with the new settings.
     pub dropped_secrets: BTreeSet<String>,
+    /// The names people typed for a group's items, keyed `<group>.<id>`: each item's `name`
+    /// in `values` is its id ([`slug`]), never shown; this is the name that is.
+    pub names: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for Validated {
@@ -1166,6 +1169,7 @@ impl std::fmt::Debug for Validated {
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
             .field("secret_inputs", &self.secret_inputs.keys().collect::<Vec<_>>())
             .field("dropped_secrets", &self.dropped_secrets)
+            .field("names", &self.names)
             .finish()
     }
 }
@@ -1216,24 +1220,19 @@ const MAX_TEXT_CHARS: usize = 256;
 const MAX_SECRET_BYTES: usize = 4096;
 /// Longest accepted address.
 const MAX_HOST_CHARS: usize = 253;
-/// Longest device name, after it became a slug.
-const MAX_SLUG_CHARS: usize = 40;
-
-/// Turns a device name into the lowercase word the hub names it by: `Kitchen relay` becomes
-/// `kitchen-relay`. `None` when nothing usable is left.
+/// Turns a device name a person typed into the id the hub names the device by: `Kitchen
+/// relay` becomes `kitchen-relay`, `客厅` a word with a code that keeps it unique (see
+/// [`totem_routines::rooms::name_id`]). `None` when the name is not usable (empty, invisible,
+/// too long, on more than one line).
 pub fn slug(name: &str) -> Option<String> {
-    let mut out = String::new();
-    for c in name.trim().chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.ends_with('-') && !out.is_empty() {
-            out.push('-');
-        }
-    }
-    let out: String = out.trim_end_matches('-').chars().take(MAX_SLUG_CHARS).collect();
-    let out = out.trim_end_matches('-').to_string();
-    (!out.is_empty()).then_some(out)
+    totem_routines::rooms::check_name(name)
+        .ok()
+        .map(|name| totem_routines::rooms::name_id(&name))
 }
+
+/// The message for two items whose typed names make the same id.
+const CLOSE_NAME_MESSAGE: &str =
+    "Give each device a name that differs by more than spaces and punctuation.";
 
 /// One device renamed in a change: in list `group`, the item saved as `from` is sent as `to`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1262,16 +1261,15 @@ pub fn renamed_items(spec: &Spec, saved: &BTreeMap<String, Value>, submitted: &F
         if !group.items.iter().any(|item| item.key == "name") {
             continue;
         }
-        let names = |items: Option<&Value>, typed: bool| -> Vec<Option<String>> {
+        // Saved names are ids or typed names (a switch in the hub keeps its typed name), and
+        // sent ones are typed: both are compared as the ids they make.
+        let names = |items: Option<&Value>| -> Vec<Option<String>> {
             items
                 .and_then(Value::as_array)
                 .map(|items| {
                     items
                         .iter()
-                        .map(|item| {
-                            let raw = item.get("name").and_then(Value::as_str)?;
-                            if typed { slug(raw) } else { Some(raw.to_string()) }
-                        })
+                        .map(|item| slug(item.get("name").and_then(Value::as_str)?))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -1279,8 +1277,8 @@ pub fn renamed_items(spec: &Spec, saved: &BTreeMap<String, Value>, submitted: &F
         let Some(sent) = submitted.get(group.key) else {
             continue;
         };
-        let before = names(saved.get(group.key), false);
-        let after = names(Some(sent), true);
+        let before = names(saved.get(group.key));
+        let after = names(Some(sent));
         for (old, new) in before.iter().zip(after.iter()) {
             let (Some(old), Some(new)) = (old, new) else {
                 continue;
@@ -1420,12 +1418,16 @@ fn check_group(
         }
         let name = if named {
             let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
-            let Some(name) = slug(raw_name) else {
-                return Err(FieldError::invalid("name", "Enter a name, like Kitchen.").at(group.key, index));
-            };
+            let typed = totem_routines::rooms::check_name(raw_name)
+                .map_err(|problem| FieldError::invalid("name", problem.message("device")).at(group.key, index))?;
+            let name = totem_routines::rooms::name_id(&typed);
+            let key = format!("{}.{name}", group.key);
             if !names.insert(name.clone()) {
-                return Err(FieldError::invalid("name", DUPLICATE_NAME_MESSAGE).at(group.key, index));
+                let same = out.names.get(&key).is_some_and(|earlier| earlier.to_lowercase() == typed.to_lowercase());
+                let message = if same { DUPLICATE_NAME_MESSAGE } else { CLOSE_NAME_MESSAGE };
+                return Err(FieldError::invalid("name", message).at(group.key, index));
             }
+            out.names.insert(key, typed);
             Some(name)
         } else {
             None
@@ -2070,7 +2072,13 @@ pub fn build_section(
                 .map(|name| {
                     let mut entry = toml::Table::new();
                     entry.insert("path".into(), toml::Value::String(format!("{HELPERS_PREFIX}/{name}")));
-                    entry.insert("name".into(), toml::Value::String(helper_switch_name(name)));
+                    // The switch is shown by the name the person typed, exactly.
+                    let shown = values
+                        .names
+                        .get(&format!("switches.{name}"))
+                        .cloned()
+                        .unwrap_or_else(|| helper_switch_name(name));
+                    entry.insert("name".into(), toml::Value::String(shown));
                     toml::Value::Table(entry)
                 })
                 .collect();
@@ -2590,7 +2598,12 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             let section = config.helpers.as_ref()?;
             let under = format!("{}/", section.owned_prefix.trim_end_matches('/'));
             for switch in &section.input_booleans {
-                let name = switch.path.strip_prefix(&under).unwrap_or(&switch.path);
+                let id = switch.path.strip_prefix(&under).unwrap_or(&switch.path);
+                // The name as typed, when it still makes this switch's id; otherwise the id,
+                // so the settings always pass the form again as the same switch.
+                let name = Some(switch.name.trim())
+                    .filter(|name| slug(name).as_deref() == Some(id))
+                    .unwrap_or(id);
                 items.push(serde_json::json!({"name": name}));
             }
             put(values, "switches", Value::Array(std::mem::take(&mut items)));
@@ -3030,6 +3043,41 @@ mod tests {
         }
     }
 
+    /// A name a person types is the device's name exactly, in any language; its id is a plain
+    /// word that stays unique. A name too long is refused with the rule, never cut, and one
+    /// that cannot be seen is refused.
+    #[test]
+    fn a_typed_device_name_is_kept_exactly_and_its_id_stays_unique() {
+        let typed = ["Bob's lamp", "Café", "غرفة النوم", "客厅", "💡 Desk"];
+        let switches: Vec<Value> = typed.iter().map(|name| json!({"name": name})).collect();
+        let checked = check("helpers", json!({"switches": switches})).unwrap();
+        let section = build_section("helpers", &checked, &BTreeMap::new(), true, &ctx(false)).unwrap();
+        let file = render_managed_file("helpers", section);
+        let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/catalog-test", false)))
+            .unwrap_or_else(|err| panic!("{err}\n{file}"));
+        let helpers = config.helpers.as_ref().expect("a helpers section");
+        let names: Vec<&str> = helpers.input_booleans.iter().map(|switch| switch.name.as_str()).collect();
+        assert_eq!(names, typed);
+        let paths: BTreeSet<&str> = helpers.input_booleans.iter().map(|switch| switch.path.as_str()).collect();
+        assert_eq!(paths.len(), typed.len(), "{paths:?}");
+        assert!(paths.contains("/helpers/bob-s-lamp") && paths.contains("/helpers/cafe"), "{paths:?}");
+        // The settings show the names as typed, and pass the form again unchanged.
+        let saved = values_from_config("helpers", &config).unwrap();
+        let shown: Vec<&str> = saved.values["switches"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+        assert_eq!(shown, typed);
+        let again = check_with("helpers", json!({}), &saved.values, &BTreeSet::new()).unwrap();
+        assert_eq!(again.values, checked.values);
+
+        let long = check("helpers", json!({"switches": [{"name": "x".repeat(41)}]})).unwrap_err();
+        assert_eq!((long.field.as_str(), long.message.as_str()), ("switches.0.name", "Use a device name of 40 characters or fewer."));
+        let unseen = check("wled", json!({"devices": [{"name": "\u{200b}", "host": "192.168.1.91"}]})).unwrap_err();
+        assert_eq!((unseen.field.as_str(), unseen.message.as_str()), ("devices.0.name", "Give the device a name."));
+        let close = check("helpers", json!({"switches": [{"name": "Bob's lamp"}, {"name": "Bob s lamp"}]})).unwrap_err();
+        assert_eq!(close.field, "switches.1.name");
+        // Any integration takes a name in any language.
+        assert!(check("wled", json!({"devices": [{"name": "客厅", "host": "192.168.1.91"}]})).is_ok());
+    }
+
     #[test]
     fn helpers_add_named_switches_that_live_in_the_hub() {
         let entry = spec("helpers").expect("helpers is in the catalog");
@@ -3090,7 +3138,7 @@ mod tests {
 
         let dup = check("wled", json!({"devices": [{"name": "Desk", "host": "192.168.1.91"}, {"name": "desk!", "host": "192.168.1.92"}]}));
         let err = dup.unwrap_err();
-        assert_eq!((err.field.as_str(), err.message.as_str()), ("devices.1.name", DUPLICATE_NAME_MESSAGE));
+        assert_eq!((err.field.as_str(), err.message.as_str()), ("devices.1.name", CLOSE_NAME_MESSAGE));
         let outside = check("wled", json!({"devices": [{"name": "Desk", "host": "8.8.8.8"}]})).unwrap_err();
         assert_eq!((outside.code, outside.field.as_str()), ("host_not_local", "devices.0.host"));
         let unknown = check("wled", json!({"devices": [{"name": "Desk", "host": "192.168.1.91", "owned_prefix": "/x"}]})).unwrap_err();
@@ -3103,7 +3151,9 @@ mod tests {
         let missing_key = check("meross", json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage"}]})).unwrap_err();
         assert_eq!(missing_key.field, "devices.0.key");
         assert_eq!(slug("  Kitchen  relay #2 "), Some("kitchen-relay-2".to_string()));
-        assert_eq!(slug("!!!"), None);
+        assert!(slug("!!!").is_some_and(|id| id.starts_with("device-")));
+        assert_eq!(slug("\u{200b}"), None);
+        assert_eq!(slug(&"x".repeat(41)), None);
     }
 
     /// A home has several cameras. Each added camera runs under its own name, at its own
