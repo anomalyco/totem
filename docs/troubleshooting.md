@@ -85,7 +85,8 @@ curl -s http://127.0.0.1:8787/v1/health
 ```
 
 `ok` means every integration is working. `degraded` means at least one is retrying; the hub
-itself works. This address needs no access token.
+itself works. This address needs no access token; one that is sent must be valid, or the answer
+is `401`.
 
 ## Common problems
 
