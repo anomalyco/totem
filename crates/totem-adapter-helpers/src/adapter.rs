@@ -21,8 +21,10 @@ use crate::{
 
 /// Builds the Helpers adapter for `config`.
 ///
-/// The configuration is validated first, so an invalid helper, a path outside `owned_prefix`,
-/// a duplicate path or a dependency cycle fails here rather than half-way through startup.
+/// A group that cannot work (one that contains itself, or a member it cannot read) is left out
+/// and logged by name, so one bad group never stops every other helper. The rest of the
+/// configuration is then validated, so an invalid helper, a path outside `owned_prefix`, a
+/// duplicate path or a dependency cycle fails here rather than half-way through startup.
 ///
 /// Three cross-cutting steps happen before anything is installed:
 ///
@@ -47,6 +49,16 @@ use crate::{
 ///
 /// Returns [`SdkError`] when the configuration is invalid or the adapter cannot be built.
 pub fn build_adapter(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
+    // One bad group never stops every other helper: it is left out and named, and the rest
+    // run. `totemd check` refuses such a group before the hub starts.
+    let (config, left_out) = config.without_broken_groups();
+    for (group, why) in &left_out {
+        tracing::warn!(
+            group = %group,
+            reason = %why,
+            "A group in the hub was left out because it cannot work; every other helper still runs"
+        );
+    }
     config.validate().map_err(SdkError::from)?;
 
     let expanded_groups = groups::expand_nested_groups(&config.groups).map_err(SdkError::from)?;
