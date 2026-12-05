@@ -608,7 +608,7 @@ const TUYA_ITEMS: &[FieldSpec] = &[
     secret(
         "local_key",
         "Local key",
-        "From the Tuya developer site for your account. Saved in the hub's vault.",
+        "16 characters, from the Tuya developer site for your account. Saved in the hub's vault.",
     )
     .required(),
     select(
@@ -1536,8 +1536,17 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
             "Enter the 8-digit setup code, like 482-91-375.",
         ));
     }
+    // Checked now, with the rule the Tuya integration reads it by, so a key it cannot use is
+    // never saved.
+    if field.key == "local_key" && totem_adapter_tuya::session::parse_local_key(text).is_none() {
+        return Err(FieldError::invalid(field.key, TUYA_LOCAL_KEY_MESSAGE));
+    }
     Ok(Zeroizing::new(text.to_string()))
 }
+
+/// Shown for a Tuya local key the integration could not use.
+const TUYA_LOCAL_KEY_MESSAGE: &str =
+    "Enter the 16-character local key, exactly as the Tuya developer site shows it.";
 
 /// `XXX-XX-XXX` (strength is checked again by the guided setup).
 fn is_setup_code_shape(code: &str) -> bool {
@@ -2729,7 +2738,7 @@ mod tests {
             "sonos" => json!({"devices": [{"host": "192.168.1.90", "speaker_id": "RINCON_000E58000001"}]}),
             "meross" => json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage", "key": "k"}]}),
             "sonoff" => json!({"devices": [{"name": "Basement", "host": "192.168.1.101", "device_id": "1000abcdef", "key": "k"}]}),
-            "tuya" => json!({"devices": [{"name": "Fan", "host": "192.168.1.95", "device_id": "bf0123456789abcdef", "local_key": "k", "version": "3.3"}]}),
+            "tuya" => json!({"devices": [{"name": "Fan", "host": "192.168.1.95", "device_id": "bf0123456789abcdef", "local_key": "0123456789abcdef", "version": "3.3"}]}),
             "bambu" => json!({"devices": [{"name": "X1", "host": "192.168.1.96", "serial": "01S00A000000001", "access_code": "12345678"}]}),
             "camera" => json!({"devices": [
                 {"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "pw"},
@@ -3213,6 +3222,23 @@ mod tests {
         assert_eq!(half.unwrap_err().field, "devices.0.username");
         // A charger with no password needs neither.
         assert!(check("ev", sample("ev")).unwrap().secrets.is_empty());
+    }
+
+    #[test]
+    fn a_tuya_local_key_is_taken_as_the_device_shows_it_and_checked_when_it_is_added() {
+        let device = |key: &str| {
+            json!({"devices": [{"name": "Hall plug", "host": "192.168.1.95", "device_id": "bf1234567890abc", "local_key": key, "version": "3.4"}]})
+        };
+        for key in ["0123456789abcdef", "a#b'c<d|e{f}g~h1", "0123456789abcdef0123456789abcdef"] {
+            let checked = check("tuya", device(key)).unwrap_or_else(|err| panic!("{key}: {err:?}"));
+            let sealed = secret_value(&spec("tuya").unwrap(), "devices.hall-plug.local_key", &checked).unwrap();
+            assert!(totem_adapter_tuya::session::parse_local_key(&sealed).is_some(), "{key}");
+        }
+        for bad in ["k", "0123456789abcde", "0123456789abcdef0"] {
+            let err = check("tuya", device(bad)).unwrap_err();
+            assert_eq!(err.field, "devices.0.local_key", "{bad}");
+            assert_eq!(err.message, "Enter the 16-character local key, exactly as the Tuya developer site shows it.");
+        }
     }
 
     #[test]

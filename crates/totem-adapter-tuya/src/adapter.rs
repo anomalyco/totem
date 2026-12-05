@@ -1196,24 +1196,26 @@ fn resolve_local_key(
         .map_err(|err| SdkError::handler("invalid_config", err.to_string()))?;
     let entry = vault
         .get(&principal, name)
-        .map_err(|err| SdkError::handler("credentials_unavailable", err.to_string()))?
-        .ok_or_else(|| {
-            SdkError::handler(
-                "credentials_unavailable",
-                "the declared secret handle holds no sealed local key",
-            )
-        })?;
+        .map_err(|err| {
+            tracing::debug!(error = %err, "the Tuya local key could not be read");
+            SdkError::for_people(LOCAL_KEY_UNREADABLE)
+        })?
+        .ok_or_else(|| SdkError::for_people(LOCAL_KEY_MISSING))?;
     let raw = entry
         .value
         .as_str()
-        .map_err(|err| SdkError::handler("credentials_unavailable", err.to_string()))?;
-    session::parse_local_key(raw).ok_or_else(|| {
-        SdkError::handler(
-            "credentials_unavailable",
-            "the sealed value is not a 16-byte local key in hexadecimal",
-        )
-    })
+        .map_err(|_| SdkError::for_people(LOCAL_KEY_WRONG))?;
+    session::parse_local_key(raw).ok_or_else(|| SdkError::for_people(LOCAL_KEY_WRONG))
 }
+
+/// Shown when the saved local key is not one a device can use.
+const LOCAL_KEY_WRONG: &str = "The saved local key is not one the device can use. Enter the 16-character local key from the Tuya developer site again in the integration's settings";
+
+/// Shown when no local key is saved for the device.
+const LOCAL_KEY_MISSING: &str = "The device's local key is missing from the hub's vault. Enter the 16-character local key again in the integration's settings";
+
+/// Shown when the hub could not read the saved local key.
+const LOCAL_KEY_UNREADABLE: &str = "The hub could not read the device's saved local key. Enter the 16-character local key again in the integration's settings";
 
 /// Listens for Tuya announcements on one UDP port and collects the replies.
 ///
@@ -1299,6 +1301,38 @@ mod tests {
             map(),
         )
         .expect("a valid configuration")
+    }
+
+    /// The reason a person reads when the saved local key cannot be used.
+    fn key_failure(sealed: Option<&str>) -> String {
+        let config = config();
+        let vault = Arc::new(VaultStore::in_memory());
+        if let Some(sealed) = sealed {
+            vault
+                .put(totem_adapter_vault::SecretEntry::new(
+                    PrincipalId::new(format!("/adapters/{}", config.name)).unwrap(),
+                    "tuya-local-key",
+                    Vec::new(),
+                    totem_adapter_vault::SecretKind::StaticToken,
+                    totem_adapter_vault::SecretValue::from_utf8(sealed),
+                    None,
+                ))
+                .unwrap();
+        }
+        resolve_local_key(&config, &vault).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_local_key_the_device_cannot_use_is_explained_in_plain_words() {
+        let wrong = key_failure(Some("not-a-key"));
+        let missing = key_failure(None);
+        for (reason, says) in [(&wrong, "Enter the 16-character local key"), (&missing, "is missing")] {
+            assert!(reason.contains(says), "{reason}");
+            for jargon in ["sealed", "handler", "credentials_unavailable", "hexadecimal", "16-byte", "handle"] {
+                assert!(!reason.to_ascii_lowercase().contains(jargon), "{reason}");
+            }
+        }
+        assert!(!wrong.contains("not-a-key"), "the saved value is never shown");
     }
 
     #[test]
