@@ -104,6 +104,9 @@ fn quoted_list(labels: &[String]) -> String {
 /// Resolves the device a person named, or explains which ones they might mean.
 fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
     let query = words.join(" ");
+    if find::normalize(&query).is_empty() {
+        return Err(crate::rooms::empty_name("device", "Kitchen/Lamp"));
+    }
     match find::find_device(devices, &query) {
         Found::One(device) => Ok(device),
         Found::Many(list) => {
@@ -684,6 +687,9 @@ pub(crate) fn display_name(item: &Value) -> String {
 /// app adds to tell two routines apart), or the problem that says why there isn't one.
 pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Result<&'a Value, Problem> {
     let wanted = find::normalize(query);
+    if wanted.is_empty() {
+        return Err(Problem::usage("empty_name", format!("Give the {what}'s name.")));
+    }
     let without_number = |name: &str| {
         let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end();
         find::normalize(if trimmed.is_empty() { name } else { trimmed })
@@ -914,36 +920,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
         return print(out, &text::table(&["Scene", "Devices"], &rows));
     };
 
-    let query = scene.join(" ");
-    let wanted = find::normalize(&query);
-    let matches: Vec<&Value> = scenes
-        .iter()
-        .filter(|s| {
-            find::normalize(&display_name(s)) == wanted
-                || s.get("id").and_then(Value::as_str).is_some_and(|id| find::normalize(id) == wanted)
-        })
-        .collect();
-    let chosen = match matches.as_slice() {
-        [one] => *one,
-        [] => {
-            let names: Vec<String> = scenes.iter().map(display_name).collect();
-            let hint = if names.is_empty() {
-                " This hub has no scenes yet.".to_owned()
-            } else {
-                format!(" The scenes are: {}.", names.join(", "))
-            };
-            return Err(Problem::not_found(
-                "unknown_scene",
-                format!("No scene is called \"{query}\".{hint}"),
-            ));
-        }
-        _ => {
-            return Err(Problem::usage(
-                "ambiguous_scene",
-                format!("More than one scene is called \"{query}\". Rename one in the app."),
-            ))
-        }
-    };
+    let chosen = pick_named(&scenes, &scene.join(" "), "scene")?;
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let name = display_name(chosen);
     let result = manage(hub, SCENE_ACTIVATE, json!({ "id": id }), "Scenes").await?;
@@ -1155,15 +1132,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     let room = match &args.room {
         Some(room) => {
             let rooms = hub.client.list_rooms().await.map_err(|e| hub.problem(&e))?.rooms;
-            match find::find_room(&rooms, room) {
-                Found::One(r) => Some(r.name.clone()),
-                _ => {
-                    return Err(Problem::not_found(
-                        "unknown_room",
-                        format!("No room is called \"{room}\". Run `totem rooms` to see them all."),
-                    ))
-                }
-            }
+            Some(crate::rooms::pick_room(&rooms, room)?.name.clone())
         }
         None => None,
     };
@@ -1492,6 +1461,20 @@ mod tests {
         assert_eq!(two.exit, Exit::Usage);
         let none = pick_named(&flows, "garage", "routine").unwrap_err();
         assert_eq!(none.exit, Exit::NotFound);
+    }
+
+    #[test]
+    fn an_empty_name_finds_no_routine_or_scene() {
+        // Even when the only routine or scene has no name, or a name made of separators.
+        let only = vec![json!({"id": "", "name": ""})];
+        let dashes = vec![json!({"id": "scene-1", "name": "--"})];
+        for query in ["", "  ", "-", "\u{200b}"] {
+            for items in [&only, &dashes] {
+                let refused = pick_named(items, query, "routine").unwrap_err();
+                assert_eq!(refused.exit, Exit::Usage, "{query:?}");
+                assert_eq!(refused.code, "empty_name", "{query:?}");
+            }
+        }
     }
 
     #[test]

@@ -41,8 +41,17 @@ async fn devices_of(hub: &Hub) -> Result<Vec<Device>, Problem> {
         .map_err(|e| hub.problem(&e))
 }
 
-/// The room `query` names, or a problem that lists the rooms it could be.
+/// The problem for a room or device named by nothing at all (`""`, spaces, `/`).
+pub fn empty_name(what: &str, example: &str) -> Problem {
+    Problem::usage("empty_name", format!("Give the {what}'s name, like {example}."))
+}
+
+/// The room `query` names, or a problem that lists the rooms it could be. An empty name names
+/// no room, even in a home with only one.
 pub fn pick_room<'a>(rooms: &'a [Room], query: &str) -> Result<&'a Room, Problem> {
+    if find::normalize(query).is_empty() {
+        return Err(empty_name("room", "Kitchen"));
+    }
     match find::find_room(rooms, query) {
         Found::One(room) => Ok(room),
         Found::Many(list) => {
@@ -67,6 +76,9 @@ pub fn pick_room<'a>(rooms: &'a [Room], query: &str) -> Result<&'a Room, Problem
 
 fn pick_device<'a>(devices: &'a [Device], words: &[String]) -> Result<&'a Device, Problem> {
     let query = words.join(" ");
+    if find::normalize(&query).is_empty() {
+        return Err(empty_name("device", "Kitchen/Lamp"));
+    }
     match find::find_device(devices, &query) {
         Found::One(device) => Ok(device),
         Found::Many(list) => {

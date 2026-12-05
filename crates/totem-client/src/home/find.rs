@@ -10,9 +10,34 @@
 
 use totem_protocol::{Device, Room};
 
+/// Whether `c` takes no space on screen (a zero-width space or joiner, a direction mark, a
+/// soft hyphen): such characters never tell two names apart.
+pub fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+    )
+}
+
 /// Lowercases and collapses separators so `Living-Room/ceiling_lamp` reads as words.
+/// Characters that take no space on screen are dropped, so a name made only of them is empty.
 pub fn normalize(raw: &str) -> String {
     raw.chars()
+        .filter(|c| !is_invisible(*c))
         .map(|c| match c {
             '/' | '-' | '_' | '.' | ',' => ' ',
             c => c,
@@ -105,7 +130,8 @@ fn suggestions<'a, T>(items: &'a [T], query: &str, names: impl Fn(&T) -> Vec<Str
 /// Finds the device `query` names.
 ///
 /// In order: the exact id or technical path; the exact room and name; the exact name; then
-/// every device whose name (or room and name) starts with the query's words.
+/// every device whose name (or room and name) starts with the query's words. A query with no
+/// letters (empty, spaces, separators) names no device.
 pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> {
     let trimmed = query.trim();
     if let Some(device) = devices
@@ -148,8 +174,13 @@ pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> 
 }
 
 /// Finds the room `query` names, by name or id, case-insensitively.
+///
+/// A query with no letters (empty, spaces, separators) names no room.
 pub fn find_room<'a>(rooms: &'a [Room], query: &str) -> Found<'a, Room> {
     let q = normalize(query);
+    if q.is_empty() {
+        return Found::None(Vec::new());
+    }
     let exact: Vec<&Room> = rooms
         .iter()
         .filter(|r| normalize(&r.name) == q || normalize(&r.id) == q)
@@ -283,6 +314,22 @@ pub(crate) mod tests {
         assert!(matches!(find_room(&rooms, "living-room"), Found::One(_)));
         assert!(matches!(find_room(&rooms, "kit"), Found::One(r) if r.name == "Kitchen"));
         assert!(matches!(find_room(&rooms, "kitchn"), Found::None(list) if list.len() == 1));
+    }
+
+    #[test]
+    fn an_empty_name_never_matches_anything() {
+        let rooms = vec![Room { id: "kitchen".into(), name: "Kitchen".into(), device_count: 0 }];
+        let devices = vec![device("", "Lamp", DeviceKind::Light)];
+        for query in ["", "   ", "/", " - ", "\u{200b}", "\t"] {
+            assert!(
+                matches!(find_room(&rooms, query), Found::None(ref close) if close.is_empty()),
+                "{query:?} names no room"
+            );
+            assert!(
+                matches!(find_device(&devices, query), Found::None(ref close) if close.is_empty()),
+                "{query:?} names no device"
+            );
+        }
     }
 
     #[test]
