@@ -37,6 +37,7 @@ use totem_adapter_ble::{BleAdapter, BleAdapterConfig, BleAdvertisementSource, Ra
 use totem_adapter_calendar::{build_calendar_adapter, CalendarConfig};
 use totem_adapter_camera::{
     CameraAdapter, CameraAdapterConfig, CameraBackend, OnvifBackend, OnvifConfig,
+    UnavailableCameraBackend,
 };
 use totem_adapter_cast::{build_cast_adapter, CastConfig, CastDeviceEndpoint};
 use totem_adapter_clock::{build_clock_adapter, ClockConfig, ClockDriver, TickSchedule};
@@ -4231,11 +4232,15 @@ fn start_camera_adapters(
                 .map_err(|err| adapter_failed("camera", err))?;
         }
 
-        let onvif = camera_onvif_config(camera, vault)?;
-        let backend: Arc<dyn CameraBackend> = Arc::new(
-            OnvifBackend::from_adapter_config(&config, onvif)
-                .map_err(|err| adapter_failed("camera", err))?,
-        );
+        let backend: Arc<dyn CameraBackend> = match camera_onvif_config(camera, vault)? {
+            Ok(onvif) => Arc::new(
+                OnvifBackend::from_adapter_config(&config, onvif)
+                    .map_err(|err| adapter_failed("camera", err))?,
+            ),
+            // A sign-in that cannot be read fails this camera alone: it starts, reads as not
+            // working with the reason, and dials nothing, while the other cameras carry on.
+            Err(reason) => Arc::new(UnavailableCameraBackend::new("onvif", reason)),
+        };
         let app = CameraAdapter::new(config, backend)
             .map_err(|err| adapter_failed("camera", err))?
             .build()
@@ -4250,10 +4255,13 @@ fn start_camera_adapters(
 /// Added from the app, the password is a vault handle naming the camera's own place in the
 /// vault (`secret://adapters/camera-<name>/...`); written by hand it is `${VAR}`, or a flat
 /// `secret://<name>` sealed under the camera's own Adapter.
+///
+/// The inner `Err` is a camera whose saved password cannot be read, with the reason in plain
+/// words: that camera fails on its own instead of stopping every camera.
 fn camera_onvif_config(
     camera: &crate::config::CameraDevice,
     vault: Option<&Arc<VaultStore>>,
-) -> Result<OnvifConfig, DaemonError> {
+) -> Result<Result<OnvifConfig, String>, DaemonError> {
     let device_url = parse_url(
         &camera.device_service_url,
         "camera",
@@ -4268,7 +4276,21 @@ fn camera_onvif_config(
             .filter(|value| !value.trim().is_empty()),
     ) {
         let owner = format!("/adapters/{}", camera.adapter_name());
-        let password = resolve_config_secret(vault, "camera.password", &owner, password)?;
+        let password = match resolve_config_secret(vault, "camera.password", &owner, password) {
+            Ok(password) => password,
+            Err(err) => {
+                tracing::warn!(
+                    camera = %camera.adapter_name(),
+                    error = %err,
+                    "a camera's saved password could not be read; only that camera is affected"
+                );
+                return Ok(Err(
+                    "the hub could not read this camera's saved password; enter it again in the \
+                     camera's settings"
+                        .to_string(),
+                ));
+            }
+        };
         onvif = onvif
             .with_credentials(username, &password)
             .map_err(|err| adapter_failed("camera", err))?;
@@ -4283,7 +4305,7 @@ fn camera_onvif_config(
             .with_stream_bridge(parse_url(bridge, "camera", "camera.stream_bridge_url")?)
             .map_err(|err| adapter_failed("camera", err))?;
     }
-    Ok(onvif.with_rtsp_probe(camera.rtsp_probe))
+    Ok(Ok(onvif.with_rtsp_probe(camera.rtsp_probe)))
 }
 
 async fn start_voice_adapters(
@@ -6711,7 +6733,9 @@ mod tests {
         let signed: Vec<(String, Option<String>, Option<String>)> = cameras
             .iter()
             .map(|camera| {
-                let onvif = camera_onvif_config(camera, Some(&vault)).expect("each camera resolves its own sign-in");
+                let onvif = camera_onvif_config(camera, Some(&vault))
+                    .expect("valid")
+                    .expect("each camera resolves its own sign-in");
                 (
                     onvif.device_service_url.authority().to_string(),
                     onvif.username.clone(),
@@ -6754,7 +6778,7 @@ mod tests {
             secret_handle: Some("secret://camera-credential".to_string()),
             ..crate::config::CameraDevice::default()
         };
-        let onvif = camera_onvif_config(&camera, Some(&vault)).expect("resolves");
+        let onvif = camera_onvif_config(&camera, Some(&vault)).expect("valid").expect("resolves");
         assert_eq!(onvif.password.as_deref(), Some("door-password"));
     }
 
