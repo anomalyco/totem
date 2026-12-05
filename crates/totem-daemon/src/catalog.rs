@@ -55,8 +55,12 @@ pub const CONFIG_FILE_MESSAGE: &str =
 pub const MANAGED_BY_CONFIG_FILE_MESSAGE: &str =
     "Set up in the hub's totem.toml file. Change it there, then restart the hub.";
 
-/// Default Apple Home bridge address when it is added from the app.
+/// Default Apple Home bridge address when it is added from the app: every network connection
+/// of the hub's computer (Apple Home devices must reach it), on the usual HomeKit port.
 pub const APPLE_HOME_BIND_ADDR: &str = "0.0.0.0:51826";
+
+/// Default Apple Home bridge port.
+pub const APPLE_HOME_PORT: u16 = 51826;
 
 /// Message when two devices in one form share a name.
 pub const DUPLICATE_NAME_MESSAGE: &str = "Give each device its own name.";
@@ -913,6 +917,21 @@ const LUTRON_STEPS: &[StepSpec] = &[StepSpec {
     physical: true,
 }];
 
+/// Where the Apple Home bridge listens. Both have defaults, so adding it asks nothing.
+const APPLE_HOME_FIELDS: &[FieldSpec] = &[
+    port(
+        APPLE_HOME_PORT as f64,
+        "The network port the bridge listens on, usually 51826. Choose another, like 51827, when another program or a second hub on this computer already uses it.",
+    ),
+    FieldSpec::base(
+        "listen_address",
+        "Listen on",
+        FieldKind::Host,
+        "Leave empty to listen on every network connection of this computer, so your iPhone can reach it. To use only one, enter this computer's address on your home network, like 192.168.1.20.",
+    )
+    .ip_only(),
+];
+
 const APPLE_HOME_STEPS: &[StepSpec] = &[StepSpec {
     id: "scan_code",
     title: "Add the hub in the Home app",
@@ -1026,7 +1045,7 @@ pub fn spec(id: &str) -> Option<Spec> {
         ),
         "hue" => (Engine::HueLink, HUE_FIELDS, HUE_STEPS),
         "lutron" => (Engine::LutronLink, LUTRON_FIELDS, LUTRON_STEPS),
-        "homekit" => (Engine::AppleHome, &[], APPLE_HOME_STEPS),
+        "homekit" => (Engine::AppleHome, APPLE_HOME_FIELDS, APPLE_HOME_STEPS),
         _ => (Engine::ConfigFile, &[], &[]),
     };
     spec.engine = engine;
@@ -2052,7 +2071,12 @@ pub fn build_section(
             );
         }
         "homekit" => {
-            put_str(&mut table, "bind_addr", APPLE_HOME_BIND_ADDR.into());
+            let ip = match values.str("listen_address").filter(|address| !address.is_empty()) {
+                Some(address) => address.parse::<IpAddr>().ok()?,
+                None => IpAddr::from([0, 0, 0, 0]),
+            };
+            let bind = std::net::SocketAddr::new(ip, port.unwrap_or(APPLE_HOME_PORT));
+            put_str(&mut table, "bind_addr", bind.to_string());
         }
         "unifi" => {
             put_str(&mut table, "name", "unifi".into());
@@ -2572,7 +2596,14 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             secrets.push(("setup_code".into(), section.setup_code.clone()));
             all.iter().any(|section| section.enabled)
         }
-        "homekit" => config.homekit.as_ref()?.enabled,
+        "homekit" => {
+            let section = config.homekit.as_ref()?;
+            put(values, "port", Value::from(section.bind_addr.port()));
+            if !section.bind_addr.ip().is_unspecified() {
+                put(values, "listen_address", Value::from(section.bind_addr.ip().to_string()));
+            }
+            section.enabled
+        }
         "unifi" => {
             let section = config.unifi.as_ref()?;
             put(values, "host", Value::from(section.console_host.clone()));
@@ -2989,6 +3020,42 @@ mod tests {
         assert!(!spec("alarm").unwrap().needs_cloud_sign_in());
         assert_eq!(spec("lutron").unwrap().add_method(), AddMethod::Pairing);
         assert_eq!(spec("hue").unwrap().add_method(), AddMethod::Pairing);
+    }
+
+    /// Apple Home listens where its form says: every network connection on 51826 by default,
+    /// or the port and the address chosen, and both read back for the settings screen.
+    #[test]
+    fn apple_home_listens_on_the_port_and_address_in_its_form() {
+        let section_for = |values: Value| {
+            let checked = check("homekit", values).expect("valid");
+            let section = build_section("homekit", &checked, &BTreeMap::new(), true, &ctx(false)).expect("section");
+            section.get("bind_addr").and_then(toml::Value::as_str).map(str::to_owned)
+        };
+        assert_eq!(section_for(json!({})).as_deref(), Some(APPLE_HOME_BIND_ADDR));
+        assert_eq!(section_for(json!({ "port": 51900 })).as_deref(), Some("0.0.0.0:51900"));
+        assert_eq!(
+            section_for(json!({ "port": 51900, "listen_address": "192.168.1.20" })).as_deref(),
+            Some("192.168.1.20:51900")
+        );
+        assert!(check("homekit", json!({ "port": 0 })).is_err());
+        assert!(check("homekit", json!({ "listen_address": "0.0.0.0" })).is_err(), "empty means every connection");
+        assert!(check("homekit", json!({ "listen_address": "8.8.8.8" })).is_err());
+
+        let file = render_managed_file(
+            "homekit",
+            build_section(
+                "homekit",
+                &check("homekit", json!({ "port": 51900, "listen_address": "192.168.1.20" })).unwrap(),
+                &BTreeMap::new(),
+                true,
+                &ctx(false),
+            )
+            .unwrap(),
+        );
+        let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/hk", false))).unwrap();
+        let saved = values_from_config("homekit", &config).expect("read back");
+        assert_eq!(saved.values.get("port"), Some(&json!(51900)));
+        assert_eq!(saved.values.get("listen_address"), Some(&json!("192.168.1.20")));
     }
 
     #[test]
