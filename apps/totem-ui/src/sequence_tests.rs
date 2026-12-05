@@ -72,3 +72,24 @@ fn closing_a_device_closes_its_room_picker_and_name_field() {
     expand(&mut s, paths::FLOOR_LAMP);
     assert!(s.rooms.picker.is_none(), "opening the lamp again starts closed, not mid-choice");
 }
+
+/// Renders the snapshot scene `name` at the size `totem-ui-snap` uses.
+fn render_scene(name: &str) -> rune::Runtime<State> {
+    let (_, dark, (w, h)) = crate::snapshot_plan().into_iter().find(|(n, ..)| *n == name).expect("a scene");
+    let (_, setup) = crate::all_scenes().iter().find(|(n, _)| *n == name).expect("its setup");
+    let mut s = State::default();
+    setup(&mut s);
+    let mut rt = rune::Runtime::new(s, crate::view::view, (w as f32, h as f32), rune::Env::new(dark, 2.0));
+    rt.frame(0.0);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+#[test]
+fn the_lock_confirm_scene_shows_the_confirm_on_screen() {
+    // home-lock-confirm-dark showed Home with the lock's confirm below the fold.
+    let rt = render_scene("home-lock-confirm-dark");
+    let (_, y) = rt.find("lock-confirm-yes-/home/entry/front-lock").expect("the confirm renders");
+    assert!(y < 800.0, "the confirm is in the window, at y = {y}");
+}

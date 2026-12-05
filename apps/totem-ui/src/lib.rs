@@ -208,6 +208,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("home-lock-confirm-dark", |s| {
         demo_scene(s, ColorScheme::Dark);
         s.section = Section::Home;
+        // The lock's room, so the confirm is on screen rather than below the fold.
+        s.selected_room = s.room_key_for("Entry");
         let _ = update(
             s,
             Msg::ArmLockConfirm {
