@@ -604,12 +604,13 @@ allowed_cidrs = ["192.168.1.20/32"]
 | `host` | none | The MQTT server's address. |
 | `port` | `1883` | The MQTT server's port. |
 | `username` | none | User name, if needed. |
-| `password` | none | Password: `"${VARIABLE}"` or `"secret://<name>"` saved for `/adapters/mqtt`. |
+| `password` | none | Password: `"${VARIABLE}"` or `"secret://<name>"` saved for `/adapters/mqtt`. A password needs a `username`. |
 | `discovery_prefix` | `"totem"` | The topic devices announce themselves under. |
 | `client_id` | `"totem-daemon"` | The name the hub uses on the MQTT server. |
 
-If the MQTT server is down, Settings shows MQTT as working while it keeps reconnecting, and the
-log says `MQTT transport disconnected` once a minute.
+If the MQTT server cannot be reached, Settings and `totem integrations` show MQTT as
+**Retrying** with the reason, such as `Could not connect: that address cannot be reached from
+this network`, and the hub keeps trying on its own, less often over time.
 
 ### Zigbee
 

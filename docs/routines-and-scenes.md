@@ -122,9 +122,9 @@ totem scenes rename "movie night" --to "Film night"
 
 - A routine that starts before sunrise or sunset could run twice if the hub restarts in the two
   minutes before it.
-- **Fill in** understands day names written in full ("Monday", "weekdays", "Monday to
-  Friday"), not short forms like "Mon". When it cannot build a routine from a sentence, it says
-  so.
+- **Fill in** understands day names in full or short ("Monday" or "Mon", "weekdays",
+  "weekends", "Monday to Friday"). When it cannot build a routine from a sentence, it says so
+  and saves nothing.
 
 ## Write a routine in the configuration file
 
