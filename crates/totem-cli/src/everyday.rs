@@ -803,7 +803,7 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
         }
         _ => Err(Problem::usage(
             &format!("ambiguous_{what}"),
-            format!("More than one {what} is called \"{query}\". Rename one in the app."),
+            format!("More than one {what} is called \"{query}\". Rename one so each has its own name."),
         )),
     }
 }

@@ -161,6 +161,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         }
         RoutinesCommand::On { routine } => switch(hub, &flows, &routine.join(" "), true, out).await,
         RoutinesCommand::Off { routine } => switch(hub, &flows, &routine.join(" "), false, out).await,
+        RoutinesCommand::Rename { routine, to } => rename(hub, &flows, &routine.join(" "), to, out).await,
         RoutinesCommand::Run { .. } => Err(Problem::failed("internal", "This command was handled earlier.")),
     }
 }
@@ -332,6 +333,66 @@ async fn remove<R: BufRead, W: Write, E: Write>(
         return json_out(out, &json!({ "ok": true, "routine": { "id": id, "name": name }, "removed": true }));
     }
     print(out, &format!("Removed the routine {name}.\n"))
+}
+
+/// Longest routine name the hub keeps, in characters (the routines engine's limit).
+const MAX_ROUTINE_NAME_CHARS: usize = 80;
+
+/// The new name for `totem routines rename`, or why it can't be used: blank, too long, or one
+/// another routine already has (`except_id` is the routine being renamed).
+pub fn new_routine_name(flows: &[Value], to: &str, except_id: &str) -> Result<String, Problem> {
+    let name = to.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !name.chars().any(char::is_alphanumeric) {
+        return Err(Problem::usage(
+            "routine_name",
+            "Give the routine a name with letters or numbers, like --to \"Evening porch\". Nothing was changed.",
+        ));
+    }
+    if name.chars().count() > MAX_ROUTINE_NAME_CHARS {
+        return Err(Problem::usage(
+            "name_too_long",
+            format!("That name is too long. Use {MAX_ROUTINE_NAME_CHARS} characters or fewer. Nothing was changed."),
+        ));
+    }
+    let wanted = crate::home::find::normalize(&name);
+    if let Some(other) = flows.iter().find(|flow| {
+        flow.get("id").and_then(Value::as_str) != Some(except_id)
+            && crate::home::find::normalize(&display_name(flow)) == wanted
+    }) {
+        return Err(Problem::usage(
+            "name_taken",
+            format!(
+                "There is already a routine called {}. Choose another name. Nothing was changed.",
+                display_name(other)
+            ),
+        ));
+    }
+    Ok(name)
+}
+
+/// `totem routines rename`: the same routine (same id, so the same history, settings and on or
+/// off) saved again with only its name changed.
+async fn rename<W: Write>(hub: &Hub, flows: &[Value], query: &str, to: &str, out: &mut W) -> Done {
+    let chosen = pick_named(flows, query, "routine")?;
+    let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let old = display_name(chosen);
+    let new = new_routine_name(flows, to, &id)?;
+    if new == old {
+        if hub.json {
+            return json_out(out, &json!({ "ok": true, "routine": { "id": id, "name": new, "previous_name": old } }));
+        }
+        return print(out, &format!("{old} is already called that.\n"));
+    }
+    let mut spec = chosen.clone();
+    spec["name"] = Value::from(new.clone());
+    manage(hub, ROUTINE_UPSERT, json!({ "spec": spec }), "Routines").await?;
+    if hub.json {
+        return json_out(out, &json!({ "ok": true, "routine": { "id": id, "name": new, "previous_name": old } }));
+    }
+    print(
+        out,
+        &format!("Renamed {old} to {new}. It is the same routine: what it does and its history are unchanged.\n"),
+    )
 }
 
 async fn switch<W: Write>(hub: &Hub, flows: &[Value], query: &str, on: bool, out: &mut W) -> Done {

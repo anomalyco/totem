@@ -484,3 +484,54 @@ async fn routines_add_says_in_one_sentence_what_it_did_not_understand() {
     let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert_eq!(listed["routines"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn routines_rename_keeps_the_routine_its_id_and_its_settings() {
+    let hub = start_hub().await;
+    let off = hub.totem(&["routines", "off", "evening lamp"]).await;
+    assert!(off.status.success(), "{}", text(&off.stderr));
+
+    let renamed = hub.totem(&["routines", "rename", "evening", "lamp", "--to", "Night  lamp"]).await;
+    assert!(renamed.status.success(), "{}", text(&renamed.stderr));
+    assert_eq!(
+        text(&renamed.stdout),
+        "Renamed Evening lamp to Night lamp. It is the same routine: what it does and its history are unchanged.\n"
+    );
+
+    let listed = hub.totem(&["--json", "routines"]).await;
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let routines = listed["routines"].as_array().unwrap();
+    assert_eq!(routines.len(), 1, "{listed}");
+    assert_eq!(routines[0]["id"], json!("flow-evening-lamp-1"), "the id, and so its history, is kept");
+    assert_eq!(routines[0]["name"], json!("Night lamp"));
+    assert_eq!(routines[0]["enabled"], json!(false), "still off, as it was");
+
+    // Found by its new name, and the old one is gone.
+    let ran = hub.totem(&["routines", "run", "night lamp"]).await;
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    let old = hub.totem(&["routines", "run", "evening lamp"]).await;
+    assert_eq!(old.status.code(), Some(5), "{}", text(&old.stderr));
+
+    // A name another routine has, a blank one, or the same one are said plainly.
+    let saved = hub.totem(&["routines", "add", "At 10:30 pm, turn on the den lamp", "--name", "Den lamp", "--yes"]).await;
+    assert!(saved.status.success(), "{}", text(&saved.stderr));
+    let taken = hub.totem(&["routines", "rename", "night lamp", "--to", "den LAMP"]).await;
+    assert_eq!(taken.status.code(), Some(2));
+    assert_eq!(
+        text(&taken.stderr),
+        "There is already a routine called Den lamp. Choose another name. Nothing was changed.\n"
+    );
+    let blank = hub.totem(&["routines", "rename", "night lamp", "--to", "  "]).await;
+    assert_eq!(blank.status.code(), Some(2));
+    let same = hub.totem(&["routines", "rename", "night lamp", "--to", "Night lamp"]).await;
+    assert!(same.status.success(), "{}", text(&same.stderr));
+    assert_eq!(text(&same.stdout), "Night lamp is already called that.\n");
+
+    let as_json = hub.totem(&["--json", "routines", "rename", "night lamp", "--to", "Late lamp"]).await;
+    assert!(as_json.status.success(), "{}", text(&as_json.stderr));
+    let answer: Value = serde_json::from_slice(&as_json.stdout).unwrap();
+    assert_eq!(
+        answer,
+        json!({ "ok": true, "routine": { "id": "flow-evening-lamp-1", "name": "Late lamp", "previous_name": "Night lamp" } })
+    );
+}

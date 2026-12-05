@@ -188,7 +188,8 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             Some(command @ (cli::RoutinesCommand::Add { .. }
             | cli::RoutinesCommand::Remove { .. }
             | cli::RoutinesCommand::On { .. }
-            | cli::RoutinesCommand::Off { .. })) => {
+            | cli::RoutinesCommand::Off { .. }
+            | cli::RoutinesCommand::Rename { .. })) => {
                 use std::io::IsTerminal as _;
                 let interactive = !json && std::io::stdin().is_terminal();
                 routines::run(&hub, command, input, interactive, out, err).await
