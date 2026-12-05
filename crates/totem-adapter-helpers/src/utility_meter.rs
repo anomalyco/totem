@@ -1,4 +1,4 @@
-//! Utility meter: accumulates a monotonic source counter into a per-cycle total.
+//! Utility meter: accumulates a source into a per-cycle energy total.
 //!
 //! A utility meter is a *derived sensor*: it owns one Thing that emits a retained
 //! `utility.meter@1` Fact and accepts a single validated `utility.meter.request@1` action
@@ -7,8 +7,10 @@
 //!
 //! # Accumulation rule (no negative spikes)
 //!
-//! The source is a monotonic counter (`energy.kwh@1`, `power.watts@1`, `energy@1`,
-//! `power@1`). The meter keeps the last accepted reading as a baseline and adds only the
+//! An energy source (`energy.kwh@1`, `energy@1`) is a monotonic counter. A power source
+//! (`power.watts@1`, `power@1`) is not: it is how much is drawn right now, so the meter counts
+//! the energy it adds up to over time (each reading held until the next one) and reports
+//! kWh, like an energy source. For a counter the meter keeps the last accepted reading as a baseline and adds only the
 //! *positive* delta to the cycle total. When a reading drops to at most
 //! [`METER_RESET_FRACTION`] of the baseline the source counter was reset, so the meter counts
 //! a reset and adds the reading's new **absolute** value — it never subtracts, so the total can
@@ -103,16 +105,17 @@ use crate::config::{parse_path, trusted_tick_now, validate_name, METER_RESET_FRA
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, MeterCycle};
 
-/// Monotonic counter source a utility meter accumulates.
+/// The source a utility meter totals: an energy counter, or a power reading it counts over
+/// time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeterSource {
-    /// `energy.kwh@1`, field `kwh`, unit `kWh`.
+    /// `energy.kwh@1`, field `kwh`: a counter, totalled in kWh.
     EnergyKwh,
-    /// `power.watts@1`, field `watts`, unit `W`.
+    /// `power.watts@1`, field `watts`: power right now, counted over time into kWh.
     PowerWatts,
-    /// `energy@1`, field `kwh`, unit `kWh`.
+    /// `energy@1`, field `kwh`: a counter, totalled in kWh.
     Energy,
-    /// `power@1`, field `watts`, unit `W`.
+    /// `power@1`, field `watts`: power right now, counted over time into kWh.
     Power,
 }
 
@@ -127,7 +130,7 @@ impl MeterSource {
         }
     }
 
-    /// Payload field holding the monotonic counter value.
+    /// Payload field holding the reading.
     pub fn field(&self) -> &'static str {
         match self {
             Self::EnergyKwh | Self::Energy => "kwh",
@@ -135,12 +138,14 @@ impl MeterSource {
         }
     }
 
-    /// Unit label carried into `utility.meter@1`.
+    /// Unit label carried into `utility.meter@1`: always energy, `kWh`.
     pub fn unit(&self) -> &'static str {
-        match self {
-            Self::EnergyKwh | Self::Energy => "kWh",
-            Self::PowerWatts | Self::Power => "W",
-        }
+        "kWh"
+    }
+
+    /// Whether a reading is power right now (watts) rather than an energy counter.
+    pub fn is_power(&self) -> bool {
+        matches!(self, Self::PowerWatts | Self::Power)
     }
 }
 
@@ -315,6 +320,19 @@ pub fn cycle_bounds(cycle: MeterCycle, now: DateTime<Utc>) -> (DateTime<Utc>, Da
     }
 }
 
+/// How a meter reads its source.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reading {
+    /// A monotonic energy counter: the meter adds what it grew by.
+    Counter,
+    /// Power right now: the last reading, taken at `since`, is counted as drawn until the
+    /// next one.
+    Power {
+        /// When the last accepted reading was taken, once there is one.
+        since: Option<DateTime<Utc>>,
+    },
+}
+
 /// Pure per-cycle accumulator behind one utility meter.
 ///
 /// All state lives here so it can be unit tested without a bus: the adapter only feeds it
@@ -341,6 +359,8 @@ pub struct MeterAccumulator {
     last_source: Option<f64>,
     resets: u64,
     samples: u64,
+    /// Whether the source is an energy counter or power counted over time.
+    reading: Reading,
     /// Whether the current snapshot still has to reach the bus.
     ///
     /// Set by every method that changes state, cleared only after an emit returned `Ok`. A
@@ -365,8 +385,20 @@ impl MeterAccumulator {
             last_source: None,
             resets: 0,
             samples: 0,
+            reading: Reading::Counter,
             needs_publish: true,
         }
+    }
+
+    /// Creates an accumulator for `source`: an energy counter as [`MeterAccumulator::new`],
+    /// or, for a power source, one that counts each reading's watts over the time until the
+    /// next reading, in kWh.
+    pub fn for_source(cycle: MeterCycle, source: MeterSource, now: DateTime<Utc>) -> Self {
+        let mut accumulator = Self::new(cycle, now);
+        if source.is_power() {
+            accumulator.reading = Reading::Power { since: None };
+        }
+        accumulator
     }
 
     /// Applies one source reading observed at `now`.
@@ -409,6 +441,10 @@ impl MeterAccumulator {
             return false;
         }
 
+        if let Reading::Power { since } = self.reading {
+            return self.apply_power(value, since, now);
+        }
+
         let Some(last) = self.last_source else {
             // Baseline only: without a previous reading there is no delta to add.
             self.last_source = Some(value);
@@ -443,6 +479,32 @@ impl MeterAccumulator {
         if is_reset {
             self.resets = self.resets.saturating_add(1);
         }
+        true
+    }
+
+    /// Counts the power held since the last reading (`since`) up to `now`, then holds `watts`.
+    ///
+    /// Only the time inside the current cycle counts: power drawn before a rollover belonged
+    /// to the cycle that ended. A reading never subtracts, so a drop in power is never a
+    /// reset.
+    fn apply_power(&mut self, watts: f64, since: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+        if let (Some(since), Some(held)) = (since, self.last_source) {
+            let from = since.max(self.cycle_start);
+            if now > from {
+                let hours = now.signed_duration_since(from).num_milliseconds() as f64 / 3_600_000.0;
+                let candidate = self.total + held * hours / 1000.0;
+                if !candidate.is_finite() {
+                    return false;
+                }
+                self.total = candidate.max(0.0);
+            }
+        }
+        // A reading stamped before the last one (a clock that moved back) restarts the hold
+        // from the later time, so no stretch is counted twice.
+        let start = since.map_or(now, |since| since.max(now));
+        self.reading = Reading::Power { since: Some(start) };
+        self.last_source = Some(watts);
+        self.samples = self.samples.saturating_add(1);
         true
     }
 
@@ -675,8 +737,9 @@ pub fn install(
     let meter_path = cfg.path.clone();
     let source_path = cfg.source_path.clone();
 
-    let accumulator = Arc::new(Mutex::new(MeterAccumulator::new(
+    let accumulator = Arc::new(Mutex::new(MeterAccumulator::for_source(
         cfg.cycle,
+        cfg.source,
         totem_adapter_sdk::totem_core::monotonic_utc_now(),
     )));
 
@@ -965,6 +1028,46 @@ mod tests {
     }
 
     #[test]
+    fn a_power_source_counts_energy_over_time_not_watts() {
+        // A 1 kW heater from 09:00, 500 W from 10:00, off from 12:00.
+        let mut acc = MeterAccumulator::for_source(
+            MeterCycle::Daily,
+            MeterSource::PowerWatts,
+            at(2026, 3, 15, 9),
+        );
+        assert!(acc.observe(1000.0, at(2026, 3, 15, 9)));
+        assert_eq!(acc.state("kWh").total, 0.0, "no time has passed yet");
+        assert!(acc.observe(500.0, at(2026, 3, 15, 10)));
+        // One hour at 1000 W is 1 kWh, and dropping to 500 W is not a counter reset.
+        let state = acc.state("kWh");
+        assert!((state.total - 1.0).abs() < 1e-9, "{}", state.total);
+        assert_eq!(state.resets, 0);
+        assert!(acc.observe(0.0, at(2026, 3, 15, 12)));
+        // Two more hours at 500 W.
+        let state = acc.state("kWh");
+        assert!((state.total - 2.0).abs() < 1e-9, "{}", state.total);
+        assert_eq!(state.resets, 0);
+        assert_eq!(state.last_source_value, Some(0.0));
+
+        // Power counts toward the cycle it was drawn in: 23:00 to 01:00 at 1 kW leaves one
+        // hour in the new day.
+        let mut acc = MeterAccumulator::for_source(
+            MeterCycle::Daily,
+            MeterSource::Power,
+            at(2026, 3, 15, 23),
+        );
+        acc.observe(1000.0, at(2026, 3, 15, 23));
+        acc.observe(1000.0, at(2026, 3, 16, 1));
+        let state = acc.state("kWh");
+        assert_eq!(state.cycle_start, at(2026, 3, 16, 0));
+        assert!((state.total - 1.0).abs() < 1e-9, "{}", state.total);
+
+        // What the meter reports for a power source is energy.
+        assert_eq!(MeterSource::PowerWatts.unit(), "kWh");
+        assert_eq!(MeterSource::Power.unit(), "kWh");
+    }
+
+    #[test]
     fn source_mappings_are_stable() {
         assert_eq!(MeterSource::EnergyKwh.schema().as_str(), "energy.kwh@1");
         assert_eq!(MeterSource::PowerWatts.schema().as_str(), "power.watts@1");
@@ -978,8 +1081,8 @@ mod tests {
 
         assert_eq!(MeterSource::EnergyKwh.unit(), "kWh");
         assert_eq!(MeterSource::Energy.unit(), "kWh");
-        assert_eq!(MeterSource::PowerWatts.unit(), "W");
-        assert_eq!(MeterSource::Power.unit(), "W");
+        assert_eq!(MeterSource::PowerWatts.unit(), "kWh");
+        assert_eq!(MeterSource::Power.unit(), "kWh");
     }
 
     #[test]
