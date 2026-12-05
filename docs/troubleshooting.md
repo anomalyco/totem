@@ -154,8 +154,20 @@ line of `totemd check` says which folder the hub uses.
 That access token is not valid. Check it, or sign in again.
 ```
 
-Run `totemd token` on the hub's computer and sign in again with the new link. This happens when
-the token file was deleted or you restored a different data folder.
+Run `totemd token` on the hub's computer and sign in again with the new link. This happens after
+the hub made a new access token (the file was deleted and the hub restarted) or you restored a
+different data folder.
+
+If the `access-token` file was deleted or replaced while the hub is running, the running hub
+still uses the token it started with, so `totemd token` does not make a new one; it says:
+
+```text
+The hub's access token file ~/.local/share/totem/access-token is missing, but the running hub still uses the token it started with, so a new file would not let anyone in. Restart the hub: ...
+```
+
+Restart the hub. It then makes a new access token, and every app, phone and browser signs in
+again with the link from `totemd token`. To keep the old sign-ins instead, put the
+`access-token` file back from a backup before you restart.
 
 ### The app cannot reach the hub from my phone
 

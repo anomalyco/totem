@@ -464,9 +464,10 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     })?;
 
     // Say where this hub answers, so `totem` can find it even if totem.toml is later broken.
-    if let Err(err) = locate::record_running_address(
+    if let Err(err) = locate::record_running_hub(
         &config.daemon.data_dir,
         &banner::open_url(daemon.http_addr()),
+        Some(daemon.root_token()),
     ) {
         tracing::warn!(error = %err, "could not record the hub's address in its lock file");
     }
@@ -761,6 +762,18 @@ fn run_check(flag: Option<&Path>) -> CliResult {
 fn run_token(flag: Option<&Path>, args: TokenArgs) -> CliResult {
     let path = existing_config(flag)?;
     let config = load_settled(&path)?;
+    // One source of truth: while a hub runs, its token is the one it started with. A token
+    // file made or changed since would print a token that hub rejects.
+    if let Some(file) = access::access_token_file(&config) {
+        let current = std::fs::read_to_string(&file).ok();
+        if let Some(problem) = locate::token_file_problem(
+            &config.daemon.data_dir,
+            &file,
+            current.as_deref().map(str::trim).filter(|token| !token.is_empty()),
+        ) {
+            return Err(CliError::Runtime(problem));
+        }
+    }
     let token = access::load_or_create_access_token(&config).map_err(CliError::Runtime)?;
     if args.raw {
         println!("{}", token.token.as_str());

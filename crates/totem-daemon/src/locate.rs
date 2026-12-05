@@ -137,12 +137,72 @@ pub fn missing_message(searched: &[PathBuf]) -> String {
 /// Tools on this machine read it back with [`running_hub_address`], so they can still find the
 /// hub when its configuration file has since been changed or broken.
 pub fn record_running_address(data_dir: &Path, url: &str) -> std::io::Result<()> {
+    record_running_hub(data_dir, url, None)
+}
+
+/// Like [`record_running_address`], also writing a fingerprint of the access token the hub
+/// started with (never the token), so tools can tell whether the token file still matches it.
+pub fn record_running_hub(data_dir: &Path, url: &str, token: Option<&str>) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(data_dir.join(crate::runtime::HUB_LOCK_FILE))?;
-    file.write_all(format!("{url}\n").as_bytes())
+    let mut text = format!("{url}\n");
+    if let Some(token) = token {
+        text.push_str(&format!("{TOKEN_FINGERPRINT_PREFIX}{}\n", token_fingerprint(token)));
+    }
+    file.write_all(text.as_bytes())
+}
+
+const TOKEN_FINGERPRINT_PREFIX: &str = "token-sha256:";
+
+/// The first 16 hex digits of the token's SHA-256: enough to tell two tokens apart, nothing
+/// that helps to guess one.
+fn token_fingerprint(token: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(token.trim().as_bytes())
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Whether `token` is the access token the hub running with `data_dir` started with. `None`
+/// when no hub is running there or it did not say.
+pub fn running_hub_uses_token(data_dir: &Path, token: &str) -> Option<bool> {
+    if !crate::runtime::hub_is_running(data_dir) {
+        return None;
+    }
+    let text = std::fs::read_to_string(data_dir.join(crate::runtime::HUB_LOCK_FILE)).ok()?;
+    let recorded = text
+        .lines()
+        .find_map(|line| line.strip_prefix(TOKEN_FINGERPRINT_PREFIX))?;
+    Some(recorded.trim() == token_fingerprint(token))
+}
+
+/// Why the hub's own token file cannot be used with the hub running with `data_dir`, in plain
+/// words with what to do, or `None` when it can.
+pub fn token_file_problem(data_dir: &Path, file: &Path, token: Option<&str>) -> Option<String> {
+    if !crate::runtime::hub_is_running(data_dir) {
+        return None;
+    }
+    let restart = "Restart the hub: it then makes a new access token, and every app, phone and \
+                   browser signs in again with the link from `totemd token`. To keep the old \
+                   sign-ins instead, put the access-token file back from a backup";
+    match token {
+        None => Some(format!(
+            "The hub's access token file {} is missing, but the running hub still uses the \
+             token it started with, so a new file would not let anyone in. {restart}.",
+            file.display()
+        )),
+        Some(token) if running_hub_uses_token(data_dir, token) == Some(false) => Some(format!(
+            "The access token in {} is not the one the running hub uses: the file was replaced \
+             after the hub started. {restart}.",
+            file.display()
+        )),
+        Some(_) => None,
+    }
 }
 
 /// The address of the hub running with `data_dir`, when one is running and has said where.

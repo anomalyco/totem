@@ -213,7 +213,7 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
                 if let Some(url) = locate::running_hub_address(&guess.data_dir) {
                     lookup.url = Some(url);
                     lookup.found_running = true;
-                    read_token_file(&mut lookup, guess.token_file);
+                    read_token_file(&mut lookup, &guess.data_dir, guess.token_file);
                     return lookup;
                 }
             }
@@ -238,14 +238,26 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
                 lookup.token = Some((token.to_owned(), TokenSource::HubConfig(path)));
             }
         }
-        Some(file) => read_token_file(&mut lookup, file),
+        Some(file) => read_token_file(&mut lookup, &config.daemon.data_dir, file),
     }
     lookup
 }
 
 /// Reads the hub's token file into `lookup`, or says why it could not.
-fn read_token_file(lookup: &mut HubLookup, file: PathBuf) {
-    match std::fs::read_to_string(&file) {
+///
+/// While a hub runs with `data_dir`, its token is the one it started with: a token file that
+/// was deleted or replaced since is said plainly instead of being sent and refused.
+fn read_token_file(lookup: &mut HubLookup, data_dir: &Path, file: PathBuf) {
+    let text = std::fs::read_to_string(&file);
+    let current = text.as_ref().ok().map(|text| text.trim()).filter(|text| !text.is_empty());
+    let missing = matches!(&text, Err(err) if err.kind() == ErrorKind::NotFound);
+    if current.is_some() || missing {
+        if let Some(problem) = locate::token_file_problem(data_dir, &file, current) {
+            lookup.problem = Some(problem);
+            return;
+        }
+    }
+    match text {
         Ok(text) if !text.trim().is_empty() => {
             lookup.token = Some((text.trim().to_owned(), TokenSource::HubFile(file)));
         }
