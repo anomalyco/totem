@@ -899,3 +899,17 @@ fn each_rooms_device_count_says_which_room() {
     assert!(counts.contains(&"Kitchen: 2 devices, show them"), "{counts:?}");
     assert!(counts.contains(&"No room: 2 devices, show them"), "{counts:?}");
 }
+
+#[test]
+fn a_refused_device_rename_says_names_cant_change_not_only_rooms() {
+    // A guest renames a device; the hub refuses. The app said "can't change rooms", which is
+    // not what was tried.
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::StartRenameDevice("/shelly/porch-plug".to_owned()));
+    s.rooms.rename_text = rune::TextEdit::new("Lantern");
+    r(&mut s, RoomsMsg::SubmitRenameDevice);
+    refuse(&mut s, RoomOp::Name("/shelly/porch-plug".to_owned()), 403,
+        r#"{"error":{"code":"not_allowed","message":"Your access does not allow that."}}"#);
+    let reason = s.rooms.access.reason().expect("the reason names and rooms are locked");
+    assert!(reason.contains("device names"), "{reason}");
+}

@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { launch, Page } from './cdp.mjs';
 
-const NOT_ALLOWED_APP = "This access token can't change rooms. Ask the person who runs the hub.";
+const NOT_ALLOWED_APP = "This access token can't change rooms or device names. Ask the person who runs the hub.";
 const NOT_ALLOWED_HUB = 'Your access does not allow changing rooms. Ask someone in the household with full access.';
 
 export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cliPath, familyToken, guestToken, home }) {

@@ -228,7 +228,7 @@ try {
   await p.key('a', { modifiers: process.platform === 'darwin' ? 4 : 2 });
   await p.s.send('Input.insertText', { text: 'Cuisine' });
   await p.click('Save');
-  await p.waitText("This access token can't change rooms. Ask the person who runs the hub.", 20000);
+  await p.waitText("This access token can't change rooms or device names. Ask the person who runs the hub.", 20000);
   expect((await hub('/v1/rooms')).json.rooms.some((r) => r.name === 'Kitchen'), 'the guest renamed Kitchen');
   await snap('guest-refused');
 

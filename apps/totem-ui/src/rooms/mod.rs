@@ -39,7 +39,7 @@ pub const LAYOUT_PATH: &str = rooms::LAYOUT_PATH;
 pub const LAYOUT_SCHEMA: &str = rooms::LAYOUT_SCHEMA;
 
 /// A token the hub refuses room changes for.
-pub const NOT_ALLOWED: &str = "This access token can't change rooms. Ask the person who runs the hub.";
+pub const NOT_ALLOWED: &str = "This access token can't change rooms or device names. Ask the person who runs the hub.";
 /// A hub without the room routes.
 pub const NOT_AVAILABLE: &str = "This hub can't change rooms. Update the hub to change them here.";
 
