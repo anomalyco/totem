@@ -148,10 +148,10 @@ impl DeviceAction {
     /// The question and confirm label of the second step for a critical action.
     pub fn confirm_copy(&self, name: &str) -> Option<(String, &'static str)> {
         match self {
-            Self::AlarmDisarm => Some((format!("Disarm {name}?"), "Confirm Disarm")),
+            Self::AlarmDisarm => Some((format!("Disarm {name}?"), "Confirm disarm")),
             Self::PrinterCancel => Some((
                 format!("Cancel the print on {name}? It can't be resumed."),
-                "Cancel Print",
+                "Cancel print",
             )),
             _ => None,
         }

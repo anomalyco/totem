@@ -1114,17 +1114,29 @@ fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
 /// HomeKit-style second step for a lock change: says what will happen, then asks for one
 /// deliberate confirm. Renders full width beneath the device row while this Thing's change is
 /// armed, so neither action is ever clipped by the fixed control slot.
+/// The question and confirm label of a lock's second step.
+fn lock_confirm_copy(name: &str, target_locked: bool) -> (String, &'static str) {
+    if target_locked {
+        (format!("Lock {name}?"), "Confirm lock")
+    } else {
+        (format!("Unlock {name}?"), "Confirm unlock")
+    }
+}
+
+/// The question and confirm label of a cover's second step.
+fn cover_confirm_copy(name: &str, position: f32) -> (String, &'static str) {
+    let pct = (position.clamp(0.0, 1.0) * 100.0).round() as u32;
+    if pct == 0 {
+        (format!("Close {name}?"), "Confirm close")
+    } else if pct >= 100 {
+        (format!("Open {name}?"), "Confirm open")
+    } else {
+        (format!("Move {name} to {pct}%?"), "Confirm move")
+    }
+}
+
 fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked: bool) -> El {
-    let question = if target_locked {
-        format!("Lock {name}?")
-    } else {
-        format!("Unlock {name}?")
-    };
-    let confirm_label = if target_locked {
-        "Confirm Lock"
-    } else {
-        "Confirm Unlock"
-    };
+    let (question, confirm_label) = lock_confirm_copy(name, target_locked);
     let confirm_path = path.to_owned();
     let confirm_locked = target_locked;
 
@@ -1194,14 +1206,7 @@ fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked
 /// `cover@1` is `SafetyClass::Critical`, so a garage door gets the same deliberate confirm a
 /// lock does rather than opening on one stray click.
 fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f32) -> El {
-    let pct = (position.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let (question, confirm_label) = if pct == 0 {
-        (format!("Close {name}?"), "Confirm Close")
-    } else if pct >= 100 {
-        (format!("Open {name}?"), "Confirm Open")
-    } else {
-        (format!("Move {name} to {pct}%?"), "Confirm Move")
-    };
+    let (question, confirm_label) = cover_confirm_copy(name, position);
     let confirm_path = path.to_owned();
 
     col()
@@ -1384,6 +1389,32 @@ fn cover_state_and_position<'a>(s: &'a State, path: &str) -> (Option<&'a str>, O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Confirm unlock`: the first word capitalised, the rest as in a sentence.
+    fn sentence_case(label: &str) -> bool {
+        label.split(' ').skip(1).all(|word| word.chars().next().is_some_and(|c| !c.is_uppercase()))
+    }
+
+    #[test]
+    fn every_confirm_button_is_in_sentence_case() {
+        // devices-hallway-disarm-confirm-dark and devices-workshop-cancel-dark showed
+        // "Confirm Disarm" and "Cancel Print" beside "Not now".
+        use crate::devices::command::DeviceAction;
+        let mut labels: Vec<String> = [DeviceAction::AlarmDisarm, DeviceAction::PrinterCancel]
+            .iter()
+            .filter_map(|action| action.confirm_copy("Alarm").map(|(_, label)| label.to_owned()))
+            .collect();
+        for locked in [true, false] {
+            labels.push(lock_confirm_copy("Front Lock", locked).1.to_owned());
+        }
+        for position in [0.0, 0.5, 1.0] {
+            labels.push(cover_confirm_copy("Main Door", position).1.to_owned());
+        }
+        assert_eq!(labels.len(), 7);
+        for label in &labels {
+            assert!(sentence_case(label), "{label:?} is in title case");
+        }
+    }
 
     fn live(state: Option<&str>, obstruction: bool, fault: Option<&str>) -> CoverLive {
         CoverLive {
