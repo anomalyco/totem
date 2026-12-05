@@ -1,0 +1,169 @@
+//! A backup covers every file the hub keeps in its data folder.
+//!
+//! A real hub is started and made to write what it writes in normal use: its own access token
+//! and vault key, a sealed secret, an integration added from the app, a helper switch changed,
+//! a room. After it stops, every file in the data folder must be either taken by the backup
+//! (`hub_backup_sources`) or named in `LEFT_OUT_OF_BACKUPS` with a reason. A new kind of file
+//! the hub starts writing fails this test until the backup takes it or says why it does not.
+
+use std::path::{Path as FsPath, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use totem_daemon::backup::{hub_backup_sources, LEFT_OUT_OF_BACKUPS};
+use totem_daemon::config::DaemonConfig;
+use totem_daemon::runtime::DaemonRuntime;
+
+fn config(dir: &FsPath) -> DaemonConfig {
+    let dir = dir.join("data");
+    let dir = dir.display();
+    DaemonConfig::from_toml_str_with_env(
+        &format!(
+            "[daemon]\nbus_id = \"backup-coverage\"\nbind_addr = \"127.0.0.1:0\"\n\
+             data_dir = \"{dir}\"\nstate_db = \"{dir}/state.db\"\nlog_level = \"warn\"\n\n\
+             [vault]\nenabled = true\npath = \"{dir}/vault.bin\"\n\n\
+             [recorder]\nenabled = true\n\n[flows]\nenabled = true\n"
+        ),
+        |_| None,
+    )
+    .expect("fixture configuration")
+}
+
+fn files_under(root: &FsPath) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read the data folder").flatten() {
+            let path = entry.path();
+            if entry.file_type().expect("file type").is_dir() {
+                pending.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `state.db-wal` goes with `state.db`.
+fn without_sqlite_side_suffix(path: &FsPath) -> PathBuf {
+    let text = path.to_string_lossy();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if let Some(base) = text.strip_suffix(suffix) {
+            return PathBuf::from(base);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_file_the_hub_writes_is_backed_up_or_left_out_with_a_reason() {
+    let dir = std::env::temp_dir().join(format!("totem-backup-coverage-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config = config(&dir);
+
+    // A sealed secret, under the hub's own vault key.
+    let config_file = dir.join("totem.toml");
+    std::fs::write(
+        &config_file,
+        format!(
+            "[daemon]\nbus_id = \"backup-coverage\"\ndata_dir = \"{0}\"\nstate_db = \"{0}/state.db\"\n\n\
+             [vault]\nenabled = true\npath = \"{0}/vault.bin\"\n",
+            dir.join("data").display()
+        ),
+    )
+    .expect("write config");
+    let value_env = format!("TOTEM_BACKUP_COVERAGE_{}", uuid::Uuid::now_v7().simple());
+    std::env::set_var(&value_env, "a-device-password");
+    totem_daemon::vault_cli::seal_secret(
+        &config_file,
+        "/adapters/mqtt",
+        "mqtt_pass",
+        "password",
+        &["127.0.0.1".to_string()],
+        Some(&value_env),
+    )
+    .expect("seal a secret");
+
+    let daemon = DaemonRuntime::start(config.clone()).await.expect("the hub starts");
+    let base = format!("http://{}", daemon.http_addr());
+    let token = daemon.root_token().to_string();
+    let client = reqwest::Client::new();
+    let call = |method: reqwest::Method, path: &str, body: Value| {
+        client
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+
+    let added = call(
+        reqwest::Method::POST,
+        "/v1/integrations/helpers",
+        json!({ "values": { "switches": [{ "name": "Porch light" }] } }),
+    )
+    .await
+    .expect("add helpers");
+    assert!(added.status().is_success(), "{:?}", added.text().await);
+    let room = call(reqwest::Method::POST, "/v1/rooms", json!({ "name": "Porch" }))
+        .await
+        .expect("add a room");
+    assert!(room.status().is_success(), "{:?}", room.text().await);
+
+    // Turn the helper switch on once it is mounted.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let answer: Value = call(
+            reqwest::Method::POST,
+            "/v1/requests",
+            json!({ "path": "/helpers/porch-light", "schema": "switch@1",
+                    "payload": { "on": true }, "deadline_ms": 5_000 }),
+        )
+        .await
+        .expect("switch request")
+        .json()
+        .await
+        .expect("json");
+        if answer.pointer("/outcome/kind/type").and_then(Value::as_str) == Some("response") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the helper switch never answered: {answer}"
+        );
+        tokio::task::yield_now().await;
+    }
+    daemon.shutdown().await.expect("the hub stops");
+
+    let data_dir = &config.daemon.data_dir;
+    let covered: Vec<PathBuf> = hub_backup_sources(&config).files();
+    let mut uncovered = Vec::new();
+    for file in files_under(data_dir) {
+        let base = without_sqlite_side_suffix(&file);
+        if covered.contains(&base) {
+            continue;
+        }
+        let relative = base
+            .strip_prefix(data_dir)
+            .expect("inside the data folder")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let left_out = LEFT_OUT_OF_BACKUPS.iter().any(|(name, reason)| {
+            assert!(!reason.trim().is_empty(), "{name} needs a reason");
+            match name.strip_suffix('/') {
+                Some(folder) => relative.starts_with(&format!("{folder}/")),
+                None => relative == *name,
+            }
+        });
+        if !left_out {
+            uncovered.push(relative);
+        }
+    }
+    assert!(
+        uncovered.is_empty(),
+        "the hub wrote files a backup neither takes nor names as left out: {uncovered:?}. \
+         Add each to hub_backup_sources, or to LEFT_OUT_OF_BACKUPS with the reason"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -5,11 +5,14 @@
 - your configuration file,
 - the integrations you added from the app,
 - devices, rooms, routines and access tokens for other people and apps,
+- the saved state of switches, numbers, counters and timers that live in the hub,
 - the vault with your devices' passwords,
 - the vault key and the hub's access token,
 - the Apple Home pairing, if you use Apple Home.
 
-Activity history is not included.
+Activity history is not included: it can be very large, and it starts again empty after a
+restore. The lock file a running hub keeps and earlier versions of the home's configuration are
+not included either.
 
 The file is locked with a passphrase you choose. Without the passphrase nobody can read it,
 including you, so keep the passphrase somewhere safe outside the hub.
@@ -71,8 +74,9 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    ```
 
    The folder then holds `totem.toml`, `state.db`, `vault.bin`, `rooms.toml` with your rooms
-   and device names, the Apple Home pairing if there was one, and `keys/` with `vault.key`, `access-token` and one `integration-<name>.toml` for
-   each integration you added from the app.
+   and device names, the Apple Home pairing if there was one, and `keys/` with `vault.key`,
+   `access-token`, one `integration-<name>.toml` for each integration you added from the app,
+   and `helpers.json` if you use switches, numbers, counters or timers that live in the hub.
 
 3. Move your current data folder aside and put the restored files in a fresh one. With the
    default locations:
@@ -83,12 +87,17 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    [ -e ~/totem-restore/rooms.toml ] && cp ~/totem-restore/rooms.toml ~/.local/share/totem/config/
    cp ~/totem-restore/state.db ~/totem-restore/vault.bin ~/totem-restore/keys/vault.key ~/totem-restore/keys/access-token ~/.local/share/totem/
    for f in ~/totem-restore/keys/integration-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/totem/integrations/"${f#*/keys/integration-}"; done
+   for f in ~/totem-restore/keys/helpers.json ~/totem-restore/keys/homekit-controller-pairings.json; do [ -e "$f" ] && cp "$f" ~/.local/share/totem/; done
+   [ -e ~/totem-restore/keys/config-home.toml ] && cp ~/totem-restore/keys/config-home.toml ~/.local/share/totem/config/home.toml
+   mkdir -m 700 ~/.local/share/totem/config/flows
+   for f in ~/totem-restore/keys/config-flow-*.toml; do [ -e "$f" ] && cp "$f" ~/.local/share/totem/config/flows/"${f#*/keys/config-flow-}"; done
    cp ~/totem-restore/totem.toml ~/.config/totem/totem.toml
    ```
 
    The loop puts each integration you added from the app back in the data folder's
-   `integrations/` folder, as `<name>.toml`. `rooms.toml` goes in the data folder's `config/`
-   folder, or in the folder set in `[config] root`.
+   `integrations/` folder, as `<name>.toml`. `rooms.toml`, `config-home.toml` (as `home.toml`)
+   and each `config-flow-<name>.toml` (as `flows/<name>.toml`) go in the data folder's
+   `config/` folder, or in the folder set in `[config] root`.
 
    If there is a `homekit-pairings.json`, copy it into the data folder too. On a different
    computer, check that `data_dir` and the other file names in the restored `totem.toml` match

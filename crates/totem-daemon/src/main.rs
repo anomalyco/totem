@@ -773,42 +773,20 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
         };
         extra_key_files.push((name.to_string(), PathBuf::from(path)));
     }
-    // The hub's own key files travel with the backup, so a restore can open the vault.
-    for (name, file) in [
-        ("vault.key", access::vault_key_file(&config)),
-        ("access-token", config.daemon.data_dir.join(access::ACCESS_TOKEN_FILE)),
-    ] {
-        if file.exists() && !extra_key_files.iter().any(|(existing, _)| existing == name) {
-            extra_key_files.push((name.to_string(), file));
-        }
-    }
-    // Integrations added from the app live next to the data, not in totem.toml.
-    for (id, _) in totem_daemon::managed::read_files(&config.daemon.data_dir) {
-        let name = format!("integration-{id}.toml");
+    // Everything the hub keeps in its data folder that a restore needs (one checked list).
+    let sources = totem_daemon::backup::hub_backup_sources(&config);
+    for (name, file) in sources.extra_files {
         if !extra_key_files.iter().any(|(existing, _)| *existing == name) {
-            let file = totem_daemon::managed::managed_file(&config.daemon.data_dir, &id);
             extra_key_files.push((name, file));
         }
     }
-
-    let pairing_store = config.homekit_pairing_store();
-    // The home's rooms, kept in the configuration tree.
-    let rooms_file = totem_daemon::runtime::configuration_root(&config).join("rooms.toml");
     let request = BackupCreateRequest {
         config_path: Some(config_path.clone()),
-        rooms_path: rooms_file.exists().then_some(rooms_file),
-        state_db_path: config
-            .daemon
-            .state_db
-            .exists()
-            .then(|| config.daemon.state_db.clone()),
+        rooms_path: sources.rooms_path,
+        state_db_path: sources.state_db_path,
         active_flows: load_persisted_flows(&config)?,
-        vault_path: config
-            .vault
-            .as_ref()
-            .filter(|section| section.enabled && section.path.exists())
-            .map(|section| section.path.clone()),
-        homekit_pairing_path: pairing_store.exists().then_some(pairing_store),
+        vault_path: sources.vault_path,
+        homekit_pairing_path: sources.homekit_pairing_path,
         extra_key_files,
         kdf_params: BackupKdfParams::default(),
     };
