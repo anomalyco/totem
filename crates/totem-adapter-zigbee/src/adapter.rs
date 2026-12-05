@@ -481,7 +481,7 @@ impl ZigbeeAdapter {
 
         let app = builder
             .on_init(|rt: AdapterRuntime<ZigbeeShared>| async move {
-                register_descriptors(&rt);
+                register_descriptors(&rt)?;
                 Ok(())
             })
             .on_run(|rt: AdapterRuntime<ZigbeeShared>| async move { pump(rt).await })
@@ -564,29 +564,11 @@ fn register_schema_grant(principal: &PrincipalId, bus_path: &Path, schema: Schem
     .with_follow_new(true)
 }
 
-/// Registers every descriptor this adapter speaks, tolerating a host that already owns one.
-fn register_descriptors(rt: &AdapterRuntime<ZigbeeShared>) {
-    let mut descriptors = zigbee_schemas();
-    descriptors.push(adapter_ack_schema());
-    descriptors.push(adapter_error_schema());
-    for schema in descriptors {
-        match rt.ctx().register_schema(schema.clone()) {
-            Ok(()) => {}
-            Err(CoreError::SchemaConflict(_)) => {
-                tracing::debug!(
-                    schema = %schema.name,
-                    "descriptor already registered by the host; keeping the host's copy"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    schema = %schema.name,
-                    error = %err,
-                    "descriptor registration refused; the host must register it"
-                );
-            }
-        }
-    }
+/// Registers every definition this integration speaks. One that another part of the hub
+/// defines differently, or that the hub refuses and does not hold yet, stops the integration
+/// with a reason naming it, instead of leaving it running half working.
+fn register_descriptors(rt: &AdapterRuntime<ZigbeeShared>) -> Result<(), CoreError> {
+    totem_adapter_sdk::register_definitions(rt.ctx(), zigbee_schemas().into_iter().chain([adapter_ack_schema(), adapter_error_schema()]))
 }
 
 /// Reads messages off the transport and applies the deltas they imply.

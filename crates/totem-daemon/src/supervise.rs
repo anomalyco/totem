@@ -1004,6 +1004,31 @@ mod tests {
         assert_panics_are_plain_and_backed_off(&failures, starts.load(Ordering::SeqCst), &log.text());
     }
 
+    #[tokio::test]
+    async fn a_refused_definition_reads_as_what_clashed() {
+        // An integration built on the SDK whose definition another part of the hub defines
+        // differently, started the way the hub starts one.
+        let bus = EventBus::new("test");
+        let name = SchemaName::parse("ble.advertisement@1").expect("name");
+        bus.schemas()
+            .register(Schema::new(name.clone(), serde_json::json!({"type": "object", "required": ["a"]})))
+            .expect("the other version");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let app = Arc::new(
+            totem_adapter_sdk::AdapterApp::builder("ble", "/ble")
+                .expect("builder")
+                .register_schema(Schema::new(name, serde_json::json!({"type": "object"})))
+                .build()
+                .expect("app"),
+        );
+        supervisor.start_root_adapter(catch_panics(Arc::clone(&app) as Arc<dyn Adapter>)).expect("starts");
+        let raw = format!("adapter 'ble' failed: {}", app.wait_ready().await.expect_err("refused"));
+        assert_eq!(
+            plain_failure(&raw),
+            "It cannot start: another part of the hub already defines ble.advertisement@1 messages differently. Update the hub so both come from the same version"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_failing_integration_is_retried_with_backoff_and_never_escapes() {
         let bus = EventBus::new("test");

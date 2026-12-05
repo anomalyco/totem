@@ -441,6 +441,9 @@ fn build_webhook_manifest(config: &HttpWebhookConfig) -> AdapterManifest {
     }
 }
 
+/// Registers the definition a webhook or poll target maps its readings onto. A mapping may
+/// name a definition the hub already has (a `temperature@1` reading, say): its readings then
+/// follow that definition, so one already in place under the name is used as it is.
 pub(crate) fn register_schema_idempotent(
     ctx: &AdapterContext,
     schema: Schema,
@@ -488,9 +491,9 @@ impl Adapter for HttpWebhookAdapter {
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        for schema in schemas::builtin_http_schemas() {
-            register_schema_idempotent(&ctx, schema)?;
-        }
+        // Its own definitions must be the ones in place: one refused or defined differently
+        // stops it with a reason naming it.
+        totem_adapter_sdk::register_definitions(&ctx, schemas::builtin_http_schemas())?;
 
         let registered = register_webhook_endpoints(&ctx, &self.config.endpoints)?;
 

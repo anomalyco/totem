@@ -469,9 +469,9 @@ impl Adapter for HttpPollerAdapter {
         ctx: AdapterContext,
         shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        for schema in schemas::builtin_http_schemas() {
-            register_schema_idempotent(&ctx, schema)?;
-        }
+        // Its own definitions must be the ones in place: one refused or defined differently
+        // stops it with a reason naming it.
+        totem_adapter_sdk::register_definitions(&ctx, schemas::builtin_http_schemas())?;
         let targets = register_poll_targets(&ctx, &self.config.targets)?;
         let clock_sub = subscribe_clock(&ctx, self.config.clock_path_glob.clone());
         run_poller_loop(

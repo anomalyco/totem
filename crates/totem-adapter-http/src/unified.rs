@@ -17,7 +17,7 @@ use crate::poller::{
 };
 use crate::schemas;
 use crate::webhook::{
-    build_webhook_router, collect_webhook_secret_capabilities, register_schema_idempotent,
+    build_webhook_router, collect_webhook_secret_capabilities,
     register_webhook_endpoints, WebhookEndpointConfig, DEFAULT_MAX_WEBHOOK_BODY_BYTES,
 };
 
@@ -197,9 +197,9 @@ impl Adapter for HttpAdapter {
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        for schema in schemas::builtin_http_schemas() {
-            register_schema_idempotent(&ctx, schema)?;
-        }
+        // Its own definitions must be the ones in place: one refused or defined differently
+        // stops it with a reason naming it.
+        totem_adapter_sdk::register_definitions(&ctx, schemas::builtin_http_schemas())?;
 
         let webhook_endpoints = register_webhook_endpoints(&ctx, &self.config.webhooks)?;
         let poll_targets = register_poll_targets(&ctx, &self.config.poll_targets)?;

@@ -40,6 +40,8 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+#[deny(missing_docs)]
+pub mod definitions;
 pub mod error;
 #[deny(missing_docs)]
 pub mod fence;
@@ -62,6 +64,7 @@ pub mod tls_pin;
 pub use app::{
     AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, ReadyState, RequestContext,
 };
+pub use definitions::{register_definition, register_definitions};
 pub use error::{SdkError, SdkResult};
 pub use health::{
     connection_report_for, health_path, publish_health, publish_health_quietly, HealthReport, HealthStatus, HealthTracker,

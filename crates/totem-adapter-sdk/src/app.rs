@@ -1346,9 +1346,8 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
         cleanup: &mut RunCleanupGuard<'_>,
     ) -> Result<(), CoreError> {
         // 1. Register declared schemas via public AdapterContext API.
-        for schema in &self.schemas_to_register {
-            ctx.register_schema(schema.clone())?;
-        }
+        //    One refused stops the adapter with a reason that names it.
+        crate::definitions::register_definitions(&ctx, self.schemas_to_register.iter().cloned())?;
 
         // 2. Mount declaratively specified Things before signaling ready.
         let runtime = AdapterRuntime::new(ctx.clone(), shutdown.clone(), Arc::clone(&self.state));

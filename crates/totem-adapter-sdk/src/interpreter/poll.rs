@@ -307,36 +307,15 @@ impl<A: PollAdapter> PollInterpreter<A> {
     }
 
     fn register_schemas(&self, ctx: &AdapterContext) -> Result<(), RuntimeError> {
-        for schema in &self.bindings.schemas {
-            match ctx.register_schema(schema.clone()) {
-                Ok(()) => {}
-                // A manifest can be built before the bus exists, which makes the system bus
-                // path look "newly mounted" to the grant table and downgrades a Critical
-                // schema registration to Ask. A schema that is already registered (the host
-                // registered it first) is still usable; a missing one fails closed at emit time.
-                Err(CoreError::Denied(message))
-                    if schema.safety == totem_core::SafetyClass::Critical =>
-                {
-                    tracing::warn!(
-                        adapter = %self.bindings.name,
-                        schema = %schema.name,
-                        reason = %message,
-                        "critical schema registration deferred; host must have registered it"
-                    );
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
+        // A definition that is refused, or defined differently already, stops it with a reason
+        // naming it; one the hub refuses but already holds as it is (a host that registered a
+        // Critical definition first) is fine.
+        crate::definitions::register_definitions(ctx, self.bindings.schemas.iter().cloned())?;
 
         // Register the built-in non-retained response schemas, tolerating identical/existing
         // registrations by the host. Never auto-register an undeclared command_schema as
         // SafetyClass::Standard; the host must pass the full descriptor via `with_schema`.
-        for builtin in [adapter_ack_schema(), adapter_error_schema()] {
-            match ctx.register_schema(builtin) {
-                Ok(()) | Err(CoreError::SchemaConflict(_)) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
+        crate::definitions::register_definitions(ctx, [adapter_ack_schema(), adapter_error_schema()])?;
 
         Ok(())
     }
@@ -1014,6 +993,39 @@ mod tests {
             vec![SchemaTag::new("door.state@1").expect("tag")],
         )
         .with_schedule(PollSchedule::ManualOnly)
+    }
+
+    #[tokio::test]
+    async fn a_built_in_definition_defined_differently_stops_it_with_its_name() {
+        let harness = TestHarness::new();
+        let ack = adapter_ack_schema();
+        harness
+            .register_schema(Schema::new(ack.name.clone(), json!({"type": "object", "description": "another version"})))
+            .expect("the other version registers");
+        let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
+        let interpreter = Arc::new(
+            PollInterpreter::new(
+                TestPoller,
+                bindings("http://127.0.0.1:9".to_string(), SchemaName::parse("door.command@1").expect("schema")),
+                broker,
+            )
+            .expect("interpreter"),
+        );
+        let handle = harness
+            .mount_adapter(Arc::clone(&interpreter) as Arc<dyn Adapter>)
+            .await
+            .expect("mount");
+        // It stops instead of running half working.
+        let reason = loop {
+            match harness.supervisor().status(&handle.principal) {
+                Some(totem_core::AdapterStatus::Failed { message }) => break message,
+                Some(totem_core::AdapterStatus::Running | totem_core::AdapterStatus::Starting) => {
+                    tokio::task::yield_now().await;
+                }
+                other => panic!("expected a failure, got {other:?}"),
+            }
+        };
+        assert!(reason.contains(&format!("{} messages differently", ack.name)), "{reason}");
     }
 
     #[tokio::test]

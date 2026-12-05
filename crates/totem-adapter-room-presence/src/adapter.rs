@@ -244,26 +244,11 @@ fn register_schema_grant(bus_path: &Path, name: &SchemaName) -> Grant {
     .with_follow_new(true)
 }
 
-/// Registers every descriptor this Adapter speaks, tolerating a host that already owns one.
-fn register_descriptors(rt: &AdapterRuntime) {
-    for schema in room_presence_schemas() {
-        match rt.ctx().register_schema(schema.clone()) {
-            Ok(()) => {}
-            Err(CoreError::SchemaConflict(_)) => {
-                tracing::debug!(
-                    schema = %schema.name,
-                    "descriptor already registered by the host; keeping the host's copy"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    schema = %schema.name,
-                    error = %err,
-                    "descriptor registration refused; the host must register it"
-                );
-            }
-        }
-    }
+/// Registers every definition this integration speaks. One that another part of the hub
+/// defines differently, or that the hub refuses and does not hold yet, stops the integration
+/// with a reason naming it, instead of leaving it running half working.
+fn register_descriptors(rt: &AdapterRuntime) -> Result<(), CoreError> {
+    totem_adapter_sdk::register_definitions(rt.ctx(), room_presence_schemas())
 }
 
 /// Maps one pure schema marker to the name the bus knows.
@@ -480,7 +465,7 @@ impl RoomPresenceAdapter {
         let tick_every_secs = config.tick_every_secs;
         let app = builder
             .on_init(move |rt| async move {
-                register_descriptors(&rt);
+                register_descriptors(&rt)?;
                 Ok(())
             })
             .on_run(move |rt| {
