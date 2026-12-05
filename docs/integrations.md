@@ -886,7 +886,9 @@ one after the first. The configuration file below is the alternative.
 saved in the vault.
 
 **Devices that appear:** a thermostat with mode, target and current temperature and humidity,
-plus a comfort reading.
+plus a comfort reading. The thermostat is listed from the moment it is added, before it answers;
+the comfort reading follows when it does. A unit that answers but not as the type chosen says so
+on the integration's status line.
 
 ```toml
 [hvac]

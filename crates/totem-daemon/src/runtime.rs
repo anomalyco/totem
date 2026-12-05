@@ -6445,6 +6445,7 @@ async fn start_hvac_adapters(
     let vault = vault_store
         .cloned()
         .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    let mut started = Vec::new();
     for controller in &section.controllers {
         let kind = match controller.kind.trim().to_ascii_lowercase().as_str() {
             "midea" => HvacKind::MideaAc,
@@ -6501,6 +6502,11 @@ async fn start_hvac_adapters(
             .map_err(|err| adapter_failed("hvac", err))?;
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        started.push((principal, app));
+    }
+    // Every device is started before any is waited for, so each one the person entered is
+    // listed at once, not only after the ones before it have answered or given up.
+    for (principal, app) in started {
         wait_adapter_ready(
             supervisor,
             &principal,

@@ -599,6 +599,34 @@ impl HvacCodec {
         }
     }
 
+    /// The unit the person entered, mounted before it answers so it is listed at once: a
+    /// thermostat with its temperature and humidity. The comfort reading follows when it answers.
+    #[must_use]
+    pub fn entered_mounts(&self) -> Vec<HvacEffect> {
+        vec![HvacEffect::MountThing {
+            key: climate_key(),
+            emitted: vec![
+                tag(THERMOSTAT_SCHEMA_TAG),
+                tag(TEMPERATURE_SCHEMA_TAG),
+                tag(HUMIDITY_SCHEMA_TAG),
+            ],
+            accepted: vec![tag(THERMOSTAT_SCHEMA_TAG)],
+        }]
+    }
+
+    /// What the unit answered as, in one sentence starting with "It", when it answered but not
+    /// as the type it was entered as.
+    #[must_use]
+    pub fn answered_otherwise(&self, state: &HvacState) -> Option<String> {
+        let entered = match self.kind {
+            HvacKind::Venstar => "a Venstar thermostat",
+            HvacKind::MideaAc => "a Midea air conditioner",
+        };
+        (state.polled && state.climate.is_none()).then(|| {
+            format!("It answered, but not as {entered}: check its type in the integration's settings")
+        })
+    }
+
     /// Folds one input into the next state and the effects it implies.
     #[must_use]
     pub fn reduce(&self, state: &HvacState, input: HvacInput) -> (HvacState, Vec<HvacEffect>) {

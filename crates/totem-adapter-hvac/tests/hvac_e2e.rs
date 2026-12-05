@@ -664,3 +664,70 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
         "the thermostat is at 23 degrees, yet the targets published were {published:?}"
     );
 }
+
+/// Whether a device is listed at `path` on the harness's hub.
+fn listed(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+#[tokio::test]
+async fn an_entered_thermostat_is_listed_before_it_answers_and_refuses_a_command_in_words() {
+    let port = {
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .expect("reserve a port");
+        listener.local_addr().expect("local address").port()
+    };
+    let config = HvacConfig::venstar("127.0.0.1")
+        .expect("config validates")
+        .with_port(port)
+        .with_poll_interval(Duration::from_secs(60));
+    let harness = TestHarness::new();
+    harness.mount_app(build_hvac_adapter(config).expect("adapter builds")).await.expect("adapter mounts");
+
+    assert!(listed(&harness, VENSTAR_PATH), "the thermostat entered is listed before it answers");
+    let response = harness
+        .request(VENSTAR_PATH, schemas::thermostat(), json!({ "mode": "heat" }))
+        .await
+        .expect("a correlated error response");
+    assert_eq!(response.schema, schemas::adapter_error());
+    assert_eq!(response.payload["code"], json!("not_connected"), "{}", response.payload);
+}
+
+#[tokio::test]
+async fn a_unit_that_answers_as_another_type_says_so_in_its_status() {
+    // Something answers at the address, but not as a Venstar thermostat.
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("local address").port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_http_request(&mut stream).await;
+            let body = "<html>router</html>";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    let config = HvacConfig::venstar("127.0.0.1")
+        .expect("config validates")
+        .with_port(port)
+        .with_poll_interval(Duration::from_secs(60));
+    let harness = TestHarness::new();
+    harness.mount_app(build_hvac_adapter(config).expect("adapter builds")).await.expect("adapter mounts");
+
+    let health = harness
+        .next_fact_matching("/hvac-venstar/connection", SchemaName::adapter_health(), Duration::from_secs(5))
+        .await
+        .expect("a status after the first poll");
+    assert_eq!(health.payload["status"], json!("degraded"), "{}", health.payload);
+    assert_eq!(
+        health.payload["reason"],
+        json!("It answered, but not as a Venstar thermostat: check its type in the integration's settings")
+    );
+    server.abort();
+}

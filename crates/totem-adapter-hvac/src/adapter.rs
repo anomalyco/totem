@@ -763,7 +763,10 @@ impl Shared {
         }
         match failure {
             None => {
-                rt.connected();
+                match self.codec.answered_otherwise(&self.state.lock()) {
+                    Some(sentence) => rt.answered_otherwise(sentence),
+                    None => rt.connected(),
+                }
                 true
             }
             Some(reason) => {
@@ -792,6 +795,9 @@ fn relative_key(path: &str, prefix: &str) -> SdkResult<ThingKey> {
 
 async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<HandlerResponse> {
     let key = relative_key(req.path().as_str(), &shared.prefix)?;
+    if shared.state.lock().climate.is_none() {
+        return Err(SdkError::handler("not_connected", "the device has not answered yet"));
+    }
     let schema = schema_tag(req.schema())?;
     let effects = shared.reduce(HvacInput::Command {
         key: key.clone(),
@@ -965,6 +971,10 @@ pub fn build_hvac_adapter_with_vault(
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             async move {
+                // The unit the person entered exists from the start, under the name they gave
+                // it, whether or not it answers.
+                let stamp = shared.fence.lock().read_started();
+                shared.apply_poll_effects(&rt, stamp, shared.codec.entered_mounts());
                 // A device that is offline at start-up must not stop the adapter from becoming
                 // ready: the poll loop retries with backoff and the operator sees a diagnostic.
                 if !shared.poll_once(&rt).await {
