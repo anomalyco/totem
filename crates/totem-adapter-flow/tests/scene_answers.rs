@@ -34,12 +34,14 @@ fn switch() -> SchemaName {
 struct Lights {
     manifest: AdapterManifest,
     slow: Duration,
+    /// What the slow light answers with.
+    slow_answer: serde_json::Value,
     received: Arc<Mutex<Vec<String>>>,
     ready: watch::Sender<bool>,
 }
 
 impl Lights {
-    fn new(slow: Duration) -> Arc<Self> {
+    fn new(slow: Duration, slow_answer: serde_json::Value) -> Arc<Self> {
         let me = PrincipalId::new("/adapters/lights").unwrap();
         let own = GrantTarget::PathGlob(PathGlob::new("/home/**").unwrap());
         let mut bus_grants = vec![Grant::new(
@@ -75,6 +77,7 @@ impl Lights {
                 sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
             },
             slow,
+            slow_answer,
             received: Arc::new(Mutex::new(Vec::new())),
             ready: watch::channel(false).0,
         })
@@ -101,10 +104,10 @@ impl Adapter for Lights {
         let slow_sub = subs.pop().expect("slow");
         let quick_sub = subs.pop().expect("quick");
         loop {
-            let (delivery, delay) = tokio::select! {
+            let (delivery, delay, payload) = tokio::select! {
                 _ = shutdown.changed() => break,
-                d = quick_sub.recv() => (d, Duration::ZERO),
-                d = slow_sub.recv() => (d, self.slow),
+                d = quick_sub.recv() => (d, Duration::ZERO, json!({ "on": true })),
+                d = slow_sub.recv() => (d, self.slow, self.slow_answer.clone()),
             };
             let Some(delivery) = delivery else { break };
             self.received.lock().push(delivery.event.path.as_str().to_owned());
@@ -115,8 +118,7 @@ impl Adapter for Lights {
             let request = delivery.event;
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
-                let answer =
-                    Event::response_to(&request, switch(), json!({ "on": true }), ctx.principal().clone(), Origin::Adapter);
+                let answer = Event::response_to(&request, switch(), payload, ctx.principal().clone(), Origin::Adapter);
                 let _ = ctx.emit(answer);
             });
         }
@@ -142,6 +144,15 @@ fn evening() -> SceneSpec {
 }
 
 async fn activate(config: FlowEngineConfig, slow: Duration, deadline_ms: u64) -> (SceneActivateResponse, Vec<String>) {
+    activate_answering(config, slow, deadline_ms, json!({ "on": true })).await
+}
+
+async fn activate_answering(
+    config: FlowEngineConfig,
+    slow: Duration,
+    deadline_ms: u64,
+    slow_answer: serde_json::Value,
+) -> (SceneActivateResponse, Vec<String>) {
     let bus = EventBus::new("bus-scene-answers");
     let supervisor = Supervisor::new(Arc::clone(&bus));
     let admin = PrincipalId::new("/principals/admin").unwrap();
@@ -158,7 +169,7 @@ async fn activate(config: FlowEngineConfig, slow: Duration, deadline_ms: u64) ->
             ))
             .unwrap();
     }
-    let lights = Lights::new(slow);
+    let lights = Lights::new(slow, slow_answer);
     supervisor.start_root_adapter(Arc::clone(&lights) as Arc<dyn Adapter>).unwrap();
     let mut ready = lights.ready.subscribe();
     while !*ready.borrow() {
@@ -223,4 +234,21 @@ async fn a_scenes_answer_names_the_devices_that_did_not_answer() {
     assert!(response.refused_paths.is_empty(), "{response:?}");
     assert!(response.not_sent_paths.is_empty(), "{response:?}");
     assert!(response.unresolved_paths.is_empty(), "{response:?}");
+}
+
+#[tokio::test]
+async fn a_device_its_integration_cannot_reach_is_told_as_not_answering_never_as_set() {
+    // The integration answers at once for the device it cannot reach: it did not do it.
+    let not_reached = json!({ "ok": false, "code": "not_connected", "message": "the device has not answered yet" });
+    let (response, _) = activate_answering(FlowEngineConfig::new(), Duration::ZERO, 5_000, not_reached).await;
+    assert_eq!(response.confirmed, 1, "only the light that answered was set: {response:?}");
+    assert_eq!(response.no_answer, 1, "{response:?}");
+    assert_eq!(response.no_answer_paths, vec![SLOW.to_owned()], "{response:?}");
+    assert_eq!(response.rejected, 0, "{response:?}");
+
+    // One that was reached but would not take the setting refused it.
+    let refused = json!({ "ok": false, "code": "unsupported_schema", "message": "no" });
+    let (response, _) = activate_answering(FlowEngineConfig::new(), Duration::ZERO, 5_000, refused).await;
+    assert_eq!(response.confirmed, 1, "{response:?}");
+    assert_eq!(response.refused_paths, vec![SLOW.to_owned()], "{response:?}");
 }

@@ -157,6 +157,15 @@ off by something an assistant did never reaches a lock, garage door, cover, valv
 Didn't finish: the change to /garden/valve was refused, because it follows from something an assistant did and only a person may allow it.
 ```
 
+A device that does not answer (switched off, unplugged or off the network) does not do the
+change, so the run does not finish either, and names the device:
+
+```text
+Didn't finish: Desk strip did not answer.
+```
+
+A scene with a device that does not answer sets the others and says which did not answer.
+
 ### A time that came while the hub was down
 
 A routine at a time of day whose time came while the hub was stopped or starting:

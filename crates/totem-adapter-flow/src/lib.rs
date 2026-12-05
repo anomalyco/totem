@@ -21,6 +21,7 @@ pub mod timing;
 pub mod toggle;
 pub mod zone;
 
+use totem_protocol::answer::Refusal;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -2979,9 +2980,20 @@ fn dispatch_outputs(
                     let _permit = permit;
                     match send_request(&req_ctx, out, for_caller).await {
                         Ok(resp) => match resp.kind {
-                            EventKind::Response { .. } => {
-                                req_stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
-                            }
+                            // An answer that says the device did not do it is no confirmation:
+                            // the run did not finish, and says which device and why.
+                            EventKind::Response { .. } => match Refusal::of(&resp.payload) {
+                                None => {
+                                    req_stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Some(refusal) => {
+                                    req_stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(sink) = &refusals {
+                                        let words = answer_words(&device_name(&req_ctx, &target), refusal);
+                                        sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
+                                    }
+                                }
+                            },
                             EventKind::Rejection {
                                 reason: RejectionReason::LoopDetected { detail },
                                 ..
@@ -3001,7 +3013,7 @@ fn dispatch_outputs(
                                     "flow request rejected"
                                 );
                                 if let Some(sink) = &refusals {
-                                    let words = refusal_words(&target, &reason);
+                                    let words = refusal_words(&device_name(&req_ctx, &target), &reason);
                                     sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
                                 }
                             }
@@ -3065,8 +3077,37 @@ fn refused_run(run: RoutineRun, words: &str) -> RoutineRun {
     RoutineRun { outcome: RunOutcome::Failed, summary: format!("Didn't finish: {words}."), ..run }
 }
 
-/// Why a routine's change to `path` was refused, in words.
-fn refusal_words(path: &Path, reason: &RejectionReason) -> String {
+/// The name a person knows the device at `path` by: the name it was given (`name@1`), else its
+/// path.
+fn device_name(ctx: &AdapterContext, path: &Path) -> String {
+    let named = ctx
+        .subscribe_observer(
+            RouteFilter::new(
+                GrantTarget::ExactPath(path.clone()),
+                SchemaPattern::Exact(totem_adapter_sdk::names::name()),
+            )
+            .with_retained(true),
+            DeliveryClass::Latest { capacity: 1 },
+        )
+        .try_recv()
+        .and_then(|delivery| {
+            delivery.event.payload.get("name").and_then(Value::as_str).map(str::to_owned)
+        });
+    named.unwrap_or_else(|| path.to_string())
+}
+
+/// Why the device called `name` did not do a routine's change, from what it answered.
+fn answer_words(name: &str, refusal: Refusal) -> String {
+    match refusal {
+        Refusal::Unreachable => format!("{name} did not answer"),
+        Refusal::NotAccepted => format!("{name} did not take the change"),
+        Refusal::Failed => format!("{name} could not make the change"),
+    }
+}
+
+/// Why a routine's change to the device called `path` (its name, when it has one) was refused,
+/// in words.
+fn refusal_words(path: &str, reason: &RejectionReason) -> String {
     match reason {
         RejectionReason::Denied { detail } if detail.contains("assistant") => format!(
             "the change to {path} was refused, because it follows from something an assistant did \
@@ -4213,10 +4254,22 @@ async fn dispatch_scene_activation(
             // A scene is activated for the one who asked: each change is theirs.
             let outcome = match ctx.request_for_caller(event).await {
                 Ok(resp) => match resp.kind {
-                    EventKind::Response { .. } => {
-                        stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
-                        SettingState::Confirmed
-                    }
+                    // An answer that says the device did not do it is no confirmation: its
+                    // integration could not reach it, or it would not take the setting.
+                    EventKind::Response { .. } => match Refusal::of(&resp.payload) {
+                        None => {
+                            stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
+                            SettingState::Confirmed
+                        }
+                        Some(Refusal::Unreachable) => {
+                            stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                            SettingState::NoAnswer
+                        }
+                        Some(_) => {
+                            stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                            SettingState::Refused
+                        }
+                    },
                     EventKind::Rejection {
                         reason: RejectionReason::LoopDetected { .. },
                         ..
