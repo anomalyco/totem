@@ -191,7 +191,7 @@ fn every_scene_row_can_be_opened_and_activated_by_name_from_the_accessibility_tr
     for scene in &rt.state.scenes {
         assert!(buttons.contains(&format!("Open {}", scene.name).as_str()), "{}: {buttons:?}", scene.name);
         assert!(
-            buttons.iter().any(|b| b.starts_with(|c: char| c == 'A' || c == 'P') && b.ends_with(&format!(" {}", scene.name))),
+            buttons.iter().any(|b| b.starts_with(['A', 'P']) && b.ends_with(&format!(" {}", scene.name))),
             "no Activate for {}: {buttons:?}",
             scene.name
         );
