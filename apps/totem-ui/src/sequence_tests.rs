@@ -6,6 +6,7 @@
 use rune::TextEdit;
 
 use crate::devices::demo::paths;
+use crate::devices::ui::DeviceMsg;
 use crate::rooms::RoomsMsg;
 use crate::state::{Msg, Section, State, update};
 
@@ -18,6 +19,10 @@ fn demo() -> State {
 
 fn rooms(s: &mut State, msg: RoomsMsg) -> Vec<crate::state::Effect> {
     update(s, Msg::Rooms(msg))
+}
+
+fn expand(s: &mut State, path: &str) {
+    let _ = update(s, Msg::Device(DeviceMsg::ToggleExpanded(path.to_owned())));
 }
 
 fn offline() -> State {
@@ -51,4 +56,19 @@ fn moving_or_renaming_a_device_while_the_hub_is_offline_is_refused_on_its_row() 
     assert_eq!(s.device_name(paths::FLOOR_LAMP), "Floor Lamp");
     let said = s.devices.failures.get(paths::FLOOR_LAMP).cloned().unwrap_or_default();
     assert!(said.contains("kept its name") && said.contains("offline"), "{said:?}");
+}
+
+#[test]
+fn closing_a_device_closes_its_room_picker_and_name_field() {
+    let mut s = demo();
+    expand(&mut s, paths::FLOOR_LAMP);
+    expand(&mut s, paths::TV);
+    rooms(&mut s, RoomsMsg::TogglePicker(paths::FLOOR_LAMP.to_owned()));
+    rooms(&mut s, RoomsMsg::StartRenameDevice(paths::TV.to_owned()));
+    // Closing the other device leaves this one's picker alone.
+    expand(&mut s, paths::TV);
+    assert!(s.rooms.rename.is_none(), "the closed device's name field closes with it");
+    assert_eq!(s.rooms.picker.as_ref().map(|p| p.path.as_str()), Some(paths::FLOOR_LAMP));
+    expand(&mut s, paths::FLOOR_LAMP);
+    assert!(s.rooms.picker.is_none(), "opening the lamp again starts closed, not mid-choice");
 }

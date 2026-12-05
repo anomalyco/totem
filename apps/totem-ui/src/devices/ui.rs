@@ -143,7 +143,16 @@ pub enum DeviceMsg {
 pub fn update(state: &mut State, msg: DeviceMsg) -> Vec<Effect> {
     match msg {
         DeviceMsg::ToggleExpanded(path) => {
-            if !state.devices.expanded.remove(&path) {
+            if state.devices.expanded.remove(&path) {
+                // Closing a device closes what was open inside it, so opening it again never
+                // starts mid-choice.
+                if state.rooms.picker.as_ref().is_some_and(|p| p.path == path) {
+                    state.rooms.picker = None;
+                }
+                if state.rooms.rename.as_ref().is_some_and(|r| r.path == path) {
+                    state.rooms.rename = None;
+                }
+            } else {
                 state.devices.expanded.insert(path);
             }
             Vec::new()
