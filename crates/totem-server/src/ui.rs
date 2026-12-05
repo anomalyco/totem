@@ -14,6 +14,11 @@
 //! build is never served stale; only file names that carry a content hash are cached for a
 //! year. The choices are pure functions ([`negotiate`], [`cache_control_for`],
 //! [`etag_matches`]) with unit tests.
+//!
+//! Every answer from here carries the web app's content security policy ([`page_policy`]):
+//! the app's own scripts and its wasm may run, inline scripts only by the hash of their exact
+//! text, and nothing may load from anywhere but the hub or frame the app. A `HEAD` answer
+//! carries the `Content-Length` its `GET` would.
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -293,6 +298,59 @@ pub fn is_app_route(segments: &[String]) -> bool {
     segments.last().is_none_or(|last| !last.contains('.'))
 }
 
+/// The policy for the web app's files: everything from the hub itself, the wasm bundle
+/// compiled, inline scripts only when their hash is listed, no framing, no plugins.
+pub fn page_policy(inline_script_hashes: &[String]) -> String {
+    let mut script_src = String::from("'self' 'wasm-unsafe-eval'");
+    for hash in inline_script_hashes {
+        script_src.push_str(&format!(" 'sha256-{hash}'"));
+    }
+    format!(
+        "default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; \
+         connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'none'"
+    )
+}
+
+/// The base64 SHA-256 of each inline `<script>` in `html` (those without `src`), hashed the
+/// way a browser does: the element's text with line endings made `\n`.
+pub fn inline_script_hashes(html: &[u8]) -> Vec<String> {
+    use base64::Engine as _;
+    let text = String::from_utf8_lossy(html);
+    let lower = text.to_ascii_lowercase();
+    let mut hashes = Vec::new();
+    let mut from = 0;
+    while let Some(start) = lower[from..].find("<script").map(|at| at + from) {
+        let Some(open_end) = lower[start..].find('>').map(|at| at + start) else {
+            break;
+        };
+        let Some(close) = lower[open_end..].find("</script").map(|at| at + open_end) else {
+            break;
+        };
+        let open_tag = &lower[start..open_end];
+        let has_src = open_tag
+            .split(|c: char| c.is_ascii_whitespace())
+            .any(|attribute| attribute == "src" || attribute.starts_with("src="));
+        if !has_src {
+            let body = text[open_end + 1..close].replace("\r\n", "\n").replace('\r', "\n");
+            hashes.push(
+                base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body.as_bytes())),
+            );
+        }
+        from = close;
+    }
+    hashes
+}
+
+fn set_policy(response: &mut Response, policy: &str) {
+    if let Ok(value) = HeaderValue::from_str(policy) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+}
+
 fn plain_response(status: StatusCode, content_type: &'static str, body: Body) -> Response {
     let mut response = (status, body).into_response();
     let headers = response.headers_mut();
@@ -302,6 +360,7 @@ fn plain_response(status: StatusCode, content_type: &'static str, body: Body) ->
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    set_policy(&mut response, &page_policy(&[]));
     response
 }
 
@@ -430,6 +489,11 @@ async fn file_response(
             available.push(Encoding::Gzip);
         }
     }
+    let policy = if content_type.starts_with("text/html") {
+        page_policy(&inline_script_hashes(&asset.bytes))
+    } else {
+        page_policy(&[])
+    };
     let chosen = negotiate(accept, &available);
     let entry = cached(&asset, chosen == Encoding::Gzip && gzipped.is_none()).await;
     // Whatever cannot be produced (a failed on-the-fly gzip) falls back to the plain file.
@@ -449,6 +513,7 @@ async fn file_response(
     } else {
         plain_response(StatusCode::OK, content_type, Body::from(body))
     };
+    set_policy(&mut response, &policy);
     let out = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&etag) {
         out.insert(header::ETAG, value);
@@ -468,18 +533,16 @@ async fn file_response(
 
 /// Answers a non-`/v1` request: a static file, the app's `index.html`, or the
 /// "not installed" page.
+///
+/// A `HEAD` request gets the same answer as `GET`, body included: the router sets
+/// `Content-Length` from the body and then drops it, so the length is the one `GET` sends.
 pub async fn serve(
     assets: &UiAssets,
-    method: &Method,
+    _method: &Method,
     request_path: &str,
     headers: &HeaderMap,
 ) -> Response {
-    let head_only = method == Method::HEAD;
-    let mut response = serve_inner(assets, request_path, headers).await;
-    if head_only {
-        *response.body_mut() = Body::empty();
-    }
-    response
+    serve_inner(assets, request_path, headers).await
 }
 
 async fn serve_inner(assets: &UiAssets, request_path: &str, headers: &HeaderMap) -> Response {
@@ -585,6 +648,20 @@ mod tests {
         assert!(is_compressible("text/html; charset=utf-8"));
         assert!(!is_compressible("image/png"));
         assert!(!is_compressible("font/woff2"));
+    }
+
+    #[test]
+    fn inline_scripts_are_hashed_and_scripts_with_a_source_are_not() {
+        use base64::Engine as _;
+        let html = b"<script>a()</script>\r\n<SCRIPT type=\"module\">\r\nb()\r\n</SCRIPT>\n<script src=\"app.js\"></script><script type=module src=x.js></script>";
+        let hash = |text: &str| {
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(text.as_bytes()))
+        };
+        assert_eq!(inline_script_hashes(html), vec![hash("a()"), hash("\nb()\n")]);
+        let policy = page_policy(&inline_script_hashes(html));
+        assert!(policy.contains(&format!("'sha256-{}'", hash("a()"))));
+        assert!(policy.contains("frame-ancestors 'none'"));
+        assert!(!policy.contains("'unsafe-eval'"));
     }
 
     #[test]
