@@ -1699,6 +1699,7 @@ impl DaemonRuntime {
             )
             .map_err(|err| http_failed(bind_addr, err.into()))?
             .with_ui(web_app.assets())
+            .with_host_policy(config.daemon.host_policy()?)
             .with_integration_admin(Arc::new(admin.with_rooms(hub_rooms.clone())))
             .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>)),
         );
@@ -4892,6 +4893,7 @@ pub struct DaemonHttpAdapter {
     ui: UiAssets,
     integration_admin: Option<Arc<dyn totem_server::IntegrationAdmin>>,
     rooms: Option<Arc<dyn totem_server::RoomsStore>>,
+    host_policy: totem_server::HostPolicy,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
 }
@@ -4937,6 +4939,7 @@ impl DaemonHttpAdapter {
             ui: UiAssets::None,
             integration_admin: None,
             rooms: None,
+            host_policy: totem_server::HostPolicy::loopback_only(),
             bound_addr_tx,
             bound_addr_rx,
         })
@@ -4957,6 +4960,12 @@ impl DaemonHttpAdapter {
     /// Keeps rooms in `rooms`, when the hub could open them.
     pub(crate) fn with_rooms(mut self, rooms: Option<Arc<dyn totem_server::RoomsStore>>) -> Self {
         self.rooms = rooms;
+        self
+    }
+
+    /// Answers the names in `[daemon] allowed_hosts` too.
+    pub(crate) fn with_host_policy(mut self, policy: totem_server::HostPolicy) -> Self {
+        self.host_policy = policy;
         self
     }
 
@@ -4998,21 +5007,27 @@ impl Adapter for DaemonHttpAdapter {
         .layer(from_fn_with_state(auth_state, authorize_request))
             .layer(ConcurrencyLimitLayer::new(256));
 
-        // The listener answers even the requests the HTTP library refuses itself (too long an
-        // address, too large headers) in the API's error envelope.
-        axum::serve(totem_server::EnvelopeListener::new(listener), router)
-            .with_graceful_shutdown(async move {
-                loop {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                    if shutdown.changed().await.is_err() {
-                        break;
-                    }
+        let stopped = async move {
+            loop {
+                if *shutdown.borrow() {
+                    break;
                 }
-            })
-            .await
-            .map_err(|err| CoreError::Adapter(format!("http server terminated: {err}")))
+                if shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        // The front door (allowed names, cross-site changes, hardening headers, limits on
+        // slow, stuck and oversized clients) wraps everything above.
+        totem_server::serve(
+            listener,
+            router,
+            self.host_policy.clone(),
+            totem_server::ServeLimits::default(),
+            stopped,
+        )
+        .await
+        .map_err(|err| CoreError::Adapter(format!("http server terminated: {err}")))
     }
 }
 

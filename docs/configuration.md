@@ -29,6 +29,7 @@ state_db = "/var/lib/totem/state.db"
 log_level = "info"
 log_format = "json"
 ui_dir = "/opt/totem/ui"
+allowed_hosts = ["totem.home.arpa"]
 ```
 
 | Setting | Default | What it does |
@@ -42,6 +43,7 @@ ui_dir = "/opt/totem/ui"
 | `log_level` | `"info"` | `"error"`, `"warn"`, `"info"`, `"debug"` or `"trace"`. |
 | `log_format` | `"human"` | `"human"` or `"json"` (one JSON object per line). |
 | `ui_dir` | found next to `totemd` | The web app's folder. |
+| `allowed_hosts` | `[]` | Names you open the hub by, besides `localhost` and addresses such as `192.168.1.20`. Add `":443"` or another port to allow a name on that port only. The hub refuses a request for any other name, so a web page cannot reach it by pointing its own name at your hub. See [Security](security.md#which-names-the-hub-answers-to). |
 | `safety_profile` | `"standard"` | `"side_by_side_readonly"` lets only integrations that read start, and keeps Home Assistant read only. |
 | `keep_camera_events` | `false` | Keep camera detections and doorbell rings in history. Off, they reach routines and the app as they happen and are never stored. See [Security](security.md#camera-detections-and-doorbell-rings). |
 

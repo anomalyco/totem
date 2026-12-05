@@ -17,7 +17,53 @@ outside your home, see [Remote access](remote-access.md).
 
 To use the app from other devices in your home, set `bind_addr = "0.0.0.0:8787"`. Everyone on
 your network can then reach the sign-in page, but nothing works without an access token. The
-hub speaks plain HTTP, so do this only on a network you trust.
+hub speaks plain HTTP, so do this only on a network you trust. `totemd check` and the message
+the hub prints when it starts both say so whenever `bind_addr` is not `127.0.0.1`.
+
+## Which names the hub answers to
+
+A web page you visit cannot normally talk to your hub, but it can try a trick called DNS
+rebinding: it points a name it owns at your hub's address, and your browser then treats the hub
+as part of that page. The browser still sends the page's own name with every request, so the
+hub refuses any request for a name it does not know. It answers to:
+
+- `localhost` and names ending in `.localhost`, which browsers keep on your own computer;
+- an address written as numbers, such as `127.0.0.1` or `192.168.1.20` (nobody can point an
+  address at your hub);
+- the names you list in `allowed_hosts` under `[daemon]`, such as `totem.home.arpa`.
+
+If you open the hub by a name, for example one your router gives it or one in front of a
+reverse proxy, add that name:
+
+```toml
+[daemon]
+allowed_hosts = ["totem.home.arpa"]
+```
+
+A refused request gets a short answer that names the name and says where to add it.
+
+The hub also refuses any change (adding a room, turning on a light) sent by a page from another
+website, even one that somehow had a token, and never tells a browser that another website may
+read its answers.
+
+## What every answer carries
+
+- **No framing.** Another website cannot show the hub's app inside its own page to trick you
+  into clicking its buttons (`X-Frame-Options: DENY` and `frame-ancestors 'none'`).
+- **A content security policy.** The app's page may run only the app's own files and the
+  short scripts in its own page, and may connect only to the hub.
+- **No sniffing and no referrer.** Files are used only as what they say they are, and links you
+  follow from the app do not tell the other site your hub's address.
+- **No caching of your data.** Answers from the API are not stored by the browser. The app's
+  `index.html` is checked for a new version on every visit.
+
+## Slow, stuck and oversized requests
+
+One client cannot hold up the others. The hub serves at most 512 connections at once and
+answers more with "too many connections"; it closes a connection whose request has not arrived
+within 30 seconds, and drops one that stops reading what the hub sends, including a live event
+stream, after 60 seconds. Requests with headers over 32 KiB, an address over 8 KiB or a body
+over 1 MiB are refused with a plain message.
 
 ## The access token
 
@@ -25,7 +71,10 @@ The access token is the key to your home: whoever has it can do anything the app
 creates it on first start in `<data_dir>/access-token`, readable only by the hub's user, and keeps
 it across restarts.
 
-- `totemd token` prints it and a sign-in link. Treat the link like the token.
+- `totemd token` prints it and a sign-in link. Treat the link like the token. The token is
+  after the `#` in the link, a part browsers never send to the hub or any other server, and the
+  app removes it from the address bar as soon as it starts. The hub never accepts a token in
+  the address itself (after a `?`), so it cannot end up in a log.
 - The web app keeps it in your browser's storage; the macOS app in a settings file readable only
   by you.
 - If it leaks, delete the `access-token` file and restart the hub. It creates a new one, and

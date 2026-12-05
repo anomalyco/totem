@@ -49,7 +49,8 @@ pub struct EnvelopeIo<T> {
 }
 
 impl<T> EnvelopeIo<T> {
-    fn new(inner: T) -> Self {
+    /// Wraps one connection.
+    pub fn new(inner: T) -> Self {
         Self { inner, pending: Vec::new(), sent: 0 }
     }
 }

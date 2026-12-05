@@ -653,6 +653,10 @@ fn run_check(flag: Option<&Path>) -> CliResult {
         "Hub",
         banner::open_url(config.daemon.bind_addr)
     );
+    if let Some([reach, plain]) = banner::network_notice(config.daemon.bind_addr) {
+        println!("  {:<11}{reach}", "Network");
+        println!("  {:<11}{plain}", "");
+    }
     println!("  {:<11}{}", "Data", config.daemon.data_dir.display());
     match access::access_token_file(&config) {
         Some(file) => println!("  {:<11}{}", "Token", file.display()),

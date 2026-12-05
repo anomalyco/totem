@@ -28,6 +28,21 @@ pub fn open_url(addr: SocketAddr) -> String {
     }
 }
 
+/// What to say when the hub listens beyond this computer (any address but loopback): that
+/// other devices can reach it, and that it speaks plain HTTP. `None` on loopback.
+pub fn network_notice(addr: SocketAddr) -> Option<[String; 2]> {
+    if addr.ip().is_loopback() {
+        return None;
+    }
+    Some([
+        format!(
+            "other devices on your network can reach the hub on port {}",
+            addr.port()
+        ),
+        "it speaks plain HTTP, so use this only on a network you trust".to_string(),
+    ])
+}
+
 /// One-click sign-in link carrying the access token in the URL fragment.
 ///
 /// The fragment never reaches the server or its logs; the web app reads it once.
@@ -98,12 +113,9 @@ pub struct BannerInput<'a> {
 pub fn render(input: &BannerInput<'_>) -> String {
     let mut out = format!("Totem {} is running\n", input.version);
     out.push_str(&format!("  {:<10}{}\n", "Open", open_url(input.http_addr)));
-    if input.http_addr.ip().is_unspecified() {
-        out.push_str(&format!(
-            "  {:<10}other devices can connect on port {}\n",
-            "Network",
-            input.http_addr.port()
-        ));
+    if let Some([reach, plain]) = network_notice(input.http_addr) {
+        out.push_str(&format!("  {:<10}{reach}\n", "Network"));
+        out.push_str(&format!("  {:<10}{plain}\n", ""));
     }
     out.push_str(&format!(
         "  {:<10}run `totemd token` for a one-click link\n",
@@ -185,9 +197,31 @@ mod tests {
             homekit: true,
             now_ms: 0,
         });
-        assert!(text.contains("other devices can connect on port 8787"));
+        assert!(text.contains(
+            "  Network   other devices on your network can reach the hub on port 8787\n\
+             \x20           it speaks plain HTTP, so use this only on a network you trust\n"
+        ));
         assert!(text.contains("no integrations yet"));
         assert!(text.contains("`totemd homekit`"));
+    }
+
+    #[test]
+    fn a_hub_on_a_network_address_says_so_and_loopback_does_not() {
+        for bind in ["192.168.1.20:8787", "[::]:8787", "0.0.0.0:8787"] {
+            let addr: SocketAddr = bind.parse().expect("addr");
+            let text = render(&BannerInput {
+                version: "0.1.0",
+                http_addr: addr,
+                integrations: Vec::new(),
+                homekit: false,
+                now_ms: 0,
+            });
+            assert!(text.contains("can reach the hub on port 8787"), "{bind}: {text}");
+            assert!(text.contains("plain HTTP"), "{bind}: {text}");
+        }
+        for bind in ["127.0.0.1:8787", "[::1]:8787"] {
+            assert!(network_notice(bind.parse().expect("addr")).is_none(), "{bind}");
+        }
     }
 
     #[test]
