@@ -44,6 +44,9 @@ pub struct HubLookup {
     /// A hub was found running through its data folder although its configuration did not
     /// load; `url` is where it answers.
     pub found_running: bool,
+    /// The configuration file was named with `--config` or `$TOTEM_CONFIG`: it is used, or
+    /// the command stops. It never falls back to another hub.
+    pub named: bool,
 }
 
 /// A configuration file that did not load, and whether the command can still go ahead.
@@ -118,8 +121,12 @@ pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLook
         .map(|u| trim_url(&u))
         .unwrap_or_else(|| DEFAULT_URL.to_owned());
     let config_problem = hub.config_problem.as_ref().map(|report| {
-        let stop = named_url.is_none() && !hub.found_running;
-        let next = if stop {
+        let stop = !hub.found_running && (hub.named || named_url.is_none());
+        let next = if stop && hub.named {
+            "Nothing was sent to any hub: the file you named is used or nothing is. Fix the file \
+             (run `totemd check --config <file>` to check it), or name the right one."
+                .to_owned()
+        } else if stop {
             "No running hub could be found without it. Fix the file (run `totemd check` to \
              check it), or pass --url."
                 .to_owned()
@@ -180,17 +187,21 @@ pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLook
 /// Reads the hub's configuration on this machine, the same way `totemd` finds it.
 pub fn discover(config_flag: Option<&Path>) -> HubLookup {
     let mut lookup = HubLookup::default();
-    let path = match locate::locate_from_env(config_flag) {
-        Ok(Located::Found(path, _)) => path,
+    let (path, origin) = match locate::locate_from_env(config_flag) {
+        Ok(Located::Found(path, origin)) => (path, origin),
         Ok(Located::Missing { .. }) => {
             lookup.problem = Some("No hub configuration was found on this machine.".to_owned());
             return lookup;
         }
         Err(message) => {
+            // Only a named file (`--config`, `$TOTEM_CONFIG`) can be missing here.
+            lookup.named = true;
+            lookup.config_problem = Some(capitalize(&message));
             lookup.problem = Some(format!("{}.", first_sentence(&message)));
             return lookup;
         }
     };
+    lookup.named = origin != locate::Origin::Default;
     lookup.config = Some(path.clone());
     let config = match DaemonConfig::load(&path) {
         Ok(config) => config,
@@ -198,7 +209,7 @@ pub fn discover(config_flag: Option<&Path>) -> HubLookup {
             lookup.config_problem = Some(config_report::render(&path, &err));
             // A hub that started before the file broke still answers: find it through its
             // data folder, where it records its address while it runs.
-            for guess in locate::guess_hub_paths(&path) {
+            for guess in locate::guess_hub_paths(&path, &origin) {
                 if let Some(url) = locate::running_hub_address(&guess.data_dir) {
                     lookup.url = Some(url);
                     lookup.found_running = true;
@@ -280,6 +291,14 @@ fn one_line(report: &str) -> String {
         }
     }
     out
+}
+
+fn capitalize(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 fn first_sentence(message: &str) -> String {
@@ -373,6 +392,25 @@ mod tests {
         assert!(warn.message.contains("bind_addr"), "{}", warn.message);
         // An address given on the command line is used too.
         assert!(!resolve(Some("http://127.0.0.1:9000"), None, &broken).config_problem.expect("said").stop);
+    }
+
+    #[test]
+    fn a_named_configuration_that_does_not_load_always_stops() {
+        let report = "Problem in /srv/other/totem.toml\n  [daemon] bind_addr: invalid socket address syntax\n  Fix: correct the value";
+        let named = HubLookup {
+            config: Some(PathBuf::from("/srv/other/totem.toml")),
+            config_problem: Some(report.to_owned()),
+            named: true,
+            ..HubLookup::default()
+        };
+        let stop = resolve(None, None, &named).config_problem.expect("said");
+        assert!(stop.stop);
+        assert!(stop.message.contains("Nothing was sent to any hub"), "{}", stop.message);
+        // Even with an address given, a named file that does not load stops the command.
+        assert!(resolve(Some("http://127.0.0.1:9000"), None, &named).config_problem.expect("said").stop);
+        // Its own hub, found through the data folder the file names, is still that file's hub.
+        let own = HubLookup { url: Some("http://127.0.0.1:18803".to_owned()), found_running: true, ..named };
+        assert!(!resolve(None, None, &own).config_problem.expect("said").stop);
     }
 
     #[test]

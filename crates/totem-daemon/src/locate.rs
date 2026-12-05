@@ -167,21 +167,25 @@ pub struct HubPathsGuess {
 
 /// Best guesses at a hub's data folder for a configuration file that does not load, so a
 /// running hub can still be found. Values that cannot be read plainly are skipped.
-pub fn guess_hub_paths(config_path: &Path) -> Vec<HubPathsGuess> {
-    let mut guesses = Vec::new();
-    let daemon = std::fs::read_to_string(config_path)
+///
+/// The default data folder in `$HOME` is only a guess for a file found in a default place:
+/// a file the person named belongs to its own hub, never to the one in `$HOME`.
+pub fn guess_hub_paths(config_path: &Path, origin: &Origin) -> Vec<HubPathsGuess> {
+    let daemon = crate::config::read_config_file(config_path)
         .ok()
-        .and_then(|text| text.parse::<toml::Table>().ok())
+        .and_then(|text| text.trim_start_matches('\u{feff}').parse::<toml::Table>().ok())
         .and_then(|table| table.get("daemon").and_then(|d| d.as_table()).cloned());
+    let base = crate::config::config_folder(config_path);
     let plain_path = |key: &str| {
         daemon
             .as_ref()
             .and_then(|d| d.get(key))
             .and_then(|value| value.as_str())
             .filter(|value| !value.contains('$') && !value.trim().is_empty())
-            .map(PathBuf::from)
+            .map(|value| base.join(value))
     };
     let token_file = plain_path("root_token_file");
+    let mut guesses = Vec::new();
     if let Some(data_dir) = plain_path("data_dir") {
         guesses.push(HubPathsGuess {
             token_file: token_file
@@ -189,6 +193,9 @@ pub fn guess_hub_paths(config_path: &Path) -> Vec<HubPathsGuess> {
                 .unwrap_or_else(|| data_dir.join(crate::access::ACCESS_TOKEN_FILE)),
             data_dir,
         });
+    }
+    if *origin != Origin::Default {
+        return guesses;
     }
     if let Some(home) = home_dir() {
         let data_dir = first_run_paths(&home).1;
@@ -456,7 +463,7 @@ mod tests {
             "[daemon]\nbind_addr = \"127.0.0.1:oops\"\ndata_dir = \"/srv/totem\"\n",
         )
         .expect("write");
-        let guesses = guess_hub_paths(&config);
+        let guesses = guess_hub_paths(&config, &Origin::Default);
         assert_eq!(
             guesses.first(),
             Some(&HubPathsGuess {

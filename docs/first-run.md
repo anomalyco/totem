@@ -36,7 +36,12 @@ on your network.
 
 In this order: the `--config` option, the `TOTEM_CONFIG` environment variable, `totem.toml` in
 the current folder, `/etc/totem/totem.toml`, then `~/.config/totem/totem.toml`. Only when none
-exists does it write a new one.
+exists does it write a new one. `totemd check` names the file it used.
+
+A file you name with `--config` or `TOTEM_CONFIG` is used, or the command stops with what is
+wrong and how to fix it: `totemd` and `totem` never fall back to another file or to the hub in
+your home folder. If the file is a folder, cannot be read, is not UTF-8 text or names an
+environment variable that is not set, the message names the file and the fix.
 
 To write a starter configuration without starting the hub:
 
@@ -74,6 +79,8 @@ totemd check
 Configuration OK: ~/.config/totem/totem.toml
   Hub        http://127.0.0.1:8787
   Data       ~/.local/share/totem
+  State      ~/.local/share/totem/state.db
+  Vault      ~/.local/share/totem/vault.bin
   Token      ~/.local/share/totem/access-token
   Web app    ~/.cargo/bin/../share/totem/ui (installed with the hub)
   Status     a hub is running with this data folder
