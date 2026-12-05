@@ -765,11 +765,7 @@ fn condition_words(condition: &Value, devices: &[Device]) -> String {
         },
         Some("time") => {
             let predicate = condition.get("predicate").cloned().unwrap_or(Value::Null);
-            if predicate.get("op").and_then(Value::as_str) == Some("day_of_week") {
-                "it's one of its days".to_owned()
-            } else {
-                "it's within its hours".to_owned()
-            }
+            time_words(&predicate)
         }
         Some("state") => {
             let name = device_name(condition.get("path").and_then(Value::as_str).unwrap_or_default());
@@ -793,10 +789,78 @@ fn condition_words(condition: &Value, devices: &[Device]) -> String {
                 (Some("less_than"), "celsius", _) => {
                     format!("{name} is below {:.0}°C", threshold.unwrap_or_default())
                 }
+                (Some("field_equals"), pointer, Some(value)) if !pointer.is_empty() => {
+                    format!("{name}'s {} is {}", field_words(pointer), value_words(value))
+                }
+                (Some("greater_than" | "greater_or_equal"), pointer, _) if !pointer.is_empty() => {
+                    format!("{name}'s {} is above {}", field_words(pointer), threshold.unwrap_or_default())
+                }
+                (Some("less_than" | "less_or_equal"), pointer, _) if !pointer.is_empty() => {
+                    format!("{name}'s {} is below {}", field_words(pointer), threshold.unwrap_or_default())
+                }
                 _ => format!("{name} is in its chosen state"),
             }
         }
         _ => "its conditions are met".to_owned(),
+    }
+}
+
+/// A time condition in words: `it's between 10:00 PM and 6:30 AM`, `it's Monday or Saturday`.
+fn time_words(predicate: &Value) -> String {
+    let number = |key: &str| predicate.get(key).and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok());
+    let clock = |hour: u8, minute: u8| totem_routines::names::format_time_12h(hour, minute);
+    match predicate.get("op").and_then(Value::as_str) {
+        Some("day_of_week") => {
+            let days: Vec<&str> = predicate
+                .get("days")
+                .and_then(Value::as_array)
+                .map(|days| days.iter().filter_map(Value::as_str).filter_map(day_name).collect())
+                .unwrap_or_default();
+            match days.split_last() {
+                None => "it's one of its days".to_owned(),
+                Some((last, [])) => format!("it's {last}"),
+                Some((last, rest)) => format!("it's {} or {last}", rest.join(", ")),
+            }
+        }
+        Some("time_of_day") => match (number("hour"), number("minute"), number("end_hour")) {
+            (Some(hour), Some(minute), Some(end_hour)) => format!(
+                "it's between {} and {}",
+                clock(hour, minute),
+                clock(end_hour, number("end_minute").unwrap_or(0))
+            ),
+            (Some(hour), Some(minute), None) => format!("it's {}", clock(hour, minute)),
+            _ => "it's within its hours".to_owned(),
+        },
+        _ => "it's within its hours".to_owned(),
+    }
+}
+
+/// `mon` -> `Monday`.
+fn day_name(day: &str) -> Option<&'static str> {
+    Some(match day {
+        "mon" => "Monday",
+        "tue" => "Tuesday",
+        "wed" => "Wednesday",
+        "thu" => "Thursday",
+        "fri" => "Friday",
+        "sat" => "Saturday",
+        "sun" => "Sunday",
+        _ => return None,
+    })
+}
+
+/// A reading's field in words: `/target_celsius` -> `target celsius`.
+fn field_words(pointer: &str) -> String {
+    pointer.trim_start_matches('/').replace(['/', '.', '_'], " ")
+}
+
+/// A value a condition waits for, in words.
+fn value_words(value: &Value) -> String {
+    match value {
+        Value::String(text) => sanitize_terminal(text),
+        Value::Bool(true) => "on".to_owned(),
+        Value::Bool(false) => "off".to_owned(),
+        other => other.to_string(),
     }
 }
 
@@ -1577,6 +1641,34 @@ mod tests {
             ),
             "Activated Evening: 1 of 3 settings applied, 1 sent with no answer in time, 1 not sent in time\n"
         );
+    }
+
+    #[test]
+    fn a_skipped_routine_says_which_hours_days_or_state_it_waits_for() {
+        let time = |predicate: Value| json!({ "kind": "time", "predicate": predicate });
+        assert_eq!(
+            condition_words(&time(json!({"op": "time_of_day", "hour": 22, "minute": 0, "end_hour": 6, "end_minute": 30})), &[]),
+            "it's between 10:00 PM and 6:30 AM"
+        );
+        assert_eq!(
+            condition_words(&time(json!({"op": "time_of_day", "hour": 7, "minute": 15})), &[]),
+            "it's 7:15 AM"
+        );
+        assert_eq!(
+            condition_words(&time(json!({"op": "day_of_week", "days": ["mon", "sat"]})), &[]),
+            "it's Monday or Saturday"
+        );
+        assert_eq!(
+            condition_words(&time(json!({"op": "day_of_week", "days": ["mon", "tue", "wed"]})), &[]),
+            "it's Monday, Tuesday or Wednesday"
+        );
+        let devices = vec![device_named("/home/hall/sensor", "Hall sensor")];
+        let state = json!({"kind": "state", "path": "/home/hall/sensor",
+            "predicate": {"op": "greater_than", "pointer": "percent", "threshold": 40.0}});
+        assert_eq!(condition_words(&state, &devices), "Hall sensor's percent is above 40");
+        let state = json!({"kind": "state", "path": "/home/hall/sensor",
+            "predicate": {"op": "field_equals", "pointer": "mode", "value": "away"}});
+        assert_eq!(condition_words(&state, &devices), "Hall sensor's mode is away");
     }
 
     #[test]
