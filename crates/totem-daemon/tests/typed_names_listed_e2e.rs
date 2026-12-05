@@ -4,7 +4,8 @@
 //! "Strip"). A device made of several parts (channels, a printer's camera) starts with that name.
 //!
 //! Devices are given addresses in 10.255.255.0/24, where nothing answers, so each integration
-//! lists only what it lists before it reaches its device.
+//! lists only what it lists before it reaches its device. A device the person entered exists
+//! from the moment it is entered, so every one of them is listed, answering or not.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -194,7 +195,7 @@ fn mounted_for(daemon: &RunningDaemon, id: &str, device_id: &str) -> Vec<String>
 
 /// Adds `spec` with two devices named as in [`TYPED`] on its own hub; returns each device
 /// listed for them with the name the list shows, and the name it should start with.
-async fn listed(spec: Spec, group: &'static FieldSpec) -> Vec<(String, String, &'static str)> {
+async fn listed(spec: Spec, group: &'static FieldSpec) -> (Vec<(String, String, &'static str)>, Vec<&'static str>) {
     let dir = TempDir::new();
     let daemon = start(&dir.0).await;
     let id = spec.id;
@@ -239,6 +240,11 @@ async fn listed(spec: Spec, group: &'static FieldSpec) -> Vec<(String, String, &
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
+    let unlisted: Vec<&'static str> = ids
+        .iter()
+        .filter(|(device_id, _)| mounted_for(&daemon, id, device_id).is_empty())
+        .map(|(_, typed)| *typed)
+        .collect();
     let (_, devices) = call(&daemon, reqwest::Method::GET, "/v1/devices", None).await;
     let devices = devices["devices"].as_array().cloned().unwrap_or_default();
     let shown = paths
@@ -249,8 +255,15 @@ async fn listed(spec: Spec, group: &'static FieldSpec) -> Vec<(String, String, &
         })
         .collect();
     daemon.shutdown().await.expect("clean shutdown");
-    shown
+    (shown, unlisted)
 }
+
+/// List integrations that still mount a device only from what its first answer says (a TP-Link
+/// device's model and outlets, a recorder's cameras, a meter's readings), so a device entered
+/// for one of them is not listed until it answers. Each is a known gap to close, and leaves this
+/// list when it is: the test fails for any integration not named here.
+const NOT_LISTED_UNTIL_IT_ANSWERS: &[&str] =
+    &["tplink", "tv", "frigate", "solar", "irrigation", "meross", "bambu"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_list_integration_lists_its_devices_by_the_names_given() {
@@ -260,8 +273,12 @@ async fn every_list_integration_lists_its_devices_by_the_names_given() {
         .collect();
     let mut wrong = Vec::new();
     let mut checked = Vec::new();
+    let mut unlisted = Vec::new();
     for (id, walk) in walks {
-        let shown = walk.await.unwrap_or_else(|err| panic!("{id}: {err}"));
+        let (shown, missing) = walk.await.unwrap_or_else(|err| panic!("{id}: {err}"));
+        if !missing.is_empty() && !NOT_LISTED_UNTIL_IT_ANSWERS.contains(&id) {
+            unlisted.push(format!("{id}: {missing:?}"));
+        }
         if !shown.is_empty() {
             checked.push(id);
         }
@@ -272,6 +289,7 @@ async fn every_list_integration_lists_its_devices_by_the_names_given() {
         }
     }
     assert!(wrong.is_empty(), "devices listed by a made-up name:\n{}", wrong.join("\n"));
+    assert!(unlisted.is_empty(), "devices entered but not listed until they answer:\n{}", unlisted.join("\n"));
     // Not vacuous: the integrations that list devices before they reach them were walked.
     for id in ["helpers", "shelly", "camera", "wled"] {
         assert!(checked.contains(&id), "{id} listed nothing; walked {checked:?}");

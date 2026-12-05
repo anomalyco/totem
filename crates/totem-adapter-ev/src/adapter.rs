@@ -791,6 +791,22 @@ impl Shared {
         format!("{}/{}", self.prefix, key.as_str())
     }
 
+    /// Mounts the one connector an OpenEVSE charger has, as its first answer would.
+    fn mount_entered_charger(&self, rt: &AdapterRuntime) {
+        let Ok(key) = crate::codec::connector_key(1) else {
+            return;
+        };
+        let path = self.bus_path(&key);
+        if rt.thing(&path).is_some() {
+            return;
+        }
+        let emitted = names(&crate::codec::connector_emitted_tags());
+        let accepted = names(&crate::codec::connector_accepted_tags());
+        if let Err(err) = rt.mount_thing(&path, emitted, accepted) {
+            tracing::warn!(path = %path, error = %err, "Could not add an EV charger device to the hub");
+        }
+    }
+
     /// Performs the effects a charger message implies: mounts, Facts, frames and diagnostics.
     ///
     /// `outbox` is the open session's writer, when there is one. Returns the close request, when
@@ -1483,6 +1499,10 @@ pub fn build_ev_adapter_with_vault(
             async move {
                 match transport {
                     EvTransport::OpenEvse => {
+                        // The charger the person entered exists from the start, under the name
+                        // they gave it, whether or not it answers: it can be renamed, put in a
+                        // room and used in a routine while it is off.
+                        shared.mount_entered_charger(&rt);
                         // A unit that is offline at start-up must not stop the adapter from
                         // becoming ready: the poll loop retries with backoff.
                         if !shared.poll_once(&rt).await {

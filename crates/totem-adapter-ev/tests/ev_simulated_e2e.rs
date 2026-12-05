@@ -1007,9 +1007,8 @@ async fn an_openevse_unit_that_requires_credentials_fails_closed_without_one() {
     let harness = TestHarness::new();
     let _handle = harness.mount_app(app).await.expect("mount the adapter");
 
-    // The poll was refused, so nothing was mounted; register the thing so the Request can be
+    // The poll was refused, yet the charger the person entered is there, so the Request is
     // routed and the refusal observed.
-    register_connector_thing(&harness);
 
     let response = harness
         .request(

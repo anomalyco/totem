@@ -3966,6 +3966,7 @@ async fn start_wled_adapters(
     grants: &GrantTable,
     section: &crate::config::WledSection,
 ) -> Result<(), DaemonError> {
+    let mut started = Vec::new();
     for device in &section.devices {
         let mut config = WledConfig::new(device.device_base_url.trim())
             .map_err(|err| adapter_failed("wled", err))?
@@ -3990,6 +3991,11 @@ async fn start_wled_adapters(
         let app = Arc::new(build_wled_adapter(config).map_err(|err| adapter_failed("wled", err))?);
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        started.push((principal, app));
+    }
+    // Every device is started before any is waited for, so each one the person entered is
+    // listed at once, not only after the ones before it have answered or given up.
+    for (principal, app) in started {
         wait_adapter_ready(
             supervisor,
             &principal,
@@ -5640,6 +5646,7 @@ async fn start_ev_adapters(
     let vault = vault_store
         .cloned()
         .unwrap_or_else(|| Arc::new(VaultStore::in_memory()));
+    let mut started = Vec::new();
     for charger in &section.chargers {
         let mut config = match charger.transport.trim() {
             "ocpp" => EvConfig::ocpp(charger.bind.trim()),
@@ -5697,6 +5704,11 @@ async fn start_ev_adapters(
             .map_err(|err| adapter_failed("ev", err))?;
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        started.push((principal, app));
+    }
+    // Every device is started before any is waited for, so each one the person entered is
+    // listed at once, not only after the ones before it have answered or given up.
+    for (principal, app) in started {
         wait_adapter_ready(
             supervisor,
             &principal,
@@ -5774,6 +5786,7 @@ async fn start_vacuum_adapters(
     grants: &GrantTable,
     section: &crate::config::VacuumSection,
 ) -> Result<(), DaemonError> {
+    let mut started = Vec::new();
     for robot in &section.robots {
         let config = VacuumConfig::new(robot.device_base_url.trim())
             .map_err(|err| adapter_failed("vacuum", err))?
@@ -5789,6 +5802,11 @@ async fn start_vacuum_adapters(
         );
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        started.push((principal, app));
+    }
+    // Every device is started before any is waited for, so each one the person entered is
+    // listed at once, not only after the ones before it have answered or given up.
+    for (principal, app) in started {
         wait_adapter_ready(
             supervisor,
             &principal,
