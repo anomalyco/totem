@@ -1179,6 +1179,31 @@ fn number_channels_sharing_a_name(devices: &mut [Device], channels: &BTreeMap<St
     }
 }
 
+/// A part of a device named after it (a robot vacuum's `Robot vacuum Battery` under the robot)
+/// follows the name the person gave the device: renamed `Downstairs robot`, the part reads
+/// `Downstairs robot Battery`. A part the person named itself keeps its name.
+fn follow_renamed_parents(devices: &mut [Device]) {
+    let renamed: Vec<(String, String, String)> = devices
+        .iter()
+        .filter(|device| device.name != device.own_name)
+        .map(|device| (format!("{}/", device.path.as_str()), device.own_name.clone(), device.name.clone()))
+        .collect();
+    for device in devices.iter_mut().filter(|device| device.name == device.own_name) {
+        // The nearest renamed device this one is a part of.
+        let parent = renamed
+            .iter()
+            .filter(|(prefix, _, _)| device.path.as_str().starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _, _)| prefix.len());
+        if let Some((_, was, now)) = parent {
+            if let Some(rest) = device.own_name.strip_prefix(was.as_str()) {
+                if rest.is_empty() || rest.starts_with(' ') {
+                    device.name = format!("{now}{rest}");
+                }
+            }
+        }
+    }
+}
+
 /// Derives one device. `retained` holds the latest retained payload per schema family.
 pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Value>>) -> Device {
     derive_listed_device(record, retained, &BTreeMap::new(), &[], &HomeLayout::EMPTY)
@@ -1293,6 +1318,7 @@ pub fn derive_devices(
         })
         .collect();
     number_channels_sharing_a_name(&mut devices, &channels);
+    follow_renamed_parents(&mut devices);
     // Rooms and names are compared the way a person reads them, whatever their capitals
     // ("guest WiFi" before "Sun"); the exact text and the path only break ties.
     let folded = |text: Option<&str>| text.map(str::to_lowercase);
@@ -1898,6 +1924,21 @@ mod tests {
             &[],
             None
         )));
+    }
+
+    #[test]
+    fn a_part_named_after_its_device_follows_the_name_the_person_gave_the_device() {
+        let robot = record("/vacuum/downstairs/robot", &["vacuum@1"], &[], None);
+        let battery = record("/vacuum/downstairs/robot/battery", &["battery@1"], &[], None);
+        let mut retained = RetainedState::new();
+        retained.insert(robot.thing_id, facts(&[("name", json!({"name": "Robot vacuum"}))]));
+        retained.insert(battery.thing_id, facts(&[("name", json!({"name": "Robot vacuum Battery"}))]));
+        let mut layout = HomeLayout::default();
+        layout.device_names.insert("/vacuum/downstairs/robot".into(), "Downstairs robot".into());
+        let devices = derive_devices(&[robot, battery], &retained, &[], &layout);
+        let mut names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Downstairs robot", "Downstairs robot Battery"]);
     }
 
     #[test]

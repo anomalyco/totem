@@ -314,6 +314,7 @@ impl PureReducer for AppleTvCodec {
     fn step(&self, state: &Self::State, input: Self::Input) -> (Self::State, Vec<Self::Output>) {
         let mut next = state.clone();
         let mut touched: Option<String> = None;
+        let mut unheard = false;
         let mut poll_outcome = false;
 
         match input {
@@ -343,6 +344,9 @@ impl PureReducer for AppleTvCodec {
                 touched = Some(device.clone());
                 if let Some(entry) = self.entry(&mut next, &device) {
                     entry.paired = paired;
+                    // A pairing known from the settings is not an answer: a device never heard
+                    // from has no state to tell, so none is published for it (never "idle").
+                    unheard = !entry.reachable && entry.model.is_none();
                 }
             }
             AppleTvInput::Scrub { device, position } => {
@@ -375,7 +379,7 @@ impl PureReducer for AppleTvCodec {
         }
 
         let mut deltas: Vec<ThingDelta> = Vec::new();
-        if let Some(id) = touched {
+        if let Some(id) = touched.filter(|_| !unheard) {
             if let Some(after) = next.devices.get(&id) {
                 if state.devices.get(&id) != Some(after) {
                     if let Some(delta) = device_delta(&id, after) {
@@ -976,6 +980,18 @@ mod tests {
         assert_eq!(device.model.as_deref(), Some("AppleTV6,2"));
         assert_eq!(device.name.as_deref(), Some("Living Room"));
         assert!(device.reachable);
+    }
+
+    #[test]
+    fn a_device_never_heard_from_is_not_told_as_idle() {
+        let codec = AppleTvCodec::new();
+        // The settings say it is paired; it has not answered.
+        let (state, deltas) = codec.step(
+            &AppleTvState::default(),
+            AppleTvInput::Pairing { device: DEVICE.to_owned(), paired: true },
+        );
+        assert!(deltas.is_empty(), "{deltas:?}");
+        assert!(state.devices[DEVICE].paired);
     }
 
     #[test]
