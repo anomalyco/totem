@@ -182,6 +182,43 @@ pub fn running_health(
     (IntegrationState::Running, None, None)
 }
 
+/// Integrations that start one part per device in their list, where every part says on its
+/// first attempt whether its device answered. Until a device has answered, such an
+/// integration has not shown that it works, so it reads as still connecting.
+pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
+    "camera", "tplink", "wled", "tuya", "frigate", "solar", "ev", "irrigation", "sonoff",
+    "meross", "bambu", "hvac",
+];
+
+/// What an integration whose task is alive shows: [`running_health`], except that an
+/// integration in [`DEVICE_LIST_INTEGRATIONS`] reads as working only once one of its devices
+/// has answered, and says how many have not answered yet.
+pub fn integration_health(
+    id: &str,
+    reports: &[totem_adapter_sdk::HealthReport],
+    parts: usize,
+) -> (IntegrationState, Option<String>, Option<i64>) {
+    use totem_adapter_sdk::HealthStatus;
+    let waiting = parts.saturating_sub(reports.len());
+    if !DEVICE_LIST_INTEGRATIONS.contains(&id) || waiting == 0 {
+        return running_health(reports, parts);
+    }
+    let answered = reports
+        .iter()
+        .any(|report| report.status != HealthStatus::Disconnected);
+    if !answered {
+        return (IntegrationState::Starting, None, None);
+    }
+    let (state, message, retry_at) = running_health(reports, parts);
+    let message = message.or_else(|| {
+        Some(format!(
+            "{waiting} of {parts} devices {} not answered yet",
+            if waiting == 1 { "has" } else { "have" }
+        ))
+    });
+    (state, message, retry_at)
+}
+
 /// Retry schedule: 5s, 10s, 20s, ... capped at 5 minutes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Backoff {
@@ -790,6 +827,32 @@ mod tests {
             (IntegrationState::Running, Some("Some lights are not answering".to_string()), None)
         );
         assert_eq!(running_health(&[up], 1), (IntegrationState::Running, None, None));
+    }
+
+    #[test]
+    fn a_device_integration_reads_working_only_once_a_device_answered() {
+        use totem_adapter_sdk::HealthReport;
+        // Two cameras started, neither has answered yet: still connecting, not working.
+        assert_eq!(integration_health("camera", &[], 2), (IntegrationState::Starting, None, None));
+        let down = HealthReport::disconnected("b", "timed out");
+        let (state, _, _) = integration_health("camera", std::slice::from_ref(&down), 2);
+        assert_eq!(state, IntegrationState::Starting, "one camera down, the other not heard from");
+        // One answered, one not yet: working, and it says what it is waiting for.
+        let up = HealthReport::running("a");
+        assert_eq!(
+            integration_health("camera", std::slice::from_ref(&up), 2),
+            (
+                IntegrationState::Running,
+                Some("1 of 2 devices has not answered yet".to_string()),
+                None
+            )
+        );
+        assert_eq!(integration_health("camera", &[up.clone(), up], 2), (IntegrationState::Running, None, None));
+        for id in DEVICE_LIST_INTEGRATIONS {
+            assert_eq!(integration_health(id, &[], 1).0, IntegrationState::Starting, "{id}");
+        }
+        // An integration whose parts never report keeps reading as working once started.
+        assert_eq!(integration_health("helpers", &[], 1).0, IntegrationState::Running);
     }
 
     #[test]
