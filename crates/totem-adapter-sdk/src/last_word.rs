@@ -23,6 +23,12 @@
 //!   confirmed it, and remembers it: when the device then says something else,
 //!   [`LastWord::device_said`] publishes the device's value and reports [`Heard::Corrected`], so
 //!   the integration can tell the person.
+//! - For a device reached over one ordered session (a serial modem, a LEAP or HAP connection),
+//!   the session's reader numbers what it reads. [`LastWord::device_said_in_order`] and
+//!   [`LastWord::confirm_in_order`] take that position: a push or a reply-based confirmation is
+//!   published only when it was read after everything already published for the device, so a
+//!   handler that wakes late can never publish an older reply over a newer push, and a push
+//!   the reader read before a reply can never be published after it.
 //! - [`LastWord::device_word_after`] lets a handler wait, bounded, for the device's own word
 //!   after its command, so it can answer the request with what the device did rather than with
 //!   what was asked. It looks past a word that answers an older command still in flight.
@@ -103,6 +109,8 @@ struct Device {
     said: BTreeMap<String, (u64, Value)>,
     /// Values published before the device confirmed them, per schema.
     optimistic: BTreeMap<String, Value>,
+    /// The highest stream position published for the device, for ordered sessions.
+    position: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -205,6 +213,59 @@ impl LastWord {
         self.spoke
             .send_modify(|count| *count = count.wrapping_add(1));
         (published, heard)
+    }
+
+    /// The device said `payload` about `schema`, read at `position` in its session's ordered
+    /// stream: publishes it, inside the ordered path, unless something read later was already
+    /// published for the device. Returns `None` when it was not published.
+    pub fn device_said_in_order<R>(
+        &self,
+        device: &str,
+        schema: &str,
+        payload: &Value,
+        position: u64,
+        publish: impl FnOnce() -> R,
+    ) -> Option<(R, Heard)> {
+        let mut inner = self.inner.lock();
+        let now = inner.tick();
+        let entry = inner.device(device);
+        if entry.position.is_some_and(|published| published > position) {
+            return None;
+        }
+        entry.position = Some(position);
+        entry.said_at = now;
+        entry.said.insert(schema.to_string(), (now, payload.clone()));
+        let heard = match entry.optimistic.remove(schema) {
+            Some(requested) if requested != *payload => Heard::Corrected { requested },
+            _ => Heard::Said,
+        };
+        let published = publish();
+        drop(inner);
+        self.spoke.send_modify(|count| *count = count.wrapping_add(1));
+        Some((published, heard))
+    }
+
+    /// Publishes a confirmation of `command` built from a reply read at `position` in the
+    /// device's session stream, inside the ordered path.
+    ///
+    /// Returns `None`, publishing nothing, when a newer command to `device` went out since
+    /// `command`, or when something read after `position` was already published for the device.
+    pub fn confirm_in_order<R>(
+        &self,
+        device: &str,
+        command: WordStamp,
+        position: u64,
+        publish: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let mut inner = self.inner.lock();
+        let entry = inner.device(device);
+        if entry.newest_command > command.0
+            || entry.position.is_some_and(|published| published > position)
+        {
+            return None;
+        }
+        entry.position = Some(position);
+        Some(publish())
     }
 
     /// Publishes a confirmation of `command`, valid as of `as_of`, inside the ordered path.
@@ -508,6 +569,39 @@ mod tests {
             })
             .await;
         assert_eq!(answer, Answer::Said(json!({"on": false})));
+    }
+
+    #[test]
+    fn a_reply_read_before_a_push_is_never_published_after_it() {
+        let words = LastWord::new();
+        let command = words.command_started(D);
+        // The reader read the reply at 5 and a push at 6; the push is published first.
+        assert!(words
+            .device_said_in_order(D, "switch@1", &json!({"on": false}), 6, || ())
+            .is_some());
+        assert!(words.confirm_in_order(D, command, 5, || ()).is_none());
+    }
+
+    #[test]
+    fn a_push_read_before_a_reply_is_never_published_after_it() {
+        let words = LastWord::new();
+        let command = words.command_started(D);
+        assert!(words.confirm_in_order(D, command, 6, || ()).is_some());
+        assert!(words
+            .device_said_in_order(D, "switch@1", &json!({"on": false}), 5, || ())
+            .is_none());
+        assert!(words
+            .device_said_in_order(D, "switch@1", &json!({"on": true}), 7, || ())
+            .is_some());
+    }
+
+    #[test]
+    fn the_older_of_two_ordered_replies_is_never_confirmed() {
+        let words = LastWord::new();
+        let older = words.command_started(D);
+        let newer = words.command_started(D);
+        assert!(words.confirm_in_order(D, newer, 8, || ()).is_some());
+        assert!(words.confirm_in_order(D, older, 7, || ()).is_none());
     }
 
     #[test]
