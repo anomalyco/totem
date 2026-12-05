@@ -302,6 +302,15 @@ impl AdapterContext {
         self.bus.request(event).await
     }
 
+    /// Submits a request for the one who asked this adapter: `event` must follow (`caused_by`)
+    /// from a request this adapter was handed to answer, and is decided as that person's own
+    /// request, with this adapter's access as a ceiling. Only adapters the host trusts with it
+    /// may (decision 0008, [`EventBus::request_for_caller`]).
+    pub async fn request_for_caller(&self, mut event: Event) -> Result<Event, CoreError> {
+        event.emitter = self.manifest.principal.clone();
+        self.bus.request_for_caller(event).await
+    }
+
     /// Subscribes to events matching `filter` as an active request handler using this
     /// adapter's fixed principal and `SubscriberClass`.
     pub fn subscribe(&self, filter: RouteFilter, delivery: DeliveryClass) -> Subscription {

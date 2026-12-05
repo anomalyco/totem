@@ -68,6 +68,8 @@ struct PendingAskEntry {
 #[derive(Debug)]
 struct PendingRequestEntry {
     requester: PrincipalId,
+    /// Whose per-principal cap this waiter counts against (decision 0008).
+    charged_to: PrincipalId,
     thing_id: ThingId,
     path: Path,
     allowed_responders: BTreeSet<PrincipalId>,
@@ -728,7 +730,20 @@ impl EventBus {
 
     /// Submits a correlated `Request` event and awaits the owning adapter's `Response`
     /// or a synthetic bus `Rejection` (`NoRoute | Denied | Timeout | LoopDetected | RateLimited`).
-    pub async fn request(&self, mut event: Event) -> Result<Event, CoreError> {
+    pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
+        self.submit_request(event, false).await
+    }
+
+    /// Submits a request that its emitter, a part of the hub the host trusts with it, sends
+    /// for the one who asked it: the request it follows from (`caused_by`) must be one the
+    /// emitter was handed to answer. It is then decided as that person's request (their
+    /// grants, rule for Critical Things, rate limits, mark and approvals), and the emitter's
+    /// own grants must allow it too. See decision 0008 and [`kernel::caller_to_act_for`].
+    pub async fn request_for_caller(&self, event: Event) -> Result<Event, CoreError> {
+        self.submit_request(event, true).await
+    }
+
+    async fn submit_request(&self, mut event: Event, for_caller: bool) -> Result<Event, CoreError> {
         let request_schema = self.schemas.get_arc(&event.schema);
         let request_resolved = self.paths.resolve(&event.path);
         let schema_desc = kernel::validate_request_shape(&mut event, request_schema, request_resolved)?;
@@ -740,9 +755,40 @@ impl EventBus {
             _ => return Err(CoreError::NotARequest),
         };
 
+        // Decision 0008: a deputy sends for the one who asked it, or not at all.
+        let caller = if for_caller {
+            let parent = event
+                .causality
+                .caused_by
+                .and_then(|id| self.causality_ring.read().get(id).cloned());
+            Some(kernel::caller_to_act_for(
+                self.grants.acts_for_callers(&event.emitter),
+                &event.emitter,
+                &event,
+                parent.as_ref(),
+            )?)
+        } else {
+            None
+        };
+
         // H2: Reject duplicate correlation_ids.
         if !self.seen_correlations.write().insert_unique(correlation_id) {
             return Err(kernel::duplicate_correlation_error(correlation_id));
+        }
+
+        let charged_to = event.emitter.clone();
+        if let Some(caller) = caller {
+            let (_, deputy_class) = self.principal_view(&event.emitter);
+            let deputy_inputs = kernel::RequestGrantInputs {
+                emitter_class: kernel::principal_subscriber_class(deputy_class),
+                schema: &schema_desc,
+                thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
+                now: Utc::now(),
+            };
+            if let Err(reason) = kernel::deputy_permits(&self.grants, deputy_inputs, &event) {
+                return Ok(self.emit_synthetic_rejection(&event, correlation_id, reason));
+            }
+            event.emitter = caller;
         }
 
         let start = Instant::now();
@@ -958,15 +1004,16 @@ impl EventBus {
         {
             let mut pending = self.pending_requests.write();
             let active_for_principal =
-                kernel::count_pending_requests(pending.values().map(|w| &w.requester), &event.emitter);
-            kernel::check_pending_request_cap(active_for_principal, &event.emitter)?;
+                kernel::count_pending_requests(pending.values().map(|w| &w.charged_to), &charged_to);
+            kernel::check_pending_request_cap(active_for_principal, &charged_to)?;
             pending.insert(
                 correlation_id,
                 PendingRequestEntry {
                     requester: event.emitter.clone(),
+                    charged_to: charged_to.clone(),
                     thing_id: event.thing_id,
                     path: event.path.clone(),
-                    allowed_responders: handler_responders,
+                    allowed_responders: handler_responders.clone(),
                     responder: resp_tx,
                 },
             );
@@ -985,6 +1032,10 @@ impl EventBus {
                 remaining_hop_count: dispatched.causality.hop_count,
                 trace_id: event.causality.trace_id,
                 pre_dispatch_visited_buses: pre_dispatch_visited,
+                asked: Some(kernel::AskedOf {
+                    requester: event.emitter.clone(),
+                    handlers: handler_responders,
+                }),
             },
         );
 

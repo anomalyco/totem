@@ -1150,6 +1150,19 @@ impl GrantTable {
         self.state.write().kernel.allow_reading_new_critical(principal);
     }
 
+    /// Lets the host's own `principal` send a request for the one who asked it, decided as
+    /// that person's request (decision 0008, [`crate::EventBus::request_for_caller`]). Only the
+    /// host calls this, for its own parts that change Things because a person asked them to
+    /// (the routines engine, the helpers' groups); people, agents and other adapters never get it.
+    pub fn allow_acting_for_callers(&self, principal: PrincipalId) {
+        self.state.write().kernel.allow_acting_for_callers(principal);
+    }
+
+    /// Whether `principal` may send a request for the one who asked it.
+    pub fn acts_for_callers(&self, principal: &PrincipalId) -> bool {
+        self.state.read().kernel.acts_for_callers(principal)
+    }
+
     /// Sets what `principal` may do with Critical Things (see [`CriticalRule`]).
     /// Only the host calls this, from the household role it gave a person or from what one of
     /// its own parts is for.

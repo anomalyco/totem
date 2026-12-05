@@ -972,6 +972,9 @@ pub struct KernelGrantState {
     /// What each principal may do with Critical Things (see [`CriticalRule`]). Only
     /// the host sets it; no grant or manifest can.
     protected_rules: BTreeMap<PrincipalId, CriticalRule>,
+    /// Principals the host lets send a request as the one who asked them (see
+    /// [`caller_to_act_for`]). Only the host adds to it; no grant or manifest can.
+    caller_deputies: std::collections::BTreeSet<PrincipalId>,
 }
 
 impl Default for KernelGrantState {
@@ -1004,6 +1007,7 @@ impl KernelGrantState {
             child_principals: HashMap::new(),
             parent_of: HashMap::new(),
             new_critical_readers: std::collections::BTreeSet::new(),
+            caller_deputies: std::collections::BTreeSet::new(),
             protected_rules: BTreeMap::new(),
         }
     }
@@ -1157,6 +1161,18 @@ impl KernelGrantState {
     /// Whether `principal` was let read newly mounted Critical Things.
     pub fn reads_new_critical(&self, principal: &PrincipalId) -> bool {
         self.new_critical_readers.contains(principal)
+    }
+
+    /// Lets `principal` send a request as the one who asked it (see [`caller_to_act_for`]).
+    /// For the host's own parts that change Things because a person asked them to (the
+    /// routines engine, the helpers' groups), never for people, agents or other adapters.
+    pub fn allow_acting_for_callers(&mut self, principal: PrincipalId) {
+        self.caller_deputies.insert(principal);
+    }
+
+    /// Whether `principal` may send a request as the one who asked it.
+    pub fn acts_for_callers(&self, principal: &PrincipalId) -> bool {
+        self.caller_deputies.contains(principal)
     }
 
     /// Sets what `principal` may do with Critical Things (see [`CriticalRule`]). For
@@ -2050,6 +2066,76 @@ pub struct CausalityRecord {
     pub remaining_hop_count: u8,
     pub trace_id: Uuid,
     pub pre_dispatch_visited_buses: Vec<BusId>,
+    /// For a dispatched request: who sent it and who was handed it to answer, so a handler
+    /// the host trusts can act for the sender (see [`caller_to_act_for`]).
+    pub asked: Option<AskedOf>,
+}
+
+/// Who sent a dispatched request, and who was handed it to answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedOf {
+    pub requester: PrincipalId,
+    pub handlers: BTreeSet<PrincipalId>,
+}
+
+/// The one a request is sent for when `actor` sends it as a deputy (decision 0008).
+///
+/// A part of the hub that changes Things because someone asked it to (the routines engine
+/// flipping a Thing, activating a scene or running a routine by hand) must do it with the
+/// access of the one who asked, never with its own: otherwise a guest could flip what it may
+/// not change directly, an assistant's change would lose its mark, and a member's change of a
+/// Critical Thing would be approved as the engine's. So such a request is sent as the one who asked:
+/// their grants, their rule for Critical Things, their rate limits, their mark, and their
+/// approvals decide it.
+///
+/// It is allowed only when the host named `actor` ([`KernelGrantState::allow_acting_for_callers`])
+/// and the request follows (`caused_by`) from a request the hub still remembers handing to
+/// `actor` to answer. The deputy's own grants must allow it too (see [`deputy_permits`]), so
+/// neither side gains anything by going through the other.
+pub fn caller_to_act_for(
+    acts_for_callers: bool,
+    actor: &PrincipalId,
+    event: &Event,
+    parent: Option<&CausalityRecord>,
+) -> Result<PrincipalId, CoreError> {
+    if !acts_for_callers {
+        return Err(CoreError::Denied(format!(
+            "'{actor}' may not send a request for the one who asked it"
+        )));
+    }
+    if event.causality.caused_by.is_none() {
+        return Err(CoreError::Denied(
+            "a request sent for the one who asked must follow from their request".to_string(),
+        ));
+    }
+    let Some(asked) = parent.and_then(|record| record.asked.as_ref()) else {
+        return Err(CoreError::Denied(
+            "the request this follows from is not one the hub still remembers, so who asked \
+             for it is not known"
+                .to_string(),
+        ));
+    };
+    if !asked.handlers.contains(actor) {
+        return Err(CoreError::Denied(format!(
+            "the request this follows from was not asked of '{actor}'"
+        )));
+    }
+    Ok(asked.requester.clone())
+}
+
+/// Whether the deputy's own grants allow what it sends for the one who asked (decision 0008).
+/// An `Ask` is not a refusal here: whether to ask a person is decided for the one who asked.
+pub fn deputy_permits<E: GrantEvaluator + ?Sized>(
+    grants: &E,
+    inputs: RequestGrantInputs<'_>,
+    event: &Event,
+) -> Result<(), RejectionReason> {
+    match decide_request_grant(grants, inputs, event).0 {
+        GrantDecision::Deny(reason) => Err(RejectionReason::Denied {
+            detail: reason.to_string(),
+        }),
+        GrantDecision::Allow { .. } | GrantDecision::Ask { .. } => Ok(()),
+    }
 }
 
 /// Bounded in-memory causality/provenance ring.
@@ -3139,6 +3225,7 @@ pub fn decide_emit<E: GrantEvaluator + ?Sized>(
         remaining_hop_count: event.causality.hop_count.saturating_sub(1),
         trace_id: event.causality.trace_id,
         pre_dispatch_visited_buses: pre_dispatch_visited,
+        asked: None,
     };
 
     Ok(EmitDecision {
@@ -3877,6 +3964,9 @@ pub fn build_system_event(
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingRequest {
     pub requester: PrincipalId,
+    /// Whose per-principal cap the waiter counts against: the requester, or the deputy that
+    /// sent it for them (decision 0008).
+    pub charged_to: PrincipalId,
     pub thing_id: ThingId,
     pub path: Path,
     pub allowed_responders: BTreeSet<PrincipalId>,
@@ -3890,6 +3980,8 @@ pub struct PendingRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAsk {
     pub ask: GrantAskPayload,
+    /// Whose per-principal request cap the resumed request counts against.
+    pub charged_to: PrincipalId,
     /// The suspended request, resumed verbatim once an approval arrives.
     pub request: Event,
     pub pre_dispatch_visited_buses: Vec<BusId>,
@@ -4004,6 +4096,11 @@ pub enum KernelInput {
     Emit { event: Event },
     /// Submit a correlated `Request` event.
     Request { event: Event },
+    /// Submit a correlated `Request` event that `actor` sends for the one who asked it
+    /// (decision 0008, [`caller_to_act_for`]).
+    RequestForCaller { actor: PrincipalId, event: Event },
+    /// Let the host's own `principal` send requests for the one who asked it.
+    AllowActingForCallers { principal: PrincipalId },
     /// Submit a human approval or denial for a suspended `Ask` (C3).
     SubmitApproval {
         approver: PrincipalId,
@@ -4481,6 +4578,7 @@ impl KernelState {
     fn step_request(
         &mut self,
         event: Event,
+        deputy: Option<PrincipalId>,
         now: DateTime<Utc>,
         effects: &mut Vec<KernelEffect>,
     ) -> Result<(), CoreError> {
@@ -4490,10 +4588,47 @@ impl KernelState {
         let resolved_thing_id = self.paths.resolve(&event.path);
         let schema_desc = validate_request_shape(&mut event, schema, resolved_thing_id)?;
 
+        // Decision 0008: a deputy sends for the one who asked it, or not at all.
+        let charged_to = match deputy {
+            Some(actor) => {
+                event.emitter = actor.clone();
+                let parent = event
+                    .causality
+                    .caused_by
+                    .and_then(|id| self.causality.get(id));
+                let caller = caller_to_act_for(
+                    self.grants.acts_for_callers(&actor),
+                    &actor,
+                    &event,
+                    parent,
+                )?;
+                Some((actor, caller))
+            }
+            None => None,
+        };
+
         // H2: Reject duplicate correlation_ids.
         if !self.seen_correlations.insert_unique(correlation_id) {
             return Err(duplicate_correlation_error(correlation_id));
         }
+
+        let charged_to = match charged_to {
+            Some((actor, caller)) => {
+                let deputy_inputs = RequestGrantInputs {
+                    emitter_class: self.grants.subscriber_class(&actor),
+                    schema: &schema_desc,
+                    thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
+                    now,
+                };
+                if let Err(reason) = deputy_permits(&self.grants, deputy_inputs, &event) {
+                    self.emit_rejection(&event, correlation_id, reason, now, effects);
+                    return Ok(());
+                }
+                event.emitter = caller;
+                actor
+            }
+            None => event.emitter.clone(),
+        };
 
         let emitter_kind = self.grants.principal_kind(&event.emitter);
         let emitter_class = self.grants.subscriber_class(&event.emitter);
@@ -4588,6 +4723,7 @@ impl KernelState {
                     approval_id,
                     PendingAsk {
                         ask: ask.clone(),
+                        charged_to: charged_to.clone(),
                         request: event.clone(),
                         pre_dispatch_visited_buses: pre_dispatch_visited.clone(),
                         deadline_at: ask.expires_at,
@@ -4616,6 +4752,7 @@ impl KernelState {
 
         self.dispatch_request(
             event,
+            charged_to,
             correlation_id,
             pre_dispatch_visited,
             schema_desc,
@@ -4631,6 +4768,7 @@ impl KernelState {
     fn dispatch_request(
         &mut self,
         event: Event,
+        charged_to: PrincipalId,
         correlation_id: CorrelationId,
         pre_dispatch_visited: Vec<BusId>,
         schema_desc: Arc<Schema>,
@@ -4707,14 +4845,19 @@ impl KernelState {
         // H5: Enforce the per-principal pending request cap and register the waiter BEFORE
         // dispatching.
         let active_for_principal = count_pending_requests(
-            self.pending_requests.values().map(|waiter| &waiter.requester),
-            &event.emitter,
+            self.pending_requests.values().map(|waiter| &waiter.charged_to),
+            &charged_to,
         );
-        check_pending_request_cap(active_for_principal, &event.emitter)?;
+        check_pending_request_cap(active_for_principal, &charged_to)?;
+        let asked = AskedOf {
+            requester: event.emitter.clone(),
+            handlers: handler_responders.clone(),
+        };
         self.pending_requests.insert(
             correlation_id,
             PendingRequest {
                 requester: event.emitter.clone(),
+                charged_to,
                 thing_id: event.thing_id,
                 path: event.path.clone(),
                 allowed_responders: handler_responders,
@@ -4732,6 +4875,7 @@ impl KernelState {
                 remaining_hop_count: dispatched.causality.hop_count,
                 trace_id: event.causality.trace_id,
                 pre_dispatch_visited_buses: pre_dispatch_visited,
+                asked: Some(asked),
             },
         );
 
@@ -4810,6 +4954,7 @@ impl KernelState {
 
         if let Err(err) = self.dispatch_request(
             event.clone(),
+            pending.charged_to,
             correlation_id,
             pending.pre_dispatch_visited_buses,
             schema_desc,
@@ -4952,7 +5097,10 @@ pub fn step(
     // virtual-clock expiry sweep, and — for a `Request` — the correlation ring and the rate
     // limiter, which are written before the per-principal caps are checked. Nothing is cloned
     // wholesale: only the entries the sweep actually expired are moved into the undo record.
-    let is_request = matches!(input, KernelInput::Request { .. });
+    let is_request = matches!(
+        input,
+        KernelInput::Request { .. } | KernelInput::RequestForCaller { .. }
+    );
     let mut undo = ExpiryUndo {
         ids: state.ids,
         clock: state.clock,
@@ -5207,7 +5355,13 @@ fn apply_input(
             state.step_emit(event, now, effects)?;
         }
         KernelInput::Request { event } => {
-            state.step_request(event, now, effects)?;
+            state.step_request(event, None, now, effects)?;
+        }
+        KernelInput::RequestForCaller { actor, event } => {
+            state.step_request(event, Some(actor), now, effects)?;
+        }
+        KernelInput::AllowActingForCallers { principal } => {
+            state.grants.allow_acting_for_callers(principal);
         }
         KernelInput::SubmitApproval {
             approver,
