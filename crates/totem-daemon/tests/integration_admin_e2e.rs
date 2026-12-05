@@ -627,7 +627,8 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
     assert_eq!(fact["message"], "Could not connect: nothing is answering at that address");
 
     let (_, settings) = api.get("/v1/integrations/shelly/settings").await;
-    assert_eq!(settings["values"]["devices"][1]["name"], "porch-light");
+    assert_eq!(settings["values"]["devices"][1]["name"], "Porch light", "the name as typed");
+    assert_eq!(settings["values"]["devices"][1]["id"], "porch-light");
     assert_eq!(settings["secrets"], json!({"devices.kitchen.password":{"saved":false},"devices.porch-light.password":{"saved":true}}));
     let saved = std::fs::read_to_string(dir.0.join("integrations/shelly.toml")).expect("saved file");
     assert!(!saved.contains("e2e-shelly-secret"));

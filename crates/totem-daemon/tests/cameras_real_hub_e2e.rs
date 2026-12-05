@@ -355,7 +355,8 @@ async fn two_cameras_work_apart_one_that_stops_answering_is_named_and_one_can_be
         .is_empty());
     let (_, settings) = api.call(reqwest::Method::GET, "/v1/integrations/camera/settings", None).await;
     assert_eq!(settings["values"]["devices"].as_array().map(Vec::len), Some(1), "{settings}");
-    assert_eq!(settings["values"]["devices"][0]["name"], "garden");
+    assert_eq!(settings["values"]["devices"][0]["name"], "Garden", "the name as typed");
+    assert_eq!(settings["values"]["devices"][0]["id"], "garden");
 
     daemon.shutdown().await.expect("clean shutdown");
 }
