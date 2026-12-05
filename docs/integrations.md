@@ -497,7 +497,10 @@ the device's numbered data points does what. The local key and data points come 
 developer site for your account.
 
 **Devices that appear:** what you map: switches, outlets, brightness, color, color
-temperature, blinds, fans and power.
+temperature, blinds, fans and power. A device added in the app is a plug or switch. Each one is
+listed from the moment it is added, before it answers; power readings follow when it does. A
+device that answers without a data point it was set up with says so on the integration's status
+line.
 
 ```toml
 [tuya]

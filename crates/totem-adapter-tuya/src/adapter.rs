@@ -843,6 +843,22 @@ impl Shared {
         }
     }
 
+    /// What the device answered as, when it does not report what it was set up with.
+    fn answered_otherwise(&self) -> Option<String> {
+        let missing = self.codec.unreported_dps(&self.state.lock());
+        let listed = missing.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        (!missing.is_empty()).then(|| {
+            format!(
+                "It answered, but does not report data point {listed} it was set up with, so its controls cannot work: check that the device ID is this device's"
+            )
+        })
+    }
+
+    /// Whether the device has answered at least once.
+    fn has_answered(&self) -> bool {
+        self.state.lock().polled
+    }
+
     /// Opens a connection and negotiates a session key when none is open.
     async fn ensure_session(&self, slot: &mut Option<Session>) -> SdkResult<()> {
         if slot.is_some() {
@@ -913,7 +929,10 @@ impl Shared {
 
         match failure {
             None => {
-                rt.connected();
+                match self.answered_otherwise() {
+                    Some(sentence) => rt.answered_otherwise(sentence),
+                    None => rt.connected(),
+                }
                 true
             }
             Some(reason) => {
@@ -942,6 +961,9 @@ fn relative_key(path: &str, prefix: &str) -> SdkResult<ThingKey> {
 
 async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<HandlerResponse> {
     let key = relative_key(req.path().as_str(), &shared.prefix)?;
+    if !shared.has_answered() {
+        return Err(SdkError::handler("not_connected", "the device has not answered yet"));
+    }
     let schema = schema_tag(req.schema())?;
     let effects = shared.reduce(TuyaInput::Command {
         key: key.clone(),
@@ -1135,6 +1157,9 @@ pub fn build_tuya_adapter_with_vault(
         .on_init(move |rt| {
             let shared = Arc::clone(&init_shared);
             async move {
+                // The device the person entered exists from the start, under the name they
+                // gave it, whether or not it answers.
+                shared.apply_poll_effects(&rt, shared.codec.entered_mounts());
                 // A device that is offline at start-up must not stop the adapter from becoming
                 // ready: the poll loop retries with backoff and the operator sees a diagnostic.
                 if !shared.poll_once(&rt).await {

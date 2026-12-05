@@ -500,6 +500,55 @@ impl TuyaCodec {
         self.control_command
     }
 
+    /// The things the mapping says the device has, mounted before it answers so the device the
+    /// person entered is listed at once: each channel with the surfaces its data points feed. A
+    /// reading kept on a thing of its own (power) follows when the device reports it.
+    #[must_use]
+    pub fn entered_mounts(&self) -> Vec<TuyaEffect> {
+        self.map
+            .channels()
+            .into_iter()
+            .filter_map(|channel| {
+                let key = channel_key(channel).ok()?;
+                let inline: Vec<TotemSurface> = self
+                    .map
+                    .surfaces_for_channel(channel)
+                    .into_iter()
+                    .filter(|surface| !surface.owns_its_own_thing())
+                    .collect();
+                (!inline.is_empty()).then(|| TuyaEffect::MountThing {
+                    key,
+                    emitted: inline.iter().map(|surface| tag(surface.schema_tag())).collect(),
+                    accepted: inline
+                        .iter()
+                        .filter(|surface| surface.is_commandable())
+                        .map(|surface| tag(surface.schema_tag()))
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
+    /// The data points the mapping names that the device, once it has answered, does not
+    /// report: what it was entered as cannot work through them.
+    #[must_use]
+    pub fn unreported_dps(&self, state: &TuyaState) -> Vec<u16> {
+        if !state.polled {
+            return Vec::new();
+        }
+        let mut missing: Vec<u16> = self
+            .map
+            .bindings()
+            .iter()
+            .filter(|binding| !binding.surface.owns_its_own_thing())
+            .map(|binding| binding.dp)
+            .filter(|dp| !state.dps.contains_key(dp))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        missing
+    }
+
     /// The request one poll sends.
     ///
     /// A Tuya device answers one query with every data point it exposes, so a poll is a single

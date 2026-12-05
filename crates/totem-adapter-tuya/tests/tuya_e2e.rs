@@ -653,3 +653,63 @@ async fn a_device_that_is_offline_does_not_stop_the_adapter_from_starting() {
     let harness = TestHarness::new();
     let _handle = harness.mount_app(app).await.expect("mount the adapter");
 }
+
+/// Whether a device is listed at `path` on the harness's hub.
+fn listed(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+#[tokio::test]
+async fn an_entered_plug_is_listed_before_it_answers_and_refuses_a_command_in_words() {
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("reserve a port");
+    let port = listener.local_addr().expect("local address").port();
+    drop(listener);
+
+    let app = build_tuya_adapter_with_vault(sim_config(TuyaVersion::V33, port), sim_vault())
+        .expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    assert!(listed(&harness, "/tuya-sim/channel/0"), "the plug entered is listed before it answers");
+    let response = harness
+        .request("/tuya-sim/channel/0", schemas::switch(), json!({ "on": true }))
+        .await
+        .expect("a correlated error response");
+    assert_eq!(response.schema, schemas::adapter_error());
+    assert_eq!(response.payload["code"], json!("not_connected"), "{}", response.payload);
+}
+
+#[tokio::test]
+async fn a_device_that_does_not_report_what_it_was_set_up_with_says_so_in_its_status() {
+    let device = FakeTuya::spawn(TuyaVersion::V33).await;
+    let map = DpMap::new(vec![
+        DpBinding { dp: 1, surface: TotemSurface::Switch, field: None, channel: 0, scale: None, invert: false },
+        DpBinding { dp: 9, surface: TotemSurface::Switch, field: None, channel: 1, scale: None, invert: false },
+    ])
+    .expect("a valid mapping");
+    let config = TuyaConfig::new(TuyaVersion::V33, "127.0.0.1", "secret://tuya-sim-key", map)
+        .expect("loopback is a LAN host")
+        .with_port(device.port)
+        .with_name("tuya-sim")
+        .with_owned_prefix("/tuya-sim")
+        .with_device_id("simdevice")
+        .expect("a valid device identifier")
+        .with_poll_interval(Duration::from_secs(60))
+        .with_heartbeat_interval(Duration::ZERO);
+    let app = build_tuya_adapter_with_vault(config, sim_vault()).expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+
+    let health = harness
+        .next_fact_matching("/tuya-sim/connection", SchemaName::adapter_health(), Duration::from_secs(5))
+        .await
+        .expect("a status after the first poll");
+    assert_eq!(health.payload["status"], json!("degraded"), "{}", health.payload);
+    assert_eq!(
+        health.payload["reason"],
+        json!("It answered, but does not report data point 9 it was set up with, so its controls cannot work: check that the device ID is this device's")
+    );
+}
