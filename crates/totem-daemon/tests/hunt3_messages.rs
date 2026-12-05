@@ -76,3 +76,37 @@ fn a_wrong_value_names_its_line_and_what_it_must_be() {
         }
     }
 }
+
+/// What a backup says it contains names the scenes and the access tokens it keeps (and
+/// restores), not only the routines.
+#[test]
+fn a_backup_says_it_keeps_the_scenes_and_access_tokens() {
+    use totem_adapter_flow::SceneSpec;
+    use totem_adapter_state::{PrincipalRole, StateStorage, StateStore};
+    use totem_daemon::backup::{create_encrypted_backup, describe_contents, BackupCreateRequest, BackupKdfParams};
+
+    let dir = TempDir::new("backup-contents");
+    let db = dir.0.join("state.db");
+    {
+        let store = StateStore::open(&StateStorage::SqliteFile(db.clone())).unwrap();
+        let scene: SceneSpec = serde_json::from_value(serde_json::json!({ "id": "evening", "name": "Evening" })).unwrap();
+        store.upsert_scene(&scene).unwrap();
+        store
+            .mint_principal(totem_core::PrincipalId::new("/principals/alex").unwrap(), PrincipalRole::Family, "Alex")
+            .unwrap();
+    }
+    let request = BackupCreateRequest {
+        config_path: None,
+        rooms_path: None,
+        state_db_path: Some(db),
+        active_flows: Vec::new(),
+        vault_path: None,
+        homekit_pairing_path: None,
+        extra_key_files: Vec::new(),
+        kdf_params: BackupKdfParams::new(4_096, 1, 1).unwrap(),
+    };
+    let manifest = create_encrypted_backup(&request, b"a long enough passphrase", &dir.0.join("home.totembackup")).unwrap();
+    let said = describe_contents(&manifest);
+    assert!(said.contains("1 scene"), "{said}");
+    assert!(said.contains("1 access token"), "{said}");
+}

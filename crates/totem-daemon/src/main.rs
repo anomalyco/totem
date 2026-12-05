@@ -977,7 +977,7 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
         println!("{}", serde_json::to_string_pretty(&manifest_json(&manifest))?);
     } else {
         println!("Backup saved to {}", args.output.display());
-        println!("  Contains: {}", describe_contents(&manifest));
+        println!("  Contains: {}", totem_daemon::backup::describe_contents(&manifest));
     }
     Ok(())
 }
@@ -1003,33 +1003,6 @@ fn backup_failed(err: BackupError) -> CliError {
         ),
         other => other.to_string(),
     })
-}
-
-fn describe_contents(manifest: &BackupManifest) -> String {
-    let mut parts = Vec::new();
-    if manifest.has_config {
-        parts.push("configuration".to_string());
-    }
-    if manifest.has_rooms {
-        parts.push("rooms".to_string());
-    }
-    if manifest.has_state_db {
-        parts.push("devices".to_string());
-    }
-    parts.push(match manifest.flow_count {
-        1 => "1 routine".to_string(),
-        n => format!("{n} routines"),
-    });
-    if manifest.has_vault {
-        parts.push("vault".to_string());
-    }
-    if manifest.has_homekit_pairings {
-        parts.push("Apple Home pairing".to_string());
-    }
-    if !manifest.extra_key_files.is_empty() {
-        parts.push(format!("{} key files", manifest.extra_key_files.len()));
-    }
-    parts.join(", ")
 }
 
 fn run_backup_list(flag: Option<&Path>, args: BackupListArgs) -> CliResult {
@@ -1124,7 +1097,7 @@ async fn run_backup_verify(args: BackupVerifyArgs) -> CliResult {
             "  Created:  {}",
             manifest.created_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
         );
-        println!("  Contains: {}", describe_contents(&manifest));
+        println!("  Contains: {}", totem_daemon::backup::describe_contents(&manifest));
     }
     Ok(())
 }
@@ -1186,7 +1159,7 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
         println!("{}", serde_json::to_string_pretty(&restore_json(&report))?);
     } else {
         println!("Restored {} into {}", args.archive.display(), args.target_dir.display());
-        println!("  Contains: {}", describe_contents(&report.manifest));
+        println!("  Contains: {}", totem_daemon::backup::describe_contents(&report.manifest));
         println!("  Files written: {}", report.restored_files.len());
     }
     Ok(())
@@ -1376,6 +1349,8 @@ fn manifest_json(manifest: &BackupManifest) -> serde_json::Value {
         "has_rooms": manifest.has_rooms,
         "has_state_db": manifest.has_state_db,
         "flow_count": manifest.flow_count,
+        "scene_count": manifest.scene_count,
+        "access_count": manifest.access_count,
         "has_vault": manifest.has_vault,
         "has_homekit_pairings": manifest.has_homekit_pairings,
         "extra_key_files": &manifest.extra_key_files,

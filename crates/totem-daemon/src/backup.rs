@@ -421,6 +421,13 @@ pub struct BackupManifest {
     pub has_state_db: bool,
     /// Number of bundled Flow definitions.
     pub flow_count: usize,
+    /// Number of scenes the state database snapshot keeps. Older backups do not say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub scene_count: usize,
+    /// Number of access tokens (not taken away) the state database snapshot keeps. Older
+    /// backups do not say.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub access_count: usize,
     /// Whether the sealed Vault file is bundled.
     pub has_vault: bool,
     /// Whether the HomeKit pairing store is bundled.
@@ -429,6 +436,64 @@ pub struct BackupManifest {
     pub extra_key_files: Vec<String>,
     /// Hex SHA-256 of every bundled blob, keyed by entry name.
     pub entries_sha256: BTreeMap<String, String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+/// What a backup keeps, in a person's words: "configuration, rooms, devices, 10 routines,
+/// 1 scene, 2 access tokens, vault".
+pub fn describe_contents(manifest: &BackupManifest) -> String {
+    let count = |n: usize, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    let mut parts = Vec::new();
+    if manifest.has_config {
+        parts.push("configuration".to_string());
+    }
+    if manifest.has_rooms {
+        parts.push("rooms".to_string());
+    }
+    if manifest.has_state_db {
+        parts.push("devices".to_string());
+    }
+    parts.push(count(manifest.flow_count, "routine", "routines"));
+    if manifest.scene_count > 0 {
+        parts.push(count(manifest.scene_count, "scene", "scenes"));
+    }
+    if manifest.access_count > 0 {
+        parts.push(count(manifest.access_count, "access token", "access tokens"));
+    }
+    if manifest.has_vault {
+        parts.push("vault".to_string());
+    }
+    if manifest.has_homekit_pairings {
+        parts.push("Apple Home pairing".to_string());
+    }
+    if !manifest.extra_key_files.is_empty() {
+        parts.push(count(manifest.extra_key_files.len(), "key file", "key files"));
+    }
+    parts.join(", ")
+}
+
+/// How many scenes and access tokens (not taken away) the state database at `path` keeps,
+/// read without changing it. A database that cannot be read counts none.
+fn count_kept(path: &Path) -> (usize, usize) {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return (0, 0);
+    };
+    let count = |sql: &str| {
+        conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    };
+    (
+        count("SELECT count(*) FROM scenes"),
+        count("SELECT count(*) FROM principals WHERE revoked = 0"),
+    )
 }
 
 /// Where [`restore_encrypted_backup`] writes each bundled entry.
@@ -524,6 +589,7 @@ pub fn create_encrypted_backup(
         None => None,
     };
 
+    let (scene_count, access_count) = req.state_db_path.as_deref().map(count_kept).unwrap_or_default();
     let state_db_bytes = match &req.state_db_path {
         Some(path) => {
             let bytes = snapshot_sqlite(path)?;
@@ -584,6 +650,8 @@ pub fn create_encrypted_backup(
         has_rooms: rooms_toml.is_some(),
         has_state_db: state_db_bytes.is_some(),
         flow_count: req.active_flows.len(),
+        scene_count,
+        access_count,
         has_vault: vault_bytes.is_some(),
         has_homekit_pairings: homekit_bytes.is_some(),
         extra_key_files: extra_keys.keys().cloned().collect(),
@@ -1816,6 +1884,8 @@ mod tests {
             has_rooms: false,
             has_state_db: false,
             flow_count: 0,
+            scene_count: 0,
+            access_count: 0,
             has_vault: false,
             has_homekit_pairings: false,
             extra_key_files: Vec::new(),
