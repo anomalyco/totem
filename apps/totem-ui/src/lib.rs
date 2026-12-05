@@ -291,8 +291,10 @@ pub const SCENES: &[SceneEntry] = &[
         let _ = update(s, Msg::ApprovalsLoaded(sample_hub_approvals()));
     }),
     ("home-integration-notice-dark", |s| {
-        // Zigbee lost its coordinator: Home says so once, above the devices it brings in.
+        // Zigbee lost its coordinator: Home says so once, above the devices it brings in. The
+        // demo's cameras answer here, so Zigbee is the only one.
         connected_demo_scene(s, ColorScheme::Dark);
+        s.values.retain(|(path, _), _| !path.ends_with("/camera"));
         let _ = update(
             s,
             Msg::IntegrationsLoaded(vec![serde_json::json!({
