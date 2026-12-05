@@ -3,6 +3,10 @@
 //! The request shape is picked from the schemas the device actually accepts (`<family>@1`
 //! first, else `<family>.request@1`), using the same payload words the app sends, so a
 //! command from the terminal lands exactly like a tap in the app. Pure: no I/O.
+//!
+//! A toggle is never decided here. Reading the state and sending "on" or "off" loses flips
+//! when toggles arrive together, so a toggle is sent to the hub ([`TOGGLE_PATH`]), which
+//! decides one toggle at a time per device and answers with the state it left.
 
 use serde_json::{json, Value};
 use totem_protocol::{Device, DeviceKind};
@@ -126,6 +130,11 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+/// Where a toggle is sent: the hub's routines engine, which toggles one at a time per device.
+pub const TOGGLE_PATH: &str = "/adapters/flow";
+/// The request that asks the hub to toggle a device.
+pub const TOGGLE_SCHEMA: &str = "device.toggle.request@1";
+
 /// One thing a person asked a device to do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
@@ -148,8 +157,58 @@ pub struct Planned {
     pub payload: Value,
     /// What is happening, for example `Turning on Ceiling Lamp`.
     pub doing: String,
-    /// What was done, for example `Ceiling Lamp is on`.
+    /// What was done, for example `Ceiling Lamp is on`. For a toggle the hub's answer says
+    /// which: see [`toggled`].
     pub done: String,
+    /// Where to send it when that is not the device itself (a toggle goes to the hub).
+    pub via: Option<String>,
+}
+
+impl Planned {
+    /// Whether this asks the hub to toggle, so the answer says what was done.
+    pub fn is_toggle(&self) -> bool {
+        self.schema == TOGGLE_SCHEMA
+    }
+}
+
+/// What a toggle did, from the hub's answer: `Ceiling Lamp is on`.
+pub fn toggled(name: &str, answer: &Value) -> Option<String> {
+    let on = answer.get("on").and_then(Value::as_bool)?;
+    Some(format!("{name} is {}", if on { "on" } else { "off" }))
+}
+
+/// Why the hub did not toggle, in plain words, when it is the hub that said no rather than the
+/// device. `None` for a device's own refusal, which reads like any other device's.
+pub fn toggle_refusal(name: &str, answer: &Value) -> Option<(&'static str, String)> {
+    if answer.get("ok").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let code = answer.get("code").and_then(Value::as_str).unwrap_or_default();
+    Some(match code {
+        "state_unknown" => (
+            "state_unknown",
+            format!("{name} isn't reporting whether it is on, so it can't be toggled. Turn it on or off instead."),
+        ),
+        "not_allowed" => (
+            "not_allowed",
+            format!("This access can't toggle {name}. Turn it on or off instead."),
+        ),
+        "busy" => (
+            "busy",
+            format!("Too many toggles of {name} are waiting. Try again in a moment."),
+        ),
+        "cannot_toggle" => ("not_supported", format!("{name} can't be toggled.")),
+        "unknown_device" => (
+            "unknown_device",
+            format!("The hub no longer has {name}. Run `totem devices` to see what it has."),
+        ),
+        "too_many_changes" => ("too_many_changes", format!("Too many changes to {name} at once. Try again in a moment.")),
+        "loop_stopped" => (
+            "loop_stopped",
+            format!("The hub stopped this change to {name} because it would repeat itself."),
+        ),
+        _ => return None,
+    })
 }
 
 /// Why a device cannot take an action, as a sentence with a next step.
@@ -243,10 +302,6 @@ fn cannot(device: &Device, accepted: &[String], what: &str) -> CannotDo {
     }
 }
 
-fn state_bool(device: &Device, key: &str) -> Option<bool> {
-    device.state.get(key).and_then(Value::as_bool)
-}
-
 /// Works out the request for `action` on `device`, which accepts `accepted` schemas.
 pub fn plan(device: &Device, accepted: &[String], action: Action) -> Result<Planned, CannotDo> {
     let a = Accepts(accepted);
@@ -256,19 +311,18 @@ pub fn plan(device: &Device, accepted: &[String], action: Action) -> Result<Plan
         payload,
         doing,
         done,
+        via: None,
     };
     match action {
-        Action::Toggle => {
-            let on = state_bool(device, "on").or_else(|| state_bool(device, "active"));
-            match on {
-                Some(on) => plan(device, accepted, if on { Action::Off } else { Action::On }),
-                None if abilities(device, accepted).contains(&"toggle") => Err(CannotDo(format!(
-                    "{name} isn't reporting whether it is on, so it can't be toggled. Turn it \
-                     on or off instead."
-                ))),
-                None => Err(cannot(device, accepted, "be toggled")),
-            }
-        }
+        // Never decided from the state this list shows: the hub decides, one at a time.
+        Action::Toggle if abilities(device, accepted).contains(&"toggle") => Ok(Planned {
+            schema: TOGGLE_SCHEMA.to_owned(),
+            payload: json!({ "path": device.path }),
+            doing: format!("Toggling {name}"),
+            done: format!("{name} is toggled"),
+            via: Some(TOGGLE_PATH.to_owned()),
+        }),
+        Action::Toggle => Err(cannot(device, accepted, "be toggled")),
         Action::On | Action::Off => {
             let on = action == Action::On;
             let word = if on { "on" } else { "off" };
@@ -396,6 +450,7 @@ fn plan_setting(
         payload,
         doing: doing.clone(),
         done: done.clone(),
+        via: None,
     };
     let fraction = round2(value / 100.0);
     match setting {
@@ -445,6 +500,7 @@ fn plan_setting(
                 payload,
                 doing,
                 done,
+                via: None,
             })
         }
         Setting::Volume => {
@@ -501,13 +557,33 @@ mod tests {
     }
 
     #[test]
-    fn toggle_reads_the_current_state_and_refuses_when_unknown() {
+    fn a_toggle_is_sent_to_the_hub_whatever_state_the_list_shows() {
+        // Deciding "off" because the list says on is what lost flips: the hub decides.
         let mut lamp = device("Living Room", "Ceiling Lamp", DeviceKind::Light);
         let list = accepts(&["switch@1"]);
-        let err = plan(&lamp, &list, Action::Toggle).unwrap_err();
-        assert!(err.0.contains("isn't reporting"), "{}", err.0);
+        let unknown = plan(&lamp, &list, Action::Toggle).unwrap();
         lamp.state.insert("on".into(), json!(true));
-        assert_eq!(plan(&lamp, &list, Action::Toggle).unwrap().payload, json!({"on": false}));
+        let known = plan(&lamp, &list, Action::Toggle).unwrap();
+        assert_eq!(unknown, known);
+        assert_eq!(known.via.as_deref(), Some(TOGGLE_PATH));
+        assert_eq!(known.schema, TOGGLE_SCHEMA);
+        assert_eq!(known.payload, json!({ "path": lamp.path }));
+        assert!(known.is_toggle());
+        let lock = device("Hall", "Front Door", DeviceKind::Lock);
+        let err = plan(&lock, &accepts(&["lock@1"]), Action::Toggle).unwrap_err();
+        assert_eq!(err.0, "Front Door can't be toggled. It can: lock, unlock.");
+    }
+
+    #[test]
+    fn the_hubs_answer_says_what_a_toggle_did() {
+        assert_eq!(toggled("Lamp", &json!({ "ok": true, "on": false })).as_deref(), Some("Lamp is off"));
+        assert_eq!(toggled("Lamp", &json!({ "ok": false, "code": "busy" })), None);
+        let (code, message) = toggle_refusal("Lamp", &json!({ "ok": false, "code": "state_unknown" })).unwrap();
+        assert_eq!(code, "state_unknown");
+        assert!(message.contains("isn't reporting"), "{message}");
+        // A device's own refusal reads like any device's.
+        assert_eq!(toggle_refusal("Lamp", &json!({ "ok": false, "code": "timeout" })), None);
+        assert_eq!(toggle_refusal("Lamp", &json!({ "ok": true, "on": true })), None);
     }
 
     #[test]
