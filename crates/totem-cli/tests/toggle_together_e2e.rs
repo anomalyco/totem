@@ -131,7 +131,7 @@ async fn a_hundred_toggles_at_once_each_flip_the_device_exactly_once() {
     let toggled = answers_on + answers_off;
     assert_eq!(toggled + refused_busy, TOGETHER);
     assert!(toggled >= 64, "only {toggled} of {TOGETHER} toggles were taken");
-    assert_eq!(held_on(&daemon), toggled % 2 == 1, "{toggled} toggles from off");
+    assert_eq!(held_on(&daemon), !toggled.is_multiple_of(2), "{toggled} toggles from off");
     assert_eq!(
         json!({ "on": answers_on, "off": answers_off }),
         json!({ "on": toggled.div_ceil(2), "off": toggled / 2 }),

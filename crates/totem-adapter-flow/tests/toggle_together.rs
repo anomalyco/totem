@@ -221,7 +221,7 @@ async fn toggles_sent_together_each_flip_the_device_exactly_once() {
             answered_on += usize::from(answer.on == Some(true));
         }
         let sent: Vec<bool> = home.lamps.sent.lock().iter().filter(|(path, _)| path == device).map(|(_, on)| *on).collect();
-        let alternating: Vec<bool> = (0..TOGETHER).map(|i| i % 2 == 0).collect();
+        let alternating: Vec<bool> = (0..TOGETHER).map(|i| i.is_multiple_of(2)).collect();
         assert_eq!(sent, alternating, "{device} must be sent on, off, on, ... one at a time");
         assert_eq!(answered_on, TOGETHER.div_ceil(2), "{device}: each answer is the state it left");
         let index = usize::from(device == LATE);

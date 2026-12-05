@@ -535,8 +535,8 @@ mod tests {
         store.flush();
         // The disk is stuck: every change still returns at once and is held in memory.
         set_gate(&store, false);
-        for i in 0..100 {
-            store.save("/helpers/porch-light", json!({ "on": i % 2 == 0 }));
+        for i in 0..100_u32 {
+            store.save("/helpers/porch-light", json!({ "on": i.is_multiple_of(2) }));
         }
         assert_eq!(store.saved("/helpers/porch-light"), Some(json!({ "on": false })));
         assert_eq!(

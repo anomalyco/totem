@@ -1660,7 +1660,7 @@ mod tests {
             thing,
             Path::new("/home/porch/light").unwrap(),
             SchemaName::parse("switch@1").unwrap(),
-            serde_json::json!({ "on": n % 2 == 0, "n": n }),
+            serde_json::json!({ "on": n.is_multiple_of(2), "n": n }),
             PrincipalId::new("/adapters/lights").unwrap(),
             Origin::Adapter,
         )

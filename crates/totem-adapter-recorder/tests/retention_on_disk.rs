@@ -30,7 +30,7 @@ fn fact(thing: ThingId, n: usize) -> Event {
         Path::new("/home/porch/light").unwrap(),
         SchemaName::parse("switch@1").unwrap(),
         // A few hundred bytes, like a real device report.
-        json!({ "on": n % 2 == 0, "note": "x".repeat(300), "n": n }),
+        json!({ "on": n.is_multiple_of(2), "note": "x".repeat(300), "n": n }),
         PrincipalId::new("/adapters/lights").unwrap(),
         Origin::Adapter,
     )
