@@ -422,27 +422,22 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
 
 /// Turns a request's outcome into "done" or a problem.
 fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Value, Problem> {
-    let reply = sent.reply.as_ref().map_err(|e| hub.problem(e))?;
     let name = &device.name;
+    let reply = match sent.reply.as_ref() {
+        Ok(reply) => reply,
+        // The hub refuses a denied change with 403; one someone was asked to approve was not.
+        Err(ClientError::Api { status: 403, code, .. }) if code == "not_allowed" => {
+            return Err(denied(sent, name, plan));
+        }
+        Err(e) => return Err(hub.problem(e)),
+    };
     if let Some(refusal) = Refusal::of(&reply.outcome.payload) {
         return Err(Problem::failed(refusal.code(), refusal.message(name)));
     }
     match &reply.outcome.kind {
         EventKind::Response { .. } => Ok(reply.outcome.payload.clone()),
         EventKind::Rejection { reason, .. } => Err(match reason {
-            RejectionReason::Denied { .. } if sent.approval.is_some() => Problem::new(
-                Exit::NotAllowed,
-                "not_approved",
-                format!("{} was not approved.", plan.doing),
-            ),
-            RejectionReason::Denied { .. } => Problem::new(
-                Exit::NotAllowed,
-                "not_allowed",
-                format!(
-                    "This access token is not allowed to control {name}. Ask the hub's owner for \
-                     access."
-                ),
-            ),
+            RejectionReason::Denied { .. } => denied(sent, name, plan),
             RejectionReason::Timeout if sent.approval.is_some() => Problem::failed(
                 "approval_expired",
                 format!("No one approved {} in time, so nothing changed.", lower_first(&plan.doing)),
@@ -475,6 +470,18 @@ fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Va
         }),
         _ => Ok(reply.outcome.payload.clone()),
     }
+}
+
+/// A change the hub refused: not approved when someone was asked, otherwise not allowed.
+fn denied(sent: &Sent, name: &str, plan: &Planned) -> Problem {
+    if sent.approval.is_some() {
+        return Problem::new(Exit::NotAllowed, "not_approved", format!("{} was not approved.", plan.doing));
+    }
+    Problem::new(
+        Exit::NotAllowed,
+        "not_allowed",
+        format!("This access token is not allowed to control {name}. Ask the hub's owner for access."),
+    )
 }
 
 fn lower_first(text: &str) -> String {
@@ -626,8 +633,16 @@ pub(crate) async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) 
             format!("{what} are not available on this hub: its routines engine is not running."),
         )
     };
+    let not_allowed = || {
+        Problem::new(
+            Exit::NotAllowed,
+            "not_allowed",
+            format!("This access token is not allowed to see or run {}. Ask the hub's owner for access.", what.to_lowercase()),
+        )
+    };
     let reply = match hub.client.send_request(&body).await {
         Ok(reply) => reply,
+        Err(ClientError::Api { status: 403, code, .. }) if code == "not_allowed" => return Err(not_allowed()),
         Err(ClientError::Api { status: 400 | 404, code, .. })
             if code == "unknown_path" || code == "unknown_device" =>
         {
@@ -637,11 +652,7 @@ pub(crate) async fn manage(hub: &Hub, schema: &str, payload: Value, what: &str) 
     };
     match &reply.outcome.kind {
         EventKind::Rejection { reason: RejectionReason::NoRoute, .. } => Err(unavailable()),
-        EventKind::Rejection { reason: RejectionReason::Denied { .. }, .. } => Err(Problem::new(
-            Exit::NotAllowed,
-            "not_allowed",
-            format!("This access token is not allowed to see or run {}. Ask the hub's owner for access.", what.to_lowercase()),
-        )),
+        EventKind::Rejection { reason: RejectionReason::Denied { .. }, .. } => Err(not_allowed()),
         EventKind::Rejection { .. } => Err(Problem::failed(
             "routines_busy",
             "The routines engine didn't answer in time. Try again.",

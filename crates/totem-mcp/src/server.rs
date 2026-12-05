@@ -755,6 +755,7 @@ impl McpServer {
                 _ => tool_ok(&reply),
             },
             Sent::Pending { approval_id } => pending_result(approval_id, &what),
+            Sent::Denied => denied_result(&what),
             Sent::Failed(err) => self.client_err(&err),
             Sent::Stopped => worker_stopped(),
         };
@@ -820,7 +821,7 @@ impl McpServer {
                             self.latch_taint_if_external(&reply.outcome).await;
                             Sent::Reply(Box::new(reply))
                         }
-                        Ok(Err(err)) => Sent::Failed(err),
+                        Ok(Err(err)) => Sent::from_error(err),
                         Err(_) => Sent::Stopped,
                     };
                 }
@@ -858,7 +859,7 @@ impl McpServer {
                                     self.latch_taint_if_external(&reply.outcome).await;
                                     Sent::Reply(Box::new(reply))
                                 }
-                                Ok(Err(err)) => Sent::Failed(err),
+                                Ok(Err(err)) => Sent::from_error(err),
                                 Err(_) => Sent::Stopped,
                             };
                         }
@@ -1057,6 +1058,7 @@ impl McpServer {
                 })),
             },
             Sent::Pending { approval_id } => pending_result(approval_id, &plan.doing),
+            Sent::Denied => denied_result(&plan.doing),
             Sent::Failed(err) => self.client_err(&err),
             Sent::Stopped => worker_stopped(),
         };
@@ -1093,6 +1095,7 @@ impl McpServer {
                 }
             },
             Sent::Pending { approval_id } => Err(pending_result(approval_id, what)),
+            Sent::Denied => Err(denied_result(what)),
             Sent::Failed(ClientError::Api { status: 400 | 404, code, .. })
                 if code == "unknown_path" || code == "unknown_device" =>
             {
@@ -1464,6 +1467,27 @@ enum Sent {
     Failed(ClientError),
     /// The request worker ended without an answer.
     Stopped,
+    /// The hub refused it: this assistant may not do it, or a person denied it.
+    Denied,
+}
+
+impl Sent {
+    /// The hub answers a denied change with 403 `not_allowed`.
+    fn from_error(err: ClientError) -> Self {
+        match err {
+            ClientError::Api { status: 403, ref code, .. } if code == "not_allowed" => Self::Denied,
+            other => Self::Failed(other),
+        }
+    }
+}
+
+/// The tool error for a change the hub refused.
+fn denied_result(what: &str) -> Value {
+    let reason = RejectionReason::Denied { detail: String::new() };
+    tool_error(&json!({
+        "status": rejection_status(&reason),
+        "message": rejection_message(&reason, what),
+    }))
 }
 
 #[derive(Debug, Deserialize)]

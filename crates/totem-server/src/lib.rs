@@ -42,7 +42,7 @@ use totem_core::{
     EgressRule, Event, EventKind, Grant, GrantApprovalPayload, GrantAskPayload, GrantEffect,
     GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind, PrincipalSession,
     RouteFilter, SandboxCapability, SchemaName, SchemaPattern, StreamCapabilityToken,
-    SubscriberClass, Subscription,
+    RejectionReason, SubscriberClass, Subscription,
 };
 use totem_protocol::{
     openapi_spec, ApiErrorResponse, ApprovalDecisionRequest, ApprovalDecisionResponse,
@@ -1512,6 +1512,16 @@ async fn handle_submit_request(
         .approvals
         .track_request(correlation_id, event.payload.clone());
     let outcome = session.request(event).await.map_err(ApiError::from_core)?;
+    // A refused change is a refusal at the HTTP level too, said in plain words: a client that
+    // reads only the status must never take it for done.
+    if let EventKind::Rejection { reason: RejectionReason::Denied { .. }, .. } = &outcome.kind {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_allowed",
+            "Your access does not allow that change, or no one approved it. Ask someone in the \
+             household with full access.",
+        ));
+    }
     // A payload the device cannot read is the caller's mistake: say so in the envelope, in
     // plain words, never the integration's own parser message.
     if matches!(outcome.kind, EventKind::Response { .. })

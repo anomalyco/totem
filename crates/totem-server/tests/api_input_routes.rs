@@ -107,6 +107,8 @@ struct Hub {
     addr: SocketAddr,
     root: String,
     guest: String,
+    /// May watch the switch but is refused every change to it.
+    watcher: String,
     bus: Arc<EventBus>,
 }
 
@@ -133,6 +135,19 @@ async fn start() -> Hub {
     for action in [BusAction::Emit, BusAction::Receive] {
         allow(&bus, &owner, action);
     }
+    let watcher = PrincipalId::new("/principals/watcher").unwrap();
+    bus.grants().register_principal(watcher.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    allow(&bus, &watcher, BusAction::Receive);
+    bus.grants()
+        .add_grant(Grant::new(
+            watcher.clone(),
+            BusAction::Request,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Deny,
+            PrincipalId::root(),
+        ))
+        .unwrap();
     let switch = SchemaName::parse("switch@1").unwrap();
     let error = SchemaName::parse("adapter.error@1").unwrap();
     bus.schemas().register(Schema::new(switch.clone(), json!({})).with_retained(true)).unwrap();
@@ -170,7 +185,10 @@ async fn start() -> Hub {
         .with_rooms(store as Arc<dyn RoomsStore>);
     let supervisor = Supervisor::new(Arc::clone(&bus));
     supervisor.start_root_adapter(Arc::new(server)).unwrap();
-    let hub = Hub { supervisor, addr, root: token_for(&bus, &root), guest: token_for(&bus, &guest), bus };
+    let hub = Hub { supervisor, addr, root: token_for(&bus, &root), guest: token_for(&bus, &guest),
+        watcher: token_for(&bus, &watcher),
+        bus,
+    };
     assert_eq!(send(addr, "GET", "/v1/devices", Some(&hub.root), None).await.status, 200);
     hub
 }
@@ -222,6 +240,26 @@ async fn a_payload_the_device_cannot_read_is_a_422_in_plain_words() {
     let message = reply.body["error"]["message"].as_str().unwrap();
     assert!(!message.contains("serialization"), "{message}");
     assert!(!message.contains("expected a boolean"), "{message}");
+}
+
+#[tokio::test]
+async fn a_refused_change_is_a_403_in_plain_words_never_a_200() {
+    let hub = start().await;
+    let reply = send(
+        hub.addr,
+        "POST",
+        "/v1/requests",
+        Some(&hub.watcher),
+        Some(r#"{"path":"/helpers/only","schema":"switch@1","payload":{"on":true}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "not_allowed", "{}", reply.body);
+    let message = reply.body["error"]["message"].as_str().unwrap();
+    for internal in ["grant", "principal", "denied by", "/principals/"] {
+        assert!(!message.contains(internal), "{message}");
+    }
+    assert!(message.contains("access"), "{message}");
 }
 
 #[tokio::test]
