@@ -779,3 +779,34 @@ fn the_home_grid_keeps_the_rooms_in_the_order_the_rail_lists_them() {
     let order: Vec<&str> = headings.iter().map(|h| h.2.as_str()).collect();
     assert_eq!(order, ["Zeta", "Alpha", "🎮 Game", NO_ROOM]);
 }
+
+#[test]
+fn two_devices_with_one_name_can_be_told_apart_by_their_controls() {
+    // Two lamps called Lamp, one in the kitchen and one in no room: on screen each sits under
+    // its room, but a screen reader reaches each switch on its own, so its name says which.
+    let mut s = hub_state();
+    let mut devices = devices_json();
+    let list = devices["devices"].as_array_mut().expect("a list");
+    list[1] = json!({"id":"d2","path":"/home/kitchen/kettle","name":"Lamp","own_name":"Lamp",
+        "room":"Kitchen","room_id":"kitchen","room_source":"assigned"});
+    list[3] = json!({"id":"d4","path":"/shelly/porch-plug","name":"Lamp","own_name":"Lamp",
+        "room":null,"room_id":null,"room_source":null});
+    hub(&mut s, RoomOp::Devices, devices);
+    hub(&mut s, RoomOp::List, json!({"rooms":[{"id":"kitchen","name":"Kitchen","device_count":2}]}));
+    for thing in s.things.clone() {
+        s.values.insert((thing.primary_path, "switch@1".to_owned()), json!({"on": false}));
+    }
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let mut switches: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n["o"] == "switch")
+        .filter_map(|n| n["t"].as_str())
+        .filter(|t| t.contains("Lamp"))
+        .collect();
+    switches.sort_unstable();
+    assert_eq!(switches, ["Kitchen Lamp power", "Lamp power"]);
+    // A name no other device has stays as it is.
+    assert!(nodes.iter().any(|n| n["o"] == "switch" && n["t"] == "Pendants power"));
+}

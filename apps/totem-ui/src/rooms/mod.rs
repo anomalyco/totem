@@ -550,6 +550,19 @@ impl State {
         rooms::device_name(path, &own, &self.rooms.layout.home).to_owned()
     }
 
+    /// The device's name, or `"{Room} {Name}"` when another device on Home has the same name,
+    /// so each can be told apart where it is named on its own (a control's accessible name).
+    pub fn distinct_device_name(&self, path: &str) -> String {
+        let name = self.device_name(path);
+        let key = crate::state::search_key(&name);
+        let shared = self.things.iter().any(|thing| {
+            thing.primary_path != path
+                && self.is_home_row(thing)
+                && crate::state::search_key(&self.device_name(&thing.primary_path)) == key
+        });
+        if shared { self.device_label(path) } else { name }
+    }
+
     /// `"{Room} {Name}"` for the device at `path`, with the room it is really in and the name
     /// the person gave it, or its name alone when it is in no room.
     pub fn device_label(&self, path: &str) -> String {

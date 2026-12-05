@@ -463,7 +463,10 @@ fn device_row(
     control_slot_w: f32,
 ) -> El {
     let path = &thing.primary_path;
-    let name = s.device_name(path);
+    let shown = s.device_name(path);
+    // Its controls are reached one by one, away from the room heading, so they carry the room
+    // too when another device has the same name.
+    let name = s.distinct_device_name(path);
     let view = crate::devices::view_for(s, thing);
     let pending = s.devices.pending_label(path);
     let subtitle = pending.clone().or_else(|| match (view.kind, &view.presence) {
@@ -518,7 +521,7 @@ fn device_row(
     let inert = |el: El| if stale { el.opacity(0.38).inert() } else { el };
 
     let mut title = row().center_y().gap(6.0).min_w(0.0).child(
-        text(&name)
+        text(&shown)
             .font(ty_device_title())
             .color(if view.operable() { k.c.text_base } else { k.c.text_muted })
             .truncate()
