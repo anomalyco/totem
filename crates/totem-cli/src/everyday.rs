@@ -140,6 +140,22 @@ fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Resul
 // status, devices, rooms, integrations
 // ---------------------------------------------------------------------------------------
 
+/// The status's devices line: how many devices, in how many rooms that have one, and how
+/// many are in no room ("4 devices in 2 rooms, 1 in no room").
+fn devices_line(devices: &[Device]) -> String {
+    if devices.is_empty() {
+        return "No devices yet".to_owned();
+    }
+    let all = text::count(devices.len(), "device", "devices");
+    let rooms: std::collections::BTreeSet<&str> = devices.iter().filter_map(|d| d.room.as_deref()).collect();
+    let in_none = devices.iter().filter(|d| d.room.is_none()).count();
+    match (rooms.len(), in_none) {
+        (0, _) => format!("{all}, none in a room"),
+        (placed, 0) => format!("{all} in {}", text::count(placed, "room", "rooms")),
+        (placed, none) => format!("{all} in {}, {none} in no room", text::count(placed, "room", "rooms")),
+    }
+}
+
 pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
     let info = hub.client.hub().await.map_err(|e| hub.problem(&e))?;
     let answer = hub
@@ -185,6 +201,8 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                 "integrations": { "total": total, "running": running, "failed": failed, "hidden": integrations_hidden },
                 "devices": devices.len(),
                 "rooms": rooms.len(),
+                "rooms_with_devices": devices.iter().filter_map(|d| d.room.as_deref()).collect::<std::collections::BTreeSet<_>>().len(),
+                "devices_in_no_room": devices.iter().filter(|d| d.room.is_none()).count(),
                 "approvals": approvals.len(),
                 "problems": problems.iter().map(|p| json!({
                     "integration": p.id,
@@ -216,14 +234,7 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                 text::integration_counts(running, failed, total)
             },
         ),
-        (
-            "Devices",
-            format!(
-                "{} in {}",
-                text::count(devices.len(), "device", "devices"),
-                text::count(rooms.len(), "room", "rooms")
-            ),
-        ),
+        ("Devices", devices_line(&devices)),
         (
             "Approvals",
             if approvals.is_empty() {
@@ -1609,6 +1620,23 @@ mod tests {
             "capabilities": [],
         }))
         .expect("a device")
+    }
+
+    /// The status counts the rooms that have devices, and says how many devices are in none.
+    #[test]
+    fn the_status_counts_occupied_rooms_and_devices_in_no_room() {
+        let none: Vec<Device> = (0..10).map(|i| lamp(&format!("/helpers/l{i}"), None)).collect();
+        assert_eq!(devices_line(&none), "10 devices, none in a room");
+        let mixed = vec![
+            lamp("/a", Some("Kitchen")),
+            lamp("/b", Some("Kitchen")),
+            lamp("/c", Some("Hall")),
+            lamp("/d", None),
+        ];
+        assert_eq!(devices_line(&mixed), "4 devices in 2 rooms, 1 in no room");
+        assert_eq!(devices_line(&mixed[..3]), "3 devices in 2 rooms");
+        assert_eq!(devices_line(&mixed[..1]), "1 device in 1 room");
+        assert_eq!(devices_line(&[]), "No devices yet");
     }
 
     /// A lamp in no room and a kitchen lamp are both "Lamp": the command says it cannot tell
