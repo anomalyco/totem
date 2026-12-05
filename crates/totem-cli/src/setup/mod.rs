@@ -777,6 +777,20 @@ async fn remove<R: BufRead, W: Write, E: Write>(
 ) -> Done {
     let all = catalog(hub).await?;
     let entry = named(&all, name)?;
+    // One set up in totem.toml can only be removed there: say so before asking to confirm.
+    if let Ok(saved) = hub.client.integration_settings(&entry.id).await {
+        if saved.source == SettingsSource::ConfigFile {
+            return Err(Problem::failed(
+                "set_in_config_file",
+                format!(
+                    "{} is set up in the hub's totem.toml file, so it can't be removed from here. \
+                     Delete its [{}] section there (or set enabled = false in it), then restart \
+                     the hub.",
+                    entry.name, entry.id
+                ),
+            ));
+        }
+    }
     if !yes {
         if !console.interactive {
             return Err(Problem::usage(
