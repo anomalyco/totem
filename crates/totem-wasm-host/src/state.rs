@@ -69,6 +69,7 @@ impl HostCallError {
             VaultError::HttpTransport(_) => "http_transport",
             VaultError::TlsError(_) => "tls_error",
             VaultError::Crypto(_) => "crypto_error",
+            VaultError::WrongKey { .. } => "vault_wrong_key",
             VaultError::StorageIo(_) => "storage_io",
             VaultError::OAuthRefreshFailed { .. } => "oauth_refresh_failed",
         };
