@@ -1327,6 +1327,31 @@ fn clock(at: DateTime<Utc>) -> String {
     at.with_timezone(&Local).format("%H:%M:%S").to_string()
 }
 
+/// The room `totem watch --room` follows: a room by name, or "No room" for the devices in no
+/// room, as `totem devices --room` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WatchRoom {
+    Named(String),
+    NoRoom,
+}
+
+impl WatchRoom {
+    /// Whether a device in `room` (`None` for no room) is followed.
+    fn admits(&self, room: Option<&str>) -> bool {
+        match self {
+            Self::Named(name) => room == Some(name.as_str()),
+            Self::NoRoom => room.is_none(),
+        }
+    }
+}
+
+fn watch_room(rooms: &[totem_protocol::Room], query: &str) -> Result<WatchRoom, Problem> {
+    if find::normalize(query) == find::normalize(crate::rooms::NO_ROOM) {
+        return Ok(WatchRoom::NoRoom);
+    }
+    Ok(WatchRoom::Named(crate::rooms::pick_room(rooms, query)?.name.clone()))
+}
+
 pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mut W, err: &mut E) -> Done {
     let mut known: BTreeMap<String, Device> = hub
         .devices()
@@ -1337,7 +1362,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     let room = match &args.room {
         Some(room) => {
             let rooms = hub.client.list_rooms().await.map_err(|e| hub.problem(&e))?.rooms;
-            Some(crate::rooms::pick_room(&rooms, room)?.name.clone())
+            Some(watch_room(&rooms, room)?)
         }
         None => None,
     };
@@ -1434,12 +1459,9 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
 
         let Some((value, human)) = line else { continue };
         if let Some(room) = &room {
-            let in_room = value
-                .get("device")
-                .and_then(|d| d.get("room"))
-                .and_then(Value::as_str)
-                .is_some_and(|r| r == room);
-            if !in_room {
+            // Only device changes have a room; the rest is not about this room.
+            let Some(device) = value.get("device") else { continue };
+            if !room.admits(device.get("room").and_then(Value::as_str)) {
                 continue;
             }
         }
@@ -1655,6 +1677,15 @@ mod tests {
             ),
             "Activated Evening: 1 of 3 settings applied, 1 sent with no answer in time, 1 not sent in time\n"
         );
+    }
+
+    #[test]
+    fn watching_no_room_follows_the_devices_in_no_room() {
+        let none = watch_room(&[], "no room").expect("No room is a place to watch, as in totem devices");
+        assert!(none.admits(None));
+        assert!(!none.admits(Some("Kitchen")));
+        let missing = watch_room(&[], "Attic").expect_err("an unknown room");
+        assert!(format!("{missing:?}").contains("unknown_room"));
     }
 
     #[test]
