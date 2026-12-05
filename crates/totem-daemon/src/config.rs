@@ -834,6 +834,9 @@ log_level = "info"
 log_format = "human"
 # Folder with the web app's files. Leave it out to use the copy installed with the hub.
 # ui_dir = "/usr/share/totem/ui"
+# The hub answers to localhost and to addresses such as 192.168.1.20. To open it by a name,
+# such as totem.home.arpa or the name of a reverse proxy, list the name here.
+# allowed_hosts = ["totem.home.arpa"]
 
 [vault]
 # Saved passwords and sign-ins for your devices, encrypted on disk.
@@ -913,6 +916,7 @@ max_active_candidates = 32
                 ));
             }
         }
+        self.daemon.host_policy()?;
 
         if let Some(vault) = &self.vault {
             // No passphrase is fine: the hub then seals the vault with its own
@@ -4122,6 +4126,19 @@ pub struct DaemonSection {
     /// Folder holding the web app's built files (`index.html` and its assets). When unset
     /// the hub looks next to its own binary, then in `/usr/share/totem/ui`.
     pub ui_dir: Option<PathBuf>,
+    /// Names the hub answers to besides `localhost` and addresses written as numbers, such
+    /// as `totem.home.arpa` or `hub.example.com:443` (see `totem_server::guard`). A request
+    /// naming anything else is refused, so a web page cannot reach the hub by pointing its
+    /// own name at it.
+    pub allowed_hosts: Vec<String>,
+}
+
+impl DaemonSection {
+    /// Which names the HTTP listener answers to.
+    pub fn host_policy(&self) -> Result<totem_server::HostPolicy, ConfigError> {
+        totem_server::HostPolicy::with_allowed_hosts(&self.allowed_hosts)
+            .map_err(|problem| ConfigError::Validation(format!("daemon.allowed_hosts has {problem}")))
+    }
 }
 
 impl Default for DaemonSection {
@@ -4137,6 +4154,7 @@ impl Default for DaemonSection {
             log_format: LogFormat::Human,
             safety_profile: SafetyProfile::Standard,
             ui_dir: None,
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -4154,6 +4172,7 @@ impl fmt::Debug for DaemonSection {
             .field("log_format", &self.log_format)
             .field("safety_profile", &self.safety_profile)
             .field("ui_dir", &self.ui_dir)
+            .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }
 }
@@ -10072,6 +10091,29 @@ mod tests {
 
     fn minimal_toml(extra: &str) -> String {
         format!("[daemon]\nbus_id = \"home\"\n{extra}")
+    }
+
+    #[test]
+    fn allowed_hosts_name_the_hub_and_anything_else_is_refused() {
+        assert!(DaemonConfig::default().daemon.allowed_hosts.is_empty());
+        let listed = minimal_toml(
+            "allowed_hosts = [\"totem.home.arpa\", \"hub.example.com:443\", \"192.168.1.20\"]\n",
+        );
+        let config = DaemonConfig::from_toml_str_with_env(&listed, |_| None).expect("valid");
+        assert_eq!(
+            config.daemon.allowed_hosts,
+            ["totem.home.arpa", "hub.example.com:443", "192.168.1.20"]
+        );
+        let policy = config.daemon.host_policy().expect("policy");
+        assert!(policy.allows_host("totem.home.arpa", Some(8787)));
+        assert!(!policy.allows_host("evil.example", Some(8787)));
+
+        for bad in ["https://hub.example.com", "hub.example.com/app", "*.example.com", ""] {
+            let toml = minimal_toml(&format!("allowed_hosts = [\"{bad}\"]\n"));
+            let err = DaemonConfig::from_toml_str_with_env(&toml, |_| None)
+                .expect_err("an entry that is not a host name is refused");
+            assert!(err.to_string().contains("daemon.allowed_hosts"), "{err}");
+        }
     }
 
     /// The default posture: a hub binds localhost/LAN only, is never internet-exposed, and
