@@ -520,6 +520,7 @@ async fn principle_8_removing_recorder_leaves_core_and_flows_unaffected() {
 
     let flow = FlowSpec {
         id: "sensor-to-alert".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/sensors/s1")),

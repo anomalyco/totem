@@ -4794,6 +4794,7 @@ dependencies = [
  "totem-core",
  "totem-daemon",
  "totem-protocol",
+ "totem-routines",
  "totem-server",
  "tracing-subscriber",
  "uuid",

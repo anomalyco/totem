@@ -124,6 +124,7 @@ async fn start_hub() -> Hub {
     let supervisor = Supervisor::new(Arc::clone(&bus));
     let routine = FlowSpec {
         id: "flow-evening-lamp-1".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/home/clock")),
@@ -317,6 +318,36 @@ async fn scenes_save_captures_the_home_as_it_is_now() {
     assert!(human.status.success(), "{}", text(&human.stderr));
     assert!(text(&human.stdout).starts_with("Saved Film night: "), "{}", text(&human.stdout));
     assert!(text(&human.stdout).contains("totem scenes activate \"Film night\""), "{}", text(&human.stdout));
+}
+
+#[tokio::test]
+async fn a_routine_keeps_the_name_it_was_given_as_typed() {
+    let hub = start_hub().await;
+    let saved = hub
+        .totem(&["routines", "add", "At 10:30 pm, turn on the den lamp", "--name", "Anna's lamp", "--yes"])
+        .await;
+    assert!(saved.status.success(), "{}", text(&saved.stderr));
+    assert!(
+        text(&saved.stdout).ends_with("Saved the routine Anna's lamp. It is on. See it with: totem routines\n"),
+        "{}",
+        text(&saved.stdout)
+    );
+
+    // The hub keeps the name as typed: the apostrophe and the capital come back.
+    let listed = hub.totem(&["--json", "routines"]).await;
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let added = listed["routines"].as_array().unwrap().iter().find(|r| r["id"] == json!("flow-anna-s-lamp")).cloned();
+    assert_eq!(added.map(|r| r["name"].clone()), Some(json!("Anna's lamp")), "{listed}");
+    let human = hub.totem(&["routines"]).await;
+    assert!(text(&human.stdout).contains("Anna's lamp"), "{}", text(&human.stdout));
+
+    // And it is found by that name.
+    let off = hub.totem(&["routines", "off", "Anna's lamp"]).await;
+    assert!(off.status.success(), "{}", text(&off.stderr));
+    let listed = hub.totem(&["--json", "routines"]).await;
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let kept = listed["routines"].as_array().unwrap().iter().find(|r| r["id"] == json!("flow-anna-s-lamp")).cloned();
+    assert_eq!(kept.map(|r| r["name"].clone()), Some(json!("Anna's lamp")), "turning it off keeps its name");
 }
 
 #[tokio::test]

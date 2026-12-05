@@ -710,6 +710,7 @@ fn default_simulated_flows() -> Result<Vec<FlowSpec>, CoreError> {
     Ok(vec![
         FlowSpec {
             id: "living-room-motion-light".to_string(),
+            name: None,
             enabled: true,
             trigger_route: TriggerRoute::new(RouteFilter::new(
                 GrantTarget::PathGlob(PathGlob::new("/simulated/rooms/living-room/motion-sensor")?),
@@ -731,6 +732,7 @@ fn default_simulated_flows() -> Result<Vec<FlowSpec>, CoreError> {
         },
         FlowSpec {
             id: "patio-door-light".to_string(),
+            name: None,
             enabled: true,
             trigger_route: TriggerRoute::new(RouteFilter::new(
                 GrantTarget::PathGlob(PathGlob::new("/simulated/rooms/patio/patio-door-contact")?),

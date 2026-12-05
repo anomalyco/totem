@@ -393,6 +393,7 @@ fn trigger_on(path: &str, name: &str) -> TriggerRoute {
 fn when_unlocked() -> FlowSpec {
     FlowSpec {
         id: "front-door-unlocks".to_string(),
+        name: None,
         enabled: true,
         trigger_route: trigger_on(FRONT_DOOR, "lock@1"),
         filter_predicates: vec![FilterPredicate::FieldEquals {
@@ -409,6 +410,7 @@ fn when_unlocked() -> FlowSpec {
 fn motion_if_locked() -> FlowSpec {
     FlowSpec {
         id: "motion-if-locked".to_string(),
+        name: None,
         enabled: true,
         trigger_route: trigger_on(MOTION, "motion@1"),
         filter_predicates: vec![FilterPredicate::FieldEquals {
@@ -432,6 +434,7 @@ fn motion_if_locked() -> FlowSpec {
 fn unlock_by_hand() -> FlowSpec {
     FlowSpec {
         id: "unlock-front-door".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/home/never")),
@@ -585,6 +588,7 @@ async fn a_routine_reads_a_lock_that_appears_after_it_started_but_cannot_unlock_
 fn set_hall_scene() -> FlowSpec {
     FlowSpec {
         id: "evening".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(p("/home/never")),

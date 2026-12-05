@@ -353,6 +353,7 @@ async fn wait_for_recorded_schema(daemon: &RunningDaemon, name: &SchemaName) -> 
 fn sun_flow(lamp_schema: &SchemaName) -> FlowSpec {
     FlowSpec {
         id: "sunrise-lamp".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::PathGlob(glob("/astronomy/**")),
@@ -374,6 +375,7 @@ fn sun_flow(lamp_schema: &SchemaName) -> FlowSpec {
 fn restart_flow(lamp_schema: &SchemaName) -> FlowSpec {
     FlowSpec {
         id: "restart-lamp".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(path("/adapters/clock/e2e")),

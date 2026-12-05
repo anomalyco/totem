@@ -389,6 +389,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // Pattern 1: Exterior lights ON at sunset (sun@1 above_horizon == false -> switch@1 on).
     let flow_sunset_on = FlowSpec {
         id: "exterior-lights-on-at-sunset".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(Path::new("/astronomy/sun").unwrap()),
@@ -412,6 +413,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // Pattern 2: Exterior lights OFF at 22:00 UTC (clock.tick@1 TimeOfDay -> switch@1 off).
     let flow_2200_off = FlowSpec {
         id: "exterior-lights-off-at-2200".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(Path::new("/adapters/clock/schedule").unwrap()),
@@ -432,6 +434,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // Pattern 3: Garage overheads ON immediately on occupancy@1 occupied:true.
     let flow_garage_on = FlowSpec {
         id: "garage-overheads-on-occupancy".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(Path::new("/areas/garage/occupancy").unwrap()),
@@ -455,6 +458,7 @@ async fn real_home_flows_e2e_all_five_patterns() {
     // Pattern 4: Garage overheads OFF after occupancy@1 occupied:false holds for 5 minutes.
     let flow_garage_vacancy_off = FlowSpec {
         id: "garage-overheads-off-after-5m-vacancy".to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             GrantTarget::ExactPath(Path::new("/areas/garage/occupancy").unwrap()),

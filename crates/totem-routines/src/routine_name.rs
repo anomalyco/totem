@@ -1,8 +1,9 @@
 //! What a routine is called: the short name a person would give it, from what it does
 //! ("Porch light at sunset"), the same in the app and the `totem` command.
 //!
-//! The hub keeps a routine's id and not a separate name, so the name is carried by the id
-//! (`flow-porch-light-at-sunset`) and read back from it with [`name_from_id`]. A routine is
+//! The hub stores a routine's name as it was typed ([`stored_name`]) beside its id
+//! (`flow-porch-light-at-sunset`). A routine saved before names were stored has only the id,
+//! and its name is read back from it with [`name_from_id`]. A routine is
 //! named once, when it is made: its actions follow device paths, so renaming a device or a room
 //! later changes what the routine's sentence says but never its name or what it does.
 
@@ -64,6 +65,17 @@ pub fn routine_id(name: &str, taken: &[&str]) -> String {
         .map(|n| format!("{bare}-{n}"))
         .find(|id| !taken.contains(&id.as_str()))
         .expect("some number is free")
+}
+
+/// The name a routine is stored under: `name` as the person typed it ("Anna's lamp", capitals
+/// kept), with the number [`routine_id`] gave `id` when another routine already had that name.
+pub fn stored_name(name: &str, id: &str) -> String {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bare = routine_id(&name, &[]);
+    match id.strip_prefix(&bare).and_then(|rest| rest.strip_prefix('-')) {
+        Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => format!("{name} {n}"),
+        _ => name,
+    }
 }
 
 /// The name a routine's id carries, in sentence case: `flow-porch-light-at-10-30-pm` reads

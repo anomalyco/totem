@@ -67,6 +67,15 @@ fn propose(s: &mut State, sentence: &str) {
     let _ = update(s, Msg::SubmitRoutinePrompt);
 }
 
+/// A saved routine without the name the app stores beside it.
+fn without_name(spec: &Value) -> Value {
+    let mut spec = spec.clone();
+    if let Some(fields) = spec.as_object_mut() {
+        fields.remove("name");
+    }
+    spec
+}
+
 fn upsert_spec(effects: &[Effect]) -> Value {
     match effects {
         [Effect::SendManagementRequest { body }] => {
@@ -159,7 +168,7 @@ fn a_weekday_sunrise_with_a_daytime_check_and_a_scene_saves_and_reads_back_uncha
     assert_eq!(last.target_path.as_deref(), Some("scene-evening"));
     let again = crate::routine_wire::compile(&s, &read, spec["id"].as_str().unwrap_or(""), true)
         .expect("compiles");
-    assert_eq!(again, spec, "a read routine saves back unchanged");
+    assert_eq!(again, without_name(&spec), "a read routine saves back unchanged");
 }
 
 #[test]
@@ -327,7 +336,7 @@ fn a_door_trigger_with_a_wait_saves_as_a_hold_and_a_script_and_reads_back() {
     assert_eq!(read.actions()[1].kind, ActionKind::Wait);
     let again = crate::routine_wire::compile(&s, &read, spec["id"].as_str().unwrap_or(""), true)
         .expect("compiles");
-    assert_eq!(again, spec, "a read routine saves back unchanged");
+    assert_eq!(again, without_name(&spec), "a read routine saves back unchanged");
     assert_eq!(
         read.trigger_summary_in(TempUnit::Celsius),
         "Entry Front Door opens"
@@ -679,6 +688,21 @@ fn renaming_a_routine_saves_it_under_the_new_name_and_then_retires_the_old_one()
     );
     assert_eq!(s.routines_status.as_deref(), Some("Desk lamp at dusk is saved on your hub."));
     assert_eq!(s.flows.len(), 1);
+}
+
+#[test]
+fn a_routine_is_saved_with_its_name_as_typed_and_listed_by_it() {
+    let mut s = connected();
+    let _ = update(&mut s, Msg::OpenNewRoutine);
+    propose(&mut s, "At sunset, turn on Studio Desk Lamp");
+    let _ = update(&mut s, Msg::ApplyRoutineProposal);
+    s.routine_builder.name = TextEdit::new("Anna's lamp");
+    let spec = upsert_spec(&update(&mut s, Msg::SaveRoutine));
+    assert_eq!(spec["id"], "flow-anna-s-lamp");
+    assert_eq!(spec["name"], "Anna's lamp");
+    hub_lists(&mut s, vec![spec]);
+    let row = s.flows.iter().find(|f| f.id == "flow-anna-s-lamp").expect("listed");
+    assert_eq!(row.name, "Anna's lamp");
 }
 
 #[test]

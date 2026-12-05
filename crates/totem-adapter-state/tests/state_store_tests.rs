@@ -110,6 +110,7 @@ fn evaluate(
 fn sample_flow(id: &str) -> FlowSpec {
     FlowSpec {
         id: id.to_string(),
+        name: None,
         enabled: true,
         trigger_route: TriggerRoute::new(RouteFilter::new(
             any_glob(),

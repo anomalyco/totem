@@ -19,6 +19,7 @@ totem-client = { path = "../totem-client" }
 totem-core = { path = "../totem-core" }
 totem-daemon = { path = "../totem-daemon" }
 totem-protocol = { path = "../totem-protocol" }
+totem-routines = { path = "../totem-routines" }
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
