@@ -46,15 +46,16 @@ fn one<E: std::fmt::Debug>(result: Result<Schema, E>, what: &str) -> Schema {
     result.unwrap_or_else(|err| panic!("{what} could not build a schema: {err:?}"))
 }
 
-/// Every definition every built-in integration registers, by the integration's own constructors.
-#[allow(clippy::too_many_lines)]
+/// Every definition every built-in integration registers at the hub's default settings.
 fn sources() -> Vec<Source> {
-    use totem_adapter_sdk::schemas as sdk;
-    use totem_daemon::config;
+    sources_with(totem_daemon::config::DaemonSection::default().camera_event_history())
+}
 
-    let camera_default = config::CameraDevice::default();
-    let unifi_default = config::UnifiSection::default();
-    let frigate_default = config::FrigateSource::default();
+/// Every definition every built-in integration registers, by the integration's own
+/// constructors, on a hub whose rule for keeping camera events is `history`.
+#[allow(clippy::too_many_lines)]
+fn sources_with(history: totem_adapter_sdk::schemas::CameraEventHistory) -> Vec<Source> {
+    use totem_adapter_sdk::schemas as sdk;
 
     vec![
         source(
@@ -65,6 +66,8 @@ fn sources() -> Vec<Source> {
         source("totem-adapter-sdk", "shared definitions", {
             let mut all = sdk::common_schemas();
             all.extend(sdk::shared_reading_schemas());
+            all.push(sdk::detection_schema(history));
+            all.push(sdk::doorbell_ring_schema(history));
             all.push(totem_adapter_sdk::interpreter::manifest::adapter_ack_schema());
             all.push(totem_adapter_sdk::interpreter::manifest::adapter_error_schema());
             all
@@ -116,9 +119,7 @@ fn sources() -> Vec<Source> {
             ]
         }),
         source("totem-adapter-camera", "camera", {
-            let mut all = totem_adapter_camera::schemas::camera_schemas_with_privacy(
-                camera_default.ephemeral_analytics,
-            );
+            let mut all = totem_adapter_camera::schemas::camera_schemas_with_history(history);
             all.push(totem_adapter_camera::schemas::availability_schema());
             all
         }),
@@ -179,9 +180,7 @@ fn sources() -> Vec<Source> {
         source(
             "totem-adapter-frigate",
             "Frigate",
-            totem_adapter_frigate::schemas::frigate_schemas_with_privacy(
-                frigate_default.ephemeral_analytics,
-            ),
+            totem_adapter_frigate::schemas::frigate_schemas_with_history(history),
         ),
         source(
             "totem-adapter-govee",
@@ -242,7 +241,7 @@ fn sources() -> Vec<Source> {
                 p::humidifier_schema(),
                 p::heater_cooler_schema(),
                 p::button_schema(),
-                p::doorbell_ring_schema(),
+                sdk::doorbell_ring_schema(history),
                 p::tv_schema(),
                 p::media_player_schema(),
             ]
@@ -294,7 +293,7 @@ fn sources() -> Vec<Source> {
         source(
             "totem-adapter-nest",
             "Nest",
-            totem_adapter_nest::adapter::nest_schemas(),
+            totem_adapter_nest::adapter::nest_schemas_with_history(history),
         ),
         source("totem-adapter-notify", "notifications", {
             use totem_adapter_notify::schemas as s;
@@ -381,9 +380,7 @@ fn sources() -> Vec<Source> {
         source(
             "totem-adapter-unifi",
             "UniFi Protect",
-            totem_adapter_unifi::schemas::unifi_schemas_with_privacy(
-                unifi_default.ephemeral_analytics,
-            ),
+            totem_adapter_unifi::schemas::unifi_schemas_with_history(history),
         ),
         source(
             "totem-adapter-ups",
@@ -464,18 +461,7 @@ fn clashes(sources: &[Source]) -> Vec<String> {
 /// Names that still have more than one definition, each waiting on a change to what an
 /// integration sends, not only to how it is described. Every entry must still clash: when one
 /// is fixed the check fails until its entry is removed, so this list only shrinks.
-const NOT_YET_SHARED: &[(&str, &str)] = &[
-    (
-        "detection@1",
-        "cameras register it ephemeral (live only, never stored) by default and Frigate, Nest \
-         and UniFi Protect do not; one hub-wide privacy setting has to decide",
-    ),
-    (
-        "doorbell.ring@1",
-        "the same privacy setting as detection@1, and HomeKit devices send a different shape \
-         ({event, muted, volume} where cameras send {ring_id, pressed_at, button})",
-    ),
-];
+const NOT_YET_SHARED: &[(&str, &str)] = &[];
 
 #[test]
 fn every_schema_name_has_one_definition() {
@@ -502,6 +488,17 @@ fn every_schema_name_has_one_definition() {
         fixed.is_empty(),
         "these names have one definition now; remove them from NOT_YET_SHARED: {fixed:?}"
     );
+}
+
+/// Whether camera events are kept is one hub-wide rule, so under either answer every
+/// integration that reports them registers the same definition.
+#[test]
+fn every_schema_name_has_one_definition_whichever_way_camera_events_are_kept() {
+    use totem_adapter_sdk::schemas::CameraEventHistory;
+    for history in [CameraEventHistory::LiveOnly, CameraEventHistory::Kept] {
+        let found = clashes(&sources_with(history));
+        assert!(found.is_empty(), "{history:?}:\n{}", found.join("\n"));
+    }
 }
 
 #[test]

@@ -372,6 +372,136 @@ pub fn media_player_schema() -> Schema {
     .with_description("Normalized media player state and control")
 }
 
+/// Canonical schema name for `detection@1` (a camera saw a person, a package, a vehicle or a
+/// pet).
+pub fn detection() -> SchemaName {
+    SchemaName::parse("detection@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `doorbell.ring@1` (someone pressed a doorbell).
+pub fn doorbell_ring() -> SchemaName {
+    SchemaName::parse("doorbell.ring@1").expect("static schema valid")
+}
+
+/// What a `detection@1` can say was seen.
+pub const DETECTION_KINDS: [&str; 4] = ["person", "package", "vehicle", "pet"];
+
+/// Longest label (a zone, a doorbell button) a camera may attach to a detection or a ring.
+pub const CAMERA_LABEL_MAX_CHARS: usize = 64;
+
+/// Whether camera detections and doorbell rings are kept in the hub's history.
+///
+/// One rule for the whole hub, set once (`[daemon] keep_camera_events`), because the hub
+/// accepts one definition per name: every integration that reports `detection@1` or
+/// `doorbell.ring@1` (Cameras, Frigate, Nest, UniFi Protect, HomeKit doorbells) registers the
+/// definition this rule picks. The default, [`CameraEventHistory::LiveOnly`], registers both
+/// `ephemeral`: the hub delivers them to routines, the app and Apple Home as they happen, and
+/// never to history or to an assistant, whatever access it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CameraEventHistory {
+    /// Delivered live only: never stored, never given to an assistant. The safe default.
+    #[default]
+    LiveOnly,
+    /// Kept in history like any other event.
+    Kept,
+}
+
+impl CameraEventHistory {
+    /// The rule for a hub whose setting says `keep`.
+    #[must_use]
+    pub fn from_keep(keep: bool) -> Self {
+        if keep {
+            Self::Kept
+        } else {
+            Self::LiveOnly
+        }
+    }
+
+    /// Whether the two names are registered `ephemeral` under this rule.
+    #[must_use]
+    pub fn ephemeral(self) -> bool {
+        self == Self::LiveOnly
+    }
+}
+
+/// Descriptor for `detection@1` (not retained, `SafetyClass::Standard`, `ephemeral` unless the
+/// hub keeps camera events; see [`CameraEventHistory`]).
+///
+/// A detection is a moment: replaying an old "person detected" to a new subscriber would be a
+/// false alarm, so it is never retained. `kind` is one of [`DETECTION_KINDS`], `confidence`
+/// runs from `0.0` to `1.0`, `bbox` is the box in the frame as fractions of its width and
+/// height, `zone` is the camera's own label and `observed_at` is when the camera saw it.
+pub fn detection_schema(history: CameraEventHistory) -> Schema {
+    Schema::new(
+        detection(),
+        json!({
+            "type": "object",
+            "required": ["kind", "confidence", "observed_at"],
+            "properties": {
+                "kind": { "type": "string", "enum": DETECTION_KINDS },
+                "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "bbox": {
+                    "type": ["object", "null"],
+                    "required": ["x", "y", "width", "height"],
+                    "properties": {
+                        "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "width": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "height": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                    },
+                    "additionalProperties": false
+                },
+                "zone": { "type": ["string", "null"], "maxLength": CAMERA_LABEL_MAX_CHARS },
+                "observed_at": { "type": "string", "format": "date-time" }
+            },
+            "additionalProperties": false
+        }),
+    )
+    .with_retained(false)
+    .with_ephemeral(history.ephemeral())
+    .with_safety(SafetyClass::Standard)
+    .with_description(
+        "Camera analytics detection with class, confidence, optional normalised bounding box and optional zone",
+    )
+}
+
+/// Descriptor for `doorbell.ring@1` (not retained, `SafetyClass::Standard`, `ephemeral`
+/// unless the hub keeps camera events; see [`CameraEventHistory`]).
+///
+/// One shape for every doorbell: `ring_id` names this press so a repeated report of it can be
+/// told apart from a second press, `pressed_at` is when it was pressed and `button` is the
+/// doorbell's own label for a doorbell with more than one. A chime's volume and mute are
+/// settings of the chime, not part of a ring, so they are not carried here.
+pub fn doorbell_ring_schema(history: CameraEventHistory) -> Schema {
+    Schema::new(
+        doorbell_ring(),
+        json!({
+            "type": "object",
+            "required": ["ring_id", "pressed_at"],
+            "properties": {
+                "ring_id": { "type": "string", "format": "uuid" },
+                "button": { "type": ["string", "null"], "maxLength": CAMERA_LABEL_MAX_CHARS },
+                "pressed_at": { "type": "string", "format": "date-time" }
+            },
+            "additionalProperties": false
+        }),
+    )
+    .with_retained(false)
+    .with_ephemeral(history.ephemeral())
+    .with_safety(SafetyClass::Standard)
+    .with_description("Doorbell button press reported by a camera")
+}
+
+/// A `doorbell.ring@1` payload for a press happening now, for a doorbell that reports the
+/// press but no id or time of its own (a HomeKit doorbell's switch event).
+#[must_use]
+pub fn doorbell_ring_now() -> serde_json::Value {
+    json!({
+        "ring_id": uuid::Uuid::now_v7().to_string(),
+        "pressed_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    })
+}
+
 /// Descriptor for `switch@1` (retained, `SafetyClass::Standard`).
 pub fn switch_schema() -> Schema {
     Schema::new(

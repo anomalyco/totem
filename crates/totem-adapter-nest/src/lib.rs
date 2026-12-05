@@ -111,7 +111,7 @@ pub use sdm::{
 #[cfg(feature = "host")]
 pub use adapter::{
     build_nest_adapter, build_nest_adapter_with_broker, detection, detection_schema, doorbell_ring,
-    doorbell_ring_schema, humidity, humidity_schema, motion, motion_schema, nest_schemas, sound,
+    doorbell_ring_schema, humidity, humidity_schema, motion, motion_schema, nest_schemas, nest_schemas_with_history, sound,
     sound_schema, temperature, temperature_schema, thermostat, thermostat_schema, validate_schemas,
     NestConfig, DEFAULT_API_BASE_URL, DEFAULT_POLL_INTERVAL, DEFAULT_PUBSUB_BASE_URL,
     DEFAULT_PUBSUB_POLL_INTERVAL, DEFAULT_REQUEST_TIMEOUT, MAX_POLL_INTERVAL, MAX_REQUEST_TIMEOUT,

@@ -33,6 +33,7 @@
 //! The credential is resolved once, here, and attached to a request here. No error, log line or
 //! fact carries it, a response body or a network address.
 
+use totem_adapter_sdk::schemas::CameraEventHistory;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ use crate::pure_codec::{
     is_valid_owned_prefix, Backend, FrigateEffect, FrigateFact, FrigateInput, FrigatePolicy,
     FrigateReducer, MAX_CAMERA_ALLOWLIST,
 };
-use crate::schemas::{frigate_schema_names, frigate_schemas_with_privacy, schema_name};
+use crate::schemas::{frigate_schema_names, frigate_schemas_with_history, schema_name};
 use crate::transport::{
     frigate_exchange, reolink_exchange, DeviceCredential, HttpLink, ReolinkSession,
     DEFAULT_MAX_RESPONSE_BYTES,
@@ -125,8 +126,9 @@ pub struct FrigateAdapterConfig {
     pub max_response_bytes: usize,
     /// CIDRs declared as the adapter's only permitted egress.
     pub allowed_cidrs: Vec<String>,
-    /// Whether `detection@1` and `doorbell.ring@1` are registered `ephemeral`.
-    pub ephemeral_analytics: bool,
+    /// Whether `detection@1` and `doorbell.ring@1` are kept in history: the hub's one rule,
+    /// the same for every integration that reports them. Live only by default.
+    pub event_history: CameraEventHistory,
 }
 
 impl Default for FrigateAdapterConfig {
@@ -153,7 +155,7 @@ impl Default for FrigateAdapterConfig {
                 .iter()
                 .map(|cidr| (*cidr).to_string())
                 .collect(),
-            ephemeral_analytics: false,
+            event_history: CameraEventHistory::default(),
         }
     }
 }
@@ -278,10 +280,10 @@ impl FrigateAdapterConfig {
         self
     }
 
-    /// Registers `detection@1` and `doorbell.ring@1` as `ephemeral`.
+    /// Follows the hub's rule for whether detections and doorbell rings are kept in history.
     #[must_use]
-    pub fn with_ephemeral_analytics(mut self, ephemeral: bool) -> Self {
-        self.ephemeral_analytics = ephemeral;
+    pub fn with_event_history(mut self, history: CameraEventHistory) -> Self {
+        self.event_history = history;
         self
     }
 
@@ -671,7 +673,7 @@ impl FrigateAdapter {
         let mut builder = AdapterApp::builder(config.adapter_name.clone(), &prefix)?
             .version(env!("CARGO_PKG_VERSION"))
             .egress_local_only(config.allowed_cidrs.clone())
-            .register_schemas(frigate_schemas_with_privacy(config.ephemeral_analytics))
+            .register_schemas(frigate_schemas_with_history(config.event_history))
             .emit_schemas(frigate_schema_names())
             .allow_mount(&mount_glob)?;
         if let Some(handle) = credential.handle() {

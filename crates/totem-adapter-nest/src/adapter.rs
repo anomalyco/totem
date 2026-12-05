@@ -45,6 +45,7 @@
 //!   its thermostat with the moment it was sent (on this host's clock), so an event from before
 //!   the command, delivered late, is not applied.
 
+use totem_adapter_sdk::schemas::CameraEventHistory;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -131,6 +132,9 @@ pub struct NestConfig {
     pub request_timeout: Duration,
     /// Messages requested per pull.
     pub max_messages: usize,
+    /// Whether `detection@1` and `doorbell.ring@1` are kept in history: the hub's one rule,
+    /// the same for every integration that reports them. Live only by default.
+    pub event_history: CameraEventHistory,
 }
 
 impl NestConfig {
@@ -153,6 +157,7 @@ impl NestConfig {
             pubsub_poll_interval: DEFAULT_PUBSUB_POLL_INTERVAL,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_messages: codec::DEFAULT_MAX_MESSAGES,
+            event_history: CameraEventHistory::default(),
         }
     }
 
@@ -235,6 +240,13 @@ impl NestConfig {
     #[must_use]
     pub fn with_max_messages(mut self, max_messages: usize) -> Self {
         self.max_messages = max_messages.clamp(1, codec::MAX_MESSAGES);
+        self
+    }
+
+    /// Follows the hub's rule for whether detections and doorbell rings are kept in history.
+    #[must_use]
+    pub fn with_event_history(mut self, history: CameraEventHistory) -> Self {
+        self.event_history = history;
         self
     }
 
@@ -393,13 +405,13 @@ pub fn motion_schema() -> Schema {
     totem_adapter_camera::schemas::motion_schema()
 }
 
-/// The `detection@1` descriptor owned by `totem-adapter-camera`.
+/// The shared `detection@1` descriptor under the hub's default rule (live only).
 #[must_use]
 pub fn detection_schema() -> Schema {
     totem_adapter_camera::schemas::detection_schema()
 }
 
-/// The `doorbell.ring@1` descriptor owned by `totem-adapter-camera`.
+/// The shared `doorbell.ring@1` descriptor under the hub's default rule (live only).
 #[must_use]
 pub fn doorbell_ring_schema() -> Schema {
     totem_adapter_camera::schemas::doorbell_ring_schema()
@@ -427,16 +439,25 @@ pub fn sound_schema() -> Schema {
     .with_description("Sound detection reported by a camera or doorbell")
 }
 
-/// Every schema this adapter emits.
+/// Every schema this adapter emits, under the hub's default rule for camera events.
 #[must_use]
 pub fn nest_schemas() -> Vec<Schema> {
+    nest_schemas_with_history(CameraEventHistory::default())
+}
+
+/// Every schema this adapter emits, with `detection@1` and `doorbell.ring@1` kept in history
+/// or not as the hub's one rule says, so Nest registers the same definition as every other
+/// camera integration.
+#[must_use]
+pub fn nest_schemas_with_history(history: CameraEventHistory) -> Vec<Schema> {
+    use totem_adapter_sdk::schemas as shared;
     vec![
         thermostat_schema(),
         temperature_schema(),
         humidity_schema(),
         motion_schema(),
-        detection_schema(),
-        doorbell_ring_schema(),
+        shared::detection_schema(history),
+        shared::doorbell_ring_schema(history),
         sound_schema(),
     ]
 }
@@ -929,7 +950,7 @@ pub fn build_nest_adapter_with_broker(
 ) -> SdkResult<Arc<AdapterApp>> {
     config.validate()?;
     let codec = config.codec()?;
-    let registered = nest_schemas();
+    let registered = nest_schemas_with_history(config.event_history);
     validate_schemas(&registered)?;
     let egress_hosts = if config.egress_hosts.is_empty() {
         config.derived_egress_hosts()?

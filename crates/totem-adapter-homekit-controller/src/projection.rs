@@ -619,26 +619,14 @@ pub fn button_schema() -> Schema {
     totem_adapter_sdk::schemas::button_schema()
 }
 
-/// Descriptor for `doorbell.ring@1` (non-retained, `SafetyClass::Standard`, **read-only**).
+/// Descriptor for `doorbell.ring@1` under the hub's default rule (live only, never stored).
 ///
-/// Projected from the HAP `Doorbell` service (`121`) /
-/// `ProgrammableSwitchEvent` (`73`), plus the optional `Volume` (`119`) and `Mute`
-/// (`11A`) characteristics. A ring is an edge, never a retained level.
+/// The shared definition from `totem_adapter_sdk::schemas`, projected from the HAP `Doorbell`
+/// service (`121`) / `ProgrammableSwitchEvent` (`73`). A ring is an edge, never a retained
+/// level; the chime's `Volume` and `Mute` are settings, not part of a ring. The hub passes its
+/// rule for keeping rings in history through [`crate::HomeKitControllerConfig::with_event_history`].
 pub fn doorbell_ring_schema() -> Schema {
-    Schema::new(
-        doorbell_ring(),
-        json!({
-            "type": "object",
-            "properties": {
-                "event": { "type": "string" },
-                "volume": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "muted": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(false)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Doorbell ring event with optional chime volume and mute state")
+    schemas::doorbell_ring_schema(schemas::CameraEventHistory::default())
 }
 
 /// Descriptor for `tv@1` (retained, `SafetyClass::Standard`).
@@ -1045,12 +1033,8 @@ pub enum FieldRole {
     ButtonEvent,
     /// HAP `ServiceLabelIndex` (`CB`) -> `button@1` `index`.
     ButtonIndex,
-    /// HAP `ProgrammableSwitchEvent` (`73`) on a `Doorbell` -> `doorbell.ring@1` `event`.
+    /// HAP `ProgrammableSwitchEvent` (`73`) on a `Doorbell` -> a `doorbell.ring@1` ring.
     DoorbellEvent,
-    /// HAP `Volume` (`119`) on a `Doorbell` -> `doorbell.ring@1` `volume`.
-    DoorbellVolume,
-    /// HAP `Mute` (`11A`) on a `Doorbell` -> `doorbell.ring@1` `muted`.
-    DoorbellMute,
 
     /// HAP `Active` (`B0`) on a `Television` -> `tv@1` `on`.
     TvActive,
@@ -2137,20 +2121,11 @@ impl Projection {
                 Value::Object(object)
             }
             "doorbell.ring" => {
-                let mut object = Map::new();
-                if let Some(event) = get(FieldRole::DoorbellEvent).and_then(Value::as_u64) {
-                    object.insert("event".to_string(), json!(switch_event_label(event)?));
-                }
-                if let Some(volume) = get(FieldRole::DoorbellVolume).and_then(as_number) {
-                    object.insert("volume".to_string(), json!(volume.clamp(0.0, 100.0)));
-                }
-                if let Some(muted) = get(FieldRole::DoorbellMute).and_then(Value::as_bool) {
-                    object.insert("muted".to_string(), json!(muted));
-                }
-                if object.is_empty() {
-                    return None;
-                }
-                Value::Object(object)
+                // The shared `doorbell.ring@1`: a press of a kind HAP names is a ring, stamped
+                // with its own id and the time the hub heard it.
+                let event = get(FieldRole::DoorbellEvent)?.as_u64()?;
+                switch_event_label(event)?;
+                schemas::doorbell_ring_now()
             }
             "tv" => {
                 let mut object = Map::new();
@@ -3438,18 +3413,6 @@ fn plan_service(
                 FieldRole::DoorbellEvent,
                 chars.get(hap_uuid_ext::PROGRAMMABLE_SWITCH_EVENT),
             );
-            add_field(
-                &mut groups,
-                doorbell_ring(),
-                FieldRole::DoorbellVolume,
-                chars.get(hap_uuid_ext::VOLUME),
-            );
-            add_field(
-                &mut groups,
-                doorbell_ring(),
-                FieldRole::DoorbellMute,
-                chars.get(hap_uuid_ext::MUTE),
-            );
         }
         // One `Television` (D8) service projects two Totem schemas: `tv@1` for the
         // device-level power/input/remote state and `media_player@1` for transport,
@@ -3616,7 +3579,6 @@ fn normalize_value(role: FieldRole, raw: &Value) -> Option<Value> {
         | FieldRole::FanLegacyOn
         | FieldRole::ValveInUse
         | FieldRole::PurifierLock
-        | FieldRole::DoorbellMute
         | FieldRole::MediaMute => as_bool(raw).map(Value::Bool),
         FieldRole::Brightness
         | FieldRole::Hue
@@ -3651,7 +3613,6 @@ fn normalize_value(role: FieldRole, raw: &Value) -> Option<Value> {
         | FieldRole::HeaterCoolingThreshold
         | FieldRole::HeaterHeatingThreshold
         | FieldRole::HeaterSpeed
-        | FieldRole::DoorbellVolume
         | FieldRole::TvBrightness
         | FieldRole::MediaVolume => as_number(raw).map(|n| json!(n)),
         FieldRole::TvConfiguredName => raw.as_str().map(|text| json!(text)),
@@ -5947,11 +5908,21 @@ mod tests {
         )
         .expect("doorbell projection");
         let doorbell_updates = doorbell.initial_updates();
-        assert_eq!(
-            fact(&doorbell_updates, &doorbell_ring()).payload,
-            json!({ "event": "single_press", "volume": 80.0, "muted": false })
-        );
+        // The shared `doorbell.ring@1`: an id for this press and when it was heard.
+        let ring = fact(&doorbell_updates, &doorbell_ring()).payload.clone();
+        let mut keys: Vec<&str> = ring.as_object().expect("object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["pressed_at", "ring_id"], "{ring}");
+        assert!(ring["ring_id"].as_str().is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()));
         assert!(!doorbell_ring_schema().retained);
+        // Turning the chime down is not a ring.
+        let quieter = doorbell.event_updates(&json!({
+            "characteristics": [{ "aid": 72, "iid": 10, "value": 20.0 }]
+        }));
+        assert!(
+            quieter.iter().all(|update| update.schema != doorbell_ring()),
+            "{quieter:?}"
+        );
     }
 
     #[test]

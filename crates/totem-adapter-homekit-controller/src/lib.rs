@@ -202,6 +202,9 @@ pub struct HomeKitControllerConfig {
     /// Defaults to [`MAX_TOTAL_MOUNTED_THINGS`]. See that constant for why the cap
     /// exists and what raising it costs.
     pub max_total_mounted_things: usize,
+    /// Whether doorbell rings (`doorbell.ring@1`) are kept in history: the hub's one rule,
+    /// the same for every integration that reports them. Live only by default.
+    pub event_history: schemas::CameraEventHistory,
 }
 
 impl HomeKitControllerConfig {
@@ -216,7 +219,14 @@ impl HomeKitControllerConfig {
             reconnect_initial_delay: DEFAULT_RECONNECT_INITIAL_DELAY,
             reconnect_max_delay: DEFAULT_RECONNECT_MAX_DELAY,
             max_total_mounted_things: MAX_TOTAL_MOUNTED_THINGS,
+            event_history: schemas::CameraEventHistory::default(),
         }
+    }
+
+    /// Follows the hub's rule for whether doorbell rings are kept in history.
+    pub fn with_event_history(mut self, history: schemas::CameraEventHistory) -> Self {
+        self.event_history = history;
+        self
     }
 
     /// Supplies the HAP setup code used for the first Pair-Setup.
@@ -567,7 +577,7 @@ impl HomeKitControllerAdapter {
                 humidifier_schema(),
                 heater_cooler_schema(),
                 button_schema(),
-                doorbell_ring_schema(),
+                schemas::doorbell_ring_schema(shared.config.event_history),
                 tv_schema(),
                 media_player_schema(),
             ])

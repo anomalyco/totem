@@ -1050,7 +1050,12 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                         code,
                     )?);
                 }
-                start_homekit_controller_adapter(supervisor, grants, &controller)?;
+                start_homekit_controller_adapter(
+                    supervisor,
+                    grants,
+                    &controller,
+                    config.daemon.camera_event_history(),
+                )?;
             }
             Ok(())
         }
@@ -1125,7 +1130,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                 .filter_map(|camera| PrincipalId::new(format!("/adapters/{}", camera.adapter_name())).ok())
                 .collect();
             ctx.retire_dropped_devices("camera", &keep);
-            start_camera_adapters(supervisor, grants, section, vault)
+            start_camera_adapters(supervisor, grants, section, vault, config.daemon.camera_event_history())
         }
         "voice" => start_voice_adapters(supervisor, grants, section!(voice)).await,
         "zigbee" => {
@@ -1146,11 +1151,17 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         "lifx" => start_lifx_adapter(supervisor, grants, section!(lifx)).await,
         "appletv" => start_appletv_adapter(supervisor, grants, section!(appletv)).await,
         "cast" => start_cast_adapter(supervisor, grants, section!(cast)).await,
-        "unifi" => start_unifi_adapter(supervisor, grants, section!(unifi), vault).await,
+        "unifi" => {
+            let history = config.daemon.camera_event_history();
+            start_unifi_adapter(supervisor, grants, section!(unifi), vault, history).await
+        }
         "ble" => start_ble_adapter(supervisor, grants, section!(ble)).await,
         "tv" => start_tv_adapter(supervisor, grants, section!(tv), vault).await,
         "tuya" => start_tuya_adapters(supervisor, grants, section!(tuya), vault).await,
-        "frigate" => start_frigate_adapters(supervisor, grants, section!(frigate), vault).await,
+        "frigate" => {
+            let history = config.daemon.camera_event_history();
+            start_frigate_adapters(supervisor, grants, section!(frigate), vault, history).await
+        }
         "solar" => start_solar_adapters(supervisor, grants, section!(solar), vault).await,
         "ev" => start_ev_adapters(supervisor, grants, section!(ev), vault).await,
         "irrigation" => {
@@ -1168,7 +1179,10 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         "room_presence" => {
             start_room_presence_adapter(supervisor, grants, section!(room_presence)).await
         }
-        "nest" => start_nest_adapter(supervisor, grants, section!(nest), vault).await,
+        "nest" => {
+            let history = config.daemon.camera_event_history();
+            start_nest_adapter(supervisor, grants, section!(nest), vault, history).await
+        }
         "sonoff" => start_sonoff_adapters(supervisor, grants, section!(sonoff), vault).await,
         "meross" => start_meross_adapters(supervisor, &ctx.grants, section!(meross), vault).await,
         "govee" => start_govee_adapter(supervisor, grants, section!(govee)).await,
@@ -2305,6 +2319,7 @@ fn start_homekit_controller_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     controller: &crate::config::HomeKitControllerSection,
+    event_history: totem_adapter_sdk::schemas::CameraEventHistory,
 ) -> Result<(), DaemonError> {
     let target = controller.target.ok_or_else(|| {
         adapter_failed(
@@ -2327,6 +2342,7 @@ fn start_homekit_controller_adapter(
     .map_err(|err| adapter_failed("homekit-controller", err))?;
 
     let mut config = HomeKitControllerConfig::new(target)
+        .with_event_history(event_history)
         .with_accessory_label(controller.accessory_label.clone())
         .with_owned_prefix(controller.owned_prefix.clone());
     if let Some(setup_code) = controller
@@ -3979,6 +3995,7 @@ async fn start_unifi_adapter(
     grants: &GrantTable,
     section: &crate::config::UnifiSection,
     vault_store: Option<&Arc<VaultStore>>,
+    event_history: totem_adapter_sdk::schemas::CameraEventHistory,
 ) -> Result<(), DaemonError> {
     let vault = vault_store.ok_or_else(|| {
         adapter_failed(
@@ -4047,7 +4064,7 @@ async fn start_unifi_adapter(
                 .map(|cidr| cidr.trim().to_string()),
         )
         .with_cleartext_loopback(section.allow_cleartext_loopback)
-        .with_ephemeral_analytics(section.ephemeral_analytics)
+        .with_event_history(event_history)
         .with_subscribe_items(
             section
                 .subscribe_items
@@ -4305,6 +4322,7 @@ fn start_camera_adapters(
     grants: &GrantTable,
     section: &crate::config::CameraSection,
     vault: Option<&Arc<VaultStore>>,
+    event_history: totem_adapter_sdk::schemas::CameraEventHistory,
 ) -> Result<(), DaemonError> {
     for camera in &section.cameras {
         let proxy_base = parse_url(&camera.proxy_base, "camera", "camera.proxy_base")?;
@@ -4325,7 +4343,7 @@ fn start_camera_adapters(
                 .map_err(|err| adapter_failed("camera", err))?
                 .with_egress_cidrs(camera.allowed_cidrs.clone())
                 .map_err(|err| adapter_failed("camera", err))?
-                .with_ephemeral_analytics(camera.ephemeral_analytics);
+                .with_event_history(event_history);
         if let Some(handle) = camera
             .secret_handle
             .as_deref()
@@ -5177,6 +5195,7 @@ async fn start_frigate_adapters(
     grants: &GrantTable,
     section: &crate::config::FrigateSection,
     vault_store: Option<&Arc<VaultStore>>,
+    event_history: totem_adapter_sdk::schemas::CameraEventHistory,
 ) -> Result<(), DaemonError> {
     for source in &section.sources {
         let reolink = source.backend.trim() == "reolink";
@@ -5218,7 +5237,7 @@ async fn start_frigate_adapters(
                     .iter()
                     .map(|cidr| cidr.trim().to_string()),
             )
-            .with_ephemeral_analytics(source.ephemeral_analytics);
+            .with_event_history(event_history);
 
         let credential = match source
             .secret_handle
@@ -5761,6 +5780,7 @@ async fn start_nest_adapter(
     grants: &GrantTable,
     section: &crate::config::NestSection,
     vault_store: Option<&Arc<VaultStore>>,
+    event_history: totem_adapter_sdk::schemas::CameraEventHistory,
 ) -> Result<(), DaemonError> {
     let mut config = NestConfig::new(section.project_id.trim())
         .with_name(section.name.trim())
@@ -5773,7 +5793,8 @@ async fn start_nest_adapter(
             section.pubsub_poll_interval_secs.max(1),
         ))
         .with_request_timeout(Duration::from_secs(section.request_timeout_secs.max(1)))
-        .with_max_messages(section.max_messages);
+        .with_max_messages(section.max_messages)
+        .with_event_history(event_history);
     if let Some(subscription) = section
         .pubsub_subscription
         .as_deref()

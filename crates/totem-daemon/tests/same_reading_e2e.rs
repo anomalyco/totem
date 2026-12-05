@@ -773,3 +773,283 @@ async fn a_paused_player_at_thirty_five_percent_reads_the_same_from_every_integr
         &json!({ "state": "paused", "volume": 0.35, "muted": true }),
     );
 }
+
+// ---------------------------------------------------------------------------
+// detection@1 and doorbell.ring@1
+// ---------------------------------------------------------------------------
+
+/// What every camera integration makes of one person at the front door who then rings.
+struct CameraMoment {
+    who: &'static str,
+    detection: Option<Value>,
+    ring: Option<Value>,
+}
+
+fn camera_moments() -> Vec<CameraMoment> {
+    use totem_adapter_camera::{CameraEvent, Detection, DetectionKind, DoorbellRing};
+
+    // Cameras: the backend's own event, rendered by the camera integration.
+    let seen_at = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+        .expect("time")
+        .with_timezone(&chrono::Utc);
+    let cameras = CameraMoment {
+        who: "Cameras",
+        detection: Some(
+            CameraEvent::Detection(Detection {
+                kind: DetectionKind::Person,
+                confidence: 0.9,
+                bbox: None,
+                zone: None,
+                observed_at: seen_at,
+            })
+            .payload()
+            .expect("camera detection"),
+        ),
+        ring: Some(
+            CameraEvent::Doorbell(DoorbellRing {
+                ring_id: uuid::Uuid::now_v7(),
+                button: None,
+                pressed_at: seen_at,
+            })
+            .payload()
+            .expect("camera ring"),
+        ),
+    };
+
+    // Frigate, polling a Reolink doorbell: AI person alarm and visitor alarm both on.
+    let mut reducer = totem_adapter_frigate::FrigateReducer::new(
+        totem_adapter_frigate::FrigatePolicy::reolink("/reolink", 0),
+    );
+    let body = r#"[
+        { "cmd": "GetDevInfo", "code": 0, "value": { "DevInfo": { "name": "Front door" } } },
+        { "cmd": "GetEvents", "code": 0, "value": {
+            "md": { "alarm_state": 1, "support": 1 },
+            "visitor": { "alarm_state": 1, "support": 1 },
+            "ai": { "people": { "alarm_state": 1, "support": 1 } }
+        } }
+    ]"#;
+    let mut frigate = CameraMoment {
+        who: "Frigate",
+        detection: None,
+        ring: None,
+    };
+    for effect in reducer.reduce(totem_adapter_frigate::FrigateInput::ReolinkBody {
+        body: body.as_bytes().to_vec(),
+        at_ms: 1_767_323_045_000,
+    }) {
+        if let totem_adapter_frigate::FrigateEffect::EmitFact { fact, .. } = effect {
+            match fact {
+                totem_adapter_frigate::FrigateFact::Detection(found) => {
+                    frigate.detection = Some(serde_json::to_value(found).expect("payload"));
+                }
+                totem_adapter_frigate::FrigateFact::DoorbellRing(found) => {
+                    frigate.ring = Some(serde_json::to_value(found).expect("payload"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Nest: a Pub/Sub batch with the SDM person and chime events for one doorbell.
+    let codec = totem_adapter_nest::NestCodec::new("example-project").expect("codec");
+    let (state, _) = codec.reduce(
+        &totem_adapter_nest::NestState::default(),
+        totem_adapter_nest::NestInput::Devices {
+            body: br#"{"devices":[{
+                "name":"enterprises/example-project/devices/cam-1",
+                "type":"sdm.devices.types.DOORBELL",
+                "traits":{"sdm.devices.traits.Connectivity":{"status":"ONLINE"}}
+            }]}"#
+                .to_vec(),
+        },
+    );
+    let data = json!({
+        "eventId": "aaaabbbb-cccc-dddd-eeee-ffff00001111",
+        "timestamp": "2026-01-02T03:04:05Z",
+        "resourceUpdate": {
+            "name": "enterprises/example-project/devices/cam-1",
+            "events": {
+                "sdm.devices.events.CameraPerson.Person": {
+                    "eventId": "22223333-4444-5555-6666-777788889999"
+                },
+                "sdm.devices.events.DoorbellChime.Chime": {
+                    "eventId": "99998888-7777-6666-5555-444433332222"
+                }
+            }
+        }
+    })
+    .to_string();
+    let body = json!({
+        "receivedMessages": [{
+            "ackId": "ack-1",
+            "message": { "data": totem_adapter_nest::pubsub::encode_base64(data.as_bytes()) }
+        }]
+    })
+    .to_string()
+    .into_bytes();
+    let mut nest = CameraMoment {
+        who: "Nest",
+        detection: None,
+        ring: None,
+    };
+    let (_, effects) = codec.reduce(&state, totem_adapter_nest::NestInput::PubSubPull { body });
+    for effect in effects {
+        if let totem_adapter_nest::NestEffect::EmitFact {
+            schema, payload, ..
+        } = effect
+        {
+            match schema.as_str() {
+                "detection@1" => nest.detection = Some(payload),
+                "doorbell.ring@1" => nest.ring = Some(payload),
+                _ => {}
+            }
+        }
+    }
+
+    // UniFi Protect: a smart detection event, then the doorbell's `lastRing` advancing.
+    use totem_adapter_unifi::packet::{encode_update_packet, ActionFrame, PayloadFrame};
+    let mut reducer = totem_adapter_unifi::UnifiReducer::new(totem_adapter_unifi::UnifiPolicy::new("/unifi"));
+    let mut unifi = CameraMoment {
+        who: "UniFi Protect",
+        detection: None,
+        ring: None,
+    };
+    let packets = [
+        encode_update_packet(
+            &ActionFrame::new("add", "event-1", "event"),
+            &PayloadFrame::Json(json!({
+                "id": "event-1",
+                "type": "smartDetectZone",
+                "camera": "camera-1",
+                "start": 1_767_323_045_000i64,
+                "score": 0.9,
+                "smartDetectTypes": ["person"]
+            })),
+        )
+        .expect("event packet"),
+        encode_update_packet(
+            &ActionFrame::new("update", "camera-1", "camera"),
+            &PayloadFrame::Json(json!({ "lastRing": 1_767_323_045_000i64 })),
+        )
+        .expect("ring packet"),
+    ];
+    for bytes in packets {
+        for effect in reducer.reduce(totem_adapter_unifi::UnifiInput::ProtectPacket {
+            bytes,
+            at_ms: 1_767_323_045_000,
+        }) {
+            if let totem_adapter_unifi::UnifiEffect::EmitFact { fact, .. } = effect {
+                match fact {
+                    totem_adapter_unifi::UnifiFact::Detection(found) => {
+                        unifi.detection = Some(serde_json::to_value(found).expect("payload"));
+                    }
+                    totem_adapter_unifi::UnifiFact::DoorbellRing(found) => {
+                        unifi.ring = Some(serde_json::to_value(found).expect("payload"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // HomeKit `Doorbell` (121): `ProgrammableSwitchEvent` (73) 0 is a single press.
+    let homekit = CameraMoment {
+        who: "HomeKit devices",
+        detection: None,
+        ring: Some(homekit::report(
+            "121",
+            json!([
+                { "iid": 9, "type": "73", "value": 0, "perms": ["pr", "ev"] },
+                { "iid": 10, "type": "119", "value": 80.0, "perms": ["pr", "pw", "ev"] }
+            ]),
+            "doorbell.ring@1",
+        )),
+    };
+
+    vec![cameras, frigate, nest, unifi, homekit]
+}
+
+/// Asserts `payload` is a `name` payload under the one shared definition: every key it sends
+/// is one the definition names, and every key the definition requires is there.
+fn fits_the_shared_definition(who: &str, name: &str, payload: &Value) {
+    use totem_adapter_sdk::schemas::{self as sdk, CameraEventHistory};
+    let schema = if name == "detection@1" {
+        sdk::detection_schema(CameraEventHistory::default())
+    } else {
+        sdk::doorbell_ring_schema(CameraEventHistory::default())
+    };
+    let properties = schema.json_schema["properties"].as_object().expect("properties");
+    let object = payload
+        .as_object()
+        .unwrap_or_else(|| panic!("{who}: {name} is not an object: {payload}"));
+    for key in object.keys() {
+        assert!(properties.contains_key(key), "{who}: {name} sends `{key}`: {payload}");
+    }
+    for required in schema.json_schema["required"].as_array().expect("required") {
+        let required = required.as_str().expect("key");
+        assert!(object.contains_key(required), "{who}: {name} lacks `{required}`: {payload}");
+    }
+}
+
+#[tokio::test]
+async fn a_person_at_the_door_who_rings_reads_the_same_from_every_integration() {
+    use totem_adapter_camera::{Detection, DetectionKind, DoorbellRing};
+
+    let moments = camera_moments();
+    let mut detections = Vec::new();
+    let mut rings = Vec::new();
+    for moment in &moments {
+        if let Some(detection) = &moment.detection {
+            fits_the_shared_definition(moment.who, "detection@1", detection);
+            let typed: Detection = serde_json::from_value(detection.clone())
+                .unwrap_or_else(|err| panic!("{}: {err}: {detection}", moment.who));
+            assert_eq!(typed.kind, DetectionKind::Person, "{}", moment.who);
+            detections.push((moment.who, detection.clone()));
+        }
+        if let Some(ring) = &moment.ring {
+            fits_the_shared_definition(moment.who, "doorbell.ring@1", ring);
+            let _: DoorbellRing = serde_json::from_value(ring.clone())
+                .unwrap_or_else(|err| panic!("{}: {err}: {ring}", moment.who));
+            rings.push((moment.who, ring.clone()));
+        }
+    }
+    assert_eq!(names(&detections), ["Cameras", "Frigate", "Nest", "UniFi Protect"]);
+    assert_eq!(
+        names(&rings),
+        ["Cameras", "Frigate", "Nest", "UniFi Protect", "HomeKit devices"]
+    );
+
+    // Each is the same kind of device in the list.
+    use totem_adapter_sdk::schemas::{self as sdk, CameraEventHistory};
+    let hub = Hub::start(vec![
+        sdk::detection_schema(CameraEventHistory::default()),
+        sdk::doorbell_ring_schema(CameraEventHistory::default()),
+    ])
+    .await;
+    for (who, payload) in &rings {
+        hub.report(&format!("/home/{}/door", slug(who)), "doorbell.ring@1", payload.clone());
+    }
+    for (who, payload) in &detections {
+        hub.report(&format!("/home/{}/yard", slug(who)), "detection@1", payload.clone());
+    }
+    let devices: DevicesResponse =
+        serde_json::from_slice(&get(hub.addr, "/v1/devices", &hub.token).await).expect("list");
+    let kinds = |suffix: &str| {
+        devices
+            .devices
+            .iter()
+            .filter(|device| device.path.as_str().ends_with(suffix))
+            .map(|device| format!("{:?}", device.kind))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(kinds("/door").len(), 1, "{:?}", kinds("/door"));
+    assert_eq!(kinds("/yard").len(), 1, "{:?}", kinds("/yard"));
+}
+
+fn names<'a>(list: &[(&'a str, Value)]) -> Vec<&'a str> {
+    list.iter().map(|(who, _)| *who).collect()
+}
+
+fn slug(who: &str) -> String {
+    who.to_ascii_lowercase().replace(' ', "-")
+}
