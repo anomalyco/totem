@@ -298,6 +298,13 @@ Turned on Sunrise and sunset. It is running.
 ```
 
 A change keeps every setting it does not name, and saved passwords unless you give new ones.
+A saved password or key belongs to the settings it was saved for: changing a device's type
+drops one the new type does not use, and asks for the new type's own. To forget one, name it
+with `--clear`, by device number or as `settings` lists it:
+
+```sh
+totem integrations change frigate --clear devices.1.token
+```
 
 **Remove one.** `totem` asks first. Without a person at the terminal, add `--yes`:
 

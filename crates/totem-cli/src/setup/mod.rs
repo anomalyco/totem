@@ -96,7 +96,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         IntegrationsCommand::Continue { pairing } => continue_pairing(hub, pairing, out).await,
         IntegrationsCommand::Cancel { pairing } => cancel_pairing(hub, pairing, out).await,
         IntegrationsCommand::Settings(name) => settings(hub, name, out).await,
-        IntegrationsCommand::Change { name, settings } => change(hub, name, settings, console, out).await,
+        IntegrationsCommand::Change { name, settings, clear } => change(hub, name, settings, clear, console, out).await,
         IntegrationsCommand::Off(name) => turn(hub, name, false, out).await,
         IntegrationsCommand::On(name) => turn(hub, name, true, out).await,
         IntegrationsCommand::Remove { name, yes } => remove(hub, name, *yes, console, out, err).await,
@@ -677,10 +677,11 @@ async fn change<R: BufRead, W: Write>(
     hub: &Hub,
     name: &IntegrationName,
     args: &SettingArgs,
+    clear: &[String],
     console: &mut Console<'_, R>,
     out: &mut W,
 ) -> Done {
-    if args.set.is_empty() && args.secret_env.is_empty() && args.secret_stdin.is_none() {
+    if args.set.is_empty() && args.secret_env.is_empty() && args.secret_stdin.is_none() && clear.is_empty() {
         return Err(Problem::usage(
             "nothing_to_change",
             "Say what to change, for example: totem integrations change weather --set latitude=48.85",
@@ -710,6 +711,10 @@ async fn change<R: BufRead, W: Write>(
     form::apply_settings(entry, &mut values, &args.set)?;
     let mut sink = std::io::sink();
     gather_secrets(entry, &mut values, args, console, &mut sink, false)?;
+    let clear_secrets = clear
+        .iter()
+        .map(|key| form::saved_secret_key(entry, &saved.values, key))
+        .collect::<Result<Vec<_>, _>>()?;
     let response = hub
         .client
         .change_integration(
@@ -717,6 +722,7 @@ async fn change<R: BufRead, W: Write>(
             &ChangeIntegrationRequest {
                 values: Some(values),
                 enabled: None,
+                clear_secrets,
             },
         )
         .await
@@ -734,6 +740,7 @@ async fn turn<W: Write>(hub: &Hub, name: &IntegrationName, on: bool, out: &mut W
             &ChangeIntegrationRequest {
                 values: None,
                 enabled: Some(on),
+                clear_secrets: Vec::new(),
             },
         )
         .await

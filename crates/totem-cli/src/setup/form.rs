@@ -348,6 +348,43 @@ pub fn apply_secret(entry: &CatalogEntry, values: &mut Values, key: &str, secret
     place(values, &slot, Value::String(secret))
 }
 
+/// The key the hub keeps a saved password or key under, for `--clear`: the first device's
+/// `devices.1.password` becomes `devices.porch.password`, after the name the device was saved
+/// with; `devices.porch.password` and `password` are already that key. Only a password or key
+/// can be cleared.
+pub fn saved_secret_key(entry: &CatalogEntry, saved: &Values, key: &str) -> Result<String, Problem> {
+    let parts: Vec<&str> = key.split('.').collect();
+    let (slot, numbered) = match parts.as_slice() {
+        [group, name, sub] if name.parse::<usize>().is_err() => {
+            (Slot::Item((*group).to_owned(), 1, (*sub).to_owned()), false)
+        }
+        _ => (Slot::parse(key)?, true),
+    };
+    let field = field_for(entry, &slot)?;
+    if field.kind != FieldKind::Secret {
+        return Err(Problem::usage(
+            "invalid_argument",
+            format!("{key} is not a password or key, so there is nothing saved to clear."),
+        ));
+    }
+    match (&slot, numbered) {
+        (Slot::Item(group, n, sub), true) => saved
+            .get(group)
+            .and_then(Value::as_array)
+            .and_then(|items| items.get(n - 1))
+            .and_then(|item| item.get("name"))
+            .and_then(Value::as_str)
+            .map(|name| format!("{group}.{name}.{sub}"))
+            .ok_or_else(|| {
+                Problem::usage(
+                    "invalid_argument",
+                    format!("{} has no device {n} in {group}. Run totem integrations settings {} to see them.", entry.name, entry.id),
+                )
+            }),
+        _ => Ok(key.to_owned()),
+    }
+}
+
 /// Fills in each field's default where nothing was given: the form's own prefill.
 pub fn fill_defaults(entry: &CatalogEntry, values: &mut Values) {
     for field in &entry.fields {

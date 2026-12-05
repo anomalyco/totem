@@ -445,6 +445,13 @@
       "ChangeIntegrationRequest": {
         "description": "Body of `PATCH /v1/integrations/{id}`: new values, or turning it off or on.",
         "properties": {
+          "clear_secrets": {
+            "description": "Saved secrets to forget, by the key the settings list them under\n(`devices.porch.password`). A secret the form needs must be given again in `values`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "enabled": {
             "type": [
               "boolean",

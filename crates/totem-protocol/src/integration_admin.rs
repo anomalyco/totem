@@ -202,6 +202,10 @@ pub struct ChangeIntegrationRequest {
     pub values: Option<FieldValues>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    /// Saved secrets to forget, by the key the settings list them under
+    /// (`devices.porch.password`). A secret the form needs must be given again in `values`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear_secrets: Vec<String>,
 }
 
 /// Whether a secret field has a saved value. The value itself is never returned.

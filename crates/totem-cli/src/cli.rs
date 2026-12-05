@@ -439,12 +439,19 @@ Run totem integrations available <name> to see an integration's settings.")]
     Settings(IntegrationName),
 
     /// Change an integration's settings: totem integrations change weather --set latitude=48.85
+    #[command(after_help = "A saved password or key is replaced by giving it again with \
+--secret-env KEY=VARIABLE or --secret-stdin KEY, and forgotten with --clear KEY, for example \
+--clear devices.1.password. Run totem integrations settings <name> to see what is saved.")]
     Change {
         #[command(flatten)]
         name: IntegrationName,
 
         #[command(flatten)]
         settings: SettingArgs,
+
+        /// Forget a saved password or key, as KEY (repeatable): devices.1.password
+        #[arg(long = "clear", value_name = "KEY")]
+        clear: Vec<String>,
     },
 
     /// Turn an integration off, keeping its settings
