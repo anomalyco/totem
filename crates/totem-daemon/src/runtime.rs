@@ -117,8 +117,8 @@ use totem_adapter_solar::{build_solar_adapter_with_vault, MeterRole, SolarConfig
 use totem_adapter_sonoff::{build_sonoff_adapter_with_vault, SonoffConfig};
 use totem_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use totem_adapter_state::{
-    restore_state_into_bus, StartupRestoreReport, StateAdapter, StateConfig, StateStorage,
-    StateStore,
+    restore_state_into_bus, PrincipalRecord, PrincipalRole, StartupRestoreReport, StateAdapter,
+    StateConfig, StateStorage, StateStore,
 };
 use totem_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
 use totem_adapter_tplink::{
@@ -147,9 +147,10 @@ use totem_adapter_zigbee::{
 };
 use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
-    Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, EgressRule, EventBus, Grant,
-    GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob, PrincipalId, PrincipalKind,
-    SafetyClass, SandboxCapability, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
+    Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, CriticalRule, EgressRule,
+    EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob,
+    PrincipalId, PrincipalKind, SafetyClass, SandboxCapability, SchemaName, SchemaPattern,
+    SubscriberClass, Supervisor,
 };
 use totem_protocol::ApiErrorResponse;
 use totem_server::{hub_view_grants, UiAssets};
@@ -1345,9 +1346,14 @@ impl DaemonRuntime {
 
         // S1-01: every principal restored from durable state must be unable to passively
         // observe ephemeral setup steps, exactly like root and freshly authenticated callers.
+        // Each person also gets what their role promises for locks, garage doors, covers,
+        // valves and the alarm, tokens handed out before this hub version included.
         let grants = Arc::clone(bus.grants());
         for record in state_store.list_principals()? {
             deny_setup_step_receive(grants.as_ref(), &record.principal)?;
+            if !record.revoked {
+                apply_household_role(grants.as_ref(), &record)?;
+            }
         }
 
         let mut critical_adapters: Vec<PrincipalId> = Vec::new();
@@ -1475,7 +1481,7 @@ impl DaemonRuntime {
         }
 
         if config.flows.enabled {
-            match start_flow_adapter(&supervisor, grants.as_ref(), &config.flows, &restore_report, &state_store).await {
+            match start_flow_adapter(&supervisor, &grants, &config.flows, &restore_report, &state_store).await {
                 Ok(flow_principal) => {
                     soft_parts.push(SoftPart::running("flows", vec![flow_principal]));
                     enabled_adapters.push("flows");
@@ -1672,6 +1678,11 @@ impl DaemonRuntime {
         let http_addr = wait_for_bound_addr(&supervisor, &http_principal, &mut bound_addr, "http")
             .await
             .map_err(|err| http_failed(bind_addr, err))?;
+        // The app and `totem approvals` answer approvals through this server, so while it runs
+        // a request that needs a person is held for one instead of refused. It gains no power
+        // over grants: its manifest is not a policy adapter's. It is one of the hub's critical
+        // parts, so the hub stops when it does and nothing is left waiting without it.
+        grants.register_policy_principal(http_principal.clone());
         critical_adapters.push(http_principal);
 
         for id in &integration_ids {
@@ -1888,6 +1899,46 @@ fn bootstrap_root_grants(bus: &Arc<EventBus>) -> Result<(), DaemonError> {
     // S1-01: root may still Request `setup.flow.step@1` and Receive the resulting
     // `setup.flow.state@1`, but it must never passively observe the ephemeral step itself.
     deny_setup_step_receive(grants.as_ref(), &PrincipalId::root())?;
+    // The owner acts on a lock or alarm they just added: they are the person an approval would
+    // go to. The clients ask the owner to confirm before they send it.
+    grants.set_critical_rule(PrincipalId::root(), CriticalRule::Owner);
+    Ok(())
+}
+
+/// What a household role may do with locks, garage doors, covers, valves and the alarm.
+///
+/// Admins act like the owner; family members ask the owner first; guests and assistants never
+/// act on them. None of the last three may answer an approval.
+pub(crate) fn critical_rule_for(role: PrincipalRole) -> CriticalRule {
+    match role {
+        PrincipalRole::Admin => CriticalRule::Owner,
+        PrincipalRole::Family => CriticalRule::AskFirst,
+        PrincipalRole::Guest | PrincipalRole::Agent => CriticalRule::Never,
+    }
+}
+
+/// Gives a person what their role promises (see `docs/security.md`), whatever grants their
+/// token was minted with: the rule for protected devices, every grant the role has now, and
+/// none of the grants an older hub version gave the role that it no longer has. Only the live
+/// access changes; the stored token is untouched, so this runs again at every start.
+fn apply_household_role(grants: &GrantTable, record: &PrincipalRecord) -> Result<(), CoreError> {
+    grants.set_critical_rule(record.principal.clone(), critical_rule_for(record.role));
+    let live = grants.list_for_principal(&record.principal);
+    for grant in live.iter().filter(|grant| record.role.retired_grant(grant)) {
+        grants.revoke_grant(grant.id, &PrincipalId::root())?;
+    }
+    for wanted in record.role.default_grants(&record.principal) {
+        let held = live.iter().any(|grant| {
+            grant.action == wanted.action
+                && grant.target == wanted.target
+                && grant.schema == wanted.schema
+                && grant.effect == wanted.effect
+                && !record.role.retired_grant(grant)
+        });
+        if !held {
+            grants.add_grant(wanted)?;
+        }
+    }
     Ok(())
 }
 
@@ -2034,7 +2085,7 @@ impl totem_adapter_flow::RoutineStore for StoredRoutines {
 
 async fn start_flow_adapter(
     supervisor: &Arc<Supervisor>,
-    grants: &GrantTable,
+    grants: &Arc<GrantTable>,
     flows: &crate::config::FlowsSection,
     restore_report: &StartupRestoreReport,
     state_store: &Arc<StateStore>,
@@ -2063,6 +2114,9 @@ async fn start_flow_adapter(
     // garage is closed"). Reading is all this allows: its requests to act on them keep the
     // newly-mounted protection, so an unlock still waits for a person's approval.
     grants.allow_reading_new_critical(adapter.manifest().principal.clone());
+    // Whoever saved a routine, its unlock, garage door, cover, valve or alarm change waits
+    // for a person's approval, and the engine can never answer an approval itself.
+    grants.set_critical_rule(adapter.manifest().principal.clone(), CriticalRule::AskFirst);
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
     wait_adapter_ready(supervisor, &principal, adapter.wait_ready(), "flow").await?;
@@ -5016,6 +5070,12 @@ async fn verify_principal_token(state: &HttpAuthState, bearer: &str) -> Option<P
     // ephemeral `setup.flow.step@1`, even if it holds a broad Receive grant.
     if let Err(err) = deny_setup_step_receive(state.grants.as_ref(), &record.principal) {
         tracing::warn!(principal = %record.principal, error = %err, "failed to install setup step receive deny");
+    }
+    // A token minted while the hub runs gets its role's rule before its first request. If the
+    // rule cannot be installed, the token is refused rather than let act without it.
+    if let Err(err) = apply_household_role(state.grants.as_ref(), &record) {
+        tracing::warn!(principal = %record.principal, error = %err, "could not apply the access role");
+        return None;
     }
     Some(record.principal)
 }

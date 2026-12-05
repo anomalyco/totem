@@ -9,8 +9,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::totem_core::{
-    BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, PathGlob, PrincipalId,
-    PrincipalKind, RateLimit, SchemaPattern, SubscriberClass,
+    BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, PathGlob,
+    PrincipalId, PrincipalKind, RateLimit, SchemaPattern, SubscriberClass,
 };
 
 /// Persisted household principal.
@@ -32,7 +32,8 @@ pub struct PrincipalRecord {
 pub enum PrincipalRole {
     /// Full household administrator.
     Admin,
-    /// Household member with comfort control plus approval rights.
+    /// Household member: controls devices, asks the owner before acting on locks, garage
+    /// doors, covers, valves and the alarm, and never answers approvals.
     Family,
     /// Visitor with read-only and constrained comfort access.
     Guest,
@@ -115,7 +116,7 @@ impl PrincipalRole {
     fn family_grants(principal: &PrincipalId) -> Vec<Grant> {
         let mut grants = Vec::new();
 
-        for action in [BusAction::Receive, BusAction::Emit, BusAction::Approve] {
+        for action in [BusAction::Receive, BusAction::Emit] {
             grants.push(rule(
                 principal,
                 action,
@@ -125,6 +126,16 @@ impl PrincipalRole {
                 true,
             ));
         }
+        // Approvals are the owner's (and admins'): a member who could answer them could allow
+        // what they were told to ask for, or what another member asked for.
+        grants.push(rule(
+            principal,
+            BusAction::Approve,
+            any_target(),
+            SchemaPattern::Any,
+            GrantEffect::Deny,
+            false,
+        ));
 
         // Household secrets and identity state are never readable or actionable by
         // non-admin roles. Deny wins monotonically over any broader Allow.
@@ -346,6 +357,20 @@ impl PrincipalRole {
         }
 
         grants
+    }
+
+    /// Grants an older hub minted for this role that the role no longer has. The hub drops
+    /// them from a token's live access when it starts, so a token keeps working as its role
+    /// is defined now.
+    pub fn retired_grant(self, grant: &Grant) -> bool {
+        let everywhere = grant.target == any_target() && grant.schema == SchemaPattern::Any;
+        match self {
+            // Members never answer approvals.
+            Self::Family => {
+                grant.action == BusAction::Approve && grant.effect == GrantEffect::Allow && everywhere
+            }
+            Self::Admin | Self::Guest | Self::Agent => false,
+        }
     }
 }
 
