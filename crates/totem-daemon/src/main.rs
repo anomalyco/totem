@@ -254,9 +254,10 @@ enum VaultAction {
 
 #[derive(Args)]
 struct SealSecretArgs {
-    /// Integration that may use it, for example /adapters/hue.
+    /// Integration that reads it, for example /adapters/hue. Leave it out to use the one the
+    /// configuration reads secret://<name> as (for a device's key: /adapters/<device name>).
     #[arg(long, value_name = "ID")]
-    adapter: String,
+    adapter: Option<String>,
     /// Name to save it under; the configuration refers to it as secret://<name>.
     #[arg(long, value_name = "NAME")]
     name: String,
@@ -357,6 +358,35 @@ fn load_config(path: &Path) -> CliResult<DaemonConfig> {
     DaemonConfig::load(path).map_err(|err| CliError::Usage(config_report::render(path, &err)))
 }
 
+/// Loads `path` like [`load_config`], then moves data an older version of the hub kept outside
+/// the data folder into it (once, saying so), so every command sees the same home.
+fn load_settled(path: &Path) -> CliResult<DaemonConfig> {
+    let config = load_config(path)?;
+    settle_earlier_data(path, &config)?;
+    Ok(config)
+}
+
+/// The moving half of [`load_settled`].
+fn settle_earlier_data(path: &Path, config: &DaemonConfig) -> CliResult {
+    if hub_is_running(&config.daemon.data_dir) {
+        // A running hub of this version has already moved it.
+        return Ok(());
+    }
+    let started_in = std::env::current_dir()?;
+    let earlier = locate::earlier_data(path, config, &started_in);
+    let moved = locate::move_earlier_data(&earlier).map_err(CliError::Runtime)?;
+    eprint!("{}", locate::moved_notice(&moved));
+    eprint!("{}", locate::left_behind_notice(&earlier));
+    for place in &moved {
+        tracing::warn!(
+            from = %place.from.display(),
+            to = %place.to.display(),
+            "moved the hub's {} into its data folder", place.what
+        );
+    }
+    Ok(())
+}
+
 fn quiet_logs() {
     logging::init("warn", totem_daemon::config::LogFormat::Human);
 }
@@ -377,6 +407,7 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     };
     let config = load_config(&config_path)?;
     logging::init(&config.daemon.log_level, config.daemon.log_format);
+    settle_earlier_data(&config_path, &config)?;
 
     let uses_vault_key = config.vault.as_ref().is_some_and(|vault| {
         vault.enabled
@@ -434,9 +465,10 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     })?;
 
     // Say where this hub answers, so `totem` can find it even if totem.toml is later broken.
-    if let Err(err) = locate::record_running_address(
+    if let Err(err) = locate::record_running_hub(
         &config.daemon.data_dir,
         &banner::open_url(daemon.http_addr()),
+        Some(daemon.root_token()),
     ) {
         tracing::warn!(error = %err, "could not record the hub's address in its lock file");
     }
@@ -591,6 +623,13 @@ fn default_data_dir() -> PathBuf {
 }
 
 fn run_init(args: InitArgs) -> CliResult {
+    if args.output.is_dir() {
+        return Err(CliError::Usage(format!(
+            "{} is a folder. Fix: give a file name for --output, for example --output {}",
+            args.output.display(),
+            args.output.join("totem.toml").display()
+        )));
+    }
     if args.output.exists() && !args.force {
         return Err(CliError::Usage(format!(
             "{} already exists. Fix: pass --force to replace it, or choose another --output",
@@ -631,23 +670,46 @@ fn run_init(args: InitArgs) -> CliResult {
 }
 
 fn run_check(flag: Option<&Path>) -> CliResult {
-    let path = existing_config(flag)?;
+    let (path, origin) = match locate::locate_from_env(flag).map_err(CliError::Usage)? {
+        Located::Found(path, origin) => (path, origin),
+        Located::Missing { searched } => {
+            return Err(CliError::Usage(locate::missing_message(&searched)))
+        }
+    };
     let base = load_config(&path)?;
     let report = totem_daemon::managed::merge_managed(&base);
     let config = report.config;
     let integrations = configured_integrations(&config);
     // A vault key that does not open the vault is a problem the hub would only show later as
     // integrations failing one by one, so check it here before saying everything is fine.
+    let mut saved: Vec<(String, String)> = Vec::new();
     if let Some(section) = config
         .vault
         .as_ref()
         .filter(|section| section.enabled && section.path.exists())
     {
-        access::vault_passphrase(&config)
+        let store = access::vault_passphrase(&config)
             .and_then(|passphrase| access::open_vault(&config, section, &passphrase))
             .map_err(|problem| CliError::Runtime(format!("Problem with the vault: {problem}")))?;
+        saved = store
+            .list_metadata(None)
+            .map_err(|err| CliError::Runtime(format!("Problem with the vault: {err}")))?
+            .into_iter()
+            .map(|entry| (entry.adapter_id.to_string(), entry.secret_name))
+            .collect();
     }
-    println!("Configuration OK: {}", path.display());
+    // What the hub would refuse while starting: the same rules, checked now.
+    let mut wont_start = totem_daemon::start_check::missing_secrets(&config, &saved);
+    for clash in totem_daemon::start_check::definition_clashes(&integrations, &config) {
+        if !wont_start.iter().any(|known| known.id == clash.id) {
+            wont_start.push(clash);
+        }
+    }
+    if wont_start.is_empty() {
+        println!("Configuration OK: {}", path.display());
+    } else {
+        println!("Configuration read, but not everything will start: {}", path.display());
+    }
     println!(
         "  {:<11}{}",
         "Hub",
@@ -658,20 +720,64 @@ fn run_check(flag: Option<&Path>) -> CliResult {
         println!("  {:<11}{plain}", "");
     }
     println!("  {:<11}{}", "Data", config.daemon.data_dir.display());
+    println!("  {:<11}{}", "State", config.daemon.state_db.display());
+    if let Some(vault) = config.vault.as_ref().filter(|vault| vault.enabled) {
+        println!("  {:<11}{}", "Vault", vault.path.display());
+    }
+    if let Ok(started_in) = std::env::current_dir() {
+        for place in locate::earlier_data(&path, &config, &started_in) {
+            if place.both_exist() {
+                println!(
+                    "  {:<11}an older {} is at {}; the hub uses {}",
+                    "Note",
+                    place.what,
+                    place.from.display(),
+                    place.to.display()
+                );
+            } else {
+                println!(
+                    "  {:<11}the hub's {} is at {}, where an older version kept it; the hub \
+                     moves it to {} when it starts",
+                    "Note",
+                    place.what,
+                    place.from.display(),
+                    place.to.display()
+                );
+            }
+        }
+    }
     match access::access_token_file(&config) {
         Some(file) => println!("  {:<11}{}", "Token", file.display()),
         None => println!("  {:<11}set in the configuration", "Token"),
     }
     let web_app = totem_daemon::web_app::locate(config.daemon.ui_dir.as_deref());
     println!("  {:<11}{}", "Web app", web_app.describe());
+    if origin == locate::Origin::Default {
+        let used = std::fs::canonicalize(&path).ok();
+        for other in locate::candidates(locate::home_dir().as_deref()) {
+            if other.is_file() && std::fs::canonicalize(&other).ok() != used {
+                println!(
+                    "  {:<11}also found {}, which is not used (the first file found wins; see \
+                     `totemd --help`)",
+                    "Note",
+                    other.display()
+                );
+            }
+        }
+    }
     if hub_is_running(&config.daemon.data_dir) {
         println!("  {:<11}a hub is running with this data folder", "Status");
     }
+    let starting: Vec<&str> = integrations
+        .iter()
+        .copied()
+        .filter(|id| !wont_start.iter().any(|known| known.id == *id))
+        .collect();
     if integrations.is_empty() {
         println!("No integrations are turned on yet.");
-    } else {
-        println!("Integrations that will start ({}):", integrations.len());
-        for id in integrations {
+    } else if !starting.is_empty() {
+        println!("Integrations that will start ({}):", starting.len());
+        for id in starting {
             if report.managed.contains_key(id) {
                 println!("  {} (added from the app)", display_name(id));
             } else {
@@ -703,12 +809,38 @@ fn run_check(flag: Option<&Path>) -> CliResult {
             display_name(id)
         );
     }
+    if !wont_start.is_empty() {
+        println!("Integrations that will not start ({}):", wont_start.len());
+        for problem in &wont_start {
+            println!("  {}: {}", display_name(problem.id), problem.problem);
+            println!("    Fix: {}", problem.fix);
+        }
+        return Err(CliError::Usage(format!(
+            "{} will not start; the reasons and fixes are listed above",
+            match wont_start.len() {
+                1 => "1 integration".to_string(),
+                n => format!("{n} integrations"),
+            }
+        )));
+    }
     Ok(())
 }
 
 fn run_token(flag: Option<&Path>, args: TokenArgs) -> CliResult {
     let path = existing_config(flag)?;
-    let config = load_config(&path)?;
+    let config = load_settled(&path)?;
+    // One source of truth: while a hub runs, its token is the one it started with. A token
+    // file made or changed since would print a token that hub rejects.
+    if let Some(file) = access::access_token_file(&config) {
+        let current = std::fs::read_to_string(&file).ok();
+        if let Some(problem) = locate::token_file_problem(
+            &config.daemon.data_dir,
+            &file,
+            current.as_deref().map(str::trim).filter(|token| !token.is_empty()),
+        ) {
+            return Err(CliError::Runtime(problem));
+        }
+    }
     let token = access::load_or_create_access_token(&config).map_err(CliError::Runtime)?;
     if args.raw {
         println!("{}", token.token.as_str());
@@ -777,11 +909,16 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
 fn run_vault(flag: Option<&Path>, action: VaultAction) -> CliResult {
     quiet_logs();
     let path = existing_config(flag)?;
-    load_config(&path)?;
+    let config = load_settled(&path)?;
     let report = match action {
         VaultAction::SealSecret(args) => totem_daemon::vault_cli::seal_secret(
             &path,
-            &args.adapter,
+            &totem_daemon::vault_cli::owner_for(
+                &totem_daemon::managed::merge_managed(&config).config,
+                &args.name,
+                args.adapter.as_deref(),
+            )
+                .map_err(CliError::Usage)?,
             &args.name,
             &args.kind,
             &args.allowed_hosts,
@@ -806,7 +943,7 @@ fn run_vault(flag: Option<&Path>, action: VaultAction) -> CliResult {
 async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliResult {
     quiet_logs();
     let config_path = existing_config(flag)?;
-    let config = load_config(&config_path)?;
+    let config = load_settled(&config_path)?;
     let passphrase = read_passphrase(&args.passphrase).await?;
 
     let mut extra_key_files = Vec::new();
@@ -1062,7 +1199,7 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
 
 fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
     quiet_logs();
-    let config = load_config(&existing_config(flag)?)?;
+    let config = load_settled(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
 
     let principal = PrincipalId::new(&args.id)
@@ -1118,7 +1255,7 @@ fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
 
 fn run_access_list(flag: Option<&Path>, args: JsonArgs) -> CliResult {
     quiet_logs();
-    let config = load_config(&existing_config(flag)?)?;
+    let config = load_settled(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
     let records = store.list_principals()?;
 
@@ -1163,7 +1300,7 @@ fn run_access_list(flag: Option<&Path>, args: JsonArgs) -> CliResult {
 
 fn run_access_revoke(flag: Option<&Path>, args: AccessRevokeArgs) -> CliResult {
     quiet_logs();
-    let config = load_config(&existing_config(flag)?)?;
+    let config = load_settled(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
     let principal = PrincipalId::new(&args.id)
         .map_err(|_| CliError::Usage(format!("--id {} is not a valid id", args.id)))?;

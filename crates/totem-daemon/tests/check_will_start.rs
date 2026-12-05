@@ -1,0 +1,171 @@
+//! `totemd check` runs the rules the hub applies when it starts each integration, and says
+//! what will not start and why, with exit code 2.
+//!
+//! Before, `check` printed "Integrations that will start" for integrations the hub then
+//! refused: a saved secret with the vault off or missing from the vault, an address outside
+//! the home network, or two integrations that describe the same reading differently.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Home {
+    dir: PathBuf,
+}
+
+impl Home {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("totem-check-start-{tag}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Self { dir }
+    }
+
+    fn config(&self, vault: bool, body: &str) -> PathBuf {
+        let path = self.dir.join("totem.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[daemon]\nbus_id = \"check\"\ndata_dir = \"{}\"\n\n[vault]\nenabled = {vault}\n\n{body}",
+                self.dir.join("data").display()
+            ),
+        )
+        .expect("write config");
+        path
+    }
+
+    fn totemd(&self, config: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_totemd"));
+        command
+            .arg("--config")
+            .arg(config)
+            .args(args)
+            .env("HOME", &self.dir)
+            .env_remove("TOTEM_CONFIG")
+            .current_dir(&self.dir);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command.output().expect("run totemd")
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+const HUE: &str = "[hue]\nenabled = true\nbase_url = \"https://192.168.1.11\"\n\
+                   application_key = \"secret://hue-key\"\nallowed_cidrs = [\"192.168.1.11/32\"]\n";
+
+const NOTIFY: &str = "[notify]\nenabled = true\ndefault_channel = \"phones\"\nallowed_cidrs = [\"192.168.1.25/32\"]\n\n\
+                      [[notify.channels]]\nname = \"phones\"\nkind = \"ntfy\"\nurl = \"http://192.168.1.25\"\n\
+                      topic = \"home-alerts\"\nsecret_handle = \"secret://ntfy_token\"\n";
+
+const MEROSS: &str = "[meross]\nenabled = true\n\n[[meross.devices]]\nname = \"garage\"\n\
+                      owned_prefix = \"/meross/garage\"\nhost = \"192.168.1.102\"\nfamily = \"garage\"\n\
+                      secret_handle = \"secret://meross_garage_key\"\nallowed_cidrs = [\"192.168.1.102/32\"]\n";
+
+#[test]
+fn a_saved_secret_with_the_vault_off_will_not_start() {
+    let home = Home::new("vault-off");
+    for body in [HUE, NOTIFY] {
+        let config = home.config(false, body);
+        let out = home.totemd(&config, &["check"], &[]);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(said.contains("the vault is turned off"), "{said}");
+        assert!(said.contains("Fix: set enabled = true under [vault]"), "{said}");
+    }
+}
+
+#[test]
+fn an_address_outside_the_home_network_will_not_start() {
+    let home = Home::new("cidr");
+    let config = home.config(
+        false,
+        "[mqtt]\nenabled = true\nhost = \"192.168.1.20\"\nallowed_cidrs = [\"8.8.8.8/32\"]\n",
+    );
+    let out = home.totemd(&config, &["check"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("[mqtt] allowed_cidrs entry '8.8.8.8/32' is not a home network"), "{said}");
+}
+
+#[test]
+fn a_secret_missing_from_the_vault_names_the_command_that_saves_it() {
+    let home = Home::new("missing");
+    let config = home.config(true, MEROSS);
+    // Make the vault exist, with the key saved under the integration instead of the device,
+    // as the docs used to say (totemd vault seal-secret now refuses that owner).
+    let variable = format!("CHECK_KEY_{}", uuid::Uuid::now_v7().simple());
+    std::env::set_var(&variable, "a-device-key");
+    totem_daemon::vault_cli::seal_secret(
+        &config,
+        "/adapters/meross",
+        "meross_garage_key",
+        "password",
+        &["192.168.1.102".to_string()],
+        Some(&variable),
+    )
+    .expect("seal under the integration");
+    let out = home.totemd(&config, &["check"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("Integrations that will not start (1)"), "{said}");
+    assert!(said.contains("saved for /adapters/meross, but the hub reads it as /adapters/garage"), "{said}");
+    assert!(
+        said.contains("totemd vault seal-secret --adapter /adapters/garage --name meross_garage_key"),
+        "{said}"
+    );
+
+    // Saved where the hub reads it, check is satisfied.
+    let sealed = home.totemd(
+        &config,
+        &[
+            "vault", "seal-secret", "--adapter", "/adapters/garage", "--name", "meross_garage_key",
+            "--kind", "password", "--allowed-host", "192.168.1.102", "--value-env", "CHECK_KEY",
+        ],
+        &[("CHECK_KEY", "a-device-key")],
+    );
+    assert!(sealed.status.success(), "{}", text(&sealed));
+    let out = home.totemd(&config, &["check"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("Integrations that will start (1)"), "{}", text(&out));
+}
+
+#[test]
+fn two_integrations_that_describe_one_reading_differently_are_named() {
+    use totem_daemon::config::DaemonConfig;
+    use totem_daemon::start_check::integration_definitions;
+    let home = Home::new("clash");
+    let body = "[wled]\nenabled = true\n\n[[wled.devices]]\nname = \"shelf-leds\"\ndevice_base_url = \"http://192.168.1.91\"\n\
+                owned_prefix = \"/wled/shelf-leds\"\nallowed_cidrs = [\"192.168.1.91/32\"]\n\n\
+                [zigbee]\nenabled = true\nhost = \"192.168.1.20\"\nallowed_cidrs = [\"192.168.1.20/32\"]\n";
+    let config = home.config(false, body);
+    let loaded = DaemonConfig::load(&config).expect("valid");
+    let color = |id: &str| {
+        integration_definitions(id, &loaded)
+            .expect("known")
+            .into_iter()
+            .find(|schema| schema.name.to_string() == "color@1")
+    };
+    let differ = color("wled").is_some() && color("zigbee").is_some() && color("wled") != color("zigbee");
+    let out = home.totemd(&config, &["check"], &[]);
+    let said = text(&out);
+    if differ {
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(said.contains("WLED") && said.contains("Zigbee"), "{said}");
+        assert!(said.contains("report color in different ways"), "{said}");
+        assert!(said.contains("set enabled = false under [wled] or under [zigbee]"), "{said}");
+    } else {
+        assert!(out.status.success(), "the two now agree, so both start: {said}");
+    }
+}

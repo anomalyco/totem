@@ -1,0 +1,354 @@
+//! Every saved password or key (`secret://...`) the configuration uses, and the vault name the
+//! hub reads it under.
+//!
+//! A secret in the vault is saved for one integration: `totemd vault seal-secret --adapter
+//! /adapters/<owner> --name <name>`. Which owner an integration reads depends on how it runs:
+//!
+//! - an integration with one part per device (Tuya, Meross, Shelly, TP-Link and the others)
+//!   reads each device's key as that device: `/adapters/<the device's name>`;
+//! - an integration that runs once reads its keys as itself: `/adapters/<its name setting>`;
+//! - the fields the hub resolves before an integration starts (Hue's key, the MQTT password and
+//!   the like) are read as the integration (`/adapters/hue`), or as the owner a
+//!   `secret://adapters/<owner>/<name>` handle names.
+//!
+//! `totemd check` uses this to say which integrations will not start because a secret is not
+//! saved, or is saved for another owner, and `totemd vault seal-secret` uses it to save a
+//! secret where the hub reads it.
+
+use crate::config::DaemonConfig;
+
+/// One `secret://` value in an enabled part of the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretUse {
+    /// The integration's section, for example `tuya`.
+    pub section: &'static str,
+    /// The setting, in the words `check` prints, for example `devices "fan" secret_handle`.
+    pub setting: String,
+    /// The value as written, for example `secret://tuya_fan_key`.
+    pub handle: String,
+    /// The vault owner the hub reads it as, for example `/adapters/fan`.
+    pub owner: String,
+    /// The secret's name in the vault, for example `tuya_fan_key`.
+    pub name: String,
+    /// The device's address, when the setting belongs to one device.
+    pub host: Option<String>,
+}
+
+impl SecretUse {
+    /// The command that saves this secret where the hub reads it.
+    pub fn seal_command(&self) -> String {
+        format!(
+            "totemd vault seal-secret --adapter {} --name {} --kind password --allowed-host {}",
+            self.owner,
+            self.name,
+            self.host.as_deref().filter(|host| !host.is_empty()).unwrap_or("<device address>")
+        )
+    }
+}
+
+/// Splits a hub-resolved handle: `secret://adapters/<owner>/<name>` names its owner, anything
+/// else is read as `default_owner`.
+fn hub_resolved(rest: &str, default_owner: &str) -> (String, String) {
+    match rest
+        .strip_prefix("adapters/")
+        .and_then(|after| after.split_once('/'))
+    {
+        Some((owner, name)) => (format!("/adapters/{owner}"), name.to_string()),
+        None => (default_owner.to_string(), rest.to_string()),
+    }
+}
+
+/// Notifications read `secret://<name>` as `/adapters/notify`, `secret://<scope>/<name>` as
+/// `/adapters/<scope>` and `secret://adapters/<owner>/<name>` as `/adapters/<owner>`.
+fn notify_owner(rest: &str) -> (String, String) {
+    if let Some((owner, name)) = rest.strip_prefix("adapters/").and_then(|a| a.split_once('/')) {
+        return (format!("/adapters/{}", owner.trim_matches('/')), name.to_string());
+    }
+    match rest.split_once('/') {
+        Some((scope, name)) => (format!("/adapters/{}", scope.trim_matches('/')), name.to_string()),
+        None => ("/adapters/notify".to_string(), rest.to_string()),
+    }
+}
+
+struct Collector(Vec<SecretUse>);
+
+impl Collector {
+    /// A value the integration's own part reads from the vault as `/adapters/<adapter>`.
+    fn flat(&mut self, section: &'static str, setting: String, value: Option<&str>, adapter: &str, host: Option<&str>) {
+        let Some(handle) = value.map(str::trim).filter(|v| v.starts_with("secret://")) else {
+            return;
+        };
+        let name = handle.trim_start_matches("secret://").to_string();
+        self.0.push(SecretUse {
+            section,
+            setting,
+            handle: handle.to_string(),
+            owner: format!("/adapters/{}", adapter.trim()),
+            name,
+            host: host.map(str::to_string),
+        });
+    }
+
+    /// A value the hub reads before the integration starts.
+    fn hub(&mut self, section: &'static str, setting: &str, value: Option<&str>, default_owner: &str) {
+        let Some(handle) = value.map(str::trim).filter(|v| v.starts_with("secret://")) else {
+            return;
+        };
+        let (owner, name) = hub_resolved(handle.trim_start_matches("secret://"), default_owner);
+        self.0.push(SecretUse {
+            section,
+            setting: setting.to_string(),
+            handle: handle.to_string(),
+            owner,
+            name,
+            host: None,
+        });
+    }
+}
+
+/// Every `secret://` value in the enabled parts of `config`, with where the hub reads it.
+#[allow(clippy::too_many_lines)]
+pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
+    let mut c = Collector(Vec::new());
+    macro_rules! on {
+        ($field:ident) => {
+            config.$field.as_ref().filter(|section| section.enabled)
+        };
+    }
+    let quoted = |label: &str, name: &str| format!("{label} \"{}\"", name.trim());
+
+    if let Some(s) = on!(ha_bridge) {
+        c.hub("ha_bridge", "token", Some(&s.token), "/adapters/ha-bridge");
+    }
+    if let Some(s) = on!(hue) {
+        c.hub("hue", "application_key", Some(&s.application_key), "/adapters/hue");
+    }
+    if let Some(s) = on!(lutron) {
+        c.hub("lutron", "ca_cert_secret", s.ca_cert_secret.as_deref(), "/adapters/lutron");
+        c.hub("lutron", "client_cert_secret", s.client_cert_secret.as_deref(), "/adapters/lutron");
+        c.hub("lutron", "client_key_secret", s.client_key_secret.as_deref(), "/adapters/lutron");
+    }
+    if let Some(s) = on!(homekit) {
+        c.hub("homekit", "setup_code", Some(&s.setup_code), "/adapters/homekit");
+    }
+    for controller in config.all_homekit_controllers().into_iter().filter(|s| s.enabled) {
+        c.hub(
+            "homekit_controller",
+            "setup_code",
+            controller.setup_code.as_deref(),
+            "/adapters/homekit-controller",
+        );
+    }
+    if let Some(s) = on!(mqtt) {
+        c.hub("mqtt", "password", s.password.as_deref(), "/adapters/mqtt");
+    }
+    if let Some(s) = on!(esphome) {
+        c.hub("esphome", "encryption_key", s.encryption_key.as_deref(), "/adapters/esphome");
+    }
+    if let Some(s) = on!(zigbee) {
+        c.hub("zigbee", "password", s.password.as_deref(), "/adapters/zigbee");
+    }
+    if let Some(s) = on!(aladdin) {
+        c.flat("aladdin", "secret_handle".into(), Some(&s.secret_handle), "aladdin", None);
+        c.flat("aladdin", "api_key_secret_handle".into(), s.api_key_secret_handle.as_deref(), "aladdin", None);
+    }
+    if let Some(s) = on!(notify) {
+        for channel in &s.channels {
+            for (label, value) in [
+                ("secret_handle", channel.secret_handle.as_deref()),
+                ("user_secret_handle", channel.user_secret_handle.as_deref()),
+            ] {
+                let Some(handle) = value.map(str::trim).filter(|v| v.starts_with("secret://")) else {
+                    continue;
+                };
+                let (owner, name) = notify_owner(handle.trim_start_matches("secret://"));
+                c.0.push(SecretUse {
+                    section: "notify",
+                    setting: format!("{} {label}", quoted("channels", &channel.name)),
+                    handle: handle.to_string(),
+                    owner,
+                    name,
+                    host: None,
+                });
+            }
+        }
+    }
+    if let Some(s) = on!(camera) {
+        for camera in &s.cameras {
+            let adapter = camera.adapter_name();
+            let label = quoted("cameras", adapter);
+            c.hub("camera", &format!("{label} password"), camera.password.as_deref(), &format!("/adapters/{adapter}"));
+            c.flat("camera", format!("{label} secret_handle"), camera.secret_handle.as_deref(), adapter, None);
+        }
+    }
+    macro_rules! per_device {
+        ($section:ident, $list:ident, $label:literal, $field:ident) => {
+            if let Some(s) = on!($section) {
+                for device in &s.$list {
+                    c.flat(
+                        stringify!($section),
+                        format!("{} {}", quoted($label, &device.name), stringify!($field)),
+                        device.$field.as_deref(),
+                        &device.name,
+                        Some(device.host.trim()),
+                    );
+                }
+            }
+        };
+    }
+    if let Some(s) = on!(shelly) {
+        for device in &s.devices {
+            c.flat("shelly", format!("{} secret_handle", quoted("devices", &device.name)), device.secret_handle.as_deref(), &device.name, None);
+        }
+    }
+    per_device!(tplink, devices, "devices", secret_handle);
+    per_device!(tuya, devices, "devices", secret_handle);
+    per_device!(frigate, sources, "sources", secret_handle);
+    per_device!(solar, devices, "devices", secret_handle);
+    per_device!(ev, chargers, "chargers", secret_handle);
+    per_device!(irrigation, controllers, "controllers", secret_handle);
+    per_device!(sonoff, devices, "devices", secret_handle);
+    per_device!(meross, devices, "devices", secret_handle);
+    per_device!(bambu, printers, "printers", access_code_handle);
+    per_device!(hvac, controllers, "controllers", secret_handle);
+    if let Some(s) = on!(media) {
+        c.flat("media", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
+    }
+    if let Some(s) = on!(calendar) {
+        c.flat("calendar", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
+    }
+    if let Some(s) = on!(unifi) {
+        c.flat("unifi", "secret_handle".into(), s.secret_handle.as_deref(), &s.name, None);
+    }
+    if let Some(s) = on!(nest) {
+        c.flat("nest", "secret_handle".into(), Some(&s.secret_handle), &s.name, None);
+    }
+    if let Some(s) = on!(appletv) {
+        for device in &s.devices {
+            c.flat("appletv", format!("{} secret_handle", quoted("devices", &device.host)), device.secret_handle.as_deref(), &s.name, Some(device.host.trim()));
+        }
+    }
+    if let Some(s) = on!(tv) {
+        for television in &s.televisions {
+            c.flat("tv", format!("{} secret_handle", quoted("televisions", &television.host)), television.secret_handle.as_deref(), &s.name, Some(television.host.trim()));
+        }
+    }
+    if let Some(s) = on!(alarm) {
+        for (index, user) in s.users.iter().enumerate() {
+            let label = match user.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(name) => quoted("users", name),
+                None => format!("users[{index}]"),
+            };
+            c.flat("alarm", format!("{label} pin_secret_handle"), user.pin_secret_handle.as_deref(), &s.name, Some("127.0.0.1"));
+        }
+    }
+    if let Some(s) = on!(http) {
+        for (index, webhook) in s.webhooks.iter().enumerate() {
+            c.flat("http", format!("webhooks[{index}] secret_handle"), webhook.secret_handle.as_deref(), &s.name, None);
+        }
+        for target in &s.poll_targets {
+            c.flat("http", format!("{} secret_handle", quoted("poll_targets", &target.name)), target.secret_handle.as_deref(), &s.name, None);
+        }
+    }
+    c.0
+}
+
+/// Why a secret the configuration uses will not be found when its integration starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotFound {
+    /// Nothing is saved under that name.
+    NotSaved,
+    /// Something is saved under that name, but for other owners.
+    SavedFor(Vec<String>),
+}
+
+/// Looks every use up in what the vault holds (`(owner, name)` pairs), returning those the hub
+/// would not find.
+pub fn not_found<'a>(uses: &'a [SecretUse], saved: &[(String, String)]) -> Vec<(&'a SecretUse, NotFound)> {
+    uses.iter()
+        .filter_map(|wanted| {
+            if saved.iter().any(|(owner, name)| *owner == wanted.owner && *name == wanted.name) {
+                return None;
+            }
+            let others: Vec<String> = saved
+                .iter()
+                .filter(|(_, name)| *name == wanted.name)
+                .map(|(owner, _)| owner.clone())
+                .collect();
+            Some((
+                wanted,
+                if others.is_empty() { NotFound::NotSaved } else { NotFound::SavedFor(others) },
+            ))
+        })
+        .collect()
+}
+
+/// The sentence `check` prints for a secret the hub would not find.
+pub fn explain(wanted: &SecretUse, why: &NotFound) -> (String, String) {
+    let problem = match why {
+        NotFound::NotSaved => format!(
+            "[{}] {} uses {}, which is not saved in the vault for {}",
+            wanted.section, wanted.setting, wanted.handle, wanted.owner
+        ),
+        NotFound::SavedFor(others) => format!(
+            "[{}] {} uses {}, which is saved for {}, but the hub reads it as {}",
+            wanted.section,
+            wanted.setting,
+            wanted.handle,
+            others.join(" and "),
+            wanted.owner
+        ),
+    };
+    (problem, format!("save it with: {}", wanted.seal_command()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(body: &str) -> DaemonConfig {
+        DaemonConfig::from_toml_str_with_env(
+            &format!("[daemon]\ndata_dir = \"/tmp/t\"\n[vault]\nenabled = true\n{body}"),
+            |_| None,
+        )
+        .expect("valid")
+    }
+
+    #[test]
+    fn a_per_device_key_is_read_as_the_device() {
+        let config = config(
+            "[tuya]\nenabled = true\n[[tuya.devices]]\nname = \"fan\"\nowned_prefix = \"/tuya/fan\"\n\
+             host = \"192.168.1.95\"\ndevice_id = \"bf0123456789abcdef\"\nversion = \"3.3\"\n\
+             secret_handle = \"secret://tuya_fan_key\"\n\
+             dp_map = '{\"bindings\": [{\"dp\": 1, \"surface\": \"switch\", \"channel\": 0}]}'\n\
+             allowed_cidrs = [\"192.168.1.95/32\"]\n",
+        );
+        let uses = secret_uses(&config);
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert_eq!(uses[0].owner, "/adapters/fan");
+        assert_eq!(uses[0].name, "tuya_fan_key");
+        assert_eq!(
+            uses[0].seal_command(),
+            "totemd vault seal-secret --adapter /adapters/fan --name tuya_fan_key --kind password --allowed-host 192.168.1.95"
+        );
+        let saved = vec![("/adapters/tuya".to_string(), "tuya_fan_key".to_string())];
+        let missing = not_found(&uses, &saved);
+        assert_eq!(missing[0].1, NotFound::SavedFor(vec!["/adapters/tuya".to_string()]));
+        let (problem, fix) = explain(missing[0].0, &missing[0].1);
+        assert!(problem.contains("saved for /adapters/tuya, but the hub reads it as /adapters/fan"), "{problem}");
+        assert!(fix.contains("--adapter /adapters/fan"), "{fix}");
+    }
+
+    #[test]
+    fn hub_resolved_handles_may_name_their_owner() {
+        let config = config(
+            "[hue]\nenabled = true\nbase_url = \"https://192.168.1.11\"\napplication_key = \"secret://hue-key\"\n\
+             allowed_cidrs = [\"192.168.1.11/32\"]\n",
+        );
+        let uses = secret_uses(&config);
+        assert_eq!((uses[0].owner.as_str(), uses[0].name.as_str()), ("/adapters/hue", "hue-key"));
+        assert_eq!(hub_resolved("adapters/other/k", "/adapters/hue"), ("/adapters/other".into(), "k".into()));
+        assert_eq!(notify_owner("k"), ("/adapters/notify".into(), "k".into()));
+        assert_eq!(notify_owner("mail/k"), ("/adapters/mail".into(), "k".into()));
+    }
+}

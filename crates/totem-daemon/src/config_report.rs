@@ -38,6 +38,11 @@ pub fn explain(error: &ConfigError) -> Explanation {
                 "check that the hub's user can read the file".to_string()
             },
         },
+        ConfigError::File { problem, fix, .. } => Explanation {
+            section: None,
+            problem: problem.clone(),
+            fix: fix.clone(),
+        },
         ConfigError::Parse(parse) => explain_parse(&parse.to_string()),
         ConfigError::InvalidEnvSyntax(detail) => Explanation {
             section: None,
@@ -53,10 +58,12 @@ pub fn explain(error: &ConfigError) -> Explanation {
             let section = section_of(field);
             Explanation {
                 problem: error.to_string(),
-                fix: format!(
-                    "set {var} in the hub's environment, or set enabled = false under [{}] to turn it off",
-                    section.as_deref().unwrap_or("that section")
-                ),
+                fix: match section.as_deref().filter(|section| can_turn_off(section)) {
+                    Some(section) => format!(
+                        "set {var} in the hub's environment, or set enabled = false under [{section}] to turn it off"
+                    ),
+                    None => format!("set {var} in the hub's environment, or remove that line"),
+                },
                 section,
             }
         }
@@ -83,6 +90,11 @@ pub fn render(path: &Path, error: &ConfigError) -> String {
     out.push_str("  Fix: ");
     out.push_str(&explanation.fix);
     out
+}
+
+/// Whether `[section]` has an `enabled` setting, so turning it off is advice that works.
+fn can_turn_off(section: &str) -> bool {
+    !matches!(section, "daemon" | "federation")
 }
 
 fn section_of(dotted: &str) -> Option<String> {
@@ -147,12 +159,23 @@ fn explain_validation(message: &str) -> Explanation {
     if looks_like_field {
         let section = section_of(first);
         let rest = message[first.len()..].trim_start();
+        if let Some((problem, fix)) = rest.split_once("; ").filter(|_| {
+            rest.contains("the vault is turned off") || rest.contains("not a home network address")
+        }) {
+            return Explanation {
+                problem: format!("{} {problem}", field_label(first)),
+                fix: fix.to_string(),
+                section,
+            };
+        }
         return Explanation {
             problem: format!("{} {rest}", field_label(first)),
-            fix: format!(
-                "correct that value, or set enabled = false under [{}] to turn it off",
-                section.as_deref().unwrap_or("that section")
-            ),
+            fix: match section.as_deref().filter(|section| can_turn_off(section)) {
+                Some(section) => format!(
+                    "correct that value, or set enabled = false under [{section}] to turn it off"
+                ),
+                None => "correct that value".to_string(),
+            },
             section,
         };
     }
@@ -162,8 +185,11 @@ fn explain_validation(message: &str) -> Explanation {
         .map(|(section, _)| section.to_string());
     Explanation {
         problem: message.to_string(),
-        fix: match &section {
-            Some(section) => format!("correct [{section}], or set enabled = false under it"),
+        fix: match section.as_deref() {
+            Some(section) if can_turn_off(section) => {
+                format!("correct [{section}], or set enabled = false under it")
+            }
+            Some(section) => format!("correct the value under [{section}]"),
             None => "correct the value named above".to_string(),
         },
         section,
@@ -227,6 +253,19 @@ mod tests {
         let explanation = explain_raw("[hue]\nenabled = true\napplication_key = \"secret://hue.home.application_key\"\n");
         assert_eq!(explanation.problem, "[hue] base_url must not be empty");
         assert!(explanation.fix.contains("enabled = false under [hue]"));
+    }
+
+    #[test]
+    fn the_hubs_own_section_is_never_told_to_turn_itself_off() {
+        let unset = explain_raw("[daemon]\nroot_token = \"${TOTEM_ROOT_TOKEN_UNSET_IN_TEST}\"\n");
+        assert!(!unset.fix.contains("enabled = false"), "{}", unset.fix);
+        assert!(unset.fix.contains("TOTEM_ROOT_TOKEN_UNSET_IN_TEST"), "{}", unset.fix);
+        let empty = explain_raw("[daemon]\ndata_dir = \"\"\n");
+        assert_eq!(empty.problem, "[daemon] data_dir must not be empty");
+        assert!(!empty.fix.contains("enabled = false"), "{}", empty.fix);
+        let level = explain_raw("[daemon]\nlog_level = \"verbose\"\n");
+        assert!(level.problem.contains("verbose") && level.problem.contains("\"info\""), "{}", level.problem);
+        assert!(!level.fix.contains("enabled = false"), "{}", level.fix);
     }
 
     #[test]

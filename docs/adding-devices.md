@@ -162,8 +162,10 @@ Integrations that will start (2):
   Philips Hue
 ```
 
-If something is wrong, `check` names the section, the setting and the fix, and exits with code
-2:
+If a saved key is missing from the vault, `check` says which integration will not start and
+gives the exact `totemd vault seal-secret` command that saves it where the hub reads it. If
+something in the file is wrong, `check` names the section, the setting and the fix, and exits
+with code 2:
 
 ```text
 Problem in totem.toml

@@ -1,7 +1,7 @@
 # Totem hub: a short starter configuration.
 #
-# Copy it to totem.toml, change data_dir and the two file names under it to a folder of
-# your own, then run `totemd check` and `totemd`. It needs no environment variables: on
+# Copy it to totem.toml, change data_dir to a folder of your own, then run `totemd check`
+# and `totemd`. It needs no environment variables: on
 # first start the hub creates an access token in <data_dir>/access-token and a vault key in
 # <data_dir>/vault.key. Run `totemd token` for a sign-in link.
 #
@@ -15,15 +15,14 @@ bus_id = "home"
 # The app and the web page connect here. This computer only; to allow other devices on
 # your network, use "0.0.0.0:8787".
 bind_addr = "127.0.0.1:8787"
-# Where the hub keeps its data. A relative folder is relative to where you start totemd.
+# Where the hub keeps everything it writes. A relative folder is read from the folder this
+# file is in, wherever you start totemd.
 data_dir = "totem-data"
-state_db = "totem-data/state.db"
 log_level = "info"
 
 [vault]
 # Saved passwords and sign-ins for your devices, encrypted on disk.
 enabled = true
-path = "totem-data/vault.bin"
 
 [recorder]
 # Activity history, kept for 30 days.

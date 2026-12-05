@@ -29,6 +29,8 @@ pub mod logging;
 pub mod managed;
 pub(crate) mod rooms;
 pub mod runtime;
+pub mod secret_uses;
+pub mod start_check;
 pub mod serial_ports;
 pub mod supervise;
 pub mod vault_cli;

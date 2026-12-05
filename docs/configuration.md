@@ -13,8 +13,20 @@ Device integrations are in the [integrations reference](integrations.md).
   environment, or `"secret://<name>"` for one saved in the vault. A section with
   `enabled = false` never needs its variables.
 - Every example here is loaded by the hub's own configuration loader in an automated test.
+- Everything the hub writes goes in its data folder, `data_dir`, unless you name another place.
+  A relative path in the file is read from the folder `totem.toml` is in, never from the folder
+  you start the hub in, so starting the hub from anywhere opens the same home.
 
 For where the file lives, see [First run and signing in](first-run.md#where-the-hub-looks-for-its-configuration).
+
+### Upgrading from a version that kept data in the starting folder
+
+Earlier versions kept `state.db` and the vault in `totem-data/` inside the folder the hub was
+started from when the file did not name them. The first time this version starts (or runs
+`totemd token`, `vault` or `access`) it finds them there, moves them into the data folder and
+says so. It never replaces a file already in the data folder: if both exist it uses the one in
+the data folder and tells you where the older copy is. `totemd check` shows both places before
+anything moves.
 
 ## Hub
 
@@ -25,7 +37,6 @@ For where the file lives, see [First run and signing in](first-run.md#where-the-
 bus_id = "home"
 bind_addr = "0.0.0.0:8787"
 data_dir = "/var/lib/totem"
-state_db = "/var/lib/totem/state.db"
 log_level = "info"
 log_format = "json"
 ui_dir = "/opt/totem/ui"
@@ -36,8 +47,8 @@ allowed_hosts = ["totem.home.arpa"]
 | --- | --- | --- |
 | `bus_id` | `"totem"` | The hub's name. Linked hubs use it to tell each other apart. |
 | `bind_addr` | `"127.0.0.1:8787"` | Where the app connects. `127.0.0.1` is this computer only; `0.0.0.0` is every network this computer is on. |
-| `data_dir` | `"totem-data"` | The data folder. Use a full folder name, such as `/var/lib/totem`; backups require one. |
-| `state_db` | `"totem-data/state.db"` | The file with your devices, rooms, routines and access. Keep it inside `data_dir`. |
+| `data_dir` | `"totem-data"` next to `totem.toml` | The data folder, such as `/var/lib/totem`. A relative folder is read from the folder `totem.toml` is in. |
+| `state_db` | `<data_dir>/state.db` | The file with your devices, rooms, routines and access. Leave it out so it stays in `data_dir`; backups need it there. |
 | `root_token_file` | `<data_dir>/access-token` | Where the access token is kept. Created on first start. |
 | `root_token` | none | Use an access token from the environment instead, as `"${VARIABLE}"`. |
 | `log_level` | `"info"` | `"error"`, `"warn"`, `"info"`, `"debug"` or `"trace"`. |
@@ -66,7 +77,7 @@ passphrase = "${TOTEM_VAULT_PASSPHRASE}"
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `enabled` | off | Turn the vault on. The starter configuration turns it on. |
-| `path` | `"totem-data/vault.db"` | The vault file. |
+| `path` | `<data_dir>/vault.bin` | The vault file. Leave it out so it stays next to `vault.key`; backups need it there. |
 | `passphrase` | none | `"${VARIABLE}"`. Without it, the hub uses `vault.key`. |
 
 ## Activity history
@@ -164,15 +175,15 @@ enabled = true
 
 `[backup]`. Lets apps and routines make and check encrypted backups through the API. You do not
 need it for `totemd backup`, which works on its own; see [Backup and restore](backup-and-restore.md).
-It needs a full folder name for `data_dir`, and the vault file at `<data_dir>/vault.bin`.
+It needs the state file and the vault in the data folder, where they are when you leave
+`state_db` and `[vault] path` out.
 
 ```toml
 [daemon]
 data_dir = "/var/lib/totem"
-state_db = "/var/lib/totem/state.db"
 
 [vault]
-path = "/var/lib/totem/vault.bin"
+enabled = true
 
 [backup]
 enabled = true

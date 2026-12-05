@@ -136,6 +136,48 @@ pub fn seal_oauth(
     }))
 }
 
+/// The vault owner to save secret `name` under, for the configuration `config`.
+///
+/// When the configuration uses `secret://<name>`, the hub reads it as one owner (the device's
+/// own name for an integration with one entry per device): that owner is used when `given` is
+/// left out, and a `given` owner the hub would never read it as is refused with the right one.
+/// A name the configuration does not use needs `given`.
+pub fn owner_for(config: &DaemonConfig, name: &str, given: Option<&str>) -> Result<String, String> {
+    let uses: Vec<crate::secret_uses::SecretUse> = crate::secret_uses::secret_uses(config)
+        .into_iter()
+        .filter(|wanted| wanted.name == name)
+        .collect();
+    let mut owners: Vec<&str> = uses.iter().map(|wanted| wanted.owner.as_str()).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    match (given.map(str::trim).filter(|given| !given.is_empty()), owners.as_slice()) {
+        (Some(given), []) => Ok(given.to_string()),
+        (Some(given), owners) if owners.contains(&given) => Ok(given.to_string()),
+        (Some(given), owners) => {
+            let wanted = &uses[0];
+            Err(format!(
+                "[{}] {} reads secret://{name} as {}, not {given}, so a secret saved for {given} \
+                 would never be found. Fix: run it with --adapter {} (or leave --adapter out)",
+                wanted.section,
+                wanted.setting,
+                owners.join(" and "),
+                owners[0]
+            ))
+        }
+        (None, [owner]) => Ok((*owner).to_string()),
+        (None, []) => Err(format!(
+            "the configuration does not use secret://{name} yet, so the hub cannot tell which \
+             integration it is for. Fix: write secret://{name} in the integration's setting \
+             first, or pass --adapter /adapters/<name>"
+        )),
+        (None, owners) => Err(format!(
+            "secret://{name} is read by more than one integration ({}). Fix: pass --adapter with \
+             one of them, and save it once for each",
+            owners.join(", ")
+        )),
+    }
+}
+
 /// Lists sealed secret metadata only: never a value, a token or a client secret.
 pub fn list(config_path: &Path) -> VaultCliResult {
     let store = open_vault(config_path)?;
@@ -230,4 +272,36 @@ fn read_secret(
         return Err(format!("{label} is empty").into());
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tuya() -> DaemonConfig {
+        DaemonConfig::from_toml_str_with_env(
+            "[daemon]\ndata_dir = \"/srv/t\"\n[vault]\nenabled = true\n[tuya]\nenabled = true\n\
+             [[tuya.devices]]\nname = \"fan\"\nowned_prefix = \"/tuya/fan\"\nhost = \"192.168.1.95\"\n\
+             version = \"3.3\"\ndevice_id = \"bf0123456789abcdef\"\nsecret_handle = \"secret://tuya_fan_key\"\n\
+             dp_map = '{\"bindings\": [{\"dp\": 1, \"surface\": \"switch\", \"channel\": 0}]}'\n\
+             allowed_cidrs = [\"192.168.1.95/32\"]\n",
+            |_| None,
+        )
+        .expect("valid")
+    }
+
+    #[test]
+    fn a_device_key_is_saved_where_the_hub_reads_it() {
+        let config = tuya();
+        assert_eq!(owner_for(&config, "tuya_fan_key", None).as_deref(), Ok("/adapters/fan"));
+        assert_eq!(
+            owner_for(&config, "tuya_fan_key", Some("/adapters/fan")).as_deref(),
+            Ok("/adapters/fan")
+        );
+        let wrong = owner_for(&config, "tuya_fan_key", Some("/adapters/tuya")).expect_err("refused");
+        assert!(wrong.contains("--adapter /adapters/fan"), "{wrong}");
+        assert_eq!(owner_for(&config, "other", Some("/adapters/x")).as_deref(), Ok("/adapters/x"));
+        let unknown = owner_for(&config, "other", None).expect_err("needs --adapter");
+        assert!(unknown.contains("Fix:"), "{unknown}");
+    }
 }

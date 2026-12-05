@@ -102,6 +102,123 @@ const VAULT_HANDLE_SECRET_FIELDS: &[&[&str]] = &[
 
 const REDACTED: &str = "[REDACTED]";
 
+/// The state database's file name inside the data folder.
+pub const STATE_DB_FILE: &str = "state.db";
+
+/// The vault's file name inside the data folder.
+pub const VAULT_FILE: &str = "vault.bin";
+
+/// The Apple Home pairing file's name inside the data folder.
+pub const HOMEKIT_PAIRINGS_FILE: &str = "homekit-pairings.json";
+
+/// The HomeKit accessory pairing file's name inside the data folder.
+pub const CONTROLLER_PAIRINGS_FILE: &str = "homekit-controller-pairings.json";
+
+/// The largest configuration file the hub reads. A real one is a few kilobytes; the limit
+/// only stops an endless or runaway file from filling the memory.
+pub const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Which storage files a document names itself; the rest go inside the data folder.
+#[derive(Debug, Default)]
+struct NamedFiles {
+    state_db: bool,
+    vault_path: bool,
+    homekit_pairings: bool,
+    controller_pairings: bool,
+    controllers_pairings: Vec<bool>,
+}
+
+impl NamedFiles {
+    fn read(value: &toml::Value) -> Self {
+        let has = |section: &str, key: &str| {
+            value
+                .get(section)
+                .and_then(|table| table.get(key))
+                .is_some()
+        };
+        Self {
+            state_db: has("daemon", "state_db"),
+            vault_path: has("vault", "path"),
+            homekit_pairings: has("homekit", "pairing_store_path"),
+            controller_pairings: has("homekit_controller", "pairing_store_path"),
+            controllers_pairings: value
+                .get("homekit_controllers")
+                .and_then(toml::Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .map(|entry| entry.get("pairing_store_path").is_some())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// `true` for a level the hub's log understands: `error`, `warn`, `info`, `debug`, `trace` or
+/// `off`, or a comma-separated list of those and `part=level` entries.
+pub fn is_log_level(value: &str) -> bool {
+    const LEVELS: [&str; 6] = ["error", "warn", "info", "debug", "trace", "off"];
+    let level = |text: &str| LEVELS.contains(&text.trim().to_ascii_lowercase().as_str());
+    value.split(',').all(|part| match part.split_once('=') {
+        Some((target, wanted)) => !target.trim().is_empty() && level(wanted),
+        None => level(part),
+    })
+}
+
+/// The folder a configuration file is in, as an absolute path: relative paths in the file
+/// are read from here.
+pub fn config_folder(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf())
+}
+
+/// Reads a configuration file, refusing a folder, an endless file and text that is not
+/// UTF-8 with a message that names the file and the fix. A leading byte-order mark is
+/// dropped by the parser.
+pub fn read_config_file(path: &Path) -> Result<String, ConfigError> {
+    use std::io::Read as _;
+    let problem = |problem: String, fix: &str| ConfigError::File {
+        path: path.to_path_buf(),
+        problem,
+        fix: fix.to_string(),
+    };
+    let io = |source: std::io::Error| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let metadata = std::fs::metadata(path).map_err(io)?;
+    if metadata.is_dir() {
+        return Err(problem(
+            format!("{} is a folder, not a configuration file", path.display()),
+            "give the path of the totem.toml file inside it, for example --config <folder>/totem.toml",
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(io)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(problem(
+            format!(
+                "{} is larger than {} MB, so it is not a configuration file the hub can read",
+                path.display(),
+                MAX_CONFIG_BYTES / (1024 * 1024)
+            ),
+            "check that the path names your totem.toml",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        problem(
+            format!("{} is not plain UTF-8 text", path.display()),
+            "save the file as UTF-8 text (not UTF-16) in your editor",
+        )
+    })
+}
+
 /// Returns `true` for a well-formed `secret://` vault handle.
 pub fn is_vault_handle(value: &str) -> bool {
     let Some(rest) = value.trim().strip_prefix(SECRET_REFERENCE_PREFIX) else {
@@ -214,6 +331,17 @@ pub enum ConfigError {
         /// Underlying I/O error.
         #[source]
         source: std::io::Error,
+    },
+    /// The configuration file is something the hub cannot read as a configuration: a folder,
+    /// an endless file, or text that is not UTF-8.
+    #[error("{problem}")]
+    File {
+        /// The file named.
+        path: PathBuf,
+        /// What is wrong with it.
+        problem: String,
+        /// What to do.
+        fix: String,
     },
     /// The document is not valid TOML or does not match the schema.
     #[error("invalid TOML configuration: {0}")]
@@ -721,12 +849,12 @@ pub struct DaemonConfig {
 
 impl DaemonConfig {
     /// Loads and validates a configuration file.
+    ///
+    /// Every file the hub writes follows `[daemon] data_dir` unless the file names it, and a
+    /// relative path written in the file is read from the folder the file is in, never from
+    /// the folder the hub was started in.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::from_toml_str(&raw)
+        Self::load_with_env(path, |name| std::env::var(name).ok())
     }
 
     /// Loads and validates a configuration file using a caller-supplied environment lookup.
@@ -734,11 +862,91 @@ impl DaemonConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::from_toml_str_with_env(&raw, lookup)
+        let raw = read_config_file(path)?;
+        let mut config = Self::parse_unvalidated(&raw, lookup)?;
+        config.resolve_relative_paths(&config_folder(path));
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Makes every relative path in the configuration relative to `base`, the folder the
+    /// configuration file is in.
+    pub fn resolve_relative_paths(&mut self, base: &Path) {
+        let fix = |path: &mut PathBuf| {
+            if !path.as_os_str().is_empty() && path.is_relative() {
+                *path = base.join(&*path);
+            }
+        };
+        fix(&mut self.daemon.data_dir);
+        fix(&mut self.daemon.state_db);
+        if let Some(path) = self.daemon.root_token_file.as_mut() {
+            fix(path);
+        }
+        if let Some(path) = self.daemon.ui_dir.as_mut() {
+            fix(path);
+        }
+        if let Some(vault) = self.vault.as_mut() {
+            fix(&mut vault.path);
+        }
+        if let Some(path) = self.recorder.as_mut().and_then(|r| r.db_path.as_mut()) {
+            fix(path);
+        }
+        if let Some(path) = self.hue.as_mut().and_then(|h| h.pinned_ca_pem_path.as_mut()) {
+            fix(path);
+        }
+        if let Some(lutron) = self.lutron.as_mut() {
+            fix(&mut lutron.ca_cert_path);
+            fix(&mut lutron.client_cert_path);
+            fix(&mut lutron.client_key_path);
+        }
+        if let Some(homekit) = self.homekit.as_mut() {
+            fix(&mut homekit.pairing_store_path);
+        }
+        if let Some(controller) = self.homekit_controller.as_mut() {
+            fix(&mut controller.pairing_store_path);
+        }
+        for controller in &mut self.homekit_controllers {
+            fix(&mut controller.pairing_store_path);
+        }
+        if let Some(path) = self.config.as_mut().and_then(|c| c.root.as_mut()) {
+            fix(path);
+        }
+        if let Some(backup) = self.backup.as_mut() {
+            if let Some(path) = backup.archive_dir.as_mut() {
+                fix(path);
+            }
+            for path in &mut backup.restore_roots {
+                fix(path);
+            }
+        }
+    }
+
+    /// Puts every storage file the document does not name inside `[daemon] data_dir`.
+    fn place_unnamed_files(&mut self, named: &NamedFiles) {
+        let data_dir = self.daemon.data_dir.clone();
+        if !named.state_db {
+            self.daemon.state_db = data_dir.join(STATE_DB_FILE);
+        }
+        if let Some(vault) = self.vault.as_mut() {
+            if !named.vault_path {
+                vault.path = data_dir.join(VAULT_FILE);
+            }
+        }
+        if let Some(homekit) = self.homekit.as_mut() {
+            if !named.homekit_pairings {
+                homekit.pairing_store_path = data_dir.join(HOMEKIT_PAIRINGS_FILE);
+            }
+        }
+        if let Some(controller) = self.homekit_controller.as_mut() {
+            if !named.controller_pairings {
+                controller.pairing_store_path = data_dir.join(CONTROLLER_PAIRINGS_FILE);
+            }
+        }
+        for (index, controller) in self.homekit_controllers.iter_mut().enumerate() {
+            if !named.controllers_pairings.get(index).copied().unwrap_or(false) {
+                controller.pairing_store_path = data_dir.join(CONTROLLER_PAIRINGS_FILE);
+            }
+        }
     }
 
     /// The Apple Home pairing file: `[homekit] pairing_store_path` when it was set,
@@ -799,10 +1007,14 @@ impl DaemonConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut value: toml::Value = toml::from_str(raw)?;
         reject_plaintext_secrets(&value)?;
         expand_value(&mut value, &lookup)?;
-        Ok(value.try_into()?)
+        let named = NamedFiles::read(&value);
+        let mut config: Self = value.try_into()?;
+        config.place_unnamed_files(&named);
+        Ok(config)
     }
 
     /// Returns a commented starter document for `data_dir`.
@@ -892,6 +1104,13 @@ max_active_candidates = 32
             ));
         }
         require_non_empty(&self.daemon.log_level, "daemon.log_level")?;
+        if !is_log_level(&self.daemon.log_level) {
+            return Err(ConfigError::Validation(format!(
+                "[daemon] log_level \"{}\" is not a log level, so the hub would leave out its \
+                 normal log lines; use \"error\", \"warn\", \"info\", \"debug\" or \"trace\"",
+                self.daemon.log_level.trim()
+            )));
+        }
         if self.daemon.data_dir.as_os_str().is_empty() {
             return Err(ConfigError::Validation(
                 "daemon.data_dir must not be empty".to_string(),
@@ -1615,6 +1834,7 @@ max_active_candidates = 32
         }
 
         require_vault_for_secret_handles(self)?;
+        require_home_network_cidrs(self)?;
 
         Ok(())
     }
@@ -1809,12 +2029,97 @@ fn require_vault_for_secret_handles(config: &DaemonConfig) -> Result<(), ConfigE
         }
     }
     if declared.is_empty() {
-        return Ok(());
+        // Every other setting, found by walking the enabled sections: the hub refuses any
+        // secret:// value when the vault is off, so check refuses it too.
+        return match first_secret_reference(config) {
+            Some(field) => Err(ConfigError::Validation(format!(
+                "{field} uses a saved secret (secret://...), but the vault is turned off, so \
+                 that integration would not start; set enabled = true under [vault] and save \
+                 the value with `totemd vault seal-secret`"
+            ))),
+            None => Ok(()),
+        };
     }
     Err(ConfigError::Validation(format!(
         "{} requires [vault] to be enabled so the secret:// reference can be resolved",
         declared.join(", ")
     )))
+}
+
+/// Sections that are the hub's own, not integrations: never walked for integration rules.
+const HUB_SECTIONS: &[&str] = &["daemon", "vault", "recorder", "clock", "flows"];
+
+/// Calls `visit(field, value)` for every value inside the enabled integration sections of
+/// `config`, skipping any table with `enabled = false`.
+fn walk_enabled(config: &DaemonConfig, visit: &mut dyn FnMut(&str, &toml::Value) -> bool) -> bool {
+    fn walk(path: &str, value: &toml::Value, visit: &mut dyn FnMut(&str, &toml::Value) -> bool) -> bool {
+        match value {
+            toml::Value::Table(table) => {
+                if is_disabled_table(table) {
+                    return true;
+                }
+                table
+                    .iter()
+                    .all(|(key, item)| walk(&format!("{path}.{key}"), item, visit))
+            }
+            toml::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .all(|(index, item)| walk(&format!("{path}[{index}]"), item, visit)),
+            other => visit(path, other),
+        }
+    }
+    let Ok(toml::Value::Table(root)) = toml::Value::try_from(config) else {
+        return true;
+    };
+    root.iter()
+        .filter(|(section, _)| !HUB_SECTIONS.contains(&section.as_str()))
+        // A section is off unless it says enabled = true (lists of sections are walked entry
+        // by entry by the same rule).
+        .filter(|(_, value)| match value {
+            toml::Value::Table(table) => {
+                matches!(table.get("enabled"), Some(toml::Value::Boolean(true)))
+                    || !table.contains_key("enabled")
+            }
+            _ => true,
+        })
+        .all(|(section, value)| walk(section, value, visit))
+}
+
+/// The first setting in an enabled integration that holds a `secret://` value.
+fn first_secret_reference(config: &DaemonConfig) -> Option<String> {
+    let mut found = None;
+    walk_enabled(config, &mut |field, value| {
+        if value.as_str().is_some_and(|text| text.trim().starts_with(SECRET_REFERENCE_PREFIX)) {
+            found = Some(field.to_string());
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// Every `allowed_cidrs` entry in an enabled integration must be a home network range: the
+/// hub refuses any other when it starts the integration, so the configuration is refused
+/// here, where `totemd check` sees it.
+fn require_home_network_cidrs(config: &DaemonConfig) -> Result<(), ConfigError> {
+    let mut problem = None;
+    walk_enabled(config, &mut |field, value| {
+        let Some(entry) = value.as_str() else { return true };
+        let list = field.rsplit_once('[').map_or(field, |(head, _)| head);
+        if list.ends_with(".allowed_cidrs") && !is_strictly_local_cidr(entry.trim()) {
+            problem = Some(format!(
+                "{list} entry '{}' is not a home network address range, so the hub would refuse \
+                 to start that integration; use your home network there, such as \
+                 192.168.1.0/24, 10.0.0.0/8 or 172.16.0.0/12 (loopback, link-local and fd00::/8 \
+                 are allowed too)",
+                entry.trim()
+            ));
+            return false;
+        }
+        true
+    });
+    problem.map_or(Ok(()), |message| Err(ConfigError::Validation(message)))
 }
 
 /// Fails closed unless `path` is an absolute host path without `..` components.
@@ -10326,7 +10631,8 @@ mod tests {
             "[mqtt]\nenabled = true\nhost = \"127.0.0.1\"\nusername = \"totem\"\npassword = \"secret://adapters/mqtt/mqtt.home.password\"\n",
             "[homekit]\nenabled = true\nsetup_code = \"secret://homekit.bridge.setup_code\"\n",
         ] {
-            let config = DaemonConfig::from_toml_str_with_env(raw, |_| None)
+            let with_vault = format!("[vault]\nenabled = true\n{raw}");
+            let config = DaemonConfig::from_toml_str_with_env(&with_vault, |_| None)
                 .unwrap_or_else(|err| panic!("vault handle must be accepted: {err}\n{raw}"));
             drop(config);
         }
@@ -10623,7 +10929,7 @@ schema = "notification@1"
     #[test]
     fn aladdin_startup_grace_parses_and_overrides_the_25_second_default() {
         let defaults = minimal_toml(
-            "[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\n",
+            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\n",
         );
         let config = DaemonConfig::from_toml_str_with_env(&defaults, |_| None)
             .expect("the default aladdin section is valid");
@@ -10634,7 +10940,7 @@ schema = "notification@1"
         );
 
         let overridden = minimal_toml(
-            "[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nstartup_grace_secs = 40\n",
+            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nstartup_grace_secs = 40\n",
         );
         let config = DaemonConfig::from_toml_str_with_env(&overridden, |_| None)
             .expect("an explicit startup grace is valid");
@@ -10647,7 +10953,7 @@ schema = "notification@1"
     #[test]
     fn accepts_aladdin_genie_mobile_with_both_handles_and_friendly_paths() {
         let raw = minimal_toml(
-            "[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://adapters/aladdin/token\"\napi_key_secret_handle = \"secret://adapters/aladdin/api-key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
+            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://adapters/aladdin/token\"\napi_key_secret_handle = \"secret://adapters/aladdin/api-key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
         );
         let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
             .expect("a complete Genie mobile section is valid");
@@ -11110,7 +11416,8 @@ owned_prefix = "/adapters/ha-bridge"
         for (section, body) in WRITE_ADAPTER_SECTIONS {
             // Control: the same section is accepted under the standard profile.
             let standard = format!(
-                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n{body}"
+                "[daemon]\nbus_id = \"home\"\nsafety_profile = \"standard\"\ndata_dir = \"/var/lib/totem-unit\"\nstate_db = \"/var/lib/totem-unit/state.db\"\n{vault}{body}",
+                vault = if body.contains("[vault]") { "" } else { "[vault]\nenabled = true\n" }
             );
             DaemonConfig::from_toml_str_with_env(&standard, secret_env_lookup)
                 .unwrap_or_else(|err| panic!("[{section}] must be valid under standard: {err}"));
@@ -11916,6 +12223,9 @@ secret_handle = "secret://camera_unit"
     fn notify_section_parses_and_validates() {
         let valid = minimal_toml(
             r#"
+[vault]
+enabled = true
+
 [notify]
 enabled = true
 owned_prefix = "/notify"

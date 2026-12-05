@@ -8,9 +8,13 @@
    totemd check
    ```
 
-   It names the configuration file, the data folder, the web app folder, whether a hub is running,
-   and the integrations that will start. Problems come with the section, the setting and a fix.
-   Exit code 0 means OK, 2 means the configuration needs fixing.
+   It names the configuration file, the data folder, the state and vault files, the web app
+   folder, whether a hub is running, and the integrations that will start. It applies the same
+   rules the hub applies when it starts each integration, so it also lists the ones that will
+   not start: a saved password that is not in the vault where the integration reads it, an
+   address outside your home network, or two integrations this version cannot run together.
+   Problems come with the section, the setting and a fix. Exit code 0 means OK, 2 means the
+   configuration needs fixing.
 
 2. **Read the startup summary.** When the hub starts it prints which integrations run and any
    that have a problem:
@@ -131,8 +135,9 @@ Common reasons:
   you gave is wrong. Give the device a fixed address in your router.
 - **Could not connect: the device did not answer in time.** Wrong address, or a firewall between
   the hub and the device.
-- **A saved sign-in it needs is missing from the vault.** Save it with `totemd vault seal-secret`,
-  using the name after `secret://` and the integration's `/adapters/<name>`, then restart.
+- **A saved sign-in it needs is missing from the vault.** Run `totemd check`: it names the value
+  and gives the `totemd vault seal-secret` command that saves it where the hub reads it (for a
+  device's key, `/adapters/<the device's name>`). Then restart.
 - **The device refused the saved sign-in.** The key or password is wrong or was reset. Save it
   again.
 - **Its address is not on your home network, so the hub will not send its saved key there.**
@@ -154,8 +159,20 @@ line of `totemd check` says which folder the hub uses.
 That access token is not valid. Check it, or sign in again.
 ```
 
-Run `totemd token` on the hub's computer and sign in again with the new link. This happens when
-the token file was deleted or you restored a different data folder.
+Run `totemd token` on the hub's computer and sign in again with the new link. This happens after
+the hub made a new access token (the file was deleted and the hub restarted) or you restored a
+different data folder.
+
+If the `access-token` file was deleted or replaced while the hub is running, the running hub
+still uses the token it started with, so `totemd token` does not make a new one; it says:
+
+```text
+The hub's access token file ~/.local/share/totem/access-token is missing, but the running hub still uses the token it started with, so a new file would not let anyone in. Restart the hub: ...
+```
+
+Restart the hub. It then makes a new access token, and every app, phone and browser signs in
+again with the link from `totemd token`. To keep the old sign-ins instead, put the
+`access-token` file back from a backup before you restart.
 
 ### The app cannot reach the hub from my phone
 
