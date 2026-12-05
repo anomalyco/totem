@@ -148,6 +148,22 @@ pub enum BackupError {
     /// for. Nothing was written.
     #[error("'{}' already exists", .0.display())]
     OutputExists(PathBuf),
+    /// A backup was to be restored into a folder, but this is a file.
+    #[error("'{}' is not a folder", .0.display())]
+    NotAFolder(PathBuf),
+    /// A file was to be written where there is a folder.
+    #[error("'{}' is a folder", .0.display())]
+    IsAFolder(PathBuf),
+    /// The restored home could not be put in place, and the old one could not be moved back
+    /// either: it is kept, whole, at `old`.
+    #[error("the old home could not be put back; it is kept whole at '{}': {source}", .old.display())]
+    SwapUndone {
+        /// Where the old home is kept.
+        old: PathBuf,
+        /// Why it could not be moved back.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Argon2id cost parameters recorded in the archive header.
@@ -590,8 +606,12 @@ fn create_backup_at(
 ) -> Result<BackupManifest, BackupError> {
     // Checked first so nothing is read or derived for a backup that would be refused; checked
     // again, without a gap, when the finished archive is put in place.
-    if !replace && std::fs::symlink_metadata(output_path).is_ok() {
-        return Err(BackupError::OutputExists(output_path.to_path_buf()));
+    match std::fs::metadata(output_path) {
+        Ok(meta) if meta.is_dir() => return Err(BackupError::IsAFolder(output_path.to_path_buf())),
+        _ if !replace && std::fs::symlink_metadata(output_path).is_ok() => {
+            return Err(BackupError::OutputExists(output_path.to_path_buf()))
+        }
+        _ => {}
     }
     check_passphrase(passphrase)?;
     req.kdf_params.validate()?;
@@ -965,13 +985,23 @@ pub fn restore_encrypted_backup(
     passphrase: &[u8],
     targets: &BackupRestoreTargets,
 ) -> Result<BackupRestoreReport, BackupError> {
+    let opened = open_archive(archive_path, passphrase)?;
+    write_restored(opened, targets).map(|(report, _)| report)
+}
+
+/// Writes an opened archive's files to `targets`, returning the report and each written file
+/// with the SHA-256 of what was written to it.
+fn write_restored(
+    opened: OpenedArchive,
+    targets: &BackupRestoreTargets,
+) -> Result<(BackupRestoreReport, Vec<(PathBuf, String)>), BackupError> {
     let OpenedArchive {
         bundle,
         state_db_bytes,
         vault_bytes,
         homekit_bytes,
         extra_key_files,
-    } = open_archive(archive_path, passphrase)?;
+    } = opened;
 
     // Preflight: resolve and validate EVERY target path (existence + non-symlink)
     // BEFORE modifying a single file on disk so restore fails cleanly without partial writes.
@@ -1068,49 +1098,279 @@ pub fn restore_encrypted_backup(
     };
 
     let mut restored_files = Vec::new();
+    let mut written = Vec::new();
+    let mut put = |path: &Path, bytes: &[u8]| -> Result<(), BackupError> {
+        write_atomic_private(path, bytes)?;
+        restored_files.push(path.to_path_buf());
+        written.push((path.to_path_buf(), sha256_hex(bytes)));
+        Ok(())
+    };
 
     if let (Some(text), Some(path)) = (&bundle.config_toml, config_target) {
-        write_atomic_private(path, text.as_bytes())?;
-        restored_files.push(path.clone());
+        put(path, text.as_bytes())?;
     }
 
     if let (Some(text), Some(path)) = (&bundle.rooms_toml, rooms_target) {
-        write_atomic_private(path, text.as_bytes())?;
-        restored_files.push(path.clone());
+        put(path, text.as_bytes())?;
     }
 
     if let (Some(bytes), Some(path)) = (&state_db_bytes, state_db_target) {
         // Remove stale WAL/SHM/journal sidecars BEFORE swapping in the restored DB.
         remove_sqlite_sidecars(path)?;
-        write_atomic_private(path, bytes.as_slice())?;
+        put(path, bytes.as_slice())?;
         remove_sqlite_sidecars(path)?;
-        restored_files.push(path.clone());
     }
 
     if let (Some(bytes), Some(path)) = (&vault_bytes, vault_target) {
-        write_atomic_private(path, bytes.as_slice())?;
-        restored_files.push(path.clone());
+        put(path, bytes.as_slice())?;
     }
 
     if let (Some(bytes), Some(path)) = (&homekit_bytes, homekit_target) {
-        write_atomic_private(path, bytes.as_slice())?;
-        restored_files.push(path.clone());
+        put(path, bytes.as_slice())?;
     }
 
     if let Some(dir) = extra_keys_dir {
         prepare_directory(dir)?;
         for (name, bytes) in &extra_key_files {
-            let path = dir.join(name);
-            write_atomic_private(&path, bytes.as_slice())?;
-            restored_files.push(path);
+            put(&dir.join(name), bytes.as_slice())?;
         }
     }
 
-    Ok(BackupRestoreReport {
-        manifest: bundle.manifest,
-        restored_files,
-        restored_flows: bundle.active_flows,
-    })
+    Ok((
+        BackupRestoreReport {
+            manifest: bundle.manifest,
+            restored_files,
+            restored_flows: bundle.active_flows,
+        },
+        written,
+    ))
+}
+
+/// Restores an encrypted backup into the folder `target_dir` as one change.
+///
+/// The archive is opened and checked first, so a wrong passphrase or a damaged file changes
+/// nothing, not even creating the folder. The restored home is then built in a new folder beside
+/// the target: a copy of what the target holds (so files of the person's that the backup does
+/// not hold are kept), with the backup's files written over it. Every written file is read back
+/// and compared with the backup. Only then is the old folder moved aside and the new one put in
+/// its place; the old folder is removed once that is done, and put back if the swap fails. A
+/// restore therefore either completes or leaves the target exactly as it was.
+///
+/// `config_out` is where the configuration goes (default `<target_dir>/totem.toml`); outside
+/// the target folder it is written beside its final place first and moved there with the swap.
+pub fn restore_encrypted_backup_into_folder(
+    archive_path: &Path,
+    passphrase: &[u8],
+    target_dir: &Path,
+    config_out: Option<&Path>,
+) -> Result<BackupRestoreReport, BackupError> {
+    let opened = open_archive(archive_path, passphrase)?;
+
+    let existing = match std::fs::symlink_metadata(target_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(BackupError::InvalidArchive(format!(
+                "refusing to restore into symlinked directory '{}'",
+                target_dir.display()
+            )))
+        }
+        Ok(meta) if !meta.is_dir() => return Err(BackupError::NotAFolder(target_dir.to_path_buf())),
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io_error(target_dir, e)),
+    };
+    let name = target_dir
+        .file_name()
+        .ok_or_else(|| BackupError::NotAFolder(target_dir.to_path_buf()))?
+        .to_string_lossy()
+        .into_owned();
+    let parent = match target_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent).map_err(|e| io_error(&parent, e))?;
+    let suffix = unique_suffix();
+    let staging = SetAside::new(parent.join(format!(".{name}.restoring.{suffix}")));
+    let before = parent.join(format!(".{name}.before-restore.{suffix}"));
+    create_private_dir(staging.path())?;
+    if existing {
+        copy_folder(target_dir, staging.path())?;
+    }
+
+    let staged = |path: &Path| staging.path().join(path.strip_prefix(target_dir).unwrap_or(path));
+    let outside_config = config_out.filter(|path| !path.starts_with(target_dir));
+    let config_temp = outside_config.map(|path| {
+        let file = path.file_name().map_or_else(|| "totem.toml".into(), |n| n.to_string_lossy().into_owned());
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        SetAside::new(dir.join(format!(".{file}.restoring.{suffix}")))
+    });
+    let targets = BackupRestoreTargets {
+        config_path: Some(match (config_out, &config_temp) {
+            (_, Some(temp)) => temp.path().to_path_buf(),
+            (Some(path), None) => staged(path),
+            (None, None) => staging.path().join("totem.toml"),
+        }),
+        rooms_path: Some(staging.path().join("rooms.toml")),
+        state_db_path: Some(staging.path().join("state.db")),
+        vault_path: Some(staging.path().join("vault.bin")),
+        homekit_pairing_path: Some(staging.path().join("homekit-pairings.json")),
+        extra_keys_dir: Some(staging.path().join("keys")),
+    };
+    if let Some(temp) = &config_temp {
+        ensure_safe_target(outside_config.unwrap_or(temp.path()))?;
+    }
+    let (mut report, written) = write_restored(opened, &targets)?;
+
+    // Every file reads back as the backup holds it before anything is swapped.
+    for (path, expected) in &written {
+        let bytes = std::fs::read(path).map_err(|e| io_error(path, e))?;
+        if &sha256_hex(&bytes) != expected {
+            return Err(BackupError::ChecksumMismatch(path.display().to_string()));
+        }
+    }
+
+    // The swap: the old folder aside, the new one in its place, the old one back if that fails.
+    if existing {
+        std::fs::rename(target_dir, &before).map_err(|e| io_error(target_dir, e))?;
+    }
+    if let Err(e) = std::fs::rename(staging.path(), target_dir) {
+        if existing {
+            std::fs::rename(&before, target_dir).map_err(|undo| BackupError::SwapUndone {
+                old: before.clone(),
+                source: undo,
+            })?;
+        }
+        return Err(io_error(target_dir, e));
+    }
+    let staging_path = staging.keep();
+    let config_temp_path = config_temp.as_ref().map(|temp| temp.path().to_path_buf());
+    if let (Some(temp), Some(config)) = (config_temp, outside_config) {
+        if let Err(e) = std::fs::rename(temp.path(), config) {
+            // Put the old folder back, so nothing of the restore is left half done.
+            let _ = std::fs::rename(target_dir, &staging_path);
+            let _ = std::fs::remove_dir_all(&staging_path);
+            if existing {
+                std::fs::rename(&before, target_dir).map_err(|undo| BackupError::SwapUndone {
+                    old: before.clone(),
+                    source: undo,
+                })?;
+            }
+            return Err(io_error(config, e));
+        }
+        temp.keep();
+    }
+    if existing {
+        remove_old_folder(&before);
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(&parent) {
+            let _ = dir.sync_all();
+        }
+    }
+
+    for path in &mut report.restored_files {
+        if let Ok(inside) = path.strip_prefix(&staging_path) {
+            *path = target_dir.join(inside);
+        } else if let (Some(temp), Some(config)) = (&config_temp_path, outside_config) {
+            if path == temp {
+                *path = config.to_path_buf();
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// A file or folder a restore made beside its target: removed when dropped unless kept.
+struct SetAside {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl SetAside {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// It has become part of the result: never remove it.
+    fn keep(mut self) -> PathBuf {
+        self.keep = true;
+        std::mem::take(&mut self.path)
+    }
+}
+
+impl Drop for SetAside {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.is_dir() => {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Removes the old home a restore replaced, including folders its owner had made read-only.
+fn remove_old_folder(dir: &Path) {
+    #[cfg(unix)]
+    fn open_up(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    open_up(&entry.path());
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    open_up(dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Creates `dir` readable and writable by its owner only.
+fn create_private_dir(dir: &Path) -> Result<(), BackupError> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|e| io_error(dir, e))
+}
+
+/// Copies everything in `from` into the empty folder `to`: folders (made private), files with
+/// their permissions, and links as links.
+fn copy_folder(from: &Path, to: &Path) -> Result<(), BackupError> {
+    for entry in std::fs::read_dir(from).map_err(|e| io_error(from, e))? {
+        let entry = entry.map_err(|e| io_error(from, e))?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().map_err(|e| io_error(&source, e))?;
+        if kind.is_symlink() {
+            #[cfg(unix)]
+            {
+                let link = std::fs::read_link(&source).map_err(|e| io_error(&source, e))?;
+                std::os::unix::fs::symlink(link, &target).map_err(|e| io_error(&target, e))?;
+            }
+        } else if kind.is_dir() {
+            create_private_dir(&target)?;
+            copy_folder(&source, &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(&source, &target).map_err(|e| io_error(&source, e))?;
+        }
+    }
+    Ok(())
 }
 
 fn check_passphrase(passphrase: &[u8]) -> Result<(), BackupError> {
@@ -1399,6 +1659,9 @@ fn ensure_safe_target(path: &Path) -> Result<(), BackupError> {
                     path.display()
                 )));
             }
+            if metadata.is_dir() {
+                return Err(BackupError::IsAFolder(path.to_path_buf()));
+            }
             if !metadata.is_file() {
                 return Err(BackupError::InvalidArchive(format!(
                     "restore target '{}' is not a regular file",
@@ -1538,9 +1801,12 @@ fn write_temp(temp_path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(temp_path)
-        .map_err(|e| io_error(temp_path, e))?;
+    // The temporary name is the hub's own: a folder it may not write in is named instead.
+    let folder = match temp_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut file = options.open(temp_path).map_err(|e| io_error(folder, e))?;
     file.write_all(bytes).map_err(|e| io_error(temp_path, e))?;
     file.sync_all().map_err(|e| io_error(temp_path, e))
 }

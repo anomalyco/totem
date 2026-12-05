@@ -19,9 +19,8 @@ use totem_adapter_state::{PrincipalRole, StateStorage, StateStore};
 use totem_core::PrincipalId;
 use totem_daemon::access::{self, TokenSource};
 use totem_daemon::backup::{
-    create_encrypted_backup, restore_encrypted_backup, verify_encrypted_backup,
+    create_encrypted_backup, restore_encrypted_backup_into_folder, verify_encrypted_backup,
     BackupCreateRequest, BackupError, BackupKdfParams, BackupManifest, BackupRestoreReport,
-    BackupRestoreTargets,
 };
 use totem_daemon::banner::{self, BannerInput, FirstRun};
 use totem_daemon::config::DaemonConfig;
@@ -1006,6 +1005,22 @@ fn backup_failed(err: BackupError) -> CliError {
              --replace to replace it (the new backup is complete before the old one is removed)",
             path.display()
         ),
+        BackupError::IsAFolder(path) => format!(
+            "{} is a folder, so no file was written there. Fix: give the file's name too, for \
+             example --output {}",
+            path.display(),
+            path.join("home.totembak").display()
+        ),
+        BackupError::NotAFolder(path) => format!(
+            "{} is a file, not a folder. Fix: choose a folder with --target-dir",
+            path.display()
+        ),
+        BackupError::SwapUndone { old, source } => format!(
+            "the restored home could not be put in place, and the old one could not be moved \
+             back ({}). The old home is kept whole at {}: move it back by hand",
+            access::plain_io(&source),
+            old.display()
+        ),
         BackupError::PassphraseTooShort => {
             "the backup passphrase must be at least 12 characters".to_string()
         }
@@ -1151,22 +1166,23 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
         }
     }
     let passphrase = read_passphrase(&args.passphrase).await?;
-    std::fs::create_dir_all(&args.target_dir)?;
-    let targets = BackupRestoreTargets {
-        config_path: Some(
-            args.config_out
-                .clone()
-                .unwrap_or_else(|| args.target_dir.join("totem.toml")),
-        ),
-        rooms_path: Some(args.target_dir.join("rooms.toml")),
-        state_db_path: Some(args.target_dir.join("state.db")),
-        vault_path: Some(args.target_dir.join("vault.bin")),
-        homekit_pairing_path: Some(args.target_dir.join("homekit-pairings.json")),
-        extra_keys_dir: Some(args.target_dir.join("keys")),
-    };
-
-    let report = restore_encrypted_backup(&args.archive, passphrase.as_bytes(), &targets)
-        .map_err(backup_failed)?;
+    // The restore is built beside the target and swapped in whole: a failure changes nothing.
+    let report = restore_encrypted_backup_into_folder(
+        &args.archive,
+        passphrase.as_bytes(),
+        &args.target_dir,
+        args.config_out.as_deref(),
+    )
+    .map_err(|err| {
+        let undone = matches!(err, BackupError::SwapUndone { .. });
+        match backup_failed(err) {
+            CliError::Runtime(words) if !undone => CliError::Runtime(format!(
+                "{words}. Nothing was changed in {}",
+                args.target_dir.display()
+            )),
+            other => other,
+        }
+    })?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&restore_json(&report))?);
     } else {

@@ -85,6 +85,12 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    The folder must be empty or not exist yet. If it already has files, `restore` lists them
    and stops without changing anything; add `--replace` to write the backup's files over them.
 
+   A restore either completes or changes nothing. It opens and checks the backup first, then
+   builds the restored folder beside the target (with a copy of any files of yours already
+   there), reads every file back, and only then swaps it in. If anything fails on the way, the
+   target is left exactly as it was, and a target that did not exist is not created. A new
+   folder is readable by you only.
+
 3. Move your current data folder aside and put the restored files in a fresh one. With the
    default locations:
 
