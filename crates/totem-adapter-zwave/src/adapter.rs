@@ -38,6 +38,18 @@
 //! - Hardware identity is never guessed: a partial snapshot without identity fields is not
 //!   a hardware swap, and a removal is not a silent identity transfer.
 //! - No protocol payload can panic the Adapter, and no per-value state is retained.
+//!
+//! # The last word is the node's
+//!
+//! The connection loop publishes the values the server reports while request handlers answer
+//! `node.set_value` commands, in separate tasks. Both publish through one [`LastWord`], so every
+//! publish about a Thing happens in one order. A handler never publishes what it asked for over
+//! what the node reported: after a switch, dimmer or thermostat write it waits, up to
+//! [`ZwaveConfig::confirm_window`], for the node's own `value updated` and answers the request
+//! with it, failing the request when the node reports something other than what was asked.
+//! Only when the node says nothing in that window is the requested value published, and only
+//! if no newer command went out and the node has not spoken since; a later report that
+//! contradicts it replaces it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -49,13 +61,15 @@ use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use totem_adapter_sdk::http::EgressPolicy;
+use totem_adapter_sdk::last_word::{agrees, describe};
 use totem_adapter_sdk::schemas::{
     self, BrightnessState, HumidityReading, OccupancyState, SwitchState, TemperatureReading,
     ThermostatState,
 };
 use totem_adapter_sdk::totem_core::SchemaName;
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, SdkError, SdkResult, ThingHandle,
+    AdapterApp, AdapterRuntime, Answer, HandlerResponse, Heard, LastWord, RequestContext, SdkError,
+    SdkResult, ThingHandle,
 };
 
 use crate::protocol::{
@@ -79,6 +93,8 @@ use crate::transport::{
 pub const MAX_PENDING_REQUESTS: usize = 256;
 /// Default per-command timeout waiting for a correlated `result` frame.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default time a handler waits for the node's own report after a write.
+pub const DEFAULT_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
 /// Default delay before the first reconnect attempt.
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 /// Default maximum reconnect delay.
@@ -127,6 +143,9 @@ pub struct ZwaveConfig {
     pub max_values_per_node: usize,
     /// Maximum number of Things this Adapter may mount.
     pub max_things: usize,
+    /// How long a handler waits for the node's own report after a write before it publishes
+    /// the requested value instead.
+    pub confirm_window: Duration,
 }
 
 impl Default for ZwaveConfig {
@@ -151,6 +170,7 @@ impl Default for ZwaveConfig {
             max_endpoints_per_node: DEFAULT_MAX_ENDPOINTS_PER_NODE,
             max_values_per_node: DEFAULT_MAX_VALUES_PER_NODE,
             max_things: DEFAULT_MAX_THINGS,
+            confirm_window: DEFAULT_CONFIRM_WINDOW,
         }
     }
 }
@@ -256,6 +276,12 @@ impl ZwaveConfig {
         self
     }
 
+    /// Overrides how long a handler waits for the node's own report after a write.
+    pub fn with_confirm_window(mut self, window: Duration) -> Self {
+        self.confirm_window = window;
+        self
+    }
+
     /// Overrides the maximum number of Things this Adapter may mount (minimum 1).
     pub fn with_max_things(mut self, max_things: usize) -> Self {
         self.max_things = max_things.max(1);
@@ -353,41 +379,43 @@ where
             async move {
                 let mounted = lookup_mounted(&topology, req.path().as_str(), &schemas::switch())?;
                 let client = active_client(&slot)?;
-                match mounted.switch_command_class {
+                let mut expected = vec![Expected::exactly(schemas::switch(), &desired)?];
+                let (value_id, raw) = match mounted.switch_command_class {
                     Some(CC_MULTILEVEL_SWITCH) => {
                         // Dimmers answer `switch@1` through the Multilevel Switch Command Class.
                         let raw_level: u8 = if desired.on { 99 } else { 0 };
-                        let value_id = ZwaveValueId::new(
-                            CC_MULTILEVEL_SWITCH,
-                            mounted.endpoint,
-                            "targetValue",
-                        );
-                        client
-                            .set_value(
-                                mounted.node_id,
-                                value_id,
-                                json!(raw_level),
-                                cfg.request_timeout,
-                            )
-                            .await?;
-                        let _ = req.emit_typed_fact_caused_by(&BrightnessState {
-                            level: f64::from(raw_level) / 99.0,
-                        });
+                        expected.push(Expected::exactly(
+                            schemas::brightness(),
+                            &BrightnessState {
+                                level: f64::from(raw_level) / 99.0,
+                            },
+                        )?);
+                        (
+                            ZwaveValueId::new(CC_MULTILEVEL_SWITCH, mounted.endpoint, "targetValue"),
+                            json!(raw_level),
+                        )
                     }
-                    _ => {
-                        let value_id =
-                            ZwaveValueId::new(CC_BINARY_SWITCH, mounted.endpoint, "targetValue");
-                        client
-                            .set_value(
-                                mounted.node_id,
-                                value_id,
-                                Value::Bool(desired.on),
-                                cfg.request_timeout,
-                            )
-                            .await?;
-                    }
-                }
-                let _ = req.emit_typed_fact_caused_by(&desired);
+                    _ => (
+                        ZwaveValueId::new(CC_BINARY_SWITCH, mounted.endpoint, "targetValue"),
+                        Value::Bool(desired.on),
+                    ),
+                };
+                let write = async {
+                    client
+                        .set_value(mounted.node_id, value_id, raw, cfg.request_timeout)
+                        .await
+                        .map(|_| ())
+                };
+                command_node(
+                    &req,
+                    &topology,
+                    &mounted.handle,
+                    cfg.confirm_window,
+                    write,
+                    expected,
+                    || {},
+                )
+                .await?;
                 HandlerResponse::typed(&desired)
             }
         })?
@@ -411,21 +439,33 @@ where
                 let raw_level = ((desired.level * 99.0).round() as u8).min(99);
                 let value_id =
                     ZwaveValueId::new(CC_MULTILEVEL_SWITCH, mounted.endpoint, "targetValue");
-                client
-                    .set_value(
-                        mounted.node_id,
-                        value_id,
-                        json!(raw_level),
-                        cfg.request_timeout,
-                    )
-                    .await?;
                 let confirmed = BrightnessState {
                     level: f64::from(raw_level) / 99.0,
                 };
-                let _ = req.emit_typed_fact_caused_by(&confirmed);
-                let _ = req.emit_typed_fact_caused_by(&SwitchState {
-                    on: raw_level > 0,
-                });
+                let write = async {
+                    client
+                        .set_value(
+                            mounted.node_id,
+                            value_id,
+                            json!(raw_level),
+                            cfg.request_timeout,
+                        )
+                        .await
+                        .map(|_| ())
+                };
+                command_node(
+                    &req,
+                    &topology,
+                    &mounted.handle,
+                    cfg.confirm_window,
+                    write,
+                    vec![
+                        Expected::exactly(schemas::brightness(), &confirmed)?,
+                        Expected::exactly(schemas::switch(), &SwitchState { on: raw_level > 0 })?,
+                    ],
+                    || {},
+                )
+                .await?;
                 HandlerResponse::typed(&confirmed)
             }
         })?
@@ -476,6 +516,21 @@ where
                     lookup_mounted(&topology, req.path().as_str(), &schemas::thermostat())?;
                 let client = active_client(&slot)?;
 
+                let mut confirmed = mounted.climate.clone();
+                if let Some(canonical) = canonical_mode {
+                    confirmed.mode = Some(canonical.to_string());
+                }
+                if let Some(target_celsius) = setpoint_celsius {
+                    confirmed.target_celsius = Some(target_celsius);
+                }
+                // What the node should report: only what was asked for.
+                let wanted = ThermostatState {
+                    mode: canonical_mode.map(str::to_string),
+                    target_celsius: setpoint_celsius,
+                    current_celsius: None,
+                    hvac_action: None,
+                };
+                let writes = async {
                 if let Some(canonical) = canonical_mode {
                     let value_id =
                         ZwaveValueId::new(CC_THERMOSTAT_MODE, mounted.endpoint, "mode");
@@ -510,25 +565,33 @@ where
                         )
                         .await?;
                 }
+                Ok(())
+                };
 
-                let mut confirmed = mounted.climate.clone();
-                if let Some(canonical) = canonical_mode {
-                    confirmed.mode = Some(canonical.to_string());
-                }
-                if let Some(target_celsius) = setpoint_celsius {
-                    confirmed.target_celsius = Some(target_celsius);
-                }
-                {
-                    let mut guard = topology.write();
-                    if let Some(existing) = guard
-                        .things
-                        .get_mut(&(mounted.node_id, mounted.endpoint))
-                    {
-                        existing.climate = confirmed.clone();
-                    }
-                }
-                // A thermostat is a Standard schema: the optimistic Fact is acceptable here.
-                let _ = req.emit_typed_fact_caused_by(&confirmed);
+                // A thermostat is a Standard schema: when the node says nothing, the optimistic
+                // Fact is acceptable here, and the cached climate follows it.
+                command_node(
+                    &req,
+                    &topology,
+                    &mounted.handle,
+                    cfg.confirm_window,
+                    writes,
+                    vec![Expected {
+                        schema: schemas::thermostat(),
+                        publish: serde_json::to_value(&confirmed)?,
+                        wanted: serde_json::to_value(&wanted)?,
+                    }],
+                    || {
+                        let mut guard = topology.write();
+                        if let Some(existing) = guard
+                            .things
+                            .get_mut(&(mounted.node_id, mounted.endpoint))
+                        {
+                            existing.climate = confirmed.clone();
+                        }
+                    },
+                )
+                .await?;
                 HandlerResponse::typed(&confirmed)
             }
         })?
@@ -612,6 +675,8 @@ type ClientSlot = Arc<Mutex<Option<ZwaveClient>>>;
 struct Topology {
     things: HashMap<ThingKey, MountedThing>,
     path_index: HashMap<String, ThingKey>,
+    /// The ordered path every publish about every Thing goes through.
+    words: Arc<LastWord>,
 }
 
 impl Topology {
@@ -1481,7 +1546,7 @@ fn handle_server_event(rt: &AdapterRuntime, topology: &RwLock<Topology>, event: 
             append_notification_facts(mounted, &args, &mut facts);
             (mounted.handle.clone(), facts)
         };
-        emit_facts(&handle, facts);
+        emit_facts(topology, &handle, facts);
         return;
     }
 
@@ -1508,7 +1573,7 @@ fn handle_server_event(rt: &AdapterRuntime, topology: &RwLock<Topology>, event: 
         }
         (mounted.handle.clone(), facts)
     };
-    emit_facts(&handle, facts);
+    emit_facts(topology, &handle, facts);
 }
 
 /// Mounts or refreshes every Thing described by a `start_listening` snapshot.
@@ -1674,7 +1739,7 @@ fn apply_node(
             guard.path_index.insert(path, key);
             guard.things.insert(key, mounted);
         }
-        emit_facts(&handle, dedupe_facts(facts));
+        emit_facts(topology, &handle, dedupe_facts(facts));
     }
 }
 
@@ -1693,16 +1758,123 @@ fn dedupe_facts(facts: Vec<(SchemaName, Value)>) -> Vec<(SchemaName, Value)> {
 
 /// Emits Facts, tolerating Grant denials (for example a `SafetyClass::Critical` lock whose
 /// `Emit` grant must be pinned to the Thing before any state is published).
-fn emit_facts(handle: &ThingHandle, facts: Vec<(SchemaName, Value)>) {
+/// Publishes what the node reported, through the ordered path.
+fn emit_facts(topology: &RwLock<Topology>, handle: &ThingHandle, facts: Vec<(SchemaName, Value)>) {
+    let words = Arc::clone(&topology.read().words);
+    let path = handle.path().as_str().to_string();
     for (schema, payload) in facts {
-        if let Err(err) = handle.emit(schema.clone(), payload) {
+        let (result, heard) = words.device_said(&path, schema.as_str(), &payload, || {
+            handle.emit(schema.clone(), payload.clone())
+        });
+        if let Err(err) = result {
             tracing::debug!(
                 schema = %schema,
                 error = %err,
                 "z-wave Fact was not emitted (a Grant may require explicit approval)"
             );
         }
+        if let Heard::Corrected { requested } = heard {
+            tracing::warn!(
+                path = %path,
+                schema = %schema,
+                requested = %requested,
+                reported = %payload,
+                "the node did not do what was asked; publishing what it reports"
+            );
+        }
     }
+}
+
+/// What a write expects a node to report for one schema.
+struct Expected {
+    schema: SchemaName,
+    /// Published when the node says nothing.
+    publish: Value,
+    /// What the node's report must agree with.
+    wanted: Value,
+}
+
+impl Expected {
+    /// A state the node should report exactly as it is published.
+    fn exactly<T: serde::Serialize>(schema: SchemaName, value: &T) -> SdkResult<Self> {
+        let value = serde_json::to_value(value)?;
+        Ok(Self {
+            schema,
+            publish: value.clone(),
+            wanted: value,
+        })
+    }
+}
+
+/// Writes one or more values to a node and answers with what the node did, publishing through
+/// the ordered path; see the module documentation.
+///
+/// `writes` performs the `node.set_value` frames. `expected` is what the node should then
+/// report, primary first; `publish_optimistic` runs once the requested values were published
+/// because the node said nothing.
+async fn command_node<F>(
+    req: &RequestContext,
+    topology: &RwLock<Topology>,
+    handle: &ThingHandle,
+    window: Duration,
+    writes: F,
+    expected: Vec<Expected>,
+    publish_optimistic: impl FnOnce(),
+) -> SdkResult<()>
+where
+    F: std::future::Future<Output = SdkResult<()>>,
+{
+    let words = Arc::clone(&topology.read().words);
+    let path = handle.path().as_str().to_string();
+    // Already in the asked-for state: the node reports nothing for a write that changes
+    // nothing, so there is no word to wait for.
+    let unchanged = expected.iter().all(|expected| {
+        words
+            .last_said(&path, expected.schema.as_str())
+            .is_some_and(|said| agrees(&said, &expected.wanted))
+    });
+    let command = words.command_started(&path);
+    writes.await?;
+
+    if !unchanged {
+        if let Some(Expected { schema, wanted, .. }) = expected.first() {
+            match words
+                .device_word_after(&path, schema.as_str(), command, window, |said| {
+                    agrees(said, wanted)
+                })
+                .await
+            {
+                Answer::Said(said) if agrees(&said, wanted) => return Ok(()),
+                Answer::Said(said) => {
+                    return Err(SdkError::handler(
+                        "device_refused",
+                        format!(
+                            "The device did not do that. It reports {}.",
+                            describe(&said)
+                        ),
+                    ))
+                }
+                // A newer command to this Thing went out and the node has answered it.
+                Answer::Superseded => return Ok(()),
+                Answer::Silent => {}
+            }
+        }
+    }
+
+    let mut published = false;
+    for Expected {
+        schema, publish, ..
+    } in expected
+    {
+        let sent = words.confirm_optimistic(&path, schema.as_str(), command, &publish, || {
+            let _ = req.emit_fact_caused_by(schema.clone(), publish.clone());
+        });
+        published |= sent.is_some();
+    }
+    if published {
+        publish_optimistic();
+    }
+    Ok(())
 }
 
 fn push_fact_typed<T: serde::Serialize>(

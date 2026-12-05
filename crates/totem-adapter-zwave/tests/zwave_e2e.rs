@@ -222,6 +222,7 @@ fn config_for(mock: &MockZwaveServer) -> ZwaveConfig {
         .with_backoff(Duration::from_millis(20), Duration::from_millis(120))
         .with_request_timeout(Duration::from_secs(2))
         .with_connect_timeout(Duration::from_secs(2))
+        .with_confirm_window(Duration::from_millis(300))
 }
 
 // ---------------------------------------------------------------------------
@@ -1940,4 +1941,127 @@ async fn target_value_never_masquerades_as_switch_state() {
 
     mock.shutdown();
     harness.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// The last word is the node's newest.
+// ---------------------------------------------------------------------------
+
+/// Every switch state still queued for `path`, oldest first.
+async fn queued_switch_states(harness: &TestHarness, path: &str) -> Vec<Value> {
+    let mut states = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(path, schemas::switch(), Duration::ZERO)
+        .await
+    {
+        states.push(fact.payload["on"].clone());
+    }
+    states
+}
+
+/// A node accepts the write but reports it stayed off (a local override, a refused value). The
+/// person who asked is told the device did not do it, and the asked-for state is never
+/// published over what the node reports.
+#[tokio::test]
+async fn a_command_the_device_refuses_is_corrected_and_the_request_says_so() {
+    let mock = MockZwaveServer::start().await;
+    mock.set_nodes(vec![binary_switch_node(2, false)]);
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).expect("build the adapter");
+    harness.mount_app(app).await.expect("mount the adapter");
+    wait_for_sync(&mock, 1).await;
+    wait_for_thing(&harness, "/zwave/node/2").await;
+    harness.drain_events();
+
+    let request = harness.request("/zwave/node/2", schemas::switch(), json!({ "on": true }));
+    let refuse = async {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while mock.recorded_set_values().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the write never arrived"
+            );
+            tokio::task::yield_now().await;
+        }
+        mock.push_value_updated(
+            2,
+            &ZwaveValueId::new(CC_BINARY_SWITCH, 0, "currentValue"),
+            json!(false),
+        );
+    };
+    let (response, ()) = tokio::join!(request, refuse);
+    let response = response.expect("the request is answered");
+    assert_eq!(
+        response.schema.as_str(),
+        "adapter.error@1",
+        "the node stayed off, yet the request was answered {}",
+        response.payload
+    );
+
+    let states = queued_switch_states(&harness, "/zwave/node/2").await;
+    assert_eq!(
+        states,
+        vec![json!(false)],
+        "only the node's own word may be published, yet the switch was published as {states:?}"
+    );
+}
+
+/// Two switch writes race to a node that reports the state it reached after each. Whatever
+/// order the confirmations are handled in, the switch ends up published as the node's last
+/// word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let mock = MockZwaveServer::start().await;
+    mock.set_nodes(vec![binary_switch_node(2, false)]);
+    mock.set_echo_current_value(true);
+    let harness = TestHarness::new();
+    let app = build_zwave_adapter(config_for(&mock)).expect("build the adapter");
+    harness.mount_app(app).await.expect("mount the adapter");
+    wait_for_sync(&mock, 1).await;
+    wait_for_thing(&harness, "/zwave/node/2").await;
+
+    for round in 0..200 {
+        harness.drain_events();
+        let before = mock.recorded_set_values().len();
+        let (first, second) = tokio::join!(
+            harness.request(
+                "/zwave/node/2",
+                schemas::switch(),
+                json!({ "on": round % 2 == 0 })
+            ),
+            harness.request(
+                "/zwave/node/2",
+                schemas::switch(),
+                json!({ "on": round % 2 != 0 })
+            ),
+        );
+        first.expect("the first write is answered");
+        second.expect("the second write is answered");
+        let writes = mock.recorded_set_values();
+        assert_eq!(writes.len(), before + 2);
+        let node_now = writes.last().expect("a write").value.clone();
+        // The node's report after its last write is published at some point; nothing older
+        // may follow it.
+        let mut states = Vec::new();
+        loop {
+            let fact = harness
+                .next_fact_matching("/zwave/node/2", schemas::switch(), WAIT)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "round {round}: the node's word {node_now} was never published: {states:?}"
+                    )
+                });
+            states.push(fact.payload["on"].clone());
+            if fact.payload["on"] == node_now {
+                break;
+            }
+        }
+        states.extend(queued_switch_states(&harness, "/zwave/node/2").await);
+        assert_eq!(
+            states.last(),
+            Some(&node_now),
+            "round {round}: the node is {node_now}, yet the switch was published as {states:?}"
+        );
+    }
 }
