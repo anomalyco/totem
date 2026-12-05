@@ -1489,24 +1489,28 @@ fn resolve_credentials(
         .map_err(|err| SdkError::handler("invalid_config", err.to_string()))?;
     let entry = vault
         .get(&principal, name)
-        .map_err(|err| SdkError::handler("credentials_unavailable", err.to_string()))?
-        .ok_or_else(|| {
-            SdkError::handler(
-                "credentials_unavailable",
-                "the declared secret handle holds no sealed credential",
-            )
-        })?;
+        .map_err(|err| {
+            tracing::debug!(error = %err, "the charger's sign-in could not be read");
+            SdkError::for_people(SIGN_IN_UNREADABLE)
+        })?
+        .ok_or_else(|| SdkError::for_people(SIGN_IN_MISSING))?;
     let raw = entry
         .value
         .as_str()
-        .map_err(|err| SdkError::handler("credentials_unavailable", err.to_string()))?;
-    parse_credentials(raw).map(Some).ok_or_else(|| {
-        SdkError::handler(
-            "credentials_unavailable",
-            "the sealed credential is not a username/password pair",
-        )
-    })
+        .map_err(|_| SdkError::for_people(SIGN_IN_INCOMPLETE))?;
+    parse_credentials(raw)
+        .map(Some)
+        .ok_or_else(|| SdkError::for_people(SIGN_IN_INCOMPLETE))
 }
+
+/// Shown when the saved sign-in is not a user name with its password.
+const SIGN_IN_INCOMPLETE: &str = "The charger's web page needs a user name and a password. Enter both again in the integration's settings";
+
+/// Shown when no sign-in is saved for the charger.
+const SIGN_IN_MISSING: &str = "The charger's sign-in is missing from the hub's vault. Enter its user name and password again in the integration's settings";
+
+/// Shown when the hub could not read the saved sign-in.
+const SIGN_IN_UNREADABLE: &str = "The hub could not read the charger's saved sign-in. Enter its user name and password again in the integration's settings";
 
 /// Reads a sealed credential as `{"username": "...", "password": "..."}` or `username:password`.
 ///
@@ -1595,6 +1599,41 @@ mod tests {
         let rendered = format!("{credentials:?}");
         assert!(!rendered.contains("owner@example.test"));
         assert!(!rendered.contains("correct horse"));
+    }
+
+    /// The reason a person reads when the charger's saved sign-in cannot be used.
+    fn sign_in_failure(sealed: Option<&str>) -> String {
+        let config = EvConfig::openevse("192.168.0.20")
+            .unwrap()
+            .with_secret_handle("secret://ev-driveway-password")
+            .unwrap();
+        let vault = Arc::new(VaultStore::in_memory());
+        if let Some(sealed) = sealed {
+            vault
+                .put(totem_adapter_vault::SecretEntry::new(
+                    PrincipalId::new(format!("/adapters/{}", config.name)).unwrap(),
+                    "ev-driveway-password",
+                    Vec::new(),
+                    totem_adapter_vault::SecretKind::StaticToken,
+                    totem_adapter_vault::SecretValue::from_utf8(sealed),
+                    None,
+                ))
+                .unwrap();
+        }
+        resolve_credentials(&config, &vault).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_password_saved_without_its_user_name_is_explained_in_plain_words() {
+        let alone = sign_in_failure(Some("evpass"));
+        let missing = sign_in_failure(None);
+        for (reason, says) in [(&alone, "user name and"), (&missing, "is missing")] {
+            assert!(reason.contains(says), "{reason}");
+            for jargon in ["sealed", "handler", "credentials_unavailable", "username/password", "handle"] {
+                assert!(!reason.to_ascii_lowercase().contains(jargon), "{reason}");
+            }
+        }
+        assert!(!alone.contains("evpass"), "the saved value is never shown");
     }
 
     #[test]

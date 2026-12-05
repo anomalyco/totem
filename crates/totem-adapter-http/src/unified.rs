@@ -13,11 +13,11 @@ use totem_adapter_sdk::totem_core::{
 };
 
 use crate::poller::{
-    collect_poller_secret_capabilities, register_poll_targets, run_poller_loop, PollTargetConfig,
+    collect_poller_secret_capabilities, register_poll_targets, run_poller_loop, subscribe_clock, PollTargetConfig,
 };
 use crate::schemas;
 use crate::webhook::{
-    build_webhook_router, collect_webhook_secret_capabilities, register_schema_idempotent,
+    build_webhook_router, collect_webhook_secret_capabilities,
     register_webhook_endpoints, WebhookEndpointConfig, DEFAULT_MAX_WEBHOOK_BODY_BYTES,
 };
 
@@ -197,20 +197,22 @@ impl Adapter for HttpAdapter {
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        for schema in schemas::builtin_http_schemas() {
-            register_schema_idempotent(&ctx, schema)?;
-        }
+        // Its own definitions must be the ones in place: one refused or defined differently
+        // stops it with a reason naming it.
+        totem_adapter_sdk::register_definitions(&ctx, schemas::builtin_http_schemas())?;
 
         let webhook_endpoints = register_webhook_endpoints(&ctx, &self.config.webhooks)?;
         let poll_targets = register_poll_targets(&ctx, &self.config.poll_targets)?;
 
         let poller_handle = if !poll_targets.is_empty() {
             let poller_ctx = ctx.clone();
-            let clock_glob = self.config.clock_path_glob.clone();
+            // Subscribed here, before the poller's task is spawned and before the listener is
+            // bound: once the adapter says it is listening, a clock tick reaches the poller.
+            let clock_sub = subscribe_clock(&ctx, self.config.clock_path_glob.clone());
             let egress = self.config.egress.clone();
             let poller_shutdown = shutdown.clone();
             Some(tokio::spawn(async move {
-                run_poller_loop(poller_ctx, clock_glob, egress, poll_targets, poller_shutdown).await
+                run_poller_loop(poller_ctx, clock_sub, egress, poll_targets, poller_shutdown).await
             }))
         } else {
             None

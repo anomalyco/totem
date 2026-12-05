@@ -471,6 +471,8 @@ fn strip_wrappers(raw: &str) -> &str {
             "io error: ",
             "transport error: ",
             "runtime error: ",
+            // How an SDK integration's readiness carries the reason it stopped with.
+            "protocol error: ",
         ] {
             if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
                 rest = &rest[prefix.len()..];

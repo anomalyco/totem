@@ -223,7 +223,14 @@ pub async fn supervise_integration(
                 let (state, message, retry_at) =
                     running_health(&reports_for(&health, &attempt.principals), parts);
                 update_board(&board, id, state, message.clone(), retry_at);
-                log_health(name, state, message.as_deref(), &mut last_logged);
+                // After a failure, it is working again only once it stays up as long as the
+                // backoff takes to reset: a restart that fails again at once is the same failure
+                // going on, and is not logged again.
+                let mut recovering =
+                    state == IntegrationState::Running && message.is_none() && last_logged.is_some();
+                if !recovering {
+                    log_health(name, state, message.as_deref(), &mut last_logged);
+                }
                 let started = tokio::time::Instant::now();
                 let mut tick = tokio::time::interval(WATCH_INTERVAL);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -235,8 +242,10 @@ pub async fn supervise_integration(
                             }
                             let (state, message, retry_at) =
                                 running_health(&reports_for(&health, &attempt.principals), parts);
-                            if set_board_if_changed(&board, id, state, message.clone(), retry_at) {
+                            let changed = set_board_if_changed(&board, id, state, message.clone(), retry_at);
+                            if changed || (recovering && started.elapsed() >= BACKOFF_RESET_AFTER) {
                                 log_health(name, state, message.as_deref(), &mut last_logged);
+                                recovering = false;
                             }
                         }
                         _ = shutdown.changed() => break None,
@@ -255,7 +264,13 @@ pub async fn supervise_integration(
         };
         stop_all(&supervisor, &health, &attempt.principals);
 
-        let message = plain_failure(&raw_failure);
+        // A fault in the integration's own code reads the same every time; the panic's own
+        // words are for the log.
+        let fault = totem_adapter_sdk::panic_detail(&raw_failure).map(str::to_string);
+        let message = match fault {
+            Some(_) => totem_adapter_sdk::PANIC_REASON.to_string(),
+            None => plain_failure(&raw_failure),
+        };
         let delay = backoff.next_delay();
         let retry_at = now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(0));
         update_board(
@@ -272,6 +287,9 @@ pub async fn supervise_integration(
                 "{name} stopped working: {message}. Trying again in {}, then less often until it recovers",
                 human_duration(delay)
             );
+            if let Some(fault) = &fault {
+                tracing::warn!("What went wrong in {name}, for a report: {fault}");
+            }
             tracing::debug!(integration = id, error = %raw_failure, "integration failure detail");
             last_logged = Some(message);
         }
@@ -283,6 +301,33 @@ pub async fn supervise_integration(
     }
 
     update_board(&board, id, IntegrationState::Stopped, None, None);
+}
+
+/// Wraps `adapter` so a panic in its task stops it as failed, with
+/// [`totem_adapter_sdk::PANIC_REASON`], instead of leaving it marked running with nothing
+/// behind it: its supervisor then shows it not working and starts it again.
+///
+/// Integrations built on the SDK catch their own runners' and handlers' panics; this covers
+/// the rest, and everything an adapter runs in its own task.
+pub fn catch_panics(adapter: Arc<dyn Adapter>) -> Arc<dyn Adapter> {
+    Arc::new(PanicGuard { inner: adapter })
+}
+
+struct PanicGuard {
+    inner: Arc<dyn Adapter>,
+}
+
+#[async_trait]
+impl Adapter for PanicGuard {
+    fn manifest(&self) -> &AdapterManifest {
+        self.inner.manifest()
+    }
+
+    async fn run(&self, ctx: AdapterContext, shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
+        totem_adapter_sdk::catch_panic(self.inner.run(ctx, shutdown))
+            .await
+            .unwrap_or_else(|message| Err(totem_adapter_sdk::panic_failure(&message)))
+    }
 }
 
 /// Collects every Adapter's `adapter.health@1` into a [`HealthInbox`].
@@ -783,6 +828,204 @@ mod tests {
         assert_eq!(
             board_rx.borrow().get("lifx").map(|s| s.state),
             Some(IntegrationState::Stopped)
+        );
+    }
+
+    /// Collects what the hub logs, so a test can count the lines a failure wrote.
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<StdMutex<Vec<u8>>>);
+
+    impl std::io::Write for LogLines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log lines").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogLines {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl LogLines {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log lines")).into_owned()
+        }
+    }
+
+    /// Supervises `id`, started by `start`, until it has been restarted twice, and returns the
+    /// three times it was seen not working.
+    async fn three_failures(id: &'static str, start: StartFn, supervisor: Arc<Supervisor>) -> Vec<IntegrationStatus> {
+        let (board_tx, mut board_rx) = watch::channel(StatusBoard::new());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(supervise_integration(id, start, supervisor, board_tx, HealthInbox::default(), stop_rx));
+        let state_of = |board: &StatusBoard| board.get(id).map(|status| status.state);
+        let mut failures = Vec::new();
+        for _ in 0..3 {
+            // Paused time runs ahead while nothing happens: a minute is far past any backoff here.
+            let status = tokio::time::timeout(
+                Duration::from_secs(60),
+                board_rx.wait_for(|board| state_of(board) == Some(IntegrationState::Retrying)),
+            )
+            .await
+            .expect("shown not working within a minute")
+            .expect("board stays open")
+            .get(id)
+            .cloned()
+            .expect("status");
+            failures.push(status);
+            board_rx
+                .wait_for(|board| state_of(board) != Some(IntegrationState::Retrying))
+                .await
+                .expect("started again");
+        }
+        stop_tx.send(true).expect("task listens");
+        task.await.expect("supervision ends");
+        failures
+    }
+
+    fn assert_panics_are_plain_and_backed_off(failures: &[IntegrationStatus], starts: usize, log: &str) {
+        for failure in failures {
+            let message = failure.message.as_deref().expect("a reason");
+            assert_eq!(message, totem_adapter_sdk::PANIC_REASON);
+            assert!(!crate::integrations::reads_internal(message), "{message}");
+            assert!(!message.contains("on purpose"), "the panic's own words stay in the log: {message}");
+        }
+        let delays: Vec<i64> = failures
+            .iter()
+            .map(|failure| (failure.retry_at_ms.expect("a retry time") - failure.since_ms + 500) / 1000)
+            .collect();
+        assert_eq!(delays, [5, 10, 20], "the usual backoff");
+        assert!(starts >= 3, "restarted after each failure, started {starts} times");
+        assert_eq!(log.matches("stopped working").count(), 1, "logged once:\n{log}");
+        assert_eq!(log.matches("on purpose").count(), 1, "the panic's own words logged once:\n{log}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_integration_that_panics_is_shown_not_working_logged_once_and_restarted() {
+        let log = LogLines::default();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+        let supervisor = Supervisor::new(EventBus::new("test"));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let start: StartFn = {
+            let supervisor = Arc::clone(&supervisor);
+            let starts = Arc::clone(&starts);
+            Arc::new(move |_id, _started| {
+                let supervisor = Arc::clone(&supervisor);
+                let starts = Arc::clone(&starts);
+                Box::pin(async move {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    // An integration built like every device integration, whose connection to
+                    // its device panics on purpose.
+                    let app = totem_adapter_sdk::AdapterApp::builder("panics-on-purpose", "/panics-on-purpose")
+                        .expect("builder")
+                        .on_run(|_rt| async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            panic!("a fault on purpose");
+                        })
+                        .build()
+                        .expect("app");
+                    let app = Arc::new(app);
+                    match supervisor.start_root_adapter(Arc::clone(&app) as Arc<dyn Adapter>) {
+                        Ok(handle) => StartAttempt {
+                            result: app.wait_ready().await.map_err(|err| err.to_string()),
+                            principals: vec![handle.principal],
+                        },
+                        Err(err) => StartAttempt { principals: Vec::new(), result: Err(err.to_string()) },
+                    }
+                })
+            })
+        };
+        let failures = three_failures("wled", start, supervisor).await;
+        assert_panics_are_plain_and_backed_off(&failures, starts.load(Ordering::SeqCst), &log.text());
+    }
+
+    /// Panics on purpose, outside any SDK runner.
+    struct PanicsOnPurpose {
+        manifest: AdapterManifest,
+    }
+
+    #[async_trait]
+    impl Adapter for PanicsOnPurpose {
+        fn manifest(&self) -> &AdapterManifest {
+            &self.manifest
+        }
+
+        async fn run(&self, _ctx: AdapterContext, _shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            panic!("a fault on purpose");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_adapter_of_its_own_that_panics_is_shown_not_working_logged_once_and_restarted() {
+        let log = LogLines::default();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+        let supervisor = Supervisor::new(EventBus::new("test"));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let start: StartFn = {
+            let supervisor = Arc::clone(&supervisor);
+            let starts = Arc::clone(&starts);
+            Arc::new(move |_id, _started| {
+                let supervisor = Arc::clone(&supervisor);
+                let starts = Arc::clone(&starts);
+                Box::pin(async move {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    let mut manifest = DiesLater::new().manifest;
+                    manifest.name = "panics-on-purpose".to_string();
+                    let adapter = catch_panics(Arc::new(PanicsOnPurpose { manifest }));
+                    match supervisor.start_root_adapter(adapter) {
+                        Ok(handle) => StartAttempt { principals: vec![handle.principal], result: Ok(()) },
+                        Err(err) => StartAttempt { principals: Vec::new(), result: Err(err.to_string()) },
+                    }
+                })
+            })
+        };
+        let failures = three_failures("hue", start, supervisor).await;
+        assert_panics_are_plain_and_backed_off(&failures, starts.load(Ordering::SeqCst), &log.text());
+    }
+
+    #[tokio::test]
+    async fn a_refused_definition_reads_as_what_clashed() {
+        // An integration built on the SDK whose definition another part of the hub defines
+        // differently, started the way the hub starts one.
+        let bus = EventBus::new("test");
+        let name = SchemaName::parse("ble.advertisement@1").expect("name");
+        bus.schemas()
+            .register(Schema::new(name.clone(), serde_json::json!({"type": "object", "required": ["a"]})))
+            .expect("the other version");
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let app = Arc::new(
+            totem_adapter_sdk::AdapterApp::builder("ble", "/ble")
+                .expect("builder")
+                .register_schema(Schema::new(name, serde_json::json!({"type": "object"})))
+                .build()
+                .expect("app"),
+        );
+        supervisor.start_root_adapter(catch_panics(Arc::clone(&app) as Arc<dyn Adapter>)).expect("starts");
+        let raw = format!("adapter 'ble' failed: {}", app.wait_ready().await.expect_err("refused"));
+        assert_eq!(
+            plain_failure(&raw),
+            "It cannot start: another part of the hub already defines ble.advertisement@1 messages differently. Update the hub so both come from the same version"
         );
     }
 

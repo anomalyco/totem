@@ -37,7 +37,7 @@ use tokio::sync::watch;
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult, ThingHandle};
 use totem_adapter_sdk::totem_core::{
     BusAction, CoreError, DeliveryClass, Grant, GrantEffect, GrantTarget, Path, PrincipalId,
-    SchemaName, SchemaPattern,
+    SchemaName, SchemaPattern, Subscription,
 };
 
 use crate::adv::RawAdvertisement;
@@ -188,26 +188,11 @@ fn register_schema_grant(bus_path: &Path, name: &SchemaName) -> Grant {
     .with_follow_new(true)
 }
 
-/// Registers every descriptor this Adapter speaks, tolerating a host that already owns one.
-fn register_descriptors(rt: &AdapterRuntime) {
-    for schema in ble_schemas() {
-        match rt.ctx().register_schema(schema.clone()) {
-            Ok(()) => {}
-            Err(CoreError::SchemaConflict(_)) => {
-                tracing::debug!(
-                    schema = %schema.name,
-                    "descriptor already registered by the host; keeping the host's copy"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    schema = %schema.name,
-                    error = %err,
-                    "descriptor registration refused; the host must register it"
-                );
-            }
-        }
-    }
+/// Registers every definition this integration speaks. One that another part of the hub
+/// defines differently, or that the hub refuses and does not hold yet, stops the integration
+/// with a reason naming it, instead of leaving it running half working.
+fn register_descriptors(rt: &AdapterRuntime) -> Result<(), CoreError> {
+    totem_adapter_sdk::register_definitions(rt.ctx(), ble_schemas())
 }
 
 fn schema_name(schema: BleSchema) -> SchemaName {
@@ -313,21 +298,8 @@ async fn run_source_feed(rt: &AdapterRuntime, shell: &BleShell) {
     }
 }
 
-/// The feed fed by `ble.advertisement@1` facts on the bus.
-async fn run_bus_feed(rt: &AdapterRuntime, shell: &BleShell, glob: &str) {
-    let subscription = match rt.subscribe_observer(
-        glob,
-        SchemaPattern::Exact(ble_advertisement()),
-        DeliveryClass::Latest {
-            capacity: BUS_FEED_CAPACITY,
-        },
-    ) {
-        Ok(subscription) => subscription,
-        Err(err) => {
-            tracing::warn!(glob = %glob, error = %err, "BLE bus feed could not subscribe");
-            return;
-        }
-    };
+/// The feed fed by `ble.advertisement@1` facts on the bus, through `subscription`.
+async fn run_bus_feed(rt: &AdapterRuntime, shell: &BleShell, subscription: Subscription) {
     let mut shutdown = rt.shutdown();
     loop {
         tokio::select! {
@@ -358,15 +330,38 @@ async fn run_bus_feed(rt: &AdapterRuntime, shell: &BleShell, glob: &str) {
 }
 
 /// Starts every configured feed and stops them all on shutdown.
+///
+/// The bus feed subscribes here, before the first await: the adapter is ready once this runner
+/// has been polled once, and an advertisement published right after that must reach the feed.
+/// A feed that cannot subscribe stops the integration rather than leaving it half working.
 async fn run_feeds(rt: AdapterRuntime, shell: Arc<BleShell>) -> SdkResult<()> {
+    let subscription = match shell.config.bus_source_glob.as_deref() {
+        Some(glob) => Some(
+            rt.subscribe_observer(
+                glob,
+                SchemaPattern::Exact(ble_advertisement()),
+                DeliveryClass::Latest {
+                    capacity: BUS_FEED_CAPACITY,
+                },
+            )
+            .map_err(|err| {
+                tracing::warn!(glob = %glob, error = %err, "BLE bus feed could not subscribe");
+                SdkError::for_people(
+                    "It could not listen for Bluetooth proxies on this hub. Check the address pattern in the [ble] section of totem.toml",
+                )
+            })?,
+        ),
+        None => None,
+    };
+
     let source_rt = rt.clone();
     let source_shell = Arc::clone(&shell);
     let source_task = tokio::spawn(async move { run_source_feed(&source_rt, &source_shell).await });
 
-    let bus_task = shell.config.bus_source_glob.clone().map(|glob| {
+    let bus_task = subscription.map(|subscription| {
         let bus_rt = rt.clone();
         let bus_shell = Arc::clone(&shell);
-        tokio::spawn(async move { run_bus_feed(&bus_rt, &bus_shell, &glob).await })
+        tokio::spawn(async move { run_bus_feed(&bus_rt, &bus_shell, subscription).await })
     });
 
     let mut shutdown = rt.shutdown();
@@ -431,7 +426,7 @@ impl BleAdapter {
         let run_shell = Arc::clone(&shell);
         let app = builder
             .on_init(|rt| async move {
-                register_descriptors(&rt);
+                register_descriptors(&rt)?;
                 Ok(())
             })
             .on_run(move |rt| {

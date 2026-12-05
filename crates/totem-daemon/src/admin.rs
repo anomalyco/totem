@@ -1193,13 +1193,27 @@ impl Inner {
             return Err(watch_only());
         }
         let submitted = request.values.unwrap_or_default();
+        // Secrets to forget leave the saved ones before the form is checked, so a secret the
+        // form needs is asked for again rather than silently kept.
+        let mut saved_handles = saved.handles.clone();
+        for key in &request.clear_secrets {
+            if !saved.secrets.get(key).copied().unwrap_or(false) {
+                return Err(err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_field",
+                    "Nothing is saved there. The settings list each saved password and key.",
+                )
+                .with_field(key.clone()));
+            }
+            saved_handles.remove(key);
+        }
         // A renamed device is the same device: its saved passwords and keys count as saved
         // under its new name, so a rename neither drops them nor asks for them again.
         let renames = catalog::renamed_items(&spec, &saved.values, &submitted);
         let mut saved_secrets: BTreeSet<String> = saved
             .secrets
             .iter()
-            .filter(|(_, present)| **present)
+            .filter(|(key, present)| **present && !request.clear_secrets.contains(key))
             .map(|(key, _)| key.clone())
             .collect();
         for rename in &renames {
@@ -1219,11 +1233,11 @@ impl Inner {
         if !validated.secrets.is_empty() && self.vault().is_none() {
             return Err(vault_off());
         }
-        let carried = self.carry_secrets(&spec, &renames, &saved.handles, &validated)?;
-        let handles = if submitted.is_empty() {
+        let carried = self.carry_secrets(&spec, &renames, &saved_handles, &validated)?;
+        let handles = if submitted.is_empty() && request.clear_secrets.is_empty() {
             saved.handles.clone()
         } else {
-            let mut kept = saved.handles.clone();
+            let mut kept = saved_handles.clone();
             kept.extend(carried.iter().map(|(key, handle)| (key.clone(), handle.clone())));
             match self.secret_handles(&spec, &validated, &kept) {
                 Ok(handles) => handles,

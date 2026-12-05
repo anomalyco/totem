@@ -53,7 +53,7 @@ use crate::codec::{
 use crate::schemas::{
     capability_schema, command_schema_names, emitted_schema_names, zigbee_schemas,
 };
-use crate::transport::{ZigbeeMessage, ZigbeeTransport};
+use crate::transport::{ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError};
 
 /// The topic prefix a Zigbee2MQTT bridge uses by default.
 pub const DEFAULT_TOPIC_PREFIX: &str = "zigbee2mqtt";
@@ -481,7 +481,7 @@ impl ZigbeeAdapter {
 
         let app = builder
             .on_init(|rt: AdapterRuntime<ZigbeeShared>| async move {
-                register_descriptors(&rt);
+                register_descriptors(&rt)?;
                 Ok(())
             })
             .on_run(|rt: AdapterRuntime<ZigbeeShared>| async move { pump(rt).await })
@@ -564,27 +564,36 @@ fn register_schema_grant(principal: &PrincipalId, bus_path: &Path, schema: Schem
     .with_follow_new(true)
 }
 
-/// Registers every descriptor this adapter speaks, tolerating a host that already owns one.
-fn register_descriptors(rt: &AdapterRuntime<ZigbeeShared>) {
-    let mut descriptors = zigbee_schemas();
-    descriptors.push(adapter_ack_schema());
-    descriptors.push(adapter_error_schema());
-    for schema in descriptors {
-        match rt.ctx().register_schema(schema.clone()) {
-            Ok(()) => {}
-            Err(CoreError::SchemaConflict(_)) => {
-                tracing::debug!(
-                    schema = %schema.name,
-                    "descriptor already registered by the host; keeping the host's copy"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    schema = %schema.name,
-                    error = %err,
-                    "descriptor registration refused; the host must register it"
-                );
-            }
+/// Registers every definition this integration speaks. One that another part of the hub
+/// defines differently, or that the hub refuses and does not hold yet, stops the integration
+/// with a reason naming it, instead of leaving it running half working.
+fn register_descriptors(rt: &AdapterRuntime<ZigbeeShared>) -> Result<(), CoreError> {
+    totem_adapter_sdk::register_definitions(rt.ctx(), zigbee_schemas().into_iter().chain([adapter_ack_schema(), adapter_error_schema()]))
+}
+
+/// Why the hub cannot reach the MQTT broker Zigbee2MQTT uses, in words a person can act on.
+///
+/// The broker is a server, not a device, and the words avoid the ones the hub rephrases as
+/// "the device did not answer in time".
+fn broker_reason(err: &ZigbeeTransportError) -> &'static str {
+    let lower = err.to_string().to_ascii_lowercase();
+    match err {
+        ZigbeeTransportError::Rejected(_)
+            if ["not authorized", "not authorised", "bad user", "auth"].iter().any(|word| lower.contains(word)) =>
+        {
+            "The MQTT broker did not accept the user name and password. Check them in the integration's settings"
+        }
+        ZigbeeTransportError::Rejected(_) => {
+            "The MQTT broker turned the hub's request down. Check the broker's settings for Zigbee2MQTT"
+        }
+        ZigbeeTransportError::Io(_) if lower.contains("timed out") || lower.contains("timeout") => {
+            "The MQTT broker did not answer. Check that it is running and that the hub can reach its address"
+        }
+        ZigbeeTransportError::Io(_) if lower.contains("refused") => {
+            "Nothing is answering at the MQTT broker's address. Check that the broker is running"
+        }
+        ZigbeeTransportError::Io(_) | ZigbeeTransportError::Closed => {
+            "The connection to the MQTT broker was lost. The hub keeps trying"
         }
     }
 }
@@ -595,7 +604,7 @@ async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
     for filter in shared.codec.subscription_filters() {
         if let Err(err) = shared.transport.subscribe(&filter).await {
             tracing::warn!(filter = %filter, error = %err, "zigbee transport refused a subscription");
-            rt.not_connected(&err);
+            rt.not_connected(broker_reason(&err));
         }
     }
 
@@ -619,7 +628,7 @@ async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "zigbee transport reported a failure");
-                        rt.not_connected(&err);
+                        rt.not_connected(broker_reason(&err));
                         continue;
                     }
                 };

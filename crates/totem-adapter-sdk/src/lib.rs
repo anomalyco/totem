@@ -40,11 +40,15 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+#[deny(missing_docs)]
+pub mod definitions;
 pub mod error;
 #[deny(missing_docs)]
 pub mod fence;
 pub mod health;
 pub mod http;
+#[deny(missing_docs)]
+pub mod panic;
 #[cfg(feature = "interpreter")]
 #[deny(missing_docs)]
 pub mod interpreter;
@@ -60,6 +64,7 @@ pub mod tls_pin;
 pub use app::{
     AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, ReadyState, RequestContext,
 };
+pub use definitions::{register_definition, register_definitions};
 pub use error::{SdkError, SdkResult};
 pub use health::{
     connection_report_for, health_path, publish_health, publish_health_quietly, HealthReport, HealthStatus, HealthTracker,
@@ -81,6 +86,7 @@ pub use pure::{
     StreamAdapter, ThingDelta, ThingKey, VerificationAttempt, VerificationStep,
 };
 pub use fence::{FenceStamp, StateFence};
+pub use panic::{catch_panic, panic_detail, panic_failure, panic_message, PANIC_REASON};
 pub use schemas::{
     AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,
     OccupancyState, SunPosition, SwitchState, TemperatureReading, ThermostatState, TypedSchema,

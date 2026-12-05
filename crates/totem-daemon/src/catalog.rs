@@ -119,6 +119,10 @@ pub struct FieldSpec {
     /// A text field that only feeds a secret ([`Seal::WithUser`]): never saved in the
     /// section, so it is never read back.
     pub feeds_secret: bool,
+    /// `(select key, option)`: a field of a group item that only applies while the item's
+    /// select has that option. Otherwise it must be left empty, and a secret saved for it is
+    /// dropped, so a secret is only ever used with the settings it was saved for.
+    pub only_when: Option<(&'static str, &'static str)>,
 }
 
 impl FieldSpec {
@@ -139,6 +143,7 @@ impl FieldSpec {
             max_items: 0,
             seal: Seal::Plain,
             feeds_secret: false,
+            only_when: None,
         }
     }
 
@@ -165,6 +170,11 @@ impl FieldSpec {
 
     const fn feeds_secret(mut self) -> Self {
         self.feeds_secret = true;
+        self
+    }
+
+    const fn only_when(mut self, select: &'static str, option: &'static str) -> Self {
+        self.only_when = Some((select, option));
         self
     }
 
@@ -608,7 +618,7 @@ const TUYA_ITEMS: &[FieldSpec] = &[
     secret(
         "local_key",
         "Local key",
-        "From the Tuya developer site for your account. Saved in the hub's vault.",
+        "16 characters, from the Tuya developer site for your account. Saved in the hub's vault.",
     )
     .required(),
     select(
@@ -687,13 +697,23 @@ const FRIGATE_ITEMS: &[FieldSpec] = &[
         "A Frigate video recorder, or a Reolink camera.",
         &[("frigate", "Frigate"), ("reolink", "Reolink camera")],
     ),
-    text("username", "User name", "Only for Reolink cameras.").feeds_secret(),
+    secret(
+        "token",
+        "Access token",
+        "Only for a Frigate server that asks for one. Saved in the hub's vault.",
+    )
+    .only_when("backend", "frigate"),
+    text("username", "User name", "Only for Reolink cameras.")
+        .feeds_secret()
+        .only_when("backend", "reolink"),
     secret(
         "password",
         "Password",
         "Only for Reolink cameras. Saved in the hub's vault.",
     )
-    .sealed(Seal::WithUser("username")),
+    .required()
+    .sealed(Seal::WithUser("username"))
+    .only_when("backend", "reolink"),
 ];
 
 const SOLAR_ITEMS: &[FieldSpec] = &[
@@ -719,11 +739,18 @@ const SOLAR_ITEMS: &[FieldSpec] = &[
 const EV_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
     host("Address", "The charger's address, for example 192.168.1.75."),
+    text(
+        "username",
+        "User name",
+        "Only if the charger's web page asks you to sign in. It is usually admin.",
+    )
+    .feeds_secret(),
     secret(
         "password",
         "Password",
-        "Only if the charger's web page has a password. Saved in the hub's vault.",
-    ),
+        "Only if the charger's web page asks you to sign in. Saved in the hub's vault.",
+    )
+    .sealed(Seal::WithUser("username")),
 ];
 
 const IRRIGATION_ITEMS: &[FieldSpec] = &[
@@ -1127,6 +1154,9 @@ pub struct Validated {
     pub secrets: BTreeMap<String, Zeroizing<String>>,
     /// Text that only feeds a secret ([`FieldSpec::feeds_secret`]), keyed like a secret.
     pub secret_inputs: BTreeMap<String, Zeroizing<String>>,
+    /// Saved secrets that no longer apply to their item's settings ([`FieldSpec::only_when`]),
+    /// keyed like a secret: they are dropped, never used with the new settings.
+    pub dropped_secrets: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Validated {
@@ -1135,6 +1165,7 @@ impl std::fmt::Debug for Validated {
             .field("values", &self.values)
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
             .field("secret_inputs", &self.secret_inputs.keys().collect::<Vec<_>>())
+            .field("dropped_secrets", &self.dropped_secrets)
             .finish()
     }
 }
@@ -1409,6 +1440,16 @@ fn check_group(
                 None => format!("{}.{index}.{}", group.key, field.key),
             };
             let sent = item.get(field.key).filter(|value| !is_blank(value));
+            if !applies(field, group, item) {
+                if sent.is_some() {
+                    return Err(FieldError::invalid(field.key, not_for_this_type(field, group))
+                        .at(group.key, index));
+                }
+                if saved_secrets.contains(&item_key) {
+                    out.dropped_secrets.insert(item_key);
+                }
+                continue;
+            }
             check_field(field, sent, None, saved_secrets, ctx, &item_key, &mut checked)
                 .map_err(|err| FieldError { field: field.key.to_string(), ..err }.at(group.key, index))?;
         }
@@ -1432,6 +1473,42 @@ fn check_group(
     }
     out.values.insert(group.key.to_string(), Value::Array(checked_items));
     Ok(())
+}
+
+/// Whether `field` applies to `item` with the option its select has now ([`FieldSpec::only_when`]).
+fn applies(field: &FieldSpec, group: &FieldSpec, item: &serde_json::Map<String, Value>) -> bool {
+    let Some((select, option)) = field.only_when else {
+        return true;
+    };
+    let chosen = item
+        .get(select)
+        .and_then(Value::as_str)
+        .filter(|chosen| !chosen.trim().is_empty())
+        .or_else(|| {
+            group
+                .items
+                .iter()
+                .find(|item| item.key == select)
+                .and_then(|select| select.options.first())
+                .map(|(value, _)| *value)
+        });
+    chosen == Some(option)
+}
+
+/// Why a field that only applies to another type must be left empty.
+fn not_for_this_type(field: &FieldSpec, group: &FieldSpec) -> String {
+    let option_label = field.only_when.and_then(|(select, option)| {
+        group
+            .items
+            .iter()
+            .find(|item| item.key == select)
+            .and_then(|select| select.options.iter().find(|(value, _)| *value == option))
+            .map(|(_, label)| *label)
+    });
+    match option_label {
+        Some(label) => format!("Leave the {} empty: it is only for the {label} type.", field.label.to_lowercase()),
+        None => format!("Leave the {} empty for this type.", field.label.to_lowercase()),
+    }
 }
 
 /// A secret sealed with its user name needs both, sent together.
@@ -1594,8 +1671,17 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
             "Enter the 8-digit setup code, like 482-91-375.",
         ));
     }
+    // Checked now, with the rule the Tuya integration reads it by, so a key it cannot use is
+    // never saved.
+    if field.key == "local_key" && totem_adapter_tuya::session::parse_local_key(text).is_none() {
+        return Err(FieldError::invalid(field.key, TUYA_LOCAL_KEY_MESSAGE));
+    }
     Ok(Zeroizing::new(text.to_string()))
 }
+
+/// Shown for a Tuya local key the integration could not use.
+const TUYA_LOCAL_KEY_MESSAGE: &str =
+    "Enter the 16-character local key, exactly as the Tuya developer site shows it.";
 
 /// `XXX-XX-XXX` (strength is checked again by the guided setup).
 fn is_setup_code_shape(code: &str) -> bool {
@@ -1829,8 +1915,12 @@ pub fn secret_value(spec: &Spec, key: &str, values: &Validated) -> Option<Zeroiz
 }
 
 /// Whether the secret at value key `key` still belongs to an item of `values` (a device
-/// removed from a group takes its secrets with it).
+/// removed from a group takes its secrets with it, and a secret saved for settings the item
+/// no longer has is dropped).
 pub fn secret_in_use(key: &str, values: &Validated) -> bool {
+    if values.dropped_secrets.contains(key) {
+        return false;
+    }
     let mut parts = key.splitn(3, '.');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(group), Some(item), Some(_)) => values.items(group).iter().any(|entry| {
@@ -2257,10 +2347,12 @@ fn device_entry(
         }
         "frigate" => {
             put("host", text(host.to_string()));
-            put("backend", text(get("backend")?));
-            if let Some(password) = secret("password") {
-                put("secret_handle", text(password));
+            let backend = get("backend")?;
+            // Each type has its own secret, so one saved for the other type is never used.
+            if let Some(handle) = secret(frigate_secret_field(&backend)) {
+                put("secret_handle", text(handle));
             }
+            put("backend", text(backend));
         }
         "solar" => {
             put("host", text(host.to_string()));
@@ -2289,6 +2381,16 @@ fn device_entry(
         _ => return None,
     }
     Some(entry)
+}
+
+/// The form field that holds a Frigate source's secret for its type: a Frigate server's
+/// access token, or a Reolink camera's sign-in.
+fn frigate_secret_field(backend: &str) -> &'static str {
+    if backend == "reolink" {
+        "password"
+    } else {
+        "token"
+    }
 }
 
 /// The data-point map the app gives a Tuya device: data point 1 switches it on and off.
@@ -2671,7 +2773,8 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             for source in &section.sources {
                 let name = device_slug(id, &source.name).to_string();
                 items.push(serde_json::json!({"name": name, "host": source.host, "backend": source.backend}));
-                secrets.push((format!("devices.{name}.password"), source.secret_handle.clone()));
+                let field = frigate_secret_field(&source.backend);
+                secrets.push((format!("devices.{name}.{field}"), source.secret_handle.clone()));
             }
             put(values, "devices", Value::Array(std::mem::take(&mut items)));
             section.enabled
@@ -2792,7 +2895,7 @@ mod tests {
             "sonos" => json!({"devices": [{"host": "192.168.1.90", "speaker_id": "RINCON_000E58000001"}]}),
             "meross" => json!({"devices": [{"name": "Garage", "host": "192.168.1.102", "family": "garage", "key": "k"}]}),
             "sonoff" => json!({"devices": [{"name": "Basement", "host": "192.168.1.101", "device_id": "1000abcdef", "key": "k"}]}),
-            "tuya" => json!({"devices": [{"name": "Fan", "host": "192.168.1.95", "device_id": "bf0123456789abcdef", "local_key": "k", "version": "3.3"}]}),
+            "tuya" => json!({"devices": [{"name": "Fan", "host": "192.168.1.95", "device_id": "bf0123456789abcdef", "local_key": "0123456789abcdef", "version": "3.3"}]}),
             "bambu" => json!({"devices": [{"name": "X1", "host": "192.168.1.96", "serial": "01S00A000000001", "access_code": "12345678"}]}),
             "camera" => json!({"devices": [
                 {"name": "Porch", "host": "192.168.1.80", "username": "viewer", "password": "pw"},
@@ -3251,6 +3354,90 @@ mod tests {
         let ha = check("ha_bridge", json!({"host":"192.168.1.40","token":"t","watch_only":false})).unwrap();
         let forced = build_section("ha_bridge", &ha, &handles_for("ha_bridge", &ha), true, &ctx(true)).unwrap();
         assert_eq!(forced["read_only"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn an_ev_charger_form_asks_for_the_user_name_and_password_its_web_page_needs() {
+        // The charger's web page signs in with a user name and a password; the form asks for
+        // each in its own field and seals them as the pair the integration reads.
+        let ev = spec("ev").unwrap();
+        let user = ev.field_at("devices.driveway.username").expect("a user name field");
+        assert_eq!(user.kind, FieldKind::Text);
+        assert!(user.feeds_secret, "the user name is kept with the password, not in the file");
+        let checked = check(
+            "ev",
+            json!({"devices": [{"name": "Driveway", "host": "192.168.1.75", "username": "admin", "password": "evpass"}]}),
+        )
+        .unwrap();
+        let sealed = secret_value(&ev, "devices.driveway.password", &checked).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&sealed).unwrap(),
+            json!({"username": "admin", "password": "evpass"})
+        );
+        // A password on its own is asked to come with its user name, before anything is saved.
+        let half = check("ev", json!({"devices": [{"name": "Driveway", "host": "192.168.1.75", "password": "evpass"}]}));
+        assert_eq!(half.unwrap_err().field, "devices.0.username");
+        // A charger with no password needs neither.
+        assert!(check("ev", sample("ev")).unwrap().secrets.is_empty());
+    }
+
+    #[test]
+    fn a_tuya_local_key_is_taken_as_the_device_shows_it_and_checked_when_it_is_added() {
+        let device = |key: &str| {
+            json!({"devices": [{"name": "Hall plug", "host": "192.168.1.95", "device_id": "bf1234567890abc", "local_key": key, "version": "3.4"}]})
+        };
+        for key in ["0123456789abcdef", "a#b'c<d|e{f}g~h1", "0123456789abcdef0123456789abcdef"] {
+            let checked = check("tuya", device(key)).unwrap_or_else(|err| panic!("{key}: {err:?}"));
+            let sealed = secret_value(&spec("tuya").unwrap(), "devices.hall-plug.local_key", &checked).unwrap();
+            assert!(totem_adapter_tuya::session::parse_local_key(&sealed).is_some(), "{key}");
+        }
+        for bad in ["k", "0123456789abcde", "0123456789abcdef0"] {
+            let err = check("tuya", device(bad)).unwrap_err();
+            assert_eq!(err.field, "devices.0.local_key", "{bad}");
+            assert_eq!(err.message, "Enter the 16-character local key, exactly as the Tuya developer site shows it.");
+        }
+    }
+
+    #[test]
+    fn a_frigate_secret_belongs_to_the_type_it_was_saved_for() {
+        let frigate = spec("frigate").unwrap();
+        let token = frigate.field_at("devices.nvr.token").expect("a Frigate server has its own token field");
+        assert_eq!(token.kind, FieldKind::Secret);
+        let reolink = |name: &str| json!({"name": name, "host": "192.168.1.98", "backend": "reolink"});
+        let server = |name: &str| json!({"name": name, "host": "192.168.1.98", "backend": "frigate"});
+
+        // A Reolink camera with its saved sign-in becomes a Frigate server: the sign-in is not
+        // carried over, and the section does not point at it.
+        let saved: BTreeSet<String> = ["devices.door.password".to_string()].into();
+        let current: BTreeMap<String, Value> = [("devices".to_string(), json!([reolink("door")]))].into();
+        let changed = check_with("frigate", json!({"devices": [server("Door")]}), &current, &saved).unwrap();
+        assert!(!secret_in_use("devices.door.password", &changed), "a Reolink password is never a Frigate token");
+        let handles: BTreeMap<String, String> =
+            [("devices.door.password".to_string(), "secret://frigate-door-password".to_string())].into();
+        let section = build_section("frigate", &changed, &handles, true, &ctx(false)).unwrap();
+        assert!(section["sources"][0].get("secret_handle").is_none(), "{section:?}");
+
+        // A Frigate server's token is used only while it is a Frigate server.
+        let with_token = check("frigate", json!({"devices": [{"name": "NVR", "host": "192.168.1.97", "backend": "frigate", "token": "t"}]})).unwrap();
+        let handles = handles_for("frigate", &with_token);
+        let section = build_section("frigate", &with_token, &handles, true, &ctx(false)).unwrap();
+        assert_eq!(section["sources"][0]["secret_handle"].as_str(), Some("secret://frigate-nvr-token"));
+
+        // Changing back to Reolink asks for its sign-in again.
+        let saved: BTreeSet<String> = ["devices.door.token".to_string()].into();
+        let current: BTreeMap<String, Value> = [("devices".to_string(), json!([server("door")]))].into();
+        let back = check_with("frigate", json!({"devices": [reolink("Door")]}), &current, &saved);
+        assert_eq!(back.unwrap_err().field, "devices.0.password");
+        let back = check_with("frigate", json!({"devices": [reolink("Door")]}), &current, &saved);
+        assert!(back.is_err());
+
+        // A secret typed for the other type is refused rather than saved where it does nothing.
+        let wrong = check("frigate", json!({"devices": [{"name": "NVR", "host": "192.168.1.97", "backend": "frigate", "username": "admin", "password": "pw"}]}));
+        let wrong = wrong.unwrap_err();
+        assert_eq!(wrong.field, "devices.0.username");
+        assert_eq!(wrong.message, "Leave the user name empty: it is only for the Reolink camera type.");
+        let wrong = check("frigate", json!({"devices": [{"name": "Door", "host": "192.168.1.98", "backend": "reolink", "username": "admin", "password": "pw", "token": "t"}]}));
+        assert_eq!(wrong.unwrap_err().field, "devices.0.token");
     }
 
     #[test]

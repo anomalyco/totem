@@ -253,21 +253,29 @@ pub struct Opened {
 
 /// Parses a sealed local key.
 ///
-/// A vault entry may hold either 32 hexadecimal characters or a JSON document with a `local_key`
-/// member, so an operator can seal the value the Tuya app shows without reformatting it.
+/// The key a device shows is 16 characters (Tuya's developer site and the usual tools print it
+/// that way), and those characters are the AES key itself. A vault entry may hold that text, the
+/// same 16 bytes written as 32 hexadecimal digits, or a JSON object with a `local_key` member
+/// holding either, so a person can seal the value they were shown without reformatting it.
 #[must_use]
 pub fn parse_local_key(raw: &str) -> Option<[u8; LOCAL_KEY_LEN]> {
-    let text = match serde_json::from_str::<serde_json::Value>(raw.trim()) {
-        Ok(value) => value
+    let raw = raw.trim();
+    // Only an object is a sealed document: a key of 16 digits also reads as a JSON number.
+    let text = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::Object(document)) => document
             .get("local_key")
             .and_then(serde_json::Value::as_str)
-            .map(str::to_string)?,
-        Err(_) => raw.trim().to_string(),
+            .map(|key| key.trim().to_string())?,
+        _ => raw.to_string(),
     };
+    let mut key = [0u8; LOCAL_KEY_LEN];
+    if text.len() == LOCAL_KEY_LEN && text.bytes().all(|byte| byte.is_ascii() && !byte.is_ascii_control()) {
+        key.copy_from_slice(text.as_bytes());
+        return Some(key);
+    }
     if text.len() != LOCAL_KEY_LEN * 2 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let mut key = [0u8; LOCAL_KEY_LEN];
     for (index, byte) in key.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
     }
@@ -755,6 +763,23 @@ mod tests {
         assert_eq!(parse_local_key("0123"), None);
         assert_eq!(parse_local_key("z".repeat(32).as_str()), None);
         assert_eq!(parse_local_key(r#"{"local_key":"nope"}"#), None);
+    }
+
+    #[test]
+    fn the_sixteen_character_local_key_a_device_shows_is_its_key_as_written() {
+        // Tuya's developer site and the usual tools show the local key as 16 characters; those
+        // characters are the AES key itself, whatever they look like.
+        for key in ["0123456789abcdef", "1234567890123456", "a#b'c<d|e{f}g~h1", "Zq9;uV]mN?x2@kL^"] {
+            let mut expected = [0u8; LOCAL_KEY_LEN];
+            expected.copy_from_slice(key.as_bytes());
+            assert_eq!(parse_local_key(key), Some(expected), "{key}");
+            let sealed = serde_json::json!({ "local_key": key }).to_string();
+            assert_eq!(parse_local_key(&sealed), Some(expected), "{sealed}");
+        }
+        // Not 16 characters, not 32 hexadecimal digits, or not plain text: refused.
+        for bad in ["0123456789abcde", "0123456789abcdef0", "0123456789abcd\u{e9}", "0123456789abcde\n"] {
+            assert_eq!(parse_local_key(bad), None, "{bad}");
+        }
     }
 
     #[test]

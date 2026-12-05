@@ -58,14 +58,14 @@
 //! or bound that cadence from here. [`WeatherConfig`] with its [`DEFAULT_POLL_INTERVAL`] — or
 //! [`WeatherConfig::with_poll_interval`] for a different bounded period — is the bounded choice.
 //!
-//! # No backoff, and why
+//! # When a fetch fails
 //!
-//! The bounded [`DEFAULT_POLL_INTERVAL`] keeps the request rate polite, but a provider that
-//! answers `429` or `403` is not backed off here: the poll loop, the schedule and the retry policy
-//! belong to [`PollInterpreter`] in the SDK, which exposes no hook for an adapter to delay its own
-//! next poll, and this crate must not modify the SDK. A host that needs backoff should therefore
-//! widen the interval with [`WeatherConfig::with_poll_interval`] or drive polls itself through
-//! [`WeatherConfig::with_clock_bus`] and a clock schedule that is already backed off.
+//! On the bounded interval, a fetch that fails (the first one at start-up included) is tried again
+//! with the usual backoff, 5 seconds and doubling, never later than the interval, and the interval
+//! takes over again once a fetch works: [`PollInterpreter`] does this for every interval poller.
+//! The few extra requests while a provider is away stay polite; a host that needs a provider's
+//! `429` honoured for longer can widen the interval with [`WeatherConfig::with_poll_interval`] or
+//! drive polls itself through [`WeatherConfig::with_clock_bus`].
 
 use std::sync::Arc;
 use std::time::Duration;

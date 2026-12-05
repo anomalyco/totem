@@ -541,7 +541,7 @@ impl BambuAdapter {
 
         let app = builder
             .on_init(|rt: AdapterRuntime<BambuShared>| async move {
-                register_descriptors(&rt);
+                register_descriptors(&rt)?;
                 Ok(())
             })
             .on_run(|rt: AdapterRuntime<BambuShared>| async move { pump(rt).await })
@@ -636,29 +636,11 @@ fn register_schema_grant(principal: &PrincipalId, bus_path: &Path, schema: Schem
     .with_follow_new(true)
 }
 
-/// Registers every descriptor this adapter speaks, tolerating a host that already owns one.
-fn register_descriptors(rt: &AdapterRuntime<BambuShared>) {
-    let mut descriptors = bambu_schemas();
-    descriptors.push(adapter_ack_schema());
-    descriptors.push(adapter_error_schema());
-    for schema in descriptors {
-        match rt.ctx().register_schema(schema.clone()) {
-            Ok(()) => {}
-            Err(CoreError::SchemaConflict(_)) => {
-                tracing::debug!(
-                    schema = %schema.name,
-                    "descriptor already registered by the host; keeping the host's copy"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    schema = %schema.name,
-                    error = %err,
-                    "descriptor registration refused; the host must register it"
-                );
-            }
-        }
-    }
+/// Registers every definition this integration speaks. One that another part of the hub
+/// defines differently, or that the hub refuses and does not hold yet, stops the integration
+/// with a reason naming it, instead of leaving it running half working.
+fn register_descriptors(rt: &AdapterRuntime<BambuShared>) -> Result<(), CoreError> {
+    totem_adapter_sdk::register_definitions(rt.ctx(), bambu_schemas().into_iter().chain([adapter_ack_schema(), adapter_error_schema()]))
 }
 
 /// Subscribes, asks for a full report, then folds every inbound report into state.

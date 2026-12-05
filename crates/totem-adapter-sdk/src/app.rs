@@ -1325,7 +1325,11 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
             terminal_published: false,
         };
 
-        let outcome = self.run_app(ctx, shutdown, my_gen, &mut cleanup).await;
+        // A panic anywhere in the run (an init hook, mounting, dispatch) stops it as failed
+        // rather than ending the task with the adapter still marked running.
+        let outcome = crate::panic::catch_panic(self.run_app(ctx, shutdown, my_gen, &mut cleanup))
+            .await
+            .unwrap_or_else(|message| Err(crate::panic::panic_failure(&message)));
         cleanup.terminal_published = true;
         match &outcome {
             Ok(_) => self.publish_state(my_gen, ReadyState::Stopped),
@@ -1342,9 +1346,8 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
         cleanup: &mut RunCleanupGuard<'_>,
     ) -> Result<(), CoreError> {
         // 1. Register declared schemas via public AdapterContext API.
-        for schema in &self.schemas_to_register {
-            ctx.register_schema(schema.clone())?;
-        }
+        //    One refused stops the adapter with a reason that names it.
+        crate::definitions::register_definitions(&ctx, self.schemas_to_register.iter().cloned())?;
 
         // 2. Mount declaratively specified Things before signaling ready.
         let runtime = AdapterRuntime::new(ctx.clone(), shutdown.clone(), Arc::clone(&self.state));
@@ -1420,7 +1423,8 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
         //    to its device or service: when one ends with an error, the adapter stops with that
         //    error, so its supervisor sees it is not working and starts it again, instead of the
         //    adapter looking healthy with nothing behind it.
-        let (runner_failed_tx, mut runner_failed_rx) = mpsc::unbounded_channel::<String>();
+        //    A runner that panics is a failure too: its task would otherwise end silently.
+        let (runner_failed_tx, mut runner_failed_rx) = mpsc::unbounded_channel::<CoreError>();
         let mut first_polls = Vec::with_capacity(self.runners.len());
         for runner in &self.runners {
             let rt = runtime.clone();
@@ -1429,8 +1433,14 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
             let (polled_tx, polled_rx) = oneshot::channel();
             first_polls.push(polled_rx);
             cleanup.runner_tasks.push(tokio::spawn(async move {
-                if let Err(err) = signal_first_poll(hook(rt), polled_tx).await {
-                    let _ = failed.send(err.to_string());
+                match crate::panic::catch_panic(signal_first_poll(hook(rt), polled_tx)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        let _ = failed.send(CoreError::Adapter(err.to_string()));
+                    }
+                    Err(message) => {
+                        let _ = failed.send(crate::panic::panic_failure(&message));
+                    }
                 }
             }));
         }
@@ -1469,8 +1479,16 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
             if *shutdown.borrow() {
                 break;
             }
-            // Reap finished handlers so the JoinSet never grows without bound.
-            while cleanup.handler_tasks.try_join_next().is_some() {}
+            // Reap finished handlers so the JoinSet never grows without bound; one that panicked
+            // stops the adapter.
+            while let Some(joined) = cleanup.handler_tasks.try_join_next() {
+                if let Err(joined) = joined {
+                    if joined.is_panic() {
+                        let message = crate::panic::panic_message(joined.into_panic().as_ref());
+                        return Err(crate::panic::panic_failure(&message));
+                    }
+                }
+            }
 
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -1483,7 +1501,15 @@ impl<S: Send + Sync + 'static> AdapterApp<S> {
                         break;
                     }
                     tracing::debug!(adapter = %self.manifest.name, error = %failure, "a background task ended with an error");
-                    return Err(CoreError::Adapter(failure));
+                    return Err(failure);
+                }
+                // A request handler that panicked is a fault in the adapter's own code: stop, so
+                // the adapter is seen not working and started again.
+                Some(Err(joined)) = cleanup.handler_tasks.join_next() => {
+                    if joined.is_panic() && !*shutdown.borrow() {
+                        let message = crate::panic::panic_message(joined.into_panic().as_ref());
+                        return Err(crate::panic::panic_failure(&message));
+                    }
                 }
                 maybe_delivery = req_rx.recv(), if requests_open => {
                     let Some(delivery) = maybe_delivery else {

@@ -114,28 +114,11 @@ where
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), RuntimeError> {
-        for schema in &self.bindings.schemas {
-            match ctx.register_schema(schema.clone()) {
-                Ok(()) => {}
-                Err(CoreError::Denied(message))
-                    if schema.safety == totem_core::SafetyClass::Critical =>
-                {
-                    tracing::warn!(
-                        adapter = %self.bindings.name,
-                        schema = %schema.name,
-                        reason = %message,
-                        "schema registration deferred; assuming the host already registered it"
-                    );
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        for builtin in [adapter_ack_schema(), adapter_error_schema()] {
-            match ctx.register_schema(builtin) {
-                Ok(()) | Err(CoreError::SchemaConflict(_)) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
+        // A definition that is refused, or defined differently already, stops it with a reason
+        // naming it; one the hub refuses but already holds as it is (a host that registered a
+        // Critical definition first) is fine.
+        crate::definitions::register_definitions(&ctx, self.bindings.schemas.iter().cloned())?;
+        crate::definitions::register_definitions(&ctx, [adapter_ack_schema(), adapter_error_schema()])?;
 
         let allowed_emitted = self.bindings.schemas.iter().map(|s| s.name.clone());
         let mut diff = DiffEngine::new(

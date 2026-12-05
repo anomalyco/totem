@@ -1944,7 +1944,8 @@ fn start_guarded_root_adapter(
     // adapter task so there is not even a microsecond window where a dynamically
     // started non-setup adapter could subscribe without the Deny in place.
     deny_setup_step_receive(grants, &principal)?;
-    supervisor.start_root_adapter(Arc::clone(&adapter))?;
+    // A panic in its task stops it as failed, so it is never left marked running.
+    supervisor.start_root_adapter(crate::supervise::catch_panics(Arc::clone(&adapter)))?;
     // Inside an integration start attempt, remember the principal so its supervisor
     // can watch it. Outside one (the hub's own parts) there is nothing to record.
     let _ = STARTED_PRINCIPALS.try_with(|started| {
