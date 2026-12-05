@@ -462,7 +462,7 @@ async fn a_hub_set_in_totem_toml_keeps_control_of_its_sections() {
     .unwrap();
     std::fs::write(dir.0.join("integrations/weather.toml"), "[weather]\nenabled = true\nlatitude = 1.0\nlongitude = 1.0\ncolour = \"red\"\n").unwrap();
     let raw = format!(
-        "{}\n[sun]\nenabled = true\nlatitude = 51.5\nlongitude = -0.1\n",
+        "{}\n[sun]\nenabled = true\nlatitude = 51.5\nlongitude = -0.1\n\n[alarm]\nenabled = true\n",
         config_toml(&dir.0)
     );
     let config = DaemonConfig::from_toml_str_with_env(&raw, env).unwrap();
@@ -479,6 +479,13 @@ async fn a_hub_set_in_totem_toml_keeps_control_of_its_sections() {
     assert_eq!(status, StatusCode::CONFLICT);
     let (_, catalog) = api.get("/v1/integrations/catalog").await;
     assert_eq!(catalog_entry(&catalog, "sun")["state"], "added_in_config_file");
+    // An integration only totem.toml can set up, running from it, is set up there: never
+    // "not added".
+    let (status, alarm) = api.get("/v1/integrations/alarm/settings").await;
+    assert_eq!(status, StatusCode::OK, "{alarm}");
+    assert_eq!((alarm["source"].as_str(), alarm["enabled"].as_bool()), (Some("config_file"), Some(true)), "{alarm}");
+    let (status, _) = api.get("/v1/integrations/scheduler/settings").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "one totem.toml does not set is not added");
 
     // The unusable saved file marks only Weather failed; the rest of the hub runs.
     let weather = api.status_of("weather").await.expect("weather reports its problem");

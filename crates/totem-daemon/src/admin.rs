@@ -1886,6 +1886,19 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             SettingsSource::ConfigFile
         } else if books.managed.contains_key(id) {
             SettingsSource::App
+        } else if !spec.addable() {
+            // Only totem.toml can set it up; when it is there, the hub runs it.
+            let status = self.inner.runtime.first_status(id, Duration::ZERO).await;
+            let Some(status) = status else {
+                return Err(not_added(id));
+            };
+            return Ok(IntegrationSettings {
+                id: id.to_string(),
+                source: SettingsSource::ConfigFile,
+                enabled: status.state != IntegrationState::Stopped,
+                values: FieldValues::new(),
+                secrets: BTreeMap::new(),
+            });
         } else {
             return Err(not_added(id));
         };
