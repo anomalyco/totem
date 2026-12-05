@@ -21,7 +21,8 @@
 //!   write.
 //! - Availability — `availability@1` reports `up` after a successful probe and `down` after
 //!   three consecutive failed polls.
-//! - Readiness is never a lie — a backend that cannot be probed never becomes ready.
+//! - A camera that cannot be reached at start keeps its adapter running, reads as down with a
+//!   reason, and comes up on its own once it answers.
 //!
 //! A tiny "gateway" [`Adapter`] is mounted purely to obtain the public [`AdapterContext`] a
 //! real HTTP/MCP/CLI gateway would use to redeem a handle. The camera adapter never hands its
@@ -1421,50 +1422,96 @@ async fn a_request_for_a_replaced_thing_is_refused_by_the_handler() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Readiness is never a lie
+// 9. A camera that cannot be reached at start
 // ---------------------------------------------------------------------------
 
+/// A home has several cameras, and the hub watches every camera adapter of the integration:
+/// one that fails takes the others down with it. So a camera that does not answer at start
+/// must not fail its adapter. It reads as down with a reason, publishes nothing it has not
+/// seen, serves no stream, and keeps trying until the camera answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_backend_that_cannot_be_probed_never_becomes_ready() {
+async fn a_camera_that_cannot_be_reached_at_start_keeps_trying_and_comes_up_when_it_answers() {
     let rig = build_rig(RigOptions {
-        probe_failure: Some("the camera did not answer the probe".to_string()),
+        poll_interval: Duration::from_millis(50),
+        probe_failure: Some("the device could not be reached".to_string()),
         ..RigOptions::default()
     })
     .await;
 
-    let err = rig
-        .mount()
+    rig.mount()
         .await
-        .expect_err("an adapter whose backend cannot be probed must never become ready");
-    let message = err.to_string();
+        .expect("the camera adapter keeps running while its camera does not answer");
+
+    let down = rig
+        .harness
+        .next_fact_matching(CAMERA_PATH, availability(), WAIT)
+        .await
+        .expect("an availability@1 Fact says the camera is down");
+    assert_eq!(down.payload.get("status"), Some(&json!("down")), "{}", down.payload);
+    let reason = down
+        .payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     assert!(
-        message.contains("camera_probe_failed"),
-        "readiness must be published as failed with the probe error, got {message}"
+        reason.contains("could not be reached") && !reason.contains("127.0.0.1"),
+        "the reason says why, without an address, got {reason:?}"
     );
 
-    assert_eq!(
-        drain(&rig.spy)
-            .iter()
-            .filter(|event| event.schema == camera_info())
-            .count(),
-        0,
-        "a camera that could not be probed must never publish camera.info@1"
+    let principal = rig.camera_principal.clone();
+    let mut reported = Vec::new();
+    assert!(
+        wait_until(WAIT, || {
+            reported.extend(drain(&rig.spy));
+            reported.iter().any(|event| {
+                event.schema == SchemaName::adapter_health()
+                    && event.emitter == principal
+                    && event.payload.get("status") == Some(&json!("disconnected"))
+            })
+        })
+        .await,
+        "the camera's own health says it is not connected"
     );
-
-    let camera = Path::new(CAMERA_PATH).expect("the camera path is valid");
-    if let Some(thing_id) = rig.harness.bus().paths().resolve(&camera) {
-        assert!(
-            rig.harness
-                .bus()
-                .retained_event(thing_id, &camera_info())
-                .is_none(),
-            "a camera that could not be probed must never leave a retained camera.info@1 behind"
-        );
-    }
-
+    assert!(
+        !reported.iter().any(|event| event.schema == camera_info()),
+        "a camera that was never reached must not publish camera.info@1"
+    );
     assert_eq!(
         rig.proxy.registry().len(),
         0,
-        "a camera that could not be probed must never register a media source"
+        "a camera that was never reached must not register a media source"
     );
+    let refused = rig
+        .harness
+        .request(CAMERA_PATH, camera_stream_request(), json!({}))
+        .await
+        .expect("the adapter answers");
+    assert_eq!(refused.schema, adapter_error(), "no stream before the camera answers");
+
+    // The camera comes back: the adapter brings it up on its own.
+    rig.backend.stop_failing_probes();
+    let up = rig
+        .harness
+        .next_fact_matching(CAMERA_PATH, availability(), WAIT)
+        .await
+        .expect("an availability@1 Fact says the camera is up");
+    assert_eq!(up.payload.get("status"), Some(&json!("up")), "{}", up.payload);
+    let camera = Path::new(CAMERA_PATH).expect("the camera path is valid");
+    let thing_id = rig
+        .harness
+        .bus()
+        .paths()
+        .resolve(&camera)
+        .expect("the camera is mounted");
+    assert!(
+        rig.harness
+            .bus()
+            .retained_event(thing_id, &camera_info())
+            .is_some(),
+        "camera.info@1 is published once the camera answers"
+    );
+    assert_eq!(rig.proxy.registry().len(), 1, "its stream is registered");
+    let offer = rig.request_offer().await;
+    assert_eq!(offer.source_id, SOURCE_ID);
 }

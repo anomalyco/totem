@@ -1045,18 +1045,24 @@ totemd vault seal-secret --adapter /adapters/alarm --name alarm-pin-sam --kind p
 
 ### Cameras
 
-`[camera]`. Connects to one ONVIF camera on your home network
-for live view, motion and person alerts and pan and tilt.
+`[camera]`. Connects to the ONVIF cameras on your home network for live view, motion and person
+alerts and pan and tilt. One entry per camera, as many as you have.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Cameras**. It
-asks for the camera's name, address, user name and password. One camera. The configuration file
-below is the alternative.
+asks for each camera's name, address, port, user name and password. Select **Add another
+device** for each one after the first. The configuration file below is the alternative.
 
-**You need:** the camera's ONVIF address, and the media proxy (`totem-media-proxy`, built from
+**You need:** each camera's ONVIF address, and the media proxy (`totem-media-proxy`, built from
 this repository) running on the same machine as the hub to carry the video.
 
-**Devices that appear:** the camera with its picture, motion and detections, and pan and tilt
+**Devices that appear:** each camera with its picture, motion and detections, and pan and tilt
 if it has them.
+
+Each camera works on its own. A camera that is off, or refuses its password, shows as offline
+and the integration says "1 of 2 devices is not answering" with the reason; the other cameras
+keep working, and the hub keeps trying it. Removing a camera from the list removes its device
+and leaves the others running. A camera's password is kept for that camera only and is only
+ever sent to that camera's own address.
 
 ```toml
 [camera]
@@ -1068,16 +1074,24 @@ source_id = "porch"
 proxy_base = "http://127.0.0.1:8081"
 device_service_url = "http://192.168.1.80/onvif/device_service"
 allowed_cidrs = ["127.0.0.1/32", "192.168.1.80/32"]
+
+[[camera.cameras]]
+name = "camera-garden"
+path = "/cameras/garden"
+source_id = "garden"
+proxy_base = "http://127.0.0.1:8081"
+device_service_url = "http://192.168.1.81/onvif/device_service"
+allowed_cidrs = ["127.0.0.1/32", "192.168.1.81/32"]
 ```
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `name` | none | The name the hub knows the camera by. One camera may leave it out, as a single camera always could; each other camera needs its own, like `camera-garden`. |
+| `path`, `source_id` | none | Where the camera appears in the hub, and its name for the media proxy. Each camera has its own. |
 | `device_service_url` | none | The camera's ONVIF address. Use `https://` when it has a password. |
 | `username`, `password` | none | Camera sign-in. The password is `"${VARIABLE}"`, and `secret_handle` must be set with it. |
 | `proxy_base` | none | The media proxy's address on this machine. |
-
-Only one camera can be set up this way. For more cameras, use [Frigate cameras](#frigate-cameras)
-or [UniFi](#unifi).
+| `allowed_cidrs` | none | The addresses this camera may be reached on: the media proxy's and the camera's own. |
 
 ### Frigate cameras
 

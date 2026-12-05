@@ -12,7 +12,8 @@
 //!
 //! - [`MockCameraBackend::name`] is always `"mock"`.
 //! - [`CameraBackend::probe`] always reports the same capabilities unless a probe failure was
-//!   configured with [`MockCameraBackend::with_probe_failure`].
+//!   configured with [`MockCameraBackend::with_probe_failure`] or
+//!   [`MockCameraBackend::fail_probes`] and not cleared yet.
 //! - [`CameraBackend::poll_events`] drains at most [`MAX_EVENTS_PER_POLL`] events per call, in
 //!   the order they were queued, and keeps the rest for the next call — so a test can assert
 //!   exact ordering and exact batch sizes. It fails instead when a poll failure was configured
@@ -75,8 +76,9 @@ pub struct MockCameraBackend {
     state: Mutex<MockState>,
     /// Whether [`CameraBackend::ptz`] accepts commands.
     ptz_supported: bool,
-    /// When set, [`CameraBackend::probe`] always fails with this message.
-    probe_failure: Option<String>,
+    /// When set, [`CameraBackend::probe`] fails with this message until
+    /// [`MockCameraBackend::stop_failing_probes`] is called.
+    probe_failure: Mutex<Option<String>>,
     /// When set, [`CameraBackend::poll_events`] always fails with this message.
     poll_failure: Mutex<Option<String>>,
 }
@@ -87,6 +89,7 @@ impl fmt::Debug for MockCameraBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let pending = self.state.lock().events.len();
         let poll_failing = self.poll_failure.lock().is_some();
+        let probe_failing = self.probe_failure.lock().is_some();
         f.debug_struct("MockCameraBackend")
             .field("name", &"mock")
             .field("source", &self.source)
@@ -94,7 +97,7 @@ impl fmt::Debug for MockCameraBackend {
             .field("pending_events", &pending)
             .field(
                 "probe_failure",
-                &if self.probe_failure.is_some() {
+                &if probe_failing {
                     "<configured>"
                 } else {
                     "<none>"
@@ -144,7 +147,7 @@ impl MockCameraBackend {
             source,
             state: Mutex::new(MockState::default()),
             ptz_supported: false,
-            probe_failure: None,
+            probe_failure: Mutex::new(None),
             poll_failure: Mutex::new(None),
         })
     }
@@ -195,9 +198,22 @@ impl MockCameraBackend {
     }
 
     /// Makes every [`CameraBackend::probe`] call fail with `message`.
-    pub fn with_probe_failure(mut self, message: impl Into<String>) -> Self {
-        self.probe_failure = Some(bounded_probe_message(message.into()));
+    pub fn with_probe_failure(self, message: impl Into<String>) -> Self {
+        self.fail_probes(message);
         self
+    }
+
+    /// Makes every [`CameraBackend::probe`] call fail with `message` until
+    /// [`MockCameraBackend::stop_failing_probes`] is called: a camera that cannot be reached.
+    pub fn fail_probes(&self, message: impl Into<String>) {
+        let mut guard = self.probe_failure.lock();
+        *guard = Some(bounded_probe_message(message.into()));
+    }
+
+    /// Stops [`MockCameraBackend::fail_probes`], so probes succeed again.
+    pub fn stop_failing_probes(&self) {
+        let mut guard = self.probe_failure.lock();
+        *guard = None;
     }
 
     /// Makes every [`CameraBackend::poll_events`] call fail with `message` until
@@ -247,8 +263,8 @@ impl CameraBackend for MockCameraBackend {
 
     /// Returns fixed capabilities, or the configured probe failure.
     async fn probe(&self) -> CameraResult<CameraCapabilities> {
-        if let Some(message) = &self.probe_failure {
-            return Err(backend_error("mock", message.clone()));
+        if let Some(message) = self.probe_failure.lock().clone() {
+            return Err(backend_error("mock", message));
         }
         let capabilities = CameraCapabilities {
             resolution: Resolution {

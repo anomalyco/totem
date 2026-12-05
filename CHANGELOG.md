@@ -50,6 +50,11 @@ The first version. Totem is built from source; there are no packaged releases.
 - Lutron Caseta pairs from the app with no certificate files: the hub keeps the certificates in
   the vault.
 - Insteon's modem is chosen from the serial ports the hub sees.
+- Cameras: add as many ONVIF cameras as you have, from the app (**Add another device**) or the
+  configuration file, each with its own name, address, port and password. A camera that is off
+  or refuses its password shows as offline with the reason while the others keep working, and
+  removing one leaves the others running. A camera's password is only sent to that camera. A
+  configuration with one camera keeps working unchanged.
 - The Apple Home bridge offers every device it can show by default (`scope = "/**"`).
 - Run in a real home on real equipment: Insteon, Philips Hue, Lutron Caseta, Genie Aladdin
   Connect, Home Assistant, weather, and sunrise and sunset. The others have been tested against
