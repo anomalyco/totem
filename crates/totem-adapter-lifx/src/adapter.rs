@@ -642,7 +642,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &LifxFact) {
         LifxFact::ColorTemp(state) => handle.emit_typed(state),
     };
     if let Err(err) = outcome {
-        tracing::warn!(path = %path, error = %err, "failed to emit LIFX fact");
+        tracing::warn!(path = %path, error = %err, "Could not publish a LIFX change");
     }
 }
 
@@ -713,7 +713,7 @@ async fn apply_effects(
                         tracing::warn!(
                             path = %path,
                             error = %err,
-                            "failed to mount LIFX Thing; forgetting the path and continuing"
+                            "Could not add a LIFX light to the hub; skipping it"
                         );
                         let _ = shell.reduce(LifxInput::Forget { path });
                     }
@@ -723,7 +723,7 @@ async fn apply_effects(
                 Some(handle) => emit_fact(&handle, &path, &fact),
                 None => tracing::warn!(
                     path = %path,
-                    "no mounted LIFX Thing handle for this fact; skipping"
+                    "A LIFX change has no device in the hub; skipping it"
                 ),
             },
             LifxEffect::SendDatagram {
@@ -996,7 +996,7 @@ async fn run_init(rt: AdapterRuntime, shell: Arc<LifxShell>) -> SdkResult<()> {
     tokio::spawn(async move {
         let report_rt = loop_rt.clone();
         if let Err(err) = run_io_loop(loop_rt, loop_shell).await {
-            tracing::warn!(error = %err, "LIFX transport loop exited with error");
+            tracing::warn!(error = %err, "The connection to LIFX lights stopped with an error");
             report_rt.not_connected(&err);
         }
     });

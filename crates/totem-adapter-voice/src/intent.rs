@@ -1318,7 +1318,7 @@ fn emit_intent(rt: &AdapterRuntime<IntentState>, emission: IntentEmission<'_>) {
         decided_at: monotonic_utc_now(),
     };
     if intent.validate().is_err() {
-        tracing::warn!("refusing to emit an invalid voice intent");
+        tracing::warn!("Refused to pass on a voice command the hub could not read");
         return;
     }
     let payload = match serde_json::to_value(&intent) {
@@ -1329,14 +1329,14 @@ fn emit_intent(rt: &AdapterRuntime<IntentState>, emission: IntentEmission<'_>) {
         }
     };
     let Some(thing) = own_thing(rt) else {
-        tracing::warn!("this adapter's own intent Thing is not mounted; dropping the intent");
+        tracing::warn!("Voice control is not set up in the hub; dropping the voice command");
         return;
     };
     if thing
         .emit_caused_by(emission.parent, voice_intent(), payload)
         .is_err()
     {
-        tracing::warn!("failed to emit a voice intent");
+        tracing::warn!("Could not pass on a voice command");
     }
 }
 
@@ -1484,7 +1484,7 @@ async fn handle_turn(rt: &AdapterRuntime<IntentState>, event: &Event, started: I
     let transcript: VoiceTranscript = match serde_json::from_value(event.payload.clone()) {
         Ok(value) => value,
         Err(_) => {
-            tracing::warn!("voice transcript payload is not a valid voice.transcript@1 payload");
+            tracing::warn!("Voice control heard something the hub could not read");
             return;
         }
     };
@@ -1519,7 +1519,7 @@ async fn handle_turn(rt: &AdapterRuntime<IntentState>, event: &Event, started: I
     let views = match cached_registry_view(rt) {
         Ok(value) => value,
         Err(_) => {
-            tracing::warn!("could not read the bus schema registry; failing closed");
+            tracing::warn!("Voice control could not check what devices accept; doing nothing to be safe");
             emit_intent(
                 rt,
                 IntentEmission {
@@ -1671,7 +1671,7 @@ async fn handle_fallback(turn: &Turn<'_>, views: &RegistryView, fallback: &Agent
     };
 
     let Some(thing_id) = views.fallback_thing_id else {
-        tracing::warn!("the agent fallback path is not mounted");
+        tracing::warn!("The assistant that answers other voice questions is not set up in the hub");
         emit_agent_failure(turn, &speaker);
         return;
     };
@@ -1978,7 +1978,7 @@ async fn submit_target_request(
     llm_derived: bool,
 ) -> SubmitOutcome {
     let Some(thing_id) = thing_id else {
-        tracing::warn!("the target path is not mounted; nothing was requested");
+        tracing::warn!("The device a voice command named is not in the hub; nothing was asked");
         return SubmitOutcome::Failed;
     };
     let Ok(path) = Path::new(view.target.path.as_str()) else {

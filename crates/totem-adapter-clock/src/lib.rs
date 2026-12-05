@@ -490,7 +490,7 @@ impl Adapter for ClockAdapter {
                     tracing::warn!(
                         schedule = %sched.spec.name,
                         error = %err,
-                        "failed to emit startup clock tick"
+                        "Could not send the clock's first tick"
                     );
                 }
             }
@@ -556,7 +556,7 @@ impl Adapter for ClockAdapter {
                                     tracing::warn!(
                                         schedule = %schedule,
                                         error = %err,
-                                        "failed to emit automatic clock tick"
+                                        "Could not send a clock tick"
                                     );
                                 }
                             }

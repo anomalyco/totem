@@ -601,7 +601,7 @@ impl Shared {
             return;
         }
         if let Err(err) = rt.mount_thing(&path, names(emitted), names(accepted)) {
-            tracing::warn!(path = %path, error = %err, "failed to mount a Meross thing");
+            tracing::warn!(path = %path, error = %err, "Could not add a Meross device to the hub");
         }
     }
 
@@ -633,7 +633,7 @@ impl Shared {
                         Some(handle) => {
                             if let Ok(name) = schema_name(schema.as_str()) {
                                 if let Err(err) = handle.emit(name, payload) {
-                                    tracing::warn!(path = %path, error = %err, "failed to emit a Meross fact");
+                                    tracing::warn!(path = %path, error = %err, "Could not publish a Meross reading");
                                 }
                             }
                         }
@@ -646,10 +646,10 @@ impl Shared {
                     // Totem's adapter API has no unmount, so a vanished channel is reported
                     // rather than silently forgotten; the codec keeps describing the removal so
                     // a host that can unmount is able to.
-                    tracing::info!(path = %self.bus_path(&key), "a Meross thing is no longer reported by the device");
+                    tracing::info!(path = %self.bus_path(&key), "A Meross device no longer reports one of its parts");
                 }
                 MerossEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "Meross adapter diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The Meross device reported a problem");
                 }
                 MerossEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected rejection during a poll");
@@ -825,7 +825,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 return Err(SdkError::handler(code, message));
             }
             MerossEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "Meross command diagnostic");
+                tracing::warn!(code = %code, message = %message, "A Meross command ran into a problem");
             }
             other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
         }
@@ -949,7 +949,7 @@ async fn verify_garage(
                     accepted,
                 } => shared.mount_thing(&req.runtime, &key, &emitted, &accepted),
                 MerossEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "Meross verification diagnostic");
+                    tracing::warn!(code = %code, message = %message, "Checking a Meross command ran into a problem");
                 }
                 MerossEffect::Rejected { code, message } => {
                     return Err(SdkError::handler(code, message));

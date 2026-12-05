@@ -280,7 +280,7 @@ fn apply_effects(shell: &RoomShell, rt: &AdapterRuntime, effects: Vec<RoomEffect
                         tracing::warn!(
                             path = %path,
                             error = %err,
-                            "failed to mount a room-presence Thing; forgetting the mount"
+                            "Could not add a room presence device to the hub; skipping it"
                         );
                         if let Some(device) = device {
                             let _ = shell.reduce(RoomInput::Forget { device });
@@ -294,14 +294,14 @@ fn apply_effects(shell: &RoomShell, rt: &AdapterRuntime, effects: Vec<RoomEffect
                         tracing::warn!(
                             path = %path,
                             error = %err,
-                            "failed to publish presence.room@1; retrying on the next tick"
+                            "Could not publish who is in a room; trying again on the next tick"
                         );
                         shell.invalidate_device(&payload.device);
                     }
                 }
                 None => tracing::warn!(
                     path = %path,
-                    "no mounted Thing for a presence.room@1 fact; skipping"
+                    "A room presence reading has no device in the hub; skipping it"
                 ),
             },
             RoomEffect::EmitRoomOccupancy {
@@ -317,7 +317,7 @@ fn apply_effects(shell: &RoomShell, rt: &AdapterRuntime, effects: Vec<RoomEffect
                             tracing::warn!(
                                 path = %path,
                                 error = %err,
-                                "failed to publish occupancy@1 for a room"
+                                "Could not publish whether a room is occupied"
                             );
                             failed = true;
                         }
@@ -325,7 +325,7 @@ fn apply_effects(shell: &RoomShell, rt: &AdapterRuntime, effects: Vec<RoomEffect
                             tracing::warn!(
                                 path = %path,
                                 error = %err,
-                                "failed to publish presence.room.occupancy@1 for a room"
+                                "Could not publish how many are in a room"
                             );
                             failed = true;
                         }
@@ -335,7 +335,7 @@ fn apply_effects(shell: &RoomShell, rt: &AdapterRuntime, effects: Vec<RoomEffect
                     }
                     None => tracing::warn!(
                         path = %path,
-                        "no mounted Room Thing for occupancy; skipping"
+                        "A room has no occupancy device in the hub; skipping it"
                     ),
                 }
             }
@@ -368,7 +368,7 @@ async fn run_feeds(
         ) {
             Ok(subscription) => Some(subscription),
             Err(err) => {
-                tracing::warn!(glob = %glob, error = %err, "room-presence bus feed could not subscribe");
+                tracing::warn!(glob = %glob, error = %err, "Room presence could not start following its sensors");
                 None
             }
         },
@@ -388,7 +388,7 @@ async fn run_feeds(
             }
             delivery = next_delivery(&subscription) => {
                 let Some(delivery) = delivery else {
-                    tracing::warn!("room-presence bus feed closed; stopping that feed");
+                    tracing::warn!("Room presence stopped following its sensors; it stops until the hub restarts it");
                     break;
                 };
                 if let Some(ack) = delivery.ack {

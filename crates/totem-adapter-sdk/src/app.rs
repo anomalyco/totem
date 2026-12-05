@@ -1706,7 +1706,7 @@ async fn dispatch_single_request<S>(
                     path = %event.path,
                     schema = %event.schema,
                     error = %err,
-                    "failed to emit correlated response"
+                    "Could not answer a request"
                 );
             }
         }
@@ -1722,7 +1722,7 @@ async fn dispatch_single_request<S>(
                 tracing::warn!(
                     path = %event.path,
                     error = %err,
-                    "failed to emit correlated response"
+                    "Could not answer a request"
                 );
             }
         }
@@ -1747,7 +1747,7 @@ async fn dispatch_single_request<S>(
                 tracing::warn!(
                     path = %event.path,
                     error = %emit_err,
-                    "failed to emit correlated adapter.error@1 response"
+                    "Could not report a failed request"
                 );
             }
         }

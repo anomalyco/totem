@@ -135,7 +135,7 @@ fn static_schema_name(raw: &'static str) -> SchemaName {
             tracing::error!(
                 schema = raw,
                 error = %err,
-                "static aggregate source schema failed to parse"
+                "A combined sensor could not read what its sources report"
             );
             SchemaName::adapter_health()
         }
@@ -442,7 +442,7 @@ pub fn install(
             let Some(thing) = rt.thing(&sensor_path) else {
                 tracing::error!(
                     path = %sensor_path,
-                    "aggregate sensor thing is not mounted; skipping initial state"
+                    "A combined sensor is not set up in the hub; skipping its first reading"
                 );
                 return Ok(());
             };
@@ -465,7 +465,7 @@ pub fn install(
                     tracing::warn!(
                         path = %sensor_path,
                         error = %err,
-                        "failed to emit initial aggregate state"
+                        "Could not publish a combined sensor's first reading"
                     );
                 }
             }
@@ -494,7 +494,7 @@ pub fn install(
                     tracing::error!(
                         path = %sensor_path,
                         source = %source_path,
-                        "aggregate sensor thing is not mounted; source observer not started"
+                        "A combined sensor is not set up in the hub, so it does not follow its sources"
                     );
                     return Ok(());
                 };
@@ -588,7 +588,7 @@ pub fn install(
                                         path = %sensor_path,
                                         source = %source_path,
                                         error = %err,
-                                        "failed to emit aggregate state; will retry on the next source fact"
+                                        "Could not publish a combined sensor's reading; it tries again on the next change"
                                     );
                                 }
                             }

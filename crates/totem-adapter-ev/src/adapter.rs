@@ -818,7 +818,7 @@ impl Shared {
                         continue;
                     }
                     if let Err(err) = rt.mount_thing(&path, names(&emitted), names(&accepted)) {
-                        tracing::warn!(path = %path, error = %err, "failed to mount an EV charger thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add an EV charger device to the hub");
                     }
                 }
                 EvEffect::EmitFact {
@@ -836,7 +836,7 @@ impl Shared {
                         Some(handle) => {
                             if let Ok(name) = schema_name(schema.as_str()) {
                                 if let Err(err) = handle.emit(name, payload) {
-                                    tracing::warn!(path = %path, error = %err, "failed to emit an EV charger fact");
+                                    tracing::warn!(path = %path, error = %err, "Could not publish an EV charger reading");
                                 }
                             }
                         }
@@ -854,7 +854,7 @@ impl Shared {
                 }
                 EvEffect::CloseSession { code, reason } => close = Some((code, reason)),
                 EvEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "EV charger diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The EV charger reported a problem");
                 }
                 EvEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected rejection on the message path");
@@ -972,7 +972,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
             }
             EvEffect::Rejected { code, message } => return Err(SdkError::handler(code, message)),
             EvEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "EV charger command diagnostic");
+                tracing::warn!(code = %code, message = %message, "An EV charger command ran into a problem");
             }
             other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
         }
@@ -1144,7 +1144,7 @@ async fn serve_connection(
     peer: SocketAddr,
 ) {
     if !ip_in_cidrs(peer.ip(), &shared.cidrs) {
-        tracing::warn!(peer = %peer, "refusing an OCPP connection from outside the declared CIDRs");
+        tracing::warn!(peer = %peer, "Refused a charger connection from an address outside the ones allowed for it");
         return;
     }
     if shared.session.lock().is_some() {

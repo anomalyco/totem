@@ -949,7 +949,7 @@ async fn transcribe_and_emit(rt: &AdapterRuntime<SttState>, wake_event: &Event) 
         Err(_) => {
             tracing::warn!(
                 path = %wake_event.path,
-                "voice.wake@1 payload did not match the schema; skipping"
+                "Skipped a wake word the hub could not read"
             );
             return;
         }
@@ -958,7 +958,7 @@ async fn transcribe_and_emit(rt: &AdapterRuntime<SttState>, wake_event: &Event) 
         tracing::warn!(
             path = %wake_event.path,
             error = %err,
-            "voice.wake@1 payload failed validation; skipping"
+            "Skipped a wake word that was not valid"
         );
         return;
     }
@@ -967,7 +967,7 @@ async fn transcribe_and_emit(rt: &AdapterRuntime<SttState>, wake_event: &Event) 
     let Some(clip) = state.clips.take(wake.audio.handle_id) else {
         tracing::warn!(
             path = %wake_event.path,
-            "no audio clip for this wake handle (missing or expired); skipping"
+            "No recording for this wake word (missing or expired); skipping it"
         );
         return;
     };
@@ -1048,7 +1048,7 @@ fn emit_transcripts(rt: &AdapterRuntime<SttState>, wake_event: &Event, transcrip
     let Some(thing) = own_thing(rt) else {
         tracing::warn!(
             path = %wake_event.path,
-            "this adapter's own transcript Thing is not mounted; skipping"
+            "Voice control is not set up in the hub; skipping what it heard"
         );
         return;
     };
@@ -1100,7 +1100,7 @@ fn emit_derived(
         tracing::warn!(
             path = %wake_event.path,
             error = %err,
-            "failed to emit transcript event"
+            "Could not pass on what voice control heard"
         );
     }
 }

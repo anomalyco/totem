@@ -246,7 +246,7 @@ async fn apply_effects(
             AdaptiveLightingEffect::ZoneStatus { zone, status } => {
                 let path = shell.config.zone_path(&zone);
                 let Some(thing) = runtime.thing(&path) else {
-                    tracing::warn!(zone = %zone, path = %path, "zone status thing is not mounted");
+                    tracing::warn!(zone = %zone, path = %path, "The adaptive lighting zone is not set up in the hub, so its status is not shown");
                     continue;
                 };
                 let payload = match serde_json::to_value(&status) {
@@ -262,7 +262,7 @@ async fn apply_effects(
                     None => thing.emit(schema, payload),
                 };
                 if let Err(error) = result {
-                    tracing::warn!(zone = %zone, error = %error, "zone status emit failed");
+                    tracing::warn!(zone = %zone, error = %error, "Could not publish the adaptive lighting zone's status");
                 }
             }
             AdaptiveLightingEffect::Request {

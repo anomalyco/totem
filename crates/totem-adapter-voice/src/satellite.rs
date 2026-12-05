@@ -1038,7 +1038,7 @@ async fn run_wake_loop(rt: AdapterRuntime<VoiceSatelliteState>) -> SdkResult<()>
                     tracing::warn!(
                         path = %config.path,
                         error = ?err,
-                        "rejected a captured wake; no event was emitted"
+                        "Ignored a wake word that could not be used; nothing was sent"
                     );
                     if backoff_or_shutdown(&mut shutdown).await {
                         break;
@@ -1117,7 +1117,7 @@ fn handle_reply_event(state: &VoiceSatelliteState, event: &Event) {
         Err(_) => {
             tracing::warn!(
                 path = %event.path,
-                "discarding a voice.reply@1 payload that did not match the schema"
+                "Skipped a spoken reply the hub could not read"
             );
             return;
         }
@@ -1126,7 +1126,7 @@ fn handle_reply_event(state: &VoiceSatelliteState, event: &Event) {
         tracing::warn!(
             path = %event.path,
             error = ?err,
-            "discarding an invalid voice.reply@1 payload"
+            "Skipped a spoken reply that was not valid"
         );
         return;
     }

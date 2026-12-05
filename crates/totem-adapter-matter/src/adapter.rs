@@ -1824,7 +1824,7 @@ fn pin_or_replace_fabric(
             warn!(
                 previous_fabric = current,
                 new_fabric = incoming,
-                "Matter fabric identity changed; replacing every mounted Thing identity"
+                "The Matter network changed; the hub sets up every Matter device again"
             );
             let handles: Vec<ThingHandle> = guard
                 .by_key
@@ -1851,7 +1851,7 @@ fn pin_or_replace_fabric(
                     Err(err) => warn!(
                         path = %handle.path(),
                         error = %err,
-                        "failed to replace Matter Thing identity after fabric change"
+                        "Could not set up a Matter device again after its network changed"
                     ),
                 }
             }
@@ -2071,7 +2071,7 @@ fn remove_node(shared: &MatterShared, node_id: u64) {
             Err(err) => warn!(
                 path = %handle.path(),
                 error = %err,
-                "failed to replace removed Matter Thing identity"
+                "Could not forget a removed Matter device"
             ),
         }
     }

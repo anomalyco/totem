@@ -509,7 +509,7 @@ impl ConfigAdapter {
                 schema = %schema,
                 request_id = %request.id,
                 error = %err,
-                "failed to emit configuration response"
+                "Could not answer a home layout change"
             );
         }
     }
@@ -526,7 +526,7 @@ impl ConfigAdapter {
             tracing::warn!(
                 revision,
                 error = %error,
-                "could not record that the config.changed@1 audit fact was announced"
+                "Could not note that a home layout change was announced"
             );
         }
     }
@@ -549,7 +549,7 @@ impl ConfigAdapter {
                     request_id = %request.id,
                     revision,
                     error = %err,
-                    "failed to serialise config.changed@1 payload"
+                    "Could not write down a home layout change"
                 );
                 return;
             }
@@ -571,7 +571,7 @@ impl ConfigAdapter {
                     request_id = %request.id,
                     revision,
                     error = %err,
-                    "failed to emit the derived config.changed@1 audit fact; retrying once as a root fact"
+                    "Could not announce a home layout change; trying once more as the hub itself"
                 );
                 let root = Event::fact(
                     request.thing_id,
@@ -588,7 +588,7 @@ impl ConfigAdapter {
                             request_id = %request.id,
                             revision,
                             error = %err,
-                            "failed to emit config.changed@1 as a root fact too; the revision stays unannounced and will be announced at the next startup"
+                            "Could not announce a home layout change; it is announced when the hub next starts"
                         );
                         false
                     }
@@ -653,7 +653,7 @@ impl ConfigAdapter {
                 tracing::warn!(
                     revision = head,
                     error = %err,
-                    "failed to serialise the reconcile config.changed@1 payload"
+                    "Could not write down the home layout check"
                 );
                 return;
             }
@@ -695,7 +695,7 @@ impl ConfigAdapter {
                 schema = %event.schema,
                 request_id = %event.id,
                 emitter = %event.emitter,
-                "refused an unauditable configuration request: its causal hop budget is exhausted, so neither a response nor an audit fact could be emitted"
+                "Refused a home layout change that came through too many steps, so it could be neither answered nor recorded"
             );
             return;
         }
@@ -1518,7 +1518,7 @@ fn response_payload<T: Serialize>(response: &T) -> serde_json::Value {
         Err(err) => {
             tracing::error!(
                 error = %err,
-                "failed to serialise a configuration response payload"
+                "Could not write down the answer to a home layout change"
             );
             json!({
                 "ok": false,

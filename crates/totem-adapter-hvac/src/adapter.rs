@@ -688,7 +688,7 @@ impl Shared {
                     let emitted = names(&emitted);
                     let accepted = names(&accepted);
                     if let Err(err) = rt.mount_thing(&path, emitted, accepted) {
-                        tracing::warn!(path = %path, error = %err, "failed to mount an HVAC thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add a heating or cooling device to the hub");
                     }
                 }
                 HvacEffect::EmitFact {
@@ -705,7 +705,7 @@ impl Shared {
                         Some(handle) => {
                             if let Ok(name) = schema_name(schema.as_str()) {
                                 if let Err(err) = handle.emit(name, payload) {
-                                    tracing::warn!(path = %path, error = %err, "failed to emit an HVAC fact");
+                                    tracing::warn!(path = %path, error = %err, "Could not publish a heating or cooling reading");
                                 }
                             }
                         }
@@ -721,7 +721,7 @@ impl Shared {
                     tracing::info!(path = %self.bus_path(&key), "an HVAC surface is no longer reported by the device");
                 }
                 HvacEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "HVAC adapter diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The heating or cooling device reported a problem");
                 }
                 HvacEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected rejection during a poll");
@@ -740,7 +740,7 @@ impl Shared {
             self.codec.poll_requests(&guard)
         };
         if requests.is_empty() {
-            tracing::warn!("the HVAC codec produced no poll request");
+            tracing::warn!("The heating or cooling device has nothing to ask for");
             return false;
         }
         let mut failure: Option<String> = None;
@@ -857,7 +857,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 return Err(SdkError::handler(code, message));
             }
             HvacEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "HVAC command diagnostic");
+                tracing::warn!(code = %code, message = %message, "A heating or cooling command ran into a problem");
             }
             other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
         }

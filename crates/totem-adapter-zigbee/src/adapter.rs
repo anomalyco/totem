@@ -603,7 +603,7 @@ async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
     let shared = rt.state_arc();
     for filter in shared.codec.subscription_filters() {
         if let Err(err) = shared.transport.subscribe(&filter).await {
-            tracing::warn!(filter = %filter, error = %err, "zigbee transport refused a subscription");
+            tracing::warn!(filter = %filter, error = %err, "The Zigbee server refused to send its updates");
             rt.not_connected(broker_reason(&err));
         }
     }
@@ -618,7 +618,7 @@ async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
             }
             message = shared.transport.next_message() => {
                 let Some(message) = message else {
-                    tracing::warn!("zigbee transport closed; stopping the adapter run loop");
+                    tracing::warn!("The connection to the Zigbee server closed; Zigbee stops until the hub reconnects");
                     break;
                 };
                 let message = match message {
@@ -627,7 +627,7 @@ async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
                         message
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "zigbee transport reported a failure");
+                        tracing::warn!(error = %err, "The connection to the Zigbee server failed");
                         rt.not_connected(broker_reason(&err));
                         continue;
                     }
@@ -680,7 +680,7 @@ fn apply_deltas(rt: &AdapterRuntime<ZigbeeShared>, shell: &mut ShellState, delta
                         tracing::warn!(
                             key = %key,
                             error = %err,
-                            "zigbee state emit refused; a Critical thing must be pinned by the host"
+                            "The hub refused a Zigbee update: a protected device must be approved on the hub first"
                         );
                     }
                 }
@@ -698,7 +698,7 @@ fn apply_deltas(rt: &AdapterRuntime<ZigbeeShared>, shell: &mut ShellState, delta
                     continue;
                 };
                 if let Err(err) = mounted.handle.emit(schema_name, payload.clone()) {
-                    tracing::warn!(key = %key, error = %err, "zigbee event emit refused");
+                    tracing::warn!(key = %key, error = %err, "The hub refused a Zigbee event");
                 }
             }
             ThingDelta::Remove { key } => {
@@ -733,7 +733,7 @@ fn ensure_mounted<'a>(
                 );
             }
             Err(err) => {
-                tracing::warn!(key = %key, error = %err, "zigbee thing could not be mounted");
+                tracing::warn!(key = %key, error = %err, "Could not add a Zigbee device to the hub");
                 return None;
             }
         }

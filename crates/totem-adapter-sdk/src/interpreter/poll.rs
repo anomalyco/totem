@@ -447,7 +447,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                 tracing::warn!(
                     adapter = %self.bindings.name,
                     error = %err,
-                    "adapter command HttpSpec rejected by host"
+                    "The hub refused to send a command to that address"
                 );
                 self.respond_error(
                     ctx,
@@ -476,7 +476,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                     tracing::warn!(
                         adapter = %self.bindings.name,
                         error = %err,
-                        "egress execution failed"
+                        "Could not send a request to the device"
                     );
                     let (code, public_msg) = public_vault_error(&err);
                     self.respond_error(ctx, request, code, public_msg);
@@ -512,7 +512,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
             tracing::warn!(
                 adapter = %self.bindings.name,
                 error = %err,
-                "post-command delta emit failed; continuing to reply"
+                "Could not publish the change after a command; answering anyway"
             );
         }
 
@@ -609,7 +609,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                     tracing::warn!(
                         adapter = %self.bindings.name,
                         error = %err,
-                        "verification HttpSpec rejected by host"
+                        "The hub refused to check a command at that address"
                     );
                     return Confirmation::Failed {
                         code: "http_spec_violation".to_string(),

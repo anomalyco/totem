@@ -665,7 +665,7 @@ impl Shared {
     fn report_failure(&self, input: IrrigationInput) {
         for effect in self.reduce(input) {
             if let IrrigationEffect::Diagnostic { code, message } = effect {
-                tracing::warn!(code = %code, message = %message, "irrigation adapter diagnostic");
+                tracing::warn!(code = %code, message = %message, "The irrigation controller reported a problem");
             }
         }
     }
@@ -692,7 +692,7 @@ impl Shared {
                         continue;
                     }
                     if let Err(err) = rt.mount_thing(&path, names(&emitted), names(&accepted)) {
-                        tracing::warn!(path = %path, error = %err, "failed to mount an irrigation thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add an irrigation zone to the hub");
                         mount_failures.push(key);
                     }
                 }
@@ -721,7 +721,7 @@ impl Shared {
                             path = %path,
                             schema = %schema,
                             error = %err,
-                            "failed to emit an irrigation fact; it will be published again on the next poll"
+                            "Could not publish an irrigation reading; it is published again on the next check"
                         );
                         publish_failures.push((key, schema));
                     }
@@ -733,7 +733,7 @@ impl Shared {
                     tracing::info!(path = %self.bus_path(&key), "an irrigation zone is no longer reported by the controller");
                 }
                 IrrigationEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "irrigation adapter diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The irrigation controller reported a problem");
                 }
                 IrrigationEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected rejection during a poll");
@@ -892,7 +892,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                 return Err(SdkError::handler(code, message));
             }
             IrrigationEffect::Diagnostic { code, message } => {
-                tracing::warn!(code = %code, message = %message, "irrigation command diagnostic");
+                tracing::warn!(code = %code, message = %message, "An irrigation command ran into a problem");
             }
             other => tracing::debug!(effect = ?other, "ignoring an unexpected command effect"),
         }

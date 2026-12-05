@@ -608,7 +608,7 @@ impl Shared {
                         continue;
                     }
                     if let Err(err) = rt.mount_thing(&path, names(&emitted), names(&accepted)) {
-                        tracing::warn!(path = %path, error = %err, "failed to mount a Nest Thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add a Google Nest device to the hub");
                     }
                 }
                 NestEffect::EmitFact {
@@ -621,7 +621,7 @@ impl Shared {
                         Some(handle) => {
                             if let Ok(name) = schema_name(schema.as_str()) {
                                 if let Err(err) = handle.emit(name, payload) {
-                                    tracing::warn!(path = %path, error = %err, "failed to emit a Nest fact");
+                                    tracing::warn!(path = %path, error = %err, "Could not publish a Google Nest reading");
                                 }
                             }
                         }
@@ -638,7 +638,7 @@ impl Shared {
                 }
                 NestEffect::Acknowledge { ack_ids: ids } => ack_ids.extend(ids),
                 NestEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "Nest adapter diagnostic");
+                    tracing::warn!(code = %code, message = %message, "The Google Nest service reported a problem");
                 }
                 NestEffect::Rejected { code, message } => {
                     tracing::warn!(code = %code, message = %message, "unexpected Nest rejection during a poll");
@@ -826,7 +826,7 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
                     return Err(SdkError::handler(code, message));
                 }
                 NestEffect::Diagnostic { code, message } => {
-                    tracing::warn!(code = %code, message = %message, "Nest command diagnostic");
+                    tracing::warn!(code = %code, message = %message, "A Google Nest command ran into a problem");
                 }
                 other => tracing::debug!(effect = ?other, "ignoring an unexpected reply effect"),
             }

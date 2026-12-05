@@ -117,7 +117,7 @@ fn install_schedule(
         let path = init_path.clone();
         async move {
             let Some(thing) = rt.thing(&path) else {
-                tracing::error!(path = %path, "schedule Thing is not mounted; skipping initial state");
+                tracing::error!(path = %path, "A schedule is not set up in the hub; skipping its first state");
                 return Ok(());
             };
             let view = {
@@ -162,7 +162,7 @@ fn install_schedule(
         let path = run_path.clone();
         async move {
             let Some(thing) = rt.thing(&path) else {
-                tracing::error!(path = %path, "schedule Thing is not mounted; clock ticks cannot advance it");
+                tracing::error!(path = %path, "A schedule is not set up in the hub, so it cannot follow the clock");
                 return Ok(());
             };
             let subscription = rt.subscribe_observer(
@@ -188,7 +188,7 @@ fn install_schedule(
                         }
                         let Ok(tick) = serde_json::from_value::<ClockTick>(delivery.event.payload.clone())
                         else {
-                            tracing::warn!(path = %path, "ignoring a clock.tick@1 with an unreadable payload");
+                            tracing::warn!(path = %path, "Ignored a clock tick the hub could not read");
                             continue;
                         };
                         let now_epoch = tick.emitted_at.timestamp();
@@ -201,7 +201,7 @@ fn install_schedule(
                         };
                         if changed {
                             if let Err(err) = thing.emit_typed_caused_by(&delivery.event, &view) {
-                                tracing::error!(path = %path, error = %err, "failed to emit schedule.state@1");
+                                tracing::error!(path = %path, error = %err, "Could not publish a schedule's state");
                             }
                         }
                         for action in effects {
@@ -242,7 +242,7 @@ fn install_waste(
         let path = run_path.clone();
         async move {
             let Some(thing) = rt.thing(&path) else {
-                tracing::error!(path = %path, "waste Thing is not mounted; clock ticks cannot advance it");
+                tracing::error!(path = %path, "A waste collection schedule is not set up in the hub, so it cannot follow the clock");
                 return Ok(());
             };
             let subscription = rt.subscribe_observer(
@@ -268,7 +268,7 @@ fn install_waste(
                         }
                         let Ok(tick) = serde_json::from_value::<ClockTick>(delivery.event.payload.clone())
                         else {
-                            tracing::warn!(path = %path, "ignoring a clock.tick@1 with an unreadable payload");
+                            tracing::warn!(path = %path, "Ignored a clock tick the hub could not read");
                             continue;
                         };
                         let now_epoch = tick.emitted_at.timestamp();
@@ -295,12 +295,12 @@ fn install_waste(
                         };
                         if outcome.changed {
                             if let Err(err) = thing.emit_typed_caused_by(&delivery.event, &outcome.view) {
-                                tracing::error!(path = %path, error = %err, "failed to emit waste.collection@1");
+                                tracing::error!(path = %path, error = %err, "Could not publish a waste collection day");
                             }
                         }
                         if let Some(reminder) = &outcome.reminder {
                             if let Err(err) = thing.emit_typed_caused_by(&delivery.event, reminder) {
-                                tracing::error!(path = %path, error = %err, "failed to emit waste.reminder@1");
+                                tracing::error!(path = %path, error = %err, "Could not publish a waste collection reminder");
                             }
                         }
                         for action in &outcome.effects {

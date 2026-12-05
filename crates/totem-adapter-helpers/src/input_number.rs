@@ -417,7 +417,7 @@ pub fn install_with_store(
                 let Some(thing) = rt.thing(&path) else {
                     tracing::error!(
                         path = %path,
-                        "input number thing was not mounted; initial state not published"
+                        "A number in the hub is not set up; its first value was not published"
                     );
                     return Ok(());
                 };

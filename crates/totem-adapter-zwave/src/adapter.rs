@@ -1020,7 +1020,7 @@ async fn run_connection_loop<T>(
 
     let mut shutdown = rt.shutdown();
     let mut backoff = cfg.initial_backoff;
-    tracing::info!(url = %redact_url(&cfg.server_url), "z-wave adapter connection loop started");
+    tracing::info!(url = %redact_url(&cfg.server_url), "Connecting to the Z-Wave server");
 
     loop {
         if *shutdown.borrow() {
@@ -1090,7 +1090,7 @@ async fn run_connection_loop<T>(
 
     connected.store(false, Ordering::SeqCst);
     drain_commands(&mut command_rx, "z-wave adapter stopped");
-    tracing::info!("z-wave adapter connection loop stopped");
+    tracing::info!("Stopped connecting to the Z-Wave server");
 }
 
 async fn run_session(
@@ -1482,7 +1482,7 @@ fn handle_node_removed(rt: &AdapterRuntime, topology: &RwLock<Topology>, node_id
                     path = %path,
                     retired_thing_id = %mounted.handle.id(),
                     replacement_thing_id = %retired.id(),
-                    "z-wave node removed; retiring the Thing identity"
+                    "A Z-Wave device was removed; the hub forgets it"
                 );
                 // Keep the runtime's cached handle pointing at the current identity so a
                 // node that is added back can never bind to the retired one.
@@ -1495,7 +1495,7 @@ fn handle_node_removed(rt: &AdapterRuntime, topology: &RwLock<Topology>, node_id
                 endpoint = mounted.endpoint,
                 path = %path,
                 error = %err,
-                "could not retire a removed z-wave Thing identity"
+                "Could not forget a removed Z-Wave device"
             ),
         }
     }
@@ -1657,7 +1657,7 @@ fn apply_node(
                         path = %path,
                         node_id = node.node_id,
                         endpoint,
-                        "refusing to downgrade or widen a Critical z-wave Thing from a snapshot"
+                        "Refused to lower or widen a protected Z-Wave device's protection from the Z-Wave server's list"
                     );
                     continue;
                 }
@@ -1679,7 +1679,7 @@ fn apply_node(
                             tracing::warn!(
                                 path = %path,
                                 error = %err,
-                                "could not replace the z-wave Thing identity; keeping the old one"
+                                "Could not set up a Z-Wave device again; keeping the old one"
                             );
                             continue;
                         }
@@ -1692,7 +1692,7 @@ fn apply_node(
                 if topology.read().things.len() >= cfg.max_things {
                     tracing::warn!(
                         limit = cfg.max_things,
-                        "z-wave snapshot exceeds max_things; not mounting '{path}'"
+                        "The Z-Wave network has more devices than the hub takes; not adding '{path}'"
                     );
                     continue;
                 }
@@ -1705,7 +1705,7 @@ fn apply_node(
                 ) {
                     Ok(handle) => handle,
                     Err(err) => {
-                        tracing::warn!(path = %path, error = %err, "could not mount z-wave Thing");
+                        tracing::warn!(path = %path, error = %err, "Could not add a Z-Wave device to the hub");
                         continue;
                     }
                 }

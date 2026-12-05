@@ -307,7 +307,7 @@ impl PresenceHub {
             parent,
             &house_provenance,
         ) {
-            tracing::warn!(error = %err, "house presence emit failed after a signal");
+            tracing::warn!(error = %err, "Could not publish who is home after a change");
         }
 
         Ok(update.presence)
@@ -341,7 +341,7 @@ impl PresenceHub {
                         tracing::warn!(
                             person = %update.person,
                             error = %err,
-                            "presence tick emit failed"
+                            "Could not publish a presence update"
                         );
                     }
                 }
@@ -349,7 +349,7 @@ impl PresenceHub {
                     tracing::warn!(
                         person = %update.person,
                         error = %err,
-                        "no mounted Thing for tracked person"
+                        "A tracked person is not set up in the hub"
                     );
                 }
             }
@@ -357,7 +357,7 @@ impl PresenceHub {
 
         // M16: the house aggregate is always attempted, even after a per-person failure.
         if let Err(err) = self.emit_house(rt, &house, evaluated_at, None, &house_provenance) {
-            tracing::warn!(error = %err, "house presence tick emit failed");
+            tracing::warn!(error = %err, "Could not publish who is home");
         }
 
         Ok(())

@@ -444,7 +444,7 @@ async fn run_serial_loop<T, C, F>(
                                     if rx_buf.len() == len_before && !rx_buf.is_empty() {
                                         tracing::warn!(
                                             buffered = rx_buf.len(),
-                                            "serial codec made no progress; dropping one byte"
+                                            "The device sent bytes the hub cannot read; skipping one byte"
                                         );
                                         rx_buf.advance(1);
                                     }
@@ -470,7 +470,7 @@ async fn run_serial_loop<T, C, F>(
                         }
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "serial byte transport read error");
+                        tracing::warn!(error = %err, "Could not read from the device's serial port");
                         break;
                     }
                 }

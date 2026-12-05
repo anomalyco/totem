@@ -1807,7 +1807,7 @@ fn spawn_script_run(
                         tracing::warn!(
                             flow_id = %spec.id,
                             outcome = ?other,
-                            "post-script transform steps did not produce an immediate emission"
+                            "A routine step that changes a reading produced nothing to send"
                         );
                         None
                     }
@@ -2486,7 +2486,7 @@ fn dispatch_outputs(
         tracing::warn!(
             flow_id = %spec.id,
             unresolved = built.unresolved_count,
-            "skipped flow emit action(s) because target path is not mounted"
+            "A routine skipped a step because its device is not in the hub"
         );
     }
 
@@ -2499,7 +2499,7 @@ fn dispatch_outputs(
                         .fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(
                         flow_id = %spec.id,
-                        "dropped flow request due to max concurrent in-flight request cap"
+                        "A routine skipped a step because too many of its steps are already waiting"
                     );
                     continue;
                 };
@@ -2548,7 +2548,7 @@ fn dispatch_outputs(
                             tracing::warn!(
                                 flow_id = %flow_id,
                                 error = %err,
-                                "flow request submission failed"
+                                "A routine could not ask a device to act"
                             );
                         }
                     }
@@ -2571,7 +2571,7 @@ fn dispatch_outputs(
                     tracing::warn!(
                         flow_id = %spec.id,
                         error = %err,
-                        "flow fact emission failed"
+                        "A routine could not publish a change"
                     );
                 }
             },
@@ -3607,7 +3607,7 @@ async fn dispatch_scene_activation(
         }
         changed = shutdown.changed() => {
             if changed.is_err() || *shutdown.borrow() {
-                tracing::warn!("scene activation aborted because the adapter is shutting down");
+                tracing::warn!("A scene stopped part way because the hub is shutting down");
                 set.abort_all();
             }
         }

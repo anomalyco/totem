@@ -479,7 +479,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &UnifiFact) {
         UnifiFact::Availability(availability) => handle.emit_typed(availability),
     };
     if let Err(err) = outcome {
-        tracing::warn!(path = %path, error = %err, "failed to emit unifi fact");
+        tracing::warn!(path = %path, error = %err, "Could not publish a UniFi reading");
     }
 }
 
@@ -547,7 +547,7 @@ async fn apply_effects(
                         tracing::warn!(
                             path = %path,
                             error = %err,
-                            "failed to mount unifi Thing; forgetting the path and continuing"
+                            "Could not add a UniFi device to the hub; skipping it"
                         );
                         let _ = shell.reduce(UnifiInput::Forget { path });
                     }
@@ -557,7 +557,7 @@ async fn apply_effects(
                 Some(handle) => emit_fact(&handle, &path, &fact),
                 None => tracing::warn!(
                     path = %path,
-                    "no mounted unifi Thing handle for this fact; skipping"
+                    "A UniFi reading has no device in the hub; skipping it"
                 ),
             },
             UnifiEffect::HttpGet { request } => {
@@ -707,7 +707,7 @@ async fn run_init(rt: AdapterRuntime, shell: Arc<UnifiShell>) -> SdkResult<()> {
     tokio::spawn(async move {
         let report_rt = loop_rt.clone();
         if let Err(err) = run_io_loop(loop_rt, loop_shell).await {
-            tracing::warn!(error = %err, "unifi transport loop exited with an error");
+            tracing::warn!(error = %err, "The connection to UniFi stopped with an error");
             report_rt.not_connected(&err);
         }
     });

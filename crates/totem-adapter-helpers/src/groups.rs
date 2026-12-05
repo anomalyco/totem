@@ -1210,7 +1210,7 @@ fn apply_fact(state: &mut GroupState, target: &ObserverTarget, event: &Event) {
             None => tracing::warn!(
                 member = %target.path,
                 schema = %target.schema,
-                "member state schema has no readable state field"
+                "A group member's state cannot be read"
             ),
         }
     }
@@ -1220,7 +1220,7 @@ fn apply_fact(state: &mut GroupState, target: &ObserverTarget, event: &Event) {
             None => tracing::warn!(
                 member = %target.path,
                 schema = %target.schema,
-                "member level schema has no readable level field"
+                "A group member's level cannot be read"
             ),
         }
     }
@@ -1700,7 +1700,7 @@ async fn observe(
         tracing::error!(
             group = %group_path,
             member = %target.path,
-            "virtual group thing is not mounted; member observation disabled"
+            "A group is not set up in the hub, so it does not follow its members"
         );
         return Ok(());
     };
@@ -1754,7 +1754,7 @@ async fn observe(
                             group = %group_path,
                             member = %target.path,
                             error = %err,
-                            "failed to emit virtual group state"
+                            "Could not publish a group's state"
                         ),
                     }
                 }
@@ -1906,7 +1906,7 @@ pub fn install_with_limiter(
             let Some(thing) = rt.thing(group_path.as_str()) else {
                 tracing::error!(
                     group = %group_path,
-                    "virtual group thing is not mounted; no initial state emitted"
+                    "A group is not set up in the hub; its first state was not published"
                 );
                 return Ok(());
             };
@@ -1921,7 +1921,7 @@ pub fn install_with_limiter(
                     Err(err) => tracing::warn!(
                         group = %group_path,
                         error = %err,
-                        "failed to emit the initial virtual group state"
+                        "Could not publish a group's first state"
                     ),
                 }
             }

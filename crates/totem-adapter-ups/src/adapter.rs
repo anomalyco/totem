@@ -391,7 +391,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &UpsFact) {
         UpsFact::Power(state) => handle.emit_typed(state),
     };
     if let Err(err) = outcome {
-        tracing::warn!(path = %path, error = %err, "failed to emit UPS fact");
+        tracing::warn!(path = %path, error = %err, "Could not publish a UPS reading");
     }
 }
 
@@ -433,7 +433,7 @@ async fn apply_effects(
                         tracing::warn!(
                             path = %path,
                             error = %err,
-                            "failed to mount UPS Thing; forgetting the path and continuing"
+                            "Could not add a UPS to the hub; skipping it"
                         );
                         let _ = shell.reduce(UpsInput::Forget { path });
                     }
@@ -443,7 +443,7 @@ async fn apply_effects(
                 Some(handle) => emit_fact(&handle, &path, &fact),
                 None => tracing::warn!(
                     path = %path,
-                    "no mounted UPS Thing handle for this fact; skipping"
+                    "A UPS reading has no device in the hub; skipping it"
                 ),
             },
             UpsEffect::ReportProblem {

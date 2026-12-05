@@ -1486,7 +1486,7 @@ impl HaBridgeAdapter {
                             from = %old_path,
                             to = %desired_path,
                             error = %err,
-                            "could not move bridged Thing path; keeping previous mount"
+                            "Could not move a Home Assistant device to its new place; keeping the old one"
                         );
                     }
                 }
@@ -1513,7 +1513,7 @@ impl HaBridgeAdapter {
                     warn!(
                         path = %desired_path,
                         error = %err,
-                        "failed to register bridged Thing"
+                        "Could not add a Home Assistant device to the hub"
                     );
                     return;
                 }
@@ -1579,7 +1579,7 @@ impl HaBridgeAdapter {
                     warn!(
                         path = %binding.path,
                         error = %err,
-                        "failed to emit projected Fact Event"
+                        "Could not publish a Home Assistant device's change"
                     );
                 }
             }
@@ -1655,7 +1655,7 @@ impl HaBridgeAdapter {
                             }
                         }
                         Err(err) => {
-                            warn!(error = %err, "malformed state_changed payload");
+                            warn!(error = %err, "Home Assistant sent a change the hub could not read");
                         }
                     }
                 }
@@ -1681,7 +1681,7 @@ impl HaBridgeAdapter {
                             self.manifest.principal_kind.origin(),
                         );
                         if let Err(err) = ctx.emit(response) {
-                            warn!(error = %err, "failed to emit correlated confirmation Event");
+                            warn!(error = %err, "Could not confirm a Home Assistant command");
                         }
                     } else {
                         let api_err = error.unwrap_or(HaApiError {
@@ -1952,7 +1952,7 @@ fn emit_error_response(ctx: &AdapterContext, request: &Event, code: &str, messag
         Origin::Adapter,
     );
     if let Err(err) = ctx.emit(response) {
-        warn!(error = %err, "failed to emit correlated error response Event");
+        warn!(error = %err, "Could not report a failed Home Assistant command");
     }
 }
 

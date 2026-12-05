@@ -446,7 +446,7 @@ fn perform_mounts(
                     tracing::warn!(
                         path = %path,
                         error = %err,
-                        "failed to mount a discovered LEAP Thing; continuing discovery"
+                        "Could not add a Lutron device it found; looking for the rest"
                     );
                     let mut guard = reducer.write();
                     guard.reduce(LutronInput::Forget { path });
