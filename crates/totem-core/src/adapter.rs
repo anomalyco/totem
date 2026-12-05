@@ -134,6 +134,8 @@ pub struct AdapterContext {
     manifest: Arc<AdapterManifest>,
     bus: Arc<EventBus>,
     supervisor: Weak<Supervisor>,
+    /// The launch this context belongs to; a stopped launch may no longer mount.
+    generation: u64,
 }
 
 impl AdapterContext {
@@ -171,12 +173,40 @@ impl AdapterContext {
                 self.manifest.owned_prefix
             )));
         }
+        // Held across the mount, so a stop (and the retiring of what this adapter mounted)
+        // happens either before the check or after the mount, never in between.
+        let supervisor = self.supervisor.upgrade();
+        let entries = supervisor.as_ref().map(|sup| sup.entries.read());
+        self.ensure_current(entries.as_deref())?;
         self.bus.paths().register_owned(
             path,
             schemas_emitted,
             schemas_accepted,
             self.manifest.principal.clone(),
         )
+    }
+
+    /// Refuses once this launch of the adapter was stopped or replaced: a stopping adapter
+    /// that is still finishing its work must not mount anything, or what it mounts outlives
+    /// it, listed and impossible to control.
+    fn ensure_current(
+        &self,
+        entries: Option<&HashMap<PrincipalId, SupervisedEntry>>,
+    ) -> Result<(), CoreError> {
+        let current = entries
+            .and_then(|entries| entries.get(&self.manifest.principal))
+            .is_some_and(|entry| {
+                entry.generation == self.generation
+                    && matches!(entry.status, AdapterStatus::Starting | AdapterStatus::Running)
+            });
+        if current {
+            Ok(())
+        } else {
+            Err(CoreError::Denied(format!(
+                "adapter '{}' has stopped and can no longer mount anything",
+                self.manifest.principal
+            )))
+        }
     }
 
     /// Mounts an alias path for `thing_id`, enforcing `BusAction::Mount` on BOTH source and destination.
@@ -214,7 +244,11 @@ impl AdapterContext {
                 self.manifest.owned_prefix
             )));
         }
+        let supervisor = self.supervisor.upgrade();
+        let entries = supervisor.as_ref().map(|sup| sup.entries.read());
+        self.ensure_current(entries.as_deref())?;
         let result = self.bus.paths().replace_hardware(path)?;
+        drop(entries);
         self.bus.evict_retained_for_thing(result.previous_id);
         Ok(result)
     }
@@ -907,6 +941,7 @@ impl Supervisor {
             manifest: Arc::new(manifest.clone()),
             bus: Arc::clone(&self.bus),
             supervisor: Arc::downgrade(self),
+            generation: launch_gen,
         };
         let sup_weak = Arc::downgrade(self);
         let task_principal = principal.clone();

@@ -567,6 +567,23 @@ fn integration_owns(id: &str, owner: &PrincipalId) -> bool {
         })
 }
 
+/// Adds the principals one start attempt started to the integration's known principals when
+/// the attempt ends, however it ends.
+struct RecordStarted {
+    id: &'static str,
+    collected: Arc<StdMutex<Vec<PrincipalId>>>,
+    known: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
+}
+
+impl Drop for RecordStarted {
+    fn drop(&mut self) {
+        let principals = self.collected.lock().map(|list| list.clone()).unwrap_or_default();
+        if let Ok(mut known) = self.known.lock() {
+            known.entry(self.id).or_default().extend(principals);
+        }
+    }
+}
+
 /// Grace period for an integration's task to stop its Adapters and end.
 const INTEGRATION_STOP_WAIT: Duration = Duration::from_secs(5);
 
@@ -1585,6 +1602,14 @@ impl DaemonRuntime {
                 let context = Arc::clone(&context);
                 let started_principals = Arc::clone(&started_principals);
                 Box::pin(async move {
+                    // Recorded even when the attempt is dropped half-way (the integration was
+                    // changed or turned off while it was still starting), so whatever it had
+                    // started and mounted by then can be found and retired.
+                    let _record = RecordStarted {
+                        id,
+                        collected: Arc::clone(&collected),
+                        known: Arc::clone(&started_principals),
+                    };
                     let result = STARTED_PRINCIPALS
                         .scope(Arc::clone(&collected), start_integration(id, &context))
                         .await;
@@ -1592,9 +1617,6 @@ impl DaemonRuntime {
                         .lock()
                         .map(|list| list.clone())
                         .unwrap_or_default();
-                    if let Ok(mut known) = started_principals.lock() {
-                        known.entry(id).or_default().extend(principals.iter().cloned());
-                    }
                     StartAttempt {
                         principals,
                         result: result.map_err(|err| err.to_string()),

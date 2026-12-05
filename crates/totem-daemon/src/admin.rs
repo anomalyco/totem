@@ -857,6 +857,10 @@ impl Inner {
         }
         managed::write_file(&current.daemon.data_dir, id, &contents).map_err(internal)?;
         self.runtime.stop(id).await;
+        // Whatever it mounted goes with it: a device the new settings leave out (or rename)
+        // is not left listed, and a turned-off integration lists nothing. The devices that
+        // stay mount again with the same ids when it starts.
+        self.runtime.retire_things(id);
         self.runtime.swap_config(candidate);
         books.managed.insert(
             id.to_string(),
