@@ -588,7 +588,13 @@ pub struct StatsQueryResult {
 pub struct RecorderStore {
     conn: Mutex<Connection>,
     series_dropped: AtomicU64,
+    /// Raw events held, kept exact with every insert and delete (and recounted by each
+    /// sweep), so recording an event below the `max_events` limit never walks the history.
+    rows: AtomicU64,
 }
+
+/// Largest the write-ahead file is left after SQLite folds it back into the database.
+const WAL_SIZE_LIMIT_BYTES: i64 = 1024 * 1024;
 
 impl RecorderStore {
     /// Opens or creates a SQLite store according to `storage`.
@@ -621,6 +627,14 @@ impl RecorderStore {
                 .map_err(|e| {
                     CoreError::Adapter(format!("failed to configure sqlite WAL mode: {e}"))
                 })?;
+            // Without a limit SQLite reuses the write-ahead file at its largest size forever;
+            // with one, every checkpoint shrinks it back.
+            conn.query_row(
+                &format!("PRAGMA journal_size_limit = {WAL_SIZE_LIMIT_BYTES}"),
+                [],
+                |_| Ok(()),
+            )
+            .map_err(|e| CoreError::Adapter(format!("failed to limit the sqlite WAL size: {e}")))?;
             restrict_sqlite_file_permissions(path)?;
         }
 
@@ -657,9 +671,11 @@ impl RecorderStore {
             restrict_sqlite_file_permissions(path)?;
         }
 
+        let rows = count_rows(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             series_dropped: AtomicU64::new(0),
+            rows: AtomicU64::new(rows),
         })
     }
 
@@ -784,8 +800,9 @@ impl RecorderStore {
 
         tx.commit()
             .map_err(|e| CoreError::Adapter(format!("failed to commit recorder event: {e}")))?;
+        self.rows.fetch_add(inserted as u64, Ordering::Relaxed);
 
-        Self::purge_locked(&conn, policy, now)
+        Self::purge_locked(&conn, policy, now, &self.rows)
     }
 
     /// Applies one event's top-level numeric payload fields to all statistics resolutions.
@@ -897,17 +914,31 @@ impl RecorderStore {
     /// `recorded_at_ns`, so a forged emitter timestamp can neither resurrect nor protect a
     /// bucket. All cutoff arithmetic uses [`DateTime::checked_sub_signed`], so an extreme
     /// configured duration removes nothing instead of panicking (M2/L1).
+    ///
+    /// The periodic sweep also recounts the events held and folds the write-ahead file back
+    /// into the database, truncating it, so it does not stay at its largest size.
     pub fn purge(&self, policy: &RetentionPolicy, now: DateTime<Utc>) -> Result<usize, CoreError> {
         let conn = self.conn.lock();
-        Self::purge_locked(&conn, policy, now)
+        let deleted = Self::purge_locked(&conn, policy, now, &self.rows)?;
+        self.rows.store(count_rows(&conn)?, Ordering::Relaxed);
+        // `busy` when a reader holds the file open is fine: the next sweep finishes it.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(|e| CoreError::Adapter(format!("failed to checkpoint the recorder WAL: {e}")))?;
+        Ok(deleted)
     }
 
     fn purge_locked(
         conn: &Connection,
         policy: &RetentionPolicy,
         now: DateTime<Utc>,
+        rows: &AtomicU64,
     ) -> Result<usize, CoreError> {
         let mut deleted = 0usize;
+        let mut forget = |n: usize| {
+            deleted = deleted.saturating_add(n);
+            // Every writer holds the connection's lock, so this is never raced.
+            rows.store(rows.load(Ordering::Relaxed).saturating_sub(n as u64), Ordering::Relaxed);
+        };
 
         if let Some(cutoff_ns) = cutoff_ns(now, policy.max_age()) {
             let n = conn
@@ -916,27 +947,32 @@ impl RecorderStore {
                     rusqlite::params![cutoff_ns],
                 )
                 .map_err(|e| CoreError::Adapter(format!("failed to purge expired events: {e}")))?;
-            deleted = deleted.saturating_add(n);
+            forget(n);
         }
 
         if let Some(max_events) = policy.max_events {
-            let n = if max_events == 0 {
-                conn.execute("DELETE FROM recorded_events", [])
-            } else {
-                conn.execute(
-                    "DELETE FROM recorded_events
-                     WHERE seq NOT IN (
-                         SELECT seq FROM recorded_events
-                         ORDER BY recorded_at_ns DESC, seq DESC
-                         LIMIT ?1
-                     )",
-                    rusqlite::params![max_events as i64],
-                )
+            // Only the oldest events above the limit are looked at, so recording below the
+            // limit costs nothing however long the history is.
+            let excess = rows.load(Ordering::Relaxed).saturating_sub(max_events as u64);
+            if max_events == 0 || excess > 0 {
+                let n = if max_events == 0 {
+                    conn.execute("DELETE FROM recorded_events", [])
+                } else {
+                    conn.execute(
+                        "DELETE FROM recorded_events
+                         WHERE seq IN (
+                             SELECT seq FROM recorded_events
+                             ORDER BY recorded_at_ns ASC, seq ASC
+                             LIMIT ?1
+                         )",
+                        rusqlite::params![i64::try_from(excess).unwrap_or(i64::MAX)],
+                    )
+                }
+                .map_err(|e| {
+                    CoreError::Adapter(format!("failed to enforce max_events retention: {e}"))
+                })?;
+                forget(n);
             }
-            .map_err(|e| {
-                CoreError::Adapter(format!("failed to enforce max_events retention: {e}"))
-            })?;
-            deleted = deleted.saturating_add(n);
         }
 
         for (resolution, max_age) in [
@@ -1569,6 +1605,13 @@ fn age_to_chrono(age: Duration) -> chrono::Duration {
 ///
 /// Returns `None` when no `age` is configured or when the subtraction overflows `DateTime`,
 /// so an extreme configured duration removes nothing instead of panicking (M2/L1).
+/// The raw events `conn` holds.
+fn count_rows(conn: &Connection) -> Result<u64, CoreError> {
+    conn.query_row("SELECT count(*) FROM recorded_events", [], |row| row.get::<_, i64>(0))
+        .map(|n| u64::try_from(n).unwrap_or(0))
+        .map_err(|e| CoreError::Adapter(format!("failed to count recorded events: {e}")))
+}
+
 fn cutoff_ns(now: DateTime<Utc>, age: Option<Duration>) -> Option<i64> {
     let age = age?;
     now.checked_sub_signed(age_to_chrono(age))
@@ -1604,4 +1647,77 @@ fn restrict_sqlite_file_permissions(_db_path: &std::path::Path) -> Result<(), Co
 fn timestamp_to_ns(ts: DateTime<Utc>) -> i64 {
     ts.timestamp_nanos_opt()
         .unwrap_or_else(|| ts.timestamp_micros().saturating_mul(1_000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use totem_adapter_sdk::totem_core::{Origin, Path, PrincipalId, SchemaName};
+
+    fn fact(thing: ThingId, n: usize) -> Event {
+        Event::fact(
+            thing,
+            Path::new("/home/porch/light").unwrap(),
+            SchemaName::parse("switch@1").unwrap(),
+            serde_json::json!({ "on": n.is_multiple_of(2), "n": n }),
+            PrincipalId::new("/adapters/lights").unwrap(),
+            Origin::Adapter,
+        )
+    }
+
+    /// SQLite instructions one `record` runs, counted in steps of 100.
+    fn steps_to_record(store: &RecorderStore, event: &Event, policy: &RetentionPolicy) -> u64 {
+        let steps = Arc::new(AtomicU64::new(0));
+        {
+            let counter = Arc::clone(&steps);
+            store.conn.lock().progress_handler(
+                100,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            );
+        }
+        store.record(event, policy, Utc::now()).unwrap();
+        store.conn.lock().progress_handler(100, None::<fn() -> bool>);
+        steps.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn recording_below_the_limit_never_walks_the_history() {
+        let store = RecorderStore::open(&RecorderStorage::InMemory).unwrap();
+        let policy = RetentionPolicy::default().with_max_events(Some(1_000_000)).with_max_age(None);
+        let thing = ThingId::mint();
+        let small = steps_to_record(&store, &fact(thing, 0), &policy);
+        for n in 1..5_000 {
+            store.record(&fact(thing, n), &policy, Utc::now()).unwrap();
+        }
+        let large = steps_to_record(&store, &fact(thing, 5_000), &policy);
+        // The same work for one event whether 1 or 5,000 are held (a little slack for the
+        // index growing a level).
+        assert!(large <= small * 2 + 10, "one event cost {small} steps with 1 held and {large} with 5,000");
+        assert_eq!(store.rows.load(Ordering::Relaxed), 5_001);
+    }
+
+    #[test]
+    fn the_limit_keeps_exactly_the_newest_events() {
+        let store = RecorderStore::open(&RecorderStorage::InMemory).unwrap();
+        let policy = RetentionPolicy::default().with_max_events(Some(10)).with_max_age(None);
+        let thing = ThingId::mint();
+        for n in 0..25 {
+            store.record(&fact(thing, n), &policy, Utc::now()).unwrap();
+            assert_eq!(store.rows.load(Ordering::Relaxed), (n as u64 + 1).min(10));
+        }
+        let conn = store.conn.lock();
+        let kept: Vec<i64> = conn
+            .prepare("SELECT json_extract(event_json, '$.payload.n') FROM recorded_events ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(kept, (15..25).collect::<Vec<i64>>());
+        assert_eq!(count_rows(&conn).unwrap(), 10);
+    }
 }

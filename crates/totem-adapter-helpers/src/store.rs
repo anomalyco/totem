@@ -19,19 +19,27 @@
 //!   and renamed over the old one, so a crash leaves either the old or the new file, never half
 //!   of one.
 //! - **Writes happen in the order the values changed.** A helper saves while it still holds its
-//!   own state guard, and the store serialises writes behind its own lock (always taken after a
+//!   own state guard, and the store keeps values behind its own lock (always taken after a
 //!   helper's guard, never before), so two quick changes can never land on disk in the opposite
-//!   order.
+//!   order: the file only ever moves forward to a newer set of values.
+//! - **Nobody waits for the disk.** A change is kept in memory at once and written by the
+//!   store's own writer thread, which writes the newest values each time and folds changes made
+//!   during a write into the next one. A helper answers without waiting for a sync, and a
+//!   thread of the hub's async runtime never blocks on one, so a slow disk can stall neither a
+//!   toggle nor the rest of the hub. Dropping the store, or opening the same file again, first
+//!   finishes every write already asked for; [`HelperStore::flush`] does the same on demand.
 //! - **A store that cannot be read or written never stops a helper.** An unreadable file is
 //!   reported and the helpers start from their configured values; a failed write is reported
 //!   and the helper keeps working with the value it already published.
 //! - **Removed helpers are forgotten.** Values of helpers that are no longer configured are
 //!   dropped when the adapter is built, so a helper added again later starts fresh.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Weak};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -57,16 +65,169 @@ struct StoreFile {
 /// tests; [`HelperStore::open`] keeps values in a file.
 #[derive(Debug)]
 pub struct HelperStore {
-    file: Option<PathBuf>,
-    saved: Mutex<BTreeMap<String, Value>>,
+    saved: Arc<Mutex<BTreeMap<String, Value>>>,
+    writer: Option<Writer>,
+}
+
+/// Longest a flush waits for the writer before giving up (the value stays in memory).
+const FLUSH_WAIT: Duration = Duration::from_secs(10);
+
+/// The store's own writer thread and what it has been asked to do.
+#[derive(Debug)]
+struct Writer {
+    shared: Arc<WriterShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+struct WriterShared {
+    file: PathBuf,
+    progress: std::sync::Mutex<Progress>,
+    changed: Condvar,
+    /// Closed while a test holds the writer still.
+    #[cfg(test)]
+    gate: std::sync::Mutex<bool>,
+    #[cfg(test)]
+    gate_changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Progress {
+    /// Writes asked for so far.
+    wanted: u64,
+    /// Writes finished so far (a write covers every one asked for before it began).
+    written: u64,
+    stop: bool,
+}
+
+/// Writers alive in this process, by file, so a store opening a file first lets the previous
+/// store of that file finish writing it.
+fn open_writers() -> &'static Mutex<HashMap<PathBuf, Weak<WriterShared>>> {
+    static OPEN: std::sync::OnceLock<Mutex<HashMap<PathBuf, Weak<WriterShared>>>> = std::sync::OnceLock::new();
+    OPEN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+impl WriterShared {
+    fn ask(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        progress.wanted += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits until every write asked for so far has finished, or [`FLUSH_WAIT`] passed.
+    fn flush(&self) {
+        let until = Instant::now() + FLUSH_WAIT;
+        let mut progress = self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target = progress.wanted;
+        while progress.written < target {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                tracing::warn!(file = %self.file.display(), "the helpers' values are still being written");
+                return;
+            }
+            progress = self
+                .changed
+                .wait_timeout(progress, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+    }
+
+    /// The writer thread: writes the newest values whenever a write was asked for.
+    fn run(&self, saved: &Mutex<BTreeMap<String, Value>>) {
+        loop {
+            let target = {
+                let mut progress = self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while progress.written == progress.wanted && !progress.stop {
+                    progress = self.changed.wait(progress).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                if progress.written == progress.wanted {
+                    return;
+                }
+                progress.wanted
+            };
+            #[cfg(test)]
+            {
+                let mut open = self.gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = self.gate_changed.wait(open).unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+            // Read after the asks it covers, so the file never misses a change it reports.
+            let snapshot = saved.lock().clone();
+            if let Err(err) = write_file(&self.file, &snapshot) {
+                tracing::warn!(
+                    file = %self.file.display(),
+                    error = %err,
+                    "could not keep the helpers' values; they are kept until the hub restarts"
+                );
+            }
+            let mut progress = self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            progress.written = target;
+            self.changed.notify_all();
+        }
+    }
+}
+
+impl Writer {
+    fn start(file: PathBuf, saved: &Arc<Mutex<BTreeMap<String, Value>>>) -> Self {
+        let shared = Arc::new(WriterShared {
+            file: file.clone(),
+            progress: std::sync::Mutex::new(Progress::default()),
+            changed: Condvar::new(),
+            #[cfg(test)]
+            gate: std::sync::Mutex::new(true),
+            #[cfg(test)]
+            gate_changed: Condvar::new(),
+        });
+        let thread = {
+            let shared = Arc::clone(&shared);
+            let saved = Arc::clone(saved);
+            std::thread::Builder::new()
+                .name("helpers-store".to_owned())
+                .spawn(move || shared.run(&saved))
+                .map_err(|err| tracing::warn!(error = %err, "the helpers' writer could not start"))
+                .ok()
+        };
+        open_writers().lock().insert(file, Arc::downgrade(&shared));
+        Self { shared, thread }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.thread.is_none() {
+            return;
+        }
+        {
+            let mut progress = self.shared.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            progress.stop = true;
+            self.shared.changed.notify_all();
+        }
+        // Every write asked for is finished before the thread ends.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let mut open = open_writers().lock();
+        if open.get(&self.shared.file).is_some_and(|live| live.as_ptr() == Arc::as_ptr(&self.shared)) {
+            open.remove(&self.shared.file);
+        }
+    }
 }
 
 impl HelperStore {
     /// A store that keeps values only while the hub runs.
     pub fn in_memory() -> Self {
         Self {
-            file: None,
-            saved: Mutex::new(BTreeMap::new()),
+            saved: Arc::new(Mutex::new(BTreeMap::new())),
+            writer: None,
+        }
+    }
+
+    /// Waits until every change made so far is on disk (or a writer that cannot write gave up).
+    pub fn flush(&self) {
+        if let Some(writer) = &self.writer {
+            writer.shared.flush();
         }
     }
 
@@ -77,6 +238,12 @@ impl HelperStore {
     /// values; it is replaced by the next change.
     pub fn open(file: impl Into<PathBuf>) -> Self {
         let file = file.into();
+        // A store of the same file still alive in this hub (the helpers before a restart of
+        // the integration) finishes its writes first, so nothing it was asked to keep is lost.
+        let previous = open_writers().lock().get(&file).and_then(Weak::upgrade);
+        if let Some(previous) = previous {
+            previous.flush();
+        }
         let saved = match read_file(&file) {
             Ok(saved) => saved,
             Err(problem) => {
@@ -88,10 +255,9 @@ impl HelperStore {
                 BTreeMap::new()
             }
         };
-        Self {
-            file: Some(file),
-            saved: Mutex::new(saved),
-        }
+        let saved = Arc::new(Mutex::new(saved));
+        let writer = Writer::start(file, &saved);
+        Self { saved, writer: Some(writer) }
     }
 
     /// The value kept for the helper at `path`, if any.
@@ -109,7 +275,7 @@ impl HelperStore {
             return;
         }
         saved.insert(path.to_owned(), value);
-        self.write_locked(&saved);
+        self.write_locked();
     }
 
     /// Forgets every value whose helper is not in `paths`, writing the store when that changed
@@ -119,7 +285,7 @@ impl HelperStore {
         let before = saved.len();
         saved.retain(|path, _| paths.contains(path));
         if saved.len() != before {
-            self.write_locked(&saved);
+            self.write_locked();
         }
     }
 
@@ -139,21 +305,15 @@ impl HelperStore {
             }
         }
         if moved {
-            self.write_locked(&saved);
+            self.write_locked();
         }
     }
 
-    /// Writes `saved` to the file, while the caller holds the store's lock.
-    fn write_locked(&self, saved: &BTreeMap<String, Value>) {
-        let Some(file) = &self.file else {
-            return;
-        };
-        if let Err(err) = write_file(file, saved) {
-            tracing::warn!(
-                file = %file.display(),
-                error = %err,
-                "could not keep the helpers' values; they are kept until the hub restarts"
-            );
+    /// Asks the writer to write the values, while the caller holds the store's lock, so the
+    /// ask is ordered with the change it covers. Never waits for the disk.
+    fn write_locked(&self) {
+        if let Some(writer) = &self.writer {
+            writer.shared.ask();
         }
     }
 }
@@ -304,6 +464,7 @@ mod tests {
         let store = HelperStore::open(scratch.file());
         assert_eq!(store.saved("/helpers/porch-light"), None);
         store.save("/helpers/porch-light", json!({ "on": true }));
+        store.flush();
         assert_eq!(
             HelperStore::open(scratch.file()).saved("/helpers/porch-light"),
             Some(json!({ "on": true }))
@@ -341,6 +502,7 @@ mod tests {
         for on in [true, false, true] {
             store.save("/helpers/porch-light", json!({ "on": on }));
         }
+        store.flush();
         let names: Vec<String> = std::fs::read_dir(&scratch.0)
             .expect("list")
             .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
@@ -354,8 +516,50 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let scratch = Scratch::new("mode");
         HelperStore::open(scratch.file()).save("/helpers/porch-light", json!({ "on": true }));
+        // Dropping the store above finished its write.
         let mode = std::fs::metadata(scratch.file()).expect("metadata").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    fn set_gate(store: &HelperStore, open: bool) {
+        let shared = &store.writer.as_ref().expect("a file store has a writer").shared;
+        *shared.gate.lock().unwrap() = open;
+        shared.gate_changed.notify_all();
+    }
+
+    #[test]
+    fn a_change_never_waits_for_the_disk_and_the_newest_value_lands() {
+        let scratch = Scratch::new("background");
+        let store = HelperStore::open(scratch.file());
+        store.save("/helpers/porch-light", json!({ "on": false }));
+        store.flush();
+        // The disk is stuck: every change still returns at once and is held in memory.
+        set_gate(&store, false);
+        for i in 0..100_u32 {
+            store.save("/helpers/porch-light", json!({ "on": i.is_multiple_of(2) }));
+        }
+        assert_eq!(store.saved("/helpers/porch-light"), Some(json!({ "on": false })));
+        assert_eq!(
+            read_file(&scratch.file()).expect("readable")["/helpers/porch-light"],
+            json!({ "on": false })
+        );
+        set_gate(&store, true);
+        store.save("/helpers/porch-light", json!({ "on": true }));
+        store.flush();
+        assert_eq!(
+            read_file(&scratch.file()).expect("readable")["/helpers/porch-light"],
+            json!({ "on": true })
+        );
+    }
+
+    #[test]
+    fn opening_a_file_again_first_finishes_the_previous_stores_writes() {
+        let scratch = Scratch::new("reopen");
+        let first = HelperStore::open(scratch.file());
+        first.save("/helpers/porch-light", json!({ "on": true }));
+        let second = HelperStore::open(scratch.file());
+        assert_eq!(second.saved("/helpers/porch-light"), Some(json!({ "on": true })));
+        drop(first);
     }
 
     #[test]

@@ -20,6 +20,7 @@ pub mod manage;
 pub use totem_routines::reader as nl_parser;
 pub mod protocol;
 pub mod rooms;
+pub mod send_order;
 pub mod routine_choices;
 pub mod routine_edit;
 #[cfg(test)]
@@ -1117,6 +1118,8 @@ mod tests {
             }
             other => panic!("expected brightness@1 SendRequest, got {other:?}"),
         }
+        // The hub answered: the light's next change goes at once.
+        let _ = update(&mut s, Msg::RequestSettled { path: "/home/living/ceiling".to_owned() });
 
         let off_effects = update(
             &mut s,

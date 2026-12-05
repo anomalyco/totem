@@ -977,8 +977,9 @@ impl McpServer {
                 );
             }
         };
+        // A toggle goes to the hub, which decides on or off one toggle at a time per device.
         let (Ok(path), Ok(schema)) = (
-            Path::new(device.path.as_str()),
+            Path::new(plan.via.as_deref().unwrap_or(device.path.as_str())),
             SchemaName::parse(&plan.schema),
         ) else {
             return JsonRpcResponse::ok(id, worker_stopped());
@@ -994,6 +995,31 @@ impl McpServer {
                     "message": rejection_message(reason, &plan.doing),
                     "device": device_json,
                 })),
+                EventKind::Response { .. } if plan.is_toggle() => {
+                    match (
+                        control::toggle_refusal(&device.name, &reply.outcome.payload),
+                        control::toggled(&device.name, &reply.outcome.payload),
+                    ) {
+                        (Some((status, message)), _) => tool_error(&json!({
+                            "status": status,
+                            "message": message,
+                            "device": device_json,
+                        })),
+                        (None, Some(done)) => tool_ok(&json!({
+                            "status": "ok",
+                            "message": done,
+                            "device": device_json,
+                        })),
+                        (None, None) => tool_error(&json!({
+                            "status": "failed",
+                            "message": format!(
+                                "{} did not work: {} answered that it could not do it. It may be off or unreachable.",
+                                plan.doing, device.name
+                            ),
+                            "device": device_json,
+                        })),
+                    }
+                }
                 _ if answered_failure(&reply.outcome) => tool_error(&json!({
                     "status": "failed",
                     "message": format!(
@@ -1009,6 +1035,16 @@ impl McpServer {
                 })),
             },
             Sent::Pending { approval_id } => pending_result(approval_id, &plan.doing),
+            // The hub's toggle is a request to the routines engine, which this access may
+            // not be allowed to reach even where it may turn the device on and off.
+            Sent::Denied if plan.is_toggle() => tool_error(&json!({
+                "status": "not_allowed",
+                "message": format!(
+                    "This access can't toggle {}. Use turn_on or turn_off instead.",
+                    device.name
+                ),
+                "device": device_json,
+            })),
             Sent::Denied => denied_result(&plan.doing),
             Sent::Failed(err) => self.client_err(&err),
             Sent::Stopped => worker_stopped(),

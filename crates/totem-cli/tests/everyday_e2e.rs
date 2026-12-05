@@ -175,6 +175,17 @@ async fn start_home() -> Home {
     let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
     let supervisor = Supervisor::new(Arc::clone(&bus));
     supervisor.start_root_adapter(server).unwrap();
+    // The routines engine: it toggles devices, one toggle at a time per device.
+    let engine = Arc::new(
+        totem_adapter_flow::FlowEngineAdapter::new(
+            totem_adapter_flow::FlowEngineConfig::new()
+                .with_manager(PrincipalId::root())
+                .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any),
+        )
+        .unwrap(),
+    );
+    supervisor.start_root_adapter(Arc::clone(&engine) as Arc<dyn totem_core::Adapter>).unwrap();
+    engine.wait_ready().await.unwrap();
     let url = format!("http://{addr}");
     Home {
         bus,
@@ -295,7 +306,7 @@ async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     let rooms = run(home.totem(), &["rooms"]).await;
     assert!(text(&rooms.stdout).contains("Living Room"), "{}", text(&rooms.stdout));
 
-    // Case-insensitive name, then Room/Name, then toggle reads the state back.
+    // Case-insensitive name, then Room/Name, then a toggle the hub decides.
     let on = run(home.totem(), &["on", "ceiling", "LAMP"]).await;
     assert!(on.status.success(), "{}", text(&on.stderr));
     assert_eq!(text(&on.stdout), "Ceiling Lamp is on\n");

@@ -450,12 +450,38 @@ fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Va
     let name = &device.name;
     let reply = match sent.reply.as_ref() {
         Ok(reply) => reply,
+        // Access that may turn a device on and off may still not reach the hub's toggle.
+        Err(ClientError::Api { status: 403, code, .. }) if code == "not_allowed" && plan.is_toggle() => {
+            return Err(Problem::new(
+                Exit::NotAllowed,
+                "not_allowed",
+                format!("This access can't toggle {name}. Turn it on or off instead."),
+            ));
+        }
+        // Toggles are decided by the hub's routines engine; a hub without one cannot.
+        Err(ClientError::Api { status: 400 | 404, code, .. })
+            if plan.is_toggle() && (code == "unknown_path" || code == "unknown_device") =>
+        {
+            return Err(Problem::failed(
+                "toggle_unavailable",
+                format!(
+                    "This hub has routines turned off, and they are what toggle {name}. Turn it on \
+                     or off instead."
+                ),
+            ));
+        }
         // The hub refuses a denied change with 403; one someone was asked to approve was not.
         Err(ClientError::Api { status: 403, code, .. }) if code == "not_allowed" => {
             return Err(denied(sent, name, plan));
         }
         Err(e) => return Err(hub.problem(e)),
     };
+    if plan.is_toggle() {
+        if let Some((code, message)) = control::toggle_refusal(name, &reply.outcome.payload) {
+            let exit = if code == "not_allowed" { Exit::NotAllowed } else { Exit::Failed };
+            return Err(Problem::new(exit, code, message));
+        }
+    }
     if let Some(refusal) = Refusal::of(&reply.outcome.payload) {
         return Err(Problem::failed(refusal.code(), refusal.message(name)));
     }
@@ -528,7 +554,8 @@ async fn run_action<W: Write, E: Write>(
     let accepted = hub.accepted(device).await?;
     let plan = control::plan(device, &accepted, action)
         .map_err(|cannot| Problem::usage("not_supported", cannot.0))?;
-    let path = Path::new(device.path.as_str())
+    // A toggle goes to the hub, which decides on or off one toggle at a time per device.
+    let path = Path::new(plan.via.as_deref().unwrap_or(device.path.as_str()))
         .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;
     let schema = SchemaName::parse(&plan.schema)
         .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;
@@ -541,19 +568,26 @@ async fn run_action<W: Write, E: Write>(
     };
     let sent = send_watching_approval(hub, body, &plan.doing, err).await;
     let result = outcome(&sent, hub, device, &plan)?;
+    let done = if plan.is_toggle() {
+        control::toggled(&device.name, &result).ok_or_else(|| {
+            Problem::failed("device_failed", format!("{} did not say whether it is on now.", device.name))
+        })?
+    } else {
+        plan.done.clone()
+    };
     if hub.json {
         return json_out(
             out,
             &json!({
                 "ok": true,
                 "device": { "id": device.id, "name": device.name, "room": device.room },
-                "done": plan.done,
+                "done": done,
                 "approval_id": sent.approval.as_ref().map(|a| a.approval_id),
                 "result": result,
             }),
         );
     }
-    print(out, &format!("{}\n", plan.done))
+    print(out, &format!("{done}\n"))
 }
 
 pub async fn control<W: Write, E: Write>(

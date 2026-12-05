@@ -471,6 +471,8 @@ mod native {
                     deliver_msg(&handle, msg, false);
                 }
             }
+            // After the answer, so the device's next change starts from it.
+            deliver_msg(&handle, Msg::RequestSettled { path: body.path }, false);
         });
     }
 
@@ -867,6 +869,8 @@ mod web {
                     deliver_msg(&handle, msg, false)
                 }
             }
+            // After the answer, so the device's next change starts from it.
+            deliver_msg(&handle, Msg::RequestSettled { path: body.path }, false);
         });
     }
 

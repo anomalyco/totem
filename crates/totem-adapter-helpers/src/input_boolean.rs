@@ -88,6 +88,15 @@ fn apply_request(current: bool, requested: bool) -> (bool, bool) {
     (requested, current != requested)
 }
 
+/// What one Request asks of the switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Write {
+    /// Turn it on (`true`) or off (`false`).
+    Set(bool),
+    /// Flip whatever it holds when the Request is applied.
+    Toggle,
+}
+
 /// Applies one validated Request to the shared state inside a single critical section.
 ///
 /// The guard is taken once and held across read → compute → emit → store. Emitting while the
@@ -108,11 +117,17 @@ fn apply_request(current: bool, requested: bool) -> (bool, bool) {
 /// # Errors
 ///
 /// Returns the error `emit` reported; the stored value is left untouched in that case.
-fn commit_write<F>(state: &Mutex<bool>, requested: bool, emit: F) -> SdkResult<bool>
+fn commit_write<F>(state: &Mutex<bool>, write: Write, emit: F) -> SdkResult<bool>
 where
     F: FnOnce(bool) -> SdkResult<()>,
 {
     let mut guard = state.lock();
+    // A toggle is decided here, from the value held under the guard, never from a value a
+    // caller read earlier: two toggles arriving together flip the switch twice.
+    let requested = match write {
+        Write::Set(on) => on,
+        Write::Toggle => !*guard,
+    };
     let (next, changed) = apply_request(*guard, requested);
     if changed {
         // Causal link back to the Request keeps the fact traceable in the provenance chain.
@@ -131,11 +146,11 @@ where
 async fn handle_write(
     req: RequestContext<()>,
     state: Arc<Mutex<bool>>,
-    requested: bool,
+    write: Write,
     store: Arc<HelperStore>,
     path: String,
 ) -> SdkResult<HandlerResponse> {
-    let on = commit_write(&state, requested, |on| {
+    let on = commit_write(&state, write, |on| {
         req.emit_fact_caused_by(schemas::helper_boolean(), state_payload(on))?;
         req.emit_fact_caused_by(sdk_schemas::switch(), state_payload(on))?;
         // Kept while the guard is still held, so two quick writes reach the store in order.
@@ -190,7 +205,7 @@ pub fn install_with_store(
         .mount_thing(
             &cfg.path,
             vec![schemas::helper_boolean(), sdk_schemas::switch(), names::name()],
-            vec![schemas::helper_boolean(), sdk_schemas::switch()],
+            vec![schemas::helper_boolean(), sdk_schemas::switch(), schemas::switch_toggle_request()],
         )?
         .on_init(move |rt: AdapterRuntime<()>| {
             let state = Arc::clone(&init_state);
@@ -230,20 +245,35 @@ pub fn install_with_store(
             let state = Arc::clone(&switch_state);
             let store = Arc::clone(&switch_store);
             let path = switch_path.clone();
-            async move { handle_write(req, state, payload.on, store, path).await }
+            async move { handle_write(req, state, Write::Set(payload.on), store, path).await }
         },
     )?;
 
     let helper_state = Arc::clone(&state);
+    let helper_store = Arc::clone(&store);
     let helper_path = cfg.path.clone();
-    builder.on_request::<schemas::InputBooleanState, _, _>(
+    let builder = builder.on_request::<schemas::InputBooleanState, _, _>(
         &cfg.path,
         schemas::helper_boolean(),
         move |req: RequestContext<()>, payload: schemas::InputBooleanState| {
             let state = Arc::clone(&helper_state);
-            let store = Arc::clone(&store);
+            let store = Arc::clone(&helper_store);
             let path = helper_path.clone();
-            async move { handle_write(req, state, payload.on, store, path).await }
+            async move { handle_write(req, state, Write::Set(payload.on), store, path).await }
+        },
+    )?;
+
+    // `switch.toggle.request@1`: the flip is decided under the guard, so toggles arriving together
+    // each flip the switch once.
+    let toggle_path = cfg.path.clone();
+    builder.on_request::<schemas::SwitchToggleRequest, _, _>(
+        &cfg.path,
+        schemas::switch_toggle_request(),
+        move |req: RequestContext<()>, _payload: schemas::SwitchToggleRequest| {
+            let state = Arc::clone(&state);
+            let store = Arc::clone(&store);
+            let path = toggle_path.clone();
+            async move { handle_write(req, state, Write::Toggle, store, path).await }
         },
     )
 }
@@ -385,7 +415,7 @@ mod tests {
         let state = Arc::new(Mutex::new(false));
         let (seen, emit) = recorder(&state);
 
-        let on = commit_write(&state, true, emit).expect("write");
+        let on = commit_write(&state, Write::Set(true), emit).expect("write");
 
         assert!(on, "the answered value is the requested one");
         assert!(*state.lock(), "the requested value must be stored");
@@ -397,7 +427,7 @@ mod tests {
         let state = Arc::new(Mutex::new(true));
         let (seen, emit) = recorder(&state);
 
-        let on = commit_write(&state, true, emit).expect("no-op write");
+        let on = commit_write(&state, Write::Set(true), emit).expect("no-op write");
 
         assert!(on);
         assert!(seen.lock().is_empty(), "a repeated write must emit nothing");
@@ -407,7 +437,7 @@ mod tests {
     fn commit_write_leaves_the_stored_value_untouched_when_the_emit_is_refused() {
         let state = Arc::new(Mutex::new(false));
 
-        let err = commit_write(&state, true, |_on| {
+        let err = commit_write(&state, Write::Set(true), |_on| {
             Err(totem_adapter_sdk::SdkError::handler(
                 "rate_limited",
                 "bus refused the Fact",
@@ -422,7 +452,7 @@ mod tests {
         );
         // A retry therefore still sees a change and re-emits instead of double-applying.
         let (seen, emit) = recorder(&state);
-        commit_write(&state, true, emit).expect("retry");
+        commit_write(&state, Write::Set(true), emit).expect("retry");
         assert_eq!(*seen.lock(), vec![true]);
         assert!(*state.lock());
     }
@@ -441,7 +471,7 @@ mod tests {
             workers.push(std::thread::spawn(move || {
                 for _ in 0..50 {
                     let sink = Arc::clone(&seen);
-                    commit_write(&state, worker % 2 == 0, move |on| {
+                    commit_write(&state, Write::Set(worker % 2 == 0), move |on| {
                         sink.lock().push(on);
                         Ok(())
                     })
