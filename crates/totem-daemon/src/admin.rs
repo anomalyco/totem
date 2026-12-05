@@ -344,7 +344,7 @@ fn flow_error(spec: &Spec, raw: &str) -> AdminError {
         Some(field) if field.key == "username" && raw.contains("password") => err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_field",
-            "A password needs a user name. Give the user name too, or leave the password out.",
+            catalog::PASSWORD_NEEDS_USER_MESSAGE,
         )
         .with_field(field.key),
         Some(field) => err(

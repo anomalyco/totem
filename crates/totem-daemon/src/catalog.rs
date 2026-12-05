@@ -62,6 +62,10 @@ pub const APPLE_HOME_BIND_ADDR: &str = "0.0.0.0:51826";
 /// Default Apple Home bridge port.
 pub const APPLE_HOME_PORT: u16 = 51826;
 
+/// Message for a password given without the user name it only works with.
+pub const PASSWORD_NEEDS_USER_MESSAGE: &str =
+    "A password needs a user name. Give the user name too, or leave the password out.";
+
 /// Message when two devices in one form share a name.
 pub const DUPLICATE_NAME_MESSAGE: &str = "Give each device its own name.";
 
@@ -127,6 +131,10 @@ pub struct FieldSpec {
     /// select has that option. Otherwise it must be left empty, and a secret saved for it is
     /// dropped, so a secret is only ever used with the settings it was saved for.
     pub only_when: Option<(&'static str, &'static str)>,
+    /// The key of the field beside this one that it only works with: a password that is
+    /// only used with a user name. Given without it, the form is refused on that field, so
+    /// the password is never taken and then left unused.
+    pub needs: Option<&'static str>,
 }
 
 impl FieldSpec {
@@ -148,6 +156,7 @@ impl FieldSpec {
             seal: Seal::Plain,
             feeds_secret: false,
             only_when: None,
+            needs: None,
         }
     }
 
@@ -174,6 +183,11 @@ impl FieldSpec {
 
     const fn feeds_secret(mut self) -> Self {
         self.feeds_secret = true;
+        self
+    }
+
+    const fn needs(mut self, other: &'static str) -> Self {
+        self.needs = Some(other);
         self
     }
 
@@ -436,7 +450,8 @@ const ZIGBEE_FIELDS: &[FieldSpec] = &[
         "password",
         "Password",
         "Saved in the hub's vault. Leave empty if the broker has no sign-in.",
-    ),
+    )
+    .needs("username"),
 ];
 
 const HA_FIELDS: &[FieldSpec] = &[
@@ -477,7 +492,8 @@ const MQTT_FIELDS: &[FieldSpec] = &[
         "password",
         "Password",
         "Saved in the hub's vault. Leave empty if the broker has no sign-in.",
-    ),
+    )
+    .needs("username"),
 ];
 
 const MATTER_FIELDS: &[FieldSpec] = &[
@@ -661,7 +677,8 @@ const CAMERA_ITEMS: &[FieldSpec] = &[
         "password",
         "Password",
         "The camera's sign-in, saved in the hub's vault. With a password the hub uses a secure connection.",
-    ),
+    )
+    .needs("username"),
 ];
 
 const UPS_ITEMS: &[FieldSpec] = &[
@@ -1294,7 +1311,34 @@ pub fn validate_values(
         }
         check_field(field, sent, current.get(field.key), saved_secrets, ctx, field.key, &mut out)?;
     }
+    check_needs(spec.fields, |key| key.to_string(), saved_secrets, &out).map_err(|field| FieldError::invalid(field, PASSWORD_NEEDS_USER_MESSAGE))?;
     Ok(out)
+}
+
+/// The first field another field needs ([`FieldSpec::needs`]) left empty while that field has
+/// a value, sent now or kept. `key_of` gives a field's value key.
+fn check_needs(
+    fields: &[FieldSpec],
+    key_of: impl Fn(&str) -> String,
+    saved_secrets: &BTreeSet<String>,
+    checked: &Validated,
+) -> Result<(), &'static str> {
+    for field in fields {
+        let Some(other) = field.needs else {
+            continue;
+        };
+        let key = key_of(field.key);
+        let given = checked.secrets.contains_key(&key)
+            || checked.values.contains_key(&key)
+            || (saved_secrets.contains(&key) && !checked.dropped_secrets.contains(&key));
+        let other_key = key_of(other);
+        let other_given = checked.values.get(&other_key).is_some_and(|value| !is_blank(value))
+            || checked.secret_inputs.contains_key(&other_key);
+        if given && !other_given {
+            return Err(other);
+        }
+    }
+    Ok(())
 }
 
 /// Checks one top-level or item field and stores it in `out` under `key`.
@@ -1514,6 +1558,12 @@ fn check_group(
                 .map_err(|err| FieldError { field: field.key.to_string(), ..err }.at(group.key, index))?;
         }
         check_secret_users(group, &name, index, &checked)?;
+        let key_of = |field: &str| match &name {
+            Some(name) => format!("{}.{name}.{field}", group.key),
+            None => format!("{}.{index}.{field}", group.key),
+        };
+        check_needs(group.items, key_of, saved_secrets, &checked)
+            .map_err(|field| FieldError::invalid(field, PASSWORD_NEEDS_USER_MESSAGE).at(group.key, index))?;
         let mut object = serde_json::Map::new();
         if let Some(name) = &name {
             object.insert("name".into(), Value::from(name.clone()));
@@ -3602,6 +3652,49 @@ mod tests {
         assert_eq!(only("solar", "token"), Some(("dialect", "envoy")));
         assert_eq!(only("tplink", "email"), Some(("transport", "klap")));
         assert_eq!(only("tplink", "password"), Some(("transport", "klap")));
+    }
+
+    /// A password that only works with a user name is never taken alone and dropped: in every
+    /// form where a password goes with a user name, giving the password without it is refused
+    /// on the user name, saying why.
+    #[test]
+    fn a_password_without_the_user_name_it_needs_is_refused_in_every_form() {
+        let mut walked = Vec::new();
+        for id in addable_ids() {
+            let spec = spec(id).expect("listed");
+            let fields: Vec<(Option<&FieldSpec>, &FieldSpec)> = spec
+                .fields
+                .iter()
+                .flat_map(|field| match field.kind {
+                    FieldKind::Group => field.items.iter().map(|item| (Some(field), item)).collect::<Vec<_>>(),
+                    _ => vec![(None, field)],
+                })
+                .collect();
+            for (group, field) in &fields {
+                let user = fields.iter().find(|(other_group, other)| {
+                    other_group.map(|g| g.key) == group.map(|g| g.key) && other.key == "username" && other.kind == FieldKind::Text
+                });
+                if field.key != "password" || user.is_none() || matches!(field.seal, Seal::WithUser(_)) {
+                    continue;
+                }
+                assert_eq!(field.needs, Some("username"), "{id}: {} goes with a user name but does not say so", field.key);
+                walked.push(id);
+                let mut raw = sample(id);
+                let (target, prefix) = match group {
+                    Some(group) => (&mut raw[group.key][0], format!("{}.0.", group.key)),
+                    None => (&mut raw, String::new()),
+                };
+                let target = target.as_object_mut().unwrap();
+                target.remove("username");
+                target.insert(field.key.to_string(), json!("pw"));
+                let refused = check(id, raw).err().unwrap_or_else(|| panic!("{id}: a password without a user name was taken"));
+                assert_eq!(refused.field, format!("{prefix}username"), "{id}");
+                assert_eq!(refused.message, PASSWORD_NEEDS_USER_MESSAGE, "{id}");
+            }
+        }
+        for id in ["camera", "mqtt", "zigbee"] {
+            assert!(walked.contains(&id), "{id} was not walked: {walked:?}");
+        }
     }
 
     #[test]
