@@ -25,17 +25,33 @@
 //!   password is reported as disconnected rather than having a secret written in clear.
 //! - Command acknowledgement is correlated per request with a timeout, and the pending
 //!   command channel is bounded.
+//!
+//! # The last word is the device's
+//!
+//! The session reader publishes what the node pushes, and request handlers answer commands, in
+//! separate tasks. Both publish through one [`LastWord`] per adapter, so every publish about an
+//! entity happens in one order. A handler never publishes what it asked for over what the node
+//! said: after sending a switch, light or climate command it waits briefly for the node's own
+//! state push and answers the request with it, failing the request when the node reports
+//! something other than what was asked (it refused or clamped the command). Only when the node
+//! says nothing in that window is the requested value published, and only if no newer command
+//! went out and the node has not spoken since; a later push that contradicts it replaces it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use totem_adapter_sdk::schemas as standard;
+use totem_adapter_sdk::schemas::TypedSchema;
+use totem_adapter_sdk::totem_core::SchemaName;
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, SdkError, SdkResult, ThingHandle,
+    AdapterApp, AdapterRuntime, Answer, HandlerResponse, Heard, LastWord, RequestContext, SdkError,
+    SdkResult, ThingHandle,
 };
+use totem_adapter_sdk::last_word::{agrees, describe};
 
 use crate::framing::{EsphomeConnector, FrameTransport};
 use crate::proto::{
@@ -56,6 +72,10 @@ pub const ESPHOME_API_MINOR: u32 = 10;
 
 /// Number of commands that may be queued while the live session is busy.
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
+
+/// How long a handler waits for the node's own state push after a command before it publishes
+/// the requested value instead.
+const CONFIRM_WINDOW: Duration = Duration::from_secs(1);
 
 /// Default ceiling on entities discovered/mounted from one ESPHome node.
 pub const DEFAULT_MAX_ENTITIES: usize = 512;
@@ -228,6 +248,32 @@ struct MountedEntity {
     handle: ThingHandle,
     unit: Option<String>,
     device_class: Option<String>,
+    /// The ordered path every publish about this entity goes through.
+    words: Arc<LastWord>,
+}
+
+impl MountedEntity {
+    /// Publishes what the node said, through the ordered path.
+    fn say<T: TypedSchema>(&self, value: &T) {
+        let Ok(payload) = serde_json::to_value(value) else {
+            return;
+        };
+        let schema = T::schema_name();
+        let ((), heard) = self
+            .words
+            .device_said(&self.path, schema.as_str(), &payload, || {
+                let _ = self.handle.emit_typed(value);
+            });
+        if let Heard::Corrected { requested } = heard {
+            tracing::warn!(
+                path = %self.path,
+                schema = %schema,
+                requested = %requested,
+                reported = %payload,
+                "the node did not do what was asked; publishing what it reports"
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -236,6 +282,8 @@ struct Topology {
     key_by_path: HashMap<String, EntityId>,
     /// Lifetime count of Things mounted by this Adapter, across reconnects.
     mounted_total: usize,
+    /// The ordered path every publish about every entity goes through.
+    words: Arc<LastWord>,
 }
 
 impl Topology {
@@ -315,15 +363,18 @@ where
                         color_temperature_mireds: None,
                         transition_length_ms: None,
                     };
-                    dispatch_command(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout)
-                        .await?;
-
                     let switch_state = standard::SwitchState { on: desired.on };
                     let brightness = standard::BrightnessState {
                         level: if desired.on { 1.0 } else { 0.0 },
                     };
-                    let _ = req.emit_typed_fact_caused_by(&switch_state);
-                    let _ = req.emit_typed_fact_caused_by(&brightness);
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout),
+                        vec![expect(&switch_state)?, expect(&brightness)?],
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
                     HandlerResponse::typed(&switch_state)
                 }
             }
@@ -346,12 +397,15 @@ where
                         color_temperature_mireds: None,
                         transition_length_ms: None,
                     };
-                    dispatch_command(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout)
-                        .await?;
-
                     let brightness = standard::BrightnessState { level };
-                    let _ = req.emit_typed_fact_caused_by(&brightness);
-                    let _ = req.emit_typed_fact_caused_by(&standard::SwitchState { on });
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout),
+                        vec![expect(&brightness)?, expect(&standard::SwitchState { on })?],
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
                     HandlerResponse::typed(&brightness)
                 }
             }
@@ -373,14 +427,18 @@ where
                         color_temperature_mireds: Some(mireds as f32),
                         transition_length_ms: None,
                     };
-                    dispatch_command(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout)
-                        .await?;
-
                     let confirmed = standard::ColorTempState {
                         kelvin,
                         mireds: Some(mireds),
                     };
-                    let _ = req.emit_typed_fact_caused_by(&confirmed);
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout),
+                        vec![expect(&confirmed)?],
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
                     HandlerResponse::typed(&confirmed)
                 }
             }
@@ -400,16 +458,20 @@ where
                         key: entity.key,
                         state: desired.on,
                     };
-                    dispatch_command(
-                        &slot,
-                        msg::SWITCH_COMMAND_REQUEST,
-                        command.encode(),
-                        timeout,
+                    let confirmed = standard::SwitchState { on: desired.on };
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(
+                            &slot,
+                            msg::SWITCH_COMMAND_REQUEST,
+                            command.encode(),
+                            timeout,
+                        ),
+                        vec![expect(&confirmed)?],
+                        Confirmation::FromDevice,
                     )
                     .await?;
-
-                    let confirmed = standard::SwitchState { on: desired.on };
-                    let _ = req.emit_typed_fact_caused_by(&confirmed);
                     HandlerResponse::typed(&confirmed)
                 }
             }
@@ -431,8 +493,7 @@ where
                         ));
                     }
                     let command = build_cover_command(entity.key, &desired)?;
-                    dispatch_command(&slot, msg::COVER_COMMAND_REQUEST, command.encode(), timeout)
-                        .await?;
+                    let encoded = command.encode();
 
                     let position = command.position.map(f64::from);
                     let confirmed = standard::CoverState {
@@ -443,7 +504,16 @@ where
                         state: position.map(|value| cover_state_label(value).to_string()),
                         action: command.stop.then(|| "stop".to_string()),
                     };
-                    let _ = req.emit_typed_fact_caused_by(&confirmed);
+                    // A cover moves for a while and reports its way there, so its first push
+                    // is not an answer to the command.
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::COVER_COMMAND_REQUEST, encoded, timeout),
+                        vec![expect(&confirmed)?],
+                        Confirmation::UnlessDeviceSpoke,
+                    )
+                    .await?;
                     HandlerResponse::typed(&confirmed)
                 }
             }
@@ -460,13 +530,7 @@ where
                     let entity =
                         require_entity(&topology, req.path().as_str(), EntityKind::Climate)?;
                     let command = build_climate_command(entity.key, &desired)?;
-                    dispatch_command(
-                        &slot,
-                        msg::CLIMATE_COMMAND_REQUEST,
-                        command.encode(),
-                        timeout,
-                    )
-                    .await?;
+                    let encoded = command.encode();
 
                     let confirmed = standard::ThermostatState {
                         mode: command
@@ -481,7 +545,14 @@ where
                         current_celsius: None,
                         hvac_action: None,
                     };
-                    let _ = req.emit_typed_fact_caused_by(&confirmed);
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::CLIMATE_COMMAND_REQUEST, encoded, timeout),
+                        vec![expect(&confirmed)?],
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
                     HandlerResponse::typed(&confirmed)
                 }
             }
@@ -504,16 +575,21 @@ where
                     let entity =
                         require_entity(&topology, req.path().as_str(), EntityKind::Button)?;
                     let command = ButtonCommand { key: entity.key };
-                    dispatch_command(
-                        &slot,
-                        msg::BUTTON_COMMAND_REQUEST,
-                        command.encode(),
-                        timeout,
+                    let confirmed = ButtonPress { pressed: true };
+                    // A button has no state for the node to push back.
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(
+                            &slot,
+                            msg::BUTTON_COMMAND_REQUEST,
+                            command.encode(),
+                            timeout,
+                        ),
+                        vec![expect(&confirmed)?],
+                        Confirmation::UnlessDeviceSpoke,
                     )
                     .await?;
-
-                    let confirmed = ButtonPress { pressed: true };
-                    let _ = req.emit_typed_fact_caused_by(&confirmed);
                     HandlerResponse::typed(&confirmed)
                 }
             }
@@ -743,6 +819,115 @@ fn build_climate_command(
     })
 }
 
+/// One command frame to send, with where to send it and how long to wait.
+struct Outbound<'a> {
+    slot: &'a Mutex<Option<CommandSender>>,
+    msg_type: u32,
+    payload: Vec<u8>,
+    timeout: Duration,
+}
+
+impl<'a> Outbound<'a> {
+    fn new(
+        slot: &'a Mutex<Option<CommandSender>>,
+        msg_type: u32,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            slot,
+            msg_type,
+            payload,
+            timeout,
+        }
+    }
+}
+
+/// How a command's answer is decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    /// The node pushes its state right after the command: answer with that push, and fail the
+    /// request when it is not what was asked.
+    FromDevice,
+    /// The node does not answer with its final state (a cover still moving, a button): publish
+    /// what was asked unless the node spoke since the command went out.
+    UnlessDeviceSpoke,
+}
+
+/// One state a command expects the node to report, primary first.
+fn expect<T: TypedSchema>(value: &T) -> SdkResult<(SchemaName, Value)> {
+    Ok((T::schema_name(), serde_json::to_value(value)?))
+}
+
+/// Sends one command to an entity and answers it with what the node did, publishing through the
+/// entity's ordered path; see the module documentation.
+async fn command_entity(
+    req: &RequestContext,
+    entity: &MountedEntity,
+    outbound: Outbound<'_>,
+    expected: Vec<(SchemaName, Value)>,
+    confirmation: Confirmation,
+) -> SdkResult<()> {
+    let words = &entity.words;
+    let path = entity.path.as_str();
+    // Already in the asked-for state: the node pushes nothing for a command that changes
+    // nothing, so there is no word to wait for.
+    let unchanged = expected.iter().all(|(schema, wanted)| {
+        words
+            .last_said(path, schema.as_str())
+            .is_some_and(|said| agrees(&said, wanted))
+    });
+    let command = words.command_started(path);
+    dispatch_command(
+        outbound.slot,
+        outbound.msg_type,
+        outbound.payload,
+        outbound.timeout,
+    )
+    .await?;
+
+    if confirmation == Confirmation::FromDevice && !unchanged {
+        if let Some((schema, wanted)) = expected.first() {
+            let window = CONFIRM_WINDOW.min(outbound.timeout);
+            match words
+                .device_word_after(path, schema.as_str(), command, window, |said| {
+                    agrees(said, wanted)
+                })
+                .await
+            {
+                Answer::Said(said) if agrees(&said, wanted) => return Ok(()),
+                Answer::Said(said) => {
+                    return Err(SdkError::handler(
+                        "device_refused",
+                        format!(
+                            "The device did not do that. It reports {}.",
+                            describe(&said)
+                        ),
+                    ))
+                }
+                // A newer command to this entity went out and the node has answered it.
+                Answer::Superseded => return Ok(()),
+                Answer::Silent => {}
+            }
+        }
+    }
+
+    for (schema, value) in expected {
+        let publish = || {
+            let _ = req.emit_fact_caused_by(schema.clone(), value.clone());
+        };
+        match confirmation {
+            Confirmation::FromDevice => {
+                words.confirm_optimistic(path, schema.as_str(), command, &value, publish);
+            }
+            Confirmation::UnlessDeviceSpoke => {
+                words.confirm(path, command, command, publish);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch_command(
     slot: &Mutex<Option<CommandSender>>,
     msg_type: u32,
@@ -940,6 +1125,7 @@ fn mount_entity(
     };
 
     let mut guard = topology.write();
+    let words = Arc::clone(&guard.words);
     guard.key_by_path.insert(path.clone(), id);
     guard.by_key.insert(
         id,
@@ -950,6 +1136,7 @@ fn mount_entity(
             handle,
             unit,
             device_class,
+            words,
         },
     );
     Ok(())
@@ -1503,9 +1690,7 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
             }
             let entity = topology.read().entity(EntityKind::Switch, update.key);
             if let Some(entity) = entity {
-                let _ = entity
-                    .handle
-                    .emit_typed(&standard::SwitchState { on: update.state });
+                entity.say(&standard::SwitchState { on: update.state });
             }
         }
         msg::LIGHT_STATE_RESPONSE => {
@@ -1565,7 +1750,7 @@ fn emit_sensor(entity: &MountedEntity, value: f32) {
     }
     if let Some(celsius) = celsius {
         if celsius.is_finite() && (-200.0..=500.0).contains(&celsius) {
-            let _ = entity.handle.emit_typed(&standard::TemperatureReading {
+            entity.say(&standard::TemperatureReading {
                 celsius,
                 raw_value: Some(value),
                 unit: unit.clone(),
@@ -1576,12 +1761,10 @@ fn emit_sensor(entity: &MountedEntity, value: f32) {
     let looks_like_humidity = device_class.as_deref() == Some("humidity")
         || (unit.as_deref() == Some("%") && device_class.is_none());
     if looks_like_humidity && (0.0..=100.0).contains(&value) {
-        let _ = entity
-            .handle
-            .emit_typed(&standard::HumidityReading { percent: value });
+        entity.say(&standard::HumidityReading { percent: value });
     }
 
-    let _ = entity.handle.emit_typed(&SensorReading {
+    entity.say(&SensorReading {
         value,
         unit,
         device_class,
@@ -1589,14 +1772,12 @@ fn emit_sensor(entity: &MountedEntity, value: f32) {
 }
 
 fn emit_binary_sensor(entity: &MountedEntity, active: bool) {
-    let _ = entity.handle.emit_typed(&BinarySensorReading {
+    entity.say(&BinarySensorReading {
         active,
         device_class: entity.device_class.clone(),
     });
     if is_occupancy_class(entity.device_class.as_deref()) {
-        let _ = entity
-            .handle
-            .emit_typed(&standard::OccupancyState { occupied: active });
+        entity.say(&standard::OccupancyState { occupied: active });
     }
 }
 
@@ -1609,18 +1790,14 @@ fn emit_light(entity: &MountedEntity, update: &LightStateUpdate) {
         0.0
     };
 
-    let _ = entity
-        .handle
-        .emit_typed(&standard::SwitchState { on: update.state });
-    let _ = entity
-        .handle
-        .emit_typed(&standard::BrightnessState { level });
+    entity.say(&standard::SwitchState { on: update.state });
+    entity.say(&standard::BrightnessState { level });
 
     let mireds = f64::from(update.color_temperature);
     if mireds.is_finite() && mireds >= 1.0 {
         let kelvin = 1_000_000.0 / mireds;
         if kelvin.is_finite() && (1000.0..=20000.0).contains(&kelvin) {
-            let _ = entity.handle.emit_typed(&standard::ColorTempState {
+            entity.say(&standard::ColorTempState {
                 kelvin: kelvin.round() as u32,
                 mireds: Some(mireds.round() as u32),
             });
@@ -1685,7 +1862,7 @@ fn cover_state_from_update(update: &CoverStateUpdate) -> standard::CoverState {
 }
 
 fn emit_cover(entity: &MountedEntity, update: &CoverStateUpdate) {
-    let _ = entity.handle.emit_typed(&cover_state_from_update(update));
+    entity.say(&cover_state_from_update(update));
 }
 
 /// Builds the normalized `thermostat@1` payload for one device state frame.
@@ -1723,7 +1900,7 @@ fn climate_state_from_update(update: &ClimateStateUpdate) -> standard::Thermosta
 }
 
 fn emit_climate(entity: &MountedEntity, update: &ClimateStateUpdate) {
-    let _ = entity.handle.emit_typed(&climate_state_from_update(update));
+    entity.say(&climate_state_from_update(update));
 }
 
 #[cfg(test)]

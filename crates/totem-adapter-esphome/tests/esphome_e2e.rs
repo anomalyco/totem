@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use totem_adapter_esphome::mock::{
     MockDiscoveryGate, MockEntitySpec, MockEsphomeNode, MockNodeConfig, RecordedCommand,
 };
@@ -1035,4 +1035,105 @@ async fn long_node_names_are_truncated_to_160_chars() {
     assert!(name.chars().all(|ch| ch == 'é'), "no split codepoints");
 
     harness.shutdown();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The last word is the device's newest.
+// ---------------------------------------------------------------------------------------------
+
+/// Every switch state still queued for `path`, oldest first.
+async fn queued_switch_states(harness: &TestHarness, path: &str) -> Vec<Value> {
+    let mut states = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(path, schemas::switch(), Duration::ZERO)
+        .await
+    {
+        states.push(fact.payload["on"].clone());
+    }
+    states
+}
+
+/// The node refuses a switch command: it answers with a push saying the switch is still off.
+/// The person who asked is told the device did not do it, and what is published is the
+/// device's word, never the value that was asked for.
+#[tokio::test]
+async fn a_command_the_device_refuses_is_corrected_and_the_request_says_so() {
+    let (connector, server_rx) = DuplexEsphomeConnector::plaintext(64 * 1024);
+    let node = MockEsphomeNode::start(server_rx, node_config().with_refused_commands(true));
+    let harness = TestHarness::new();
+    let _app = mount_connected_adapter(&harness, connector, &node).await;
+    harness.drain_events();
+
+    let response = harness
+        .request(SWITCH_PATH, schemas::switch(), json!({ "on": true }))
+        .await
+        .expect("the request is answered");
+    assert_eq!(
+        response.schema.as_str(),
+        "adapter.error@1",
+        "the device refused, yet the request was answered {}",
+        response.payload
+    );
+    assert!(
+        wait_for(|| last_switch_command(&node).state).await,
+        "the command reached the node"
+    );
+
+    let states = queued_switch_states(&harness, SWITCH_PATH).await;
+    assert_eq!(
+        states,
+        vec![json!(false)],
+        "only the device's own word may be published, yet the switch was published as {states:?}"
+    );
+}
+
+/// Two switch commands race to the node, which applies them in the order it receives them and
+/// pushes its state after each. Whatever order the confirmations are handled in, the switch
+/// must end up published as the node's last word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let (connector, server_rx) = DuplexEsphomeConnector::plaintext(64 * 1024);
+    let node = MockEsphomeNode::start(server_rx, node_config());
+    let harness = TestHarness::new();
+    let _app = mount_connected_adapter(&harness, connector, &node).await;
+
+    for round in 0..200 {
+        harness.drain_events();
+        let before = node.command_count();
+        let (first, second) = tokio::join!(
+            harness.request(
+                SWITCH_PATH,
+                schemas::switch(),
+                json!({ "on": round % 2 == 0 })
+            ),
+            harness.request(
+                SWITCH_PATH,
+                schemas::switch(),
+                json!({ "on": round % 2 != 0 })
+            ),
+        );
+        first.expect("the first command is answered");
+        second.expect("the second command is answered");
+        assert!(wait_for(|| node.command_count() >= before + 2).await);
+        let device_now = last_switch_command(&node).state;
+        // The node's push after its last command is published at some point; nothing older may
+        // follow it.
+        let mut states = Vec::new();
+        loop {
+            let fact = harness
+                .next_fact_matching(SWITCH_PATH, schemas::switch(), Duration::from_secs(4))
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the node's word {device_now} was never published: {states:?}"));
+            states.push(fact.payload["on"].clone());
+            if fact.payload["on"] == json!(device_now) {
+                break;
+            }
+        }
+        states.extend(queued_switch_states(&harness, SWITCH_PATH).await);
+        assert_eq!(
+            states.last(),
+            Some(&json!(device_now)),
+            "round {round}: the node is {device_now}, yet the switch was published as {states:?}"
+        );
+    }
 }

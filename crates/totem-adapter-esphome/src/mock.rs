@@ -263,6 +263,10 @@ pub struct MockNodeConfig {
     pub entities: Vec<MockEntitySpec>,
     /// Whether the node pushes a confirming state after each command.
     pub auto_ack_commands: bool,
+    /// Whether the node refuses switch and light commands: it answers each with a state push
+    /// that is the opposite of what was asked, the way a device with an interlock or a
+    /// restore rule does.
+    pub refuse_commands: bool,
     /// Optional pause point between the entity list and `ListEntitiesDoneResponse`.
     pub discovery_gate: Option<Arc<MockDiscoveryGate>>,
 }
@@ -281,6 +285,7 @@ impl MockNodeConfig {
             psk: None,
             entities: Vec::new(),
             auto_ack_commands: true,
+            refuse_commands: false,
             discovery_gate: None,
         }
     }
@@ -300,6 +305,13 @@ impl MockNodeConfig {
     /// Enables or disables automatic confirming state pushes after commands.
     pub fn with_auto_ack_commands(mut self, auto_ack: bool) -> Self {
         self.auto_ack_commands = auto_ack;
+        self
+    }
+
+    /// Makes the node refuse switch and light commands; see
+    /// [`MockNodeConfig::refuse_commands`].
+    pub fn with_refused_commands(mut self, refuse: bool) -> Self {
+        self.refuse_commands = refuse;
         self
     }
 
@@ -665,7 +677,7 @@ async fn handle_frame(
                 if cfg.auto_ack_commands {
                     let update = SwitchStateUpdate {
                         key: command.key,
-                        state: command.state,
+                        state: command.state != cfg.refuse_commands,
                         missing_state: false,
                     };
                     let _ = transport
@@ -680,7 +692,7 @@ async fn handle_frame(
             Ok(command) => {
                 state.commands.lock().push(RecordedCommand::Light(command));
                 if cfg.auto_ack_commands {
-                    let on = command.state.unwrap_or(true);
+                    let on = command.state.unwrap_or(true) != cfg.refuse_commands;
                     let update = LightStateUpdate {
                         key: command.key,
                         state: on,
