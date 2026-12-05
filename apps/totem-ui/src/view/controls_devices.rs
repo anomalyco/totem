@@ -11,8 +11,8 @@ use rune_theme_opencode::icons;
 use crate::devices::command::{ArmMode, DeviceAction};
 use crate::devices::format;
 use crate::devices::model::{
-    AlarmDialect, AlarmState, Detail, DeviceKind, DeviceView, MediaState, Presence, ThermoMode,
-    Tone,
+    AlarmDialect, AlarmState, Detail, DeviceKind, DeviceView, HelperView, MediaState, Presence,
+    ThermoMode, Tone, helper_number_text,
 };
 use crate::devices::ui::{DeviceMsg, Setpoint};
 use crate::protocol::ThingRecord;
@@ -307,6 +307,89 @@ pub(super) fn has_details(view: &DeviceView) -> bool {
     }
 }
 
+/// The control for a number, a choice, a counter or a timer that lives in the hub: the same
+/// stepper, segmented choice and buttons the other kinds use.
+fn helper_control(
+    k: &Kit,
+    dark: bool,
+    path: &str,
+    name: &str,
+    helper: &HelperView,
+    busy: bool,
+    slot_w: f32,
+) -> El {
+    let no_value = || crate::protocol::NO_DATA.to_owned();
+    match helper {
+        HelperView::Number { value, unit, .. } => stepper(
+            k,
+            dark,
+            format!("number-{path}"),
+            &value.map_or_else(no_value, |v| helper_number_text(v, unit.as_deref())),
+            name,
+            128.0_f32.min(slot_w),
+            busy || value.is_none(),
+            send(path, DeviceAction::NumberStep { up: false }),
+            send(path, DeviceAction::NumberStep { up: true }),
+        ),
+        HelperView::Choice { option, options } if !options.is_empty() && options.len() <= 4 => {
+            let segments = options
+                .iter()
+                .map(|choice| {
+                    let mut seg = Segment::new(
+                        crate::devices::model::humanize_word(choice),
+                        option.as_deref() == Some(choice.as_str()),
+                        send(path, DeviceAction::ChooseOption(choice.clone())),
+                    );
+                    seg.disabled = busy;
+                    seg
+                })
+                .collect();
+            segmented(k, format!("choice-{path}"), name, segments)
+        }
+        HelperView::Choice { option, .. } => stepper(
+            k,
+            dark,
+            format!("choice-{path}"),
+            &option.as_deref().map_or_else(no_value, crate::devices::model::humanize_word),
+            name,
+            160.0_f32.min(slot_w),
+            busy || option.is_none(),
+            send(path, DeviceAction::ChooseStep { next: false }),
+            send(path, DeviceAction::ChooseStep { next: true }),
+        ),
+        HelperView::Counter { value } => stepper(
+            k,
+            dark,
+            format!("counter-{path}"),
+            &value.map_or_else(no_value, |v| v.to_string()),
+            name,
+            128.0_f32.min(slot_w),
+            busy || value.is_none(),
+            send(path, DeviceAction::CountDown),
+            send(path, DeviceAction::CountUp),
+        ),
+        HelperView::Timer { phase, .. } => {
+            let mut r = row().key(format!("timer-actions-{path}")).center_y().gap(6.0);
+            match phase.as_deref() {
+                Some("active") => {
+                    r = r
+                        .child(button(k, dark, format!("timer-pause-{path}"), "Pause", false, busy, send(path, DeviceAction::TimerPause)))
+                        .child(button(k, dark, format!("timer-cancel-{path}"), "Cancel", false, busy, send(path, DeviceAction::TimerCancel)));
+                }
+                Some("paused") => {
+                    r = r
+                        .child(button(k, dark, format!("timer-resume-{path}"), "Resume", true, busy, send(path, DeviceAction::TimerResume)))
+                        .child(button(k, dark, format!("timer-cancel-{path}"), "Cancel", false, busy, send(path, DeviceAction::TimerCancel)));
+                }
+                _ => {
+                    r = r.child(button(k, dark, format!("timer-start-{path}"), "Start", true, busy, send(path, DeviceAction::TimerStart)));
+                }
+            }
+            r
+        }
+    }
+}
+
 /// The control-slot element for kinds this module owns, or `None` to use the original control.
 pub(super) fn slot_control(
     s: &State,
@@ -334,6 +417,7 @@ pub(super) fn slot_control(
                     .child(button(k, dark, format!("power-on-{path}"), "On", false, busy, send(path, DeviceAction::TurnOn))),
             )
         }
+        Detail::Helper(helper) => Some(helper_control(k, dark, path, name, helper, busy, slot_w)),
         Detail::Lock(lock) if lock.locked.is_none() => Some(badge(
             k,
             dark,

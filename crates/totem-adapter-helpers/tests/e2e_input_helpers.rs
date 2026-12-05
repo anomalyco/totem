@@ -1127,3 +1127,68 @@ async fn one_adapter_can_host_every_input_helper_kind() {
         1
     );
 }
+
+// ---------------------------------------------------------------------------
+// Put back by a scene
+// ---------------------------------------------------------------------------
+
+/// A scene keeps what a number, a choice and a counter reported and sends it back as it was:
+/// each takes its own state report as a change, within its range and options, and refuses
+/// anything else as it would a request.
+#[tokio::test]
+async fn a_scene_puts_back_a_number_a_choice_and_a_counter_from_what_they_reported() {
+    let harness = boot(
+        HelpersConfig::new("/helpers")
+            .with_input_number(InputNumberConfig::new("/helpers/volume", "Volume", 0.0, 100.0, 1.0, 42.0).with_unit("%"))
+            .with_input_select(InputSelectConfig::new(
+                "/helpers/mode",
+                "House mode",
+                vec!["home".into(), "away".into(), "night".into()],
+            ))
+            .with_counter(CounterConfig::new("/helpers/visits", "Visits").with_bounds(Some(0), Some(10))),
+    )
+    .await
+    .expect("helpers boot");
+
+    let kept = json!({"value": 10.0, "min": 0.0, "max": 100.0, "step": 1.0, "unit": "%"});
+    let answer = harness.request("/helpers/volume", schemas::helper_number(), kept).await.expect("sent");
+    assert_eq!(number(response_payload(&answer, "number"), "value"), 10.0);
+    assert_eq!(number(&retained(&harness, "/helpers/volume", &schemas::helper_number()), "value"), 10.0);
+    let outside = json!({"value": 500.0, "min": 0.0, "max": 1000.0, "step": 1.0});
+    let refused = harness.request("/helpers/volume", schemas::helper_number(), outside).await.expect("sent");
+    assert_adapter_error(&refused, "out_of_range", "a kept value outside the range");
+
+    let choice = json!({"option": "night", "options": ["home", "away", "night"]});
+    let answer = harness.request("/helpers/mode", schemas::helper_select(), choice).await.expect("sent");
+    assert_eq!(response_payload(&answer, "choice")["option"], json!("night"));
+    let gone = json!({"option": "holiday", "options": ["holiday"]});
+    let refused = harness.request("/helpers/mode", schemas::helper_select(), gone).await.expect("sent");
+    assert_adapter_error(&refused, "unknown_option", "a kept option that is no longer an option");
+
+    let count = json!({"value": 7, "step": 1, "min": 0, "max": 10});
+    let answer = harness.request("/helpers/visits", schemas::helper_counter(), count).await.expect("sent");
+    assert_eq!(response_payload(&answer, "counter")["value"], json!(7));
+    let over = json!({"value": 70, "step": 1});
+    let refused = harness.request("/helpers/visits", schemas::helper_counter(), over).await.expect("sent");
+    assert_adapter_error(&refused, "out_of_range", "a kept count outside the bounds");
+}
+
+/// A number moves by its own step: an amount given with increment or decrement is refused, not
+/// silently ignored.
+#[tokio::test]
+async fn a_number_refuses_an_amount_given_with_a_step() {
+    let harness = boot(
+        HelpersConfig::new("/helpers")
+            .with_input_number(InputNumberConfig::new("/helpers/volume", "Volume", 0.0, 100.0, 1.0, 40.0)),
+    )
+    .await
+    .expect("helpers boot");
+    for action in ["increment", "decrement"] {
+        let refused = harness
+            .request("/helpers/volume", schemas::helper_number_request(), json!({"action": action, "value": 5}))
+            .await
+            .expect("sent");
+        assert_adapter_error(&refused, "invalid_request", action);
+    }
+    assert_eq!(number(&retained(&harness, "/helpers/volume", &schemas::helper_number()), "value"), 40.0);
+}

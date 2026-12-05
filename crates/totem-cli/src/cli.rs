@@ -74,7 +74,10 @@ pub enum Command {
     /// Change a setting, for example: totem set kitchen light brightness 40
     #[command(
         after_help = "Settings: brightness (0 to 100), temperature (degrees C), position (0 to \
-100, percent open), volume (0 to 100), speed (0 to 100), color-temp (kelvin)."
+100, percent open), volume (0 to 100), speed (0 to 100), color-temp (kelvin).\n\nNumbers, \
+choices, counters and timers that live in the hub: value (a number), option (one of its options, \
+next or previous), count (up, down or reset), timer (start, pause, resume, cancel, finish, or a \
+time such as 5m to start it for). For example: totem set \"House mode\" option away"
     )]
     Set(SetArgs),
 

@@ -295,6 +295,45 @@ where
     Ok(state)
 }
 
+/// Puts the counter back to `target`, the value a scene kept, inside the same kind of critical
+/// section as [`apply_locked`]: emit first, store only once the bus took the Fact.
+///
+/// # Errors
+///
+/// Returns [`HelpersError::OutOfRange`] when `target` is outside the counter's bounds (they may
+/// have changed since the scene was kept), or the error `emit` reported; neither stores anything.
+fn put_back_locked<F>(
+    value: &Mutex<i64>,
+    target: i64,
+    cfg: &CounterConfig,
+    emit: F,
+) -> SdkResult<CounterState>
+where
+    F: FnOnce(&CounterState) -> SdkResult<()>,
+{
+    if cfg.min.is_some_and(|min| target < min) || cfg.max.is_some_and(|max| target > max) {
+        return Err(HelpersError::OutOfRange {
+            field: "value",
+            value: target as f64,
+            min: cfg.min.map_or(f64::NEG_INFINITY, |min| min as f64),
+            max: cfg.max.map_or(f64::INFINITY, |max| max as f64),
+        }
+        .into());
+    }
+    let mut guard = value.lock();
+    let state = CounterState {
+        value: target,
+        step: cfg.step,
+        min: cfg.min,
+        max: cfg.max,
+    };
+    if target != *guard {
+        emit(&state)?;
+        *guard = target;
+    }
+    Ok(state)
+}
+
 /// Registers one counter helper on `builder`.
 ///
 /// The configuration is validated again here so `install` can never install a helper whose
@@ -346,7 +385,8 @@ pub fn install_with_store(
     let builder = builder.mount_thing(
         &cfg.path,
         vec![schemas::helper_counter(), names::name()],
-        vec![schemas::helper_counter_request()],
+        // Its own state report too, so a scene that kept it can put it back.
+        vec![schemas::helper_counter_request(), schemas::helper_counter()],
     )?;
     let builder = builder.on_init(move |rt: AdapterRuntime<()>| {
         let value = Arc::clone(&init_value);
@@ -374,6 +414,27 @@ pub fn install_with_store(
             Ok(())
         }
     });
+
+    let put_back_value = Arc::clone(&value);
+    let put_back_rules = cfg.clone();
+    let put_back_store = Arc::clone(&store);
+    let builder = builder.on_request::<CounterState, _, _>(
+        &cfg.path,
+        schemas::helper_counter(),
+        move |req: RequestContext<()>, kept: CounterState| {
+            let value = Arc::clone(&put_back_value);
+            let rules = put_back_rules.clone();
+            let store = Arc::clone(&put_back_store);
+            async move {
+                let state = put_back_locked(&value, kept.value, &rules, |state| {
+                    req.emit_typed_fact_caused_by(state).map(|_id| ())?;
+                    store.save(&rules.path, json!({ "value": state.value }));
+                    Ok(())
+                })?;
+                HandlerResponse::typed(&state)
+            }
+        },
+    )?;
 
     let handler_value = Arc::clone(&value);
     builder.on_request::<CounterRequest, _, _>(

@@ -135,8 +135,69 @@ pub const TOGGLE_PATH: &str = "/adapters/flow";
 /// The request that asks the hub to toggle a device.
 pub const TOGGLE_SCHEMA: &str = "device.toggle.request@1";
 
-/// One thing a person asked a device to do.
+/// One step of a counter that lives in the hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    Up,
+    Down,
+    Reset,
+}
+
+impl Count {
+    /// Parses `up`, `down` or `reset` (and a few other ways to say them).
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "up" | "+" | "+1" | "increment" | "add" | "more" => Some(Self::Up),
+            "down" | "-" | "-1" | "decrement" | "less" => Some(Self::Down),
+            "reset" | "zero" | "clear" => Some(Self::Reset),
+            _ => None,
+        }
+    }
+}
+
+/// What to do with a timer that lives in the hub.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimerCommand {
+    /// Start it, for its own time or for this many seconds.
+    Start(Option<f64>),
+    Pause,
+    Resume,
+    Cancel,
+    Finish,
+}
+
+impl TimerCommand {
+    /// Parses `start`, `pause`, `resume`, `cancel`, `finish`, or a time such as `5m` to start
+    /// it for.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "start" | "go" | "run" => Some(Self::Start(None)),
+            "pause" | "hold" => Some(Self::Pause),
+            "resume" | "continue" | "unpause" => Some(Self::Resume),
+            "cancel" | "stop" => Some(Self::Cancel),
+            "finish" | "end" | "done" => Some(Self::Finish),
+            other => parse_duration(other).map(|secs| Self::Start(Some(secs))),
+        }
+    }
+}
+
+/// Parses a time to run a timer for: `90s`, `90`, `5m`, `5 min`, `1h`. Seconds when no unit.
+pub fn parse_duration(raw: &str) -> Option<f64> {
+    let text = raw.trim().to_ascii_lowercase();
+    let split = text.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: f64 = number.parse().ok().filter(|v: &f64| v.is_finite() && *v > 0.0)?;
+    let scale = match unit.trim() {
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+        _ => return None,
+    };
+    Some(number * scale)
+}
+
+/// One thing a person asked a device to do.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     On,
     Off,
@@ -148,6 +209,14 @@ pub enum Action {
     Close,
     Arm(ArmMode),
     Disarm,
+    /// Set a number that lives in the hub.
+    SetValue(f64),
+    /// Choose an option (or `next` / `previous`) of a choice that lives in the hub.
+    Choose(String),
+    /// Step a counter that lives in the hub.
+    Count(Count),
+    /// Start, pause, resume, cancel or finish a timer that lives in the hub.
+    Timer(TimerCommand),
 }
 
 /// The request to send, and how to describe it to the person.
@@ -211,6 +280,25 @@ pub fn toggle_refusal(name: &str, answer: &Value) -> Option<(&'static str, Strin
     })
 }
 
+/// What `action` does, as it reads after "was": `turned on`, `set`, `toggled`.
+pub fn done_words(action: &Action) -> &'static str {
+    match action {
+        Action::On => "turned on",
+        Action::Off => "turned off",
+        Action::Toggle => "toggled",
+        Action::Lock => "locked",
+        Action::Unlock => "unlocked",
+        Action::Open => "opened",
+        Action::Close => "closed",
+        Action::Arm(_) => "armed",
+        Action::Disarm => "disarmed",
+        Action::Set(..) | Action::SetValue(_) => "set",
+        Action::Choose(_) => "changed",
+        Action::Count(_) => "counted",
+        Action::Timer(_) => "changed",
+    }
+}
+
 /// Why a device cannot take an action, as a sentence with a next step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CannotDo(pub String);
@@ -241,6 +329,14 @@ impl Accepts<'_> {
 }
 
 const POWER_FAMILIES: &[&str] = &["switch", "outlet", "fan", "light", "power"];
+/// How a number that lives in the hub is set.
+pub const NUMBER_REQUEST: &str = "helper.number.request@1";
+/// How a choice that lives in the hub is made.
+pub const SELECT_REQUEST: &str = "helper.select.request@1";
+/// How a counter that lives in the hub is stepped.
+pub const COUNTER_REQUEST: &str = "helper.counter.request@1";
+/// How a timer that lives in the hub is run.
+pub const TIMER_REQUEST: &str = "helper.timer.request@1";
 const COVER_FAMILIES: &[&str] = &["cover", "garage_door"];
 
 /// The everyday commands this device can take, in words, for "It can: ..." hints.
@@ -276,6 +372,18 @@ pub fn abilities(device: &Device, accepted: &[String]) -> Vec<&'static str> {
     }
     if alarm_schema(&a).is_some() {
         out.extend(["arm", "disarm"]);
+    }
+    if a.has(NUMBER_REQUEST) {
+        out.push("set value");
+    }
+    if a.has(SELECT_REQUEST) {
+        out.push("choose option");
+    }
+    if a.has(COUNTER_REQUEST) {
+        out.extend(["count up", "count down", "reset"]);
+    }
+    if a.has(TIMER_REQUEST) {
+        out.extend(["start", "pause", "resume", "cancel"]);
     }
     if out.is_empty() && device.kind == DeviceKind::Sensor {
         return out;
@@ -422,7 +530,302 @@ pub fn plan(device: &Device, accepted: &[String], action: Action) -> Result<Plan
                 format!("{name} is disarmed"),
             ))
         }
+        Action::SetValue(value) => plan_value(device, accepted, value),
+        Action::Choose(option) => plan_choice(device, accepted, &option),
+        Action::Count(step) => {
+            if !a.has(COUNTER_REQUEST) {
+                return Err(cannot(device, accepted, "count"));
+            }
+            let (action, doing) = match step {
+                Count::Up => ("increment", format!("Counting {name} up")),
+                Count::Down => ("decrement", format!("Counting {name} down")),
+                Count::Reset => ("reset", format!("Resetting {name}")),
+            };
+            Ok(planned(
+                COUNTER_REQUEST.to_owned(),
+                json!({ "action": action }),
+                doing,
+                format!("{name} is counted"),
+            ))
+        }
+        Action::Timer(command) => {
+            if !a.has(TIMER_REQUEST) {
+                return Err(cannot(device, accepted, "run as a timer"));
+            }
+            let (payload, doing) = match command {
+                TimerCommand::Start(None) => (json!({ "action": "start" }), format!("Starting {name}")),
+                TimerCommand::Start(Some(secs)) => (
+                    json!({ "action": "start", "duration_secs": secs }),
+                    format!("Starting {name} for {}", time_words(secs)),
+                ),
+                TimerCommand::Pause => (json!({ "action": "pause" }), format!("Pausing {name}")),
+                TimerCommand::Resume => (json!({ "action": "resume" }), format!("Resuming {name}")),
+                TimerCommand::Cancel => (json!({ "action": "cancel" }), format!("Cancelling {name}")),
+                TimerCommand::Finish => (json!({ "action": "finish" }), format!("Finishing {name}")),
+            };
+            Ok(planned(TIMER_REQUEST.to_owned(), payload, doing, format!("{name} is changed")))
+        }
     }
+}
+
+/// A number with the unit a number in the hub was given: `40%`, `21.5 C`, `3`.
+fn value_text(value: f64, unit: Option<&str>) -> String {
+    match unit.map(str::trim).filter(|u| !u.is_empty()) {
+        Some("%") => format!("{}%", trim_number(value)),
+        Some(unit) => format!("{} {unit}", trim_number(value)),
+        None => trim_number(value),
+    }
+}
+
+/// Seconds in words: `45 s`, `3 min`, `1.5 h`.
+fn time_words(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    if secs >= 3600.0 && (secs % 3600.0) == 0.0 {
+        format!("{} h", trim_number(secs / 3600.0))
+    } else if secs >= 60.0 {
+        format!("{} min", (secs / 60.0).ceil() as i64)
+    } else {
+        format!("{} s", secs.ceil() as i64)
+    }
+}
+
+fn plan_value(device: &Device, accepted: &[String], value: f64) -> Result<Planned, CannotDo> {
+    let a = Accepts(accepted);
+    let name = device.name.as_str();
+    if !a.has(NUMBER_REQUEST) {
+        return Err(cannot(device, accepted, "be set to a number"));
+    }
+    let number = |key: &str| device.state.get(key).and_then(Value::as_f64);
+    let unit = device.state.get("unit").and_then(Value::as_str);
+    if let (Some(low), Some(high)) = (number("min"), number("max")) {
+        if !(low..=high).contains(&value) {
+            return Err(CannotDo(format!(
+                "{name} must be between {} and {}.",
+                value_text(low, unit),
+                value_text(high, unit)
+            )));
+        }
+    }
+    let shown = value_text(value, unit);
+    Ok(Planned {
+        schema: NUMBER_REQUEST.to_owned(),
+        payload: json!({ "action": "set", "value": value }),
+        doing: format!("Setting {name} to {shown}"),
+        done: format!("{name} is {shown}"),
+        via: None,
+    })
+}
+
+fn plan_choice(device: &Device, accepted: &[String], option: &str) -> Result<Planned, CannotDo> {
+    let a = Accepts(accepted);
+    let name = device.name.as_str();
+    if !a.has(SELECT_REQUEST) {
+        return Err(cannot(device, accepted, "choose an option"));
+    }
+    let wanted = option.trim();
+    let step = match wanted.to_ascii_lowercase().as_str() {
+        "next" => Some("next"),
+        "previous" | "prev" | "back" => Some("previous"),
+        _ => None,
+    };
+    if let Some(step) = step {
+        return Ok(Planned {
+            schema: SELECT_REQUEST.to_owned(),
+            payload: json!({ "action": step }),
+            doing: format!("Choosing the {step} option of {name}"),
+            done: format!("{name} is on its {step} option"),
+            via: None,
+        });
+    }
+    let options: Vec<&str> = device
+        .state
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    // The option as the hub has it, whatever its capitals; without the list, as typed.
+    let chosen = if options.is_empty() {
+        wanted.to_owned()
+    } else {
+        match options.iter().find(|o| o.eq_ignore_ascii_case(wanted)) {
+            Some(found) => (*found).to_owned(),
+            None => {
+                return Err(CannotDo(format!(
+                    "{name} has no option \"{wanted}\". Choose {}.",
+                    or_list(&options)
+                )));
+            }
+        }
+    };
+    Ok(Planned {
+        schema: SELECT_REQUEST.to_owned(),
+        payload: json!({ "action": "select", "option": chosen }),
+        doing: format!("Choosing {chosen} for {name}"),
+        done: format!("{name} is {chosen}"),
+        via: None,
+    })
+}
+
+/// `a`, `a or b`, `a, b or c`.
+fn or_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+/// What a group did with each of its devices, read from the group's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupOutcome {
+    /// The devices, by path, that did it.
+    pub changed: Vec<String>,
+    /// The devices, by path, that did not, each with why in words.
+    pub not_done: Vec<(String, String)>,
+}
+
+impl GroupOutcome {
+    /// Every device did it.
+    pub fn is_complete(&self) -> bool {
+        self.not_done.is_empty()
+    }
+
+    /// What happened, in words: which devices did it and which did not and why. `name_of`
+    /// names a device by its path, when the hub still has it.
+    pub fn words(&self, group: &str, done: &str, name_of: impl Fn(&str) -> Option<String>) -> String {
+        let name = |path: &str| name_of(path).unwrap_or_else(|| name_from_path(path));
+        let not_done: Vec<String> = self
+            .not_done
+            .iter()
+            .map(|(path, why)| format!("{} ({why})", name(path)))
+            .collect();
+        if self.changed.is_empty() {
+            return format!(
+                "{group} was not {done}: none of its devices did it. Not done: {}.",
+                not_done.join(", ")
+            );
+        }
+        let changed: Vec<String> = self.changed.iter().map(|path| name(path)).collect();
+        format!(
+            "{group} was only partly {done}: {} did it. Not done: {}.",
+            and_list(&changed),
+            not_done.join(", ")
+        )
+    }
+}
+
+/// A device's name from the last part of its path: `/helpers/removed-device` -> `Removed Device`.
+fn name_from_path(path: &str) -> String {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .split(['-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .map(capitalize)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Why a group's device did not do it, in words, from the reason the group gave.
+fn member_reason(entry: &Value) -> String {
+    let error = entry.get("error").and_then(Value::as_str).unwrap_or_default();
+    if entry.get("answered").and_then(Value::as_bool) == Some(false) || error.starts_with("sent, but") {
+        return "sent, but it did not answer in time; it may have changed".to_owned();
+    }
+    match error {
+        "member thing is not mounted" => "no longer in the hub",
+        "not sent: the time ran out first" => "not sent: the time ran out first",
+        "member is the group itself" => "it is the group itself",
+        "member is read-only" | "member state schema is not commandable" => "it only reports its state",
+        "member reports no brightness level" => "it has no brightness",
+        other if other.contains("denied") || other.contains("not allowed") => "this access may not change it",
+        _ => "it did not do it",
+    }
+    .to_owned()
+}
+
+/// What a group did, when `answer` is a group's answer (it lists its devices), else `None`.
+pub fn group_outcome(answer: &Value) -> Option<GroupOutcome> {
+    answer.get("member_count")?;
+    let results = answer.get("results")?.as_array()?;
+    let mut changed = Vec::new();
+    let mut not_done = Vec::new();
+    for entry in results {
+        let Some(path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if entry.get("ok").and_then(Value::as_bool) == Some(true) {
+            changed.push(path.to_owned());
+        } else {
+            not_done.push((path.to_owned(), member_reason(entry)));
+        }
+    }
+    Some(GroupOutcome { changed, not_done })
+}
+
+/// Why a number, choice, counter or timer that lives in the hub said no, in words, from its
+/// answer. `None` when the answer is not such a refusal.
+pub fn helper_refusal(name: &str, plan: &Planned, answer: &Value) -> Option<String> {
+    if answer.get("ok").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let code = answer.get("code").and_then(Value::as_str).unwrap_or_default();
+    let action = plan.payload.get("action").and_then(Value::as_str).unwrap_or_default();
+    match (plan.schema.as_str(), code) {
+        (TIMER_REQUEST, "invalid_transition") => Some(match action {
+            "pause" => format!("{name} is not running, so it can't be paused."),
+            "resume" => format!("{name} is not paused, so it can't be resumed."),
+            "finish" => format!("{name} is not running, so there is nothing to finish."),
+            _ => format!("{name} is not running, so there is nothing to cancel."),
+        }),
+        (SELECT_REQUEST, "unknown_option") => {
+            let option = plan.payload.get("option").and_then(Value::as_str).unwrap_or_default();
+            Some(format!(
+                "{name} has no option \"{option}\". Run `totem devices` to see its options."
+            ))
+        }
+        (NUMBER_REQUEST | COUNTER_REQUEST, "out_of_range") => Some(format!(
+            "{name} can't be set to that: it is outside the range it takes. Run `totem devices` to see it."
+        )),
+        (NUMBER_REQUEST | SELECT_REQUEST | COUNTER_REQUEST | TIMER_REQUEST, "missing_value" | "invalid_request") => {
+            Some(format!("{name} didn't take that, so nothing changed."))
+        }
+        _ => None,
+    }
+}
+
+/// What a change to a value that lives in the hub left, from its answer: `Volume is 40%`,
+/// `Visits is 4`, `House mode is away`, `Tea timer is running, 3 min left`. Anything else
+/// reads as the plan said.
+pub fn settled(name: &str, plan: &Planned, answer: &Value) -> String {
+    match plan.schema.as_str() {
+        NUMBER_REQUEST => answer.get("value").and_then(Value::as_f64).map(|value| {
+            format!("{name} is {}", value_text(value, answer.get("unit").and_then(Value::as_str)))
+        }),
+        COUNTER_REQUEST => answer.get("value").and_then(Value::as_i64).map(|value| format!("{name} is {value}")),
+        SELECT_REQUEST => answer.get("option").and_then(Value::as_str).map(|option| format!("{name} is {option}")),
+        TIMER_REQUEST => answer.get("state").and_then(Value::as_str).map(|state| {
+            let left = answer.get("remaining_secs").and_then(Value::as_f64);
+            match (state, left) {
+                ("active", Some(left)) => format!("{name} is running, {} left", time_words(left)),
+                ("active", None) => format!("{name} is running"),
+                ("paused", Some(left)) => format!("{name} is paused, {} left", time_words(left)),
+                ("paused", None) => format!("{name} is paused"),
+                _ => format!("{name} is stopped"),
+            }
+        }),
+        _ => None,
+    }
+    .unwrap_or_else(|| plan.done.clone())
 }
 
 fn plan_setting(
@@ -656,6 +1059,134 @@ mod tests {
         let sensor = device("Hall", "Motion", DeviceKind::Sensor);
         let err = plan(&sensor, &[], Action::Off).unwrap_err();
         assert!(err.0.contains("only reports"), "{}", err.0);
+    }
+
+    fn helper(name: &str, state: Value) -> Device {
+        let mut device = device("", name, DeviceKind::Other);
+        device.state = state.as_object().cloned().unwrap_or_default();
+        device
+    }
+
+    #[test]
+    fn numbers_that_live_in_the_hub_are_set_within_their_range() {
+        let volume = helper("Volume", json!({"value": 42.0, "min": 0.0, "max": 100.0, "step": 1.0, "unit": "%"}));
+        let accepted = accepts(&["helper.number.request@1"]);
+        assert_eq!(abilities(&volume, &accepted), vec!["set value"]);
+        let set = plan(&volume, &accepted, Action::SetValue(40.0)).unwrap();
+        assert_eq!(set.schema, "helper.number.request@1");
+        assert_eq!(set.payload, json!({"action": "set", "value": 40.0}));
+        assert_eq!(set.doing, "Setting Volume to 40%");
+        assert_eq!(settled(&volume.name, &set, &json!({"value": 40.0, "unit": "%"})), "Volume is 40%");
+        let over = plan(&volume, &accepted, Action::SetValue(101.0)).unwrap_err();
+        assert_eq!(over.0, "Volume must be between 0% and 100%.");
+        let err = plan(&volume, &accepted, Action::Set(Setting::Volume, 50.0)).unwrap_err();
+        assert_eq!(err.0, "Volume can't change volume. It can: set value.");
+        assert!(!err.0.contains("only reports"));
+    }
+
+    #[test]
+    fn a_choice_that_lives_in_the_hub_takes_one_of_its_options() {
+        let mode = helper("House mode", json!({"option": "home", "options": ["home", "away", "night"]}));
+        let accepted = accepts(&["helper.select.request@1"]);
+        assert_eq!(abilities(&mode, &accepted), vec!["choose option"]);
+        let away = plan(&mode, &accepted, Action::Choose("Away".into())).unwrap();
+        assert_eq!(away.payload, json!({"action": "select", "option": "away"}));
+        assert_eq!(settled(&mode.name, &away, &json!({"option": "away"})), "House mode is away");
+        let next = plan(&mode, &accepted, Action::Choose("next".into())).unwrap();
+        assert_eq!(next.payload, json!({"action": "next"}));
+        let unknown = plan(&mode, &accepted, Action::Choose("holiday".into())).unwrap_err();
+        assert_eq!(unknown.0, "House mode has no option \"holiday\". Choose home, away or night.");
+    }
+
+    #[test]
+    fn a_counter_steps_up_and_down_and_resets() {
+        let visits = helper("Visits", json!({"value": 3, "step": 1, "min": 0, "max": 10}));
+        let accepted = accepts(&["helper.counter.request@1"]);
+        assert_eq!(abilities(&visits, &accepted), vec!["count up", "count down", "reset"]);
+        let up = plan(&visits, &accepted, Action::Count(Count::Up)).unwrap();
+        assert_eq!(up.payload, json!({"action": "increment"}));
+        assert_eq!(settled(&visits.name, &up, &json!({"value": 4})), "Visits is 4");
+        assert_eq!(plan(&visits, &accepted, Action::Count(Count::Down)).unwrap().payload, json!({"action": "decrement"}));
+        assert_eq!(plan(&visits, &accepted, Action::Count(Count::Reset)).unwrap().payload, json!({"action": "reset"}));
+        let err = plan(&visits, &accepted, Action::On).unwrap_err();
+        assert_eq!(err.0, "Visits can't be turned on. It can: count up, count down, reset.");
+    }
+
+    #[test]
+    fn a_timer_starts_pauses_resumes_and_is_cancelled() {
+        let tea = helper("Tea timer", json!({"timer": "idle", "duration_secs": 180.0}));
+        let accepted = accepts(&["helper.timer.request@1"]);
+        assert_eq!(abilities(&tea, &accepted), vec!["start", "pause", "resume", "cancel"]);
+        let start = plan(&tea, &accepted, Action::Timer(TimerCommand::Start(None))).unwrap();
+        assert_eq!(start.payload, json!({"action": "start"}));
+        assert_eq!(
+            settled(&tea.name, &start, &json!({"state": "active", "remaining_secs": 180.0, "duration_secs": 180.0, "elapsed_secs": 0.0})),
+            "Tea timer is running, 3 min left"
+        );
+        let five = plan(&tea, &accepted, Action::Timer(TimerCommand::Start(Some(300.0)))).unwrap();
+        assert_eq!(five.payload, json!({"action": "start", "duration_secs": 300.0}));
+        for (command, word) in [(TimerCommand::Pause, "pause"), (TimerCommand::Resume, "resume"), (TimerCommand::Cancel, "cancel")] {
+            assert_eq!(plan(&tea, &accepted, Action::Timer(command)).unwrap().payload, json!({"action": word}));
+        }
+        assert_eq!(settled(&tea.name, &start, &json!({"state": "idle"})), "Tea timer is stopped");
+        assert_eq!(parse_duration("90s"), Some(90.0));
+        assert_eq!(parse_duration("5m"), Some(300.0));
+        assert_eq!(parse_duration("1h"), Some(3600.0));
+        assert_eq!(parse_duration("2 min"), Some(120.0));
+        assert_eq!(parse_duration("soon"), None);
+    }
+
+    #[test]
+    fn a_group_with_a_missing_device_says_which_and_what_the_others_did() {
+        let answer = json!({
+            "delivered": 1, "failed": 1, "ok": false, "member_count": 2, "skipped": 0, "no_answer": 0,
+            "group": "/helpers/missing-member", "schema": "switch@1",
+            "results": [
+                {"ok": true, "path": "/helpers/guest-mode"},
+                {"ok": false, "path": "/helpers/removed-device", "error": "member thing is not mounted"}
+            ]
+        });
+        let names = |path: &str| if path == "/helpers/guest-mode" { Some("Guest mode".to_owned()) } else { None };
+        let outcome = group_outcome(&answer).expect("a group's answer");
+        assert_eq!(outcome.changed, ["/helpers/guest-mode"]);
+        let words = outcome.words("Missing Member", "turned on", names);
+        assert_eq!(
+            words,
+            "Missing Member was only partly turned on: Guest mode did it. Not done: Removed Device (no longer in the hub)."
+        );
+        assert!(!words.contains("nothing changed"));
+        let none = json!({"ok": false, "member_count": 1, "delivered": 0, "failed": 1,
+            "results": [{"ok": false, "path": "/helpers/gone", "error": "member thing is not mounted"}]});
+        assert_eq!(
+            group_outcome(&none).unwrap().words("Hall", "turned off", |_| None),
+            "Hall was not turned off: none of its devices did it. Not done: Gone (no longer in the hub)."
+        );
+        let slow = json!({"ok": false, "member_count": 1, "delivered": 0, "failed": 0, "no_answer": 1,
+            "results": [{"ok": false, "answered": false, "path": "/home/a", "error": "sent, but its answer did not come in time; it may have acted"}]});
+        assert!(group_outcome(&slow).unwrap().words("Hall", "turned off", |_| None).contains("A (sent, but it did not answer in time; it may have changed)"));
+        assert_eq!(group_outcome(&json!({"on": true})), None);
+        assert!(group_outcome(&json!({"ok": true, "member_count": 2, "delivered": 2, "results": []})).unwrap().is_complete());
+    }
+
+    #[test]
+    fn a_helper_that_refuses_says_why_in_words() {
+        let tea = helper("Tea timer", json!({"timer": "idle"}));
+        let accepted = accepts(&["helper.timer.request@1"]);
+        let pause = plan(&tea, &accepted, Action::Timer(TimerCommand::Pause)).unwrap();
+        let refusal = json!({"ok": false, "code": "invalid_transition", "message": "handler error (invalid_transition): timer is not active"});
+        assert_eq!(helper_refusal("Tea timer", &pause, &refusal).as_deref(), Some("Tea timer is not running, so it can't be paused."));
+        let cancel = plan(&tea, &accepted, Action::Timer(TimerCommand::Cancel)).unwrap();
+        assert_eq!(helper_refusal("Tea timer", &cancel, &refusal).as_deref(), Some("Tea timer is not running, so there is nothing to cancel."));
+        let resume = plan(&tea, &accepted, Action::Timer(TimerCommand::Resume)).unwrap();
+        assert_eq!(helper_refusal("Tea timer", &resume, &refusal).as_deref(), Some("Tea timer is not paused, so it can't be resumed."));
+        let mode = helper("House mode", json!({}));
+        let choose = plan(&mode, &accepts(&["helper.select.request@1"]), Action::Choose("holiday".into())).unwrap();
+        let unknown = json!({"ok": false, "code": "unknown_option", "message": "option 'holiday' is not one of the allowed options"});
+        assert_eq!(helper_refusal("House mode", &choose, &unknown).as_deref(), Some("House mode has no option \"holiday\". Run `totem devices` to see its options."));
+        // Anything that is not a helper's own refusal reads like any other device's.
+        let lamp = device("Hall", "Lamp", DeviceKind::Light);
+        let on = plan(&lamp, &accepts(&["switch@1"]), Action::On).unwrap();
+        assert_eq!(helper_refusal("Lamp", &on, &refusal), None);
     }
 
     #[test]

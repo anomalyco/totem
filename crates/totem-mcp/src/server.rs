@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Semaphore};
 use tokio::task::JoinSet;
-use totem_client::home::control::{self, Action, ArmMode, Setting};
+use totem_client::home::control::{self, Action, ArmMode, Count, Setting, TimerCommand};
 use totem_client::home::find::{self, Found};
 use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
@@ -409,7 +409,7 @@ impl McpServer {
             }),
             json!({
                 "name": "control_device",
-                "description": "Change a device: turn it on or off, set brightness, temperature, position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
+                "description": "Change a device: turn it on or off, set brightness, temperature, position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Numbers, choices, counters and timers that live in the hub can be set (set_value), chosen (choose_option), counted (count_up, count_down, reset_count) and run (start_timer, pause_timer, resume_timer, cancel_timer, finish_timer); list_devices says which a device can do. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -424,7 +424,11 @@ impl McpServer {
                         },
                         "value": {
                             "type": "number",
-                            "description": "For set_brightness, set_position, set_volume and set_speed: 0 to 100. For set_temperature: degrees Celsius. For set_color_temperature: kelvin."
+                            "description": "For set_brightness, set_position, set_volume and set_speed: 0 to 100. For set_temperature: degrees Celsius. For set_color_temperature: kelvin. For set_value: the number, within the range list_devices shows. For start_timer: optional seconds to run for."
+                        },
+                        "option": {
+                            "type": "string",
+                            "description": "For choose_option: one of the device's options from list_devices, or next or previous."
                         }
                     },
                     "required": ["device", "action"],
@@ -902,7 +906,7 @@ impl McpServer {
                 );
             }
         };
-        let action = match control_action(&parsed.action, parsed.value) {
+        let action = match control_action(&parsed.action, parsed.value, parsed.option.as_deref()) {
             Ok(action) => action,
             Err(message) => {
                 return JsonRpcResponse::ok(
@@ -968,6 +972,7 @@ impl McpServer {
             .find(|(d, _)| d.id == device.id)
             .map(|(_, a)| a.clone())
             .unwrap_or_default();
+        let done_words = control::done_words(&action);
         let plan = match control::plan(&device, &accepted, action) {
             Ok(plan) => plan,
             Err(cannot) => {
@@ -988,7 +993,34 @@ impl McpServer {
             .send_watching(path, schema, plan.payload.clone(), CONTROL_DEADLINE_MS, None)
             .await;
         let device_json = json!({ "id": device.id, "name": device.name, "room": device.room });
+        // A group answers for each of its devices: say which did it and which did not.
+        let group = match &sent {
+            Sent::Reply(reply) if matches!(reply.outcome.kind, EventKind::Response { .. }) => {
+                control::group_outcome(&reply.outcome.payload).filter(|g| !g.is_complete())
+            }
+            _ => None,
+        };
+        let helper_refusal = match &sent {
+            Sent::Reply(reply) => control::helper_refusal(&device.name, &plan, &reply.outcome.payload),
+            _ => None,
+        };
         let result = match sent {
+            Sent::Reply(_) if group.is_some() => {
+                let group = group.unwrap_or(control::GroupOutcome { changed: Vec::new(), not_done: Vec::new() });
+                let message = group.words(&device.name, done_words, |path| {
+                    only.iter().find(|d| d.path.as_str() == path).map(|d| d.name.clone())
+                });
+                tool_error(&json!({
+                    "status": if group.changed.is_empty() { "failed" } else { "partly_done" },
+                    "message": message,
+                    "device": device_json,
+                }))
+            }
+            Sent::Reply(_) if helper_refusal.is_some() => tool_error(&json!({
+                "status": "not_accepted",
+                "message": helper_refusal.unwrap_or_default(),
+                "device": device_json,
+            })),
             Sent::Reply(reply) => match &reply.outcome.kind {
                 EventKind::Rejection { reason, .. } => tool_error(&json!({
                     "status": rejection_status(reason),
@@ -1030,7 +1062,7 @@ impl McpServer {
                 })),
                 _ => tool_ok(&json!({
                     "status": "ok",
-                    "message": plan.done,
+                    "message": control::settled(&device.name, &plan, &reply.outcome.payload),
                     "device": device_json,
                 })),
             },
@@ -1136,7 +1168,7 @@ impl McpServer {
                 json!({
                     "id": s.get("id"),
                     "name": display_name(s),
-                    "devices": s.get("entries").and_then(Value::as_array).map_or(0, Vec::len),
+                    "devices": scene_devices(s),
                 })
             })
             .collect();
@@ -1181,7 +1213,7 @@ impl McpServer {
             .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what)
             .await
         {
-            Ok(result) => JsonRpcResponse::ok(id, scene_result(&name, &result)),
+            Ok(result) => JsonRpcResponse::ok(id, scene_result(&name, scene_devices(scene), &result)),
             Err(result) => JsonRpcResponse::ok(id, result),
         }
     }
@@ -1490,10 +1522,12 @@ struct ControlToolArgs {
     action: String,
     #[serde(default)]
     value: Option<f64>,
+    #[serde(default)]
+    option: Option<String>,
 }
 
 /// The actions `control_device` accepts.
-const CONTROL_ACTIONS: [&str; 17] = [
+const CONTROL_ACTIONS: [&str; 27] = [
     "turn_on",
     "turn_off",
     "toggle",
@@ -1511,11 +1545,22 @@ const CONTROL_ACTIONS: [&str; 17] = [
     "arm_away",
     "arm_night",
     "disarm",
+    "set_value",
+    "choose_option",
+    "count_up",
+    "count_down",
+    "reset_count",
+    "start_timer",
+    "pause_timer",
+    "resume_timer",
+    "cancel_timer",
+    "finish_timer",
 ];
 
-/// Turns a `control_device` action word (and value) into an [`Action`].
-fn control_action(word: &str, value: Option<f64>) -> Result<Action, String> {
-    let setting = |setting: Setting| match value.filter(|v| v.is_finite()) {
+/// Turns a `control_device` action word (and its value or option) into an [`Action`].
+fn control_action(word: &str, value: Option<f64>, option: Option<&str>) -> Result<Action, String> {
+    let value = value.filter(|v| v.is_finite());
+    let setting = |setting: Setting| match value {
         Some(v) => Ok(Action::Set(setting, v)),
         None => Err(format!("{word} needs a number in 'value'.")),
     };
@@ -1537,6 +1582,24 @@ fn control_action(word: &str, value: Option<f64>) -> Result<Action, String> {
         "arm_away" => Ok(Action::Arm(ArmMode::Away)),
         "arm_night" => Ok(Action::Arm(ArmMode::Night)),
         "disarm" => Ok(Action::Disarm),
+        "set_value" => value
+            .map(Action::SetValue)
+            .ok_or_else(|| format!("{word} needs a number in 'value'.")),
+        "choose_option" => option
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(|o| Action::Choose(o.to_owned()))
+            .ok_or_else(|| {
+                format!("{word} needs one of the device's options in 'option' (or next or previous).")
+            }),
+        "count_up" => Ok(Action::Count(Count::Up)),
+        "count_down" => Ok(Action::Count(Count::Down)),
+        "reset_count" => Ok(Action::Count(Count::Reset)),
+        "start_timer" => Ok(Action::Timer(TimerCommand::Start(value.filter(|v| *v > 0.0)))),
+        "pause_timer" => Ok(Action::Timer(TimerCommand::Pause)),
+        "resume_timer" => Ok(Action::Timer(TimerCommand::Resume)),
+        "cancel_timer" => Ok(Action::Timer(TimerCommand::Cancel)),
+        "finish_timer" => Ok(Action::Timer(TimerCommand::Finish)),
         other => Err(format!(
             "'{other}' is not an action. Use one of: {}.",
             CONTROL_ACTIONS.join(", ")
@@ -1605,8 +1668,25 @@ fn same_named<'a>(devices: &'a [Device], found: &'a Device, query: &str) -> Vec<
         .collect()
 }
 
-/// What activating scene `name` did, from the routines engine's counts.
-fn scene_result(name: &str, result: &Value) -> Value {
+/// How many devices a scene sets: its entries counted by device, so a device kept under
+/// several settings (a light's on and brightness, a switch that lives in the hub and its
+/// helper state) counts once.
+fn scene_devices(scene: &Value) -> usize {
+    scene
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("target_path").and_then(Value::as_str))
+                .collect::<HashSet<_>>()
+                .len()
+        })
+}
+
+/// What activating scene `name`, which sets `devices` devices, did, from the routines
+/// engine's counts (which count settings).
+fn scene_result(name: &str, devices: usize, result: &Value) -> Value {
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (requested, confirmed) = (count("requested"), count("confirmed"));
     let counts = json!({
@@ -1623,7 +1703,8 @@ fn scene_result(name: &str, result: &Value) -> Value {
             format!("Nothing was changed: none of the devices in {name} could be reached."),
         )
     } else if confirmed == requested {
-        ("ok", format!("Activated {name}."))
+        let set = if devices == 1 { "1 device".to_owned() } else { format!("{devices} devices") };
+        ("ok", format!("Activated {name}: {set} set."))
     } else if confirmed == 0 {
         (
             "nothing_changed",
@@ -1632,11 +1713,12 @@ fn scene_result(name: &str, result: &Value) -> Value {
     } else {
         (
             "partly_done",
-            format!("{name} was only partly activated: {confirmed} of {requested} devices confirmed."),
+            format!("{name} was only partly activated: {confirmed} of {requested} settings confirmed."),
         )
     };
     body["status"] = json!(status);
     body["message"] = json!(message);
+    body["devices"] = json!(devices);
     if let (Some(target), Some(source)) = (body.as_object_mut(), counts.as_object()) {
         target.extend(source.clone());
     }
@@ -1808,12 +1890,29 @@ mod tests {
     #[test]
     fn every_listed_action_parses_and_settings_need_a_value() {
         for word in CONTROL_ACTIONS {
-            let parsed = control_action(word, Some(40.0));
+            let parsed = control_action(word, Some(40.0), Some("away"));
             assert!(parsed.is_ok(), "{word}");
         }
-        assert!(control_action("set_brightness", None).is_err());
-        assert_eq!(control_action("unlock", None), Ok(Action::Unlock));
-        assert!(control_action("explode", None).unwrap_err().contains("turn_on"));
+        assert!(control_action("set_brightness", None, None).is_err());
+        assert_eq!(control_action("unlock", None, None), Ok(Action::Unlock));
+        assert!(control_action("explode", None, None).unwrap_err().contains("turn_on"));
+    }
+
+    #[test]
+    fn numbers_choices_counters_and_timers_in_the_hub_can_be_changed() {
+        use totem_client::home::control::{Count, TimerCommand};
+        assert_eq!(control_action("set_value", Some(40.0), None), Ok(Action::SetValue(40.0)));
+        assert!(control_action("set_value", None, None).unwrap_err().contains("'value'"));
+        assert_eq!(control_action("choose_option", None, Some("away")), Ok(Action::Choose("away".into())));
+        assert!(control_action("choose_option", None, None).unwrap_err().contains("'option'"));
+        assert_eq!(control_action("count_up", None, None), Ok(Action::Count(Count::Up)));
+        assert_eq!(control_action("count_down", None, None), Ok(Action::Count(Count::Down)));
+        assert_eq!(control_action("reset_count", None, None), Ok(Action::Count(Count::Reset)));
+        assert_eq!(control_action("start_timer", None, None), Ok(Action::Timer(TimerCommand::Start(None))));
+        assert_eq!(control_action("start_timer", Some(300.0), None), Ok(Action::Timer(TimerCommand::Start(Some(300.0)))));
+        assert_eq!(control_action("pause_timer", None, None), Ok(Action::Timer(TimerCommand::Pause)));
+        assert_eq!(control_action("resume_timer", None, None), Ok(Action::Timer(TimerCommand::Resume)));
+        assert_eq!(control_action("cancel_timer", None, None), Ok(Action::Timer(TimerCommand::Cancel)));
     }
 
     #[test]
@@ -1830,6 +1929,25 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_counts_each_device_once() {
+        // A switch that lives in the hub is kept as a switch and as a helper; a light as on
+        // and brightness. A person counts each device once.
+        let scene = json!({"id": "scene-1", "name": "Evening", "entries": [
+            {"target_path": "/helpers/porch", "schema": "switch@1"},
+            {"target_path": "/helpers/porch", "schema": "helper.boolean@1"},
+            {"target_path": "/home/den/lamp", "schema": "switch@1"},
+            {"target_path": "/home/den/lamp", "schema": "brightness@1"},
+        ]});
+        assert_eq!(scene_devices(&scene), 2);
+        let text = |value: Value| -> Value {
+            serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let body = text(scene_result("Evening", 2, &json!({"requested": 3, "confirmed": 3})));
+        assert_eq!(body["devices"], 2);
+        assert_eq!(body["message"], "Activated Evening: 2 devices set.");
+    }
+
+    #[test]
     fn a_scene_that_changed_nothing_is_not_reported_as_activated() {
         let text = |value: Value| -> (bool, Value) {
             (
@@ -1837,16 +1955,16 @@ mod tests {
                 serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap(),
             )
         };
-        let (failed, body) = text(scene_result("Porch scene", &json!({"requested": 0, "confirmed": 0})));
+        let (failed, body) = text(scene_result("Porch scene", 1, &json!({"requested": 0, "confirmed": 0})));
         assert!(failed);
         assert_eq!(body["status"], "nothing_changed");
         assert!(!body["message"].as_str().unwrap().contains("Activated"));
-        let (failed, body) = text(scene_result("Evening", &json!({"requested": 3, "confirmed": 1, "rejected": 2})));
+        let (failed, body) = text(scene_result("Evening", 3, &json!({"requested": 3, "confirmed": 1, "rejected": 2})));
         assert!(!failed);
         assert_eq!(body["status"], "partly_done");
-        let (failed, body) = text(scene_result("Evening", &json!({"requested": 3, "confirmed": 3})));
+        let (failed, body) = text(scene_result("Evening", 3, &json!({"requested": 3, "confirmed": 3})));
         assert!(!failed);
-        assert_eq!(body["message"], "Activated Evening.");
+        assert_eq!(body["message"], "Activated Evening: 3 devices set.");
     }
 
     #[test]

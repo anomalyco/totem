@@ -335,6 +335,92 @@ impl HelpersConfig {
     }
 }
 
+impl HelpersConfig {
+    /// This configuration without the groups that could not run, and each of those by path
+    /// with why.
+    ///
+    /// A group fails on its own (a member it cannot read, too many members) or by containing
+    /// itself, directly or through other groups; every group on such a loop is left out. One
+    /// bad group must never stop every other helper, so the adapter is built from what is
+    /// left and the hub says which group it left out.
+    pub fn without_broken_groups(mut self) -> (Self, Vec<(String, String)>) {
+        let mut left_out: Vec<(String, String)> = Vec::new();
+        self.groups.retain(|group| match group.validate() {
+            Ok(()) => true,
+            Err(err) => {
+                left_out.push((group.path.clone(), err.to_string()));
+                false
+            }
+        });
+        let looping: BTreeSet<String> = self
+            .groups
+            .iter()
+            .filter(|group| reaches_itself(&self.groups, group.path.as_str()))
+            .map(|group| group.path.clone())
+            .collect();
+        self.groups.retain(|group| {
+            if !looping.contains(&group.path) {
+                return true;
+            }
+            let why = if group.members.iter().any(|m| m.path == group.path) {
+                format!("group '{}' includes itself", group.path)
+            } else {
+                format!("group '{}' includes itself through another group", group.path)
+            };
+            left_out.push((group.path.clone(), why));
+            false
+        });
+        // A group whose members cannot be flattened (nested too deep, too many in all).
+        // The group to leave out is the one without which they can be, or failing that the
+        // first one without which the problem changes.
+        while let Err(err) = crate::groups::expand_nested_groups(&self.groups) {
+            let without = |index: usize| -> Vec<GroupConfig> {
+                let mut rest = self.groups.clone();
+                rest.remove(index);
+                rest
+            };
+            let fixes = (0..self.groups.len())
+                .find(|&index| crate::groups::expand_nested_groups(&without(index)).is_ok());
+            let changes = || {
+                (0..self.groups.len()).find(|&index| {
+                    crate::groups::expand_nested_groups(&without(index))
+                        .err()
+                        .is_none_or(|other| other != err)
+                })
+            };
+            let Some(index) = fixes.or_else(changes) else {
+                break;
+            };
+            let group = self.groups.remove(index);
+            left_out.push((group.path, err.to_string()));
+        }
+        left_out.sort();
+        (self, left_out)
+    }
+}
+
+/// Whether the group at `start` contains itself, directly or through other groups in `groups`.
+fn reaches_itself(groups: &[GroupConfig], start: &str) -> bool {
+    let members = |path: &str| -> Vec<String> {
+        groups
+            .iter()
+            .find(|group| group.path == path)
+            .map(|group| group.members.iter().map(|m| m.path.clone()).collect())
+            .unwrap_or_default()
+    };
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut stack = members(start);
+    while let Some(at) = stack.pop() {
+        if at == start {
+            return true;
+        }
+        if seen.insert(at.clone()) {
+            stack.extend(members(&at));
+        }
+    }
+    false
+}
+
 /// Validates an adapter name as a single path segment.
 pub fn validate_adapter_name(name: &str) -> HelpersResult<()> {
     let trimmed = name.trim();

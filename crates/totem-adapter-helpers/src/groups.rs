@@ -787,6 +787,8 @@ struct GroupState {
     members: Vec<MemberState>,
     /// Serialized group payload most recently emitted, used to suppress duplicate Facts.
     last_emitted: Option<Value>,
+    /// The `switch@1` state a switchable group most recently reported, used the same way.
+    last_switch: Option<bool>,
 }
 
 /// One observer subscription: a member path paired with one schema it reports under.
@@ -1195,6 +1197,22 @@ fn next_payload(state: &GroupState, kind: GroupKind) -> Option<Value> {
         return None;
     }
     Some(payload)
+}
+
+/// The `switch@1` state a switchable group reports next, when it differs from the last one.
+///
+/// A light or switch group is on when any member is on, so it can be toggled, start a routine,
+/// be checked by one and be kept in a scene like any switch. Until a member has reported, the
+/// group says nothing: a group nobody has heard from is not "off".
+fn next_switch(state: &GroupState, kind: GroupKind) -> Option<bool> {
+    if !kind.is_commandable() {
+        return None;
+    }
+    let aggregate = aggregate(&state.members);
+    if aggregate.unknown_count >= aggregate.member_count {
+        return None;
+    }
+    Some(aggregate.any_on).filter(|on| state.last_switch != Some(*on))
 }
 
 /// Records `payload` as the snapshot most recently emitted successfully.
@@ -1806,6 +1824,21 @@ async fn observe(
                         ),
                     }
                 }
+                if let Some(on) = next_switch(&guard, kind) {
+                    match thing.emit_caused_by(
+                        &delivery.event,
+                        sdk_schemas::switch(),
+                        serde_json::json!({ "on": on }),
+                    ) {
+                        Ok(_) => guard.last_switch = Some(on),
+                        Err(err) => tracing::warn!(
+                            group = %group_path,
+                            member = %target.path,
+                            error = %err,
+                            "Could not say whether a group is on"
+                        ),
+                    }
+                }
                 drop(guard);
             }
         }
@@ -1893,14 +1926,20 @@ pub fn install_with_limiter(
     let state = Arc::new(Mutex::new(GroupState {
         members,
         last_emitted: None,
+        last_switch: None,
     }));
 
     let (emitted, accepted) = match kind {
+        // A switchable group also says whether it is on, the way a switch does: see
+        // `next_switch`.
         GroupKind::Light => (
-            vec![schemas::group_light()],
+            vec![schemas::group_light(), sdk_schemas::switch()],
             vec![sdk_schemas::switch(), sdk_schemas::brightness()],
         ),
-        GroupKind::Switch => (vec![schemas::group_switch()], vec![sdk_schemas::switch()]),
+        GroupKind::Switch => (
+            vec![schemas::group_switch(), sdk_schemas::switch()],
+            vec![sdk_schemas::switch()],
+        ),
         GroupKind::BinarySensor => (vec![schemas::group_binary_sensor()], Vec::new()),
     };
     let mut builder = builder.mount_thing(cfg.path.as_str(), emitted, accepted)?;
@@ -2233,6 +2272,7 @@ mod tests {
         let mut state = GroupState {
             members: vec![switch_member("/home/outside/a", Some(true))],
             last_emitted: None,
+            last_switch: None,
         };
         let first = next_payload(&state, GroupKind::Switch).expect("the first snapshot is new");
         // Nothing is recorded until the emit succeeded, so an un-emitted snapshot is still
@@ -2255,6 +2295,7 @@ mod tests {
                 Some(sdk_schemas::brightness()),
             )],
             last_emitted: None,
+            last_switch: None,
         };
         let thing_id = ThingId::mint();
 
@@ -2298,6 +2339,7 @@ mod tests {
                 Some(schemas::group_light()),
             )],
             last_emitted: None,
+            last_switch: None,
         };
         let target = ObserverTarget {
             path: path("/helpers/inner"),

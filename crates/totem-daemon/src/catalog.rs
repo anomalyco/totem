@@ -832,7 +832,7 @@ const HELPER_SWITCH_ITEMS: &[FieldSpec] = &[text(
 const HELPERS_FIELDS: &[FieldSpec] = &[group(
     "switches",
     "Switches",
-    "One entry per switch. Routines and scenes can turn it on and off, like any switch.",
+    "One entry per switch. Routines and scenes can turn it on and off, like any switch. Numbers, choices, counters, timers, groups and meters are not part of this form, and its settings do not show them: they are written in the hub's totem.toml file.",
     HELPER_SWITCH_ITEMS,
     MAX_DEVICES,
 )];
@@ -1507,15 +1507,29 @@ fn check_group(
     // Names first, all of them, so each item's id can be told from the whole list.
     let mut typed_names = Vec::new();
     if named {
-        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        // A name the device already had is not the one to blame for a clash: the one just
+        // typed is, wherever it sits in the list.
+        let kept = saved_items(saved);
+        // The item had this name before: found by the id it was sent with, else by its place.
+        let unchanged = |index: usize, typed: &str| {
+            let sent_id = objects[index].get(ITEM_ID_KEY).and_then(Value::as_str);
+            match sent_id {
+                Some(id) => kept.iter().any(|(kept_id, name)| kept_id == id && name == typed),
+                None => kept.get(index).is_some_and(|(_, name)| name == typed),
+            }
+        };
+        let mut seen: BTreeMap<String, (usize, String)> = BTreeMap::new();
         for (index, item) in objects.iter().enumerate() {
             let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
             let typed = totem_routines::rooms::check_name(raw_name)
                 .map_err(|problem| FieldError::invalid("name", problem.message("device")).at(group.key, index))?;
-            if let Some(earlier) = seen.insert(totem_routines::rooms::name_id(&typed), typed.clone()) {
+            if let Some((earlier_at, earlier)) =
+                seen.insert(totem_routines::rooms::name_id(&typed), (index, typed.clone()))
+            {
                 let same = earlier.to_lowercase() == typed.to_lowercase();
                 let message = if same { DUPLICATE_NAME_MESSAGE } else { CLOSE_NAME_MESSAGE };
-                return Err(FieldError::invalid("name", message).at(group.key, index));
+                let blamed = if unchanged(index, &typed) && !unchanged(earlier_at, &earlier) { earlier_at } else { index };
+                return Err(FieldError::invalid("name", message).at(group.key, blamed));
             }
             typed_names.push(typed);
         }
@@ -3306,6 +3320,17 @@ mod tests {
         assert_eq!(missing.field, "switches.0.name");
         let twice = check("helpers", json!({"switches": [{"name": "Porch"}, {"name": "porch"}]})).unwrap_err();
         assert_eq!(twice.message, DUPLICATE_NAME_MESSAGE);
+        // Renaming the first switch to the third's name blames the one that was renamed.
+        let saved: BTreeMap<String, Value> =
+            BTreeMap::from([("switches".to_owned(), json!([{"name": "Alpha"}, {"name": "Beta"}, {"name": "Gamma"}]))]);
+        let renamed = check_with(
+            "helpers",
+            json!({"switches": [{"name": "Gamma"}, {"name": "Beta"}, {"name": "Gamma"}]}),
+            &saved,
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert_eq!((renamed.field.as_str(), renamed.message.as_str()), ("switches.0.name", DUPLICATE_NAME_MESSAGE));
         assert!(check("helpers", json!({"switches": []})).is_err());
         assert_eq!(helper_switch_name("guest-mode"), "Guest mode");
     }

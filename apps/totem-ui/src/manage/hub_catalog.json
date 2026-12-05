@@ -474,7 +474,7 @@
      "label": "Switches",
      "kind": "group",
      "required": true,
-     "help": "One entry per switch. Routines and scenes can turn it on and off, like any switch.",
+     "help": "One entry per switch. Routines and scenes can turn it on and off, like any switch. Numbers, choices, counters, timers, groups and meters are not part of this form, and its settings do not show them: they are written in the hub's totem.toml file.",
      "default": null,
      "fields": [
       {

@@ -183,7 +183,10 @@ pub fn helper_number_request_schema() -> Schema {
             "required": ["action"],
             "properties": {
                 "action": { "type": "string", "enum": ["set", "increment", "decrement"] },
-                "value": { "type": "number" }
+                "value": {
+                    "type": "number",
+                    "description": "Only with set: the new value, within the number's range. Increment and decrement move by the number's own step and refuse a value."
+                }
             }
         }),
     )

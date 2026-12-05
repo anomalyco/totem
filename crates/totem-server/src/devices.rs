@@ -346,6 +346,8 @@ pub fn derive_kind(record: &ThingRecord) -> DeviceKind {
         "binary_sensor.state",
         "weather",
         "detection",
+        "utility.meter",
+        "derived.aggregate",
     ]) {
         return DeviceKind::Sensor;
     }
@@ -461,10 +463,11 @@ fn power_on(facts: &Facts<'_>, families: &[&str]) -> Option<bool> {
 }
 
 fn project_light(facts: &Facts<'_>, p: &mut Projection) {
-    let on = power_on(facts, &["switch", "light.state", "group.light"]);
+    let on = power_on(facts, &["switch", "light.state"]).or_else(|| group_on(facts, "group.light"));
     let level = facts
         .num("brightness", "level")
         .or_else(|| facts.num("light.state", "brightness"))
+        .or_else(|| facts.num("group.light", "brightness"))
         .map(fraction);
     if let Some(on) = on {
         p.set("on", on);
@@ -488,12 +491,185 @@ fn project_light(facts: &Facts<'_>, p: &mut Projection) {
 }
 
 fn project_switch(facts: &Facts<'_>, p: &mut Projection) {
-    if let Some(on) = power_on(facts, &["switch", "outlet", "group.switch"]) {
+    if let Some(on) = power_on(facts, &["switch", "outlet"]) {
         p.set("on", on);
         p.part(on_off(on));
     }
     if let Some(in_use) = facts.bool("outlet", "in_use") {
         p.set("in_use", in_use);
+    }
+}
+
+/// Whether a group is on: any member on, once at least one member has reported.
+fn group_on(facts: &Facts<'_>, family: &str) -> Option<bool> {
+    let members = facts.int(family, "member_count")?;
+    let unknown = facts.int(family, "unknown_count").unwrap_or(0);
+    facts.bool(family, "any_on").filter(|_| members > unknown)
+}
+
+/// The group families a helpers group reports under, most specific first.
+const GROUP_FAMILIES: &[&str] = &["group.light", "group.switch", "group.binary_sensor"];
+
+/// A group's combined state: on when any member is on, how many are on when they differ, and
+/// how many have not reported. A group whose members have all not reported is not "Off".
+fn project_group(facts: &Facts<'_>, p: &mut Projection) {
+    let Some(family) = GROUP_FAMILIES.iter().copied().find(|family| facts.get(family).is_some())
+    else {
+        return;
+    };
+    let members = facts.int(family, "member_count").unwrap_or(0);
+    let on_count = facts.int(family, "on_count").unwrap_or(0);
+    let unknown = facts.int(family, "unknown_count").unwrap_or(0);
+    let any_on = facts.bool(family, "any_on");
+    p.set("member_count", members);
+    p.set("on_count", on_count);
+    if unknown > 0 {
+        p.set("unknown_count", unknown);
+    }
+    let reported = members - unknown;
+    if family != "group.binary_sensor" && !p.state.contains_key("on") {
+        if let Some(on) = any_on.filter(|_| reported > 0) {
+            p.set("on", on);
+            p.part(on_off(on));
+        }
+    }
+    // A sensor group always says how many are on; a switchable one only when they differ.
+    let sensors = family == "group.binary_sensor" && reported > 0;
+    if sensors || (on_count > 0 && on_count < members) {
+        p.part(format!("{on_count} of {members} on"));
+    }
+    if unknown > 0 {
+        p.part(format!("{unknown} of {members} not reporting"));
+    }
+}
+
+/// Minutes or seconds left, in words: `8 min`, `45 s`.
+fn duration_text(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    if secs >= 60.0 {
+        format!("{} min", (secs / 60.0).ceil() as i64)
+    } else {
+        format!("{} s", secs.ceil() as i64)
+    }
+}
+
+/// A value with its unit: `42%`, `22 C`, `2.5`.
+fn with_unit(value: f64, unit: Option<&str>) -> String {
+    match unit.map(str::trim).filter(|u| !u.is_empty()) {
+        Some("%") => format!("{}%", number_text(value)),
+        Some(unit) => format!("{} {unit}", number_text(value)),
+        None => number_text(value),
+    }
+}
+
+/// The values that live in the hub: numbers, choices, counters, timers, meters and readings
+/// combined from other devices.
+fn project_helpers(facts: &Facts<'_>, p: &mut Projection) {
+    if let Some(value) = facts.num("helper.number", "value") {
+        let unit = facts.str("helper.number", "unit");
+        p.set("value", value);
+        for key in ["min", "max", "step"] {
+            if let Some(bound) = facts.num("helper.number", key) {
+                p.set(key, bound);
+            }
+        }
+        if let Some(unit) = unit {
+            p.set("unit", unit);
+        }
+        p.part(with_unit(value, unit));
+    }
+    if let Some(option) = facts.str("helper.select", "option") {
+        p.set("option", option);
+        if let Some(options) = facts.get("helper.select").and_then(|f| f.get("options")) {
+            p.set("options", options.clone());
+        }
+        p.part(sentence_word(option));
+    }
+    if let Some(value) = facts.int("helper.counter", "value") {
+        p.set("value", value);
+        for key in ["min", "max", "step"] {
+            if let Some(bound) = facts.int("helper.counter", key) {
+                p.set(key, bound);
+            }
+        }
+        p.part(value.to_string());
+    }
+    if let Some(phase) = facts.str("helper.timer", "state") {
+        let remaining = facts.num("helper.timer", "remaining_secs");
+        let duration = facts.num("helper.timer", "duration_secs");
+        p.set("timer", phase);
+        if let Some(remaining) = remaining {
+            p.set("remaining_secs", remaining);
+        }
+        if let Some(duration) = duration {
+            p.set("duration_secs", duration);
+        }
+        match phase {
+            "active" => {
+                p.part("Running");
+                if let Some(remaining) = remaining {
+                    p.part(format!("{} left", duration_text(remaining)));
+                }
+            }
+            "paused" => {
+                p.part("Paused");
+                if let Some(remaining) = remaining {
+                    p.part(format!("{} left", duration_text(remaining)));
+                }
+            }
+            other => {
+                p.part(sentence_word(other));
+                if let Some(duration) = duration {
+                    p.part(duration_text(duration));
+                }
+            }
+        }
+    }
+    if let Some(total) = facts.num("utility.meter", "total") {
+        let unit = facts.str("utility.meter", "unit");
+        p.set("total", total);
+        if let Some(unit) = unit {
+            p.set("unit", unit);
+        }
+        let cycle = facts.str("utility.meter", "cycle");
+        if let Some(cycle) = cycle {
+            p.set("cycle", cycle);
+        }
+        let when = match cycle {
+            Some("daily") => " today",
+            Some("weekly") => " this week",
+            Some("monthly") => " this month",
+            _ => "",
+        };
+        p.part(format!("{}{when}", with_unit(total, unit)));
+    }
+    if facts.get("derived.aggregate").is_some() {
+        let unit = facts.str("derived.aggregate", "unit");
+        if let Some(unit) = unit {
+            p.set("unit", unit);
+        }
+        for key in ["mean", "min", "max", "sum"] {
+            if let Some(value) = facts.num("derived.aggregate", key) {
+                p.set(key, value);
+            }
+        }
+        if let Some(count) = facts.int("derived.aggregate", "count") {
+            p.set("count", count);
+        }
+        match facts.num("derived.aggregate", "mean") {
+            Some(mean) if facts.int("derived.aggregate", "count").unwrap_or(0) > 0 => {
+                p.part(format!("Average {}", with_unit(mean, unit)));
+                if let (Some(min), Some(max)) = (
+                    facts.num("derived.aggregate", "min"),
+                    facts.num("derived.aggregate", "max"),
+                ) {
+                    if min != max {
+                        p.part(format!("{} to {}", with_unit(min, unit), with_unit(max, unit)));
+                    }
+                }
+            }
+            _ => p.part("No readings yet"),
+        }
     }
 }
 
@@ -1025,6 +1201,8 @@ fn derive_listed_device(
         DeviceKind::Printer => project_printer(&facts, &mut projection),
         DeviceKind::Sensor | DeviceKind::Other => {}
     }
+    project_group(&facts, &mut projection);
+    project_helpers(&facts, &mut projection);
     // Sensors lead with their readings; other kinds only add hazards, power and low battery.
     let lead = matches!(kind, DeviceKind::Sensor | DeviceKind::Other);
     project_readings(&facts, &mut projection, lead);
@@ -1588,6 +1766,79 @@ mod tests {
         );
         let gadget = record("/home/hall/gadget", &["gadget.status@1"], &[], None);
         assert_eq!(derive_kind(&gadget), DeviceKind::Other);
+    }
+
+    #[test]
+    fn every_helper_kind_reads_its_value_in_words_and_units() {
+        let owner = Some("/adapters/helpers");
+        let number = record("/helpers/volume", &["helper.number@1", "name@1"], &["helper.number.request@1"], owner);
+        let n = device(&number, &[("helper.number", json!({"value": 42.0, "min": 0.0, "max": 100.0, "step": 1.0, "unit": "%"}))]);
+        assert!(n.available);
+        assert_eq!(n.summary, "42%");
+        assert_eq!(n.state["value"], json!(42.0));
+        assert_eq!((n.state["min"].clone(), n.state["max"].clone(), n.state["step"].clone()), (json!(0.0), json!(100.0), json!(1.0)));
+        assert_eq!(n.state["unit"], json!("%"));
+        let temp = device(&number, &[("helper.number", json!({"value": 22.0, "min": 10.0, "max": 30.0, "step": 0.5, "unit": "C"}))]);
+        assert_eq!(temp.summary, "22 C");
+        let bare = device(&number, &[("helper.number", json!({"value": 2.5, "min": 0.0, "max": 5.0, "step": 0.5}))]);
+        assert_eq!(bare.summary, "2.5");
+
+        let select = record("/helpers/house-mode", &["helper.select@1"], &["helper.select.request@1"], owner);
+        let s = device(&select, &[("helper.select", json!({"option": "away", "options": ["home", "away", "night"]}))]);
+        assert_eq!(s.summary, "Away");
+        assert_eq!(s.state["option"], json!("away"));
+        assert_eq!(s.state["options"], json!(["home", "away", "night"]));
+
+        let counter = record("/helpers/visits", &["helper.counter@1"], &["helper.counter.request@1"], owner);
+        let c = device(&counter, &[("helper.counter", json!({"value": 3, "step": 1, "min": 0, "max": 10}))]);
+        assert_eq!(c.summary, "3");
+        assert_eq!(c.state["value"], json!(3));
+        assert_eq!(c.state["max"], json!(10));
+
+        let timer = record("/helpers/tea", &["helper.timer@1", "timer.finished@1"], &["helper.timer.request@1"], owner);
+        let idle = device(&timer, &[("helper.timer", json!({"state": "idle", "duration_secs": 180.0, "remaining_secs": 180.0, "elapsed_secs": 0.0}))]);
+        assert_eq!(idle.summary, "Idle, 3 min");
+        assert_eq!(idle.state["timer"], json!("idle"));
+        let running = device(&timer, &[("helper.timer", json!({"state": "active", "duration_secs": 600.0, "remaining_secs": 423.0, "elapsed_secs": 177.0}))]);
+        assert_eq!(running.summary, "Running, 8 min left");
+        assert_eq!(running.state["remaining_secs"], json!(423.0));
+        let paused = device(&timer, &[("helper.timer", json!({"state": "paused", "duration_secs": 60.0, "remaining_secs": 45.0, "elapsed_secs": 15.0}))]);
+        assert_eq!(paused.summary, "Paused, 45 s left");
+
+        let group = record("/helpers/all-switches", &["group.switch@1"], &["switch@1"], owner);
+        let mixed = device(&group, &[("group.switch", json!({"any_on": true, "all_on": false, "on_count": 1, "member_count": 2, "unknown_count": 0}))]);
+        assert_eq!(mixed.kind, DeviceKind::Switch);
+        assert_eq!(mixed.summary, "On, 1 of 2 on");
+        assert_eq!(mixed.state["on"], json!(true));
+        assert_eq!(mixed.state["on_count"], json!(1));
+        let all_off = device(&group, &[("group.switch", json!({"any_on": false, "all_on": false, "on_count": 0, "member_count": 2, "unknown_count": 0}))]);
+        assert_eq!(all_off.summary, "Off");
+        let unknown = device(&group, &[("group.switch", json!({"any_on": false, "all_on": false, "on_count": 0, "member_count": 2, "unknown_count": 2}))]);
+        assert_eq!(unknown.summary, "2 of 2 not reporting");
+        assert!(!unknown.state.contains_key("on"));
+
+        let lights = record("/helpers/downstairs", &["group.light@1"], &["switch@1", "brightness@1"], owner);
+        let l = device(&lights, &[("group.light", json!({"any_on": true, "all_on": true, "on_count": 3, "member_count": 3, "unknown_count": 0, "brightness": 0.5}))]);
+        assert_eq!(l.summary, "On, 50%");
+
+        let sensors = record("/helpers/doors", &["group.binary_sensor@1"], &[], owner);
+        let b = device(&sensors, &[("group.binary_sensor", json!({"any_on": true, "all_on": false, "on_count": 1, "member_count": 3, "unknown_count": 0}))]);
+        assert_eq!(b.summary, "1 of 3 on");
+
+        let meter = record("/helpers/kitchen-energy", &["utility.meter@1"], &["utility.meter.request@1"], owner);
+        let m = device(&meter, &[("utility.meter", json!({"total": 3.25, "unit": "kWh", "cycle": "daily", "cycle_start": "2026-01-01T00:00:00Z", "cycle_end": "2026-01-02T00:00:00Z", "resets": 0, "samples": 4}))]);
+        assert_eq!(m.kind, DeviceKind::Sensor);
+        assert_eq!(m.summary, "3.3 kWh today");
+        assert_eq!(m.state["total"], json!(3.25));
+        assert_eq!(m.state["cycle"], json!("daily"));
+
+        let aggregate = record("/helpers/summary", &["derived.aggregate@1"], &[], owner);
+        let a = device(&aggregate, &[("derived.aggregate", json!({"count": 2, "sum": 102.0, "min": 25.0, "max": 77.0, "mean": 51.0, "unit": "%", "sources": {}}))]);
+        assert_eq!(a.kind, DeviceKind::Sensor);
+        assert_eq!(a.summary, "Average 51%, 25% to 77%");
+        assert_eq!(a.state["mean"], json!(51.0));
+        let empty = device(&aggregate, &[("derived.aggregate", json!({"count": 0, "sum": 0.0, "sources": {}}))]);
+        assert_eq!(empty.summary, "No readings yet");
     }
 
     #[test]

@@ -116,15 +116,6 @@ fn response_payload(event: &Event) -> &Value {
     &event.payload
 }
 
-/// Builds the Helpers adapter for `config`, requiring a validation failure, and returns its
-/// rendered message.
-fn cycle_error(config: HelpersConfig) -> String {
-    match common::helpers_app(config) {
-        Ok(_) => panic!("a cyclic group graph must never build"),
-        Err(err) => err.to_string(),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Aggregation
 // ---------------------------------------------------------------------------
@@ -483,6 +474,45 @@ async fn switch_group_aggregates_and_fans_out() {
     }
 }
 
+/// A group that can be switched says whether it is on the way a switch does, so it can be
+/// toggled, be a routine's trigger or condition, and be kept in a scene. Until a member has
+/// reported, it says nothing rather than "off".
+#[tokio::test]
+async fn a_switchable_group_reports_whether_it_is_on_like_a_switch() {
+    const SWITCH_GROUP: &str = "/helpers/outside_switches";
+    let group = GroupConfig::new(
+        SWITCH_GROUP,
+        "Outside Switches",
+        GroupKind::Switch,
+        vec![GroupMember::switch(LAMP_A), GroupMember::switch(LAMP_B)],
+    );
+    let fixture = fixture(group, &[LAMP_A, LAMP_B]).await;
+    common::expect_fact(&fixture.harness, SWITCH_GROUP, group_switch()).await;
+    assert_eq!(
+        common::retained_payload(&fixture.harness, SWITCH_GROUP, &switch()),
+        None,
+        "a group whose members have not reported is not off"
+    );
+
+    fixture.member_fact(LAMP_A, switch(), json!({ "on": true }));
+    let on = common::expect_fact_where(&fixture.harness, SWITCH_GROUP, switch(), |payload| {
+        payload["on"] == json!(true)
+    })
+    .await;
+    assert_eq!(on, json!({ "on": true }));
+
+    fixture.member_fact(LAMP_A, switch(), json!({ "on": false }));
+    fixture.member_fact(LAMP_B, switch(), json!({ "on": false }));
+    common::expect_fact_where(&fixture.harness, SWITCH_GROUP, switch(), |payload| {
+        payload["on"] == json!(false)
+    })
+    .await;
+
+    let lights = light_group_fixture().await;
+    lights.member_fact(LAMP_B, switch(), json!({ "on": true }));
+    common::expect_fact_where(&lights.harness, GROUP, switch(), |payload| payload["on"] == json!(true)).await;
+}
+
 #[tokio::test]
 async fn binary_sensor_group_is_read_only() {
     const SENSOR_GROUP: &str = "/helpers/downstairs_motion";
@@ -633,11 +663,12 @@ async fn a_group_can_never_include_itself() {
         "{validation:?}"
     );
 
-    let rendered = cycle_error(config);
-    assert!(
-        rendered.contains("cycle"),
-        "the error must name the cycle: {rendered}"
-    );
+    // At run time the looping group is left out, named, and nothing else stops.
+    let (kept, left_out) = config.without_broken_groups();
+    assert!(kept.groups.is_empty());
+    assert_eq!(left_out.len(), 1, "{left_out:?}");
+    assert_eq!(left_out[0].0, LOOP);
+    assert!(left_out[0].1.contains("includes itself"), "{left_out:?}");
 }
 
 #[tokio::test]
@@ -664,11 +695,37 @@ async fn two_groups_that_reach_each_other_are_rejected() {
         "{validation:?}"
     );
 
-    let rendered = cycle_error(config);
-    assert!(
-        rendered.contains("cycle"),
-        "the error must name the cycle: {rendered}"
-    );
+    let (kept, left_out) = config.without_broken_groups();
+    assert!(kept.groups.is_empty(), "both groups are in the loop");
+    let paths: Vec<&str> = left_out.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, ["/helpers/group_a", "/helpers/group_b"]);
+}
+
+/// One bad group never takes the other helpers down with it: the hub leaves it out, says
+/// which and why, and every other helper and group still works.
+#[tokio::test]
+async fn a_looping_group_is_left_out_and_every_other_helper_still_works() {
+    const LOOP: &str = "/helpers/loop";
+    const GOOD: &str = "/helpers/outside";
+    let config = HelpersConfig::new("/helpers")
+        .with_group(GroupConfig::new(LOOP, "Looping Group", GroupKind::Switch, vec![GroupMember::switch_group(LOOP)]))
+        .with_group(GroupConfig::new(
+            GOOD,
+            "Outside",
+            GroupKind::Switch,
+            vec![GroupMember::switch(LAMP_A), GroupMember::switch(LAMP_B)],
+        ));
+    let harness = TestHarness::new();
+    let (stub_app, stub, stub_principal) =
+        common::stub_device("stub-devices", "/home/outside", &[LAMP_A, LAMP_B]).expect("stub device builds");
+    let app = common::helpers_app(config).expect("a looping group does not stop the helpers");
+    common::mount_helpers(&harness, app).await.expect("helpers mount");
+    harness.mount_app(stub_app).await.expect("stub mounts");
+    let fixture = Fixture { harness, stub, stub_principal };
+
+    fixture.member_fact(LAMP_A, switch(), json!({ "on": true }));
+    common::expect_fact_where(&fixture.harness, GOOD, group_switch(), |p| p["on_count"] == json!(1)).await;
+    assert!(common::retained_payload(&fixture.harness, LOOP, &group_switch()).is_none(), "the looping group is not set up");
 }
 
 #[tokio::test]
