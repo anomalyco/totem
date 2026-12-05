@@ -11,7 +11,7 @@ use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind,
     RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern, SecretMode, SubscriberClass,
-    ThingId,
+    Subscription, ThingId,
 };
 use tracing::warn;
 
@@ -175,21 +175,28 @@ pub(crate) fn register_poll_targets(
     Ok(out)
 }
 
-pub(crate) async fn run_poller_loop(
-    ctx: AdapterContext,
-    clock_path_glob: PathGlob,
-    egress_rule: EgressRule,
-    mut targets: Vec<RegisteredPollTarget>,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), CoreError> {
-    let clock_sub = ctx.subscribe_observer(
+/// Subscribes to the clock ticks that drive polling.
+///
+/// Call it before anything awaits or is spawned, so a tick sent once the adapter is listening
+/// is never missed.
+pub(crate) fn subscribe_clock(ctx: &AdapterContext, clock_path_glob: PathGlob) -> Subscription {
+    ctx.subscribe_observer(
         RouteFilter::new(
             GrantTarget::PathGlob(clock_path_glob),
             SchemaPattern::Exact(schemas::clock_tick()),
         )
         .with_retained(false),
         DeliveryClass::Latest { capacity: 32 },
-    );
+    )
+}
+
+pub(crate) async fn run_poller_loop(
+    ctx: AdapterContext,
+    clock_sub: Subscription,
+    egress_rule: EgressRule,
+    mut targets: Vec<RegisteredPollTarget>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), CoreError> {
 
     let mut tick_count: u64 = 0;
 
@@ -466,9 +473,10 @@ impl Adapter for HttpPollerAdapter {
             register_schema_idempotent(&ctx, schema)?;
         }
         let targets = register_poll_targets(&ctx, &self.config.targets)?;
+        let clock_sub = subscribe_clock(&ctx, self.config.clock_path_glob.clone());
         run_poller_loop(
             ctx,
-            self.config.clock_path_glob.clone(),
+            clock_sub,
             self.config.egress.clone(),
             targets,
             shutdown,
