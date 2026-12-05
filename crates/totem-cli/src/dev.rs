@@ -8,7 +8,7 @@ use totem_protocol::{
     SchemaName, StreamControl, SubmitRequestBody,
 };
 
-use totem_protocol::answer::Refusal;
+use totem_protocol::answer::{Refusal, RefusalWords};
 use totem_protocol::{EventKind, RejectionReason, RequestResponse};
 
 use crate::adapter::{self, AdapterOutcome};

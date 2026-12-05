@@ -12,7 +12,7 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use totem_client::{ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
-use totem_protocol::answer::Refusal;
+use totem_protocol::answer::{Refusal, RefusalWords};
 use totem_protocol::{
     Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
     PendingApproval, PrincipalId, RejectionReason, RequestResponse, SchemaName, StreamControl,

@@ -11,6 +11,7 @@
 //!   `correlation_id` + SHA-256 `payload_hash`).
 
 pub mod adapter;
+pub mod answer;
 pub mod bus;
 pub mod error;
 pub mod event;
