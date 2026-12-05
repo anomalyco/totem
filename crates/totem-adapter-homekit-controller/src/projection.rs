@@ -399,20 +399,7 @@ pub fn media_player() -> SchemaName {
 /// system is a physical security action: a path-glob Grant on a newly mounted Thing
 /// downgrades to `Ask`.
 pub fn security_system_schema() -> Schema {
-    Schema::new(
-        security_system(),
-        json!({
-            "type": "object",
-            "properties": {
-                "state": { "type": "string" },
-                "target_state": { "type": "string" },
-                "alarm_type": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized security-system arm state and control (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::security_system_schema()
 }
 
 /// Descriptor for `smoke@1` (retained, `SafetyClass::Standard`, **read-only**).
@@ -542,23 +529,7 @@ pub fn window_schema() -> Schema {
 /// Classified [`SafetyClass::Critical`] because opening a valve releases water (or
 /// gas) into a building: an unattended write is a physical actuation.
 pub fn valve_schema() -> Schema {
-    Schema::new(
-        valve(),
-        json!({
-            "type": "object",
-            "properties": {
-                "on": { "type": "boolean" },
-                "in_use": { "type": "boolean" },
-                "kind": { "type": "string" },
-                "program_mode": { "type": "string" },
-                "set_duration_secs": { "type": "integer", "minimum": 0 },
-                "remaining_duration_secs": { "type": "integer", "minimum": 0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized valve/sprinkler state and control (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::valve_schema()
 }
 
 /// Descriptor for `air_purifier@1` (retained, `SafetyClass::Standard`).
@@ -744,20 +715,7 @@ pub fn contact_schema() -> Schema {
 /// Classified [`SafetyClass::Critical`] because unlock commands are physical
 /// security actions: path-glob Grants on newly mounted Things downgrade to `Ask`.
 pub fn lock_schema() -> Schema {
-    Schema::new(
-        lock(),
-        json!({
-            "type": "object",
-            "required": ["locked", "state"],
-            "properties": {
-                "locked": { "type": "boolean" },
-                "state": { "type": "integer", "minimum": 0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized lock mechanism state and control (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::lock_schema()
 }
 
 /// Descriptor for `motion@1` (retained, `SafetyClass::Standard`).
@@ -812,20 +770,7 @@ pub fn outlet_schema() -> Schema {
 /// characteristic of `BatteryService` is writable, so this schema is emitted but never
 /// accepted as a Request.
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        battery(),
-        json!({
-            "type": "object",
-            "properties": {
-                "level": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "charging": { "type": "boolean" },
-                "low": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized battery level, charging and low-battery state")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Descriptor for `blind@1` (retained, `SafetyClass::Standard`).

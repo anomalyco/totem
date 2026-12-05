@@ -31,20 +31,7 @@ pub fn zwave_notification() -> SchemaName {
 
 /// Descriptor for `lock@1` (retained, **`SafetyClass::Critical`**).
 pub fn lock_schema() -> Schema {
-    Schema::new(
-        lock(),
-        json!({
-            "type": "object",
-            "required": ["locked"],
-            "properties": {
-                "locked": { "type": "boolean" },
-                "state": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Physical lock state and actuation (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::lock_schema()
 }
 
 /// Descriptor for `zwave.sensor@1` (retained, `SafetyClass::Standard`).

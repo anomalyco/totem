@@ -219,20 +219,7 @@ pub fn energy_schema() -> Schema {
 /// already registered it sees an idempotent registration rather than a conflict.
 #[must_use]
 pub fn lock_schema() -> Schema {
-    Schema::new(
-        lock(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["locked"],
-            "properties": {
-                "locked": { "type": "boolean" },
-                "state": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Physical lock state and actuation (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::lock_schema()
 }
 
 /// Descriptor for `blind@1` (retained, **`SafetyClass::Critical`**).
@@ -298,20 +285,7 @@ pub fn co_schema() -> Schema {
 /// Descriptor for `battery@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        battery(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["level"],
-            "properties": {
-                "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "low": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Battery level in percent with its low-battery flag")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Descriptor for `button@1` (non-retained, [`SafetyClass::Standard`]).

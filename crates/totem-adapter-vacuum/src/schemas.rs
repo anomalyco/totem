@@ -74,21 +74,7 @@ pub fn vacuum_schema() -> Schema {
 /// optional field this adapter adds.
 #[must_use]
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        battery(),
-        json!({
-            "type": "object",
-            "required": ["level"],
-            "properties": {
-                "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "low": { "type": "boolean" },
-                "charging": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Battery level in percent with its low-battery flag and charging state")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Payload for `vacuum@1`.
@@ -213,7 +199,7 @@ mod tests {
     fn the_battery_descriptor_keeps_the_canonical_required_field() {
         let schema = battery_schema();
         assert_eq!(schema.name.as_str(), "battery@1");
-        assert_eq!(schema.json_schema["required"], json!(["level"]));
+        assert_eq!(schema, totem_adapter_sdk::schemas::battery_schema(), "the one shared definition");
         assert_eq!(schema.json_schema["properties"]["level"]["maximum"], json!(100.0));
         assert!(schema.json_schema["properties"].get("charging").is_some());
     }

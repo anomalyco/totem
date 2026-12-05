@@ -44,8 +44,8 @@
 //! integrated without any translation layer. A channel with no counterpart in that vocabulary —
 //! site consumption — carries no `role` and is bound by path instead.
 //!
-//! `battery@1` is this adapter's own schema: `{"level": 0.0..=1.0}` required, plus `percent`,
-//! `watts` and `charging` when battery power is known.
+//! `battery@1` is the one shared definition every battery reports: `level` in percent, the
+//! same number in `percent`, plus `watts` and `charging` when battery power is known.
 //!
 //! # Security boundary
 //!
@@ -92,7 +92,7 @@ pub const POWER_SCHEMA_TAG: &str = "power@1";
 /// Schema tag of a cumulative energy reading (`{"kwh": <number>, "cumulative": true, "role"?: <string>}`).
 pub const ENERGY_SCHEMA_TAG: &str = "energy@1";
 
-/// Schema tag of a home-battery state of charge (`{"level": 0.0..=1.0, …}`).
+/// Schema tag of a home-battery state of charge (`{"level": 0.0..=100.0, …}`, in percent).
 pub const BATTERY_SCHEMA_TAG: &str = "battery@1";
 
 /// Schema tags this adapter classifies as safety-critical.
@@ -1309,8 +1309,10 @@ fn energy_payload(kwh: f64, role: Option<SolarRole>) -> Value {
     payload
 }
 
+/// `level` is a fraction here and goes on the bus in percent, as every `battery@1` does.
 fn battery_payload(level: f64, watts: Option<f64>) -> Value {
-    let mut payload = json!({ "level": level, "percent": round3(level * 100.0) });
+    let percent = round3(level * 100.0);
+    let mut payload = json!({ "level": percent, "percent": percent });
     if let Some(watts) = watts {
         payload["watts"] = json!(watts);
         payload["charging"] = json!(watts > 0.0);
@@ -1631,7 +1633,7 @@ mod tests {
         assert_eq!(
             fact(&effects, "battery", BATTERY_SCHEMA_TAG),
             Some(&json!({
-                "level": 0.8,
+                "level": 80.0,
                 "percent": 80.0,
                 "watts": -120.0,
                 "charging": false

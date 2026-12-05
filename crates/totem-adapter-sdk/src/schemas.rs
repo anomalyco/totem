@@ -128,6 +128,26 @@ pub fn energy() -> SchemaName {
     SchemaName::parse("energy@1").expect("static schema valid")
 }
 
+/// Canonical schema name for `valve@1` (a water valve or irrigation zone).
+pub fn valve() -> SchemaName {
+    SchemaName::parse("valve@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `security_system@1` (an alarm panel's arm state).
+pub fn security_system() -> SchemaName {
+    SchemaName::parse("security_system@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `battery@1` (a battery's charge, in percent).
+pub fn battery() -> SchemaName {
+    SchemaName::parse("battery@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `lock@1` (a door lock).
+pub fn lock() -> SchemaName {
+    SchemaName::parse("lock@1").expect("static schema valid")
+}
+
 /// Canonical schema name for `energy.kwh@1` (a cumulative energy counter).
 pub fn energy_kwh() -> SchemaName {
     SchemaName::parse("energy.kwh@1").expect("static schema valid")
@@ -576,6 +596,155 @@ pub fn energy_schema() -> Schema {
     .with_description("Metered energy in kilowatt-hours, read as a monotonic counter or as a delta")
 }
 
+/// Descriptor for `valve@1` (retained, **`SafetyClass::Critical`**).
+///
+/// A water valve, or one irrigation zone. `active` is true while the valve is open or queued
+/// to open and `in_use` only while water flows. The irrigation integration sends the zone and
+/// system fields; a HomeKit valve sends `on`, `in_use`, `kind`, `valve_type` and the
+/// `*_secs` durations. Critical because opening a valve releases water: an unattended write is
+/// a physical actuation.
+pub fn valve_schema() -> Schema {
+    Schema::new(
+        valve(),
+        json!({
+            "type": "object",
+            "properties": {
+                "active": { "type": "boolean" },
+                "in_use": { "type": "boolean" },
+                "on": { "type": "boolean" },
+                "valve_type": {
+                    "type": "string",
+                    "enum": ["irrigation", "shower_head", "water_faucet", "generic"]
+                },
+                "kind": { "type": "string" },
+                "set_duration_secs": { "type": "integer", "minimum": 0 },
+                "remaining_duration_secs": { "type": "integer", "minimum": 0 },
+                "set_duration": { "type": "integer", "minimum": 0 },
+                "remaining_duration": { "type": "integer", "minimum": 0 },
+                "program_mode": {
+                    "type": "string",
+                    "enum": ["none", "no_program", "scheduled", "active"]
+                },
+                "system_active": { "type": "boolean" },
+                "system_in_use": { "type": "boolean" },
+                "system_remaining_duration": { "type": "integer", "minimum": 0 },
+                "program_id": { "type": "integer", "minimum": 0 },
+                "zone_name": { "type": "string" },
+                "disabled": { "type": "boolean" },
+                "master": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Critical)
+    .with_description("Valve or irrigation zone state and control (SafetyClass::Critical)")
+}
+
+/// Descriptor for `security_system@1` (retained, **`SafetyClass::Critical`**).
+///
+/// The alarm integration spells the armed states `armed_home`, `armed_away` and
+/// `armed_night`, and adds `mode`, sensors and deadlines; a HomeKit security system spells
+/// them `stay_armed`, `away_armed` and `night_armed`. Routines, approvals and the app read
+/// both spellings.
+pub fn security_system_schema() -> Schema {
+    Schema::new(
+        security_system(),
+        json!({
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "enum": [
+                        "disarmed", "armed_home", "armed_away", "armed_night", "triggered",
+                        "stay_armed", "away_armed", "night_armed", "unknown"
+                    ]
+                },
+                "target_state": {
+                    "type": "string",
+                    "enum": [
+                        "disarmed", "armed_home", "armed_away", "armed_night",
+                        "stay_armed", "away_armed", "night_armed", "unknown"
+                    ]
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": [
+                        "disarmed", "armed_home", "armed_away", "armed_night",
+                        "armed_vacation", "arming", "pending", "triggered", "panic"
+                    ]
+                },
+                "alarm_type": {
+                    "type": "string",
+                    "enum": [
+                        "intrusion", "panic", "smoke", "leak", "co", "arming_failed",
+                        "none", "unknown"
+                    ]
+                },
+                "open_sensors": { "type": "array", "items": { "type": "string" } },
+                "bypassed_sensors": { "type": "array", "items": { "type": "string" } },
+                "exit_deadline_secs": { "type": ["integer", "null"] },
+                "entry_deadline_secs": { "type": ["integer", "null"] },
+                "changed_by": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 },
+                "last_changed_at_secs": { "type": ["integer", "null"] },
+                "sequence": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Critical)
+    .with_description("Security system arm state and control (SafetyClass::Critical)")
+}
+
+/// Descriptor for `battery@1` (retained, `SafetyClass::Standard`).
+///
+/// `level` is the charge in percent, for a sensor's coin cell and a home battery alike
+/// (`percent` repeats it where a home battery sends both). `low`, `charging`, `replace` and
+/// `runtime_secs` come when the device reports them, and `watts` for a home battery (positive
+/// while charging).
+pub fn battery_schema() -> Schema {
+    Schema::new(
+        battery(),
+        json!({
+            "type": "object",
+            "properties": {
+                "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "low": { "type": "boolean" },
+                "charging": { "type": "boolean" },
+                "replace": { "type": "boolean" },
+                "runtime_secs": { "type": "integer", "minimum": 0 },
+                "watts": { "type": "number" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Battery charge in percent, with its low, charging and power state when known")
+}
+
+/// Descriptor for `lock@1` (retained, **`SafetyClass::Critical`**).
+///
+/// `locked` is what every lock reports and what a request sets. `state` says more when the
+/// lock knows it: a word (`locked`, `unlocked`, `jammed`, `locking`, `unlocking`), or, from a
+/// HomeKit lock, the HomeKit number (`0` unsecured, `1` secured, `2` jammed, `3` unknown). The
+/// device model and the app read both. Critical because it opens a door.
+pub fn lock_schema() -> Schema {
+    Schema::new(
+        lock(),
+        json!({
+            "type": "object",
+            "required": ["locked"],
+            "properties": {
+                "locked": { "type": "boolean" },
+                "state": { "type": ["string", "integer"] }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Critical)
+    .with_description("Physical lock state and actuation (SafetyClass::Critical)")
+}
+
 /// Descriptor for `energy.kwh@1` (retained, `SafetyClass::Standard`).
 ///
 /// A cumulative energy counter in kilowatt-hours, as a metering plug or meter reports it. A
@@ -635,6 +804,17 @@ pub fn common_schemas() -> Vec<Schema> {
         sun_schema(),
         clock_tick_schema(),
         adapter_error_schema(),
+    ]
+}
+
+/// Returns the shared definitions of readings several integrations report.
+///
+/// The hub refuses a second, different definition of a name, so every integration that
+/// reports one of these readings registers the descriptor from here, never a copy of its own.
+/// Unlike [`common_schemas`], the test harness does not register these up front: an
+/// integration's tests still see it register what it reports.
+pub fn shared_reading_schemas() -> Vec<Schema> {
+    vec![
         energy_kwh_schema(),
         power_watts_schema(),
         availability_schema(),
@@ -648,6 +828,10 @@ pub fn common_schemas() -> Vec<Schema> {
         outlet_schema(),
         power_schema(),
         energy_schema(),
+        valve_schema(),
+        security_system_schema(),
+        battery_schema(),
+        lock_schema(),
     ]
 }
 

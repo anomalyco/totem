@@ -354,35 +354,7 @@ fn validate_secret_handle(handle: &str) -> SdkResult<()> {
 /// unattended write is a physical actuation.
 #[must_use]
 pub fn valve_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse(VALVE_SCHEMA_TAG).expect("static valve@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["active", "in_use", "valve_type"],
-            "properties": {
-                "active": { "type": "boolean" },
-                "in_use": { "type": "boolean" },
-                "valve_type": { "type": "string", "enum": ["irrigation"] },
-                "set_duration_secs": { "type": "integer", "minimum": 0 },
-                "remaining_duration_secs": { "type": "integer", "minimum": 0 },
-                "on": { "type": "boolean" },
-                "kind": { "type": "string" },
-                "set_duration": { "type": "integer", "minimum": 0 },
-                "remaining_duration": { "type": "integer", "minimum": 0 },
-                "program_mode": { "type": "string", "enum": ["none", "scheduled", "active"] },
-                "system_active": { "type": "boolean" },
-                "system_in_use": { "type": "boolean" },
-                "system_remaining_duration": { "type": "integer", "minimum": 0 },
-                "program_id": { "type": "integer", "minimum": 0 },
-                "zone_name": { "type": "string" },
-                "disabled": { "type": "boolean" },
-                "master": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized irrigation zone valve state and control (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::valve_schema()
 }
 
 /// Descriptor for `valve.request@1` (non-retained, **`SafetyClass::Critical`**).

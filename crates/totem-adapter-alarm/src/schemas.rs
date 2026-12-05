@@ -109,46 +109,7 @@ pub fn switch() -> SchemaName {
 /// Descriptor for `security_system@1` (retained, **`SafetyClass::Critical`**).
 #[cfg(feature = "host")]
 pub fn security_system_schema() -> Schema {
-    Schema::new(
-        security_system(),
-        json!({
-            "type": "object",
-            "required": ["state", "mode"],
-            "properties": {
-                "state": {
-                    "type": "string",
-                    "enum": ["disarmed", "armed_home", "armed_away", "armed_night", "triggered"]
-                },
-                "target_state": {
-                    "type": "string",
-                    "enum": ["disarmed", "armed_home", "armed_away", "armed_night"]
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": [
-                        "disarmed", "armed_home", "armed_away", "armed_night",
-                        "armed_vacation", "arming", "pending", "triggered", "panic"
-                    ]
-                },
-                "alarm_type": {
-                    "type": "string",
-                    "enum": ["intrusion", "panic", "smoke", "leak", "co", "arming_failed"]
-                },
-                "open_sensors": { "type": "array", "items": { "type": "string" } },
-                "bypassed_sensors": { "type": "array", "items": { "type": "string" } },
-                "exit_deadline_secs": { "type": ["integer", "null"] },
-                "entry_deadline_secs": { "type": ["integer", "null"] },
-                "changed_by": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 },
-                "last_changed_at_secs": { "type": ["integer", "null"] },
-                "sequence": { "type": "integer", "minimum": 0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description(
-        "Normalized security-system arm state and control, HomeKit Security System 7E compatible (SafetyClass::Critical)",
-    )
+    totem_adapter_sdk::schemas::security_system_schema()
 }
 
 /// Descriptor for `security_system.request@1` (non-retained, **`SafetyClass::Critical`**).

@@ -158,20 +158,7 @@ pub fn co2_schema() -> Schema {
 ///
 /// Rebuilt exactly as `totem-adapter-zigbee` builds it.
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        battery(),
-        json!({
-            "type": "object",
-            "required": ["level"],
-            "properties": {
-                "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "low": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Battery level in percent with its low-battery flag")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Descriptor for `button@1` (non-retained, `SafetyClass::Standard`).

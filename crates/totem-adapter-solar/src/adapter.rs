@@ -462,22 +462,7 @@ pub fn energy_schema() -> Schema {
 /// `watts` and `charging` are added when battery power is known.
 #[must_use]
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse(BATTERY_SCHEMA_TAG).expect("static battery@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["level"],
-            "properties": {
-                "level": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "watts": { "type": "number" },
-                "charging": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Home battery state of charge, with power and direction when known")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Every schema this adapter emits.
