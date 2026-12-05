@@ -838,3 +838,22 @@ fn a_token_that_never_reads_the_layout_lists_rooms_in_the_hubs_order() {
     let rail: Vec<String> = s.rooms().into_iter().map(|r| r.label).collect();
     assert_eq!(rail, ["Hallway", "Den", "Kitchen", NO_ROOM]);
 }
+
+#[test]
+fn a_refused_room_change_is_said_once() {
+    // A guest presses Save on a room's new name; the hub refuses. The page says why once, not
+    // once as the reason the rooms are locked and again as the change that failed.
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::StartRenameRoom("kitchen".to_owned()));
+    s.rooms.settings.edit = rune::TextEdit::new("Cuisine");
+    r(&mut s, RoomsMsg::SubmitRenameRoom);
+    refuse(&mut s, RoomOp::Rename("kitchen".to_owned()), 403,
+        r#"{"error":{"code":"forbidden","message":"Your access does not allow changing rooms."}}"#);
+    s.section = crate::state::Section::System;
+    s.system_tab = crate::state::SystemTab::Rooms;
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let said = nodes.iter().filter(|n| n["t"] == NOT_ALLOWED).count();
+    assert_eq!(said, 1, "{NOT_ALLOWED}");
+}
