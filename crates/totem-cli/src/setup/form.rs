@@ -425,6 +425,26 @@ pub struct Missing {
     pub secret: bool,
 }
 
+/// Whether `field` applies to `item`: always, unless it is only for one type and the item's
+/// select (or, with nothing chosen, that select's first option) names another.
+pub fn applies(field: &FormField, siblings: &[FormField], item: &Value) -> bool {
+    let Some(only) = &field.only_when else {
+        return true;
+    };
+    let chosen = item
+        .get(&only.field)
+        .and_then(Value::as_str)
+        .filter(|chosen| !chosen.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            siblings
+                .iter()
+                .find(|sibling| sibling.key == only.field)
+                .and_then(|select| select.options.as_ref()?.first().map(|option| option.value.clone()))
+        });
+    chosen.as_deref() == Some(only.value.as_str())
+}
+
 /// The required fields `values` lacks, group items included.
 pub fn missing(entry: &CatalogEntry, values: &Values) -> Vec<Missing> {
     let mut out = Vec::new();
@@ -440,7 +460,7 @@ pub fn missing(entry: &CatalogEntry, values: &Values) -> Vec<Missing> {
             match values.get(&field.key) {
                 Some(Value::Array(items)) if !items.is_empty() => {
                     for (index, item) in items.iter().enumerate() {
-                        for sub in subs.iter().filter(|s| s.required) {
+                        for sub in subs.iter().filter(|s| s.required && applies(s, subs, item)) {
                             if empty(item.get(&sub.key)) {
                                 out.push(Missing {
                                     key: format!("{}.{}.{}", field.key, index + 1, sub.key),
@@ -454,7 +474,11 @@ pub fn missing(entry: &CatalogEntry, values: &Values) -> Vec<Missing> {
                 }
                 _ if field.required => {
                     let filled = |s: &FormField| s.default.as_ref().is_some_and(|d| !d.is_null());
-                    for sub in subs.iter().filter(|s| s.required && s.kind != FieldKind::Secret && !filled(s)) {
+                    let fresh = Value::Object(serde_json::Map::new());
+                    for sub in subs
+                        .iter()
+                        .filter(|s| s.required && s.kind != FieldKind::Secret && !filled(s) && applies(s, subs, &fresh))
+                    {
                         out.push(Missing {
                             key: format!("{}.1.{}", field.key, sub.key),
                             label: sub.label.clone(),
@@ -576,7 +600,7 @@ pub fn settings_lines(values: &Values) -> Vec<(String, String)> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use totem_protocol::{CatalogState, IntegrationConnection, SelectOption};
+    use totem_protocol::{CatalogState, IntegrationConnection, OnlyWhen, SelectOption};
 
     fn field(key: &str, kind: FieldKind, required: bool) -> FormField {
         FormField {
@@ -590,6 +614,7 @@ mod tests {
             fields: None,
             max_items: None,
             add_label: None,
+            only_when: None,
         }
     }
 
@@ -741,6 +766,28 @@ mod tests {
         let mut one = Values::new();
         apply_settings(&shelly, &mut one, &["devices.1.name=Kitchen".into()]).unwrap();
         assert_eq!(missing(&shelly, &one)[0].key, "devices.1.host");
+    }
+
+    #[test]
+    fn a_field_only_for_another_type_is_not_asked_for() {
+        let mut backend = field("backend", FieldKind::Select, true);
+        backend.options = Some(vec![
+            SelectOption { value: "frigate".into(), label: "Frigate".into() },
+            SelectOption { value: "reolink".into(), label: "Reolink camera".into() },
+        ]);
+        backend.default = Some(json!("frigate"));
+        let mut password = field("password", FieldKind::Secret, true);
+        password.only_when = Some(OnlyWhen { field: "backend".into(), value: "reolink".into() });
+        let mut devices = field("devices", FieldKind::Group, true);
+        devices.fields = Some(vec![field("name", FieldKind::Text, true), backend, password]);
+        let frigate = entry("frigate", "Frigate cameras", vec![devices]);
+
+        let mut values = Values::new();
+        apply_settings(&frigate, &mut values, &["devices.1.name=Cam".into()]).unwrap();
+        fill_defaults(&frigate, &mut values);
+        assert!(missing(&frigate, &values).is_empty(), "a Frigate source needs no Reolink password: {:?}", missing(&frigate, &values));
+        apply_settings(&frigate, &mut values, &["devices.1.backend=reolink".into()]).unwrap();
+        assert_eq!(missing(&frigate, &values)[0].key, "devices.1.password");
     }
 
     #[test]

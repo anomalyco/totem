@@ -229,6 +229,10 @@ impl FieldSpec {
             fields: group.then(|| self.items.iter().map(|item| item.form_field_with(serial_ports)).collect()),
             max_items: group.then_some(self.max_items),
             add_label: group.then(|| ADD_ANOTHER_LABEL.to_string()),
+            only_when: self.only_when.map(|(field, value)| totem_protocol::OnlyWhen {
+                field: field.to_string(),
+                value: value.to_string(),
+            }),
         }
     }
 }
