@@ -293,13 +293,14 @@ impl ZigbeeCapability {
 
     /// Whether this capability's schema is safety-critical.
     ///
-    /// Locks, covers and blinds actuate a physical barrier, so their schemas are declared
-    /// `SafetyClass::Critical` by `crate::schemas`. Alarm *sensors* are deliberately not
+    /// Locks and covers actuate a physical barrier, so their schemas are declared
+    /// `SafetyClass::Critical` by `crate::schemas`. A blind shades a window and is not a
+    /// barrier, so its shared `blind@1` is standard. Alarm *sensors* are deliberately not
     /// critical: they only report, and classifying them as critical would stop a newly
     /// discovered smoke or leak sensor from publishing until a host pinned it.
     #[must_use]
     pub const fn is_critical(self) -> bool {
-        matches!(self, Self::Lock | Self::Blind | Self::Cover)
+        matches!(self, Self::Lock | Self::Cover)
     }
 
     /// Whether a bus command can actuate this capability.
@@ -1701,10 +1702,10 @@ fn lock_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
 fn cover_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
     let position = field_f64(fields, "position")
         .filter(|position| (0.0..=100.0).contains(position))
-        .map(|position| round3(position / 100.0));
+        .map(|position| json!(round3(position / 100.0)));
     let tilt = field_f64(fields, "tilt")
         .filter(|tilt| (0.0..=100.0).contains(tilt))
-        .map(|tilt| round3(tilt / 100.0));
+        .map(|tilt| json!(round3(tilt / 100.0)));
     let word = field_str(fields, "state").and_then(cover_word);
 
     if position.is_none() && tilt.is_none() && word.is_none() {
@@ -1712,10 +1713,10 @@ fn cover_state(fields: &BTreeMap<String, Value>) -> Option<Value> {
     }
     let mut out = Map::new();
     if let Some(position) = position {
-        out.insert("position".to_string(), json!(position));
+        out.insert("position".to_string(), position);
     }
     if let Some(tilt) = tilt {
-        out.insert("tilt".to_string(), json!(tilt));
+        out.insert("tilt".to_string(), tilt);
     }
     if let Some(word) = word {
         out.insert("state".to_string(), json!(word));
@@ -1922,12 +1923,20 @@ fn encode_capability_command(
             Ok(json!({ "state": if locked { "LOCK" } else { "UNLOCK" } }))
         }
         ZigbeeCapability::Cover | ZigbeeCapability::Blind => {
+            let blind = capability == ZigbeeCapability::Blind;
             let action = payload
                 .get("action")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let position = optional_number(payload, "position")?;
-            let tilt = optional_number(payload, "tilt")?;
+            // `blind@1` also names a move `target_position` or `target_tilt`.
+            let position = match optional_number(payload, "position")? {
+                None if blind => optional_number(payload, "target_position")?,
+                found => found,
+            };
+            let tilt = match optional_number(payload, "tilt")? {
+                None if blind => optional_number(payload, "target_tilt")?,
+                found => found,
+            };
             if action.is_some() && (position.is_some() || tilt.is_some()) {
                 return Err(unsupported(
                     "a cover command carries either 'action' or a position/tilt, never both",
@@ -2964,7 +2973,7 @@ mod tests {
         }
         assert!(ZigbeeCapability::Lock.is_critical());
         assert!(ZigbeeCapability::Cover.is_critical());
-        assert!(ZigbeeCapability::Blind.is_critical());
+        assert!(!ZigbeeCapability::Blind.is_critical());
         assert!(!ZigbeeCapability::Smoke.is_critical());
         assert!(!ZigbeeCapability::Button.is_commandable());
         assert!(ZigbeeCapability::Lock.is_commandable());

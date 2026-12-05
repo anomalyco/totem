@@ -26,7 +26,7 @@
 //! A reading outside its scale is dropped rather than published, and a command outside a schema's
 //! documented range is refused rather than quietly reinterpreted. `brightness@1` normalizes to
 //! `0.0..=1.0`, `color@1` carries hue in degrees and saturation in percent, `color_temp@1` carries
-//! kelvin, `blind@1` normalizes position and tilt to `0.0..=1.0`, `fan@1` carries `on` plus a
+//! kelvin, `blind@1` normalizes position and tilt to `0.0..=1.0` (1.0 fully open), `fan@1` carries `on` plus a
 //! speed in percent, and `power@1` carries watts.
 //!
 //! # Sources
@@ -75,7 +75,7 @@ pub enum TotemSurface {
     Color,
     /// `color_temp@1`: `{"kelvin": 1000..=20000}`.
     ColorTemp,
-    /// `blind@1`: `{"position": 0.0..=1.0, "tilt"?: 0.0..=1.0}` — safety-critical.
+    /// `blind@1`: `{"position": 0.0..=1.0, "tilt"?: 0.0..=1.0}`, 1.0 fully open.
     Blind,
     /// `fan@1`: `{"on": <bool>, "speed"?: 0..=100}`.
     Fan,
@@ -132,12 +132,6 @@ impl TotemSurface {
         Self::ALL
             .into_iter()
             .find(|surface| surface.schema_tag() == tag)
-    }
-
-    /// Whether this surface actuates a physical barrier and must stay safety-critical.
-    #[must_use]
-    pub fn is_critical(self) -> bool {
-        matches!(self, Self::Blind)
     }
 
     /// Whether a Request may actuate this surface.
@@ -1229,8 +1223,6 @@ mod tests {
 
     #[test]
     fn surfaces_carry_their_safety_and_command_flags() {
-        assert!(TotemSurface::Blind.is_critical());
-        assert!(!TotemSurface::Switch.is_critical());
         assert!(!TotemSurface::Power.is_commandable());
         assert!(TotemSurface::Power.owns_its_own_thing());
         assert!(!TotemSurface::Switch.owns_its_own_thing());

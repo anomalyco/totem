@@ -249,16 +249,16 @@ fn cover_and_blind_positions_are_normalized_with_zero_closed() {
     let (_, deltas) = codec()
         .decode_frame(
             &state,
-            frame("zigbee2mqtt/blind", r#"{"position":0,"tilt":100}"#),
+            frame("zigbee2mqtt/blind", r#"{"position":40,"tilt":100}"#),
         )
         .expect("state decodes");
     assert_eq!(
         upsert(&deltas, "blind/cover"),
-        Some(&json!({ "position": 0.0, "tilt": 1.0 }))
+        Some(&json!({ "position": 0.4, "tilt": 1.0 }))
     );
     assert_eq!(
         upsert(&deltas, "blind/blind"),
-        Some(&json!({ "position": 0.0, "tilt": 1.0 }))
+        Some(&json!({ "position": 0.4, "tilt": 1.0 }))
     );
 }
 

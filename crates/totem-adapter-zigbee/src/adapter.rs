@@ -14,9 +14,9 @@
 //!
 //! # Critical things must be declared and pinned
 //!
-//! `lock@1`, `cover@1` and `blind@1` are `SafetyClass::Critical`, which is what makes the core
+//! `lock@1` and `cover@1` are `SafetyClass::Critical`, which is what makes the core
 //! downgrade an unpinned path-glob `Allow` on a newly mounted thing to `Ask`. A Critical emit
-//! on a thing the host has not pinned cannot suspend for `Ask`, so a lock, cover or blind that
+//! on a thing the host has not pinned cannot suspend for `Ask`, so a lock or cover that
 //! must be able to emit has to be declared with [`ZigbeeConfig::with_declared_devices`] and
 //! pinned by the host before the bridge reports it.
 //!

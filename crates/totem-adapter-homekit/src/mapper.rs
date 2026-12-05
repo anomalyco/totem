@@ -2109,18 +2109,17 @@ fn extract_obstruction(v: &Value) -> Option<Value> {
     as_boolish(v.get("obstructed").or_else(|| v.get("obstruction"))).map(Value::Bool)
 }
 
+/// `blind@1` `position` (`0.0` fully closed to `1.0` fully open) -> HAP `CurrentPosition`
+/// (whole percent, 100 fully open).
 fn extract_current_position(v: &Value) -> Option<Value> {
-    let position = as_number(
-        v.get("position")
-            .or_else(|| v.get("current_position"))
-            .or_else(|| v.get("value")),
-    )?;
-    Some(json!(round_clamp_u8(position, 0.0, 100.0)))
+    let position = as_number(v.get("position").or_else(|| v.get("value")))?;
+    Some(json!(round_clamp_u8(position * 100.0, 0.0, 100.0)))
 }
 
+/// `blind@1` `target_position` (a fraction) -> HAP `TargetPosition` (whole percent).
 fn extract_target_position(v: &Value) -> Option<Value> {
     let position = as_number(v.get("target_position"))?;
-    Some(json!(round_clamp_u8(position, 0.0, 100.0)))
+    Some(json!(round_clamp_u8(position * 100.0, 0.0, 100.0)))
 }
 
 /// `blind@1` `state` -> HAP `PositionState`
@@ -2135,13 +2134,14 @@ fn extract_position_state(v: &Value) -> Option<Value> {
     }
 }
 
+/// HAP `TargetPosition` write (whole percent) -> `blind@1` `{"target_position": fraction}`.
 fn encode_target_position(v: &Value) -> Option<Value> {
     let raw = as_number(Some(v))?;
     let position = raw.round();
     if !(0.0..=100.0).contains(&position) {
         return None;
     }
-    Some(json!({ "target_position": position as u8 }))
+    Some(json!({ "target_position": position / 100.0 }))
 }
 
 fn extract_fan_active(v: &Value) -> Option<Value> {
@@ -4123,8 +4123,12 @@ mod tests {
         );
         assert_eq!(extract_position_state(&json!({ "state": "jammed" })), None);
         assert_eq!(
-            extract_current_position(&json!({ "position": 33.4 })),
+            extract_current_position(&json!({ "position": 0.334 })),
             Some(json!(33))
+        );
+        assert_eq!(
+            encode_target_position(&json!(40)),
+            Some(json!({ "target_position": 0.4 }))
         );
 
         assert_eq!(extract_fan_active(&json!({ "on": true })), Some(json!(1)));

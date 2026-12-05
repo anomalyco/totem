@@ -466,12 +466,6 @@ fn clashes(sources: &[Source]) -> Vec<String> {
 /// is fixed the check fails until its entry is removed, so this list only shrinks.
 const NOT_YET_SHARED: &[(&str, &str)] = &[
     (
-        "blind@1",
-        "HomeKit devices send position as an integer percent and register it as Standard; \
-         Tuya and Zigbee send a 0 to 1 fraction and register it as Critical. The device model \
-         reads percent, so Tuya and Zigbee blinds show the wrong position today",
-    ),
-    (
         "button@1",
         "Bluetooth and Zigbee remotes send {action}, HomeKit devices send {event, index}, and \
          ESPHome's button@1 is a different thing (a press the hub sends to a device, {pressed})",

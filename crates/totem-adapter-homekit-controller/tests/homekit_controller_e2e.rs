@@ -2067,8 +2067,8 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
     // Position, target position and travel state are always present; tilt and
     // obstruction are optional HAP characteristics, so they only appear when the
     // accessory advertises them.
-    assert_eq!(blind_fact.payload["position"], json!(0));
-    assert_eq!(blind_fact.payload["target_position"], json!(0));
+    assert_eq!(blind_fact.payload["position"], json!(0.0));
+    assert_eq!(blind_fact.payload["target_position"], json!(0.0));
     assert_eq!(blind_fact.payload["state"], json!("stopped"));
     for optional in [
         "obstructed",
@@ -2084,9 +2084,9 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
             );
         }
     }
-    // A level tilt (0 arcdegrees) normalizes to the 50% midpoint.
+    // A level tilt (0 arcdegrees) normalizes to the 0.5 midpoint.
     if blind_fact.payload.get("tilt").is_some() {
-        assert_eq!(blind_fact.payload["tilt"], json!(50.0));
+        assert_eq!(blind_fact.payload["tilt"], json!(0.5));
     }
     if blind_fact.payload.get("obstructed").is_some() {
         assert_eq!(blind_fact.payload["obstructed"], json!(false));
@@ -2206,7 +2206,7 @@ async fn projects_every_supported_service_from_a_paired_bridge() {
         .write_plan(
             &Path::new("/homekit/blind").expect("static path"),
             &blind(),
-            &json!({ "position": 75 }),
+            &json!({ "position": 0.75 }),
         )
         .expect("blind@1 write plan");
     let items = plan.body["characteristics"]
@@ -2359,12 +2359,12 @@ async fn control_round_trips_reach_the_accessory_and_change_bridge_state() {
     // --- Window covering: the write must land on TargetPosition (7C), never 6B ---
     let blind_response = tokio::time::timeout(
         CONTROL_TIMEOUT,
-        controller_harness.request("/homekit/blind", blind(), json!({ "position": 75 })),
+        controller_harness.request("/homekit/blind", blind(), json!({ "position": 0.75 })),
     )
     .await
     .expect("blind request must be bounded")
     .expect("blind request");
-    assert_eq!(blind_response.payload, json!({ "position": 75 }));
+    assert_eq!(blind_response.payload, json!({ "position": 0.75 }));
     assert_eq!(demo_state.lock().blind_target, Some(75));
     assert_eq!(
         demo_state.lock().odd_writes,

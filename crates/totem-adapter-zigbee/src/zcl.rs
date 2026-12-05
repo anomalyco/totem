@@ -94,9 +94,9 @@ pub const CLUSTER_ON_OFF: u16 = 0x0006;
 /// `Level Control` cluster.
 pub const CLUSTER_LEVEL_CONTROL: u16 = 0x0008;
 /// `Door Lock` cluster.
-pub const CLUSTER_DOOR_LOCK: u16 = 0x0102;
+pub const CLUSTER_DOOR_LOCK: u16 = 0x0101;
 /// `Window Covering` cluster.
-pub const CLUSTER_WINDOW_COVERING: u16 = 0x0103;
+pub const CLUSTER_WINDOW_COVERING: u16 = 0x0102;
 /// `Thermostat` cluster.
 pub const CLUSTER_THERMOSTAT: u16 = 0x0201;
 /// `Color Control` cluster.
@@ -550,8 +550,11 @@ pub fn attribute_field(
             let word = lock_state_word(value.as_u64()?)?;
             Some(("lock_state", json!(word)))
         }
-        (CLUSTER_WINDOW_COVERING, 0x0008) => Some(("position", json!(value.as_u64()?))),
-        (CLUSTER_WINDOW_COVERING, 0x0009) => Some(("tilt", json!(value.as_u64()?))),
+        // `CurrentPositionLiftPercentage` and `CurrentPositionTiltPercentage` count how far
+        // the covering is *closed* (0 fully open, 100 fully closed). The bridge's state
+        // documents, and every Totem payload, count how far it is open, so turn them round.
+        (CLUSTER_WINDOW_COVERING, 0x0008) => Some(("position", json!(open_percent(&value)?))),
+        (CLUSTER_WINDOW_COVERING, 0x0009) => Some(("tilt", json!(open_percent(&value)?))),
         (CLUSTER_TEMPERATURE, 0x0000) => {
             let raw = value.as_f64()?;
             Some(("temperature", json!(raw / 100.0)))
@@ -567,6 +570,12 @@ pub fn attribute_field(
         }
         _ => None,
     }
+}
+
+/// Turns a ZCL "percent closed" into "percent open", refusing a value outside `0..=100`.
+fn open_percent(value: &ZclValue) -> Option<u64> {
+    let closed = value.as_u64().filter(|closed| *closed <= 100)?;
+    Some(100 - closed)
 }
 
 /// Maps a `Thermostat` `SystemMode` enumeration onto its word.
@@ -855,6 +864,36 @@ mod tests {
         assert_eq!(
             decode_cluster_frame(CLUSTER_ON_OFF, &frame),
             Err(ZclError::TooManyReports { limit: MAX_REPORTS })
+        );
+    }
+
+    #[test]
+    fn cluster_ids_are_the_zcl_library_ones() {
+        // ZCL Closures: 0x0100 Shade Configuration, 0x0101 Door Lock, 0x0102 Window
+        // Covering, 0x0103 Barrier Control.
+        assert_eq!(CLUSTER_DOOR_LOCK, 0x0101);
+        assert_eq!(CLUSTER_WINDOW_COVERING, 0x0102);
+    }
+
+    #[test]
+    fn a_window_covering_counts_how_far_it_is_open() {
+        // ZCL counts lift and tilt as percent *closed*: 0 is fully open.
+        assert_eq!(
+            attribute_field(CLUSTER_WINDOW_COVERING, 0x0008, ZclValue::Uint8(0)),
+            Some(("position", json!(100)))
+        );
+        assert_eq!(
+            attribute_field(CLUSTER_WINDOW_COVERING, 0x0008, ZclValue::Uint8(70)),
+            Some(("position", json!(30)))
+        );
+        assert_eq!(
+            attribute_field(CLUSTER_WINDOW_COVERING, 0x0009, ZclValue::Uint8(100)),
+            Some(("tilt", json!(0)))
+        );
+        assert_eq!(
+            attribute_field(CLUSTER_WINDOW_COVERING, 0x0008, ZclValue::Uint8(0xFF)),
+            None,
+            "an out-of-range report is not a position"
         );
     }
 

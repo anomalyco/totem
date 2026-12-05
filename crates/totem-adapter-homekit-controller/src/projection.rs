@@ -780,20 +780,7 @@ pub fn battery_schema() -> Schema {
 /// -> `state`. A window covering is **not** a physical security barrier, so it is kept
 /// out of the [`SafetyClass::Critical`] `cover@1` schema used for garage doors.
 pub fn blind_schema() -> Schema {
-    Schema::new(
-        blind(),
-        json!({
-            "type": "object",
-            "properties": {
-                "position": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "target_position": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "state": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized window covering position and travel state")
+    schemas::blind_schema()
 }
 
 /// Schemas this projector can accept as Totem Requests (writable HAP characteristics).
@@ -1149,8 +1136,10 @@ pub enum WriteEncoder {
     /// `cover@1` `{ target_state }` / `{ position }` -> HAP `TargetDoorState`
     /// (0 open / 1 closed).
     CoverDoorTarget,
-    /// `blind@1` `{ position }` (0..=100) -> HAP `TargetPosition` 0..=100.
+    /// `blind@1` `{ position }` (0.0..=1.0) -> HAP `TargetPosition` 0..=100.
     BlindPosition,
+    /// `door@1` / `window@1` `{ position }` (whole percent) -> HAP `TargetPosition` 0..=100.
+    PercentPosition,
     /// `fan@1` `{ on }` -> HAP `Active` (1 active / 0 inactive).
     FanActive,
     /// `fan@1` `{ speed }` (0..=100) -> HAP `RotationSpeed` percentage.
@@ -1238,7 +1227,8 @@ impl WriteEncoder {
                 // HAP TargetDoorState: 0 = open, 1 = closed.
                 Some(json!(u64::from(cover_target_closed(payload)?)))
             }
-            Self::BlindPosition => {
+            Self::BlindPosition => Some(json!(blind_target_percent(payload)?)),
+            Self::PercentPosition => {
                 let position = payload.get("position").and_then(as_number)?;
                 Some(json!(position.clamp(0.0, 100.0).round() as u64))
             }
@@ -1287,10 +1277,10 @@ impl WriteEncoder {
                 Some(json!(fan_direction_code(direction)?))
             }
             Self::BlindTilt => {
-                // HAP tilt angles are arcdegrees -90..=90; the normalized Totem
-                // payload is a 0..=100 percentage, so the two ends map onto the two
-                // HAP extremes rather than being silently clamped to one side.
-                let tilt = payload.get("tilt").and_then(as_number)?.clamp(0.0, 100.0);
+                // HAP tilt angles are arcdegrees -90..=90; `blind@1` tilt is a 0.0..=1.0
+                // fraction, so the two ends map onto the two HAP extremes rather than being
+                // silently clamped to one side.
+                let tilt = blind_tilt(payload)? * 100.0;
                 Some(json!(((tilt - 50.0) * 1.8).round() as i64))
             }
             Self::SecurityTarget => {
@@ -1394,7 +1384,10 @@ impl WriteEncoder {
                     "target_state": if closed { "closed" } else { "open" },
                 }))
             }
-            Self::BlindPosition => {
+            Self::BlindPosition => Some(json!({
+                "position": percent_to_fraction(blind_target_percent(payload)? as f64)
+            })),
+            Self::PercentPosition => {
                 let position = payload
                     .get("position")
                     .and_then(as_number)?
@@ -1446,14 +1439,9 @@ impl WriteEncoder {
                 let direction = payload.get("direction").and_then(Value::as_str)?;
                 Some(json!({ "direction": direction }))
             }
-            Self::BlindTilt => {
-                let tilt = payload
-                    .get("tilt")
-                    .and_then(as_number)?
-                    .clamp(0.0, 100.0)
-                    .round() as u64;
-                Some(json!({ "tilt": tilt }))
-            }
+            Self::BlindTilt => Some(json!({
+                "tilt": percent_to_fraction(blind_tilt(payload)? * 100.0)
+            })),
             Self::SecurityTarget => {
                 let state = payload
                     .get("target_state")
@@ -1806,12 +1794,19 @@ impl Projection {
                 Value::Object(object)
             }
             "blind" => {
-                // HAP `CurrentPosition` / `TargetPosition` are uint8 percentages.
+                // HAP `CurrentPosition` / `TargetPosition` are uint8 percentages, 100 fully
+                // open; `blind@1` is the same direction as a `0.0..=1.0` fraction.
                 let position = get(FieldRole::BlindCurrent)?.as_u64()?.min(100);
                 let mut object = Map::new();
-                object.insert("position".to_string(), json!(position));
+                object.insert(
+                    "position".to_string(),
+                    json!(percent_to_fraction(position as f64)),
+                );
                 if let Some(target) = get(FieldRole::BlindTarget).and_then(Value::as_u64) {
-                    object.insert("target_position".to_string(), json!(target.min(100)));
+                    object.insert(
+                        "target_position".to_string(),
+                        json!(percent_to_fraction(target.min(100) as f64)),
+                    );
                 }
                 object.insert(
                     "state".to_string(),
@@ -1822,18 +1817,18 @@ impl Projection {
                 // Tilt and obstruction are optional on a real WindowCovering, so they
                 // are only reported when the accessory actually advertises them.
                 if let Some(tilt) = get(FieldRole::BlindTiltCurrent).and_then(as_number) {
-                    object.insert("tilt".to_string(), json!(tilt_to_percent(tilt)));
+                    object.insert("tilt".to_string(), json!(tilt_to_fraction(tilt)));
                 }
                 if let Some(tilt) = get(FieldRole::BlindTiltTarget).and_then(as_number) {
-                    object.insert("target_tilt".to_string(), json!(tilt_to_percent(tilt)));
+                    object.insert("target_tilt".to_string(), json!(tilt_to_fraction(tilt)));
                 }
                 if let Some(tilt) = get(FieldRole::BlindVerticalTiltCurrent).and_then(as_number) {
-                    object.insert("vertical_tilt".to_string(), json!(tilt_to_percent(tilt)));
+                    object.insert("vertical_tilt".to_string(), json!(tilt_to_fraction(tilt)));
                 }
                 if let Some(tilt) = get(FieldRole::BlindVerticalTiltTarget).and_then(as_number) {
                     object.insert(
                         "target_vertical_tilt".to_string(),
-                        json!(tilt_to_percent(tilt)),
+                        json!(tilt_to_fraction(tilt)),
                     );
                 }
                 if let Some(obstructed) = get(FieldRole::BlindObstruction).and_then(Value::as_bool)
@@ -3154,7 +3149,7 @@ fn plan_service(
                 aid,
                 service_iid,
                 chars.get(hap_uuid::TARGET_POSITION),
-                WriteEncoder::BlindPosition,
+                WriteEncoder::PercentPosition,
             );
         }
         // `Window` (8B) uses the same position characteristics but is deliberately not
@@ -3184,7 +3179,7 @@ fn plan_service(
                 aid,
                 service_iid,
                 chars.get(hap_uuid::TARGET_POSITION),
-                WriteEncoder::BlindPosition,
+                WriteEncoder::PercentPosition,
             );
         }
         // `Valve` (D0) covers sprinklers, irrigation zones and faucets; opening one
@@ -3903,13 +3898,45 @@ fn blind_state_label(code: Option<u64>) -> &'static str {
     }
 }
 
-/// Maps a HAP tilt angle (arcdegrees, `-90..=90`) onto a `0.0..=100.0` percentage.
+/// The HAP `TargetPosition` (whole percent, 100 fully open) a `blind@1` request moves to.
+///
+/// `blind@1` counts from `0.0` fully closed to `1.0` fully open; `position` and
+/// `target_position` both mean "move to", and `action` `open` and `close` move to the ends.
+fn blind_target_percent(payload: &Value) -> Option<u64> {
+    match payload.get("action").and_then(Value::as_str) {
+        Some("open") => return Some(100),
+        Some("close") => return Some(0),
+        Some(_) => return None,
+        None => {}
+    }
+    let position = payload
+        .get("position")
+        .or_else(|| payload.get("target_position"))
+        .and_then(as_number)?;
+    Some((position.clamp(0.0, 1.0) * 100.0).round() as u64)
+}
+
+/// The tilt a `blind@1` request asks for, as a `0.0..=1.0` fraction.
+fn blind_tilt(payload: &Value) -> Option<f64> {
+    let tilt = payload
+        .get("tilt")
+        .or_else(|| payload.get("target_tilt"))
+        .and_then(as_number)?;
+    Some(tilt.clamp(0.0, 1.0))
+}
+
+/// A HAP whole percent as a `blind@1` fraction, to two decimals.
+fn percent_to_fraction(percent: f64) -> f64 {
+    (percent.clamp(0.0, 100.0)).round() / 100.0
+}
+
+/// Maps a HAP tilt angle (arcdegrees, `-90..=90`) onto a `0.0..=1.0` fraction.
 ///
 /// HAP R2 Section 9.12 pins both horizontal tilt angles to `-90..=90` arcdegrees;
-/// the normalized Totem payload is a percentage so `0` is fully tilted one way,
-/// `50` is level and `100` is fully tilted the other way.
-fn tilt_to_percent(degrees: f64) -> f64 {
-    ((degrees.clamp(-90.0, 90.0) / 1.8) + 50.0).clamp(0.0, 100.0)
+/// the `blind@1` payload is a fraction so `0.0` is fully tilted one way, `0.5` is level
+/// and `1.0` is fully tilted the other way.
+fn tilt_to_fraction(degrees: f64) -> f64 {
+    percent_to_fraction((degrees.clamp(-90.0, 90.0) / 1.8) + 50.0)
 }
 
 /// Maps HAP `TemperatureDisplayUnits` (`36`) to a label.
@@ -4963,7 +4990,7 @@ mod tests {
         let blind_fact = fact(&updates, &blind());
         assert_eq!(
             blind_fact.payload,
-            json!({ "position": 40, "target_position": 100, "state": "opening" })
+            json!({ "position": 0.4, "target_position": 1.0, "state": "opening" })
         );
         // A window covering is not a Critical physical barrier.
         assert!(!updates.iter().any(|u| u.schema == schemas::cover()));
@@ -4974,10 +5001,10 @@ mod tests {
             .write_body(
                 &Path::new("/homekit/patio-blind").expect("path"),
                 &blind(),
-                &json!({ "position": 75 }),
+                &json!({ "position": 0.75 }),
             )
             .expect("blind write");
-        assert_eq!(normalized, json!({ "position": 75 }));
+        assert_eq!(normalized, json!({ "position": 0.75 }));
         let items = body["characteristics"].as_array().expect("array");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["iid"], json!(10));
@@ -4988,11 +5015,23 @@ mod tests {
             .write_body(
                 &Path::new("/homekit/patio-blind").expect("path"),
                 &blind(),
-                &json!({ "position": 250 }),
+                &json!({ "position": 2.5 }),
             )
             .expect("clamped blind write");
-        assert_eq!(normalized, json!({ "position": 100 }));
+        assert_eq!(normalized, json!({ "position": 1.0 }));
         assert_eq!(body["characteristics"][0]["value"], json!(100));
+
+        // The command line and Apple Home say `target_position`; `action` moves to an end.
+        for (request, value) in [
+            (json!({ "target_position": 0.5 }), 50),
+            (json!({ "action": "close" }), 0),
+            (json!({ "action": "open" }), 100),
+        ] {
+            let (body, _) = projection
+                .write_body(&Path::new("/homekit/patio-blind").expect("path"), &blind(), &request)
+                .expect("blind write");
+            assert_eq!(body["characteristics"][0]["value"], json!(value), "{request}");
+        }
 
         for (code, label) in [
             (0u64, "closing"),
@@ -6101,14 +6140,14 @@ mod tests {
         .expect("projection");
         let blind_updates = projection.initial_updates();
         let payload = fact(&blind_updates, &blind()).payload.clone();
-        assert_eq!(payload["position"], json!(60));
-        assert_eq!(payload["target_position"], json!(100));
+        assert_eq!(payload["position"], json!(0.6));
+        assert_eq!(payload["target_position"], json!(1.0));
         assert_eq!(payload["state"], json!("opening"));
         assert_eq!(payload["obstructed"], json!(true));
-        assert_eq!(payload["tilt"], json!(75.0));
+        assert_eq!(payload["tilt"], json!(0.75));
         assert_eq!(payload["target_tilt"], json!(0.0));
-        assert_eq!(payload["vertical_tilt"], json!(50.0));
-        assert_eq!(payload["target_vertical_tilt"], json!(100.0));
+        assert_eq!(payload["vertical_tilt"], json!(0.5));
+        assert_eq!(payload["target_vertical_tilt"], json!(1.0));
         assert!(
             payload.get("target_position").is_some(),
             "6B must never be read as a covering position"
@@ -6116,9 +6155,9 @@ mod tests {
 
         let path = Path::new("/homekit/patio-blind").expect("path");
         let (body, normalized) = projection
-            .write_body(&path, &blind(), &json!({ "tilt": 100 }))
+            .write_body(&path, &blind(), &json!({ "tilt": 1.0 }))
             .expect("tilt write");
-        assert_eq!(normalized, json!({ "tilt": 100 }));
+        assert_eq!(normalized, json!({ "tilt": 1.0 }));
         assert_eq!(body["characteristics"][0]["iid"], json!(14));
         assert_eq!(body["characteristics"][0]["value"], json!(90));
     }

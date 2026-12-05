@@ -7,10 +7,11 @@
 //!
 //! # Safety classes
 //!
-//! `lock@1`, `cover@1` and `blind@1` are [`SafetyClass::Critical`]: they actuate a physical
-//! barrier, so the core downgrades an unpinned path-glob `Allow` on a newly mounted thing to
-//! `Ask`. A host that wants a lock, cover or blind to be able to emit must declare the device
-//! up front (see `crate::adapter::ZigbeeConfig::with_declared_devices`) and pin it.
+//! `lock@1` and `cover@1` are [`SafetyClass::Critical`]: they actuate a physical barrier, so
+//! the core downgrades an unpinned path-glob `Allow` on a newly mounted thing to `Ask`. A host
+//! that wants a lock or cover to be able to emit must declare the device up front (see
+//! `crate::adapter::ZigbeeConfig::with_declared_devices`) and pin it. `blind@1` is the shared,
+//! standard definition: a blind shades a window and is not a barrier.
 //!
 //! The alarm *sensors* — `smoke@1`, `co@1` and `leak@1` — stay
 //! [`SafetyClass::Standard`] on purpose. They only report; classifying them as critical would
@@ -111,7 +112,7 @@ pub fn lock() -> SchemaName {
     name(LOCK_SCHEMA_TAG)
 }
 
-/// Schema name for `blind@1` ([`SafetyClass::Critical`]).
+/// Schema name for `blind@1` (shared, standard).
 #[must_use]
 pub fn blind() -> SchemaName {
     name(BLIND_SCHEMA_TAG)
@@ -222,26 +223,10 @@ pub fn lock_schema() -> Schema {
     totem_adapter_sdk::schemas::lock_schema()
 }
 
-/// Descriptor for `blind@1` (retained, **`SafetyClass::Critical`**).
-///
-/// Position and tilt are normalized to `0.0..=1.0`, matching `cover@1`, with `0.0` fully
-/// closed and `1.0` fully open.
+/// Descriptor for `blind@1`: the shared definition, `0.0` fully closed to `1.0` fully open.
 #[must_use]
 pub fn blind_schema() -> Schema {
-    Schema::new(
-        blind(),
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "tilt": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                "state": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized blind position, tilt and actuation (SafetyClass::Critical)")
+    canonical::blind_schema()
 }
 
 /// Descriptor for `contact@1` (retained, [`SafetyClass::Standard`]).

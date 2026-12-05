@@ -158,6 +158,58 @@ pub fn power_watts() -> SchemaName {
     SchemaName::parse("power.watts@1").expect("static schema valid")
 }
 
+/// Canonical schema name for `blind@1` (a window blind, shade or curtain).
+pub fn blind() -> SchemaName {
+    SchemaName::parse("blind@1").expect("static schema valid")
+}
+
+/// Descriptor for `blind@1` (retained, `SafetyClass::Standard`).
+///
+/// One scale and one direction for every integration, the same as `cover@1` and
+/// `brightness@1`: `position` and `tilt` are fractions from `0.0` fully closed to `1.0` fully
+/// open. An integration whose device counts the other way, or in percent, converts at its own
+/// edge; the app, Apple Home, the command line and routines read and write this scale only.
+///
+/// A request carries `position` or `target_position` (both mean "move to"), `tilt` or
+/// `target_tilt`, or `action` (`open`, `close` or `stop`).
+///
+/// # Why `SafetyClass::Standard`
+///
+/// A blind, shade or curtain shades a window; it does not keep anyone in or out. Things that
+/// do (garage doors, gates, barriers) are `cover@1`, which stays [`SafetyClass::Critical`].
+/// Making a blind critical would put every newly added blind behind an approval for no safety
+/// gain, and made the same blind behave differently depending on which integration it came
+/// from.
+pub fn blind_schema() -> Schema {
+    let fraction = json!({ "type": "number", "minimum": 0.0, "maximum": 1.0 });
+    Schema::new(
+        blind(),
+        json!({
+            "type": "object",
+            "properties": {
+                "position": fraction,
+                "target_position": fraction,
+                "tilt": fraction,
+                "target_tilt": fraction,
+                "vertical_tilt": fraction,
+                "target_vertical_tilt": fraction,
+                "state": {
+                    "type": "string",
+                    "enum": ["open", "closed", "opening", "closing", "stopped"]
+                },
+                "obstructed": { "type": "boolean" },
+                "hold_position": { "type": "boolean" },
+                "action": { "type": "string", "enum": ["open", "close", "stop"] }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description(
+        "Window blind position and tilt from 0.0 fully closed to 1.0 fully open",
+    )
+}
+
 /// Descriptor for `switch@1` (retained, `SafetyClass::Standard`).
 pub fn switch_schema() -> Schema {
     Schema::new(
@@ -832,6 +884,7 @@ pub fn shared_reading_schemas() -> Vec<Schema> {
         security_system_schema(),
         battery_schema(),
         lock_schema(),
+        blind_schema(),
     ]
 }
 
