@@ -577,7 +577,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
     let count_toggle = row()
         .key(format!("room-devices-toggle-{key}"))
         .role("button")
-        .label(format!("{}, {}", device_count(count), if open { "hide them" } else { "show them" }))
+        .label(format!("{name}: {}, {}", device_count(count), if open { "hide them" } else { "show them" }))
         .checked(open)
         .focusable(count > 0)
         .h(24.0)

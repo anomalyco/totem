@@ -880,3 +880,22 @@ fn each_rows_details_button_names_its_device() {
     unique.dedup();
     assert_eq!(unique.len(), details.len(), "{details:?}");
 }
+
+#[test]
+fn each_rooms_device_count_says_which_room() {
+    // Settings > Rooms: every room's count was "1 device, show them", the same for each room.
+    let mut s = loaded();
+    s.section = crate::state::Section::System;
+    s.system_tab = crate::state::SystemTab::Rooms;
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let counts: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n["k"] == "button")
+        .filter_map(|n| n["t"].as_str())
+        .filter(|t| t.contains("show them"))
+        .collect();
+    assert!(counts.contains(&"Kitchen: 2 devices, show them"), "{counts:?}");
+    assert!(counts.contains(&"No room: 2 devices, show them"), "{counts:?}");
+}
