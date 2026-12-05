@@ -125,3 +125,20 @@ fn every_narrow_page_lines_up_with_its_header() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[test]
+fn what_just_happened_on_routines_is_its_own_line_not_part_of_where_the_list_is_from() {
+    // routines-list-dark read "From your hub  Warm the living room at 6:30 AM is off. ..." as
+    // one run-on line; scenes-activate-confirm-dark the same.
+    for name in ["routines-list-dark", "scenes-activate-confirm-dark"] {
+        let rt = render_scene(name);
+        let elements = rt.elements();
+        let rect = |key: &str| elements.iter().find(|e| e.key.as_deref() == Some(key)).map(|e| e.rect);
+        let source = rect("routines-live-affordance").expect("where the list is from");
+        let status = rect("routines-status-text").expect("what just happened");
+        assert!(
+            status[1] >= source[1] + source[3] - 0.5,
+            "{name}: the status {status:?} shares a line with {source:?}"
+        );
+    }
+}
