@@ -637,7 +637,6 @@ mod tests {
         Target {
             accepted,
             own: own.iter().copied().collect(),
-            ..Target::default()
         }
     }
 
@@ -767,7 +766,6 @@ mod tests {
             build_request(&t, &DeviceAction::MediaSetVolume(0.5), None).unwrap().payload,
             json!({ "action": "set_volume", "volume": 0.5 })
         );
-        let t = target(&acc, &[]);
         let tv = strings(&["media_player@1", "tv.request@1"]);
         let t = target(&tv, &[]);
         assert_eq!(
