@@ -45,6 +45,8 @@ pub mod error;
 pub mod fence;
 pub mod health;
 pub mod http;
+#[deny(missing_docs)]
+pub mod panic;
 #[cfg(feature = "interpreter")]
 #[deny(missing_docs)]
 pub mod interpreter;
@@ -81,6 +83,7 @@ pub use pure::{
     StreamAdapter, ThingDelta, ThingKey, VerificationAttempt, VerificationStep,
 };
 pub use fence::{FenceStamp, StateFence};
+pub use panic::{catch_panic, panic_detail, panic_failure, panic_message, PANIC_REASON};
 pub use schemas::{
     AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,
     OccupancyState, SunPosition, SwitchState, TemperatureReading, ThermostatState, TypedSchema,
