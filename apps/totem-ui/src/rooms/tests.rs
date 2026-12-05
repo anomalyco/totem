@@ -705,3 +705,24 @@ fn routines_name_devices_by_the_names_they_were_given_in_any_language() {
     let summaries: Vec<&str> = s.flows.iter().map(|f| f.action_summary.as_str()).collect();
     assert_eq!(summaries, ["Turn on 客厅灯", "Turn on Kitchen Jo's lamp"]);
 }
+
+#[test]
+fn a_refusal_names_the_device_as_it_is_named() {
+    let mut s = hub_state();
+    s.things.push(thing("d6", "/helpers/device-3eb05537", "/adapters/helpers"));
+    let mut devices = devices_json();
+    devices["devices"].as_array_mut().expect("a list").push(json!({"id":"d6",
+        "path":"/helpers/device-3eb05537","name":"客厅灯","own_name":"客厅灯",
+        "room":null,"room_id":null,"room_source":null}));
+    hub(&mut s, RoomOp::Devices, devices);
+    let Msg::EventReceived(mut refused) = fact_event("/helpers/device-3eb05537", "switch@1", json!({"on":true})) else {
+        unreachable!()
+    };
+    refused.kind = EventKind::Rejection {
+        correlation_id: "c1".to_owned(),
+        reason: json!({"message":"Your access does not allow that."}),
+    };
+    app_update(&mut s, Msg::EventReceived(refused));
+    let said = s.last_error.clone().expect("the refusal is shown");
+    assert!(said.contains("客厅灯") && !said.contains("Device 3eb05537"), "{said}");
+}

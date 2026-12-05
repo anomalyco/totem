@@ -2214,7 +2214,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if observed_locked.is_none() {
                 let sentence = format!(
                     "{} hasn't said whether it's locked, so nothing was sent.",
-                    human_thing_name(&path)
+                    state.device_name(&path)
                 );
                 row_failure(state, &path, sentence);
                 return Vec::new();
@@ -2254,7 +2254,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if current.is_none() || current != confirm.observed_locked {
                 let sentence = format!(
                     "{} changed since you asked. Nothing was sent.",
-                    human_thing_name(&path)
+                    state.device_name(&path)
                 );
                 row_failure(state, &path, sentence);
                 return Vec::new();
@@ -2317,7 +2317,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if confirm.observed_position.is_some() && current != confirm.observed_position {
                 let sentence = format!(
                     "{} moved since you asked. Nothing was sent.",
-                    human_thing_name(&path)
+                    state.device_name(&path)
                 );
                 row_failure(state, &path, sentence);
                 return Vec::new();
@@ -3714,7 +3714,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
         } else if let EventKind::Rejection { ref reason, .. } = event.kind {
             state.last_error = Some(crate::hub_error::rejection_sentence(
-                &human_thing_name(&event.path),
+                &state.device_name(&event.path),
                 reason,
             ));
             // A rejection ends any compare-and-set hold on this Thing so the real state wins.
@@ -3738,7 +3738,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                 .and_then(Value::as_str)
                 .unwrap_or("the adapter could not carry out that request");
             state.last_error = Some(crate::hub_error::device_failure_sentence(
-                &human_thing_name(&event.path),
+                &state.device_name(&event.path),
                 code,
                 message,
             ));
@@ -3776,7 +3776,8 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                 &ask.path,
                 &ask.schema,
                 req_payload.as_ref(),
-            );
+            )
+            .replace(&human_thing_name(&ask.path), &state.device_name(&ask.path));
             if !state
                 .approvals
                 .iter()
@@ -3875,7 +3876,7 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
                 generation: 0,
             });
         let name = if item.device_name.trim().is_empty() {
-            human_thing_name(&item.device_path)
+            state.device_name(&item.device_path)
         } else {
             item.device_name.clone()
         };
