@@ -112,14 +112,29 @@ fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Resul
         Found::One(device) => Ok(device),
         Found::Many(list) => {
             let labels: Vec<String> = find::telling_labels(&list);
-            Err(Problem::usage(
-                "ambiguous_device",
+            // Devices with the same name in the same place can only be told apart by path.
+            let message = if labels.iter().all(|label| label.starts_with('/')) {
+                let place = match list[0].room.as_deref() {
+                    Some(room) => format!("in {room}"),
+                    None => "in no room".to_owned(),
+                };
+                format!(
+                    "\"{query}\" could be {} devices called {}, all {place}: {}. Say which one by its path, \
+                     for example: totem {verb} \"{}\". To tell them apart for good, give one another name \
+                     with `totem devices rename` or move it with `totem devices move`.",
+                    labels.len(),
+                    list[0].name,
+                    quoted_list(&labels),
+                    labels[0]
+                )
+            } else {
                 format!(
                     "\"{query}\" could be {}. Say which one, for example: totem {verb} \"{}\"",
                     quoted_list(&labels),
                     labels[0]
-                ),
-            ))
+                )
+            };
+            Err(Problem::usage("ambiguous_device", message))
         }
         Found::None(close) => {
             let hint = match close.first() {
@@ -141,7 +156,7 @@ fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Resul
 // ---------------------------------------------------------------------------------------
 
 /// The status's devices line: how many devices, in how many rooms that have one, and how
-/// many are in no room ("4 devices in 2 rooms, 1 in no room").
+/// many are in no room ("4 devices: 3 in 2 rooms, 1 in no room").
 fn devices_line(devices: &[Device]) -> String {
     if devices.is_empty() {
         return "No devices yet".to_owned();
@@ -152,7 +167,11 @@ fn devices_line(devices: &[Device]) -> String {
     match (rooms.len(), in_none) {
         (0, _) => format!("{all}, none in a room"),
         (placed, 0) => format!("{all} in {}", text::count(placed, "room", "rooms")),
-        (placed, none) => format!("{all} in {}, {none} in no room", text::count(placed, "room", "rooms")),
+        (placed, none) => format!(
+            "{all}: {} in {}, {none} in no room",
+            devices.len() - none,
+            text::count(placed, "room", "rooms")
+        ),
     }
 }
 
@@ -257,10 +276,25 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
     print(out, &text::pairs(&lines))
 }
 
+/// What `totem devices` says when it lists nothing: for a room, that the room is empty; for the
+/// whole home, how to add the first devices.
+fn no_devices_message(room: Option<&str>) -> String {
+    match room {
+        Some(room) => format!("No devices in {room}.\n"),
+        None => "No devices yet. Add an integration in the app under Settings > Integrations, then \
+                 run `totem integrations` to check it is working.\n"
+            .to_owned(),
+    }
+}
+
 pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Done {
     let mut devices = hub.devices().await?;
+    let mut room_name: Option<String> = None;
     if let Some(room) = &args.room {
         if find::normalize(room) == find::normalize(crate::rooms::NO_ROOM) {
+            if !devices.is_empty() && devices.iter().all(|d| d.room.is_some()) && !hub.json {
+                return print(out, "Every device is in a room.\n");
+            }
             devices.retain(|d| d.room.is_none());
         } else {
             let rooms = hub
@@ -269,7 +303,9 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
                 .await
                 .map_err(|e| hub.problem(&e))?
                 .rooms;
-            let chosen = crate::rooms::pick_room(&rooms, room)?.id.clone();
+            let chosen = crate::rooms::pick_room(&rooms, room)?;
+            room_name = Some(chosen.name.clone());
+            let chosen = chosen.id.clone();
             devices.retain(|d| d.room_id.as_deref() == Some(chosen.as_str()));
         }
     }
@@ -277,11 +313,7 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
         return json_out(out, &json!({ "devices": devices }));
     }
     if devices.is_empty() {
-        return print(
-            out,
-            "No devices yet. Add an integration in the app under Settings > Integrations, then \
-             run `totem integrations` to check it is working.\n",
-        );
+        return print(out, &no_devices_message(room_name.as_deref()));
     }
     let rows: Vec<Vec<String>> = devices
         .iter()
@@ -1694,7 +1726,7 @@ mod tests {
             lamp("/c", Some("Hall")),
             lamp("/d", None),
         ];
-        assert_eq!(devices_line(&mixed), "4 devices in 2 rooms, 1 in no room");
+        assert_eq!(devices_line(&mixed), "4 devices: 3 in 2 rooms, 1 in no room");
         assert_eq!(devices_line(&mixed[..3]), "3 devices in 2 rooms");
         assert_eq!(devices_line(&mixed[..1]), "1 device in 1 room");
         assert_eq!(devices_line(&[]), "No devices yet");
@@ -1711,6 +1743,26 @@ mod tests {
         assert!(said.contains("could be Lamp, Kitchen/Lamp"), "{said}");
         let found = pick_device(&devices, &["Kitchen/Lamp".to_string()], "on").expect("one");
         assert_eq!(found.path.as_str(), "/home/kitchen/lamp");
+    }
+
+    /// Two devices with one name, both in no room: the command lists them by path, says the
+    /// path is what to type, and how to tell them apart for good.
+    #[test]
+    fn two_devices_with_one_name_in_no_room_are_told_apart_by_path_with_how() {
+        let devices = vec![lamp("/helpers/hallway", None), lamp("/shelly/hallway/switch/0", None)];
+        let problem = pick_device(&devices, &["lamp".to_string()], "on").expect_err("ambiguous");
+        let said = format!("{problem:?}");
+        assert!(said.contains("/helpers/hallway, /shelly/hallway/switch/0"), "{said}");
+        assert!(said.contains("in no room"), "{said}");
+        assert!(said.contains("its path"), "{said}");
+        assert!(said.contains("totem devices rename") || said.contains("totem devices move"), "{said}");
+    }
+
+    /// An empty room says so; a hub with no devices at all says how to add some.
+    #[test]
+    fn an_empty_room_is_not_an_empty_home() {
+        assert_eq!(no_devices_message(Some("Loft")), "No devices in Loft.\n");
+        assert!(no_devices_message(None).starts_with("No devices yet."));
     }
 
     /// Two switches that live in the hub, each kept as an on/off switch and as a helper.

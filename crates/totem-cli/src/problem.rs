@@ -186,7 +186,10 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
         } => {
             // A refusal that already says whom to ask (the room routes do) is not told twice.
             let said = sentence(message, "This access token is not allowed to do that.");
-            let said = if said.contains("Ask ") {
+            let says_whom_to_ask = said
+                .split(|c: char| !c.is_alphabetic())
+                .any(|word| word.eq_ignore_ascii_case("ask"));
+            let said = if says_whom_to_ask {
                 said
             } else {
                 format!("{said} Ask the hub's owner for access.")
@@ -345,6 +348,8 @@ mod tests {
         // A refusal that already says whom to ask is not told twice.
         let rooms = "Your access does not allow changing rooms. Ask someone in the household with full access.";
         assert_eq!(from_client(&api(403, "not_allowed", rooms), url, None).message, rooms);
+        let integrations = "Only the hub's owner or an admin can add or change integrations. Sign in as one, or ask the hub owner.";
+        assert_eq!(from_client(&api(403, "not_allowed", integrations), url, None).message, integrations);
 
         let refused = from_client(&api(400, "invalid_json", "The request body is not valid JSON."), url, None);
         assert_eq!(refused.exit_code(), 1);
