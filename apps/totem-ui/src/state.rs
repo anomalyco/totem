@@ -2761,8 +2761,12 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .into_iter()
                 .next()
                 .unwrap_or_default();
+            // Sunset, unless the hub can't tell when it is: then a time of day, so a new routine
+            // doesn't open on a refusal.
+            let no_sun = totem_routines::Home::lists_every_device(state)
+                && !state.things.iter().any(|t| t.schemas_emitted.iter().any(|s| s == "sun@1"));
             let spec = RoutineSpec {
-                trigger_kind: TriggerKind::Sunset,
+                trigger_kind: if no_sun { TriggerKind::TimeOfDay } else { TriggerKind::Sunset },
                 sunset_offset_min: 0,
                 time_hour: 22,
                 time_minute: 0,

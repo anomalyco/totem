@@ -99,3 +99,18 @@ fn the_demo_home_is_made_up_so_it_never_refuses_for_a_missing_integration() {
     let proposal = s.routine_proposal.clone().expect("a proposal");
     assert_eq!(crate::routine_edit::hub_lacks(&s, &proposal), None);
 }
+
+#[test]
+fn a_new_routine_on_a_hub_without_the_sun_starts_at_a_time_of_day() {
+    let shared = shared();
+    let new_routine = |home: &str| {
+        let mut s = connected_to(things(&shared["homes"][home]));
+        let _ = update(&mut s, Msg::OpenNewRoutine);
+        let reason = crate::state::routine_save_spec(&s, &s.routine_builder.spec, "draft", true).err();
+        (s.routine_builder.spec.trigger_kind, reason)
+    };
+    let (kind, reason) = new_routine("no_sun");
+    assert_eq!(kind, crate::state::TriggerKind::TimeOfDay, "not a sunset the hub can't tell");
+    assert!(reason.as_deref().is_none_or(|r| !r.contains("Sunrise and sunset")), "{reason:?}");
+    assert_eq!(new_routine("with_sun").0, crate::state::TriggerKind::Sunset);
+}
