@@ -41,7 +41,7 @@ pub use grant::{
     StreamCapabilityToken,
 };
 pub use kernel::{
-    critical_protects, fit_first_hand_hop_budget, step, ApprovalBindingError, ApprovalInputs, CausalityInputs, CausalityRecord, DeliveryDecision,
+    critical_protects, fit_first_hand_hop_budget, step, ApprovalBindingError, ApprovalInputs, CausalityInputs, CausalityOutcome, CausalityRecord, DeliveryDecision, WithheldHops,
     EmitDecision, EmitInputs, FanoutInputs, GrantEvaluator, IdGen, KernelCausalityRing,
     KernelCorrelationRing, KernelEffect, KernelGrantState, KernelInput, KernelPathState,
     KernelRateLimiter, KernelSchemaState, KernelState, MonotonicClock, MountInputs, PathLookup,

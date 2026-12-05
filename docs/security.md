@@ -131,6 +131,11 @@ What keeps an assistant that was tricked by something it read away from what mat
 - Nothing an assistant asked for can allow an approval.
 - A change the hub knows follows from something from outside is refused for an assistant, and
   stays marked through every routine and scene it sets off.
+- An assistant's change sets off your routines as anyone's would. They run with the routine's
+  own access and reach as far as they would for you, but stay marked as following from the
+  assistant: a step that would change a lock, garage door, cover, valve or the alarm is refused,
+  not held for an approval, and Activity shows the refusal and why. Run the routine yourself to
+  make that change.
 
 ## Approvals
 

@@ -857,6 +857,10 @@ pub enum DenyReason {
     /// The principal's [`CriticalRule`] says it must ask, or may never act, so it may
     /// never answer an approval either.
     NotAnApprover,
+    /// A request on a `SafetyClass::Critical` schema follows from something an assistant did
+    /// (its provenance is LLM-derived) but is sent by someone else, such as a routine the
+    /// assistant's change set off: it is refused, and never waits for an approval.
+    FollowsFromAssistant,
 }
 
 impl fmt::Display for DenyReason {
@@ -880,6 +884,11 @@ impl fmt::Display for DenyReason {
                 write!(f, "this principal may never act on a Critical Thing")
             }
             Self::NotAnApprover => write!(f, "this principal may not answer approvals"),
+            Self::FollowsFromAssistant => write!(
+                f,
+                "this change follows from something an assistant did, and nothing an assistant \
+                 sets off may make a change that only a person may allow"
+            ),
         }
     }
 }
