@@ -174,11 +174,13 @@ async fn an_integration_that_panics_is_shown_not_working_logged_once_and_restart
                 match supervisor.start_root_adapter(Arc::clone(&app) as Arc<dyn Adapter>) {
                     Ok(handle) => StartAttempt {
                         result: app.wait_ready().await.map_err(|err| err.to_string()),
+                        names: Default::default(),
                         principals: vec![handle.principal],
                     },
                     Err(err) => StartAttempt {
                         principals: Vec::new(),
                         result: Err(err.to_string()),
+                        names: Default::default(),
                     },
                 }
             })
@@ -249,10 +251,12 @@ async fn an_adapter_of_its_own_that_panics_is_shown_not_working_logged_once_and_
                     Ok(handle) => StartAttempt {
                         principals: vec![handle.principal],
                         result: Ok(()),
+                        names: Default::default(),
                     },
                     Err(err) => StartAttempt {
                         principals: Vec::new(),
                         result: Err(err.to_string()),
+                        names: Default::default(),
                     },
                 }
             })

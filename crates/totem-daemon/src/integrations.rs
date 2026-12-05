@@ -147,7 +147,69 @@ pub fn running_health(
     reports: &[totem_adapter_sdk::HealthReport],
     parts: usize,
 ) -> (IntegrationState, Option<String>, Option<i64>) {
+    running_health_named(reports, parts, &|_| Vec::new())
+}
+
+/// Whether `sentence` (from [`plain_failure`]) says the device did not answer, rather than that
+/// it refused something or a setting is wrong.
+fn says_not_answering(sentence: &str) -> bool {
+    sentence.starts_with("Could not connect")
+        || sentence.starts_with("Could not reach the device")
+        || sentence.starts_with("The device could not be reached")
+        || sentence.starts_with("The device closed the connection")
+}
+
+/// The one sentence for the devices called `names` that do not answer: who, and what to check.
+fn not_answering_sentence(names: &[String]) -> String {
+    match names {
+        [one] => format!(
+            "{one} is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right"
+        ),
+        _ => {
+            let (last, rest) = names.split_last().map_or(("", &[][..]), |(last, rest)| (last.as_str(), rest));
+            format!(
+                "{} and {last} are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right",
+                rest.join(", ")
+            )
+        }
+    }
+}
+
+/// [`plain_failure`] for an integration that could not start, naming the devices in `names`
+/// when what went wrong is that they did not answer.
+pub fn named_failure(raw: &str, names: &totem_adapter_sdk::names::TypedNames) -> String {
+    let plain = plain_failure(raw);
+    let all: Vec<String> = names.iter().map(|(_, name)| name.to_string()).collect();
+    if says_not_answering(&plain) && !all.is_empty() {
+        return not_answering_sentence(&all);
+    }
+    plain
+}
+
+/// [`running_health`], naming each part's device by the name it was given (`name_of`) where its
+/// report says it does not answer, or what it answered as.
+fn running_health_named(
+    reports: &[totem_adapter_sdk::HealthReport],
+    parts: usize,
+    name_of: &dyn Fn(&totem_adapter_sdk::HealthReport) -> Vec<String>,
+) -> (IntegrationState, Option<String>, Option<i64>) {
     use totem_adapter_sdk::HealthStatus;
+    let named_down = |down: &[&totem_adapter_sdk::HealthReport]| -> Option<String> {
+        let mut names: Vec<String> = Vec::new();
+        for report in down {
+            let plain = plain_failure(report.reason.as_deref().unwrap_or_default());
+            let named = name_of(report);
+            if !says_not_answering(&plain) || named.is_empty() {
+                return None;
+            }
+            for name in named {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        (!names.is_empty()).then(|| not_answering_sentence(&names))
+    };
     let down: Vec<&totem_adapter_sdk::HealthReport> = reports
         .iter()
         .filter(|report| report.status == HealthStatus::Disconnected)
@@ -161,7 +223,11 @@ pub fn running_health(
     };
     if !down.is_empty() && down.len() >= parts {
         let retry_at = down.iter().filter_map(|report| report.retry_at_ms).min();
-        return (IntegrationState::Retrying, Some(reason(down[0])), retry_at);
+        let message = named_down(&down).unwrap_or_else(|| reason(down[0]));
+        return (IntegrationState::Retrying, Some(message), retry_at);
+    }
+    if let Some(named) = named_down(&down) {
+        return (IntegrationState::Running, Some(named), None);
     }
     if let Some(first) = down.first() {
         let message = if parts > 1 {
@@ -177,6 +243,12 @@ pub fn running_health(
         return (IntegrationState::Running, Some(message), None);
     }
     if let Some(report) = degraded {
+        // A device that answered as something else says so starting with "It": its name goes
+        // there.
+        let said = report.reason.as_deref().unwrap_or_default();
+        if let (Some(rest), [name]) = (said.strip_prefix("It "), name_of(report).as_slice()) {
+            return (IntegrationState::Running, Some(format!("{name} {rest}")), None);
+        }
         return (IntegrationState::Running, Some(reason(report)), None);
     }
     (IntegrationState::Running, None, None)
@@ -223,7 +295,41 @@ pub fn integration_health(
     parts: usize,
     waited: Duration,
 ) -> (IntegrationState, Option<String>, Option<i64>) {
+    integration_health_named(id, reports, parts, waited, &totem_adapter_sdk::names::TypedNames::default())
+}
+
+/// The names given to the devices a report of integration `id` is about: the device a part
+/// kept for it reaches (`wled-cafe-strip` is `cafe-strip`); or, for a part every device shares,
+/// its one device, or every device when it reaches none of them.
+fn part_names(
+    id: &str,
+    report: &totem_adapter_sdk::HealthReport,
+    names: &totem_adapter_sdk::names::TypedNames,
+) -> Vec<String> {
+    let own = format!("{}-", id.replace('_', "-"));
+    if let Some(name) = report.adapter.strip_prefix(&own).and_then(|slug| names.get(slug)) {
+        return vec![name.to_owned()];
+    }
+    if let Some(name) = names.only() {
+        return vec![name.to_owned()];
+    }
+    if report.status == totem_adapter_sdk::HealthStatus::Disconnected {
+        return names.iter().map(|(_, name)| name.to_owned()).collect();
+    }
+    Vec::new()
+}
+
+/// [`integration_health`], naming each device that does not answer by the name in `names`.
+pub fn integration_health_named(
+    id: &str,
+    reports: &[totem_adapter_sdk::HealthReport],
+    parts: usize,
+    waited: Duration,
+    names: &totem_adapter_sdk::names::TypedNames,
+) -> (IntegrationState, Option<String>, Option<i64>) {
     use totem_adapter_sdk::{HealthReport, HealthStatus};
+    let name_of = |report: &HealthReport| part_names(id, report, names);
+    let running_health = |reports: &[HealthReport], parts: usize| running_health_named(reports, parts, &name_of);
     let waiting = parts.saturating_sub(reports.len());
     let Some(within) = first_answer_within(id) else {
         return running_health(reports, parts);
@@ -232,8 +338,19 @@ pub fn integration_health(
         return running_health(reports, parts);
     }
     if waited >= within {
+        // The parts that never answered are the devices no report is about, named when that is
+        // known (one part per device).
+        let own = format!("{}-", id.replace('_', "-"));
+        let mut unheard: Vec<String> = names
+            .iter()
+            .map(|(slug, _)| format!("{own}{slug}"))
+            .filter(|adapter| !reports.iter().any(|report| &report.adapter == adapter))
+            .collect();
+        if unheard.len() != waiting {
+            unheard = vec![id.to_string(); waiting];
+        }
         let mut all = reports.to_vec();
-        all.extend((0..waiting).map(|_| HealthReport::disconnected(id, "timed out waiting for its first answer")));
+        all.extend(unheard.into_iter().map(|adapter| HealthReport::disconnected(adapter, "timed out waiting for its first answer")));
         return running_health(&all, parts);
     }
     let answered = reports
@@ -465,6 +582,7 @@ pub fn plain_failure(raw: &str) -> String {
         ("timed out", "Could not connect: the device did not answer in time"),
         ("timeout", "Could not connect: the device did not answer in time"),
         ("did not become ready", "Could not connect: the device did not answer in time"),
+        ("no device answered", "Could not connect: the device did not answer"),
         ("no route to host", "Could not connect: that address cannot be reached from this network"),
         ("network is unreachable", "Could not connect: that address cannot be reached from this network"),
         ("host is down", "Could not connect: that address cannot be reached from this network"),
@@ -835,6 +953,69 @@ mod tests {
             assert!(!INTEGRATION_IDS.contains(id), "{id} is a hub part, not an integration");
             assert_ne!(display_name(id), *id);
         }
+    }
+
+    #[test]
+    fn a_device_that_does_not_answer_is_named_as_typed_with_what_to_check() {
+        use totem_adapter_sdk::names::TypedNames;
+        use totem_adapter_sdk::HealthReport;
+        let names = TypedNames::new([
+            ("cafe-strip".to_string(), "Café Strip".to_string()),
+            ("hall-plug".to_string(), "Hall plug".to_string()),
+        ]);
+        let soon = Duration::from_secs(1);
+        let strip = HealthReport::disconnected("wled-cafe-strip", "I/O: Connection refused (os error 61)");
+        let plug = HealthReport::disconnected("wled-hall-plug", "operation timed out");
+        let up = HealthReport::running("wled-hall-plug");
+
+        let (state, message, _) = integration_health_named("wled", &[strip.clone(), up], 2, soon, &names);
+        assert_eq!(state, IntegrationState::Running);
+        assert_eq!(
+            message.as_deref(),
+            Some("Café Strip is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right")
+        );
+        let (state, message, _) = integration_health_named("wled", &[strip.clone(), plug], 2, soon, &names);
+        assert_eq!(state, IntegrationState::Retrying);
+        assert_eq!(
+            message.as_deref(),
+            Some("Café Strip and Hall plug are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right")
+        );
+        // A device that answered as something else is named in what it says.
+        let otherwise = HealthReport::degraded(
+            "wled-cafe-strip",
+            "It answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings",
+        );
+        let (_, message, _) = integration_health_named("wled", &[otherwise], 1, soon, &names);
+        assert_eq!(
+            message.as_deref(),
+            Some("Café Strip answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings")
+        );
+        // A part of an integration whose devices share one, with one device, is that device.
+        let one = TypedNames::new([("bedroom-tv".to_string(), "Bedroom TV".to_string())]);
+        let tv = HealthReport::disconnected("tv", "error sending request for url");
+        let (_, message, _) = integration_health_named("tv", &[tv], 1, soon, &one);
+        assert!(message.as_deref().is_some_and(|m| m.starts_with("Bedroom TV is not answering: check")), "{message:?}");
+        // A part every device shares that reaches none of them names them all.
+        let lights = HealthReport::disconnected("lifx", "no device answered");
+        let (_, message, _) = integration_health_named("lifx", &[lights], 1, soon, &names);
+        assert!(message.as_deref().is_some_and(|m| m.starts_with("Café Strip and Hall plug are not answering: check")), "{message:?}");
+        // A device that never answered within its time is named too.
+        let late = Duration::from_secs(60);
+        let (_, message, _) = integration_health_named("wled", &[], 2, late, &names);
+        assert_eq!(
+            message.as_deref(),
+            Some("Café Strip and Hall plug are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right")
+        );
+        // An integration that could not start because its devices did not answer names them.
+        assert_eq!(
+            named_failure("adapter 'wled' did not become ready within 10s", &one),
+            "Bedroom TV is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right"
+        );
+        assert_eq!(named_failure("401 Unauthorized", &one), "The device refused the saved sign-in");
+        // A wrong password is not a device that does not answer.
+        let refused = HealthReport::disconnected("wled-cafe-strip", "401 Unauthorized");
+        let (_, message, _) = integration_health_named("wled", &[refused], 1, soon, &names);
+        assert_eq!(message.as_deref(), Some("The device refused the saved sign-in"));
     }
 
     #[test]

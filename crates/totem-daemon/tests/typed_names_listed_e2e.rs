@@ -6,6 +6,9 @@
 //! Devices are given addresses in 10.255.255.0/24, where nothing answers, so each integration
 //! lists only what it lists before it reaches its device. A device the person entered exists
 //! from the moment it is entered, so every one of them is listed, answering or not.
+//!
+//! And since nothing answers, each integration's status names both devices as they were typed
+//! and says what to check, in one sentence.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -199,7 +202,10 @@ fn mounted_for(daemon: &RunningDaemon, id: &str, device_id: &str) -> Vec<String>
 
 /// Adds `spec` with two devices named as in [`TYPED`] on its own hub; returns each device
 /// listed for them with the name the list shows, and the name it should start with.
-async fn listed(spec: Spec, group: &'static FieldSpec) -> (Vec<(String, String, &'static str)>, Vec<&'static str>) {
+async fn listed(
+    spec: Spec,
+    group: &'static FieldSpec,
+) -> (Vec<(String, String, &'static str)>, Vec<&'static str>, Option<String>) {
     let dir = TempDir::new();
     let daemon = start(&dir.0).await;
     let id = spec.id;
@@ -258,8 +264,23 @@ async fn listed(spec: Spec, group: &'static FieldSpec) -> (Vec<(String, String, 
             Some((path, device["name"].as_str().unwrap_or_default().to_string(), typed))
         })
         .collect();
+    // Once its time to answer has passed, what the integration says of devices that do not
+    // answer, if anything.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    let said = loop {
+        let (_, body) = call(&daemon, reqwest::Method::GET, "/v1/integrations", None).await;
+        let status = body["integrations"]
+            .as_array()
+            .and_then(|list| list.iter().find(|item| item["id"] == json!(id)))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if status["state"] != json!("starting") || tokio::time::Instant::now() >= deadline {
+            break status["message"].as_str().map(str::to_string);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     daemon.shutdown().await.expect("clean shutdown");
-    (shown, unlisted)
+    (shown, unlisted, said)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -271,8 +292,20 @@ async fn every_list_integration_lists_its_devices_by_the_names_given() {
     let mut wrong = Vec::new();
     let mut checked = Vec::new();
     let mut unlisted = Vec::new();
+    let mut unnamed = Vec::new();
     for (id, walk) in walks {
-        let (shown, missing) = walk.await.unwrap_or_else(|err| panic!("{id}: {err}"));
+        let (shown, missing, said) = walk.await.unwrap_or_else(|err| panic!("{id}: {err}"));
+        // Nothing answers, so the integration names both devices as they were typed, and says
+        // what to check.
+        if let Some(said) = said {
+            let expected = format!(
+                "{} and {} are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right",
+                TYPED[0], TYPED[1]
+            );
+            if said != expected {
+                unnamed.push(format!("{id}: {said}"));
+            }
+        }
         // How the hub reaches a device (its connection status) does not count as listing it.
         if !missing.is_empty() {
             unlisted.push(format!("{id}: {missing:?}"));
@@ -288,6 +321,7 @@ async fn every_list_integration_lists_its_devices_by_the_names_given() {
     }
     assert!(wrong.is_empty(), "devices listed by a made-up name:\n{}", wrong.join("\n"));
     assert!(unlisted.is_empty(), "devices entered but not listed until they answer:\n{}", unlisted.join("\n"));
+    assert!(unnamed.is_empty(), "integrations that do not name the devices that do not answer:\n{}", unnamed.join("\n"));
     // Not vacuous: the integrations that list devices before they reach them were walked.
     for id in ["helpers", "shelly", "camera", "wled", "lifx"] {
         assert!(checked.contains(&id), "{id} listed nothing; walked {checked:?}");

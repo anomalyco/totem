@@ -77,6 +77,30 @@ impl TypedNames {
         }
     }
 
+    /// The name given to the device kept as `id`.
+    pub fn get(&self, id: &str) -> Option<&str> {
+        self.by_id.get(id).map(String::as_str)
+    }
+
+    /// Every device id with the name it was given, by id.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.by_id.iter().map(|(id, name)| (id.as_str(), name.as_str()))
+    }
+
+    /// How many devices have a name.
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// The one name given, when exactly one device has a name.
+    pub fn only(&self) -> Option<&str> {
+        let mut names = self.by_id.values();
+        match (names.next(), names.next()) {
+            (Some(name), None) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
     /// Whether no device has a name to publish.
     pub fn is_empty(&self) -> bool {
         self.by_id.is_empty()

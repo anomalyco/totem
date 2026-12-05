@@ -25,7 +25,7 @@ use totem_core::{
 };
 
 use crate::integrations::{
-    display_name, human_duration, integration_health, plain_failure, Backoff, IntegrationState,
+    display_name, human_duration, integration_health_named, named_failure, Backoff, IntegrationState,
     IntegrationStatus, BACKOFF_RESET_AFTER, INTEGRATION_STATUS_PREFIX, INTEGRATION_STATUS_SCHEMA,
 };
 use totem_adapter_sdk::HealthReport;
@@ -71,6 +71,8 @@ pub struct StartAttempt {
     pub principals: Vec<PrincipalId>,
     /// `Err` carries the raw error text; it is rephrased before anyone sees it.
     pub result: Result<(), String>,
+    /// The names its devices were given, so its status names a device that does not answer.
+    pub names: Arc<totem_adapter_sdk::names::TypedNames>,
 }
 
 /// Boxed future returned by a [`StartFn`].
@@ -207,6 +209,7 @@ pub async fn supervise_integration(
                 Err(_) => StartAttempt {
                     principals: collected(&started),
                     result: Err("did not become ready in time".to_string()),
+                    names: Arc::default(),
                 },
             },
             _ = shutdown.changed() => {
@@ -221,11 +224,12 @@ pub async fn supervise_integration(
                 // own connections decides what people see while its task runs.
                 let parts = attempt.principals.len();
                 let started = tokio::time::Instant::now();
-                let (state, message, retry_at) = integration_health(
+                let (state, message, retry_at) = integration_health_named(
                     id,
                     &reports_for(&health, &attempt.principals),
                     parts,
                     started.elapsed(),
+                    &attempt.names,
                 );
                 update_board(&board, id, state, message.clone(), retry_at);
                 // After a failure, it is working again only once it stays up as long as the
@@ -244,11 +248,12 @@ pub async fn supervise_integration(
                             if let Some(message) = first_failure(&supervisor, &attempt.principals) {
                                 break Some(message);
                             }
-                            let (state, message, retry_at) = integration_health(
+                            let (state, message, retry_at) = integration_health_named(
                                 id,
                                 &reports_for(&health, &attempt.principals),
                                 parts,
                                 started.elapsed(),
+                                &attempt.names,
                             );
                             let changed = set_board_if_changed(&board, id, state, message.clone(), retry_at);
                             if changed || (recovering && started.elapsed() >= BACKOFF_RESET_AFTER) {
@@ -277,7 +282,7 @@ pub async fn supervise_integration(
         let fault = totem_adapter_sdk::panic_detail(&raw_failure).map(str::to_string);
         let message = match fault {
             Some(_) => totem_adapter_sdk::PANIC_REASON.to_string(),
-            None => plain_failure(&raw_failure),
+            None => named_failure(&raw_failure, &attempt.names),
         };
         let delay = backoff.next_delay();
         let retry_at = now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(0));
@@ -627,6 +632,7 @@ impl Adapter for IntegrationStatusAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::integrations::plain_failure;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use totem_core::EventBus;
@@ -639,6 +645,7 @@ mod tests {
                 StartAttempt {
                     principals: Vec::new(),
                     result: Err("adapter 'hue' failed: I/O: Connection refused".to_string()),
+                    names: Arc::default(),
                 }
             })
         })
@@ -707,10 +714,12 @@ mod tests {
                         Ok(handle) => StartAttempt {
                             principals: vec![handle.principal],
                             result: Ok(()),
+                            names: Arc::default(),
                         },
                         Err(err) => StartAttempt {
                             principals: Vec::new(),
                             result: Err(err.to_string()),
+                            names: Arc::default(),
                         },
                     }
                 })
@@ -807,6 +816,7 @@ mod tests {
                     StartAttempt {
                         principals: vec![principal],
                         result,
+                        names: Arc::default(),
                     }
                 })
             })

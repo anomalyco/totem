@@ -1683,7 +1683,7 @@ impl DaemonRuntime {
                     let result = STARTED_PRINCIPALS
                         .scope(
                             Arc::clone(&collected),
-                            TYPED_NAMES.scope(names, start_integration(id, &context)),
+                            TYPED_NAMES.scope(Arc::clone(&names), start_integration(id, &context)),
                         )
                         .await;
                     let principals = collected
@@ -1693,6 +1693,7 @@ impl DaemonRuntime {
                     StartAttempt {
                         principals,
                         result: result.map_err(|err| err.to_string()),
+                        names,
                     }
                 })
             })

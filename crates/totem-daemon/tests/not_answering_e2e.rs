@@ -227,6 +227,20 @@ async fn a_device_that_does_not_answer_is_told_as_such_everywhere_for_each_way_t
         assert_eq!(device["available"], json!(false), "its controls are not offered: {device}");
         assert_eq!(device["state"], json!({}), "{device}");
     }
+    // Each integration's status names its device as it was typed, and says what to check.
+    let (_, body) = call(&daemon, reqwest::Method::GET, "/v1/integrations", None).await;
+    for (id, name) in [("wled", "Desk strip"), ("tuya", "Hall plug"), ("bambu", "Printer")] {
+        let status = body["integrations"]
+            .as_array()
+            .and_then(|list| list.iter().find(|item| item["id"] == json!(id)))
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(
+            status["message"],
+            json!(format!("{name} is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right")),
+            "{id}: {status}"
+        );
+    }
     let path_of = |name: &str| {
         listed.iter().find(|device| device["name"] == json!(name)).and_then(|device| device["path"].as_str()).unwrap().to_string()
     };

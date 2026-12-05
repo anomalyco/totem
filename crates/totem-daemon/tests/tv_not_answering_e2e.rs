@@ -1,6 +1,6 @@
 //! A Sony television that does not answer, added in the app with its pre-shared key, on a real
-//! hub: the integration's status says the television did not answer, never that its settings
-//! are wrong or that a debug log has the details.
+//! hub: the integration's status says the television did not answer, by the name it was given,
+//! and what to check, never that its settings are wrong or that a debug log has the details.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
@@ -89,6 +89,11 @@ async fn a_sony_tv_that_does_not_answer_is_told_as_not_answering_never_as_bad_se
         assert!(tokio::time::Instant::now() < deadline, "the television never read as not answering: {tv}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    assert!(!message.contains("settings") && !message.contains("debug log"), "{message}");
+    assert!(!message.contains("Check them") && !message.contains("debug log"), "{message}");
+    // It names the television as it was typed, and says what to check, in one sentence.
+    assert_eq!(
+        message,
+        "Bedroom TV is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right"
+    );
     daemon.shutdown().await.expect("clean shutdown");
 }
