@@ -44,6 +44,13 @@ pub trait Home {
     fn layout(&self) -> &HomeLayout {
         &NOTHING_SET
     }
+    /// Whether [`Home::things`] is the hub's whole device list, read from the hub, so what is
+    /// missing from it is missing from the hub. Only then is a routine that needs a missing
+    /// integration or device refused when it is saved (see [`wire::compile`]); a home made up
+    /// for a preview says `false`.
+    fn lists_every_device(&self) -> bool {
+        false
+    }
 }
 
 /// A home read from the hub: its devices, the ids of its saved scenes and what the person set.
@@ -68,6 +75,11 @@ impl Home for HomeSnapshot {
 
     fn knows_scenes(&self) -> bool {
         !self.scene_ids.is_empty()
+    }
+
+    /// A snapshot is read from the hub: its devices are all the hub has.
+    fn lists_every_device(&self) -> bool {
+        true
     }
 
     fn has_scene(&self, id: &str) -> bool {

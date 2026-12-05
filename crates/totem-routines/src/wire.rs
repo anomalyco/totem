@@ -48,6 +48,9 @@ enum Step {
 
 /// The complete routine the hub runs for `spec`, or the sentence that says what stops it.
 pub fn compile(home: &dyn Home, spec: &RoutineSpec, id: &str, enabled: bool) -> Result<Value, String> {
+    if let Some(missing) = missing_from_home(home, spec) {
+        return Err(missing);
+    }
     let mut conditions = Vec::with_capacity(spec.conditions.len());
     for condition in &spec.conditions {
         if let Some(reason) = condition.unsupported_reason() {
@@ -106,6 +109,79 @@ pub fn compile(home: &dyn Home, spec: &RoutineSpec, id: &str, enabled: bool) -> 
         "conditions": conditions,
         "emit_actions": emit
     }))
+}
+
+/// What the hub lacks to run `spec`, and what to add, as one sentence: a sunrise or sunset
+/// routine (or a "dark" or "daytime" condition) on a hub with no Sunrise and sunset
+/// integration never runs, and a condition on a device that is gone or can't report that
+/// state never holds.
+fn missing_from_home(home: &dyn Home, spec: &RoutineSpec) -> Option<String> {
+    if !home.lists_every_device() {
+        return None;
+    }
+    let has_sun = first_thing_emitting(home, SUN_STATE_SCHEMA, None).is_some();
+    if spec.trigger_kind.is_sun() && !has_sun {
+        let event = if spec.trigger_kind == TriggerKind::Sunset { "sunset" } else { "sunrise" };
+        return Some(format!(
+            "Add the Sunrise and sunset integration first: without it the hub doesn't know when {event} is."
+        ));
+    }
+    let checks_sun = spec
+        .conditions
+        .iter()
+        .any(|condition| matches!(condition, RoutineCondition::AfterSunset | RoutineCondition::Daytime));
+    if checks_sun && !has_sun {
+        return Some(
+            "Add the Sunrise and sunset integration first: without it the hub doesn't know when it's dark."
+                .to_owned(),
+        );
+    }
+    for condition in &spec.conditions {
+        let RoutineCondition::DeviceState { target, schema, field, .. } = condition else {
+            continue;
+        };
+        if !target.starts_with('/') {
+            continue;
+        }
+        let label = condition_label(home, target);
+        match home.things().iter().find(|thing| &thing.primary_path == target) {
+            None => {
+                return Some(format!(
+                    "{label} isn't on your hub any more. Add it again or choose another device for this condition."
+                ));
+            }
+            Some(thing) if !thing.schemas_emitted.iter().any(|s| s == schema) => {
+                return Some(format!(
+                    "{label} can't tell the hub {}. Choose a device that can.",
+                    reported_state(field)
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    None
+}
+
+/// A condition's device as the home names it.
+fn condition_label(home: &dyn Home, path: &str) -> String {
+    match home.things().iter().find(|thing| thing.primary_path == path) {
+        Some(thing) => crate::rooms::name_of(thing, home.layout()),
+        None => thing_label_for_path(path),
+    }
+}
+
+/// What a condition on `field` needs a device to report, in words.
+fn reported_state(field: &str) -> &'static str {
+    match field {
+        "on" => "whether it's on or off",
+        "locked" => "whether it's locked",
+        "open" => "whether it's open or closed",
+        "celsius" => "its temperature",
+        "level" => "its brightness",
+        "occupied" => "whether anyone is home",
+        "home" => "whether they are home",
+        _ => "that state",
+    }
 }
 
 /// What stops `spec` from being saved, as one sentence; `None` when it can be.
