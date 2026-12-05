@@ -179,3 +179,22 @@ fn no_scene_shows_the_hubs_internal_words() {
     found.dedup();
     assert!(found.is_empty(), "{found:#?}");
 }
+
+#[test]
+fn every_scene_row_can_be_opened_and_activated_by_name_from_the_accessibility_tree() {
+    // A scene row was a button holding its Activate button, and a button inside a button is
+    // left out of the accessibility tree; every Activate was the same "Activate".
+    let rt = render_scene("scenes-activate-confirm-dark");
+    let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let buttons: Vec<&str> = nodes.iter().filter(|n| n["k"] == "button").filter_map(|n| n["t"].as_str()).collect();
+    assert!(!rt.state.scenes.is_empty());
+    for scene in &rt.state.scenes {
+        assert!(buttons.contains(&format!("Open {}", scene.name).as_str()), "{}: {buttons:?}", scene.name);
+        assert!(
+            buttons.iter().any(|b| b.starts_with(|c: char| c == 'A' || c == 'P') && b.ends_with(&format!(" {}", scene.name))),
+            "no Activate for {}: {buttons:?}",
+            scene.name
+        );
+    }
+    assert!(!buttons.contains(&"Activate"), "{buttons:?}");
+}

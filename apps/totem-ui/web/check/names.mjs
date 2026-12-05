@@ -178,7 +178,7 @@ try {
   }
 
   // 4. Search finds names in every language, with or without accents.
-  for (const [query, expected] of [['客厅', ['客厅灯']], ['cafe', ['Café d’Été']], ['مصباح', [ARABIC_DEVICE]], ['🌙', ['Night light 🌙']], ["jo's", ["Jo's lamp"]], ['lamp', ['Lamp', 'Lamp', "Jo's lamp"]]]) {
+  for (const [query, expected] of [['客厅', ['客厅灯']], ['cafe', ['Café d’Été']], ['مصباح', [ARABIC_DEVICE]], ['🌙', ['Night light 🌙']], ["jo's", ["Jo's lamp"]], ['lamp', ['Lamp', 'Lamp', "Jo's lamp", FORTY]], ['ÉTÉ', ['Café d’Été']]]) {
     const found = rowNames(await search(query));
     expect(JSON.stringify([...found].sort()) === JSON.stringify([...expected].sort()), `searching ${query} shows ${JSON.stringify(found)}`);
   }

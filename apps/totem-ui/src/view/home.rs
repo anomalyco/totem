@@ -535,7 +535,7 @@ fn device_row(
             el().key(format!("device-more-{path}"))
                 .role("button")
                 .label(format!(
-                    "{} {}",
+                    "{} {} for {name}",
                     if open { "Hide" } else { "Show" },
                     if controls_devices::has_details(&view) {
                         format!("{} and room", controls_devices::disclosure_label(view.kind).to_lowercase())

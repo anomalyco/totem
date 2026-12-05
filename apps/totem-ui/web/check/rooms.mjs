@@ -62,7 +62,7 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
       const item = items[n];
       if (item.role !== 'p') continue;
       const next = items[n + 1];
-      const isRow = next && next.role === 'button' && /^(Show|Hide) room and name$/.test(next.name);
+      const isRow = next && next.role === 'button' && /^(Show|Hide) room and name for /.test(next.name);
       if (isRow) placement[item.name] = section;
       else if (sections.has(item.name)) section = item.name;
     }
@@ -106,7 +106,7 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
     await p.settle();
     const items = await p.mirror();
     const at = items.findIndex((i, n) => i.role === 'p' && i.name === name
-      && /^(Show|Hide) room and name$/.test(items[n + 1]?.name ?? ''));
+      && /^(Show|Hide) room and name for /.test(items[n + 1]?.name ?? ''));
     expect(at >= 0, `no row on Home for ${name}`);
     const toggle = items[at + 1];
     if (toggle.name.startsWith('Show')) await p.clickAt(toggle.x + toggle.w / 2, toggle.y + toggle.h / 2);

@@ -170,12 +170,10 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool)
         None => things,
     };
 
+    // The name and what it holds are the row's Open button, and Activate is a button of its
+    // own beside it: a button inside a button is left out of the accessibility tree.
     row()
         .key(format!("scene-row-{}", scene.id))
-        .role("button")
-        .label(format!("Open {}", scene.name))
-        .checked(open)
-        .focusable(true)
         .w_full()
         .min_h(64.0)
         .px(18.0)
@@ -189,13 +187,17 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool)
             Color::TRANSPARENT
         })
         .hover(k.c.hover)
-        .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| {
-            dispatch(s, Msg::InspectScene(inspect_id.clone()), tx);
-        })
         .child(
             col()
                 .key(format!("scene-row-text-{}", scene.id))
+                .role("button")
+                .label(format!("Open {}", scene.name))
+                .description(meta.clone())
+                .checked(open)
+                .focusable(true)
+                .on_press_tx(move |s: &mut State, tx| {
+                    dispatch(s, Msg::InspectScene(inspect_id.clone()), tx);
+                })
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
@@ -234,7 +236,13 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool)
                     tx,
                 );
             },
-        ))
+        )
+        // Every row has one: its name says which scene.
+        .label(if armed {
+            format!("Press again to activate {}", scene.name)
+        } else {
+            format!("Activate {}", scene.name)
+        }))
 }
 
 /// The open scene: every device and the setting it restores, a two-step Delete, the confirmed

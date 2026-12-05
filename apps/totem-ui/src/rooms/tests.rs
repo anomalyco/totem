@@ -857,3 +857,26 @@ fn a_refused_room_change_is_said_once() {
     let said = nodes.iter().filter(|n| n["t"] == NOT_ALLOWED).count();
     assert_eq!(said, 1, "{NOT_ALLOWED}");
 }
+
+#[test]
+fn each_rows_details_button_names_its_device() {
+    // Every row's disclosure was "Show room and name": a screen reader moving from control to
+    // control couldn't tell whose.
+    let mut s = loaded();
+    for thing in s.things.clone() {
+        s.values.insert((thing.primary_path, "switch@1".to_owned()), json!({"on": false}));
+    }
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let details: Vec<&str> = nodes
+        .iter()
+        .filter_map(|n| n["t"].as_str())
+        .filter(|t| t.starts_with("Show "))
+        .collect();
+    assert!(details.contains(&"Show room and name for Pendants"), "{details:?}");
+    let mut unique = details.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), details.len(), "{details:?}");
+}
