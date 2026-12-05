@@ -101,43 +101,13 @@ pub fn ups_status_schema() -> Schema {
 /// Descriptor for `battery@1` (retained, `SafetyClass::Standard`).
 #[cfg(feature = "host")]
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        battery(),
-        json!({
-            "type": "object",
-            "required": ["level", "low"],
-            "properties": {
-                "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "low": { "type": "boolean" },
-                "charging": { "type": "boolean" },
-                "runtime_secs": { "type": "integer", "minimum": 0 },
-                "replace": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Battery level in percent with its low-battery flag")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Descriptor for `power@1` (retained, `SafetyClass::Standard`).
 #[cfg(feature = "host")]
 pub fn power_schema() -> Schema {
-    Schema::new(
-        power(),
-        json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number", "minimum": 0.0 },
-                "voltage": { "type": "number", "minimum": 0.0 },
-                "load_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Instantaneous real power drawn by the UPS load, in watts")
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// Payload for `ups.status@1`.
@@ -301,12 +271,12 @@ mod tests {
 
     #[test]
     fn battery_and_power_keep_the_fields_other_adapters_require() {
+        // One battery@1 definition is shared by every integration; a UPS always sends both.
         let battery = battery_schema();
-        let required = battery.json_schema["required"]
-            .as_array()
-            .expect("required is an array");
-        let required: Vec<&str> = required.iter().filter_map(|value| value.as_str()).collect();
-        assert_eq!(required, vec!["level", "low"]);
+        assert_eq!(battery, totem_adapter_sdk::schemas::battery_schema());
+        for field in ["level", "low", "charging", "replace", "runtime_secs"] {
+            assert!(battery.json_schema["properties"].get(field).is_some(), "{field}");
+        }
 
         let power = power_schema();
         assert_eq!(power.json_schema["required"], json!(["watts"]));

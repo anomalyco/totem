@@ -6,9 +6,8 @@
 //! never be reachable through a Standard schema on a DoorLock endpoint.
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use totem_adapter_sdk::schemas;
-use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::totem_core::{Schema, SchemaName};
 use totem_adapter_sdk::TypedSchema;
 
 use crate::protocol::{LOCK_STATE_LOCKED, LOCK_STATE_NOT_FULLY_LOCKED, LOCK_STATE_UNLOCKED};
@@ -23,20 +22,7 @@ pub fn lock() -> SchemaName {
 /// The payload matches `totem-adapter-ha-bridge`'s `lock@1` so Flows can drive both
 /// Matter and Home Assistant locks with one schema.
 pub fn lock_schema() -> Schema {
-    Schema::new(
-        lock(),
-        json!({
-            "type": "object",
-            "required": ["locked"],
-            "properties": {
-                "locked": { "type": "boolean" },
-                "state": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Physical lock state and actuation (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::lock_schema()
 }
 
 /// Payload for `lock@1`.

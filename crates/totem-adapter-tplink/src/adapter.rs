@@ -401,17 +401,7 @@ fn validate_secret_handle(handle: &str) -> SdkResult<()> {
 /// confusing it with a whole-device relay.
 #[must_use]
 pub fn outlet_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse(OUTLET_SCHEMA_TAG).expect("static outlet@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["on"],
-            "properties": { "on": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized switchable outlet state and control")
+    totem_adapter_sdk::schemas::outlet_schema()
 }
 
 /// Descriptor for `color@1` (retained, [`SafetyClass::Standard`]).
@@ -438,21 +428,7 @@ pub fn color_schema() -> Schema {
 /// The payload is `{"watts": <number>}` plus `volts` and `amps` when the device reports them.
 #[must_use]
 pub fn power_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse(POWER_SCHEMA_TAG).expect("static power@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number", "minimum": 0.0 },
-                "volts": { "type": "number", "minimum": 0.0 },
-                "amps": { "type": "number", "minimum": 0.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Instantaneous active power in watts, with optional voltage and current")
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// Every schema this adapter emits and accepts.

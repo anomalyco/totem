@@ -116,38 +116,14 @@ pub fn pressure_schema() -> Schema {
 ///
 /// Rebuilt exactly as `totem-adapter-zigbee` builds it.
 pub fn illuminance_schema() -> Schema {
-    Schema::new(
-        illuminance(),
-        json!({
-            "type": "object",
-            "required": ["lux"],
-            "properties": {
-                "lux": { "type": "number", "minimum": 0.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Illuminance reading in lux")
+    totem_adapter_sdk::schemas::illuminance_schema()
 }
 
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`).
 ///
 /// Rebuilt exactly as `totem-adapter-zigbee` builds it.
 pub fn contact_schema() -> Schema {
-    Schema::new(
-        contact(),
-        json!({
-            "type": "object",
-            "required": ["open"],
-            "properties": {
-                "open": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Door or window contact state")
+    totem_adapter_sdk::schemas::contact_schema()
 }
 
 /// Descriptor for `motion@1` (retained, `SafetyClass::Standard`).
@@ -155,19 +131,7 @@ pub fn contact_schema() -> Schema {
 /// Rebuilt exactly as `totem-adapter-camera`, `totem-adapter-ha-bridge` and
 /// `totem-adapter-zigbee` build it.
 pub fn motion_schema() -> Schema {
-    Schema::new(
-        motion(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": {
-                "detected": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Motion, occupancy, or presence detection reading")
+    totem_adapter_sdk::schemas::motion_schema()
 }
 
 /// Descriptor for `co2@1` (retained, `SafetyClass::Standard`).
@@ -194,20 +158,7 @@ pub fn co2_schema() -> Schema {
 ///
 /// Rebuilt exactly as `totem-adapter-zigbee` builds it.
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        battery(),
-        json!({
-            "type": "object",
-            "required": ["level"],
-            "properties": {
-                "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "low": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Battery level in percent with its low-battery flag")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Descriptor for `button@1` (non-retained, `SafetyClass::Standard`).

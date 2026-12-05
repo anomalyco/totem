@@ -109,46 +109,7 @@ pub fn switch() -> SchemaName {
 /// Descriptor for `security_system@1` (retained, **`SafetyClass::Critical`**).
 #[cfg(feature = "host")]
 pub fn security_system_schema() -> Schema {
-    Schema::new(
-        security_system(),
-        json!({
-            "type": "object",
-            "required": ["state", "mode"],
-            "properties": {
-                "state": {
-                    "type": "string",
-                    "enum": ["disarmed", "armed_home", "armed_away", "armed_night", "triggered"]
-                },
-                "target_state": {
-                    "type": "string",
-                    "enum": ["disarmed", "armed_home", "armed_away", "armed_night"]
-                },
-                "mode": {
-                    "type": "string",
-                    "enum": [
-                        "disarmed", "armed_home", "armed_away", "armed_night",
-                        "armed_vacation", "arming", "pending", "triggered", "panic"
-                    ]
-                },
-                "alarm_type": {
-                    "type": "string",
-                    "enum": ["intrusion", "panic", "smoke", "leak", "co", "arming_failed"]
-                },
-                "open_sensors": { "type": "array", "items": { "type": "string" } },
-                "bypassed_sensors": { "type": "array", "items": { "type": "string" } },
-                "exit_deadline_secs": { "type": ["integer", "null"] },
-                "entry_deadline_secs": { "type": ["integer", "null"] },
-                "changed_by": { "type": ["integer", "null"], "minimum": 1, "maximum": 255 },
-                "last_changed_at_secs": { "type": ["integer", "null"] },
-                "sequence": { "type": "integer", "minimum": 0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description(
-        "Normalized security-system arm state and control, HomeKit Security System 7E compatible (SafetyClass::Critical)",
-    )
+    totem_adapter_sdk::schemas::security_system_schema()
 }
 
 /// Descriptor for `security_system.request@1` (non-retained, **`SafetyClass::Critical`**).
@@ -262,36 +223,13 @@ pub fn alarm_event_schema() -> Schema {
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn contact_schema() -> Schema {
-    Schema::new(
-        contact(),
-        json!({
-            "type": "object",
-            "required": ["contact", "open"],
-            "properties": {
-                "contact": { "type": "boolean" },
-                "open": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized dry-contact state (`contact` closed, `open` ajar)")
+    totem_adapter_sdk::schemas::contact_schema()
 }
 
 /// Descriptor for `motion@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn motion_schema() -> Schema {
-    Schema::new(
-        motion(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": { "detected": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized motion detection reading")
+    totem_adapter_sdk::schemas::motion_schema()
 }
 
 /// Descriptor for `occupancy@1` (retained, `SafetyClass::Standard`, read-only).
@@ -313,52 +251,19 @@ pub fn occupancy_schema() -> Schema {
 /// Descriptor for `smoke@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn smoke_schema() -> Schema {
-    Schema::new(
-        smoke(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": { "detected": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized smoke detection reading")
+    totem_adapter_sdk::schemas::smoke_schema()
 }
 
 /// Descriptor for `leak@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn leak_schema() -> Schema {
-    Schema::new(
-        leak(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": { "detected": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized water/gas leak detection reading")
+    totem_adapter_sdk::schemas::leak_schema()
 }
 
 /// Descriptor for `co@1` (retained, `SafetyClass::Standard`, read-only).
 #[cfg(feature = "host")]
 pub fn co_schema() -> Schema {
-    Schema::new(
-        co(),
-        json!({
-            "type": "object",
-            "properties": {
-                "detected": { "type": "boolean" },
-                "level": { "type": "number", "minimum": 0.0 },
-                "peak_level": { "type": "number", "minimum": 0.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized carbon-monoxide detection and concentration reading")
+    totem_adapter_sdk::schemas::co_schema()
 }
 
 /// Descriptor for `notify.send.request@1`, byte-identical to the Notify adapter's descriptor so

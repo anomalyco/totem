@@ -1305,42 +1305,20 @@ fn motion_descriptor_is_byte_identical_to_the_camera_adapters() {
 #[test]
 fn rebuilt_descriptors_match_the_canonical_copies_exactly() {
     assert_eq!(
-        contact_schema().json_schema,
-        serde_json::json!({
-            "type": "object",
-            "required": ["open"],
-            "properties": { "open": { "type": "boolean" } }
-        })
-    );
-    assert_eq!(contact_schema().description, "Door or window contact state");
-
-    assert_eq!(
-        battery_schema().json_schema,
-        serde_json::json!({
-            "type": "object",
-            "required": ["level"],
-            "properties": {
-                "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "low": { "type": "boolean" }
-            }
-        })
-    );
-    assert_eq!(
-        battery_schema().description,
-        "Battery level in percent with its low-battery flag"
+        contact_schema(),
+        totem_adapter_sdk::schemas::contact_schema(),
+        "contact@1 is the one shared definition"
     );
 
     assert_eq!(
-        illuminance_schema().json_schema,
-        serde_json::json!({
-            "type": "object",
-            "required": ["lux"],
-            "properties": { "lux": { "type": "number", "minimum": 0.0 } }
-        })
+        battery_schema(),
+        totem_adapter_sdk::schemas::battery_schema(),
+        "battery@1 is the one shared definition"
     );
     assert_eq!(
-        illuminance_schema().description,
-        "Illuminance reading in lux"
+        illuminance_schema(),
+        totem_adapter_sdk::schemas::illuminance_schema(),
+        "illuminance@1 is the one shared definition"
     );
 
     assert_eq!(

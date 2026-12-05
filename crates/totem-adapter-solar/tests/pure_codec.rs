@@ -184,7 +184,7 @@ fn the_envoy_dialect_maps_a_production_document_to_totem_channels() {
     assert_eq!(
         battery_fact(&effects, "battery"),
         Some(json!({
-            "level": 0.8,
+            "level": 80.0,
             "percent": 80.0,
             "watts": -120.0,
             "charging": false

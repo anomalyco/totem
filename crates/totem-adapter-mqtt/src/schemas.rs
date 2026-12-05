@@ -231,12 +231,7 @@ pub fn all_mqtt_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["unique_id", "component"] }),
         )
         .with_description("Emitted when an MQTT-discovered Thing is removed via empty config"),
-        Schema::new(
-            availability(),
-            json!({ "type": "object", "required": ["status"] }),
-        )
-        .with_retained(true)
-        .with_description("Retained online/offline availability state for a Thing"),
+        totem_adapter_sdk::schemas::availability_schema(),
         Schema::new(
             light_state(),
             json!({ "type": "object", "required": ["on"] }),

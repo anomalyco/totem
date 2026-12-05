@@ -447,7 +447,7 @@ async fn an_envoy_gateway_mounts_and_emits_every_channel() {
         )
         .await
         .expect("a battery fact");
-    assert_eq!(battery.payload["level"], json!(0.8));
+    assert_eq!(battery.payload["level"], json!(80.0));
     assert_eq!(battery.payload["percent"], json!(80.0));
     assert_eq!(battery.payload["charging"], json!(false));
 

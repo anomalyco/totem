@@ -382,20 +382,7 @@ fn validate_secret_handle(handle: &str) -> SdkResult<()> {
 /// Descriptor for `outlet@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn outlet_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse("outlet@1").expect("static outlet@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["on"],
-            "properties": {
-                "on": { "type": "boolean" },
-                "in_use": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Outlet relay state, control and load detection")
+    totem_adapter_sdk::schemas::outlet_schema()
 }
 
 /// Descriptor for `color@1` (retained, [`SafetyClass::Standard`]).
@@ -420,20 +407,7 @@ pub fn color_schema() -> Schema {
 /// Descriptor for `fan@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn fan_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse("fan@1").expect("static fan@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["on"],
-            "properties": {
-                "on": { "type": "boolean" },
-                "speed": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Fan active state and rotation speed in percent")
+    totem_adapter_sdk::schemas::fan_schema()
 }
 
 /// Descriptor for `blind@1` (retained, **[`SafetyClass::Critical`]**).
@@ -461,21 +435,7 @@ pub fn blind_schema() -> Schema {
 /// Descriptor for `power@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn power_schema() -> Schema {
-    Schema::new(
-        SchemaName::parse("power@1").expect("static power@1 schema name is valid"),
-        serde_json::json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number", "minimum": 0.0 },
-                "volts": { "type": "number", "minimum": 0.0 },
-                "amps": { "type": "number", "minimum": 0.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Instantaneous active power in watts, with optional voltage and current")
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// The descriptor one surface registers.

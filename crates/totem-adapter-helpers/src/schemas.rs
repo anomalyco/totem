@@ -102,14 +102,16 @@ pub fn derived_aggregate() -> SchemaName {
     SchemaName::parse("derived.aggregate@1").expect("static schema valid")
 }
 
-/// Canonical schema name for `energy.kwh@1` (retained monotonic energy counter source).
+/// Schema name for `energy.kwh@1`, a utility meter source; shared, see
+/// [`totem_adapter_sdk::schemas::energy_kwh_schema`].
 pub fn energy_kwh() -> SchemaName {
-    SchemaName::parse("energy.kwh@1").expect("static schema valid")
+    totem_adapter_sdk::schemas::energy_kwh()
 }
 
-/// Canonical schema name for `power.watts@1` (retained monotonic power totalizer source).
+/// Schema name for `power.watts@1`, a utility meter source; shared, see
+/// [`totem_adapter_sdk::schemas::power_watts_schema`].
 pub fn power_watts() -> SchemaName {
-    SchemaName::parse("power.watts@1").expect("static schema valid")
+    totem_adapter_sdk::schemas::power_watts()
 }
 
 // ---------------------------------------------------------------------------
@@ -427,40 +429,16 @@ pub fn derived_aggregate_schema() -> Schema {
     .with_description("Retained min/max/mean/sum aggregate over a set of numeric sensor Things")
 }
 
-/// Descriptor for `energy.kwh@1` (retained, `SafetyClass::Standard`).
+/// Descriptor for `energy.kwh@1`: the shared one every integration registers, so Helpers
+/// and a metering integration such as Shelly run side by side.
 pub fn energy_kwh_schema() -> Schema {
-    Schema::new(
-        energy_kwh(),
-        json!({
-            "type": "object",
-            "required": ["kwh"],
-            "properties": {
-                "kwh": { "type": "number", "minimum": 0.0 },
-                "timestamp": { "type": "string", "format": "date-time" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Monotonic energy counter reading in kilowatt-hours")
+    totem_adapter_sdk::schemas::energy_kwh_schema()
 }
 
-/// Descriptor for `power.watts@1` (retained, `SafetyClass::Standard`).
+/// Descriptor for `power.watts@1`: the shared one every integration registers, so Helpers
+/// and a metering integration such as Shelly run side by side.
 pub fn power_watts_schema() -> Schema {
-    Schema::new(
-        power_watts(),
-        json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number", "minimum": 0.0 },
-                "timestamp": { "type": "string", "format": "date-time" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Monotonic power totalizer reading in watts")
+    totem_adapter_sdk::schemas::power_watts_schema()
 }
 
 /// Returns every schema descriptor this adapter registers.

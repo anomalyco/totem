@@ -195,38 +195,13 @@ pub fn color_schema() -> Schema {
 /// Descriptor for `outlet@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn outlet_schema() -> Schema {
-    Schema::new(
-        outlet(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["on"],
-            "properties": {
-                "on": { "type": "boolean" },
-                "in_use": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Metered outlet state, control and load detection")
+    totem_adapter_sdk::schemas::outlet_schema()
 }
 
 /// Descriptor for `power@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn power_schema() -> Schema {
-    Schema::new(
-        power(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Instantaneous active power in watts")
+    totem_adapter_sdk::schemas::power_schema()
 }
 
 /// Descriptor for `energy@1` (retained, [`SafetyClass::Standard`]).
@@ -235,20 +210,7 @@ pub fn power_schema() -> Schema {
 /// report a lower total, which a consumer must read as a counter reset rather than an error.
 #[must_use]
 pub fn energy_schema() -> Schema {
-    Schema::new(
-        energy(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["kwh"],
-            "properties": {
-                "kwh": { "type": "number", "minimum": 0.0 },
-                "cumulative": { "type": "boolean", "default": true }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Accumulated energy in kilowatt-hours")
+    totem_adapter_sdk::schemas::energy_schema()
 }
 
 /// Descriptor for `lock@1` (retained, **`SafetyClass::Critical`**).
@@ -257,20 +219,7 @@ pub fn energy_schema() -> Schema {
 /// already registered it sees an idempotent registration rather than a conflict.
 #[must_use]
 pub fn lock_schema() -> Schema {
-    Schema::new(
-        lock(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["locked"],
-            "properties": {
-                "locked": { "type": "boolean" },
-                "state": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Physical lock state and actuation (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::lock_schema()
 }
 
 /// Descriptor for `blind@1` (retained, **`SafetyClass::Critical`**).
@@ -298,19 +247,7 @@ pub fn blind_schema() -> Schema {
 /// Descriptor for `contact@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn contact_schema() -> Schema {
-    Schema::new(
-        contact(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["open"],
-            "properties": {
-                "open": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Door or window contact state")
+    totem_adapter_sdk::schemas::contact_schema()
 }
 
 /// Descriptor for `motion@1` (retained, [`SafetyClass::Standard`]).
@@ -318,110 +255,37 @@ pub fn contact_schema() -> Schema {
 /// Rebuilt exactly as the camera and Home Assistant bridge adapters build it.
 #[must_use]
 pub fn motion_schema() -> Schema {
-    Schema::new(
-        motion(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": {
-                "detected": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Motion, occupancy, or presence detection reading")
+    totem_adapter_sdk::schemas::motion_schema()
 }
 
 /// Descriptor for `illuminance@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn illuminance_schema() -> Schema {
-    Schema::new(
-        illuminance(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["lux"],
-            "properties": {
-                "lux": { "type": "number", "minimum": 0.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Illuminance reading in lux")
+    totem_adapter_sdk::schemas::illuminance_schema()
 }
 
 /// Descriptor for `leak@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn leak_schema() -> Schema {
-    Schema::new(
-        leak(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": {
-                "detected": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Water leak detection reading")
+    totem_adapter_sdk::schemas::leak_schema()
 }
 
 /// Descriptor for `smoke@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn smoke_schema() -> Schema {
-    Schema::new(
-        smoke(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": {
-                "detected": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Smoke detection reading")
+    totem_adapter_sdk::schemas::smoke_schema()
 }
 
 /// Descriptor for `co@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn co_schema() -> Schema {
-    Schema::new(
-        co(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": {
-                "detected": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Carbon monoxide detection reading")
+    totem_adapter_sdk::schemas::co_schema()
 }
 
 /// Descriptor for `battery@1` (retained, [`SafetyClass::Standard`]).
 #[must_use]
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        battery(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["level"],
-            "properties": {
-                "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "low": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Battery level in percent with its low-battery flag")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Descriptor for `button@1` (non-retained, [`SafetyClass::Standard`]).
@@ -450,12 +314,7 @@ pub fn button_schema() -> Schema {
 /// Rebuilt exactly as the HTTP and camera adapters build it.
 #[must_use]
 pub fn availability_schema() -> Schema {
-    Schema::new(
-        availability(),
-        serde_json::json!({ "type": "object", "required": ["status"] }),
-    )
-    .with_retained(true)
-    .with_description("Adapter-owned source availability state (up, down, stale)")
+    totem_adapter_sdk::schemas::availability_schema()
 }
 
 /// The descriptor one capability's thing advertises.

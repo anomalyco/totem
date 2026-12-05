@@ -399,37 +399,14 @@ pub fn media_player() -> SchemaName {
 /// system is a physical security action: a path-glob Grant on a newly mounted Thing
 /// downgrades to `Ask`.
 pub fn security_system_schema() -> Schema {
-    Schema::new(
-        security_system(),
-        json!({
-            "type": "object",
-            "properties": {
-                "state": { "type": "string" },
-                "target_state": { "type": "string" },
-                "alarm_type": { "type": "string" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized security-system arm state and control (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::security_system_schema()
 }
 
 /// Descriptor for `smoke@1` (retained, `SafetyClass::Standard`, **read-only**).
 ///
 /// Projected from the HAP `Smoke Sensor` service (`87`) / `SmokeDetected` (`76`).
 pub fn smoke_schema() -> Schema {
-    Schema::new(
-        smoke(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": { "detected": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized smoke detection reading")
+    totem_adapter_sdk::schemas::smoke_schema()
 }
 
 /// Descriptor for `co@1` (retained, `SafetyClass::Standard`, **read-only**).
@@ -438,37 +415,14 @@ pub fn smoke_schema() -> Schema {
 /// `CarbonMonoxideDetected` (`69`), `CarbonMonoxideLevel` (`90`) and
 /// `CarbonMonoxidePeakLevel` (`91`).
 pub fn co_schema() -> Schema {
-    Schema::new(
-        co(),
-        json!({
-            "type": "object",
-            "properties": {
-                "detected": { "type": "boolean" },
-                "level": { "type": "number", "minimum": 0.0 },
-                "peak_level": { "type": "number", "minimum": 0.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized carbon-monoxide detection and concentration reading")
+    totem_adapter_sdk::schemas::co_schema()
 }
 
 /// Descriptor for `leak@1` (retained, `SafetyClass::Standard`, **read-only**).
 ///
 /// Projected from the HAP `Leak Sensor` service (`83`) / `LeakDetected` (`70`).
 pub fn leak_schema() -> Schema {
-    Schema::new(
-        leak(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": { "detected": { "type": "boolean" } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized water/gas leak detection reading")
+    totem_adapter_sdk::schemas::leak_schema()
 }
 
 /// Descriptor for `illuminance@1` (retained, `SafetyClass::Standard`, **read-only**).
@@ -476,17 +430,7 @@ pub fn leak_schema() -> Schema {
 /// Projected from the HAP `Light Sensor` service (`84`) /
 /// `CurrentAmbientLightLevel` (`6B`, lux).
 pub fn illuminance_schema() -> Schema {
-    Schema::new(
-        illuminance(),
-        json!({
-            "type": "object",
-            "required": ["lux"],
-            "properties": { "lux": { "type": "number", "minimum": 0.0 } }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized ambient illuminance reading in lux")
+    totem_adapter_sdk::schemas::illuminance_schema()
 }
 
 /// Descriptor for `co2@1` (retained, `SafetyClass::Standard`, **read-only**).
@@ -585,23 +529,7 @@ pub fn window_schema() -> Schema {
 /// Classified [`SafetyClass::Critical`] because opening a valve releases water (or
 /// gas) into a building: an unattended write is a physical actuation.
 pub fn valve_schema() -> Schema {
-    Schema::new(
-        valve(),
-        json!({
-            "type": "object",
-            "properties": {
-                "on": { "type": "boolean" },
-                "in_use": { "type": "boolean" },
-                "kind": { "type": "string" },
-                "program_mode": { "type": "string" },
-                "set_duration_secs": { "type": "integer", "minimum": 0 },
-                "remaining_duration_secs": { "type": "integer", "minimum": 0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized valve/sprinkler state and control (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::valve_schema()
 }
 
 /// Descriptor for `air_purifier@1` (retained, `SafetyClass::Standard`).
@@ -779,20 +707,7 @@ pub fn media_player_schema() -> Schema {
 
 /// Descriptor for `contact@1` (retained, `SafetyClass::Standard`).
 pub fn contact_schema() -> Schema {
-    Schema::new(
-        contact(),
-        json!({
-            "type": "object",
-            "required": ["contact", "open"],
-            "properties": {
-                "contact": { "type": "boolean" },
-                "open": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized dry-contact state (`contact` closed, `open` ajar)")
+    totem_adapter_sdk::schemas::contact_schema()
 }
 
 /// Descriptor for `lock@1` (retained, **`SafetyClass::Critical`**).
@@ -800,20 +715,7 @@ pub fn contact_schema() -> Schema {
 /// Classified [`SafetyClass::Critical`] because unlock commands are physical
 /// security actions: path-glob Grants on newly mounted Things downgrade to `Ask`.
 pub fn lock_schema() -> Schema {
-    Schema::new(
-        lock(),
-        json!({
-            "type": "object",
-            "required": ["locked", "state"],
-            "properties": {
-                "locked": { "type": "boolean" },
-                "state": { "type": "integer", "minimum": 0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Critical)
-    .with_description("Normalized lock mechanism state and control (SafetyClass::Critical)")
+    totem_adapter_sdk::schemas::lock_schema()
 }
 
 /// Descriptor for `motion@1` (retained, `SafetyClass::Standard`).
@@ -822,19 +724,7 @@ pub fn lock_schema() -> Schema {
 /// `motion@1` and `occupancy@1` are deliberately distinct: a motion detector reports
 /// movement, an occupancy sensor reports presence.
 pub fn motion_schema() -> Schema {
-    Schema::new(
-        motion(),
-        json!({
-            "type": "object",
-            "required": ["detected"],
-            "properties": {
-                "detected": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized motion detection reading")
+    totem_adapter_sdk::schemas::motion_schema()
 }
 
 /// Descriptor for `color@1` (retained, `SafetyClass::Standard`).
@@ -862,19 +752,7 @@ pub fn color_schema() -> Schema {
 /// Projected from the HAP `Fan` service (`B7`): `Active` (`B0`) -> `on`,
 /// `RotationSpeed` (`29`, percentage 0..=100) -> `speed`.
 pub fn fan_schema() -> Schema {
-    Schema::new(
-        fan(),
-        json!({
-            "type": "object",
-            "properties": {
-                "on": { "type": "boolean" },
-                "speed": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized fan on/off and rotation speed state and control")
+    totem_adapter_sdk::schemas::fan_schema()
 }
 
 /// Descriptor for `outlet@1` (retained, `SafetyClass::Standard`).
@@ -882,19 +760,7 @@ pub fn fan_schema() -> Schema {
 /// Projected from the HAP `Outlet` service (`47`): `On` (`25`) -> `on`,
 /// `OutletInUse` (`26`) -> `in_use`. Only `on` is writable; `in_use` is read-only.
 pub fn outlet_schema() -> Schema {
-    Schema::new(
-        outlet(),
-        json!({
-            "type": "object",
-            "properties": {
-                "on": { "type": "boolean" },
-                "in_use": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized outlet power state and load detection")
+    totem_adapter_sdk::schemas::outlet_schema()
 }
 
 /// Descriptor for `battery@1` (retained, `SafetyClass::Standard`, **read-only**).
@@ -904,20 +770,7 @@ pub fn outlet_schema() -> Schema {
 /// characteristic of `BatteryService` is writable, so this schema is emitted but never
 /// accepted as a Request.
 pub fn battery_schema() -> Schema {
-    Schema::new(
-        battery(),
-        json!({
-            "type": "object",
-            "properties": {
-                "level": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "charging": { "type": "boolean" },
-                "low": { "type": "boolean" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Normalized battery level, charging and low-battery state")
+    totem_adapter_sdk::schemas::battery_schema()
 }
 
 /// Descriptor for `blind@1` (retained, `SafetyClass::Standard`).

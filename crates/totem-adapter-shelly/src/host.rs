@@ -46,8 +46,7 @@ use totem_adapter_sdk::{
 use totem_adapter_vault::{is_valid_secret_name, EgressBroker, VaultStore};
 
 use crate::codec::{
-    channel_key, ShellyChannel, ShellyCodec, ShellyFamily, ENERGY_SCHEMA_TAG, MAX_CHANNEL_INDEX,
-    POWER_SCHEMA_TAG,
+    channel_key, ShellyChannel, ShellyCodec, ShellyFamily, MAX_CHANNEL_INDEX,
 };
 
 /// Local-network egress CIDR a Shelly device typically lives on.
@@ -71,28 +70,18 @@ const DEVICE_AUTH_HEADER: &str = "Authorization";
 /// Literal prefix of an opaque vault handle.
 const SECRET_SCHEME: &str = "secret://";
 
-/// Schema descriptor for `power.watts@1` (retained, [`SafetyClass::Standard`]).
+/// Schema descriptor for `power.watts@1`: the shared one from
+/// [`totem_adapter_sdk::schemas::power_watts_schema`].
 ///
 /// The payload is `{"watts": <number>}`: instantaneous active power as reported by the
 /// device's `apower` field.
 #[must_use]
 pub fn power_watts_schema() -> Schema {
-    Schema::new(
-        power_watts_name(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["watts"],
-            "properties": {
-                "watts": { "type": "number" }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Instantaneous active power in watts")
+    schemas::power_watts_schema()
 }
 
-/// Schema descriptor for `energy.kwh@1` (retained, [`SafetyClass::Standard`]).
+/// Schema descriptor for `energy.kwh@1`: the shared one from
+/// [`totem_adapter_sdk::schemas::energy_kwh_schema`].
 ///
 /// The payload is `{"kwh": <number>}`: a cumulative energy counter converted from the device's
 /// watt-hour total. It is resettable, not monotonic: `Switch.ResetCounters`,
@@ -100,19 +89,7 @@ pub fn power_watts_schema() -> Schema {
 /// read a decrease as a counter reset rather than as an error.
 #[must_use]
 pub fn energy_kwh_schema() -> Schema {
-    Schema::new(
-        energy_kwh_name(),
-        serde_json::json!({
-            "type": "object",
-            "required": ["kwh"],
-            "properties": {
-                "kwh": { "type": "number", "minimum": 0.0 }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("Accumulated active energy in kilowatt-hours")
+    schemas::energy_kwh_schema()
 }
 
 /// Every schema a family emits.
@@ -120,8 +97,8 @@ pub fn energy_kwh_schema() -> Schema {
 /// The family state schema comes first (`switch@1` for [`ShellyFamily::Switch`] and
 /// [`ShellyFamily::Light`], `cover@1` for [`ShellyFamily::Cover`]), then `brightness@1` for a
 /// dimmer, then the three meter schemas every family may project. Canonical descriptors come
-/// from [`totem_adapter_sdk::schemas`]; only the two meter schemas Totem does not ship
-/// canonically are declared here.
+/// from [`totem_adapter_sdk::schemas`], the two meter schemas included, so every integration
+/// that reports the same reading registers the same definition.
 #[must_use]
 pub fn shelly_schemas(family: ShellyFamily) -> Vec<Schema> {
     let mut out = Vec::with_capacity(5);
@@ -531,16 +508,6 @@ pub fn build_shelly_adapter(
 ) -> Result<PollInterpreter<ShellyCodec>, RuntimeError> {
     let broker = Arc::new(EgressBroker::new(Arc::new(VaultStore::in_memory())));
     build_shelly_adapter_with_broker(config, broker)
-}
-
-/// Parsed schema name for `power.watts@1`.
-fn power_watts_name() -> SchemaName {
-    SchemaName::parse(POWER_SCHEMA_TAG).expect("static power.watts@1 schema name is valid")
-}
-
-/// Parsed schema name for `energy.kwh@1`.
-fn energy_kwh_name() -> SchemaName {
-    SchemaName::parse(ENERGY_SCHEMA_TAG).expect("static energy.kwh@1 schema name is valid")
 }
 
 /// Requires an opaque, well-formed vault handle rather than raw credential material.
