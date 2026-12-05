@@ -144,6 +144,10 @@ pub enum BackupError {
     /// AEAD authentication failed: wrong passphrase or a tampered archive.
     #[error("backup authentication failed (wrong passphrase or tampered archive)")]
     AuthenticationFailed,
+    /// A file is already where the new backup was to be written, and replacing it was not asked
+    /// for. Nothing was written.
+    #[error("'{}' already exists", .0.display())]
+    OutputExists(PathBuf),
 }
 
 /// Argon2id cost parameters recorded in the archive header.
@@ -554,11 +558,41 @@ struct BackupBundle {
 }
 
 /// Creates an encrypted backup archive at `output_path`.
+///
+/// A file already at `output_path` is never written over: the call fails with
+/// [`BackupError::OutputExists`] and nothing is written. Use
+/// [`create_encrypted_backup_replacing`] to replace it.
 pub fn create_encrypted_backup(
     req: &BackupCreateRequest,
     passphrase: &[u8],
     output_path: &Path,
 ) -> Result<BackupManifest, BackupError> {
+    create_backup_at(req, passphrase, output_path, false)
+}
+
+/// Creates an encrypted backup archive at `output_path`, replacing a backup already there.
+///
+/// The new archive is written completely to a temporary file beside it first; the old one is
+/// only replaced (in one rename) once that has succeeded, so a failure leaves it as it was.
+pub fn create_encrypted_backup_replacing(
+    req: &BackupCreateRequest,
+    passphrase: &[u8],
+    output_path: &Path,
+) -> Result<BackupManifest, BackupError> {
+    create_backup_at(req, passphrase, output_path, true)
+}
+
+fn create_backup_at(
+    req: &BackupCreateRequest,
+    passphrase: &[u8],
+    output_path: &Path,
+    replace: bool,
+) -> Result<BackupManifest, BackupError> {
+    // Checked first so nothing is read or derived for a backup that would be refused; checked
+    // again, without a gap, when the finished archive is put in place.
+    if !replace && std::fs::symlink_metadata(output_path).is_ok() {
+        return Err(BackupError::OutputExists(output_path.to_path_buf()));
+    }
     check_passphrase(passphrase)?;
     req.kdf_params.validate()?;
 
@@ -732,7 +766,11 @@ pub fn create_encrypted_backup(
     archive.extend_from_slice(&header_json);
     archive.extend_from_slice(&ciphertext);
 
-    write_atomic_private(output_path, &archive)?;
+    if replace {
+        write_atomic_private(output_path, &archive)?;
+    } else {
+        write_new_private(output_path, &archive)?;
+    }
     Ok(manifest)
 }
 
@@ -1456,11 +1494,43 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
     Ok(())
 }
 
-fn write_temp_and_rename(
-    temp_path: &Path,
-    final_path: &Path,
-    bytes: &[u8],
-) -> Result<(), BackupError> {
+/// Writes `bytes` to `path` with owner-only permissions, only when nothing is there yet.
+///
+/// The bytes go to a temporary file first and are then linked into place, which fails rather
+/// than replace a file that appeared meanwhile.
+fn write_new_private(path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
+    ensure_safe_target(path)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| BackupError::InvalidArchive("target path has no file name".to_string()))?
+        .to_string_lossy()
+        .into_owned();
+    let temp_path = parent.join(format!(".{file_name}.tmp.{}", unique_suffix()));
+    let result = write_temp(&temp_path, bytes).and_then(|()| {
+        std::fs::hard_link(&temp_path, path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                BackupError::OutputExists(path.to_path_buf())
+            } else {
+                io_error(path, e)
+            }
+        })
+    });
+    let _ = std::fs::remove_file(&temp_path);
+    result?;
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+fn write_temp(temp_path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1468,13 +1538,19 @@ fn write_temp_and_rename(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-
     let mut file = options
         .open(temp_path)
         .map_err(|e| io_error(temp_path, e))?;
     file.write_all(bytes).map_err(|e| io_error(temp_path, e))?;
-    file.sync_all().map_err(|e| io_error(temp_path, e))?;
-    drop(file);
+    file.sync_all().map_err(|e| io_error(temp_path, e))
+}
+
+fn write_temp_and_rename(
+    temp_path: &Path,
+    final_path: &Path,
+    bytes: &[u8],
+) -> Result<(), BackupError> {
+    write_temp(temp_path, bytes)?;
     std::fs::rename(temp_path, final_path).map_err(|e| io_error(final_path, e))
 }
 
