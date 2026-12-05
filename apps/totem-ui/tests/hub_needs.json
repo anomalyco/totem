@@ -1,0 +1,58 @@
+{
+  "about": "Sentences a person might give the app's routine editor or 'totem routines add', each with the one sentence both refuse it with, or null when both save it. Read by the app's tests (src/hub_needs_tests.rs) and the command line's (crates/totem-cli/tests/hub_needs_agree.rs), so the two can't drift.",
+  "homes": {
+    "with_sun": [
+      { "path": "/astronomy/sun", "emits": ["sun@1", "sun.transition@1"], "accepts": [] },
+      { "path": "/helpers/porch-light", "emits": ["helper.boolean@1", "switch@1"], "accepts": ["helper.boolean@1", "switch@1"] },
+      { "path": "/helpers/guest-mode", "emits": ["helper.boolean@1", "switch@1"], "accepts": ["helper.boolean@1", "switch@1"] },
+      { "path": "/helpers/fan", "emits": ["helper.boolean@1", "switch@1"], "accepts": ["helper.boolean@1", "switch@1"] }
+    ],
+    "no_sun": [
+      { "path": "/helpers/porch-light", "emits": ["helper.boolean@1", "switch@1"], "accepts": ["helper.boolean@1", "switch@1"] },
+      { "path": "/helpers/guest-mode", "emits": ["helper.boolean@1", "switch@1"], "accepts": ["helper.boolean@1", "switch@1"] },
+      { "path": "/helpers/fan", "emits": ["helper.boolean@1", "switch@1"], "accepts": ["helper.boolean@1", "switch@1"] }
+    ]
+  },
+  "sentences": [
+    {
+      "home": "no_sun",
+      "sentence": "At sunset, turn on the porch light",
+      "refused": "Add the Sunrise and sunset integration first: without it the hub doesn't know when sunset is."
+    },
+    {
+      "home": "no_sun",
+      "sentence": "At sunrise, turn off the porch light",
+      "refused": "Add the Sunrise and sunset integration first: without it the hub doesn't know when sunrise is."
+    },
+    {
+      "home": "no_sun",
+      "sentence": "30 minutes before sunset, turn on the porch light",
+      "refused": "Add the Sunrise and sunset integration first: without it the hub doesn't know when sunset is."
+    },
+    {
+      "home": "no_sun",
+      "sentence": "At 7am, only if it is dark, turn on the porch light",
+      "refused": "Add the Sunrise and sunset integration first: without it the hub doesn't know when it's dark."
+    },
+    {
+      "home": "no_sun",
+      "sentence": "At 7am, only if it is daytime, turn on the porch light",
+      "refused": "Add the Sunrise and sunset integration first: without it the hub doesn't know when it's dark."
+    },
+    {
+      "home": "no_sun",
+      "sentence": "At 7am, only if the guest mode is on, turn on the fan",
+      "refused": null
+    },
+    {
+      "home": "with_sun",
+      "sentence": "At sunset, turn on the porch light",
+      "refused": null
+    },
+    {
+      "home": "with_sun",
+      "sentence": "At 7am, only if it is dark, turn on the porch light",
+      "refused": null
+    }
+  ]
+}

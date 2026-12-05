@@ -29,6 +29,10 @@ pub struct FormField {
     pub choice: Option<String>,
     /// The hub already keeps a value for this secret; leaving it empty keeps that value.
     pub secret_saved: bool,
+    /// A saved secret: the person chose Replace, so the input for a new one shows.
+    pub replacing: bool,
+    /// A saved secret: the person chose Forget, so the hub is asked to drop it on save.
+    pub clear_saved: bool,
     /// Group fields: one form per item.
     pub items: Vec<Form>,
     /// Select fields: `true` while the hub is asked again for what it sees (serial ports).
@@ -45,6 +49,8 @@ impl FormField {
             on: false,
             choice: None,
             secret_saved: false,
+            replacing: false,
+            clear_saved: false,
             items: Vec::new(),
             options_loading: false,
             error: None,
@@ -87,6 +93,23 @@ impl FormField {
             }
         }
         field
+    }
+
+    /// How a secret field shows: nothing saved (an input), saved (with Replace and Forget),
+    /// being replaced, or to be forgotten on save.
+    pub fn secret(&self) -> SecretView {
+        match (self.secret_saved, self.clear_saved, self.replacing) {
+            (false, _, _) => SecretView::Empty,
+            (true, true, _) => SecretView::Forgotten,
+            (true, false, true) => SecretView::Replacing,
+            (true, false, false) => SecretView::Saved,
+        }
+    }
+
+    /// A saved secret the integration can do without: the hub asks again for a required one,
+    /// so that one is replaced, never just forgotten.
+    pub fn can_forget(&self) -> bool {
+        self.spec.kind == FieldKind::Secret && self.secret_saved && !self.spec.required
     }
 
     /// The selected option, if any.
@@ -145,6 +168,8 @@ impl FormField {
                     Ok(Some(Value::Array(out)))
                 }
             }
+            // To be forgotten: nothing is sent for it, and the hub is asked to drop it.
+            FieldKind::Secret if self.clear_saved && self.secret_saved => Ok(None),
             _ if text.is_empty() => {
                 if self.spec.required && !(self.spec.kind == FieldKind::Secret && self.secret_saved) {
                     Err(Some(REQUIRED))
@@ -206,6 +231,19 @@ pub fn readable_name(kept: &str) -> String {
         .next()
         .map(|c| c.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
+}
+
+/// How a secret field shows on the change form (see [`FormField::secret`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretView {
+    /// Nothing saved: an input.
+    Empty,
+    /// Saved: shown as saved, with Replace and Forget.
+    Saved,
+    /// Saved, and a new one is being typed.
+    Replacing,
+    /// Saved, and the hub is asked to forget it when the change is saved.
+    Forgotten,
 }
 
 /// What the hub kept for one item of a group, read from its settings.
@@ -297,7 +335,71 @@ impl Form {
         let kept: Vec<String> = if same_item { saved.secrets.clone() } else { Vec::new() };
         for field in self.fields.iter_mut().filter(|f| f.spec.kind == FieldKind::Secret) {
             field.secret_saved = kept.contains(&field.spec.key);
+            if !field.secret_saved {
+                field.clear_saved = false;
+                field.replacing = false;
+            }
         }
+    }
+
+    /// Replace on a saved secret: the input for a new one shows. `false` when nothing is saved.
+    pub fn replace_secret(&mut self, key: &str) -> bool {
+        match self.field_mut(key) {
+            Some(field) if field.spec.kind == FieldKind::Secret && field.secret_saved => {
+                field.replacing = true;
+                field.clear_saved = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Forget on a saved secret the integration can do without. `false` otherwise.
+    pub fn forget_secret(&mut self, key: &str) -> bool {
+        match self.field_mut(key) {
+            Some(field) if field.can_forget() => {
+                field.clear_saved = true;
+                field.replacing = false;
+                field.text.clear();
+                field.error = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keeps a saved secret after Replace or Forget: what was typed goes, the saved one stays.
+    pub fn keep_secret(&mut self, key: &str) {
+        if let Some(field) = self.field_mut(key).filter(|f| f.spec.kind == FieldKind::Secret) {
+            field.clear_saved = false;
+            field.replacing = false;
+            field.text.clear();
+            field.error = None;
+        }
+    }
+
+    /// The saved secrets to forget, by the keys the hub's settings list them under: `password`,
+    /// or `devices.porch-light.password` inside a group (the item's place for a group without
+    /// names).
+    pub fn clear_secrets(&self) -> Vec<String> {
+        let forgotten = |field: &FormField| field.spec.kind == FieldKind::Secret && field.secret_saved && field.clear_saved;
+        let mut keys = Vec::new();
+        for field in &self.fields {
+            if forgotten(field) {
+                keys.push(field.spec.key.clone());
+            }
+            for (i, item) in field.items.iter().enumerate() {
+                let Some(saved) = &item.saved else { continue };
+                let label = saved.name.clone().unwrap_or_else(|| i.to_string());
+                keys.extend(
+                    item.fields
+                        .iter()
+                        .filter(|sub| forgotten(sub))
+                        .map(|sub| format!("{}.{label}.{}", field.spec.key, sub.spec.key)),
+                );
+            }
+        }
+        keys
     }
 
     /// After an edit: every group item checks again whether it still has the hub's name.

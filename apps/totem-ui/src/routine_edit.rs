@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rune::TextEdit;
 use serde_json::{Value, json};
+use totem_routines::Home;
 
 use crate::nl_parser::{ParsedFix, ParsedQuestion};
 use crate::routine_model::{TriggerSubject, step_wait};
@@ -483,6 +484,37 @@ pub fn apply_blocker(proposal: &RoutineProposal, draft: &RoutineSpec) -> Option<
         Some("That's already what this routine does, so there's nothing to apply.")
     } else {
         None
+    }
+}
+
+/// What the hub lacks to run the proposed routine (an integration, or a device that reports a
+/// condition), as the one sentence Save and `totem routines add` refuse it with. `None` when the
+/// hub has all it needs, or the home doesn't list every device (the demo home).
+pub fn hub_lacks(state: &State, proposal: &RoutineProposal) -> Option<String> {
+    if !state.lists_every_device() || !proposal.understood || !proposal.questions.is_empty() {
+        return None;
+    }
+    let reason = crate::routine_wire::save_blocker(state, &proposal.candidate)?;
+    // A reason a made-up home gives too (an action still to choose) is not about the hub.
+    let made_up = MadeUp(state);
+    crate::routine_wire::save_blocker(&made_up, &proposal.candidate).is_none().then_some(reason)
+}
+
+/// The same home, without the promise that its devices are all the hub has.
+struct MadeUp<'a>(&'a State);
+
+impl Home for MadeUp<'_> {
+    fn things(&self) -> &[crate::protocol::ThingRecord] {
+        self.0.things()
+    }
+    fn knows_scenes(&self) -> bool {
+        self.0.knows_scenes()
+    }
+    fn has_scene(&self, id: &str) -> bool {
+        self.0.has_scene(id)
+    }
+    fn layout(&self) -> &totem_routines::rooms::HomeLayout {
+        self.0.layout()
     }
 }
 

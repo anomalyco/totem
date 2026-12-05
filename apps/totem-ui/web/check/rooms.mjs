@@ -148,33 +148,33 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
   await p.click('Add');
   await p.waitText('Helpers is added', 20000);
   await p.click('Done');
-  await hubSays('the two switches', async () => (await device('Guest Mode')) && (await device('Porch Light')));
+  await hubSays('the two switches', async () => (await device('Guest mode')) && (await device('Porch light')));
   {
-    const guest = await device('Guest Mode');
-    expect(guest.room === null && guest.room_id === null && guest.room_source === null && guest.own_name === 'Guest Mode',
+    const guest = await device('Guest mode');
+    expect(guest.room === null && guest.room_id === null && guest.room_source === null && guest.own_name === 'Guest mode',
       `a new switch should be in no room with its own name: ${JSON.stringify(guest)}`);
   }
   await p.click('Home', { role: 'tab' });
-  await p.waitText('Porch Light', 20000);
+  await p.waitText('Porch light', 20000);
   {
     const { app } = await allAgree('Helpers added');
-    expect(app.placement['Guest Mode'] === 'No room' && app.placement['Porch Light'] === 'No room',
+    expect(app.placement['Guest mode'] === 'No room' && app.placement['Porch light'] === 'No room',
       `the switches should be under No room: ${JSON.stringify(app.placement)}`);
     expect(app.notice, 'Home should say none of the devices are in a room yet');
   }
   await snap('helpers-in-no-room');
 
-  // 2. From Guest Mode's row: a new room, and the device moved into it, in one step.
-  await openRow('Guest Mode');
+  // 2. From Guest mode's row: a new room, and the device moved into it, in one step.
+  await openRow('Guest mode');
   await p.click('Move to room, now in No room');
   await p.click('New room');
   await typeFocused('New room name', 'Study');
   await snap('new-room-from-row');
   await p.click('Add and move');
   await p.waitText('Move to room, now in Study', 20000);
-  await hubSays('Guest Mode in Study', async () => (await device('Guest Mode')).room_id === 'study');
+  await hubSays('Guest mode in Study', async () => (await device('Guest mode')).room_id === 'study');
   {
-    const guest = await device('Guest Mode');
+    const guest = await device('Guest mode');
     expect(guest.room === 'Study' && guest.room_source === 'assigned', `the hub says ${JSON.stringify(guest)}`);
   }
   await snap('created-and-moved');
@@ -183,7 +183,7 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
   {
     const { app } = await allAgree('Study made from a row');
     expect(JSON.stringify(app.rail) === JSON.stringify(['Study', 'No room']), `the rail lists ${JSON.stringify(app.rail)}`);
-    expect(app.placement['Guest Mode'] === 'Study' && app.placement['Porch Light'] === 'No room', JSON.stringify(app.placement));
+    expect(app.placement['Guest mode'] === 'Study' && app.placement['Porch light'] === 'No room', JSON.stringify(app.placement));
     expect(!app.notice, 'the "none in a room" line should go once a device is in a room');
   }
   await p.click('Study');
@@ -205,23 +205,23 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
   await snap('renamed-in-settings');
   {
     const { app } = await allAgree('Study renamed to Library');
-    expect(app.placement['Guest Mode'] === 'Library', JSON.stringify(app.placement));
+    expect(app.placement['Guest mode'] === 'Library', JSON.stringify(app.placement));
   }
   const renamedCli = cli(['rooms']);
   expect(renamedCli.code === 0 && renamedCli.out.includes('Library'), `totem rooms says ${renamedCli.out}`);
 
-  // 5. Rename Guest Mode to Visitors from its row.
-  await openRow('Guest Mode');
-  await p.click('Rename Guest Mode');
-  await typeFocused('New name for Guest Mode', 'Visitors');
+  // 5. Rename Guest mode to Visitors from its row.
+  await openRow('Guest mode');
+  await p.click('Rename Guest mode');
+  await typeFocused('New name for Guest mode', 'Visitors');
   await p.click('Save');
-  await hubSays('the device renamed', async () => (await device('Guest Mode')).name === 'Visitors');
+  await hubSays('the device renamed', async () => (await device('Guest mode')).name === 'Visitors');
   await p.find('Room and name for Visitors', { role: 'group', timeoutMs: 20000 });
   await snap('device-renamed');
-  await allAgree('Guest Mode renamed to Visitors');
+  await allAgree('Guest mode renamed to Visitors');
   {
     const said = cliJson(['devices']).devices.find((d) => d.name === 'Visitors');
-    expect(said && said.own_name === 'Guest Mode', `totem says ${JSON.stringify(said)}`);
+    expect(said && said.own_name === 'Guest mode', `totem says ${JSON.stringify(said)}`);
   }
 
   // 6. Reload: the room, the move and the name are the hub's, so all of it is still there.
@@ -239,13 +239,13 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
 
   // 7. Its own name back.
   await openRow('Visitors');
-  await p.click('Restore its own name, Guest Mode');
-  await hubSays('the own name restored', async () => (await device('Guest Mode')).name === 'Guest Mode');
-  await p.find('Room and name for Guest Mode', { role: 'group', timeoutMs: 20000 });
+  await p.click('Restore its own name, Guest mode');
+  await hubSays('the own name restored', async () => (await device('Guest mode')).name === 'Guest mode');
+  await p.find('Room and name for Guest mode', { role: 'group', timeoutMs: 20000 });
   await snap('device-name-restored');
   await allAgree('own name restored');
 
-  // 8. Remove Library: Guest Mode goes back to No room, explicitly, and stays there.
+  // 8. Remove Library: Guest mode goes back to No room, explicitly, and stays there.
   await p.click('Settings', { role: 'tab' });
   await p.click('Rooms', { role: 'tab' });
   await p.click('Remove Library');
@@ -254,11 +254,11 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
   await p.clickLast('Remove');
   await hubSays('the room removed', async () => ((await hub('/v1/rooms')).json.rooms ?? []).length === 0);
   {
-    const guest = await device('Guest Mode');
+    const guest = await device('Guest mode');
     expect(guest.room === null && guest.room_id === null && guest.room_source === 'assigned',
       `a device whose room was removed is explicitly in no room: ${JSON.stringify(guest)}`);
     const { app } = await allAgree('Library removed');
-    expect(app.placement['Guest Mode'] === 'No room' && JSON.stringify(app.rail) === JSON.stringify(['No room']),
+    expect(app.placement['Guest mode'] === 'No room' && JSON.stringify(app.rail) === JSON.stringify(['No room']),
       JSON.stringify(app));
   }
   await snap('removed');
@@ -267,31 +267,31 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
   const office = cli(['rooms', 'add', 'Office'], familyToken);
   expect(office.code === 0, `family could not add a room: ${office.err || office.out}`);
   await signIn(familyToken);
-  await openRow('Guest Mode');
+  await openRow('Guest mode');
   await p.click('Move to room, now in No room');
   await p.click('Office', { role: 'radio' });
-  await hubSays('Guest Mode in Office, moved by family', async () => (await device('Guest Mode', familyToken)).room_id === 'office');
+  await hubSays('Guest mode in Office, moved by family', async () => (await device('Guest mode', familyToken)).room_id === 'office');
   await p.waitText('Move to room, now in Office', 20000);
   await snap('family-moved');
   const familyMove = cli(['devices', 'move', 'porch', 'light', '--to', 'Office'], familyToken);
-  expect(familyMove.code === 0 && familyMove.out === 'Moved Porch Light to Office.', `family from totem: ${familyMove.code} ${familyMove.out} ${familyMove.err}`);
+  expect(familyMove.code === 0 && familyMove.out === 'Moved Porch light to Office.', `family from totem: ${familyMove.code} ${familyMove.out} ${familyMove.err}`);
   await allAgree('family moved both');
 
   // 10. A guest token sees rooms and is refused, with one plain sentence each.
   await signIn(guestToken);
-  await openRow('Guest Mode');
+  await openRow('Guest mode');
   await p.click('Move to room, now in Office');
   await p.click('No room', { role: 'radio' });
   await p.waitText(NOT_ALLOWED_APP, 20000);
-  await p.waitText('Guest Mode stayed in Office.', 5000);
-  expect((await device('Guest Mode')).room_id === 'office', 'the guest moved the device');
+  await p.waitText('Guest mode stayed in Office.', 5000);
+  expect((await device('Guest mode')).room_id === 'office', 'the guest moved the device');
   expect(!(await p.text()).includes("didn't change"), 'signing in as a guest raises a "didn\'t change" banner');
   await snap('guest-refused');
   const guestMove = cli(['devices', 'move', 'guest', 'mode', '--no-room'], guestToken);
   expect(guestMove.code === 4 && guestMove.err === NOT_ALLOWED_HUB,
     `guest from totem: exit ${guestMove.code}, said ${JSON.stringify(guestMove.err || guestMove.out)}`);
   const guestList = cli(['devices'], guestToken);
-  expect(guestList.code === 0 && /Office\s+Guest Mode/.test(guestList.out), `a guest lists: ${guestList.out}`);
+  expect(guestList.code === 0 && /Office\s+Guest mode/.test(guestList.out), `a guest lists: ${guestList.out}`);
   console.log(`    guest from totem: exit 4, "${guestMove.err}"`);
 
   // Back to the hub's own token for the steps after this one.

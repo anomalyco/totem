@@ -509,7 +509,7 @@ const INSTEON_FIELDS: &[FieldSpec] = &[{
     let mut field = select(
         "serial_port",
         "Modem",
-        "The serial port the Insteon modem is plugged into. Plug it in first, then reopen this form if it is not listed.",
+        "The serial port the Insteon modem is plugged into. Plug it in first, then select Look again if it is not listed.",
         &[],
     );
     field.serial_ports = true;

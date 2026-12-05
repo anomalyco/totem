@@ -134,6 +134,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let shell = row()
         .key("totem-shell")
         .role("main")
+        // A wide window shows rooms in the rail: a sheet opened while it was narrow is closed,
+        // so it doesn't come back by itself when the window narrows again.
+        .on_layout_tx(|s: &mut State, _, tx| {
+            if s.room_picker_open {
+                dispatch(s, Msg::CloseRoomPicker, tx);
+            }
+        })
         .w_full()
         .h_full()
         .pt(safe_top)
