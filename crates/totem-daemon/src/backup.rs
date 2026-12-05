@@ -250,7 +250,7 @@ impl HubBackupSources {
 pub const LEFT_OUT_OF_BACKUPS: &[(&str, &str)] = &[
     (
         "hub.lock",
-        "it only marks that a hub is running; a restored hub makes its own",
+        "it only marks that a hub is running and where it answers; a restored hub makes its own",
     ),
     (
         "recorder.db",

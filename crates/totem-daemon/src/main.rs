@@ -433,6 +433,13 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
         other => CliError::Runtime(other.to_string()),
     })?;
 
+    // Say where this hub answers, so `totem` can find it even if totem.toml is later broken.
+    if let Err(err) = locate::record_running_address(
+        &config.daemon.data_dir,
+        &banner::open_url(daemon.http_addr()),
+    ) {
+        tracing::warn!(error = %err, "could not record the hub's address in its lock file");
+    }
     let new_vault_key = uses_vault_key && !vault_key_existed && vault_key.exists();
     match daemon.token_source() {
         TokenSource::File {
