@@ -461,6 +461,8 @@ pub(super) fn slot_control(
             // Armed, arming, pending or triggered: the one thing to do is disarm (two steps).
             // Disarmed: the arm modes sit in the strip beneath the row.
             let keypad_open = s.devices.keypad.as_ref().is_some_and(|kp| kp.path == path);
+            // While its confirm is open, the answer is in the confirm, not another press here.
+            let confirming = s.devices.confirm.as_ref().is_some_and(|c| c.path == path);
             match a.state {
                 Some(state)
                     if state.is_armed_or_active()
@@ -473,7 +475,7 @@ pub(super) fn slot_control(
                         format!("alarm-disarm-{path}"),
                         "Disarm",
                         true,
-                        busy,
+                        busy || confirming,
                         send(path, DeviceAction::AlarmDisarm),
                     ))
                 }
@@ -497,7 +499,15 @@ pub(super) fn slot_control(
                             busy,
                             send(path, if paused { DeviceAction::PrinterResume } else { DeviceAction::PrinterPause }),
                         ))
-                        .child(button(k, dark, format!("printer-cancel-{path}"), "Cancel", false, busy, send(path, DeviceAction::PrinterCancel))),
+                        .child(button(
+                            k,
+                            dark,
+                            format!("printer-cancel-{path}"),
+                            "Cancel",
+                            false,
+                            busy || s.devices.confirm.as_ref().is_some_and(|c| c.path == path),
+                            send(path, DeviceAction::PrinterCancel),
+                        )),
                 );
             }
             Some(el().key(format!("slot-empty-{path}")).a11y_hidden())

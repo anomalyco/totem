@@ -2319,6 +2319,34 @@ mod tests {
     }
 
     #[test]
+    fn disarm_cant_be_pressed_again_while_its_confirm_is_open() {
+        use crate::devices::command::{ArmMode, DeviceAction};
+        use crate::devices::ui::DeviceMsg;
+        const ALARM: &str = "/home/hallway/alarm";
+        let mut s = State::default();
+        let _ = update(&mut s, Msg::Device(DeviceMsg::Run { path: ALARM.to_owned(), action: DeviceAction::AlarmArm(ArmMode::Away) }));
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let key = format!("alarm-disarm-{ALARM}");
+        // The accessibility tree, which says whether a button can be pressed.
+        let disabled = |rt: &Runtime<State>| {
+            let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+            let button = nodes
+                .iter()
+                .find(|n| n["k"] == "button" && n["t"] == "Disarm")
+                .expect("the Disarm button");
+            button.get("dis") == Some(&serde_json::Value::Bool(true))
+        };
+        assert!(!disabled(&rt), "Disarm can be pressed");
+        let (x, y) = rt.find(&key).expect("Disarm shows while armed");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.devices.confirm.is_some(), "the first press opens the confirm");
+        assert!(disabled(&rt), "Disarm waits for the confirm's answer");
+    }
+
+    #[test]
     fn the_room_sheet_closes_when_the_window_widens_and_stays_closed_when_it_narrows() {
         let s = State::default();
         let mut rt = Runtime::new(s, view::view, (390.0, 800.0), Env::new(true, 2.0));
