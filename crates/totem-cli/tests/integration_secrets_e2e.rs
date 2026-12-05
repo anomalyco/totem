@@ -159,7 +159,7 @@ async fn a_saved_secret_follows_its_type_and_can_be_replaced_or_cleared_from_the
     ok(&hub.totem(&["integrations", "change", "frigate", "--set", "devices.1.backend=frigate"]).await);
     let secrets = hub.secrets().await;
     assert_eq!(secrets["devices.drive-camera.token"]["saved"], false, "{secrets}");
-    assert_eq!(secrets["devices.drive-camera.password"]["saved"], false, "{secrets}");
+    assert!(secrets.get("devices.drive-camera.password").is_none(), "a Frigate server takes no password: {secrets}");
     assert!(!hub.saved_file().contains("secret_handle"), "{}", hub.saved_file());
 
     // It takes a token of its own, and the token can be cleared again by number or by name.
