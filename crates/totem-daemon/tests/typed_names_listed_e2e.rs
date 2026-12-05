@@ -190,6 +190,8 @@ fn mounted_for(daemon: &RunningDaemon, id: &str, device_id: &str) -> Vec<String>
             ours && (segment(record.primary_path.as_str()) || owner.ends_with(device_id))
         })
         .map(|record| record.primary_path.to_string())
+        // How the integration reaches the device is not the device.
+        .filter(|path| !path.ends_with(&format!("/{}", totem_adapter_sdk::health::HEALTH_THING_LEAF)))
         .collect()
 }
 
@@ -259,11 +261,12 @@ async fn listed(spec: Spec, group: &'static FieldSpec) -> (Vec<(String, String, 
 }
 
 /// List integrations that still mount a device only from what its first answer says (a TP-Link
-/// device's model and outlets, a recorder's cameras, a meter's readings), so a device entered
-/// for one of them is not listed until it answers. Each is a known gap to close, and leaves this
-/// list when it is: the test fails for any integration not named here.
+/// device's model and outlets, a Tuya device's data points, a recorder's cameras, a meter's
+/// readings), so a device entered for one of them is not listed until it answers. Each is a
+/// known gap to close, and leaves this list when it is: the test fails for any integration not
+/// named here. How the hub reaches a device (its connection status) does not count as listing it.
 const NOT_LISTED_UNTIL_IT_ANSWERS: &[&str] =
-    &["tplink", "frigate", "solar", "meross", "bambu"];
+    &["tplink", "tuya", "sonoff", "hvac", "frigate", "solar", "meross", "bambu"];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_list_integration_lists_its_devices_by_the_names_given() {
