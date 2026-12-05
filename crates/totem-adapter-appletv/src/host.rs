@@ -919,7 +919,6 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
     let mut inputs: Vec<AppleTvInput> = Vec::new();
     let mut ok = true;
     let mut failed: Option<String> = None;
-    let mut reason: Option<String> = None;
 
     let ids: Vec<String> = shell.devices.keys().cloned().collect();
     for id in &ids {
@@ -942,15 +941,23 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
         // Taken before the poll asks anything: a command sent after this makes its answer stale.
         let stamp = shell.lock_fence().read_started();
         let mut answers: Vec<AppleTvInput> = Vec::new();
+        let mut answered = true;
         for call in &calls {
             match perform(shell, id, call).await {
                 Ok(mut produced) => answers.append(&mut produced),
                 Err(err) => {
-                    reason.get_or_insert_with(|| err.to_string());
+                    // Each Apple TV answers or not on its own, so the status can say which.
+                    if answered {
+                        runtime.device_not_connected(id, &err);
+                    }
+                    answered = false;
                     ok = false;
                     failed = Some(id.clone());
                 }
             }
+        }
+        if answered {
+            runtime.device_connected(id);
         }
         // A stale answer is dropped whole; the next poll reports the device again.
         if shell.lock_fence().is_current(id, stamp) {
@@ -963,16 +970,6 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
     } else {
         AppleTvInput::PollFailed { device: failed }
     });
-
-    if ok {
-        runtime.connected();
-    } else {
-        runtime.not_connected(
-            reason
-                .as_deref()
-                .unwrap_or("the device did not answer as expected"),
-        );
-    }
 
     fold_and_publish(shell, runtime, inputs).await.is_ok() && ok
 }
