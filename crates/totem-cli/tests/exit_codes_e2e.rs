@@ -147,3 +147,26 @@ async fn not_found_is_5_and_a_wrong_address_is_not_a_version_problem() {
     assert!(!said.contains("version"), "{said}");
     drop(daemon);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_of_the_hub_has_settings_to_read_never_not_found() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let scratch = Scratch::new();
+    let daemon: RunningDaemon = DaemonRuntime::start(config(&scratch.0)).await.expect("hub starts");
+    let mut stream = tokio::net::TcpStream::connect(daemon.http_addr()).await.unwrap();
+    let request = format!(
+        "GET /v1/integrations/discovery/settings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {ROOT_TOKEN}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let answer = text(&answer);
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{answer}");
+    let shown: Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {answer}"));
+    assert_eq!(shown["id"], "discovery", "{shown}");
+    assert_eq!(shown["source"], "config_file", "{shown}");
+    assert_eq!(shown["values"], serde_json::json!({}), "{shown}");
+    drop(daemon);
+}

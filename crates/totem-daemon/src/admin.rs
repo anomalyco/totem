@@ -667,14 +667,22 @@ fn spec_or_404(id: &str) -> AdminResult<(Spec, &'static str)> {
     Ok((spec, id))
 }
 
-/// The form of `id` for its settings. A part of the hub that runs on its own (device
-/// discovery) is listed with the integrations but has no settings: it is said so, never
-/// called unknown.
+/// A part of the hub that runs on its own (device discovery): listed with the integrations,
+/// set only in totem.toml, with no form of its own.
+fn hub_part(id: &str) -> Option<&'static str> {
+    if catalog::spec(id).is_some() {
+        return None;
+    }
+    static_id(id)
+}
+
+/// The form of `id` for a change. A part of the hub has no settings to change: it is said
+/// so, never called unknown.
 fn settings_spec(id: &str) -> AdminResult<(Spec, &'static str)> {
     if catalog::spec(id).is_none() {
         if let Some(part) = static_id(id) {
             return Err(err(
-                StatusCode::NOT_FOUND,
+                StatusCode::CONFLICT,
                 "no_settings",
                 format!("{} is part of the hub and has no settings to change.", display_name(part)),
             ));
@@ -1210,7 +1218,7 @@ impl Inner {
     }
 
     async fn change(&self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
-        let (spec, id) = spec_or_404(id)?;
+        let (spec, id) = settings_spec(id)?;
         let mut books = self.books.lock().await;
         if managed::has_section(&books.base, id) {
             return Err(managed_by_config_file());
@@ -1868,9 +1876,25 @@ impl IntegrationAdmin for HubIntegrationAdmin {
     }
 
     async fn settings(&self, id: &str) -> AdminResult<IntegrationSettings> {
-        let (spec, id) = settings_spec(id)?;
-        let books = self.inner.books.lock().await;
         let config = self.inner.runtime.config();
+        // A part of the hub has no form: its settings are what totem.toml says, none here.
+        if let Some(part) = hub_part(id) {
+            let running = self
+                .inner
+                .runtime
+                .first_status(part, Duration::ZERO)
+                .await
+                .is_some_and(|status| status.state != IntegrationState::Stopped);
+            return Ok(IntegrationSettings {
+                id: part.to_owned(),
+                source: SettingsSource::ConfigFile,
+                enabled: running,
+                values: FieldValues::new(),
+                secrets: BTreeMap::new(),
+            });
+        }
+        let (spec, id) = spec_or_404(id)?;
+        let books = self.inner.books.lock().await;
         let source = if managed::has_section(&books.base, id) {
             SettingsSource::ConfigFile
         } else if books.managed.contains_key(id) {
