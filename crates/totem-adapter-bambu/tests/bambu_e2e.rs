@@ -357,3 +357,25 @@ async fn a_pause_while_idle_is_a_correlated_error_and_publishes_nothing() {
         "a refused command must not publish"
     );
 }
+
+#[tokio::test]
+async fn a_command_before_the_printer_has_answered_is_refused_as_not_answering() {
+    let mut rig = Rig::start().await;
+    rig.consume_pushall().await;
+
+    let response = rig
+        .harness
+        .request(
+            "/bambu/01s00c123456789/chamber-light",
+            schema("switch@1"),
+            json!({ "on": true }),
+        )
+        .await
+        .expect("correlated response");
+    assert_eq!(response.payload["ok"], json!(false), "{}", response.payload);
+    assert_eq!(response.payload["code"], json!("not_connected"), "{}", response.payload);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rig.outbound.recv()).await.is_err(),
+        "nothing is sent to a printer that has not answered"
+    );
+}

@@ -437,6 +437,9 @@ pub struct BambuShared {
     transport: Arc<dyn BambuTransport>,
     publish_timeout: Duration,
     shell: Mutex<ShellState>,
+    /// Whether the printer has answered since the connection last failed: a command sent while
+    /// it has not would only wait in the connection's queue.
+    answering: std::sync::atomic::AtomicBool,
 }
 
 impl BambuShared {
@@ -506,6 +509,7 @@ impl BambuAdapter {
             transport,
             publish_timeout: config.publish_timeout,
             shell: Mutex::new(ShellState::default()),
+            answering: std::sync::atomic::AtomicBool::new(false),
         };
 
         let principal = PrincipalId::new(format!("/adapters/{}", config.name.trim()))?;
@@ -688,10 +692,12 @@ async fn pump(rt: AdapterRuntime<BambuShared>) -> SdkResult<()> {
                 };
                 let message = match message {
                     Ok(message) => {
+                        shared.answering.store(true, std::sync::atomic::Ordering::SeqCst);
                         rt.connected();
                         message
                     }
                     Err(err) => {
+                        shared.answering.store(false, std::sync::atomic::Ordering::SeqCst);
                         tracing::warn!(error = %err, "The connection to the Bambu Lab printer failed");
                         rt.not_connected(&err);
                         continue;
@@ -872,6 +878,9 @@ async fn handle_command(req: RequestContext<BambuShared>) -> SdkResult<HandlerRe
         .to_string();
     let key = key_from_path(&prefix, req.path().as_str())
         .ok_or_else(|| SdkError::handler("invalid_key", "request path names no thing"))?;
+    if !shared.answering.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(SdkError::handler("not_connected", "the printer has not answered"));
+    }
     let command = BambuCommand {
         schema: SchemaTag::new(req.schema().as_str())
             .map_err(|err| SdkError::handler("invalid_schema", err.to_string()))?,
