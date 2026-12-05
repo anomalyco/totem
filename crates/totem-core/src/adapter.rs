@@ -976,8 +976,10 @@ impl Supervisor {
     /// drops their retained state, so what it exposed leaves the tree with it.
     ///
     /// Refuses while that adapter or one of its children is starting or running: Things never
-    /// vanish from under a live owner. Records keep their `ThingId`s (Invariant 1), so if the
-    /// adapter is started again its Things are minted afresh and no old grant transfers.
+    /// vanish from under a live owner. Records keep their `ThingId`s (Invariant 1), and the
+    /// identities stay remembered: if the adapter is started again and mounts the same paths,
+    /// its Things come back with the same ids. [`crate::PathTree::forget_owned_by`] is what
+    /// makes the next mount a new Thing.
     pub fn retire_owned_things(&self, principal: &PrincipalId) -> Result<Vec<ThingId>, CoreError> {
         let live = self.entries.read().iter().any(|(supervised, entry)| {
             matches!(entry.status, AdapterStatus::Starting | AdapterStatus::Running)

@@ -47,7 +47,10 @@ pub use kernel::{
     PendingAsk, PendingRequest, PendingRequestBinding, RegisterSchemaInputs, RetainedMap,
     RetainedReplayInputs, RetainedReplayPlan, RetainedUpdate, RouteView, SchemaLookup,
 };
-pub use path::{monotonic_utc_now, Path, PathGlob, PathTree, ReplacementResult, ThingId, ThingRecord};
+pub use path::{
+    monotonic_utc_now, IdentityJournal, KnownThing, Path, PathGlob, PathTree, ReplacementResult,
+    ThingId, ThingRecord,
+};
 pub use route::{
     AckHandle, Delivery, DeliveryClass, Route, RouteFilter, RouteId, RouteRole, MAX_DELIVERED_IDS,
 };

@@ -26,7 +26,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use totem_adapter_flow::{FlowSpec, SceneSpec};
-use totem_adapter_sdk::totem_core::{CoreError, Grant, Path, PathTree, PrincipalId, SchemaName, ThingId, ThingRecord};
+use totem_adapter_sdk::totem_core::{
+    CoreError, Grant, IdentityJournal, KnownThing, Path, PathTree, PrincipalId, SchemaName, ThingId,
+    ThingRecord,
+};
 use uuid::Uuid;
 
 use crate::principal::{PrincipalRecord, PrincipalRole};
@@ -157,9 +160,28 @@ impl StateStore {
                 spec_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS thing_identities (
+                path TEXT PRIMARY KEY,
+                thing_uuid TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                owner TEXT,
+                since TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             "#,
         )
         .map_err(|e| CoreError::Adapter(format!("failed to initialize state schema: {e}")))?;
+
+        // A store written before identities were kept on their own has them only in
+        // `thing_mounts`: carry those over once, so those Things keep their ids.
+        conn.execute_batch(
+            "INSERT INTO thing_identities (path, thing_uuid, generation, owner, since, updated_at)
+                 SELECT primary_path, thing_uuid, generation, owner, created_at, updated_at
+                 FROM thing_mounts
+                 WHERE NOT EXISTS (SELECT 1 FROM thing_identities);",
+        )
+        .map_err(|e| CoreError::Adapter(format!("failed to carry over Thing identities: {e}")))?;
 
         if let StateStorage::SqliteFile(path) = storage {
             restrict_file_permissions(path)?;
@@ -195,6 +217,77 @@ impl StateStore {
             restrict_file_permissions(path)?;
         }
         Ok(())
+    }
+
+    /// Keeps `known` as the identity of `path`, or forgets the path's identity on `None`.
+    pub fn record_identity(&self, path: &Path, known: Option<&KnownThing>) -> Result<(), CoreError> {
+        let conn = self.conn.lock();
+        match known {
+            Some(known) => conn
+                .execute(
+                    "INSERT INTO thing_identities (path, thing_uuid, generation, owner, since, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(path) DO UPDATE SET
+                         thing_uuid = excluded.thing_uuid,
+                         generation = excluded.generation,
+                         owner = excluded.owner,
+                         since = excluded.since,
+                         updated_at = excluded.updated_at",
+                    params![
+                        path.as_str(),
+                        known.thing_id.id.to_string(),
+                        generation_to_db(known.thing_id)?,
+                        known.owner.as_ref().map(PrincipalId::as_str),
+                        known.since.to_rfc3339(),
+                        Utc::now().to_rfc3339(),
+                    ],
+                )
+                .map(|_| ()),
+            None => conn
+                .execute(
+                    "DELETE FROM thing_identities WHERE path = ?1",
+                    params![path.as_str()],
+                )
+                .map(|_| ()),
+        }
+        .map_err(|e| CoreError::Adapter(format!("failed to keep a Thing identity: {e}")))
+    }
+
+    /// Every kept Thing identity, ordered by path.
+    pub fn list_identities(&self) -> Result<Vec<(Path, KnownThing)>, CoreError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT path, thing_uuid, generation, owner, since FROM thing_identities
+                 ORDER BY path ASC LIMIT {LIST_LIMIT}"
+            ))
+            .map_err(|e| CoreError::Adapter(format!("failed to prepare identity listing: {e}")))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| CoreError::Adapter(format!("failed to list Thing identities: {e}")))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| CoreError::Adapter(format!("failed to read identity row: {e}")))?
+        {
+            let read = |e: rusqlite::Error| {
+                CoreError::Adapter(format!("failed to read identity column: {e}"))
+            };
+            let path: String = row.get(0).map_err(read)?;
+            let uuid: String = row.get(1).map_err(read)?;
+            let generation: i64 = row.get(2).map_err(read)?;
+            let owner: Option<String> = row.get(3).map_err(read)?;
+            let since: String = row.get(4).map_err(read)?;
+            out.push((
+                Path::new(path)?,
+                KnownThing {
+                    thing_id: thing_id_from_parts(&uuid, generation)?,
+                    owner: owner.map(PrincipalId::new).transpose()?,
+                    since: parse_timestamp(&since)?,
+                },
+            ));
+        }
+        Ok(out)
     }
 
     /// Inserts or replaces the persisted mount for `mount.primary_path`.
@@ -769,6 +862,16 @@ impl StateStore {
             scenes.push(decode_json(&raw, "SceneSpec")?);
         }
         Ok(scenes)
+    }
+}
+
+/// Keeps every identity the hub learns or forgets, as it happens, so a device has the same id
+/// after a restart. A write that fails is logged: the device keeps its id until the hub stops.
+impl IdentityJournal for StateStore {
+    fn record(&self, path: &Path, known: Option<&KnownThing>) {
+        if let Err(err) = self.record_identity(path, known) {
+            tracing::warn!(path = %path, error = %err, "could not keep a device's id");
+        }
     }
 }
 

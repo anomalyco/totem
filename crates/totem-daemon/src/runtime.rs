@@ -494,6 +494,8 @@ tokio::task_local! {
 /// and every start attempt reads the latest one.
 struct IntegrationContext {
     supervisor: Arc<Supervisor>,
+    /// The bus whose path tree remembers each device's identity.
+    bus: Arc<EventBus>,
     grants: Arc<GrantTable>,
     config: std::sync::RwLock<Arc<DaemonConfig>>,
     vault_store: Option<Arc<VaultStore>>,
@@ -550,6 +552,19 @@ impl IntegrationContext {
             }
         }
     }
+}
+
+/// `true` when `owner` is one of the Adapters the app-managed integration `id` runs: its own
+/// (`/adapters/<id>`), a child of it, or, for an integration that runs one Adapter per device,
+/// a device's (`/adapters/<id>-<device>`).
+fn integration_owns(id: &str, owner: &PrincipalId) -> bool {
+    let base = format!("/adapters/{}", id.replace('_', "-"));
+    let raw = owner.as_str();
+    raw == base
+        || raw.strip_prefix(base.as_str()).is_some_and(|rest| {
+            rest.starts_with('/')
+                || (rest.starts_with('-') && crate::catalog::runs_one_adapter_per_device(id))
+        })
 }
 
 /// Grace period for an integration's task to stop its Adapters and end.
@@ -651,26 +666,57 @@ impl IntegrationRuntime {
         .await;
     }
 
-    /// Unmounts every Thing the removed integration `id` mounted, so its devices are gone.
+    /// Unmounts every Thing the stopped integration `id` mounted, so none of its devices is
+    /// listed while it is off and a device its new settings leave out is gone. Each device
+    /// keeps its id: when the integration starts again and mounts it, it is the same device.
     ///
     /// Call it after [`Self::stop`]: the core refuses to retire the Things of an Adapter
-    /// that is still running.
-    pub(crate) fn unmount_things(&self, id: &str) {
-        let owners = self
-            .principals
-            .lock()
-            .ok()
-            .and_then(|mut principals| principals.remove(id))
-            .unwrap_or_default();
-        for owner in owners {
+    /// that is still running. Returns the principals whose Things are gone.
+    pub(crate) fn retire_things(&self, id: &str) -> Vec<PrincipalId> {
+        let Ok(mut principals) = self.principals.lock() else {
+            return Vec::new();
+        };
+        let Some(owners) = principals.get_mut(id) else {
+            return Vec::new();
+        };
+        let mut retired_owners = Vec::new();
+        for owner in owners.clone() {
             match self.context.supervisor.retire_owned_things(&owner) {
                 Ok(retired) => {
-                    tracing::debug!(principal = %owner, count = retired.len(), "unmounted a removed integration's devices");
+                    tracing::debug!(principal = %owner, count = retired.len(), "unmounted a stopped integration's devices");
+                    owners.remove(&owner);
+                    retired_owners.push(owner);
                 }
                 Err(err) => {
-                    tracing::warn!(principal = %owner, error = %err, "a removed integration's devices could not be unmounted");
+                    tracing::warn!(principal = %owner, error = %err, "a stopped integration's devices could not be unmounted");
                 }
             }
+        }
+        if owners.is_empty() {
+            principals.remove(id);
+        }
+        retired_owners
+    }
+
+    /// Unmounts every Thing the removed integration `id` mounted and forgets their ids, so its
+    /// devices are gone and adding it again later makes new devices.
+    ///
+    /// Call it after [`Self::stop`], like [`Self::retire_things`].
+    pub(crate) fn unmount_things(&self, id: &str) {
+        let mut owners = self.retire_things(id);
+        // Devices it mounted before this hub started, or before it was last turned off, are
+        // remembered under its Adapters' names too.
+        let paths = self.context.bus.paths();
+        for (_, known) in paths.known_identities() {
+            if let Some(owner) = known.owner.filter(|owner| integration_owns(id, owner)) {
+                if !owners.contains(&owner) {
+                    owners.push(owner);
+                }
+            }
+        }
+        for owner in owners {
+            let forgotten = paths.forget_owned_by(&owner);
+            tracing::debug!(principal = %owner, count = forgotten.len(), "forgot a removed integration's devices");
         }
     }
 
@@ -1268,6 +1314,11 @@ impl DaemonRuntime {
         // Restore persisted mounts, principals, Grants, and Flows BEFORE bootstrapping
         // root grants so root's grants cover all restored mounts cleanly (H2).
         let restore_report = restore_state_into_bus(state_store.as_ref(), bus.as_ref())?;
+        // From here on every id a device is given, or loses, is kept as it happens, so a
+        // device has the same id after a restart, a crash or a restore from a backup.
+        bus.paths().set_identity_journal(
+            Arc::clone(&state_store) as Arc<dyn totem_core::IdentityJournal>
+        );
         bootstrap_root_grants(&bus)?;
         // The owner sees every device the moment it appears, locks and alarms included: asking
         // the owner to approve their own look would only ever hide it. Acting on a new lock
@@ -1518,6 +1569,7 @@ impl DaemonRuntime {
         > = Arc::default();
         let context = Arc::new(IntegrationContext {
             supervisor: Arc::clone(&supervisor),
+            bus: Arc::clone(&bus),
             grants: Arc::clone(&grants),
             config: std::sync::RwLock::new(Arc::new(config.clone())),
             vault_store: vault_store.clone(),

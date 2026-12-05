@@ -1674,6 +1674,11 @@ fn shared_adapter_name(id: &str) -> Option<&'static str> {
 }
 
 /// Integrations with one adapter per device.
+/// Integrations that run one Adapter per device, named by [`device_adapter_name`].
+pub fn runs_one_adapter_per_device(id: &str) -> bool {
+    per_device(id) || id == "camera"
+}
+
 fn per_device(id: &str) -> bool {
     matches!(
         id,
