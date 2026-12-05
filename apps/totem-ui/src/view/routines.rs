@@ -505,6 +505,8 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
     // Cancel / Save are always reachable however many conditions and actions a routine grows.
     col()
         .key("routine-builder-card")
+        // Escape closes the builder, as its close button does.
+        .on_escape(|s: &mut State, tx| dispatch(s, Msg::CloseRoutineBuilder, tx))
         .w_full()
         .h_full()
         .min_h(0.0)

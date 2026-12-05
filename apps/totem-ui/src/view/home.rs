@@ -1147,6 +1147,8 @@ fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked
 
     col()
         .key(format!("lock-confirm-{path}"))
+        // Escape sends nothing, as Cancel does.
+        .on_escape(|s: &mut State, tx| dispatch(s, Msg::CancelLockConfirm, tx))
         .role("group")
         .label(question.clone())
         .w_full()
@@ -1216,6 +1218,8 @@ fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f3
 
     col()
         .key(format!("cover-confirm-{path}"))
+        // Escape sends nothing, as Cancel does.
+        .on_escape(|s: &mut State, tx| dispatch(s, Msg::CancelCoverConfirm, tx))
         .role("group")
         .label(question.clone())
         .w_full()

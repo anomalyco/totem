@@ -2431,6 +2431,79 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_enter_and_space_press_and_escape_closes_sheets_and_confirms() {
+        use rune::{Key, KeyEvent, Mods};
+        let press = |rt: &mut Runtime<State>, key: Key| {
+            rt.key(KeyEvent { key, mods: Mods::default() });
+            rt.frame(1.0 / 60.0);
+        };
+        let focus_on = |rt: &mut Runtime<State>, key: &str| {
+            for _ in 0..200 {
+                if rt.presented_focus_key() == Some(key) {
+                    return;
+                }
+                rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+                rt.frame(1.0 / 60.0);
+            }
+            panic!("Tab never reaches {key}");
+        };
+        let mut rt = make_runtime(true);
+        // Enter on a rail tab opens its section; Space on another does too.
+        focus_on(&mut rt, "nav-routines");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.section, crate::state::Section::Routines, "Enter on Routines");
+        focus_on(&mut rt, "nav-home");
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(rt.state.section, crate::state::Section::Home, "Space on Home");
+
+        // Escape closes the routine builder.
+        rt.state.section = crate::state::Section::Routines;
+        let _ = update(&mut rt.state, Msg::OpenNewRoutine);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.routine_builder.open);
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.routine_builder.open, "Escape leaves the routine builder open");
+
+        // Escape takes back a room's first Remove press.
+        rt.state.section = crate::state::Section::System;
+        rt.state.system_tab = crate::state::SystemTab::Rooms;
+        rt.state.rooms.layout.home.rooms.push(totem_routines::rooms::LayoutRoom { id: "den".into(), name: "Den".into() });
+        rt.state.rooms.layout.hub_rooms = true;
+        let _ = update(&mut rt.state, Msg::Rooms(crate::rooms::RoomsMsg::ArmRemove("den".into())));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.rooms.settings.remove_armed.is_some());
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.rooms.settings.remove_armed.is_none(), "Escape leaves a room's remove confirm open");
+
+        // Escape leaves a room's new name unsaved.
+        let _ = update(&mut rt.state, Msg::Rooms(crate::rooms::RoomsMsg::StartRenameRoom("den".into())));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.rooms.settings.editing.is_some());
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.rooms.settings.editing.is_none(), "Escape leaves a room's rename open");
+
+        // Escape sends nothing from a lock's confirm.
+        rt.state.section = crate::state::Section::Home;
+        rt.state.selected_room = None;
+        let lock = rt
+            .state
+            .things
+            .iter()
+            .find(|t| t.schemas_accepted.iter().any(|s| s.starts_with("lock")))
+            .map(|t| t.primary_path.clone())
+            .expect("the demo home has a lock");
+        let _ = update(&mut rt.state, Msg::ArmLockConfirm { path: lock.clone(), locked: false });
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.lock_confirm.is_some(), "the lock's confirm opens");
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.lock_confirm.is_none(), "Escape leaves a lock's confirm open");
+    }
+
+    #[test]
     fn a_routine_can_be_opened_from_the_accessibility_tree() {
         // The row was a button holding Run now and its switch, and a button inside a button is
         // left out, so a screen reader (and the web check) could not open a routine to edit it.

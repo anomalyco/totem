@@ -165,7 +165,8 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
                 .on_change(send(RoomsMsg::Edited))
                 .on_submit(send(RoomsMsg::SubmitRenameDevice))
                 .build(k)
-                .key(format!("rename-input-{path}"));
+                .key(format!("rename-input-{path}"))
+                .on_escape(send(RoomsMsg::CancelRenameDevice));
             row()
                 .center_y()
                 .gap(8.0)
@@ -484,6 +485,8 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
         };
         return col()
             .key(format!("room-remove-{room_id}"))
+            // Escape takes the first press back, as Cancel does.
+            .on_escape(send(RoomsMsg::CancelRemove))
             .role("alertdialog")
             .label(format!("Remove {name}?"))
             .w_full()
@@ -533,6 +536,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .on_submit(send(RoomsMsg::SubmitRenameRoom))
             .build(k)
             .key(format!("room-rename-input-{key}"))
+            .on_escape(send(RoomsMsg::CancelRenameRoom))
     } else {
         text(name)
             .key(format!("room-name-{key}"))

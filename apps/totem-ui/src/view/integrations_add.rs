@@ -999,6 +999,8 @@ fn remove_confirm(k: &Kit, name: &str, details: &Details) -> El {
                 ),
         );
     el().key("remove-confirm-card")
+        // Escape takes the first press back, as Cancel does.
+        .on_escape(send(ManageMsg::CancelRemove))
         .w_full()
         .radius(14.0)
         .border(1.0, k.c.danger.border)
