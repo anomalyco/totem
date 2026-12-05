@@ -149,6 +149,14 @@ you see routines (the **Last run** column of `totem routines`) and in Activity:
 Didn't finish at 7:00 AM: a device it changes is not in the hub (/helpers/porch), so that step was not done.
 ```
 
+A routine one of whose changes is refused does not finish either, and says why. A routine set
+off by something an assistant did never reaches a lock, garage door, cover, valve or the alarm
+(see [security](security.md)), so its last run reads:
+
+```text
+Didn't finish: the change to /garden/valve was refused, because it follows from something an assistant did and only a person may allow it.
+```
+
 ### A time that came while the hub was down
 
 A routine at a time of day whose time came while the hub was stopped or starting:

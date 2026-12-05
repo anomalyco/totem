@@ -444,6 +444,20 @@ async fn a_routine_an_assistant_sets_off_never_reaches_a_protected_device_and_ac
     assert!(approvals(&client, addr).await.is_empty(), "the assistant's routine asked for an approval");
     assert_eq!(*valve.heard.lock().unwrap(), 0, "the valve heard a change that followed from the assistant");
 
+    // The routine's last run says it did not finish, and why: never just that it ran.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let last_run = loop {
+        let listed = answered(&client, addr, ROOT_TOKEN, "/adapters/flow", "flow.list.request@1", json!({})).await;
+        let run = listed["runs"]["evening-watering"].clone();
+        if run["outcome"] == json!("failed") {
+            break run;
+        }
+        assert!(Instant::now() < deadline, "the routine's last run never said it did not finish: {run}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let summary = last_run["summary"].as_str().unwrap_or_default();
+    assert!(summary.starts_with("Didn't finish") && summary.contains("assistant") && summary.contains(VALVE), "{last_run}");
+
     // The owner's own change sets off the same routine, whose valve waits for a person as ever.
     set(&client, addr, &daemon, PORCH, false).await;
     set(&client, addr, &daemon, PORCH, true).await;

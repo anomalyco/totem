@@ -32,7 +32,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
-    Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
+    Event, EventId, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
     PrincipalKind, PrincipalSession, Provenance, RejectionReason, RouteFilter, SandboxCapability,
     SchemaName, SchemaPattern, SubscriberClass, Subscription, ThingId,
 };
@@ -544,6 +544,9 @@ struct FlowShared {
     gate: watch::Receiver<bool>,
     /// Each routine's last run, by id.
     runs: Arc<parking_lot::Mutex<BTreeMap<String, RoutineRun>>>,
+    /// What set each routine's last run off, and a step's refusal heard before its run was kept.
+    /// Locked only while `runs` is held.
+    steps: Arc<parking_lot::Mutex<StepBook>>,
     /// Which times the time routines were handled, kept through `store`.
     marks: Arc<parking_lot::Mutex<ScheduleMarks>>,
     /// One write of the marks at a time, in order.
@@ -568,6 +571,57 @@ impl FlowShared {
 
     /// Keeps `run` as `spec`'s last run, and tells the home's activity when it is notable.
     fn record(&self, ctx: &AdapterContext, spec: &FlowSpec, run: RoutineRun) {
+        self.record_run(ctx, spec, None, run);
+    }
+
+    /// Keeps `run`, set off by the event `trigger`, as `spec`'s last run: a step of it refused
+    /// before it was kept makes it a run that did not finish.
+    fn record_run(&self, ctx: &AdapterContext, spec: &FlowSpec, trigger: Option<EventId>, run: RoutineRun) {
+        let run = {
+            let mut runs = self.runs.lock();
+            let mut steps = self.steps.lock();
+            let refused = steps.refused.remove(&spec.id);
+            let run = match (trigger, refused) {
+                (Some(id), Some((by, words))) if by == id => refused_run(run, &words),
+                _ => run,
+            };
+            match trigger {
+                Some(id) => steps.trigger.insert(spec.id.clone(), id),
+                None => steps.trigger.remove(&spec.id),
+            };
+            runs.insert(spec.id.clone(), run.clone());
+            run
+        };
+        self.tell(ctx, spec, &run);
+    }
+
+    /// A step of `spec`'s run set off by `trigger` was refused: that run did not finish, and
+    /// says why, whether it was kept already or is kept next.
+    fn step_refused(&self, ctx: &AdapterContext, spec: &FlowSpec, trigger: EventId, words: &str) {
+        let amended = {
+            let mut runs = self.runs.lock();
+            let mut steps = self.steps.lock();
+            if steps.trigger.get(&spec.id) == Some(&trigger) {
+                match runs.get(&spec.id) {
+                    Some(run) if matches!(run.outcome, RunOutcome::Ran | RunOutcome::RanLate) => {
+                        let run = refused_run(run.clone(), words);
+                        runs.insert(spec.id.clone(), run.clone());
+                        Some(run)
+                    }
+                    _ => None,
+                }
+            } else {
+                steps.refused.insert(spec.id.clone(), (trigger, words.to_owned()));
+                None
+            }
+        };
+        if let Some(run) = amended {
+            self.tell(ctx, spec, &run);
+        }
+    }
+
+    /// Tells the home's activity about `run` when it is notable.
+    fn tell(&self, ctx: &AdapterContext, spec: &FlowSpec, run: &RoutineRun) {
         if run.outcome.is_notable() {
             let name = timing::routine_display_name(spec);
             tracing::info!(flow_id = %spec.id, outcome = ?run.outcome, "{}", run.summary);
@@ -581,7 +635,7 @@ impl FlowShared {
                     thing,
                     own,
                     timing::routine_run_schema_name(),
-                    timing::routine_run_payload(&spec.id, &name, &run),
+                    timing::routine_run_payload(&spec.id, &name, run),
                     ctx.principal().clone(),
                     Origin::Adapter,
                 );
@@ -590,7 +644,6 @@ impl FlowShared {
                 }
             }
         }
-        self.runs.lock().insert(spec.id.clone(), run);
     }
 
     /// Claims `due` for time routine `id` and keeps the claim before answering: `true` when
@@ -2158,6 +2211,7 @@ fn spawn_script_run(
                     &payload,
                     install_provenance,
                     transform_prov,
+                    None,
                 );
             }
         }
@@ -2547,8 +2601,9 @@ async fn run_flow_loop(
                                 &payload,
                                 install_provenance,
                                 transform_prov,
+                                Some(RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: entry.trigger.id }),
                             );
-                            shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &entry.trigger, &unresolved, false, None));
+                            shared.record_run(&ctx, &spec, Some(entry.trigger.id), run_record(&shared.zone, &spec, &entry.trigger, &unresolved, false, None));
                         }
                     }
                 }
@@ -2616,9 +2671,10 @@ async fn run_flow_loop(
                                 &Value::Object(serde_json::Map::new()),
                                 install_provenance,
                                 run.request.provenance,
+                                (!by_hand).then(|| RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: run.request.id }),
                             );
                             if !by_hand {
-                                shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &unresolved, false, run.due));
+                                shared.record_run(&ctx, &spec, Some(run.request.id), run_record(&shared.zone, &spec, &run.request, &unresolved, false, run.due));
                             }
                             Ok(())
                         }
@@ -2685,8 +2741,9 @@ async fn run_flow_loop(
                             &payload,
                             install_provenance,
                             transform_prov,
+                            Some(RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: incoming.id }),
                         );
-                        shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &incoming, &unresolved, false, None));
+                        shared.record_run(&ctx, &spec, Some(incoming.id), run_record(&shared.zone, &spec, &incoming, &unresolved, false, None));
                     }
                     TransformOutcome::Suppressed => {}
                     TransformOutcome::Deferred {
@@ -2857,6 +2914,7 @@ fn dispatch_outputs(
     transformed_payload: &Value,
     install_provenance: Provenance,
     transform_provenance: Provenance,
+    refusals: Option<RefusalSink>,
 ) -> Vec<Path> {
     let session = ctx
         .mint_stream_token(
@@ -2915,6 +2973,8 @@ fn dispatch_outputs(
                 let req_ctx = ctx.clone();
                 let req_stats = Arc::clone(stats);
                 let flow_id = spec.id.clone();
+                let target = out.path.clone();
+                let refusals = refusals.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     match send_request(&req_ctx, out, for_caller).await {
@@ -2940,6 +3000,10 @@ fn dispatch_outputs(
                                     reason = ?reason,
                                     "flow request rejected"
                                 );
+                                if let Some(sink) = &refusals {
+                                    let words = refusal_words(&target, &reason);
+                                    sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
+                                }
                             }
                             EventKind::Fact | EventKind::Request { .. } => {}
                         },
@@ -2986,6 +3050,44 @@ fn dispatch_outputs(
         }
     }
     unresolved
+}
+
+/// What set each routine's last run off, and a refusal of one of its steps that was heard before
+/// the run it belongs to was kept.
+#[derive(Debug, Default)]
+struct StepBook {
+    trigger: BTreeMap<String, EventId>,
+    refused: BTreeMap<String, (EventId, String)>,
+}
+
+/// `run`, which sent its steps, as a run that did not finish because one was refused.
+fn refused_run(run: RoutineRun, words: &str) -> RoutineRun {
+    RoutineRun { outcome: RunOutcome::Failed, summary: format!("Didn't finish: {words}."), ..run }
+}
+
+/// Why a routine's change to `path` was refused, in words.
+fn refusal_words(path: &Path, reason: &RejectionReason) -> String {
+    match reason {
+        RejectionReason::Denied { detail } if detail.contains("assistant") => format!(
+            "the change to {path} was refused, because it follows from something an assistant did \
+             and only a person may allow it"
+        ),
+        RejectionReason::Denied { .. } => format!("the change to {path} was not allowed"),
+        RejectionReason::RateLimited { .. } => {
+            format!("the change to {path} was refused, because too many changes were made at once")
+        }
+        RejectionReason::Timeout => format!("{path} did not answer in time"),
+        RejectionReason::NoRoute => format!("nothing answers for {path}"),
+        _ => format!("the change to {path} was refused"),
+    }
+}
+
+/// Where a routine's refused steps are told: the run set off by `trigger`.
+#[derive(Clone)]
+struct RefusalSink {
+    shared: FlowShared,
+    spec: FlowSpec,
+    trigger: EventId,
 }
 
 /// What a run that its trigger (or a time it was due) started did, as the routine's last run:
@@ -3202,6 +3304,7 @@ impl Adapter for FlowEngineAdapter {
                 .clone()
                 .unwrap_or_else(|| watch::channel(true).1),
             runs: Arc::default(),
+            steps: Arc::default(),
             marks: Arc::new(parking_lot::Mutex::new(kept_marks.clone().unwrap_or_default())),
             marks_write: Arc::default(),
             store,
