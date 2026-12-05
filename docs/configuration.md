@@ -41,6 +41,7 @@ log_level = "info"
 log_format = "json"
 ui_dir = "/opt/totem/ui"
 allowed_hosts = ["totem.home.arpa"]
+time_zone = "Europe/Amsterdam"
 ```
 
 | Setting | Default | What it does |
@@ -57,6 +58,7 @@ allowed_hosts = ["totem.home.arpa"]
 | `allowed_hosts` | `[]` | Names you open the hub by, besides `localhost` and addresses such as `192.168.1.20`. Add `":443"` or another port to allow a name on that port only. The hub refuses a request for any other name, so a web page cannot reach it by pointing its own name at your hub. See [Security](security.md#which-names-the-hub-answers-to). |
 | `safety_profile` | `"standard"` | `"side_by_side_readonly"` lets only integrations that read start, and keeps Home Assistant read only. |
 | `keep_camera_events` | `false` | Keep camera detections and doorbell rings in history. Off, they reach routines and the app as they happen and are never stored. See [Security](security.md#camera-detections-and-doorbell-rings). |
+| `time_zone` | this computer's | The home's time zone, by its name in the time zone database, such as `"Europe/Amsterdam"` or `"America/New_York"`. "At 7 AM" and weekdays in routines, the days in Activity and in `totem`, and the energy integration's days are all read in it, with daylight saving. The zones are built into the hub, so it needs no network for them. `totem status` shows the zone in use. A name the hub does not know stops `totemd check` and the hub with that reason. See [Routines and scenes](routines-and-scenes.md#when-routines-run). |
 
 ## Vault
 
@@ -109,7 +111,19 @@ enabled = true
 [[clock.schedules]]
 name = "minute"
 interval_ms = 60000
+emit_on_start = false
 ```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `name` | none | The schedule's name. Routines at a time of day listen to every schedule. |
+| `interval_ms` | none | How often it ticks, in milliseconds. Without it, the schedule ticks only when the hub sends one. |
+| `emit_on_start` | `false` | Tick as soon as the clock starts, before the hub has finished starting. Routines do not act on such a tick: they wait for the hub to finish starting. |
+
+Whatever these settings, the hub ticks every schedule once when it has finished starting, so a
+routine whose time came while the hub was down or starting is seen to then. The sun also gets a
+tick as it starts, so it reports where it is at once. See
+[Routines and scenes](routines-and-scenes.md#when-routines-run).
 
 ## Routines and scenes
 
@@ -120,6 +134,10 @@ interval_ms = 60000
 | `enabled` | off | The starter configuration turns it on. |
 | `definitions` | none | Routines written in this file. The configuration the hub writes on first start has `definitions = []`; delete that line before you add a `[[flows.definitions]]` entry. |
 | `max_concurrent_requests` | `64` | How many actions may be in progress at once. |
+
+The hub keeps the last time each routine at a time of day was due in
+`<data_dir>/routine-times.json`, so a time missed while it was down is found, and none runs
+twice. If it is missing or cannot be read, no time counts as missed on that start.
 
 ## Device discovery
 

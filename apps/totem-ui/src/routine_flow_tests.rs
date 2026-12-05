@@ -728,3 +728,46 @@ fn a_rename_the_hub_refuses_puts_the_old_routine_back() {
     assert_eq!(ids, ["flow-studio-desk-lamp-at-sunset"]);
     assert_eq!(s.flows[0].name, "Studio desk lamp at sunset");
 }
+
+#[test]
+fn activity_reads_days_in_the_homes_time_zone_and_tells_a_routine_that_did_not_run() {
+    let mut s = State::default();
+    let base = s.events.back().expect("demo activity").clone();
+    let mut zone = base.clone();
+    zone.id = "0196a1ee-0000-7000-8000-0000000000b1".to_owned();
+    zone.path = "/system/time-zone".to_owned();
+    zone.schema = "home.time_zone@1".to_owned();
+    zone.kind = EventKind::Fact;
+    zone.payload = json!({
+        "name": "Asia/Dhaka",
+        "offset_minutes": 360,
+        "offsets": [{ "from": "2025-11-01T00:00:00Z", "minutes": 360 }]
+    });
+    let _ = update(&mut s, Msg::EventReceived(Box::new(zone)));
+    let home = s.home_zone.clone().expect("the hub's zone is kept");
+    assert_eq!(home.name.as_deref(), Some("Asia/Dhaka"));
+    assert!(
+        s.filtered_events().iter().all(|ev| ev.schema != "home.time_zone@1"),
+        "the zone is the hub's own bookkeeping"
+    );
+    assert_eq!(crate::protocol::human_time_12h_at("2026-12-05T17:58:25Z", home.offset_for("2026-12-05T17:58:25Z")), "11:58 PM");
+
+    let mut missed = base;
+    missed.id = "0196a1ee-0000-7000-8000-0000000000b2".to_owned();
+    missed.path = "/adapters/flow".to_owned();
+    missed.schema = "routine.run@1".to_owned();
+    missed.kind = EventKind::Fact;
+    missed.payload = json!({
+        "routine_id": "flow-porch-at-7",
+        "routine_name": "Porch light at 7",
+        "outcome": "missed",
+        "summary": "Didn't run at 7:00 AM: the hub was not running then. It runs at its next time.",
+        "at": "2026-12-05T02:00:09Z"
+    });
+    let _ = update(&mut s, Msg::EventReceived(Box::new(missed)));
+    let shown = s.filtered_events().into_iter().find(|ev| ev.schema == "routine.run@1").expect("in Activity");
+    assert_eq!(
+        crate::state::human_event_headline(shown),
+        "Didn't run at 7:00 AM: the hub was not running then. It runs at its next time."
+    );
+}

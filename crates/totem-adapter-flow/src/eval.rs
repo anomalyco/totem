@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, FixedOffset, Local, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
+
+use crate::zone::HomeZone;
 use serde_json::{Map, Value};
 use totem_adapter_sdk::totem_core::{CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, ThingId};
 
@@ -130,9 +132,18 @@ pub fn resolve_field<'a>(value: &'a Value, pointer: &str) -> Option<&'a Value> {
     Some(current)
 }
 
-/// Evaluates all [`FilterPredicate`]s (logical AND) purely over `event`.
+/// Evaluates all [`FilterPredicate`]s (logical AND) purely over `event`, reading local times
+/// in the hub's default home zone ([`default_home_zone`]).
 pub fn evaluate_predicates(predicates: &[FilterPredicate], event: &Event) -> bool {
-    predicates.iter().all(|pred| evaluate_predicate(pred, event))
+    evaluate_predicates_in(predicates, event, &default_home_zone())
+}
+
+/// Evaluates all [`FilterPredicate`]s (logical AND) over `event`, reading local times in
+/// `zone`.
+pub fn evaluate_predicates_in(predicates: &[FilterPredicate], event: &Event, zone: &HomeZone) -> bool {
+    predicates
+        .iter()
+        .all(|pred| evaluate_predicate_on_payload_in(pred, event, &event.payload, zone))
 }
 
 /// Evaluates a single [`FilterPredicate`] purely over `event`.
@@ -146,6 +157,30 @@ pub fn evaluate_predicate_on_payload(
     pred: &FilterPredicate,
     event: &Event,
     payload: &Value,
+) -> bool {
+    evaluate_predicate_on_payload_in(pred, event, payload, &default_home_zone())
+}
+
+static HOME_ZONE: parking_lot::RwLock<HomeZone> = parking_lot::RwLock::new(HomeZone::System);
+
+/// Sets the zone local times are read in where no zone is passed (the hub sets its home's
+/// zone once, at start).
+pub fn set_default_home_zone(zone: HomeZone) {
+    *HOME_ZONE.write() = zone;
+}
+
+/// The zone local times are read in where no zone is passed: the computer's own until the
+/// hub sets its home's.
+pub fn default_home_zone() -> HomeZone {
+    *HOME_ZONE.read()
+}
+
+/// [`evaluate_predicate_on_payload`], reading local times in `zone`.
+pub fn evaluate_predicate_on_payload_in(
+    pred: &FilterPredicate,
+    event: &Event,
+    payload: &Value,
+    zone: &HomeZone,
 ) -> bool {
     match pred {
         FilterPredicate::FieldEquals { pointer, value } => resolve_field(payload, pointer) == Some(value),
@@ -194,13 +229,14 @@ pub fn evaluate_predicate_on_payload(
             *end_minute,
             *timezone,
             timestamp_pointer.as_deref(),
+            zone,
         ),
         FilterPredicate::DayOfWeek {
             days,
             timezone,
             timestamp_pointer,
         } => event_time(event, payload, timestamp_pointer.as_deref())
-            .and_then(|utc| local_weekday(utc, *timezone))
+            .and_then(|utc| local_weekday(utc, *timezone, zone))
             .is_some_and(|day| days.contains(&day)),
         FilterPredicate::TimestampAhead {
             pointer,
@@ -224,14 +260,14 @@ pub fn evaluate_predicate_on_payload(
             ahead >= *from_ms && ahead < *to_ms
         }
         FilterPredicate::Not { predicate } => {
-            !evaluate_predicate_on_payload(predicate, event, payload)
+            !evaluate_predicate_on_payload_in(predicate, event, payload, zone)
         }
         FilterPredicate::Any { predicates } => predicates
             .iter()
-            .any(|p| evaluate_predicate_on_payload(p, event, payload)),
+            .any(|p| evaluate_predicate_on_payload_in(p, event, payload, zone)),
         FilterPredicate::All { predicates } => predicates
             .iter()
-            .all(|p| evaluate_predicate_on_payload(p, event, payload)),
+            .all(|p| evaluate_predicate_on_payload_in(p, event, payload, zone)),
     }
 }
 
@@ -245,6 +281,7 @@ fn evaluate_time_of_day(
     end_minute: Option<u8>,
     timezone: TimeZoneSpec,
     timestamp_pointer: Option<&str>,
+    zone: &HomeZone,
 ) -> bool {
     if hour > 23 || minute > 59 {
         return false;
@@ -256,10 +293,12 @@ fn evaluate_time_of_day(
 
     let (curr_h, curr_m) = match timezone {
         TimeZoneSpec::Utc => (utc_ts.hour(), utc_ts.minute()),
-        TimeZoneSpec::Local => {
-            let local = utc_ts.with_timezone(&Local);
-            (local.hour(), local.minute())
+        // An exact time in the home's zone runs once a day across a clock change: the first
+        // time when the clocks go back, the end of the jump when they go forward past it.
+        TimeZoneSpec::Local if end_hour.is_none() && end_minute.is_none() => {
+            return zone.exact_minute_matches(utc_ts, hour, minute);
         }
+        TimeZoneSpec::Local => zone.hour_minute(utc_ts),
         TimeZoneSpec::FixedOffset { offset_minutes } => {
             let Some(offset) = offset_minutes
                 .checked_mul(60)
@@ -314,11 +353,11 @@ fn event_time(event: &Event, payload: &Value, timestamp_pointer: Option<&str>) -
     )
 }
 
-/// The day of the week `utc` falls on in `timezone`.
-fn local_weekday(utc: DateTime<Utc>, timezone: TimeZoneSpec) -> Option<DayOfWeek> {
+/// The day of the week `utc` falls on in `timezone` (`Local` being the home's `zone`).
+fn local_weekday(utc: DateTime<Utc>, timezone: TimeZoneSpec, zone: &HomeZone) -> Option<DayOfWeek> {
     let day = match timezone {
         TimeZoneSpec::Utc => utc.weekday(),
-        TimeZoneSpec::Local => utc.with_timezone(&Local).weekday(),
+        TimeZoneSpec::Local => zone.weekday(utc),
         TimeZoneSpec::FixedOffset { offset_minutes } => {
             let offset = offset_minutes.checked_mul(60).and_then(FixedOffset::east_opt)?;
             utc.with_timezone(&offset).weekday()

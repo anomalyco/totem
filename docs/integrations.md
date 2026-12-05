@@ -1003,7 +1003,7 @@ role = "solar"
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `currency` | `"USD"` | Your currency code. |
-| `utc_offset_minutes` | `0` | Your time zone's offset from UTC in minutes, for daily totals. |
+| `utc_offset_minutes` | the home's time zone | Your time zone's offset from UTC in minutes, for daily totals. Leave it out to use the home's time zone (`time_zone` under `[daemon]`), at its offset when the hub starts. |
 | `default_import_rate`, `default_export_rate` | `0.15`, `0.05` | Price per kWh bought and sold. |
 | `bindings` | none | Which readings are what: `role` is `grid_import`, `grid_export`, `grid_net`, `solar`, `battery_charge`, `battery_discharge`, `battery_net` or `ev_charger`. |
 

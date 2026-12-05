@@ -158,6 +158,7 @@ pub fn flow_management_schemas() -> Vec<Schema> {
         )
         .with_description("Observability fact describing one finished multi-step Script run"),
     );
+    schemas.push(crate::timing::routine_run_schema());
     schemas.extend(crate::scene::scene_management_schemas());
     schemas.extend(crate::simulate::simulation_schemas());
     schemas.extend(crate::toggle::device_toggle_schemas());
@@ -958,6 +959,10 @@ pub struct FlowListRequest {}
 pub struct FlowListResponse {
     pub ok: bool,
     pub flows: Vec<FlowSpec>,
+    /// Each routine's last run, by id: how it went, in words. A routine that has not been due
+    /// since the hub started has none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub runs: std::collections::BTreeMap<String, crate::timing::RoutineRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

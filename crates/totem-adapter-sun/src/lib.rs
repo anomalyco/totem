@@ -22,8 +22,8 @@ pub mod host;
 
 pub use noaa::{compute_solar_position, julian_day, sunrise_sunset_for_date, SolarCoordinates};
 pub use reducer::{
-    SolarTransitionKind, SunReducer, SunState, SunTransition, DEFAULT_SUN_KEY, SUN_SCHEMA_TAG,
-    SUN_TRANSITION_SCHEMA,
+    polar_today, SolarTransitionKind, SunReducer, SunState, SunTransition, DEFAULT_SUN_KEY,
+    NO_SUNRISE_TODAY, NO_SUNSET_TODAY, SUN_SCHEMA_TAG, SUN_TRANSITION_SCHEMA,
 };
 
 #[cfg(feature = "host")]

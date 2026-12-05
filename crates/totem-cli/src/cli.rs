@@ -327,6 +327,17 @@ pub enum RoutinesCommand {
         #[arg(required = true, num_args = 1.., value_name = "ROUTINE")]
         routine: Vec<String>,
     },
+    /// Give a routine a new name, keeping what it does and its history, for example:
+    /// totem routines rename "Porch light at sunset" --to "Evening porch"
+    Rename {
+        /// The routine's current name
+        #[arg(required = true, num_args = 1.., value_name = "ROUTINE")]
+        routine: Vec<String>,
+
+        /// The new name
+        #[arg(long, value_name = "NAME")]
+        to: String,
+    },
 }
 
 /// Arguments for `totem scenes`.

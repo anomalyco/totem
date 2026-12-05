@@ -17,7 +17,9 @@ pub mod script;
 pub mod script_exec;
 pub mod simulate;
 pub mod spec;
+pub mod timing;
 pub mod toggle;
+pub mod zone;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,8 +42,15 @@ pub use conditions::{
     evaluate_condition, first_unmet_condition, ObservedStates, StateCondition, StateLookup,
     SUN_STATE_SCHEMA,
 };
+pub use zone::{floor_minute, offset_changes, ExactTime, HomeZone};
+pub use timing::{
+    routine_run_schema, routine_run_schema_name, RoutineRun, RunOutcome, ScheduleMarks,
+    LATE_RUN_WINDOW_MINUTES, ROUTINE_RUN_SCHEMA,
+};
 pub use eval::{
     apply_transform, apply_transform_at_elapsed, apply_transform_at_instant, build_derived_events,
+    default_home_zone, evaluate_predicate_on_payload_in, evaluate_predicates_in,
+    set_default_home_zone,
     evaluate_predicate, evaluate_predicate_on_payload, evaluate_predicates, render_string_template,
     render_template, resolve_field, BoundedLru, BuiltOutputs, FlowRuntimeState, TransformOutcome,
     MAX_COALESCE_ENTRY_BYTES, MAX_COALESCE_FIELDS, MAX_STATE_KEYS,
@@ -148,6 +157,8 @@ pub struct FlowEngineStats {
     simulations_run: AtomicU64,
     condition_skips: AtomicU64,
     manual_runs: AtomicU64,
+    clock_ticks: AtomicU64,
+    flows_listening: AtomicU64,
 }
 
 /// Snapshot of [`FlowEngineStats`] values.
@@ -176,6 +187,10 @@ pub struct FlowEngineStatsSnapshot {
     pub condition_skips: u64,
     /// Flows run by hand through `flow.run.request@1`.
     pub manual_runs: u64,
+    /// Clock ticks the engine has seen to (missed times, kept marks) since the hub started.
+    pub clock_ticks: u64,
+    /// Routines listening for what starts them right now (none until the hub has started).
+    pub flows_listening: u64,
 }
 
 impl FlowEngineStats {
@@ -204,6 +219,8 @@ impl FlowEngineStats {
             simulations_run: self.simulations_run.load(Ordering::Relaxed),
             condition_skips: self.condition_skips.load(Ordering::Relaxed),
             manual_runs: self.manual_runs.load(Ordering::Relaxed),
+            clock_ticks: self.clock_ticks.load(Ordering::Relaxed),
+            flows_listening: self.flows_listening.load(Ordering::Relaxed),
         }
     }
 }
@@ -271,6 +288,11 @@ pub struct FlowEngineConfig {
     pub store: Option<Arc<dyn RoutineStore>>,
     /// The longest one scene activation takes, in milliseconds.
     pub scene_activate_total_ms: u64,
+    /// The home's time zone: "7 AM", weekdays and "only between" are read in it.
+    pub zone: HomeZone,
+    /// Opens (`true`) once the hub has finished starting: its integrations have come up, or
+    /// a bounded wait passed. Until then no routine listens or acts. `None` starts at once.
+    pub start_gate: Option<watch::Receiver<bool>>,
 }
 
 /// Durable storage for routines and scenes. The engine writes a change here, and only then
@@ -285,6 +307,16 @@ pub trait RoutineStore: Send + Sync + std::fmt::Debug + 'static {
     fn save_scene(&self, scene: &SceneSpec) -> Result<(), String>;
     /// Forgets a scene.
     fn remove_scene(&self, id: &str) -> Result<(), String>;
+    /// What was kept of which times the time routines were handled ([`ScheduleMarks`]), so
+    /// a time missed while the hub was down is found and none runs twice. `None` when
+    /// nothing was kept: then no time counts as missed.
+    fn load_schedule_marks(&self) -> Option<ScheduleMarks> {
+        None
+    }
+    /// Keeps `marks`.
+    fn save_schedule_marks(&self, _marks: &ScheduleMarks) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// One write to the [`RoutineStore`].
@@ -348,7 +380,21 @@ impl FlowEngineConfig {
             scene_activate_concurrency: DEFAULT_SCENE_ACTIVATE_CONCURRENCY,
             store: None,
             scene_activate_total_ms: MAX_SCENE_ACTIVATE_TOTAL_MS,
+            zone: HomeZone::System,
+            start_gate: None,
         }
+    }
+
+    /// Reads "7 AM", weekdays and "only between" in `zone`.
+    pub fn with_time_zone(mut self, zone: HomeZone) -> Self {
+        self.zone = zone;
+        self
+    }
+
+    /// Holds every routine until `gate` reads `true` (see [`FlowEngineConfig::start_gate`]).
+    pub fn with_start_gate(mut self, gate: watch::Receiver<bool>) -> Self {
+        self.start_gate = Some(gate);
+        self
     }
 
     /// Bounds one scene activation to `ms` (at most [`MAX_SCENE_ACTIVATE_TOTAL_MS`]).
@@ -472,6 +518,18 @@ struct ManualRun {
     request: Event,
     check_conditions: bool,
     reply: tokio::sync::oneshot::Sender<Result<(), FlowNotRun>>,
+    /// Set when this is not a run by hand but a time routine run for the time it was due
+    /// while the hub was not running (or starting): it acts as a triggered run does.
+    due: Option<DueRun>,
+}
+
+/// A time routine's run for a time that came while the hub was not running or starting.
+#[derive(Debug, Clone, Copy)]
+struct DueRun {
+    /// When it was due.
+    at: chrono::DateTime<chrono::Utc>,
+    /// When the hub got to it.
+    now: chrono::DateTime<chrono::Utc>,
 }
 
 /// Shared state every flow task reads: the latest observed states (for conditions) and
@@ -480,6 +538,17 @@ struct ManualRun {
 struct FlowShared {
     states: Arc<parking_lot::Mutex<SceneStateCache>>,
     scenes: Arc<parking_lot::Mutex<SceneStore>>,
+    /// The home's time zone.
+    zone: HomeZone,
+    /// `true` once the hub has finished starting.
+    gate: watch::Receiver<bool>,
+    /// Each routine's last run, by id.
+    runs: Arc<parking_lot::Mutex<BTreeMap<String, RoutineRun>>>,
+    /// Which times the time routines were handled, kept through `store`.
+    marks: Arc<parking_lot::Mutex<ScheduleMarks>>,
+    /// One write of the marks at a time, in order.
+    marks_write: Arc<tokio::sync::Mutex<()>>,
+    store: Option<Arc<dyn RoutineStore>>,
 }
 
 impl FlowShared {
@@ -489,7 +558,64 @@ impl FlowShared {
             return None;
         }
         let states = self.states.lock();
-        first_unmet_condition(&spec.conditions, trigger, chrono::Utc::now(), &*states)
+        conditions::first_unmet_condition_in(&spec.conditions, trigger, chrono::Utc::now(), &*states, &self.zone)
+    }
+
+    /// Whether the hub has finished starting.
+    fn started(&self) -> bool {
+        *self.gate.borrow()
+    }
+
+    /// Keeps `run` as `spec`'s last run, and tells the home's activity when it is notable.
+    fn record(&self, ctx: &AdapterContext, spec: &FlowSpec, run: RoutineRun) {
+        if run.outcome.is_notable() {
+            let name = timing::routine_display_name(spec);
+            tracing::info!(flow_id = %spec.id, outcome = ?run.outcome, "{}", run.summary);
+            let session = ctx
+                .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
+                .ok()
+                .and_then(|token| ctx.open_session(&token).ok());
+            let own = ctx.manifest().owned_prefix.clone();
+            if let Some(thing) = session.as_ref().and_then(|s| s.resolve_path(&own)) {
+                let fact = Event::fact(
+                    thing,
+                    own,
+                    timing::routine_run_schema_name(),
+                    timing::routine_run_payload(&spec.id, &name, &run),
+                    ctx.principal().clone(),
+                    Origin::Adapter,
+                );
+                if let Err(err) = ctx.emit(fact) {
+                    tracing::debug!(flow_id = %spec.id, error = %err, "a routine's run could not be told");
+                }
+            }
+        }
+        self.runs.lock().insert(spec.id.clone(), run);
+    }
+
+    /// Claims `due` for time routine `id` and keeps the claim before answering: `true` when
+    /// it was not handled yet, so the routine may act on it.
+    async fn claim(&self, id: &str, due: chrono::DateTime<chrono::Utc>) -> bool {
+        let claimed = self.marks.lock().claim(id, due);
+        if claimed {
+            self.keep_marks().await;
+        }
+        claimed
+    }
+
+    /// Writes the marks as they are now.
+    async fn keep_marks(&self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let _one_at_a_time = self.marks_write.lock().await;
+        let marks = self.marks.lock().clone();
+        let written = tokio::task::spawn_blocking(move || store.save_schedule_marks(&marks)).await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(error = %err, "the times routines last ran could not be kept"),
+            Err(err) => tracing::warn!(error = %err, "the times routines last ran could not be kept"),
+        }
     }
 
     /// Why a run by hand does not go ahead: the first condition that does not hold, said as
@@ -502,6 +628,15 @@ impl FlowShared {
             _ => FlowNotRun::ConditionNotMet { condition },
         })
     }
+}
+
+/// What the engine remembers of the clock between ticks.
+struct TickWatch {
+    /// The times that came while the hub was down or starting have been seen to (or there
+    /// was nothing kept to tell which they were).
+    caught_up: bool,
+    /// The previous tick's time.
+    last: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 struct HoldCompletion {
@@ -1436,7 +1571,9 @@ impl FlowEngineAdapter {
         // Attach trigger subscription synchronously as a passive Observer (M4) BEFORE spawning
         // so newly upserted flows are immediately live when the upsert response is emitted
         // and never mask NoRoute on other adapters' request paths.
-        let sub = if spec.enabled {
+        // Until the hub has finished starting no routine listens: its loop subscribes once it
+        // has (see `run_flow_loop`).
+        let sub = if spec.enabled && shared.started() {
             Some(
                 ctx.subscribe_observer(
                     spec.trigger_route.filter.clone(),
@@ -1471,6 +1608,105 @@ impl FlowEngineAdapter {
             cancel_tx,
             run_tx,
             task,
+        }
+    }
+
+    /// One clock tick once the hub has finished starting: the first runs (or records as
+    /// missed) each time routine's time that came while the hub was down or starting; every
+    /// one keeps how far the hub has seen, and says which sun routines do not happen today.
+    async fn on_clock_tick(
+        ctx: &AdapterContext,
+        shared: &FlowShared,
+        active: &BTreeMap<String, RunningFlow>,
+        ticks: &mut TickWatch,
+        tick: &Event,
+    ) {
+        let now = timing::tick_time(tick);
+        if !ticks.caught_up {
+            ticks.caught_up = true;
+            for running in active.values().filter(|r| r.spec.enabled && timing::is_time_routine(&r.spec)) {
+                let after = shared.marks.lock().missed_after(&running.spec.id);
+                let Some(after) = after else { continue };
+                let Some(due) = timing::latest_due(&running.spec, tick, &shared.zone, after, now) else {
+                    continue;
+                };
+                if !shared.claim(&running.spec.id, due).await {
+                    continue;
+                }
+                if now - due <= chrono::Duration::minutes(LATE_RUN_WINDOW_MINUTES) {
+                    let (reply, _) = tokio::sync::oneshot::channel();
+                    let run = ManualRun {
+                        request: timing::tick_at(tick, due),
+                        check_conditions: true,
+                        reply,
+                        due: Some(DueRun { at: due, now }),
+                    };
+                    if running.run_tx.try_send(run).is_ok() {
+                        continue;
+                    }
+                }
+                let summary = format!(
+                    "Didn't run at {}: the hub was not running then. It runs at its next time.",
+                    timing::when_words(&shared.zone, due, now)
+                );
+                shared.record(
+                    ctx,
+                    &running.spec,
+                    RoutineRun { outcome: RunOutcome::Missed, summary, at: now, due_at: Some(due) },
+                );
+            }
+        }
+        // Everything up to the tick before this one was seen by a running hub. This one is not
+        // counted yet: a routine due now claims it itself, before it acts.
+        {
+            let mut marks = shared.marks.lock();
+            if let Some(last) = ticks.last {
+                marks.hub_through = Some(marks.hub_through.map_or(last, |kept| kept.max(last)));
+            }
+            let ids: Vec<&str> = active.keys().map(String::as_str).collect();
+            marks.keep_only(&ids);
+        }
+        ticks.last = Some(now);
+        shared.keep_marks().await;
+        Self::note_sun_not_today(ctx, shared, active, now);
+    }
+
+    /// Records, once a day, that a sunrise or sunset routine does not happen today because
+    /// the sun does not rise or set here today.
+    fn note_sun_not_today(
+        ctx: &AdapterContext,
+        shared: &FlowShared,
+        active: &BTreeMap<String, RunningFlow>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let Ok(sun_schema) = SchemaName::parse(SUN_STATE_SCHEMA) else {
+            return;
+        };
+        let sun = {
+            let states = shared.states.lock();
+            conditions::StateLookup::latest_of_schema(&*states, &sun_schema)
+        };
+        let Some(sun) = sun else { return };
+        let today = shared.zone.local_date(now);
+        for running in active.values().filter(|r| r.spec.enabled) {
+            let Some(event) = timing::sun_event_of(&running.spec) else { continue };
+            let Some(reason) = timing::sun_not_today(event, &sun) else { continue };
+            let told_today = shared.runs.lock().get(&running.spec.id).is_some_and(|run| {
+                run.outcome == RunOutcome::NotToday && shared.zone.local_date(run.at) == today
+            });
+            if told_today {
+                continue;
+            }
+            shared.record(
+                ctx,
+                &running.spec,
+                RoutineRun {
+                    outcome: RunOutcome::NotToday,
+                    summary: format!("Won't run today: {reason}."),
+                    at: now,
+                    due_at: None,
+                },
+            );
         }
     }
 
@@ -2033,6 +2269,7 @@ fn admit_or_queue_script_run(
 /// Returns `true` (and counts the skip) when one of `spec`'s conditions does not hold, so
 /// the actions this trigger would start are skipped.
 fn skipped_for_conditions(
+    ctx: &AdapterContext,
     shared: &FlowShared,
     stats: &FlowEngineStats,
     spec: &FlowSpec,
@@ -2041,6 +2278,7 @@ fn skipped_for_conditions(
     match shared.unmet_condition(spec, trigger) {
         Some(index) => {
             stats.condition_skips.fetch_add(1, Ordering::Relaxed);
+            shared.record(ctx, spec, run_record(&shared.zone, spec, trigger, &[], true, None));
             tracing::debug!(
                 flow_id = %spec.id,
                 condition = index,
@@ -2061,10 +2299,27 @@ async fn run_flow_loop(
     shared: FlowShared,
     spec: FlowSpec,
     install_provenance: Provenance,
-    sub: Option<Subscription>,
+    mut sub: Option<Subscription>,
     mut run_rx: mpsc::Receiver<ManualRun>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
+    if spec.enabled && sub.is_none() {
+        // Wait for the hub to finish starting, then listen.
+        let mut gate = shared.gate.clone();
+        tokio::select! {
+            started = gate.wait_for(|open| *open) => {
+                if started.is_err() {
+                    return;
+                }
+            }
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => return,
+        }
+        sub = Some(ctx.subscribe_observer(spec.trigger_route.filter.clone(), spec.trigger_route.delivery));
+    }
+    if sub.is_some() {
+        stats.flows_listening.fetch_add(1, Ordering::Relaxed);
+    }
+    let time_routine = timing::is_time_routine(&spec);
     let mut state = FlowRuntimeState::new();
     let mut deferred: HashMap<String, DeferredEntry> = HashMap::new();
     let mode = spec.trigger_route.execution_mode;
@@ -2247,7 +2502,7 @@ async fn run_flow_loop(
                                     provenance,
                                     remaining_steps,
                                 } => {
-                                    if skipped_for_conditions(&shared, &stats, &spec, &entry.trigger) {
+                                    if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger) {
                                         continue;
                                     }
                                     let _ = admit_or_queue_script_run(
@@ -2279,10 +2534,10 @@ async fn run_flow_loop(
                             }
                         };
                         if let Some((payload, transform_prov)) = resolved {
-                            if skipped_for_conditions(&shared, &stats, &spec, &entry.trigger) {
+                            if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger) {
                                 continue;
                             }
-                            dispatch_outputs(
+                            let unresolved = dispatch_outputs(
                                 &ctx,
                                 &stats,
                                 &request_semaphore,
@@ -2293,17 +2548,26 @@ async fn run_flow_loop(
                                 install_provenance,
                                 transform_prov,
                             );
+                            shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &entry.trigger, &unresolved, false, None));
                         }
                     }
                 }
             }
             Some(run) = run_rx.recv() => {
-                stats.manual_runs.fetch_add(1, Ordering::Relaxed);
+                // A run by hand acts for whoever asked; a time routine's run for a time it was
+                // due acts as its trigger would have.
+                let by_hand = run.due.is_none();
+                if by_hand {
+                    stats.manual_runs.fetch_add(1, Ordering::Relaxed);
+                }
                 let unmet = if run.check_conditions {
                     shared.not_run_for(&spec, &run.request)
                 } else {
                     None
                 };
+                if unmet.is_some() && !by_hand {
+                    shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &[], true, run.due));
+                }
                 let answer = match unmet {
                     Some(not_run) => Err(not_run),
                     None => match flow_script_steps(&spec) {
@@ -2326,12 +2590,15 @@ async fn run_flow_loop(
                                 ScriptRunRequest {
                                     steps: steps.to_vec(),
                                     trigger: run.request.clone(),
-                                    for_caller: true,
+                                    for_caller: by_hand,
                                     payload: Value::Object(serde_json::Map::new()),
                                     provenance: run.request.provenance,
                                     remaining_steps: Vec::new(),
                                 },
                             );
+                            if started && !by_hand {
+                                shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &[], false, run.due));
+                            }
                             if started {
                                 Ok(())
                             } else {
@@ -2339,17 +2606,20 @@ async fn run_flow_loop(
                             }
                         }
                         None => {
-                            dispatch_outputs(
+                            let unresolved = dispatch_outputs(
                                 &ctx,
                                 &stats,
                                 &request_semaphore,
                                 &spec,
                                 &run.request,
-                                true,
+                                by_hand,
                                 &Value::Object(serde_json::Map::new()),
                                 install_provenance,
                                 run.request.provenance,
                             );
+                            if !by_hand {
+                                shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &unresolved, false, run.due));
+                            }
                             Ok(())
                         }
                     },
@@ -2368,8 +2638,17 @@ async fn run_flow_loop(
                 stats.events_received.fetch_add(1, Ordering::Relaxed);
                 let incoming = delivery.event;
 
-                if !evaluate_predicates(&spec.filter_predicates, &incoming) {
+                if !evaluate_predicates_in(&spec.filter_predicates, &incoming, &shared.zone) {
                     stats.events_filtered_out.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                    continue;
+                }
+                // A time routine acts once for each time it is due: a time already handled (run
+                // late when the hub started, or before a restart in the same minute) is not run
+                // again.
+                if time_routine && !shared.claim(&spec.id, timing::tick_time(&incoming)).await {
                     if let Some(ack) = delivery.ack {
                         ack.ack();
                     }
@@ -2390,13 +2669,13 @@ async fn run_flow_loop(
                         payload,
                         provenance: transform_prov,
                     } => {
-                        if skipped_for_conditions(&shared, &stats, &spec, &incoming) {
+                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming) {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }
                             continue;
                         }
-                        dispatch_outputs(
+                        let unresolved = dispatch_outputs(
                             &ctx,
                             &stats,
                             &request_semaphore,
@@ -2407,6 +2686,7 @@ async fn run_flow_loop(
                             install_provenance,
                             transform_prov,
                         );
+                        shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &incoming, &unresolved, false, None));
                     }
                     TransformOutcome::Suppressed => {}
                     TransformOutcome::Deferred {
@@ -2487,12 +2767,13 @@ async fn run_flow_loop(
                         provenance,
                         remaining_steps,
                     } => {
-                        if skipped_for_conditions(&shared, &stats, &spec, &incoming) {
+                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming) {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }
                             continue;
                         }
+                        shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &incoming, &[], false, None));
                         let _ = admit_or_queue_script_run(
                             &ctx,
                             &stats,
@@ -2527,6 +2808,9 @@ async fn run_flow_loop(
         }
     }
 
+    if sub.is_some() {
+        stats.flows_listening.fetch_sub(1, Ordering::Relaxed);
+    }
     // Flow removal or shutdown cancels every in-flight Script run, drops queued ones, and
     // waits briefly for the tasks so no run outlives the flow that started it.
     for (_, cancel) in active_runs.drain(..) {
@@ -2573,7 +2857,7 @@ fn dispatch_outputs(
     transformed_payload: &Value,
     install_provenance: Provenance,
     transform_provenance: Provenance,
-) {
+) -> Vec<Path> {
     let session = ctx
         .mint_stream_token(
             GrantTarget::PathGlob(PathGlob::any()),
@@ -2596,6 +2880,7 @@ fn dispatch_outputs(
         &[install_provenance, transform_provenance],
     );
 
+    let mut unresolved: Vec<Path> = Vec::new();
     if built.unresolved_count > 0 {
         stats
             .unresolved_targets
@@ -2605,6 +2890,12 @@ fn dispatch_outputs(
             unresolved = built.unresolved_count,
             "A routine skipped a step because its device is not in the hub"
         );
+        for action in &spec.emit_actions {
+            let path = action.target_path();
+            if resolve(path).is_none() && !unresolved.contains(path) {
+                unresolved.push(path.clone());
+            }
+        }
     }
 
     for out in built.events {
@@ -2694,6 +2985,81 @@ fn dispatch_outputs(
             },
         }
     }
+    unresolved
+}
+
+/// What a run that its trigger (or a time it was due) started did, as the routine's last run:
+/// `unresolved` are the devices it could not reach, `skipped` is set when a condition did not
+/// hold.
+fn run_record(
+    zone: &HomeZone,
+    spec: &FlowSpec,
+    trigger: &Event,
+    unresolved: &[Path],
+    skipped: bool,
+    due: Option<DueRun>,
+) -> RoutineRun {
+    let now = due.map_or_else(chrono::Utc::now, |due| due.now);
+    let time_routine = timing::is_time_routine(spec);
+    let due_at = match due {
+        Some(due) => Some(due.at),
+        None if time_routine => Some(zone::floor_minute(timing::tick_time(trigger))),
+        None => None,
+    };
+    let at_words = due_at
+        .map(|at| format!(" at {}", timing::when_words(zone, at, now)))
+        .unwrap_or_default();
+    // Its time did not happen because the clocks went forward: it ran at the end of the jump.
+    let moved = match (due, timing::exact_time_of(spec)) {
+        (None, Some((hour, minute, TimeZoneSpec::Local))) if time_routine => zone
+            .due_exact(timing::tick_time(trigger), hour, minute)
+            .filter(|exact| exact.moved_by_clock_change)
+            .map(|_| zone::clock_words(u32::from(hour), u32::from(minute))),
+        _ => None,
+    };
+    let late = due.filter(|due| zone::floor_minute(due.now) > zone::floor_minute(due.at));
+    if !unresolved.is_empty() {
+        let devices = unresolved.iter().map(Path::as_str).collect::<Vec<_>>().join(", ");
+        let summary = if unresolved.len() == 1 {
+            format!("Didn't finish{at_words}: a device it changes is not in the hub ({devices}), so that step was not done.")
+        } else {
+            format!("Didn't finish{at_words}: devices it changes are not in the hub ({devices}), so those steps were not done.")
+        };
+        return RoutineRun { outcome: RunOutcome::Failed, summary, at: now, due_at };
+    }
+    if skipped {
+        return RoutineRun {
+            outcome: RunOutcome::Skipped,
+            summary: format!("Didn't run{at_words}: one of its conditions did not hold."),
+            at: now,
+            due_at,
+        };
+    }
+    if let Some(due) = late {
+        return RoutineRun {
+            outcome: RunOutcome::RanLate,
+            summary: format!(
+                "Ran at {} instead of {}: the hub was not running at {}.",
+                zone.clock_words(due.now),
+                timing::when_words(zone, due.at, due.now),
+                zone.clock_words(due.at)
+            ),
+            at: now,
+            due_at,
+        };
+    }
+    if let Some(wanted) = moved {
+        return RoutineRun {
+            outcome: RunOutcome::RanLate,
+            summary: format!(
+                "Ran at {}: {wanted} did not happen today because the clocks went forward.",
+                zone.clock_words(timing::tick_time(trigger))
+            ),
+            at: now,
+            due_at,
+        };
+    }
+    RoutineRun { outcome: RunOutcome::Ran, summary: format!("Ran{at_words}."), at: now, due_at }
 }
 
 #[async_trait]
@@ -2726,6 +3092,7 @@ impl Adapter for FlowEngineAdapter {
                 flow_script_run_schema_name(),
                 flow_run_response_schema_name(),
                 device_toggle_response_schema_name(),
+                timing::routine_run_schema_name(),
             ],
             vec![
                 flow_upsert_request_schema_name(),
@@ -2817,10 +3184,39 @@ impl Adapter for FlowEngineAdapter {
             });
         }
 
+        let store = self.config.store.clone();
+        let kept_marks = match store.clone() {
+            Some(store) => tokio::task::spawn_blocking(move || store.load_schedule_marks())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
         let shared = FlowShared {
             states: Arc::clone(&self.scene_cache),
             scenes: Arc::clone(&self.scene_store),
+            zone: self.config.zone,
+            gate: self
+                .config
+                .start_gate
+                .clone()
+                .unwrap_or_else(|| watch::channel(true).1),
+            runs: Arc::default(),
+            marks: Arc::new(parking_lot::Mutex::new(kept_marks.clone().unwrap_or_default())),
+            marks_write: Arc::default(),
+            store,
         };
+        // Clock ticks, for the routines' times: the first one after the hub has finished
+        // starting runs (or records as missed) what came due while it was down or starting.
+        let tick_sub = ctx.subscribe_observer(
+            RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Exact(totem_adapter_sdk::schemas::clock_tick()),
+            )
+            .with_retained(false),
+            DeliveryClass::Latest { capacity: 16 },
+        );
+        let mut ticks = TickWatch { caught_up: kept_marks.is_none(), last: None };
         let mut active: BTreeMap<String, RunningFlow> = BTreeMap::new();
         for spec in &self.config.initial_flows {
             let running = Self::spawn_flow_task(
@@ -2858,6 +3254,15 @@ impl Adapter for FlowEngineAdapter {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         break;
+                    }
+                }
+                Some(delivery) = tick_sub.recv() => {
+                    if shared.started() {
+                        Self::on_clock_tick(&ctx, &shared, &active, &mut ticks, &delivery.event).await;
+                        self.stats.clock_ticks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
                     }
                 }
                 maybe_delivery = mgmt_sub.recv() => {
@@ -3009,15 +3414,24 @@ impl Adapter for FlowEngineAdapter {
                             Ok(()) => {
                                 let flows: Vec<FlowSpec> =
                                     active.values().map(|r| r.spec.clone()).collect();
+                                let runs = shared
+                                    .runs
+                                    .lock()
+                                    .iter()
+                                    .filter(|(id, _)| active.contains_key(*id))
+                                    .map(|(id, run)| (id.clone(), run.clone()))
+                                    .collect();
                                 FlowListResponse {
                                     ok: true,
                                     flows,
+                                    runs,
                                     error: None,
                                 }
                             }
                             Err(msg) => FlowListResponse {
                                 ok: false,
                                 flows: Vec::new(),
+                                runs: BTreeMap::new(),
                                 error: Some(msg),
                             },
                         };
@@ -3545,6 +3959,7 @@ fn spawn_manual_run(
             request: req.clone(),
             check_conditions: parsed.check_conditions,
             reply: reply_tx,
+            due: None,
         };
         let answer = match run_tx.try_send(run) {
             Ok(()) => {

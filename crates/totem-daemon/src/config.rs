@@ -1055,6 +1055,9 @@ log_format = "human"
 # The hub answers to localhost and to addresses such as 192.168.1.20. To open it by a name,
 # such as totem.home.arpa or the name of a reverse proxy, list the name here.
 # allowed_hosts = ["totem.home.arpa"]
+# The home's time zone, for "at 7 AM" in routines, weekdays, day headers and meter cycles.
+# Leave it out to use this computer's. A name from the time zone database:
+# time_zone = "Europe/Amsterdam"
 
 [vault]
 # Saved passwords and sign-ins for your devices, encrypted on disk.
@@ -1175,6 +1178,7 @@ max_active_candidates = 32
             }
         }
         self.daemon.host_policy()?;
+        self.daemon.home_zone()?;
 
         if let Some(vault) = &self.vault {
             // No passphrase is fine: the hub then seals the vault with its own
@@ -1683,10 +1687,9 @@ max_active_candidates = 32
                 require_path_prefix(&energy.owned_prefix, "energy.owned_prefix")?;
                 require_non_empty(&energy.subscribe_glob, "energy.subscribe_glob")?;
                 require_non_empty(&energy.currency, "energy.currency")?;
-                if !(-720..=840).contains(&energy.utc_offset_minutes) {
+                if let Some(offset) = energy.utc_offset_minutes.filter(|o| !(-720..=840).contains(o)) {
                     return Err(ConfigError::Validation(format!(
-                        "energy.utc_offset_minutes ({}) must be in [-720, 840]",
-                        energy.utc_offset_minutes
+                        "energy.utc_offset_minutes ({offset}) must be in [-720, 840]"
                     )));
                 }
                 require_non_negative_rate(
@@ -4480,9 +4483,22 @@ pub struct DaemonSection {
     /// naming anything else is refused, so a web page cannot reach the hub by pointing its
     /// own name at it.
     pub allowed_hosts: Vec<String>,
+    /// The home's one time zone, by its name in the time zone database (`Europe/Amsterdam`):
+    /// routines' times and weekdays, the app's and the command line's day headers, and meter
+    /// cycles are read in it. Unset means the zone of the computer the hub runs on.
+    pub time_zone: Option<String>,
 }
 
 impl DaemonSection {
+    /// The home's time zone: the one set in `time_zone`, else this computer's.
+    pub fn home_zone(&self) -> Result<totem_adapter_flow::HomeZone, ConfigError> {
+        match self.time_zone.as_deref().map(str::trim) {
+            Some(name) => totem_adapter_flow::HomeZone::named(name)
+                .map_err(|problem| ConfigError::Validation(format!("daemon.time_zone: {problem}"))),
+            None => Ok(totem_adapter_flow::HomeZone::of_this_computer()),
+        }
+    }
+
     /// The hub's one rule for keeping camera detections and doorbell rings in history.
     #[must_use]
     pub fn camera_event_history(&self) -> totem_adapter_sdk::schemas::CameraEventHistory {
@@ -4511,6 +4527,7 @@ impl Default for DaemonSection {
             ui_dir: None,
             keep_camera_events: false,
             allowed_hosts: Vec::new(),
+            time_zone: None,
         }
     }
 }
@@ -4530,6 +4547,7 @@ impl fmt::Debug for DaemonSection {
             .field("ui_dir", &self.ui_dir)
             .field("keep_camera_events", &self.keep_camera_events)
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("time_zone", &self.time_zone)
             .finish()
     }
 }
@@ -5694,8 +5712,9 @@ pub struct EnergySection {
     pub subscribe_glob: String,
     /// ISO 4217 currency code used in rolled-up Facts.
     pub currency: String,
-    /// Local UTC offset in minutes, used to bucket readings by day.
-    pub utc_offset_minutes: i32,
+    /// Local UTC offset in minutes, used to bucket readings by day. Unset follows the home's
+    /// time zone (`[daemon] time_zone`), at its offset when the hub starts.
+    pub utc_offset_minutes: Option<i32>,
     /// Fallback import price per kWh.
     pub default_import_rate: f64,
     /// Fallback export price per kWh.
@@ -5708,6 +5727,14 @@ pub struct EnergySection {
     pub bindings: Vec<EnergyBindingConfig>,
 }
 
+impl EnergySection {
+    /// The offset from UTC, in minutes, readings are bucketed into days with: the one set,
+    /// else the home's time zone's at `now`.
+    pub fn day_offset_minutes(&self, home: &totem_adapter_flow::HomeZone, now: chrono::DateTime<chrono::Utc>) -> i32 {
+        self.utc_offset_minutes.unwrap_or_else(|| home.offset_minutes_at(now))
+    }
+}
+
 impl Default for EnergySection {
     fn default() -> Self {
         Self {
@@ -5715,7 +5742,7 @@ impl Default for EnergySection {
             owned_prefix: "/adapters/energy".to_string(),
             subscribe_glob: "/**".to_string(),
             currency: "USD".to_string(),
-            utc_offset_minutes: 0,
+            utc_offset_minutes: None,
             default_import_rate: 0.15,
             default_export_rate: 0.05,
             emit_on_update: true,
@@ -12395,6 +12422,26 @@ radius_m = 150.0
         assert!(
             matches!(err, ConfigError::Validation(message) if message.contains("webhook_secrets"))
         );
+    }
+
+    #[test]
+    fn energy_days_follow_the_home_time_zone_unless_an_offset_is_set() {
+        let config = DaemonConfig::from_toml_str_with_env(
+            &minimal_toml("time_zone = \"Asia/Kolkata\"\n\n[energy]\nenabled = true\n"),
+            |_| None,
+        )
+        .expect("valid");
+        let home = config.daemon.home_zone().expect("a zone");
+        let energy = config.energy.expect("energy");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-05T12:00:00Z").unwrap().to_utc();
+        assert_eq!(energy.day_offset_minutes(&home, now), 330);
+        let set = EnergySection { utc_offset_minutes: Some(60), ..energy };
+        assert_eq!(set.day_offset_minutes(&home, now), 60);
+
+        let unknown = DaemonConfig::from_toml_str_with_env(&minimal_toml("time_zone = \"Mars/Base\"\n"), |_| None)
+            .and_then(|config| config.validate());
+        let message = format!("{}", unknown.expect_err("refused"));
+        assert!(message.contains("daemon.time_zone") && message.contains("Mars/Base"), "{message}");
     }
 
     #[test]

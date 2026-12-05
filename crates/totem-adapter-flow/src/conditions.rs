@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use totem_adapter_sdk::totem_core::{Event, Path, SchemaName};
 
-use crate::eval::evaluate_predicate_on_payload;
 use crate::scene::SceneStateCache;
 use crate::spec::{validate_predicate_public, FilterPredicate};
 
@@ -170,10 +169,22 @@ pub fn evaluate_condition(
     now: DateTime<Utc>,
     lookup: &dyn StateLookup,
 ) -> bool {
+    evaluate_condition_in(condition, trigger, now, lookup, &crate::eval::default_home_zone())
+}
+
+/// [`evaluate_condition`], reading local times in `zone`.
+pub fn evaluate_condition_in(
+    condition: &StateCondition,
+    trigger: &Event,
+    now: DateTime<Utc>,
+    lookup: &dyn StateLookup,
+    zone: &crate::zone::HomeZone,
+) -> bool {
     match condition {
         StateCondition::Time { predicate } => {
             let clock = json!({ "emitted_at": now.to_rfc3339() });
-            is_time_only(predicate, 0) && evaluate_predicate_on_payload(predicate, trigger, &clock)
+            is_time_only(predicate, 0)
+                && crate::eval::evaluate_predicate_on_payload_in(predicate, trigger, &clock, zone)
         }
         StateCondition::Sun { daytime } => {
             let Ok(schema) = SchemaName::parse(SUN_STATE_SCHEMA) else {
@@ -188,9 +199,9 @@ pub fn evaluate_condition(
             path,
             schema,
             predicate,
-        } => lookup
-            .latest(path, schema)
-            .is_some_and(|payload| evaluate_predicate_on_payload(predicate, trigger, &payload)),
+        } => lookup.latest(path, schema).is_some_and(|payload| {
+            crate::eval::evaluate_predicate_on_payload_in(predicate, trigger, &payload, zone)
+        }),
     }
 }
 
@@ -216,9 +227,20 @@ pub fn first_unmet_condition(
     now: DateTime<Utc>,
     lookup: &dyn StateLookup,
 ) -> Option<usize> {
+    first_unmet_condition_in(conditions, trigger, now, lookup, &crate::eval::default_home_zone())
+}
+
+/// [`first_unmet_condition`], reading local times in `zone`.
+pub fn first_unmet_condition_in(
+    conditions: &[StateCondition],
+    trigger: &Event,
+    now: DateTime<Utc>,
+    lookup: &dyn StateLookup,
+    zone: &crate::zone::HomeZone,
+) -> Option<usize> {
     conditions
         .iter()
-        .position(|condition| !evaluate_condition(condition, trigger, now, lookup))
+        .position(|condition| !evaluate_condition_in(condition, trigger, now, lookup, zone))
 }
 
 #[cfg(test)]

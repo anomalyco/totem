@@ -97,6 +97,10 @@ axum = "0.8"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+# The IANA time zone database, built in: the home's time zone never needs the network.
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+# The computer's own time zone name, for a hub that was not given one.
+iana-time-zone = "0.1"
 futures-util = "0.3"
 getrandom = "0.4"
 hmac = "0.12"

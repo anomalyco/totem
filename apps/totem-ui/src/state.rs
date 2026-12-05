@@ -1073,6 +1073,8 @@ pub enum Msg {
 /// Complete UI application state.
 pub struct State {
     pub config: ConnectionConfig,
+    /// The home's time zone, as the hub says it: Activity's days and times are read in it.
+    pub home_zone: Option<crate::activity::HomeZone>,
     pub app_handle: Option<AppHandle<State>>,
     pub color_scheme: ColorScheme,
     pub section: Section,
@@ -1239,6 +1241,7 @@ impl State {
         };
         Self {
             config,
+            home_zone: None,
             app_handle: None,
             color_scheme: ColorScheme::Dark,
             section: Section::Home,
@@ -3714,6 +3717,13 @@ fn apply_incoming_event(state: &mut State, event: Event) -> Vec<Effect> {
 
 /// [`apply_incoming_event`] once the app knows whether the event's device is new.
 fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
+    if event.path == crate::activity::TIME_ZONE_PATH
+        && event.schema == crate::activity::TIME_ZONE_SCHEMA
+        && matches!(event.kind, EventKind::Fact)
+        && let Some(zone) = crate::activity::HomeZone::from_payload(&event.payload)
+    {
+        state.home_zone = Some(zone);
+    }
     if event.path == crate::rooms::LAYOUT_PATH
         && event.schema == crate::rooms::LAYOUT_SCHEMA
         && matches!(event.kind, EventKind::Fact)
@@ -5882,6 +5892,12 @@ pub fn describe_approval_headline(
 pub fn human_event_headline(ev: &Event) -> String {
     let actor = human_actor_name(&ev.emitter);
     match ev.schema.as_str() {
+        // A routine that did not run as planned says what happened, in its own words.
+        "routine.run@1" => ev
+            .payload
+            .get("summary")
+            .and_then(Value::as_str)
+            .map_or_else(|| "Routine".to_owned(), str::to_owned),
         "grant.ask@1" => "Paused for your approval".to_owned(),
         "grant.approved@1" => "Allowed by you".to_owned(),
         "grant.denied@1" => "Denied by you".to_owned(),
