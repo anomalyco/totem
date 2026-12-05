@@ -49,6 +49,13 @@
 //! device's state again. A pushed frame carries no sequence, so one the device sent before a
 //! command but that arrives after its reply cannot be told from a later change, and is applied.
 //!
+//! Every poll answer, pushed frame and command reply is a whole state document, and the codec's
+//! own state (which segments exist, what the device can do) is folded from it. A document is
+//! folded in, and its deltas applied, only when it is not older than the one the state was last
+//! folded from: a poll answer or a frame counts from when it was asked for or received, a
+//! command reply from when the command went out. The fold reads and writes the state under one
+//! lock, so nothing learned while a command was awaiting its reply is lost.
+//!
 //! # Provenance
 //!
 //! The adapter declares [`PrincipalKind::ExternalUntrusted`], so every fact and every command
@@ -397,6 +404,32 @@ struct ShellState {
     /// The last payload emitted per `(thing key, schema tag)`, so an unchanged reading is not
     /// re-emitted.
     snapshots: BTreeMap<(String, String), Value>,
+    /// When the document `codec_state` was last folded from was asked for, received or sent.
+    folded_as_of: Option<Document>,
+}
+
+/// Where a state document came from, and when, in the order the fence keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Document {
+    /// A poll answer, stamped when the read went out, or a frame, stamped when it arrived.
+    Read(FenceStamp),
+    /// A command reply, stamped when the command went out.
+    Command(FenceStamp),
+}
+
+impl Document {
+    /// Whether this document may be folded over state last folded from `folded`.
+    ///
+    /// A read that left after a command went out may describe the device after it, so a read
+    /// at the command's own stamp is newer and a command reply at a read's stamp is not.
+    fn is_not_older_than(self, folded: Option<Document>) -> bool {
+        match (self, folded) {
+            (_, None) => true,
+            (Self::Read(this), Some(Self::Read(that) | Self::Command(that))) => this >= that,
+            (Self::Command(this), Some(Self::Read(that))) => this > that,
+            (Self::Command(this), Some(Self::Command(that))) => this >= that,
+        }
+    }
 }
 
 /// Shared state every hook and handler of one adapter instance reads.
@@ -427,6 +460,35 @@ impl WledShared {
     #[must_use]
     pub fn codec_state(&self) -> WledState {
         self.shell.lock().codec_state.clone()
+    }
+
+    /// Folds one state document into the codec's state, reading and writing it under one lock,
+    /// and returns what `decode` produced, or `None` when the document is older than the one the
+    /// state was last folded from; see the module documentation.
+    fn fold_document<T>(
+        &self,
+        document: Document,
+        decode: impl FnOnce(&WledState) -> SdkResult<(WledState, T)>,
+    ) -> SdkResult<Option<T>> {
+        let mut shell = self.shell.lock();
+        if !document.is_not_older_than(shell.folded_as_of) {
+            return Ok(None);
+        }
+        let (next, produced) = decode(&shell.codec_state)?;
+        shell.codec_state = next;
+        shell.folded_as_of = Some(document);
+        Ok(Some(produced))
+    }
+
+    /// Folds a capability answer into the codec's state, reading and writing it under one lock.
+    fn fold_capabilities(
+        &self,
+        decode: impl FnOnce(&WledState) -> Result<WledState, AlgebraError>,
+    ) -> Result<(), AlgebraError> {
+        let mut shell = self.shell.lock();
+        let next = decode(&shell.codec_state)?;
+        shell.codec_state = next;
+        Ok(())
     }
 
     /// Whether `key` is currently mounted and therefore commandable.
@@ -637,14 +699,16 @@ async fn handle_command(
         Fetched::Status(status) => return Err(device_status_error(shared, &state, &key, status)),
     };
 
-    let (next, deltas, _payload) = shared
-        .codec
-        .decode_command_response(&state, &key, 200, &bytes)
-        .map_err(algebra_error)?;
-    {
-        let mut shell = shared.shell.lock();
-        shell.codec_state = next;
-    }
+    let folded = shared.fold_document(Document::Command(stamp), |current| {
+        let (next, deltas, _payload) = shared
+            .codec
+            .decode_command_response(current, &key, 200, &bytes)
+            .map_err(algebra_error)?;
+        Ok((next, deltas))
+    })?;
+    // `None`: a newer poll answer, frame or reply was folded in while this command was in flight,
+    // and this reply is older than it.
+    let deltas = folded.unwrap_or_default();
     apply_fenced(&req.runtime, &deltas, |delta_key| {
         if *delta_key == key {
             publish
@@ -685,13 +749,9 @@ async fn poll_state(rt: &AdapterRuntime<WledShared>) -> SdkResult<()> {
     // Taken before the read goes out: a command sent after this makes its answer stale.
     let stamp = shared.fence.lock().read_started();
     let fetched = fetch(shared, Method::GET, &url, None::<&Value>).await?;
-    let state = shared.codec_state();
 
-    let (next, deltas) = match fetched {
-        Fetched::Body(bytes) => shared
-            .codec
-            .decode_state(&state, 200, &bytes)
-            .map_err(algebra_error)?,
+    let bytes = match fetched {
+        Fetched::Body(bytes) => bytes,
         Fetched::Status(status) => {
             return Err(algebra_error(AlgebraError::UnexpectedStatus {
                 status,
@@ -699,12 +759,15 @@ async fn poll_state(rt: &AdapterRuntime<WledShared>) -> SdkResult<()> {
             }));
         }
     };
-
-    {
-        let mut shell = shared.shell.lock();
-        shell.codec_state = next;
+    let folded = shared.fold_document(Document::Read(stamp), |current| {
+        shared
+            .codec
+            .decode_state(current, 200, &bytes)
+            .map_err(algebra_error)
+    })?;
+    if let Some(deltas) = folded {
+        apply_read(rt, stamp, &deltas);
     }
-    apply_read(rt, stamp, &deltas);
     Ok(())
 }
 
@@ -717,12 +780,9 @@ async fn sync_capabilities(rt: &AdapterRuntime<WledShared>) -> SdkResult<()> {
 
     let info_url = shared.url_for(&shared.codec.info_spec())?;
     if let Fetched::Body(bytes) = fetch(shared, Method::GET, &info_url, None::<&Value>).await? {
-        let state = shared.codec_state();
-        let next = shared
-            .codec
-            .decode_info(&state, 200, &bytes)
+        shared
+            .fold_capabilities(|current| shared.codec.decode_info(current, 200, &bytes))
             .map_err(algebra_error)?;
-        shared.shell.lock().codec_state = next;
     }
 
     for (spec, effects) in [
@@ -734,14 +794,15 @@ async fn sync_capabilities(rt: &AdapterRuntime<WledShared>) -> SdkResult<()> {
         let Fetched::Body(bytes) = fetched else {
             continue;
         };
-        let state = shared.codec_state();
-        let decoded = if effects {
-            shared.codec.decode_effects(&state, 200, &bytes)
-        } else {
-            shared.codec.decode_palettes(&state, 200, &bytes)
-        };
+        let decoded = shared.fold_capabilities(|current| {
+            if effects {
+                shared.codec.decode_effects(current, 200, &bytes)
+            } else {
+                shared.codec.decode_palettes(current, 200, &bytes)
+            }
+        });
         match decoded {
-            Ok(next) => shared.shell.lock().codec_state = next,
+            Ok(()) => {}
             Err(err) => {
                 warn!(error = %err, "WLED list endpoint unusable; keeping the adapter bound")
             }
@@ -801,15 +862,17 @@ async fn run_push(rt: AdapterRuntime<WledShared>) -> SdkResult<()> {
                         }
                         Step::Idle => continue,
                         Step::Frame(Ok(Some(text))) => {
-                            let state = shared.codec_state();
-                            match shared.codec.decode_frame(&state, &text) {
-                                Ok((next, deltas)) => {
-                                    {
-                                        let mut shell = shared.shell.lock();
-                                        shell.codec_state = next;
-                                    }
-                                    apply_deltas(&rt, &deltas);
-                                }
+                            // A frame is the device's word as of when it arrived.
+                            let stamp = shared.fence.lock().read_started();
+                            let folded = shared.fold_document(Document::Read(stamp), |current| {
+                                shared
+                                    .codec
+                                    .decode_frame(current, &text)
+                                    .map_err(algebra_error)
+                            });
+                            match folded {
+                                Ok(Some(deltas)) => apply_deltas(&rt, &deltas),
+                                Ok(None) => {}
                                 Err(err) => warn!(error = %err, "WLED frame rejected"),
                             }
                         }
@@ -888,7 +951,9 @@ fn next_backoff(current: Duration, max: Duration) -> Duration {
 /// Thing commanded since (see the module documentation).
 fn apply_read(rt: &AdapterRuntime<WledShared>, stamp: FenceStamp, deltas: &[ThingDelta]) {
     let fence = &rt.state().fence;
-    apply_fenced(rt, deltas, |key| fence.lock().is_current(key.as_str(), stamp));
+    apply_fenced(rt, deltas, |key| {
+        fence.lock().is_current(key.as_str(), stamp)
+    });
 }
 
 /// Applies the deltas for which `current` holds; a removal is always applied.
