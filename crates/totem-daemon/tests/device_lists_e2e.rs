@@ -290,3 +290,110 @@ async fn no_integration_leaves_a_removed_or_turned_off_device_listed() {
         assert!(checked.contains(&id), "{id} mounted nothing; walked {checked:?}");
     }
 }
+
+/// What a vault holds at `key`'s place for integration `id`, read with the hub stopped.
+fn sealed(dir: &FsPath, id: &str, key: &str) -> Option<Vec<u8>> {
+    let target = catalog::secret_target(id, key).expect("a vault place");
+    let vault = totem_adapter_vault::VaultStore::encrypted_file(dir.join("vault.bin"), VAULT_PASSPHRASE.as_bytes())
+        .expect("vault opens");
+    vault
+        .get(&PrincipalId::new(&target.owner).expect("owner"), &target.name)
+        .expect("vault reads")
+        .map(|entry| entry.value.as_bytes().to_vec())
+}
+
+/// Renames one device of `spec` on its own hub and checks every secret saved for it moved
+/// with it, unchanged. Returns what went wrong.
+async fn rename_keeps_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<String> {
+    let id = spec.id;
+    let dir = TempDir::new();
+    let mut problems = Vec::new();
+    let secrets: Vec<&FieldSpec> = group.items.iter().filter(|field| field.kind == FieldKind::Secret).collect();
+
+    // Add one device with every secret its form takes (and the user name a secret is sealed
+    // with), plus a second device that is left alone.
+    let mut first = item(group, 1, "Alpha unit");
+    for field in &secrets {
+        let value = match field.key {
+            "local_key" => "0123456789abcdef".to_string(),
+            other => format!("{other}-of-alpha"),
+        };
+        first[field.key] = json!(value);
+        if let catalog::Seal::WithUser(user) = field.seal {
+            first[user] = json!("alpha-user");
+        }
+    }
+    // A camera signs in with a user name and its password.
+    if group.items.iter().any(|field| field.key == "username" && field.kind == FieldKind::Text) {
+        first["username"] = json!("alpha-user");
+    }
+    let mut values = top_level_values(&spec);
+    values.insert(group.key.to_string(), json!([first, item(group, 2, "Bravo unit")]));
+    let daemon = start(&dir.0).await;
+    let api = Api::new(&daemon);
+    let (status, body) = api
+        .call(reqwest::Method::POST, &format!("/v1/integrations/{id}"), Some(json!({ "values": values })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{id} could not be added: {body}");
+    daemon.shutdown().await.expect("clean shutdown");
+    let key = |device: &str, field: &str| format!("{}.{device}.{field}", group.key);
+    let before: Vec<Option<Vec<u8>>> = secrets.iter().map(|field| sealed(&dir.0, id, &key("alpha-unit", field.key))).collect();
+    assert!(before.iter().all(Option::is_some), "{id}: the secrets were not saved");
+
+    // Rename it in place, the way the app and the command line do, sending no secret.
+    let daemon = start(&dir.0).await;
+    let api = Api::new(&daemon);
+    let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
+    let mut list = settings["values"][group.key].clone();
+    list[0]["name"] = json!("Porch unit");
+    let (status, body) = api
+        .call(
+            reqwest::Method::PATCH,
+            &format!("/v1/integrations/{id}"),
+            Some(json!({ "values": { group.key: list } })),
+        )
+        .await;
+    if status != StatusCode::OK {
+        problems.push(format!("{id}: the rename was refused: {body}"));
+    }
+    let (_, settings) = api.call(reqwest::Method::GET, &format!("/v1/integrations/{id}/settings"), None).await;
+    for field in &secrets {
+        let shown = &settings["secrets"][key("porch-unit", field.key)]["saved"];
+        if shown != &json!(true) {
+            problems.push(format!("{id}: {} shows as not saved after the rename: {settings}", field.key));
+        }
+    }
+    daemon.shutdown().await.expect("clean shutdown");
+
+    for (field, before) in secrets.iter().zip(before) {
+        if sealed(&dir.0, id, &key("porch-unit", field.key)) != before {
+            problems.push(format!("{id}: {} did not move with the device", field.key));
+        }
+        if sealed(&dir.0, id, &key("alpha-unit", field.key)).is_some() {
+            problems.push(format!("{id}: the old copy of {} was kept", field.key));
+        }
+    }
+    problems
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renaming_a_device_keeps_every_secret_saved_for_it() {
+    let walks: Vec<_> = list_integrations()
+        .into_iter()
+        .filter(|(_, group)| {
+            group.items.iter().any(|field| field.key == "name")
+                && group.items.iter().any(|field| field.kind == FieldKind::Secret)
+        })
+        .map(|(spec, group)| (spec.id, tokio::spawn(rename_keeps_secrets(spec, group))))
+        .collect();
+    let mut problems = Vec::new();
+    let mut walked = Vec::new();
+    for (id, walk) in walks {
+        problems.extend(walk.await.unwrap_or_else(|err| panic!("{id}: {err}")));
+        walked.push(id);
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    for id in ["shelly", "camera", "tuya", "irrigation", "tplink", "frigate"] {
+        assert!(walked.contains(&id), "{id} was not walked: {walked:?}");
+    }
+}

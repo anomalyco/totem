@@ -1204,6 +1204,71 @@ pub fn slug(name: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// One device renamed in a change: in list `group`, the item saved as `from` is sent as `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Renamed {
+    pub group: &'static str,
+    pub from: String,
+    pub to: String,
+}
+
+impl Renamed {
+    /// The key `key` (`<group>.<from>.<field>`) has after the rename, if it belongs to the
+    /// renamed device.
+    pub fn moved_key(&self, key: &str) -> Option<String> {
+        let field = key.strip_prefix(&format!("{}.{}.", self.group, self.from))?;
+        Some(format!("{}.{}.{field}", self.group, self.to))
+    }
+}
+
+/// The devices a change renames, found by position: an item whose name changed, where the old
+/// name is gone from the new list and the new name was not in the saved list, is the same
+/// device under a new name. That is how both the app and `totem integrations change
+/// --set devices.2.name=...` rename one: in place.
+pub fn renamed_items(spec: &Spec, saved: &BTreeMap<String, Value>, submitted: &FieldValues) -> Vec<Renamed> {
+    let mut out = Vec::new();
+    for group in spec.fields.iter().filter(|field| field.kind == FieldKind::Group) {
+        if !group.items.iter().any(|item| item.key == "name") {
+            continue;
+        }
+        let names = |items: Option<&Value>, typed: bool| -> Vec<Option<String>> {
+            items
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|item| {
+                            let raw = item.get("name").and_then(Value::as_str)?;
+                            if typed { slug(raw) } else { Some(raw.to_string()) }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let Some(sent) = submitted.get(group.key) else {
+            continue;
+        };
+        let before = names(saved.get(group.key), false);
+        let after = names(Some(sent), true);
+        for (old, new) in before.iter().zip(after.iter()) {
+            let (Some(old), Some(new)) = (old, new) else {
+                continue;
+            };
+            if old != new
+                && !after.iter().any(|name| name.as_deref() == Some(old.as_str()))
+                && !before.iter().any(|name| name.as_deref() == Some(new.as_str()))
+            {
+                out.push(Renamed {
+                    group: group.key,
+                    from: old.clone(),
+                    to: new.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Checks `submitted` against `spec`.
 ///
 /// `current` holds the saved non-secret values (on a change, unsent fields keep them) and
@@ -3216,5 +3281,40 @@ mod tests {
                 assert!(!lower.contains(banned), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_device_renamed_in_place_is_told_apart_from_one_removed_and_one_added() {
+        let spec = spec("shelly").unwrap();
+        let saved: BTreeMap<String, Value> = [(
+            "devices".to_string(),
+            serde_json::json!([{"name": "kitchen"}, {"name": "hall"}, {"name": "porch"}]),
+        )]
+        .into_iter()
+        .collect();
+        let sent = |names: &[&str]| -> FieldValues {
+            let items: Vec<Value> = names.iter().map(|name| serde_json::json!({"name": name})).collect();
+            [("devices".to_string(), Value::Array(items))].into_iter().collect()
+        };
+        let renamed = |names: &[&str]| -> Vec<(String, String)> {
+            renamed_items(&spec, &saved, &sent(names))
+                .into_iter()
+                .map(|renamed| (renamed.from, renamed.to))
+                .collect()
+        };
+        // Renamed in place: the second device is now "Front hall".
+        assert_eq!(renamed(&["Kitchen", "Front hall", "Porch"]), vec![("hall".into(), "front-hall".into())]);
+        // Reordered, or one removed: nobody was renamed.
+        assert!(renamed(&["Porch", "Kitchen", "Hall"]).is_empty());
+        assert!(renamed(&["Kitchen", "Porch"]).is_empty());
+        // One removed and a new one added at the end is not a rename of the last.
+        assert!(renamed(&["Kitchen", "Hall", "Porch", "Garage"]).is_empty());
+        // A new name that was another device's is not a rename.
+        assert!(renamed(&["Kitchen", "Porch", "Porch light"]).is_empty());
+        let moved = Renamed { group: "devices", from: "hall".into(), to: "front-hall".into() };
+        assert_eq!(moved.moved_key("devices.hall.password").as_deref(), Some("devices.front-hall.password"));
+        assert_eq!(moved.moved_key("devices.hallway.password"), None);
+        // Nothing sent for the list: nothing renamed.
+        assert!(renamed_items(&spec, &saved, &FieldValues::new()).is_empty());
     }
 }

@@ -29,7 +29,7 @@ use totem_adapter_setup::{
     HuePairer, LutronPairer, RealHuePairer, RealLutronPairer, SetupFlowKind, SetupFlowListRequest,
     SetupFlowStartRequest, SetupFlowStatus, SetupFlowStepRequest, StepAction, StepResponse,
 };
-use totem_adapter_vault::{SecretKind, VaultStore};
+use totem_adapter_vault::{SecretEntry, SecretKind, VaultStore};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Grant, GrantEffect, GrantTarget, Path as TotemPath, PathGlob, PrincipalId, PrincipalKind,
@@ -888,6 +888,80 @@ impl Inner {
         })
     }
 
+    /// Copies the saved secrets of each renamed device to where the device's new name keeps
+    /// them, unless a new value was sent. Returns the new places (value key -> handle); the
+    /// old copies go once the new settings are in use.
+    ///
+    /// Each place is tied to the device: a device that runs as its own Adapter can only read
+    /// secrets sealed under its own name, so moving the handle alone would not do.
+    fn carry_secrets(
+        &self,
+        spec: &Spec,
+        renames: &[catalog::Renamed],
+        saved: &BTreeMap<String, String>,
+        values: &Validated,
+    ) -> AdminResult<BTreeMap<String, String>> {
+        let mut carried = BTreeMap::new();
+        if renames.is_empty() || spec.engine != Engine::Generic {
+            return Ok(carried);
+        }
+        let Some(vault) = self.vault() else {
+            return Ok(carried);
+        };
+        for rename in renames {
+            for (key, handle) in saved {
+                let Some(new_key) = rename.moved_key(key) else {
+                    continue;
+                };
+                if values.secrets.contains_key(&new_key) {
+                    continue;
+                }
+                let found = Self::secret_places(spec.id, key, handle)
+                    .into_iter()
+                    .find_map(|(owner, name)| vault.get(&owner, &name).ok().flatten());
+                let Some(entry) = found else {
+                    continue;
+                };
+                let target = catalog::secret_target(spec.id, &new_key)
+                    .ok_or_else(|| internal(format!("no vault place for {new_key}")))?;
+                let owner = PrincipalId::new(&target.owner).map_err(internal)?;
+                let moved = SecretEntry::new(
+                    owner,
+                    target.name.clone(),
+                    catalog::secret_host(&new_key, values).into_iter().collect(),
+                    entry.metadata.kind,
+                    entry.value.clone(),
+                    entry.metadata.expires_at,
+                );
+                if let Err(problem) = vault.put(moved) {
+                    self.forget_secrets(spec.id, &carried, &BTreeMap::new());
+                    return Err(internal(problem));
+                }
+                carried.insert(new_key, target.handle);
+            }
+        }
+        Ok(carried)
+    }
+
+    /// Where the secret saved at `key` under `handle` is sealed.
+    fn secret_places(id: &str, key: &str, handle: &str) -> Vec<(PrincipalId, String)> {
+        let mut places: Vec<(PrincipalId, String)> = Vec::new();
+        // A flat handle names no owner: the place it was sealed in follows from its key.
+        match catalog::secret_target(id, key).filter(|target| target.handle == handle) {
+            Some(target) => {
+                if let Ok(owner) = PrincipalId::new(&target.owner) {
+                    places.push((owner, target.name));
+                }
+            }
+            None => {
+                if let Ok(place) = totem_adapter_setup::parse_vault_handle(handle) {
+                    places.push(place);
+                }
+            }
+        }
+        places
+    }
+
     /// Deletes vault secrets the hub sealed that the new settings no longer use.
     fn forget_secrets(&self, id: &str, old: &BTreeMap<String, String>, keep: &BTreeMap<String, String>) {
         let Some(vault) = self.vault() else {
@@ -895,20 +969,7 @@ impl Inner {
         };
         let kept: BTreeSet<&String> = keep.values().collect();
         for (key, handle) in old.iter().filter(|(_, handle)| !kept.contains(handle)) {
-            let mut places: Vec<(PrincipalId, String)> = Vec::new();
-            // A flat handle names no owner: the place it was sealed in follows from its key.
-            match catalog::secret_target(id, key).filter(|target| &target.handle == handle) {
-                Some(target) => {
-                    if let Ok(owner) = PrincipalId::new(&target.owner) {
-                        places.push((owner, target.name));
-                    }
-                }
-                None => {
-                    if let Ok(place) = totem_adapter_setup::parse_vault_handle(handle) {
-                        places.push(place);
-                    }
-                }
-            }
+            let mut places = Self::secret_places(id, key, handle);
             // A Hue pairing also sealed the bridge's streaming key next to the app key.
             if id == "hue" {
                 if let Some(stem) = handle.strip_suffix(".application_key") {
@@ -982,13 +1043,20 @@ impl Inner {
         if enabled && Self::watch_only(&config) && spec.controls_devices {
             return Err(watch_only());
         }
-        let saved_secrets: BTreeSet<String> = saved
+        let submitted = request.values.unwrap_or_default();
+        // A renamed device is the same device: its saved passwords and keys count as saved
+        // under its new name, so a rename neither drops them nor asks for them again.
+        let renames = catalog::renamed_items(&spec, &saved.values, &submitted);
+        let mut saved_secrets: BTreeSet<String> = saved
             .secrets
             .iter()
             .filter(|(_, present)| **present)
             .map(|(key, _)| key.clone())
             .collect();
-        let submitted = request.values.unwrap_or_default();
+        for rename in &renames {
+            let moved: Vec<String> = saved_secrets.iter().filter_map(|key| rename.moved_key(key)).collect();
+            saved_secrets.extend(moved);
+        }
         let cidrs = local_cidrs(&config);
         let ports = offered_serial_ports(&config);
         let validated = catalog::validate_values(
@@ -1002,12 +1070,28 @@ impl Inner {
         if !validated.secrets.is_empty() && self.vault().is_none() {
             return Err(vault_off());
         }
+        let carried = self.carry_secrets(&spec, &renames, &saved.handles, &validated)?;
         let handles = if submitted.is_empty() {
             saved.handles.clone()
         } else {
-            self.secret_handles(&spec, &validated, &saved.handles)?
+            let mut kept = saved.handles.clone();
+            kept.extend(carried.iter().map(|(key, handle)| (key.clone(), handle.clone())));
+            match self.secret_handles(&spec, &validated, &kept) {
+                Ok(handles) => handles,
+                Err(problem) => {
+                    self.forget_secrets(id, &carried, &BTreeMap::new());
+                    return Err(problem);
+                }
+            }
         };
-        let response = self.apply(&mut books, &spec, &validated, &handles, enabled).await?;
+        let response = match self.apply(&mut books, &spec, &validated, &handles, enabled).await {
+            Ok(response) => response,
+            Err(problem) => {
+                // The saved settings still name the old copies; drop the new ones.
+                self.forget_secrets(id, &carried, &BTreeMap::new());
+                return Err(problem);
+            }
+        };
         self.forget_secrets(id, &saved.handles, &handles);
         Ok(response)
     }
