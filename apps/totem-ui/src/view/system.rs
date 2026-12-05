@@ -370,7 +370,7 @@ fn adapters_table(s: &State, k: &Kit) -> El {
         .px(18.0)
         .center_y()
         .gap(12.0)
-        .child(hdr_cell(k, "ADAPTER", 160.0))
+        .child(hdr_cell(k, "PART", 160.0))
         .child(hdr_flex(k, "PRINCIPAL", 1.1))
         .child(hdr_flex(k, "SANDBOX", 1.0))
         .child(
@@ -381,8 +381,8 @@ fn adapters_table(s: &State, k: &Kit) -> El {
                 .align(Align::End),
         )
         .child(
-            text("GRANTS")
-                .w(60.0)
+            text("PERMISSIONS")
+                .w(96.0)
                 .font(ty_overline())
                 .color(k.c.text_muted)
                 .align(Align::End),
@@ -473,7 +473,7 @@ fn adapter_row(k: &Kit, ad: &AdapterSummary, expanded: bool) -> El {
         )
         .child(
             text(ad.grants.to_string())
-                .w(60.0)
+                .w(96.0)
                 .font(ty_mono_strong())
                 .color(k.c.text_muted)
                 .align(Align::End),

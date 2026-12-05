@@ -142,3 +142,37 @@ fn what_just_happened_on_routines_is_its_own_line_not_part_of_where_the_list_is_
         );
     }
 }
+
+/// Words the app never shows a person; the hub's own names for what a person calls an
+/// integration, an approval, a device or the hub.
+fn internal_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '/' && c != '@' && c != '.' && c != '-' && c != '_')
+        .filter(|word| !word.contains(['/', '@']) && !word.trim_matches('.').contains('.'))
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| {
+            let lower = word.to_ascii_lowercase();
+            matches!(lower.as_str(), "adapter" | "adapters" | "grant" | "grants" | "bus")
+                || matches!(*word, "Thing" | "Things")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn no_scene_shows_the_hubs_internal_words() {
+    let mut found = Vec::new();
+    for (name, ..) in crate::snapshot_plan() {
+        let rt = render_scene(name);
+        for e in rt.elements() {
+            for text in [e.text.as_deref(), e.label.as_deref()].into_iter().flatten() {
+                let words = internal_words(text);
+                if !words.is_empty() {
+                    found.push(format!("{name}: {words:?} in {text:?}"));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    assert!(found.is_empty(), "{found:#?}");
+}
