@@ -406,7 +406,8 @@ pub fn install_with_store(
         .mount_thing(
             &cfg.path,
             vec![schemas::helper_number(), names::name()],
-            vec![schemas::helper_number_request()],
+            // Its own state report too, so a scene that kept it can put it back.
+            vec![schemas::helper_number_request(), schemas::helper_number()],
         )?
         .on_init(move |rt: AdapterRuntime<()>| {
             let state = Arc::clone(&init_state);
@@ -432,6 +433,28 @@ pub fn install_with_store(
                 Ok(())
             }
         });
+
+    let put_back_state = Arc::clone(&state);
+    let put_back_unit = unit.clone();
+    let put_back_store = Arc::clone(&store);
+    let put_back_path = path.clone();
+    let builder = builder.on_request::<InputNumberState, _, _>(
+        &cfg.path,
+        schemas::helper_number(),
+        move |req: RequestContext<()>, kept: InputNumberState| {
+            let state = Arc::clone(&put_back_state);
+            let unit = put_back_unit.clone();
+            let store = Arc::clone(&put_back_store);
+            let path = put_back_path.clone();
+            // The kept value is set as it would be asked for: within this number's own range
+            // and step, whatever range the scene saw.
+            let request = InputNumberRequest {
+                action: NumberAction::Set,
+                value: Some(kept.value),
+            };
+            async move { handle_request(req, state, request, min, max, step, unit, store, path).await }
+        },
+    )?;
 
     builder.on_request::<InputNumberRequest, _, _>(
         &cfg.path,

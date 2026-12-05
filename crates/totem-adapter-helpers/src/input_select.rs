@@ -333,7 +333,8 @@ pub fn install_with_store(
     let builder = builder.mount_thing(
         &cfg.path,
         vec![schemas::helper_select(), names::name()],
-        vec![schemas::helper_select_request()],
+        // Its own state report too, so a scene that kept it can put it back.
+        vec![schemas::helper_select_request(), schemas::helper_select()],
     )?;
 
     let init_options = Arc::clone(&options);
@@ -365,6 +366,35 @@ pub fn install_with_store(
             Ok(())
         }
     });
+
+    let put_back_options = Arc::clone(&options);
+    let put_back_current = Arc::clone(&current);
+    let put_back_store = Arc::clone(&store);
+    let put_back_path = path.clone();
+    let builder = builder.on_request::<InputSelectState, _, _>(
+        &cfg.path,
+        schemas::helper_select(),
+        move |req: RequestContext<()>, kept: InputSelectState| {
+            let options = Arc::clone(&put_back_options);
+            let current = Arc::clone(&put_back_current);
+            let store = Arc::clone(&put_back_store);
+            let path = put_back_path.clone();
+            // The kept option is chosen as it would be asked for: only while it is still one of
+            // this choice's own options, whatever list the scene saw.
+            let request = InputSelectRequest {
+                action: SelectAction::Select,
+                option: Some(kept.option),
+            };
+            async move {
+                let state = apply_locked(&current, options.as_ref(), &request, |state| {
+                    req.emit_typed_fact_caused_by(state).map(|_id| ())?;
+                    store.save(&path, json!({ "option": state.option }));
+                    Ok(())
+                })?;
+                HandlerResponse::typed(&state)
+            }
+        },
+    )?;
 
     let handler_options = Arc::clone(&options);
     let handler_current = Arc::clone(&current);
