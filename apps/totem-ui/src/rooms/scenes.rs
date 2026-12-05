@@ -135,8 +135,26 @@ fn all_unplaced(s: &mut State, dark: bool) {
     }
 }
 
+/// A room the person made, holding one device whose details are open, beside a device in no
+/// room, on the grid: every card the same width.
+fn one_room_grid(s: &mut State, dark: bool) {
+    demo(s, dark);
+    s.section = Section::Home;
+    s.home_layout = HomeLayout::Grid;
+    s.rooms.settings.add = TextEdit::new("Study");
+    rooms(s, RoomsMsg::SubmitAdd);
+    let study = s.rooms.layout.home.rooms.iter().find(|r| r.name == "Study").map(|r| r.id.clone());
+    let paths: Vec<String> = s.things.iter().map(|t| t.primary_path.clone()).collect();
+    for path in paths {
+        let room = (path == paths::GUEST_MODE).then(|| study.clone()).flatten();
+        s.rooms.layout.home.device_rooms.insert(path, room);
+    }
+    let _ = update(s, Msg::Device(DeviceMsg::ToggleExpanded(paths::GUEST_MODE.to_owned())));
+}
+
 /// Every rooms scene.
 pub const SCENES: &[RoomScene] = &[
+    ("rooms-one-room-grid-open-dark", true, WIDE, |s| one_room_grid(s, true)),
     ("rooms-home-grid-dark", true, WIDE, |s| {
         demo(s, true);
         s.home_layout = HomeLayout::Grid;
@@ -202,6 +220,30 @@ mod tests {
         rt.invalidate();
         rt.frame(1.0 / 60.0);
         rt
+    }
+
+    /// The widths of every room's card on Home, by key.
+    fn card_widths(rt: &Runtime<State>) -> Vec<(String, f32)> {
+        rt.elements()
+            .iter()
+            .filter_map(|e| {
+                let key = e.key.as_deref()?;
+                key.starts_with("room-card-").then(|| (key.to_owned(), e.rect[2]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_room_card_on_the_grid_is_the_same_width() {
+        for name in ["rooms-one-room-grid-open-dark", "rooms-home-grid-dark"] {
+            let rt = render(name);
+            let widths = card_widths(&rt);
+            assert!(widths.len() >= 2, "{name}: {widths:?}");
+            let first = widths[0].1;
+            for (key, w) in &widths {
+                assert!((w - first).abs() < 0.5, "{name}: {key} is {w} wide, not {first}: {widths:?}");
+            }
+        }
     }
 
     #[test]

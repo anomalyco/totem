@@ -38,9 +38,15 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
     let narrow = window_w < NARROW_WIDTH;
     // `selected_room` already holds a human room label, so merged rooms title correctly.
     let active_room = s.selected_room_label();
+    // Two columns only when there are two rooms to fill them: with one room the grid would
+    // leave its card at half width beside an empty column.
+    let named_rooms = groups
+        .iter()
+        .filter(|(label, _)| label != crate::rooms::NO_ROOM)
+        .count();
     let use_grid = s.home_layout == HomeLayout::Grid
         && s.selected_room.is_none()
-        && groups.len() > 1
+        && named_rooms > 1
         && window_w >= ONE_COLUMN_WIDTH;
 
     let layout_toggle = HomeLayout::ALL.into_iter().fold(
@@ -161,7 +167,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         );
     } else if use_grid {
         // Balanced 2-column Room Layout Grid (greedily places each room in the shorter column).
-        // Devices in no room stay together, last, across both columns.
+        // Devices in no room stay together, last, in the shorter column, so every card on the
+        // grid is the same width.
         let mut sorted = groups;
         let no_room = sorted
             .iter()
@@ -186,6 +193,15 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
             }
         }
 
+        if let Some((label, items)) = no_room {
+            let section_el = room_section(s, k, dark, &label, &items, CONTROL_SLOT_GRID);
+            if left_weight <= right_weight {
+                left_col = left_col.child(section_el);
+            } else {
+                right_col = right_col.child(section_el);
+            }
+        }
+
         body = body.child(
             row()
                 .key("home-room-grid")
@@ -194,9 +210,6 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
                 .child(left_col)
                 .child(right_col),
         );
-        if let Some((label, items)) = no_room {
-            body = body.child(room_section(s, k, dark, &label, &items, CONTROL_SLOT_GRID));
-        }
     } else {
         for (room_prefix, items) in groups {
             body = body.child(room_section(
