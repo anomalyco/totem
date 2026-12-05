@@ -1,8 +1,8 @@
 //! Startup restore of persisted state into a live [`EventBus`].
 //!
-//! Restoring mounts before Grants matters: a Grant pinned to a persisted `ThingId`
-//! must be rebound to the runtime `ThingId` the bus minted (or reused) during this
-//! boot, otherwise a hardware restart would silently drop or misattribute access.
+//! Kept identities go back first: each Thing takes back its persisted `ThingId` when it is
+//! mounted again, so a Grant pinned to it matches with no rebinding. Restoring mounts before
+//! Grants still matters for the map below, which stays the identity map in practice.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,6 +18,8 @@ use crate::store::{PersistedThingMount, StateStore};
 pub struct StartupRestoreReport {
     /// Number of persisted mounts restored into the bus path tree.
     pub things_restored: usize,
+    /// Number of kept device identities handed back to the path tree.
+    pub identities_restored: usize,
     /// Persisted `ThingId` -> runtime `ThingId` mapping for this boot.
     pub thing_id_map: HashMap<ThingId, ThingId>,
     /// Number of non-revoked principals restored into the grant table.
@@ -37,6 +39,15 @@ pub fn restore_state_into_bus(
 ) -> Result<StartupRestoreReport, CoreError> {
     let mut report = StartupRestoreReport::default();
     let mut restored_mounts: Vec<(PersistedThingMount, ThingId)> = Vec::new();
+
+    // Every device takes back the id it had when its owner mounts it again, so ids saved by
+    // a client, routines and grants pinned to a device keep matching after a restart.
+    let mut known_ids: HashSet<ThingId> = HashSet::new();
+    for (path, known) in store.list_identities()? {
+        known_ids.insert(known.thing_id);
+        bus.paths().remember(path, known);
+        report.identities_restored += 1;
+    }
 
     for persisted in store.list_thing_mounts()? {
         let raw_path = persisted.primary_path.as_str();
@@ -141,11 +152,11 @@ pub fn restore_state_into_bus(
         if let GrantTarget::Thing(persisted_id) = grant.target {
             if let Some(runtime_id) = report.thing_id_map.get(&persisted_id) {
                 grant.target = GrantTarget::Thing(*runtime_id);
-            } else {
+            } else if !known_ids.contains(&persisted_id) {
                 tracing::warn!(
                     grant_id = %grant.id,
                     persisted_thing_id = %persisted_id,
-                    "persisted Thing-pinned Grant could not be rebound to a restored mount"
+                    "persisted Thing-pinned Grant names a device the hub no longer knows"
                 );
             }
         }

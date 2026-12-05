@@ -38,7 +38,7 @@ use crate::grant::{
     GrantCheck, GrantConstraints, GrantDecision, GrantEffect, GrantEpoch, GrantTarget, PrincipalId,
     PrincipalKind, RateLimit, SandboxCapability,
 };
-use crate::path::{Path, PathGlob, ReplacementResult, ThingId, ThingRecord};
+use crate::path::{KnownThing, Path, PathGlob, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{Route, RouteFilter, RouteId, RouteRole};
 use crate::schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass};
 
@@ -210,6 +210,9 @@ pub struct KernelPathState {
     /// yields the same lexicographic order a scan of `path_to_id` would. An entry is dropped
     /// as soon as its last mount goes away.
     id_to_paths: BTreeMap<ThingId, Vec<Path>>,
+    /// The identity each primary path last had, kept after its mounts go, so the same owner
+    /// mounting the same path again gets the same `ThingId` (see [`KnownThing`]).
+    known: BTreeMap<Path, KnownThing>,
 }
 
 impl KernelPathState {
@@ -273,9 +276,126 @@ impl KernelPathState {
             mount_timestamps,
         };
         self.index_mount(thing_id, primary_path.clone());
-        self.path_to_id.insert(primary_path, thing_id);
+        self.path_to_id.insert(primary_path.clone(), thing_id);
+        self.known.insert(
+            primary_path,
+            KnownThing {
+                thing_id,
+                owner: record.owner.clone(),
+                since: now,
+            },
+        );
         self.things.insert(thing_id, record);
         Ok(thing_id)
+    }
+
+    /// The identity a registration of `primary_path` by `owner` takes back: the one the path
+    /// last had under exactly this owner, while that Thing has no mount. `None` means a new
+    /// identity is minted.
+    pub fn known_identity(
+        &self,
+        primary_path: &Path,
+        owner: Option<&PrincipalId>,
+    ) -> Option<&KnownThing> {
+        self.known.get(primary_path).filter(|known| {
+            known.owner.as_ref() == owner && !self.has_mounts(known.thing_id)
+        })
+    }
+
+    /// Registers a Thing at `primary_path`, taking back the identity the path had under the
+    /// same owner ([`Self::known_identity`]) with its first mount time, or `fresh` at `now`
+    /// when there is none.
+    ///
+    /// A Thing that comes back is not newly mounted to grants written after it first
+    /// appeared, and grants pinned to it match again. Another owner never inherits an
+    /// identity: its registration mints `fresh`, which replaces the remembered one.
+    pub fn register_known(
+        &mut self,
+        primary_path: Path,
+        schemas_emitted: Vec<SchemaName>,
+        schemas_accepted: Vec<SchemaName>,
+        owner: Option<PrincipalId>,
+        fresh: ThingId,
+        now: DateTime<Utc>,
+    ) -> Result<ThingId, CoreError> {
+        let Some(known) = self.known_identity(&primary_path, owner.as_ref()).cloned() else {
+            return self.register(
+                primary_path,
+                schemas_emitted,
+                schemas_accepted,
+                owner,
+                fresh,
+                now,
+            );
+        };
+        if self.path_to_id.contains_key(&primary_path) {
+            return Err(CoreError::PathAlreadyMounted(primary_path.to_string()));
+        }
+        // Never stamp a mount later than it happens, and never earlier than the identity was
+        // first seen here: a remembered time from a clock that has since gone back is capped.
+        let since = known.since.min(now);
+        let mut mount_timestamps = BTreeMap::new();
+        mount_timestamps.insert(primary_path.as_str().to_string(), since);
+        let record = ThingRecord {
+            thing_id: known.thing_id,
+            primary_path: primary_path.clone(),
+            aliases: Vec::new(),
+            schemas_emitted,
+            schemas_accepted,
+            owner,
+            created_at: since,
+            mount_timestamps,
+        };
+        self.index_mount(known.thing_id, primary_path.clone());
+        self.path_to_id.insert(primary_path, known.thing_id);
+        // The earlier record of this identity has no mount (checked above), so replacing it
+        // drops nothing still reachable.
+        self.things.insert(known.thing_id, record);
+        Ok(known.thing_id)
+    }
+
+    /// Remembers `known` for `path`, as the host loaded it from durable storage. Ignored while
+    /// `path` is mounted: the live mount is what the path is now.
+    pub fn remember(&mut self, path: Path, known: KnownThing) {
+        if self.path_to_id.contains_key(&path) {
+            return;
+        }
+        self.known.insert(path, known);
+    }
+
+    /// The identity remembered for `path`, mounted or not.
+    pub fn known(&self, path: &Path) -> Option<&KnownThing> {
+        self.known.get(path)
+    }
+
+    /// Every remembered identity, ordered by path.
+    pub fn known_identities(&self) -> Vec<(Path, KnownThing)> {
+        self.known
+            .iter()
+            .map(|(path, known)| (path.clone(), known.clone()))
+            .collect()
+    }
+
+    /// Forgets the identity of every Thing with no mount whose owner is `owner` or one of its
+    /// children, so registering those paths again mints new identities and no grant pinned
+    /// to the old ones carries over. Returns the forgotten paths, ordered.
+    pub fn forget_owned_by(&mut self, owner: &PrincipalId) -> Vec<Path> {
+        let forgotten: Vec<Path> = self
+            .known
+            .iter()
+            .filter(|(_, known)| {
+                known
+                    .owner
+                    .as_ref()
+                    .is_some_and(|recorded| principal_is_or_descends_from(recorded, owner))
+                    && !self.has_mounts(known.thing_id)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &forgotten {
+            self.known.remove(path);
+        }
+        forgotten
     }
 
     /// Adds an additional alias path pointing to an existing `ThingId`.
@@ -327,6 +447,17 @@ impl KernelPathState {
         }
         self.index_unmount(thing_id, from);
         self.index_mount(thing_id, to.clone());
+        // The identity moves with the path: the old path no longer names this Thing.
+        if self
+            .known
+            .get(from)
+            .is_some_and(|known| known.thing_id == thing_id)
+        {
+            if let Some(mut known) = self.known.remove(from) {
+                known.since = now;
+                self.known.insert(to.clone(), known);
+            }
+        }
         self.path_to_id.insert(to, thing_id);
         Ok(thing_id)
     }
@@ -378,10 +509,12 @@ impl KernelPathState {
     /// principal derived from it (`<owner>/<child>`), and returns each such Thing with the
     /// paths it lost, ordered by `ThingId`.
     ///
-    /// Only mounts go: every record keeps its immutable `ThingId` (Invariant 1), so a later
-    /// registration at the same path always mints a fresh identity and old grants never
-    /// transfer. Things with no mount left are not returned. The caller drops the retained
-    /// state of each returned Thing.
+    /// Only mounts go: every record keeps its immutable `ThingId` (Invariant 1), and the
+    /// identity stays remembered, so the same owner registering the same path again gets the
+    /// same Thing back (its Adapter was stopped and started again). Another owner
+    /// never does; [`Self::forget_owned_by`] makes the next registration a new identity.
+    /// Things with no mount left are not returned. The caller drops the retained state of
+    /// each returned Thing.
     pub fn unmount_owned_by(&mut self, owner: &PrincipalId) -> Vec<(ThingId, Vec<Path>)> {
         let owned: Vec<ThingId> = self
             .things
@@ -478,6 +611,17 @@ impl KernelPathState {
         if let Some(previous_record) = self.things.get_mut(&previous_id) {
             previous_record.aliases.clear();
             previous_record.mount_timestamps.clear();
+        }
+
+        // New hardware is a new identity for good: a later mount of these paths takes it back,
+        // never the replaced one.
+        for p in &rebound_paths {
+            if let Some(known) = self.known.get_mut(p) {
+                if known.thing_id == previous_id {
+                    known.thing_id = new_id;
+                    known.since = now;
+                }
+            }
         }
 
         Ok(ReplacementResult {
@@ -3775,7 +3919,7 @@ pub enum KernelInput {
     },
     /// Register a schema descriptor, gated by `BusAction::RegisterSchema` (C5).
     RegisterSchema { principal: PrincipalId, schema: Schema },
-    /// Mount a brand-new Thing at `path`.
+    /// Mount a Thing at `path`: the identity the path had under the same owner, or a new one.
     MountThing {
         path: Path,
         schemas_emitted: Vec<SchemaName>,
@@ -4943,7 +5087,7 @@ fn apply_input(
         } => {
             let thing_id = state.ids.next_thing_id(1);
             let timestamp = state.stamp(now);
-            state.paths.register(
+            state.paths.register_known(
                 path,
                 schemas_emitted,
                 schemas_accepted,
