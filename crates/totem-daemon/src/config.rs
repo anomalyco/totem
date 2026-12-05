@@ -102,6 +102,112 @@ const VAULT_HANDLE_SECRET_FIELDS: &[&[&str]] = &[
 
 const REDACTED: &str = "[REDACTED]";
 
+/// The state database's file name inside the data folder.
+pub const STATE_DB_FILE: &str = "state.db";
+
+/// The vault's file name inside the data folder.
+pub const VAULT_FILE: &str = "vault.bin";
+
+/// The Apple Home pairing file's name inside the data folder.
+pub const HOMEKIT_PAIRINGS_FILE: &str = "homekit-pairings.json";
+
+/// The HomeKit accessory pairing file's name inside the data folder.
+pub const CONTROLLER_PAIRINGS_FILE: &str = "homekit-controller-pairings.json";
+
+/// The largest configuration file the hub reads. A real one is a few kilobytes; the limit
+/// only stops an endless or runaway file from filling the memory.
+pub const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Which storage files a document names itself; the rest go inside the data folder.
+#[derive(Debug, Default)]
+struct NamedFiles {
+    state_db: bool,
+    vault_path: bool,
+    homekit_pairings: bool,
+    controller_pairings: bool,
+    controllers_pairings: Vec<bool>,
+}
+
+impl NamedFiles {
+    fn read(value: &toml::Value) -> Self {
+        let has = |section: &str, key: &str| {
+            value
+                .get(section)
+                .and_then(|table| table.get(key))
+                .is_some()
+        };
+        Self {
+            state_db: has("daemon", "state_db"),
+            vault_path: has("vault", "path"),
+            homekit_pairings: has("homekit", "pairing_store_path"),
+            controller_pairings: has("homekit_controller", "pairing_store_path"),
+            controllers_pairings: value
+                .get("homekit_controllers")
+                .and_then(toml::Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .map(|entry| entry.get("pairing_store_path").is_some())
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The folder a configuration file is in, as an absolute path: relative paths in the file
+/// are read from here.
+pub fn config_folder(path: &Path) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf())
+}
+
+/// Reads a configuration file, refusing a folder, an endless file and text that is not
+/// UTF-8 with a message that names the file and the fix. A leading byte-order mark is
+/// dropped by the parser.
+pub fn read_config_file(path: &Path) -> Result<String, ConfigError> {
+    use std::io::Read as _;
+    let problem = |problem: String, fix: &str| ConfigError::File {
+        path: path.to_path_buf(),
+        problem,
+        fix: fix.to_string(),
+    };
+    let io = |source: std::io::Error| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let metadata = std::fs::metadata(path).map_err(io)?;
+    if metadata.is_dir() {
+        return Err(problem(
+            format!("{} is a folder, not a configuration file", path.display()),
+            "give the path of the totem.toml file inside it, for example --config <folder>/totem.toml",
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(io)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(problem(
+            format!(
+                "{} is larger than {} MB, so it is not a configuration file the hub can read",
+                path.display(),
+                MAX_CONFIG_BYTES / (1024 * 1024)
+            ),
+            "check that the path names your totem.toml",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        problem(
+            format!("{} is not plain UTF-8 text", path.display()),
+            "save the file as UTF-8 text (not UTF-16) in your editor",
+        )
+    })
+}
+
 /// Returns `true` for a well-formed `secret://` vault handle.
 pub fn is_vault_handle(value: &str) -> bool {
     let Some(rest) = value.trim().strip_prefix(SECRET_REFERENCE_PREFIX) else {
@@ -214,6 +320,17 @@ pub enum ConfigError {
         /// Underlying I/O error.
         #[source]
         source: std::io::Error,
+    },
+    /// The configuration file is something the hub cannot read as a configuration: a folder,
+    /// an endless file, or text that is not UTF-8.
+    #[error("{problem}")]
+    File {
+        /// The file named.
+        path: PathBuf,
+        /// What is wrong with it.
+        problem: String,
+        /// What to do.
+        fix: String,
     },
     /// The document is not valid TOML or does not match the schema.
     #[error("invalid TOML configuration: {0}")]
@@ -721,12 +838,12 @@ pub struct DaemonConfig {
 
 impl DaemonConfig {
     /// Loads and validates a configuration file.
+    ///
+    /// Every file the hub writes follows `[daemon] data_dir` unless the file names it, and a
+    /// relative path written in the file is read from the folder the file is in, never from
+    /// the folder the hub was started in.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::from_toml_str(&raw)
+        Self::load_with_env(path, |name| std::env::var(name).ok())
     }
 
     /// Loads and validates a configuration file using a caller-supplied environment lookup.
@@ -734,11 +851,91 @@ impl DaemonConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Self::from_toml_str_with_env(&raw, lookup)
+        let raw = read_config_file(path)?;
+        let mut config = Self::parse_unvalidated(&raw, lookup)?;
+        config.resolve_relative_paths(&config_folder(path));
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Makes every relative path in the configuration relative to `base`, the folder the
+    /// configuration file is in.
+    pub fn resolve_relative_paths(&mut self, base: &Path) {
+        let fix = |path: &mut PathBuf| {
+            if !path.as_os_str().is_empty() && path.is_relative() {
+                *path = base.join(&*path);
+            }
+        };
+        fix(&mut self.daemon.data_dir);
+        fix(&mut self.daemon.state_db);
+        if let Some(path) = self.daemon.root_token_file.as_mut() {
+            fix(path);
+        }
+        if let Some(path) = self.daemon.ui_dir.as_mut() {
+            fix(path);
+        }
+        if let Some(vault) = self.vault.as_mut() {
+            fix(&mut vault.path);
+        }
+        if let Some(path) = self.recorder.as_mut().and_then(|r| r.db_path.as_mut()) {
+            fix(path);
+        }
+        if let Some(path) = self.hue.as_mut().and_then(|h| h.pinned_ca_pem_path.as_mut()) {
+            fix(path);
+        }
+        if let Some(lutron) = self.lutron.as_mut() {
+            fix(&mut lutron.ca_cert_path);
+            fix(&mut lutron.client_cert_path);
+            fix(&mut lutron.client_key_path);
+        }
+        if let Some(homekit) = self.homekit.as_mut() {
+            fix(&mut homekit.pairing_store_path);
+        }
+        if let Some(controller) = self.homekit_controller.as_mut() {
+            fix(&mut controller.pairing_store_path);
+        }
+        for controller in &mut self.homekit_controllers {
+            fix(&mut controller.pairing_store_path);
+        }
+        if let Some(path) = self.config.as_mut().and_then(|c| c.root.as_mut()) {
+            fix(path);
+        }
+        if let Some(backup) = self.backup.as_mut() {
+            if let Some(path) = backup.archive_dir.as_mut() {
+                fix(path);
+            }
+            for path in &mut backup.restore_roots {
+                fix(path);
+            }
+        }
+    }
+
+    /// Puts every storage file the document does not name inside `[daemon] data_dir`.
+    fn place_unnamed_files(&mut self, named: &NamedFiles) {
+        let data_dir = self.daemon.data_dir.clone();
+        if !named.state_db {
+            self.daemon.state_db = data_dir.join(STATE_DB_FILE);
+        }
+        if let Some(vault) = self.vault.as_mut() {
+            if !named.vault_path {
+                vault.path = data_dir.join(VAULT_FILE);
+            }
+        }
+        if let Some(homekit) = self.homekit.as_mut() {
+            if !named.homekit_pairings {
+                homekit.pairing_store_path = data_dir.join(HOMEKIT_PAIRINGS_FILE);
+            }
+        }
+        if let Some(controller) = self.homekit_controller.as_mut() {
+            if !named.controller_pairings {
+                controller.pairing_store_path = data_dir.join(CONTROLLER_PAIRINGS_FILE);
+            }
+        }
+        for (index, controller) in self.homekit_controllers.iter_mut().enumerate() {
+            if !named.controllers_pairings.get(index).copied().unwrap_or(false) {
+                controller.pairing_store_path = data_dir.join(CONTROLLER_PAIRINGS_FILE);
+            }
+        }
     }
 
     /// The Apple Home pairing file: `[homekit] pairing_store_path` when it was set,
@@ -799,10 +996,14 @@ impl DaemonConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut value: toml::Value = toml::from_str(raw)?;
         reject_plaintext_secrets(&value)?;
         expand_value(&mut value, &lookup)?;
-        Ok(value.try_into()?)
+        let named = NamedFiles::read(&value);
+        let mut config: Self = value.try_into()?;
+        config.place_unnamed_files(&named);
+        Ok(config)
     }
 
     /// Returns a commented starter document for `data_dir`.

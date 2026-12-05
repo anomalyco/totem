@@ -14,19 +14,22 @@ use totem_daemon::backup::{hub_backup_sources, LEFT_OUT_OF_BACKUPS};
 use totem_daemon::config::DaemonConfig;
 use totem_daemon::runtime::DaemonRuntime;
 
+/// The hub's configuration file names only the data folder: every file the hub writes must
+/// follow it, whatever folder the hub runs in.
 fn config(dir: &FsPath) -> DaemonConfig {
-    let dir = dir.join("data");
-    let dir = dir.display();
-    DaemonConfig::from_toml_str_with_env(
-        &format!(
+    let file = dir.join("config").join("totem.toml");
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("config folder");
+    std::fs::write(
+        &file,
+        format!(
             "[daemon]\nbus_id = \"backup-coverage\"\nbind_addr = \"127.0.0.1:0\"\n\
-             data_dir = \"{dir}\"\nstate_db = \"{dir}/state.db\"\nlog_level = \"warn\"\n\n\
-             [vault]\nenabled = true\npath = \"{dir}/vault.bin\"\n\n\
-             [recorder]\nenabled = true\n\n[flows]\nenabled = true\n"
+             data_dir = \"{}\"\nlog_level = \"warn\"\n\n\
+             [vault]\nenabled = true\n\n[recorder]\nenabled = true\n\n[flows]\nenabled = true\n",
+            dir.join("data").display()
         ),
-        |_| None,
     )
-    .expect("fixture configuration")
+    .expect("write config");
+    DaemonConfig::load_with_env(&file, |_| None).expect("fixture configuration")
 }
 
 fn files_under(root: &FsPath) -> Vec<PathBuf> {
@@ -64,16 +67,7 @@ async fn every_file_the_hub_writes_is_backed_up_or_left_out_with_a_reason() {
     let config = config(&dir);
 
     // A sealed secret, under the hub's own vault key.
-    let config_file = dir.join("totem.toml");
-    std::fs::write(
-        &config_file,
-        format!(
-            "[daemon]\nbus_id = \"backup-coverage\"\ndata_dir = \"{0}\"\nstate_db = \"{0}/state.db\"\n\n\
-             [vault]\nenabled = true\npath = \"{0}/vault.bin\"\n",
-            dir.join("data").display()
-        ),
-    )
-    .expect("write config");
+    let config_file = dir.join("config").join("totem.toml");
     let value_env = format!("TOTEM_BACKUP_COVERAGE_{}", uuid::Uuid::now_v7().simple());
     std::env::set_var(&value_env, "a-device-password");
     totem_daemon::vault_cli::seal_secret(
@@ -138,6 +132,30 @@ async fn every_file_the_hub_writes_is_backed_up_or_left_out_with_a_reason() {
 
     let data_dir = &config.daemon.data_dir;
     let covered: Vec<PathBuf> = hub_backup_sources(&config).files();
+    // Where each file lives: inside the data folder, never in the folder the hub ran in.
+    let mut kept = vec![
+        config.daemon.state_db.clone(),
+        config.vault.as_ref().expect("vault").path.clone(),
+        totem_daemon::access::vault_key_file(&config),
+        totem_daemon::access::access_token_file(&config).expect("token file"),
+        config.homekit_pairing_store(),
+    ];
+    kept.extend(covered.iter().cloned());
+    for file in &kept {
+        assert!(
+            file.starts_with(data_dir),
+            "{} is outside the data folder {}",
+            file.display(),
+            data_dir.display()
+        );
+    }
+    for file in files_under(&dir) {
+        assert!(
+            file.starts_with(data_dir) || file.starts_with(dir.join("config")),
+            "the hub wrote {} outside its data folder",
+            file.display()
+        );
+    }
     let mut uncovered = Vec::new();
     for file in files_under(data_dir) {
         let base = without_sqlite_side_suffix(&file);

@@ -38,6 +38,11 @@ pub fn explain(error: &ConfigError) -> Explanation {
                 "check that the hub's user can read the file".to_string()
             },
         },
+        ConfigError::File { problem, fix, .. } => Explanation {
+            section: None,
+            problem: problem.clone(),
+            fix: fix.clone(),
+        },
         ConfigError::Parse(parse) => explain_parse(&parse.to_string()),
         ConfigError::InvalidEnvSyntax(detail) => Explanation {
             section: None,

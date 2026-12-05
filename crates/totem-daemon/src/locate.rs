@@ -203,6 +203,245 @@ pub fn guess_hub_paths(config_path: &Path) -> Vec<HubPathsGuess> {
     guesses
 }
 
+/// A file or folder an older version of the hub kept outside the data folder.
+///
+/// Before this version, `state_db` and `[vault] path` defaulted to `totem-data/...` and every
+/// relative path was read from the folder the hub was started in. Now they follow
+/// `[daemon] data_dir` and relative paths are read from the configuration file's folder, so a
+/// hub that has run before may find its data in the old place once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlierPlace {
+    /// What it is, in words: "state database", "vault", "data folder" and so on.
+    pub what: &'static str,
+    /// Where an older hub kept it.
+    pub from: PathBuf,
+    /// Where this hub keeps it.
+    pub to: PathBuf,
+    /// `true` for a SQLite database, which may have `-wal` and `-shm` files beside it.
+    database: bool,
+}
+
+impl EarlierPlace {
+    /// `true` when something is already where this hub keeps it, so nothing is moved.
+    pub fn both_exist(&self) -> bool {
+        self.to.exists()
+    }
+}
+
+/// What the hub keeps outside the data folder by an older version's rules, for the
+/// configuration at `config_path` started in `started_in`. Only places that exist are listed.
+pub fn earlier_data(config_path: &Path, config: &DaemonConfig, started_in: &Path) -> Vec<EarlierPlace> {
+    let started_in = std::path::absolute(started_in).unwrap_or_else(|_| started_in.to_path_buf());
+    let raw = crate::config::read_config_file(config_path)
+        .ok()
+        .and_then(|text| text.trim_start_matches('\u{feff}').parse::<toml::Table>().ok())
+        .unwrap_or_default();
+    let written = |section: &str, key: &str| -> Option<Option<PathBuf>> {
+        let value = raw.get(section)?.as_table()?.get(key)?;
+        // A value from the environment or empty is not compared: its old place is unknown.
+        Some(
+            value
+                .as_str()
+                .filter(|text| !text.contains('$') && !text.trim().is_empty())
+                .map(PathBuf::from),
+        )
+    };
+    // Where an older hub read a path the file names, or `default` when it names none.
+    let old_place = |section: &str, key: &str, default: &str| -> Option<PathBuf> {
+        match written(section, key) {
+            None => Some(started_in.join(default)),
+            Some(Some(path)) if path.is_relative() => Some(started_in.join(path)),
+            Some(_) => None,
+        }
+    };
+    // A folder that holds a hub's own token or lock is that hub's data folder: never take
+    // files out of it for another hub.
+    let another_hubs_folder = |path: &Path| {
+        path.parent().is_some_and(|folder| {
+            folder != config.daemon.data_dir
+                && (folder.join(crate::runtime::HUB_LOCK_FILE).exists()
+                    || folder.join(crate::access::ACCESS_TOKEN_FILE).exists())
+        })
+    };
+    let other_config_here = started_in.join("totem.toml");
+    let other_config_here = other_config_here.exists()
+        && std::fs::canonicalize(&other_config_here).ok() != std::fs::canonicalize(config_path).ok();
+
+    let mut found = Vec::new();
+    let mut add = |what: &'static str, from: Option<PathBuf>, to: &Path, database: bool| {
+        let Some(from) = from else { return };
+        if from == to || !from.exists() || another_hubs_folder(&from) {
+            return;
+        }
+        found.push(EarlierPlace {
+            what,
+            from,
+            to: to.to_path_buf(),
+            database,
+        });
+    };
+    if !other_config_here {
+        let folder = old_place("daemon", "data_dir", "totem-data");
+        if folder.as_ref().is_some_and(|folder| folder.is_dir())
+            && dir_is_empty_or_missing(&config.daemon.data_dir)
+        {
+            add("data folder", folder, &config.daemon.data_dir, false);
+        }
+    }
+    add(
+        "state database",
+        old_place("daemon", "state_db", "totem-data/state.db"),
+        &config.daemon.state_db,
+        true,
+    );
+    if let Some(vault) = config.vault.as_ref().filter(|vault| vault.enabled) {
+        add("vault", old_place("vault", "path", "totem-data/vault.db"), &vault.path, false);
+    }
+    if let Some(Some(path)) = written("daemon", "root_token_file") {
+        if path.is_relative() {
+            if let Some(to) = &config.daemon.root_token_file {
+                add("access token", Some(started_in.join(path)), to, false);
+            }
+        }
+    }
+    if let Some(recorder) = config.recorder.as_ref().filter(|recorder| recorder.enabled) {
+        if let (Some(Some(path)), Some(to)) = (written("recorder", "db_path"), &recorder.db_path) {
+            if path.is_relative() {
+                add("activity history", Some(started_in.join(path)), to, true);
+            }
+        }
+    }
+    if let Some(controller) = &config.homekit_controller {
+        add(
+            "HomeKit accessory pairings",
+            old_place(
+                "homekit_controller",
+                "pairing_store_path",
+                "totem-data/homekit-controller-pairings.json",
+            ),
+            &controller.pairing_store_path,
+            false,
+        );
+    }
+    if let Some(Some(path)) = written("homekit", "pairing_store_path") {
+        if path.is_relative() {
+            add("Apple Home pairings", Some(started_in.join(path)), &config.homekit_pairing_store(), false);
+        }
+    }
+    found
+}
+
+fn dir_is_empty_or_missing(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => !path.exists(),
+    }
+}
+
+/// Moves what [`earlier_data`] found into the data folder. Nothing already in the data folder
+/// is replaced. Returns what was moved.
+///
+/// A database with `-wal` or `-shm` files beside it may be open in another hub, so it is not
+/// moved: the error says how to move it by hand once nothing uses it.
+pub fn move_earlier_data(found: &[EarlierPlace]) -> Result<Vec<EarlierPlace>, String> {
+    let mut moved = Vec::new();
+    for place in found {
+        let empty_folder = place.to.is_dir() && dir_is_empty_or_missing(&place.to);
+        if !place.from.exists() || (place.to.exists() && !empty_folder) {
+            continue;
+        }
+        let by_hand = |reason: String| {
+            format!(
+                "the hub's {what} is still where an older version kept it, {from}, and {reason}. \
+                 Fix: stop anything using it, then move it yourself: mv \"{from}\" \"{to}\" \
+                 (and any {name}-wal and {name}-shm files beside it), or set its path in the \
+                 configuration to {from}",
+                what = place.what,
+                from = place.from.display(),
+                to = place.to.display(),
+                name = place.from.file_name().unwrap_or_default().to_string_lossy(),
+            )
+        };
+        let sides: Vec<&str> = if place.database {
+            ["-wal", "-shm", "-journal"]
+                .into_iter()
+                .filter(|suffix| with_suffix(&place.from, suffix).exists())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if sides.iter().any(|suffix| *suffix != "-journal") {
+            return Err(by_hand(
+                "it may be open in another hub right now, so it was not moved".to_string(),
+            ));
+        }
+        if place.from.is_dir() && crate::runtime::hub_is_running(&place.from) {
+            return Err(by_hand("a hub is running with it, so it was not moved".to_string()));
+        }
+        if let Some(parent) = place.to.parent() {
+            crate::access::create_private_dir(parent).map_err(by_hand)?;
+        }
+        if empty_folder {
+            // An empty data folder made by a first try: replace it with the one that has data.
+            let _ = std::fs::remove_dir(&place.to);
+        }
+        std::fs::rename(&place.from, &place.to).map_err(|err| {
+            by_hand(format!("it could not be moved: {}", crate::access::plain_io(&err)))
+        })?;
+        for suffix in sides {
+            std::fs::rename(with_suffix(&place.from, suffix), with_suffix(&place.to, suffix))
+                .map_err(|err| {
+                    by_hand(format!("its {suffix} file could not be moved: {}", crate::access::plain_io(&err)))
+                })?;
+        }
+        moved.push(place.clone());
+    }
+    Ok(moved)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut text = path.as_os_str().to_owned();
+    text.push(suffix);
+    PathBuf::from(text)
+}
+
+/// What the hub says after moving earlier data into the data folder.
+pub fn moved_notice(moved: &[EarlierPlace]) -> String {
+    let mut out = String::new();
+    for place in moved {
+        out.push_str(&format!(
+            "Moved the hub's {} from {} to {}\n",
+            place.what,
+            place.from.display(),
+            place.to.display()
+        ));
+    }
+    if !moved.is_empty() {
+        out.push_str(
+            "  An older version kept it in the folder the hub was started from; the hub now keeps \
+             everything in its data folder.\n",
+        );
+    }
+    out
+}
+
+/// What the hub says when an older copy is left where an older version kept it.
+pub fn left_behind_notice(found: &[EarlierPlace]) -> String {
+    found
+        .iter()
+        .filter(|place| place.both_exist() && place.from.exists())
+        .map(|place| {
+            format!(
+                "An older {} is still at {}; the hub uses {}. Delete the older one once you no \
+                 longer need it.\n",
+                place.what,
+                place.from.display(),
+                place.to.display()
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

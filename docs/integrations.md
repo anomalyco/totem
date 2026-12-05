@@ -710,7 +710,7 @@ only. To add more accessories, use `[[homekit_controllers]]` entries with the sa
 | --- | --- | --- |
 | `target` | none | The accessory's address and port. |
 | `setup_code` | none | The setup code: `"${VARIABLE}"` or `"secret://<name>"`. |
-| `pairing_store_path` | `totem-data/homekit-controller-pairings.json` | Where the pairing is kept. Back it up. |
+| `pairing_store_path` | `<data_dir>/homekit-controller-pairings.json` | Where the pairing is kept. Back it up. |
 
 ### Apple Home
 

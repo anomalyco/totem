@@ -357,6 +357,35 @@ fn load_config(path: &Path) -> CliResult<DaemonConfig> {
     DaemonConfig::load(path).map_err(|err| CliError::Usage(config_report::render(path, &err)))
 }
 
+/// Loads `path` like [`load_config`], then moves data an older version of the hub kept outside
+/// the data folder into it (once, saying so), so every command sees the same home.
+fn load_settled(path: &Path) -> CliResult<DaemonConfig> {
+    let config = load_config(path)?;
+    settle_earlier_data(path, &config)?;
+    Ok(config)
+}
+
+/// The moving half of [`load_settled`].
+fn settle_earlier_data(path: &Path, config: &DaemonConfig) -> CliResult {
+    if hub_is_running(&config.daemon.data_dir) {
+        // A running hub of this version has already moved it.
+        return Ok(());
+    }
+    let started_in = std::env::current_dir()?;
+    let earlier = locate::earlier_data(path, config, &started_in);
+    let moved = locate::move_earlier_data(&earlier).map_err(CliError::Runtime)?;
+    eprint!("{}", locate::moved_notice(&moved));
+    eprint!("{}", locate::left_behind_notice(&earlier));
+    for place in &moved {
+        tracing::warn!(
+            from = %place.from.display(),
+            to = %place.to.display(),
+            "moved the hub's {} into its data folder", place.what
+        );
+    }
+    Ok(())
+}
+
 fn quiet_logs() {
     logging::init("warn", totem_daemon::config::LogFormat::Human);
 }
@@ -377,6 +406,7 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     };
     let config = load_config(&config_path)?;
     logging::init(&config.daemon.log_level, config.daemon.log_format);
+    settle_earlier_data(&config_path, &config)?;
 
     let uses_vault_key = config.vault.as_ref().is_some_and(|vault| {
         vault.enabled
@@ -654,6 +684,32 @@ fn run_check(flag: Option<&Path>) -> CliResult {
         banner::open_url(config.daemon.bind_addr)
     );
     println!("  {:<11}{}", "Data", config.daemon.data_dir.display());
+    println!("  {:<11}{}", "State", config.daemon.state_db.display());
+    if let Some(vault) = config.vault.as_ref().filter(|vault| vault.enabled) {
+        println!("  {:<11}{}", "Vault", vault.path.display());
+    }
+    if let Ok(started_in) = std::env::current_dir() {
+        for place in locate::earlier_data(&path, &config, &started_in) {
+            if place.both_exist() {
+                println!(
+                    "  {:<11}an older {} is at {}; the hub uses {}",
+                    "Note",
+                    place.what,
+                    place.from.display(),
+                    place.to.display()
+                );
+            } else {
+                println!(
+                    "  {:<11}the hub's {} is at {}, where an older version kept it; the hub \
+                     moves it to {} when it starts",
+                    "Note",
+                    place.what,
+                    place.from.display(),
+                    place.to.display()
+                );
+            }
+        }
+    }
     match access::access_token_file(&config) {
         Some(file) => println!("  {:<11}{}", "Token", file.display()),
         None => println!("  {:<11}set in the configuration", "Token"),
@@ -704,7 +760,7 @@ fn run_check(flag: Option<&Path>) -> CliResult {
 
 fn run_token(flag: Option<&Path>, args: TokenArgs) -> CliResult {
     let path = existing_config(flag)?;
-    let config = load_config(&path)?;
+    let config = load_settled(&path)?;
     let token = access::load_or_create_access_token(&config).map_err(CliError::Runtime)?;
     if args.raw {
         println!("{}", token.token.as_str());
@@ -773,7 +829,7 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
 fn run_vault(flag: Option<&Path>, action: VaultAction) -> CliResult {
     quiet_logs();
     let path = existing_config(flag)?;
-    load_config(&path)?;
+    load_settled(&path)?;
     let report = match action {
         VaultAction::SealSecret(args) => totem_daemon::vault_cli::seal_secret(
             &path,
@@ -802,7 +858,7 @@ fn run_vault(flag: Option<&Path>, action: VaultAction) -> CliResult {
 async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliResult {
     quiet_logs();
     let config_path = existing_config(flag)?;
-    let config = load_config(&config_path)?;
+    let config = load_settled(&config_path)?;
     let passphrase = read_passphrase(&args.passphrase).await?;
 
     let mut extra_key_files = Vec::new();
@@ -1058,7 +1114,7 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
 
 fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
     quiet_logs();
-    let config = load_config(&existing_config(flag)?)?;
+    let config = load_settled(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
 
     let principal = PrincipalId::new(&args.id)
@@ -1114,7 +1170,7 @@ fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
 
 fn run_access_list(flag: Option<&Path>, args: JsonArgs) -> CliResult {
     quiet_logs();
-    let config = load_config(&existing_config(flag)?)?;
+    let config = load_settled(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
     let records = store.list_principals()?;
 
@@ -1159,7 +1215,7 @@ fn run_access_list(flag: Option<&Path>, args: JsonArgs) -> CliResult {
 
 fn run_access_revoke(flag: Option<&Path>, args: AccessRevokeArgs) -> CliResult {
     quiet_logs();
-    let config = load_config(&existing_config(flag)?)?;
+    let config = load_settled(&existing_config(flag)?)?;
     let store = open_state_store(&config)?;
     let principal = PrincipalId::new(&args.id)
         .map_err(|_| CliError::Usage(format!("--id {} is not a valid id", args.id)))?;
