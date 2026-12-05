@@ -751,3 +751,31 @@ fn search_finds_names_in_any_case_with_or_without_accents_and_either_apostrophe(
         assert_eq!(paths.len(), 1, "{query}: {paths:?}");
     }
 }
+
+#[test]
+fn the_home_grid_keeps_the_rooms_in_the_order_the_rail_lists_them() {
+    // Rooms the same size sit in the person's order, as the rail lists them, whatever their
+    // names' letters: not Latin first and an emoji last.
+    let mut s = loaded();
+    app_update(&mut s, layout_event(json!({
+        "rooms": [{"id":"zeta","name":"Zeta"},{"id":"alpha","name":"Alpha"},{"id":"game","name":"🎮 Game"}],
+        "device_rooms": {"/home/kitchen/pendants":"zeta","/home/kitchen/kettle":"alpha","/shelly/porch-plug":"game"},
+        "device_names": {}
+    })));
+    let rail: Vec<String> = s.rooms().into_iter().map(|r| r.label).collect();
+    assert_eq!(rail, ["Zeta", "Alpha", "🎮 Game", NO_ROOM]);
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let mut headings: Vec<(f32, f32, String)> = nodes
+        .iter()
+        .filter(|n| n["k"] != "button" && rail.iter().any(|r| n["t"] == r.as_str()))
+        .filter_map(|n| {
+            let [x, y, _, _] = serde_json::from_value::<[f32; 4]>(n["r"].clone()).ok()?;
+            (x > 230.0).then(|| (y, x, n["t"].as_str().unwrap_or_default().to_owned()))
+        })
+        .collect();
+    headings.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let order: Vec<&str> = headings.iter().map(|h| h.2.as_str()).collect();
+    assert_eq!(order, ["Zeta", "Alpha", "🎮 Game", NO_ROOM]);
+}

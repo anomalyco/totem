@@ -174,7 +174,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
             .iter()
             .position(|(label, _)| label == crate::rooms::NO_ROOM)
             .map(|idx| sorted.remove(idx));
-        sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        // Larger rooms first so the columns balance; rooms the same size keep the rail's order
+        // (the person's), whatever letters their names are written in.
+        sorted.sort_by_key(|group| std::cmp::Reverse(group.1.len()));
 
         let mut left_col = col().key("home-grid-left").grow(1.0).min_w(0.0).gap(18.0);
         let mut right_col = col().key("home-grid-right").grow(1.0).min_w(0.0).gap(18.0);
