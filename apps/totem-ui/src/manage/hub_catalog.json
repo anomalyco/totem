@@ -443,6 +443,39 @@
    "steps": []
   },
   {
+   "id": "helpers",
+   "name": "Helpers",
+   "category": "other",
+   "summary": "On and off switches that live in the hub, for routines and scenes.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "switches",
+     "label": "Switches",
+     "kind": "group",
+     "required": true,
+     "help": "One entry per switch. Routines and scenes can turn it on and off, like any switch.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Guest mode. Each switch needs its own.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "shelly",
    "name": "Shelly",
    "category": "lights",
@@ -607,10 +640,10 @@
    "fields": [
     {
      "key": "devices",
-     "label": "Camera",
+     "label": "Cameras",
      "kind": "group",
      "required": true,
-     "help": "One ONVIF camera. The media proxy must run on the hub's computer to carry the video. For more cameras, use Frigate or UniFi.",
+     "help": "One entry per ONVIF camera, each with its own name and sign-in. The media proxy must run on the hub's computer to carry the video.",
      "default": null,
      "fields": [
       {
@@ -630,6 +663,14 @@
        "default": null
       },
       {
+       "key": "port",
+       "label": "Port",
+       "kind": "number",
+       "required": false,
+       "help": "It is usually 80. Some cameras use another, such as 8000 or 2020.",
+       "default": 80
+      },
+      {
        "key": "username",
        "label": "User name",
        "kind": "text",
@@ -646,7 +687,7 @@
        "default": null
       }
      ],
-     "max_items": 1,
+     "max_items": 32,
      "add_label": "Add another device"
     }
    ],
@@ -1153,7 +1194,7 @@
        "label": "Local key",
        "kind": "secret",
        "required": true,
-       "help": "From the Tuya developer site for your account. Saved in the hub's vault.",
+       "help": "16 characters, from the Tuya developer site for your account. Saved in the hub's vault.",
        "default": null
       },
       {
@@ -1238,6 +1279,14 @@
        ]
       },
       {
+       "key": "token",
+       "label": "Access token",
+       "kind": "secret",
+       "required": false,
+       "help": "Only for a Frigate server that asks for one. Saved in the hub's vault.",
+       "default": null
+      },
+      {
        "key": "username",
        "label": "User name",
        "kind": "text",
@@ -1249,7 +1298,7 @@
        "key": "password",
        "label": "Password",
        "kind": "secret",
-       "required": false,
+       "required": true,
        "help": "Only for Reolink cameras. Saved in the hub's vault.",
        "default": null
       }
@@ -1366,11 +1415,19 @@
        "default": null
       },
       {
+       "key": "username",
+       "label": "User name",
+       "kind": "text",
+       "required": false,
+       "help": "Only if the charger's web page asks you to sign in. It is usually admin.",
+       "default": null
+      },
+      {
        "key": "password",
        "label": "Password",
        "kind": "secret",
        "required": false,
-       "help": "Only if the charger's web page has a password. Saved in the hub's vault.",
+       "help": "Only if the charger's web page asks you to sign in. Saved in the hub's vault.",
        "default": null
       }
      ],
@@ -1777,7 +1834,7 @@
      "label": "Devices",
      "kind": "group",
      "required": true,
-     "help": "One entry per printer, with LAN mode turned on.",
+     "help": "One entry per printer, with LAN mode turned on. When you add a printer, the hub saves the certificate it shows and from then on connects only to a printer showing that certificate.",
      "default": null,
      "fields": [
       {
