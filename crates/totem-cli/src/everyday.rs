@@ -885,7 +885,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 json!({
                     "id": s.get("id").cloned().unwrap_or(Value::Null),
                     "name": display_name(s),
-                    "devices": s.get("entries").and_then(Value::as_array).map_or(0, Vec::len),
+                    "devices": scene_devices(s),
                 })
             })
             .collect();
@@ -904,7 +904,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 ]
             })
             .collect();
-        return print(out, &text::table(&["Scene", "Settings"], &rows));
+        return print(out, &text::table(&["Scene", "Devices"], &rows));
     };
 
     let query = scene.join(" ");
@@ -948,6 +948,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
             &json!({
                 "ok": true,
                 "scene": { "id": id, "name": name },
+                "devices": scene_devices(chosen),
                 "requested": requested,
                 "confirmed": confirmed,
                 "rejected": rejected,
@@ -955,12 +956,64 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
             }),
         );
     }
-    let mut line = format!("Activated {name}: {confirmed} of {requested} settings applied");
+    let outcome = SceneOutcome { requested, confirmed, rejected, unresolved: count("unresolved") };
+    print(out, &activated_line(&name, scene_devices(chosen), outcome))
+}
+
+/// The devices a scene sets: its entries counted by device. A device can be kept under more
+/// than one kind of setting (a switch that lives in the hub is kept as an on/off switch and as
+/// a helper), and a person counts it once.
+fn scene_devices(scene: &Value) -> usize {
+    scene
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("target_path").and_then(Value::as_str))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        })
+}
+
+/// What activating a scene did, setting by setting, as the routines engine answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SceneOutcome {
+    /// Settings sent to devices.
+    requested: u64,
+    /// Settings the devices confirmed.
+    confirmed: u64,
+    /// Settings refused.
+    rejected: u64,
+    /// Settings not sent because their device is gone.
+    unresolved: u64,
+}
+
+/// The line `totem scenes activate` prints: the devices set when everything went through, and
+/// settings only when part of it did not, because then it is truly per setting.
+fn activated_line(name: &str, devices: usize, outcome: SceneOutcome) -> String {
+    let SceneOutcome { requested, confirmed, rejected, unresolved } = outcome;
+    if confirmed == requested && rejected == 0 && unresolved == 0 {
+        return format!("Activated {name}: {} set\n", text::count(devices, "device", "devices"));
+    }
+    let total = requested.saturating_add(unresolved);
+    let mut line = format!("Activated {name}: {confirmed} of {total} settings applied");
     if rejected > 0 {
         line.push_str(&format!(", {rejected} refused"));
     }
+    if unresolved > 0 {
+        line.push_str(&format!(", {unresolved} for devices that are gone"));
+    }
     line.push('\n');
-    print(out, &line)
+    line
+}
+
+/// The line `totem scenes save` prints.
+fn saved_line(name: &str, devices: usize) -> String {
+    format!(
+        "Saved {name}: {}. Bring it back with: totem scenes activate \"{name}\"\n",
+        text::count(devices, "device", "devices")
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1298,21 +1351,72 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
     )
     .await?;
     let entries = result.get("entries").and_then(Value::as_u64).unwrap_or(0);
+    // The answer counts settings; the saved scene says which devices they belong to.
+    let devices = if entries == 0 {
+        0
+    } else {
+        let listed = manage(hub, SCENE_LIST, json!({}), "Scenes").await?;
+        listed
+            .get("scenes")
+            .and_then(Value::as_array)
+            .and_then(|all| all.iter().find(|s| s.get("id").and_then(Value::as_str) == Some(id.as_str())))
+            .map_or(0, scene_devices)
+    };
     if hub.json {
-        return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": name }, "devices": entries }));
+        return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": name }, "devices": devices }));
     }
-    print(
-        out,
-        &format!(
-            "Saved {name}: {}. Bring it back with: totem scenes activate \"{name}\"\n",
-            text::count(entries as usize, "setting", "settings")
-        ),
-    )
+    print(out, &saved_line(name, devices))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two switches that live in the hub, each kept as an on/off switch and as a helper.
+    fn two_switches() -> Value {
+        json!({
+            "id": "scene-evening",
+            "name": "Evening",
+            "entries": [
+                { "target_path": "/helpers/porch-light", "schema": "switch@1", "payload": { "on": true } },
+                { "target_path": "/helpers/porch-light", "schema": "helper.boolean@1", "payload": { "on": true } },
+                { "target_path": "/helpers/guest-mode", "schema": "switch@1", "payload": { "on": false } },
+                { "target_path": "/helpers/guest-mode", "schema": "helper.boolean@1", "payload": { "on": false } }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_scene_counts_the_devices_it_sets_not_its_settings() {
+        assert_eq!(scene_devices(&two_switches()), 2);
+        assert_eq!(scene_devices(&json!({ "entries": [] })), 0);
+        assert_eq!(scene_devices(&json!({})), 0);
+        assert_eq!(
+            saved_line("Evening", scene_devices(&two_switches())),
+            "Saved Evening: 2 devices. Bring it back with: totem scenes activate \"Evening\"\n"
+        );
+        assert_eq!(
+            saved_line("Porch", 1),
+            "Saved Porch: 1 device. Bring it back with: totem scenes activate \"Porch\"\n"
+        );
+    }
+
+    #[test]
+    fn activating_a_scene_says_devices_when_all_went_through_and_settings_when_some_did_not() {
+        assert_eq!(
+            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 4, rejected: 0, unresolved: 0 }),
+            "Activated Evening: 2 devices set\n"
+        );
+        // Only part of it went through: which settings were refused is per setting.
+        assert_eq!(
+            activated_line("Evening", 2, SceneOutcome { requested: 4, confirmed: 3, rejected: 1, unresolved: 0 }),
+            "Activated Evening: 3 of 4 settings applied, 1 refused\n"
+        );
+        assert_eq!(
+            activated_line("Evening", 2, SceneOutcome { requested: 2, confirmed: 2, rejected: 0, unresolved: 2 }),
+            "Activated Evening: 2 of 4 settings applied, 2 for devices that are gone\n"
+        );
+    }
 
     #[test]
     fn a_scene_keeps_what_devices_can_be_set_to() {
