@@ -239,8 +239,23 @@ struct VaultFileDisk {
     kdf: String,
     kdf_params: BackupKdfParams,
     salt_b64: String,
+    /// A fixed text sealed under the vault's key, so a later open can prove it holds the same
+    /// key before reading or writing anything. Vaults written before this field existed have
+    /// none; their key is proven against an existing record instead, then this is added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_check: Option<KeyCheckDisk>,
     records: BTreeMap<String, SealedRecordDisk>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeyCheckDisk {
+    nonce_b64: String,
+    ciphertext_b64: String,
+}
+
+/// The text sealed in [`KeyCheckDisk`]. It is bound to the vault's salt as associated data, so
+/// a proof copied from another vault does not pass.
+const KEY_CHECK_TEXT: &[u8] = b"totem vault key check v1";
 
 /// Encrypted-at-rest local vault using Argon2id KDF + ChaCha20-Poly1305 AEAD.
 ///
@@ -279,7 +294,8 @@ impl EncryptedFileVault {
             ));
         }
 
-        let (disk, salt, effective_params) = if path.exists() {
+        let existed = path.exists();
+        let (disk, salt, effective_params) = if existed {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| VaultError::StorageIo(format!("failed reading vault file: {e}")))?;
             let disk: VaultFileDisk = serde_json::from_str(&raw)
@@ -314,6 +330,7 @@ impl EncryptedFileVault {
                 kdf: BACKUP_KDF_ARGON2ID.to_string(),
                 kdf_params,
                 salt_b64: BASE64.encode(salt),
+                key_check: None,
                 records: BTreeMap::new(),
             };
             (disk, salt.to_vec(), kdf_params)
@@ -325,8 +342,122 @@ impl EncryptedFileVault {
             derived_key,
             state: RwLock::new(disk),
         };
-        vault.persist_locked(&vault.state.read())?;
+        // Prove the key before anything else touches the vault: a key that does not open
+        // what is already stored must never read from it or write to it.
+        let proven_by_check = {
+            let guard = vault.state.read();
+            match &guard.key_check {
+                Some(check) => {
+                    if !vault.opens_key_check(check, &salt) {
+                        return Err(vault.wrong_key());
+                    }
+                    true
+                }
+                None => {
+                    if !guard.records.is_empty()
+                        && !guard
+                            .records
+                            .values()
+                            .any(|record| vault.opens_record(record))
+                    {
+                        return Err(vault.wrong_key());
+                    }
+                    false
+                }
+            }
+        };
+        if !proven_by_check {
+            let check = vault.seal_key_check(&salt)?;
+            let mut guard = vault.state.write();
+            guard.key_check = Some(check);
+            vault.persist_locked(&guard)?;
+        } else if !existed {
+            vault.persist_locked(&vault.state.read())?;
+        }
         Ok(vault)
+    }
+
+    fn wrong_key(&self) -> VaultError {
+        VaultError::WrongKey {
+            path: self.path.display().to_string(),
+        }
+    }
+
+    fn cipher(&self) -> Result<ChaCha20Poly1305, VaultError> {
+        ChaCha20Poly1305::new_from_slice(self.derived_key.as_slice())
+            .map_err(|e| VaultError::Crypto(format!("cipher init failed: {e}")))
+    }
+
+    fn seal_key_check(&self, salt: &[u8]) -> Result<KeyCheckDisk, VaultError> {
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let ciphertext = self
+            .cipher()?
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: KEY_CHECK_TEXT,
+                    aad: salt,
+                },
+            )
+            .map_err(|e| VaultError::Crypto(format!("encryption failed: {e}")))?;
+        Ok(KeyCheckDisk {
+            nonce_b64: BASE64.encode(nonce_bytes),
+            ciphertext_b64: BASE64.encode(ciphertext),
+        })
+    }
+
+    fn opens_key_check(&self, check: &KeyCheckDisk, salt: &[u8]) -> bool {
+        let (Ok(nonce), Ok(ciphertext), Ok(cipher)) = (
+            BASE64.decode(&check.nonce_b64),
+            BASE64.decode(&check.ciphertext_b64),
+            self.cipher(),
+        ) else {
+            return false;
+        };
+        if nonce.len() != 12 {
+            return false;
+        }
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: salt,
+                },
+            )
+            .is_ok_and(|plain| plain == KEY_CHECK_TEXT)
+    }
+
+    fn opens_record(&self, record: &SealedRecordDisk) -> bool {
+        self.decrypt_record(record).is_ok()
+    }
+
+    fn decrypt_record(&self, record: &SealedRecordDisk) -> Result<Vec<u8>, VaultError> {
+        let cipher = self.cipher()?;
+        let nonce_raw = BASE64
+            .decode(&record.nonce_b64)
+            .map_err(|e| VaultError::Crypto(format!("invalid nonce base64: {e}")))?;
+        if nonce_raw.len() != 12 {
+            return Err(VaultError::Crypto("invalid nonce length".to_string()));
+        }
+        let ciphertext = BASE64
+            .decode(&record.ciphertext_b64)
+            .map_err(|e| VaultError::Crypto(format!("invalid ciphertext base64: {e}")))?;
+        let aad = Self::build_aad(&record.metadata);
+        cipher
+            .decrypt(
+                Nonce::from_slice(&nonce_raw),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                VaultError::Crypto(
+                    "AEAD authentication failed (wrong passphrase or tampered record)".to_string(),
+                )
+            })
     }
 
     /// Returns the Argon2id parameters stored in this vault's file header.
@@ -424,33 +555,7 @@ impl VaultBackend for EncryptedFileVault {
             }
         };
 
-        let cipher = ChaCha20Poly1305::new_from_slice(self.derived_key.as_slice())
-            .map_err(|e| VaultError::Crypto(format!("cipher init failed: {e}")))?;
-
-        let nonce_raw = BASE64
-            .decode(&record.nonce_b64)
-            .map_err(|e| VaultError::Crypto(format!("invalid nonce base64: {e}")))?;
-        if nonce_raw.len() != 12 {
-            return Err(VaultError::Crypto("invalid nonce length".to_string()));
-        }
-        let ciphertext = BASE64
-            .decode(&record.ciphertext_b64)
-            .map_err(|e| VaultError::Crypto(format!("invalid ciphertext base64: {e}")))?;
-        let aad = Self::build_aad(&record.metadata);
-
-        let plaintext = cipher
-            .decrypt(
-                Nonce::from_slice(&nonce_raw),
-                Payload {
-                    msg: &ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| {
-                VaultError::Crypto(
-                    "AEAD authentication failed (wrong passphrase or tampered record)".to_string(),
-                )
-            })?;
+        let plaintext = self.decrypt_record(&record)?;
 
         Ok(Some(SecretEntry {
             metadata: record.metadata,

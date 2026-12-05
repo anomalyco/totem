@@ -203,6 +203,77 @@ async fn seal_secret_and_seal_oauth_round_trip_through_the_encrypted_vault() {
     );
 }
 
+/// A different key in place of the hub's `vault.key` must be refused before the vault is read
+/// or written, naming the key file, instead of sealing a record no key can ever open again.
+#[test]
+fn a_replaced_vault_key_is_refused_and_nothing_is_sealed_under_it() {
+    let dir = std::env::temp_dir().join(format!("totem-vault-cli-key-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let vault = dir.join("vault.bin");
+    let config = dir.join("totem.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[daemon]\nbus_id = \"totem-vault-key-test\"\ndata_dir = \"{0}\"\n\
+             state_db = \"{0}/state.db\"\n\n[vault]\nenabled = true\npath = \"{1}\"\n",
+            dir.display(),
+            vault.display()
+        ),
+    )
+    .expect("write config");
+    let suffix = Uuid::now_v7().to_string().replace('-', "_").to_uppercase();
+    let value_env = format!("TOTEM_VAULT_CLI_VALUE_{suffix}");
+    std::env::set_var(&value_env, STATIC_VALUE);
+
+    vault_cli::seal_secret(
+        &config,
+        "/adapters/hue",
+        "hue_key",
+        "api-key",
+        &["192.0.2.11".into()],
+        Some(&value_env),
+    )
+    .expect("the first secret seals with the hub's own key");
+    let key_file = dir.join("vault.key");
+    assert!(key_file.exists(), "the hub made its own vault key");
+    std::fs::write(&key_file, "AnotherWellFormedKeyThatDidNotSealThisVault0\n").expect("swap key");
+    let before = std::fs::read(&vault).expect("vault file");
+
+    let error = vault_cli::seal_secret(
+        &config,
+        "/adapters/mqtt",
+        "mqtt_pass",
+        "password",
+        &["127.0.0.1".into()],
+        Some(&value_env),
+    )
+    .expect_err("sealing under a key that did not seal the vault must be refused");
+    let text = error.to_string();
+    assert!(
+        text.contains("not the key that sealed this vault"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&key_file.display().to_string()),
+        "the refusal names the key file: {text}"
+    );
+    assert!(text.contains("Fix:"), "{text}");
+    assert_eq!(
+        std::fs::read(&vault).expect("vault file"),
+        before,
+        "nothing was written"
+    );
+
+    let listed = vault_cli::list(&config).expect_err("listing with the wrong key is refused too");
+    assert!(
+        listed
+            .to_string()
+            .contains("not the key that sealed this vault"),
+        "{listed}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_slash_separated_handle_is_refused_as_a_secret_name() {
     let fixture = fixture();

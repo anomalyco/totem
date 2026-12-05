@@ -126,11 +126,12 @@ fn encrypted_file_vault_uses_argon2id_header_seals_aead_and_detects_aad_tamper()
         );
     }
 
-    // Reopen with a different passphrase -> AEAD authentication fails.
+    // Reopen with a different passphrase -> refused before anything is read.
     {
-        let wrong_store = VaultStore::encrypted_file(&vault_path, b"wrong-passphrase").unwrap();
-        let err = wrong_store.get(&adapter_id, "api_key").unwrap_err();
-        assert!(matches!(err, VaultError::Crypto(_)));
+        let err = VaultStore::encrypted_file(&vault_path, b"wrong-passphrase")
+            .err()
+            .expect("a wrong passphrase is refused at open");
+        assert!(matches!(err, VaultError::WrongKey { .. }));
     }
 
     // Tamper with `allowed_hosts` on disk -> AAD check must reject decryption.

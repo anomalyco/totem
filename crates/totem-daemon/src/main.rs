@@ -570,6 +570,17 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     let report = totem_daemon::managed::merge_managed(&base);
     let config = report.config;
     let integrations = configured_integrations(&config);
+    // A vault key that does not open the vault is a problem the hub would only show later as
+    // integrations failing one by one, so check it here before saying everything is fine.
+    if let Some(section) = config
+        .vault
+        .as_ref()
+        .filter(|section| section.enabled && section.path.exists())
+    {
+        access::vault_passphrase(&config)
+            .and_then(|passphrase| access::open_vault(&config, section, &passphrase))
+            .map_err(|problem| CliError::Runtime(format!("Problem with the vault: {problem}")))?;
+    }
     println!("Configuration OK: {}", path.display());
     println!(
         "  {:<11}{}",
