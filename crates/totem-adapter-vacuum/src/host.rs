@@ -38,6 +38,17 @@
 //! at all - there is no handle to leak - and it is the operator's job to keep the robot on a
 //! trusted LAN, because anything that can reach port 80 can drive it.
 //!
+//! # An older answer never overwrites a newer one
+//!
+//! Polls run in the background task while Request handlers send REST commands on their own
+//! connections, so answers can arrive in any order: a poll read sent before a command can be
+//! answered after the command's reply was folded back, and of two commands to the robot the older
+//! one can be answered last. Each describes the robot before the newer change. Every read and
+//! REST command is stamped in the SDK's [`StateFence`] when it goes out, and a delta the fence
+//! calls stale is not applied. A superseded command is still acknowledged; the next poll
+//! publishes the robot's state again. MQTT messages carry no sequence, so one the robot sent
+//! before a command but that arrives after its reply cannot be told from a later change.
+//!
 //! # Provenance
 //!
 //! The adapter declares [`PrincipalKind::ExternalUntrusted`], so every fact and every command
@@ -56,9 +67,9 @@ use totem_adapter_sdk::totem_core::{
     is_strictly_local_cidr, Adapter, AdapterManifest, Path, PrincipalKind, SchemaName,
 };
 use totem_adapter_sdk::{
-    adapter_ack_name, adapter_ack_schema, AdapterApp, AdapterRuntime, AlgebraError,
-    HandlerResponse, HttpSpec, RequestContext, SchemaTag, SdkError, SdkResult, ThingDelta,
-    ThingKey,
+    adapter_ack_name, adapter_ack_schema, AdapterApp, AdapterRuntime, AlgebraError, FenceStamp,
+    HandlerResponse, HttpSpec, RequestContext, SchemaTag, SdkError, SdkResult, StateFence,
+    ThingDelta, ThingKey,
 };
 use tracing::{info, warn};
 use url::Url;
@@ -356,6 +367,8 @@ pub struct VacuumShared {
     mqtt: Option<Arc<dyn VacuumMqttBridge>>,
     topic_base: Option<MqttTopicBase>,
     shell: Mutex<ShellState>,
+    /// Orders REST reads and commands per Thing; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl VacuumShared {
@@ -497,6 +510,7 @@ pub fn build_vacuum_adapter_with_mqtt(
         mqtt,
         topic_base,
         shell: Mutex::new(shell),
+        fence: Mutex::new(StateFence::new()),
     };
 
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
@@ -647,6 +661,8 @@ async fn handle_command(
 
     let mut next_state = state.clone();
     let mut deltas: Vec<ThingDelta> = Vec::new();
+    // Whether the REST reply may still be published, and the command's stamp.
+    let mut fenced: Option<(FenceStamp, bool)> = None;
 
     if shared.config.command_transport.uses_rest() {
         let url = shared.url_for(&plan.rest)?;
@@ -656,8 +672,13 @@ async fn handle_command(
             Some(bytes) => Some(serde_json::from_slice(bytes)?),
             None => None,
         };
-        let fetched = fetch(shared, method, &url, body.as_ref()).await?;
-        let bytes = match fetched {
+        let stamp = shared.fence.lock().command_started(key.as_str());
+        let fetched = fetch(shared, method, &url, body.as_ref()).await;
+        // False when a newer command to this Thing went out meanwhile: its reply, not this one,
+        // describes the robot now.
+        let publish = shared.fence.lock().command_settled(key.as_str(), stamp);
+        fenced = Some((stamp, publish));
+        let bytes = match fetched? {
             Fetched::Body(bytes) => bytes,
             Fetched::Status(status) => return Err(device_status_error(shared, &state, &key, status)),
         };
@@ -693,7 +714,16 @@ async fn handle_command(
         let mut shell = shared.shell.lock();
         shell.codec_state = next_state;
     }
-    apply_deltas(&req.runtime, &deltas);
+    match fenced {
+        Some((stamp, publish)) => apply_fenced(&req.runtime, &deltas, |delta_key| {
+            if *delta_key == key {
+                publish
+            } else {
+                shared.fence.lock().is_current(delta_key.as_str(), stamp)
+            }
+        }),
+        None => apply_deltas(&req.runtime, &deltas),
+    }
 
     // The robot's reply body is never echoed back onto the bus: an accepted command is
     // acknowledged on the non-retained `adapter.ack@1`.
@@ -724,6 +754,8 @@ fn device_status_error(
 async fn poll_state(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
     let shared = rt.state();
     let url = shared.url_for(&shared.codec.poll_spec())?;
+    // Taken before the read goes out: a command sent after this makes its answer stale.
+    let stamp = shared.fence.lock().read_started();
     let fetched = fetch(shared, Method::GET, &url, None::<&Value>).await?;
     let state = shared.codec_state();
 
@@ -744,7 +776,8 @@ async fn poll_state(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
         let mut shell = shared.shell.lock();
         shell.codec_state = next;
     }
-    apply_deltas(rt, &deltas);
+    let fence = &shared.fence;
+    apply_fenced(rt, &deltas, |key| fence.lock().is_current(key.as_str(), stamp));
     Ok(())
 }
 
@@ -851,6 +884,23 @@ async fn next_mqtt_message(shared: &VacuumShared) -> Option<MqttMessage> {
             None
         }
     }
+}
+
+/// Applies the deltas for which `current` holds; a removal is always applied.
+fn apply_fenced(
+    rt: &AdapterRuntime<VacuumShared>,
+    deltas: &[ThingDelta],
+    current: impl Fn(&ThingKey) -> bool,
+) {
+    let fresh: Vec<ThingDelta> = deltas
+        .iter()
+        .filter(|delta| matches!(delta, ThingDelta::Remove { .. }) || current(delta.key()))
+        .cloned()
+        .collect();
+    if fresh.len() < deltas.len() {
+        tracing::debug!("dropping deltas older than a command");
+    }
+    apply_deltas(rt, &fresh);
 }
 
 /// Applies a batch of deltas, reporting per-delta failures without abandoning the batch.
