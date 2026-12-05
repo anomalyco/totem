@@ -174,7 +174,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
             .iter()
             .position(|(label, _)| label == crate::rooms::NO_ROOM)
             .map(|idx| sorted.remove(idx));
-        sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+        // Larger rooms first so the columns balance; rooms the same size keep the rail's order
+        // (the person's), whatever letters their names are written in.
+        sorted.sort_by_key(|group| std::cmp::Reverse(group.1.len()));
 
         let mut left_col = col().key("home-grid-left").grow(1.0).min_w(0.0).gap(18.0);
         let mut right_col = col().key("home-grid-right").grow(1.0).min_w(0.0).gap(18.0);
@@ -461,7 +463,10 @@ fn device_row(
     control_slot_w: f32,
 ) -> El {
     let path = &thing.primary_path;
-    let name = s.device_name(path);
+    let shown = s.device_name(path);
+    // Its controls are reached one by one, away from the room heading, so they carry the room
+    // too when another device has the same name.
+    let name = s.distinct_device_name(path);
     let view = crate::devices::view_for(s, thing);
     let pending = s.devices.pending_label(path);
     let subtitle = pending.clone().or_else(|| match (view.kind, &view.presence) {
@@ -516,7 +521,7 @@ fn device_row(
     let inert = |el: El| if stale { el.opacity(0.38).inert() } else { el };
 
     let mut title = row().center_y().gap(6.0).min_w(0.0).child(
-        text(&name)
+        text(&shown)
             .font(ty_device_title())
             .color(if view.operable() { k.c.text_base } else { k.c.text_muted })
             .truncate()
@@ -530,7 +535,7 @@ fn device_row(
             el().key(format!("device-more-{path}"))
                 .role("button")
                 .label(format!(
-                    "{} {}",
+                    "{} {} for {name}",
                     if open { "Hide" } else { "Show" },
                     if controls_devices::has_details(&view) {
                         format!("{} and room", controls_devices::disclosure_label(view.kind).to_lowercase())
@@ -1142,6 +1147,8 @@ fn lock_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, target_locked
 
     col()
         .key(format!("lock-confirm-{path}"))
+        // Escape sends nothing, as Cancel does.
+        .on_escape(|s: &mut State, tx| dispatch(s, Msg::CancelLockConfirm, tx))
         .role("group")
         .label(question.clone())
         .w_full()
@@ -1211,6 +1218,8 @@ fn cover_confirm_strip(k: &Kit, dark: bool, path: &str, name: &str, position: f3
 
     col()
         .key(format!("cover-confirm-{path}"))
+        // Escape sends nothing, as Cancel does.
+        .on_escape(|s: &mut State, tx| dispatch(s, Msg::CancelCoverConfirm, tx))
         .role("group")
         .label(question.clone())
         .w_full()

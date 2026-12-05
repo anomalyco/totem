@@ -291,9 +291,11 @@ impl Form {
                     let named = field.named_items();
                     for (i, item) in field.items.iter_mut().enumerate() {
                         let name = named.then(|| item.text_of("name")).flatten();
-                        // The hub keeps `porch-light`; the form shows "Porch light", which the
-                        // hub turns back into the same name.
-                        if let Some(input) = name.as_deref().and_then(|_| item.fields.iter_mut().find(|f| f.spec.key == "name")) {
+                        // A hub that keeps `porch-light` gets "Porch light" back, which it turns
+                        // into the same name; a name kept as it was typed stays as it is.
+                        if let Some(input) = name.as_deref().and_then(|_| item.fields.iter_mut().find(|f| f.spec.key == "name"))
+                            && slug(&input.text.text).as_deref() == Some(input.text.text.as_str())
+                        {
                             input.text = TextEdit::new(readable_name(&input.text.text));
                         }
                         let label = name.clone().unwrap_or_else(|| i.to_string());
@@ -915,6 +917,23 @@ mod tests {
         change.field_mut("devices.1.name").unwrap().text = TextEdit::new("porch light");
         change.refresh_all_saved_secrets();
         assert!(change.fields[0].items[1].fields[3].secret_saved, "the same name again keeps it");
+    }
+
+    #[test]
+    fn a_name_the_hub_keeps_as_typed_comes_back_as_typed() {
+        // Helpers keeps a switch's name exactly as it was typed. Reading it back as if it were
+        // a slug made "Jean-Luc's lamp" "Jean Luc's lamp", and saving the form renamed it.
+        let switches = json!({ "key": "switches", "label": "Switches", "kind": "group", "required": false,
+            "default": null, "fields": [{ "key": "name", "label": "Name", "kind": "text", "required": true, "default": null }] });
+        let entry = entry(json!({ "id": "helpers", "name": "Helpers", "fields": [switches] }));
+        let settings: IntegrationSettings = serde_json::from_value(json!({
+            "id": "helpers", "source": "app", "enabled": true,
+            "values": { "switches": [{ "name": "Jean-Luc's lamp" }, { "name": "客厅灯" }, { "name": "porch-light" }] },
+            "secrets": {}
+        })).unwrap();
+        let change = Form::for_change(&entry, &settings);
+        let names: Vec<&str> = change.fields[0].items.iter().map(|i| i.fields[0].text.text.as_str()).collect();
+        assert_eq!(names, ["Jean-Luc's lamp", "客厅灯", "Porch light"]);
     }
 
     #[test]

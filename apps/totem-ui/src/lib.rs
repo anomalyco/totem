@@ -2357,6 +2357,153 @@ mod tests {
     }
 
     #[test]
+    fn a_token_the_hub_refuses_routines_to_is_offered_nothing_it_cannot_do() {
+        // A guest: the hub refuses to list routines and scenes. Routines says why, once, and
+        // offers no new routine or scene, no "loading", and no "none yet" it can't know.
+        let guest = || {
+            let mut s = State::default();
+            let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+            s.flows.clear();
+            s.scenes.clear();
+            s.section = crate::state::Section::Routines;
+            let _ = update(
+                &mut s,
+                Msg::RequestRefused {
+                    path: crate::protocol::FLOW_MANAGEMENT_PATH.to_owned(),
+                    message: "Your access does not allow that.".to_owned(),
+                },
+            );
+            s
+        };
+        for tab in [crate::state::RoutinesTab::Routines, crate::state::RoutinesTab::Scenes] {
+            let mut s = guest();
+            s.routines_tab = tab;
+            let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+            rt.frame(0.0);
+            let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+            let says = |t: &str| nodes.iter().any(|n| n["t"] == t);
+            assert!(says("This access token can't see or change routines. Ask the person who runs the hub."), "{tab:?}");
+            for absent in ["New routine", "New scene", "No routines yet", "No scenes yet", "Loading from your hub"] {
+                assert!(!says(absent), "{tab:?}: a guest is shown {absent:?}");
+            }
+        }
+        let mut s = guest();
+        let _ = update(&mut s, Msg::OpenNewRoutine);
+        assert!(!s.routine_builder.open, "the routine builder opens for a token that can't save");
+    }
+
+    #[test]
+    fn a_token_that_cannot_read_integrations_is_not_told_there_are_none() {
+        // A guest: the hub keeps its integrations to the hub's own token, so an empty list says
+        // nothing about the hub; the reason Add is unavailable is all the page says.
+        let mut s = State::default();
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        s.values.clear();
+        s.section = crate::state::Section::System;
+        s.manage.unavailable = Some(crate::manage::ROOT_ONLY.to_owned());
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+        let says = |t: &str| nodes.iter().any(|n| n["t"] == t);
+        assert!(says(crate::manage::ROOT_ONLY));
+        assert!(!says("No integrations yet") && !says("Add one to bring in lights, locks and sensors."));
+    }
+
+    #[test]
+    fn a_routine_row_tells_a_screen_reader_what_it_does_and_which_routine_runs() {
+        // The summary under a routine's name was drawn but not read out, and every row's Run
+        // now was the same "Run now".
+        let (_, setup) = all_scenes().iter().find(|(n, _)| *n == "routines-list-dark").expect("scene");
+        let mut s = State::default();
+        setup(&mut s);
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+        let edit = nodes
+            .iter()
+            .find(|n| n["k"] == "button" && n["t"] == "Edit Patio lights at sunset")
+            .expect("the routine's Edit button");
+        let described = edit.get("d").and_then(|d| d.as_str()).unwrap_or_default();
+        assert!(described.to_lowercase().contains("sunset"), "{edit}");
+        let runs: Vec<&str> = nodes.iter().filter_map(|n| n["t"].as_str()).filter(|t| t.starts_with("Run ")).collect();
+        assert!(runs.contains(&"Run Patio lights at sunset now"), "{runs:?}");
+        assert!(!runs.contains(&"Run now"), "{runs:?}");
+    }
+
+    #[test]
+    fn keyboard_enter_and_space_press_and_escape_closes_sheets_and_confirms() {
+        use rune::{Key, KeyEvent, Mods};
+        let press = |rt: &mut Runtime<State>, key: Key| {
+            rt.key(KeyEvent { key, mods: Mods::default() });
+            rt.frame(1.0 / 60.0);
+        };
+        let focus_on = |rt: &mut Runtime<State>, key: &str| {
+            for _ in 0..200 {
+                if rt.presented_focus_key() == Some(key) {
+                    return;
+                }
+                rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+                rt.frame(1.0 / 60.0);
+            }
+            panic!("Tab never reaches {key}");
+        };
+        let mut rt = make_runtime(true);
+        // Enter on a rail tab opens its section; Space on another does too.
+        focus_on(&mut rt, "nav-routines");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.section, crate::state::Section::Routines, "Enter on Routines");
+        focus_on(&mut rt, "nav-home");
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(rt.state.section, crate::state::Section::Home, "Space on Home");
+
+        // Escape closes the routine builder.
+        rt.state.section = crate::state::Section::Routines;
+        let _ = update(&mut rt.state, Msg::OpenNewRoutine);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.routine_builder.open);
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.routine_builder.open, "Escape leaves the routine builder open");
+
+        // Escape takes back a room's first Remove press.
+        rt.state.section = crate::state::Section::System;
+        rt.state.system_tab = crate::state::SystemTab::Rooms;
+        rt.state.rooms.layout.home.rooms.push(totem_routines::rooms::LayoutRoom { id: "den".into(), name: "Den".into() });
+        rt.state.rooms.layout.hub_rooms = true;
+        let _ = update(&mut rt.state, Msg::Rooms(crate::rooms::RoomsMsg::ArmRemove("den".into())));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.rooms.settings.remove_armed.is_some());
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.rooms.settings.remove_armed.is_none(), "Escape leaves a room's remove confirm open");
+
+        // Escape leaves a room's new name unsaved.
+        let _ = update(&mut rt.state, Msg::Rooms(crate::rooms::RoomsMsg::StartRenameRoom("den".into())));
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.rooms.settings.editing.is_some());
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.rooms.settings.editing.is_none(), "Escape leaves a room's rename open");
+
+        // Escape sends nothing from a lock's confirm.
+        rt.state.section = crate::state::Section::Home;
+        rt.state.selected_room = None;
+        let lock = rt
+            .state
+            .things
+            .iter()
+            .find(|t| t.schemas_accepted.iter().any(|s| s.starts_with("lock")))
+            .map(|t| t.primary_path.clone())
+            .expect("the demo home has a lock");
+        let _ = update(&mut rt.state, Msg::ArmLockConfirm { path: lock.clone(), locked: false });
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.lock_confirm.is_some(), "the lock's confirm opens");
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.lock_confirm.is_none(), "Escape leaves a lock's confirm open");
+    }
+
+    #[test]
     fn a_routine_can_be_opened_from_the_accessibility_tree() {
         // The row was a button holding Run now and its switch, and a button inside a button is
         // left out, so a screen reader (and the web check) could not open a routine to edit it.

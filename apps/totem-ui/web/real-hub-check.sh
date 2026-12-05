@@ -4,7 +4,10 @@
 # row, renamed, a device renamed and given its own name back, a reload, the room removed, and a
 # family and a guest token, then routines: one made from a sentence, renamed to a name with an
 # apostrophe and an accent, the same after a reload, and a sentence the hub can't run refused
-# with its reason, in headless Chrome, saving a screenshot of every step. The `totem` command
+# with its reason; names in every language (Arabic, Chinese, emoji, accents, a 40-character
+# name, two devices called the same) and a guest's token on every screen; and keyboard and
+# screen-reader basics (names, Tab order, focus ring, Return, Space, Escape), in headless Chrome,
+# saving a screenshot of every step. The `totem` command
 # runs beside the app on the same hub and has to agree with it at every rooms and routines step.
 #
 # Usage: apps/totem-ui/web/real-hub-check.sh [screenshot-folder]
@@ -16,9 +19,10 @@
 #
 # Each run starts a new totemd in a fresh temporary HOME on a free port (and a second one for the
 # rooms steps), signs in with the hub's own access token (family and guest tokens are minted
-# with totemd access mint), and removes everything again when it ends. Needs Node 22 or later. check/real-hub.mjs,
-# check/rooms.mjs, check/routines.mjs and check/approvals.mjs hold the steps and what each one
-# checks.
+# with totemd access mint), and removes everything again when it ends. Needs Node 22 or later.
+# check/real-hub.mjs, check/sign-in-link.mjs, check/rooms.mjs, check/routines.mjs,
+# check/names.mjs (with ink.mjs), check/keyboard.mjs and check/approvals.mjs hold the steps and
+# what each one checks.
 set -euo pipefail
 
 ui_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -126,6 +130,18 @@ CHROME=$chrome TOTEM_CLI=$totem FAMILY_TOKEN_FILE=$home/family-token GUEST_TOKEN
 # Routines on a hub of their own: one in-hub switch and no Sunrise and sunset.
 start_hub
 CHROME=$chrome TOTEM_CLI=$totem node "$ui_dir/web/check/routines.mjs" "$base" "$home/data/access-token" "$out" || status=$?
+[[ $status -eq 0 ]] || hub_failed $status
+
+# Names in every language and a guest, then keyboard and screen-reader basics on every screen,
+# on a hub of their own.
+start_hub
+HOME=$home "$totemd" access mint --config "$config" --id /principals/check-guest --role guest \
+    --name "Check guest" --json 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["bearer_token"])' >"$home/guest-token"
+CHROME=$chrome TOTEM_CLI=$totem GUEST_TOKEN_FILE=$home/guest-token CHECK_HOME=$home \
+    node "$ui_dir/web/check/names.mjs" "$base" "$home/data/access-token" "$out" || status=$?
+[[ $status -eq 0 ]] || hub_failed $status
+CHROME=$chrome node "$ui_dir/web/check/keyboard.mjs" "$base" "$home/data/access-token" "$out" || status=$?
 [[ $status -eq 0 ]] || hub_failed $status
 
 # A fresh hub has no device a member's request would need approval for, so the approval

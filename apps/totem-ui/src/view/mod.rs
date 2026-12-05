@@ -61,7 +61,20 @@ pub fn is_dark(s: &State, cx: &Cx<State>) -> bool {
 }
 
 /// Pure view entry point for native, web (`wasm32`), and headless snaps.
+///
+/// The app reads left to right, as its words do. Names keep the direction of their own letters
+/// (an Arabic room reads right to left), but a name never moves its row: without a direction
+/// set, a text would take its first letter's, and an Arabic heading or rail entry would sit at
+/// the right of its box.
+///
+/// Return presses the focused control, as on a web page, and Space does too; a text field
+/// keeps Return for itself.
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.press_on_return();
+    screen(s, cx).dir(rune::Direction::Ltr)
+}
+
+fn screen(s: &State, cx: &mut Cx<State>) -> El {
     let dark = is_dark(s, cx);
     let k = rune_theme_opencode::kit(dark);
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();

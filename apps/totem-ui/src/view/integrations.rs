@@ -189,7 +189,12 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
                 .wrap(),
         );
     }
-    section = section.child(body);
+    // An empty list for a token the hub keeps integrations from says nothing about the hub:
+    // the reason Add is unavailable, under it, is all there is to say.
+    let hidden_from_token = list.is_empty() && s.manage.unavailable.as_deref() == Some(crate::manage::ROOT_ONLY);
+    if !hidden_from_token {
+        section = section.child(body);
+    }
 
     let offers = s.manage.offers();
     if !offers.is_empty() && s.manage.unavailable.is_none() {

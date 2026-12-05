@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { launch, Page } from './cdp.mjs';
 
-const NOT_ALLOWED_APP = "This access token can't change rooms. Ask the person who runs the hub.";
+const NOT_ALLOWED_APP = "This access token can't change rooms or device names. Ask the person who runs the hub.";
 const NOT_ALLOWED_HUB = 'Your access does not allow changing rooms. Ask someone in the household with full access.';
 
 export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cliPath, familyToken, guestToken, home }) {
@@ -62,7 +62,7 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
       const item = items[n];
       if (item.role !== 'p') continue;
       const next = items[n + 1];
-      const isRow = next && next.role === 'button' && /^(Show|Hide) room and name$/.test(next.name);
+      const isRow = next && next.role === 'button' && /^(Show|Hide) room and name for /.test(next.name);
       if (isRow) placement[item.name] = section;
       else if (sections.has(item.name)) section = item.name;
     }
@@ -106,7 +106,7 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
     await p.settle();
     const items = await p.mirror();
     const at = items.findIndex((i, n) => i.role === 'p' && i.name === name
-      && /^(Show|Hide) room and name$/.test(items[n + 1]?.name ?? ''));
+      && /^(Show|Hide) room and name for /.test(items[n + 1]?.name ?? ''));
     expect(at >= 0, `no row on Home for ${name}`);
     const toggle = items[at + 1];
     if (toggle.name.startsWith('Show')) await p.clickAt(toggle.x + toggle.w / 2, toggle.y + toggle.h / 2);
@@ -124,6 +124,8 @@ export async function roomsFlow({ p, base, token, snap, expect, hubSays, cli: cl
   }
   async function signIn(tok) {
     await p.goto(`${base}/#token=${encodeURIComponent(tok)}`);
+    // A link opened in a tab already running the app: the fragment is gone at once.
+    await p.until("!location.href.includes('token=')", 'the sign-in link to leave the address bar', 2000);
     await p.eval('location.reload()');
     await p.until("document.querySelector('[data-rune-a11y]')", 'the app to start', 30000);
     await p.find('Settings', { role: 'tab', timeoutMs: 20000 });

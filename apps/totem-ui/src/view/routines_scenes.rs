@@ -22,7 +22,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .key("scenes-pane")
         .w_full()
         .gap(16.0)
-        .child(scenes_header(k, dark));
+        .child(scenes_header(s, k, dark));
 
     if s.scene_inspector.is_open() {
         pane = pane.child(scene_inspector_card(s, k, dark, &s.scene_inspector));
@@ -32,7 +32,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 }
 
 /// Title, one-line explainer and the primary capture button.
-fn scenes_header(k: &Kit, dark: bool) -> El {
+fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
+    let allowed = !s.routines_not_allowed();
     col()
         .key("scenes-header")
         .w_full()
@@ -50,7 +51,7 @@ fn scenes_header(k: &Kit, dark: bool) -> El {
                         .font(ty_section_title())
                         .color(k.c.text_base),
                 )
-                .child(pill_action_button_compact(
+                .children(allowed.then(|| pill_action_button_compact(
                     k,
                     dark,
                     "scene-capture-btn".to_owned(),
@@ -70,7 +71,7 @@ fn scenes_header(k: &Kit, dark: bool) -> El {
                             tx,
                         );
                     },
-                )),
+                ))),
         )
         .child(
             text("A new scene saves how your devices are set right now. Activate brings it back in one tap.")
@@ -95,6 +96,10 @@ fn scenes_card(s: &State, k: &Kit, dark: bool) -> El {
         .clip_rounded(14.0);
 
     if s.scenes.is_empty() {
+        if s.routines_not_allowed() {
+            // The status line says why there is nothing to show.
+            return el().key("scenes-card");
+        }
         return card.child(empty_state(k));
     }
 
@@ -165,12 +170,10 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool)
         None => things,
     };
 
+    // The name and what it holds are the row's Open button, and Activate is a button of its
+    // own beside it: a button inside a button is left out of the accessibility tree.
     row()
         .key(format!("scene-row-{}", scene.id))
-        .role("button")
-        .label(format!("Open {}", scene.name))
-        .checked(open)
-        .focusable(true)
         .w_full()
         .min_h(64.0)
         .px(18.0)
@@ -184,13 +187,17 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool)
             Color::TRANSPARENT
         })
         .hover(k.c.hover)
-        .press(k.c.pressed)
-        .on_press_tx(move |s: &mut State, tx| {
-            dispatch(s, Msg::InspectScene(inspect_id.clone()), tx);
-        })
         .child(
             col()
                 .key(format!("scene-row-text-{}", scene.id))
+                .role("button")
+                .label(format!("Open {}", scene.name))
+                .description(meta.clone())
+                .checked(open)
+                .focusable(true)
+                .on_press_tx(move |s: &mut State, tx| {
+                    dispatch(s, Msg::InspectScene(inspect_id.clone()), tx);
+                })
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
@@ -229,7 +236,13 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool)
                     tx,
                 );
             },
-        ))
+        )
+        // Every row has one: its name says which scene.
+        .label(if armed {
+            format!("Press again to activate {}", scene.name)
+        } else {
+            format!("Activate {}", scene.name)
+        }))
 }
 
 /// The open scene: every device and the setting it restores, a two-step Delete, the confirmed

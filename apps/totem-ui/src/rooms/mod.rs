@@ -39,7 +39,7 @@ pub const LAYOUT_PATH: &str = rooms::LAYOUT_PATH;
 pub const LAYOUT_SCHEMA: &str = rooms::LAYOUT_SCHEMA;
 
 /// A token the hub refuses room changes for.
-pub const NOT_ALLOWED: &str = "This access token can't change rooms. Ask the person who runs the hub.";
+pub const NOT_ALLOWED: &str = "This access token can't change rooms or device names. Ask the person who runs the hub.";
 /// A hub without the room routes.
 pub const NOT_AVAILABLE: &str = "This hub can't change rooms. Update the hub to change them here.";
 
@@ -89,6 +89,23 @@ pub struct Layout {
     /// arrived). A hub without room routes lists rooms made from its paths, integrations'
     /// names among them, so its list is never shown.
     pub hub_rooms: bool,
+    /// [`Layout::home`] with each device's own name where its path can't give it ("Jo's lamp",
+    /// "客厅灯"), for the routines code, which names and finds devices only through a layout
+    /// ([`routine_layout`]). Made again whenever the rooms or names change.
+    pub for_routines: Option<HomeLayout>,
+}
+
+/// What the routines code reads as the home's layout: what the person set, and every name a
+/// device was given where it was set up that its path can't give back, as `totem` does for its
+/// sentences. A name the person gave in the app stays theirs.
+pub fn routine_layout(layout: &Layout) -> HomeLayout {
+    let mut home = layout.home.clone();
+    for (path, device) in &layout.devices {
+        if rooms::is_given_name(path, &device.own_name) {
+            home.device_names.entry(path.clone()).or_insert_with(|| device.own_name.clone());
+        }
+    }
+    home
 }
 
 /// One room in the order the app shows rooms.
@@ -284,6 +301,25 @@ pub fn on_unknown_path(state: &mut State, path: &str) -> Vec<Effect> {
     ]
 }
 
+/// A device's `name@1` fact: the name it was given where it was set up (Helpers' switches),
+/// exactly as typed. The hub only lists a device under that name once the fact is in, so a
+/// device read on its first fact can arrive with a name made from its path; this replaces it.
+pub fn apply_name_fact(state: &mut State, path: &str, payload: &Value) {
+    let Some(name) = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    else {
+        return;
+    };
+    let device = state.rooms.layout.devices.entry(path.to_owned()).or_default();
+    if device.own_name != name {
+        device.own_name = name.to_owned();
+        crate::state::refresh_routine_rooms(state);
+    }
+}
+
 /// Applies the hub's retained `home.layout@1` fact.
 pub fn apply_layout(state: &mut State, payload: &Value) {
     if let Some(fact) = wire::layout_from(payload) {
@@ -415,14 +451,14 @@ impl State {
         let listed = rooms::list_rooms(&self.rooms.layout.home, &placements);
         let count_of = |id: &str| listed.iter().find(|r| r.id == id).map_or(0, |r| r.device_count);
         let mut out: Vec<RoomEntry> = Vec::new();
-        // The person's rooms in their order; then, until the layout fact says which rooms are
-        // kept, the hub's list, and a room being made on the way to a move.
-        let kept = listed
-            .iter()
-            .filter(|r| r.stored)
-            .map(|r| (r.id.as_str(), r.name.as_str()))
-            .chain(self.listed_rooms().map(|r| (r.id.as_str(), r.name.as_str())))
-            .chain(self.rooms.provisional.iter().map(|r| (r.id.as_str(), r.name.as_str())));
+        // The person's rooms in their order, and a room being made on the way to a move. Until
+        // the layout fact says which rooms are kept (a guest never reads it), the hub's list
+        // comes first: it is in the person's order, and rooms known only from the devices in
+        // them are in the devices' order.
+        let stored = listed.iter().filter(|r| r.stored).map(|r| (r.id.as_str(), r.name.as_str()));
+        let hubs = self.listed_rooms().map(|r| (r.id.as_str(), r.name.as_str()));
+        let provisional = self.rooms.provisional.iter().map(|r| (r.id.as_str(), r.name.as_str()));
+        let kept: Vec<(&str, &str)> = hubs.chain(stored).chain(provisional).collect();
         for (id, name) in kept {
             if out.iter().any(|r| r.id == id) {
                 continue;
@@ -512,6 +548,19 @@ impl State {
     pub fn device_name(&self, path: &str) -> String {
         let own = self.own_device_name(path);
         rooms::device_name(path, &own, &self.rooms.layout.home).to_owned()
+    }
+
+    /// The device's name, or `"{Room} {Name}"` when another device on Home has the same name,
+    /// so each can be told apart where it is named on its own (a control's accessible name).
+    pub fn distinct_device_name(&self, path: &str) -> String {
+        let name = self.device_name(path);
+        let key = crate::state::search_key(&name);
+        let shared = self.things.iter().any(|thing| {
+            thing.primary_path != path
+                && self.is_home_row(thing)
+                && crate::state::search_key(&self.device_name(&thing.primary_path)) == key
+        });
+        if shared { self.device_label(path) } else { name }
     }
 
     /// `"{Room} {Name}"` for the device at `path`, with the room it is really in and the name

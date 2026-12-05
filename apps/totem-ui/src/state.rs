@@ -60,7 +60,7 @@ impl totem_routines::Home for State {
     /// What the person set, as the hub keeps it, so routines name the rooms and devices every
     /// other place shows.
     fn layout(&self) -> &totem_routines::rooms::HomeLayout {
-        &self.rooms.layout.home
+        self.rooms.layout.for_routines.as_ref().unwrap_or(&self.rooms.layout.home)
     }
 
     /// Connected to a hub, the devices are the hub's whole list (each connection reads it
@@ -1331,6 +1331,12 @@ impl State {
     }
 
     /// Returns the display name of the currently selected Home profile.
+    /// `true` when the hub refused this token its routines and scenes (a guest's): nothing
+    /// about them is offered, and Routines says why once.
+    pub fn routines_not_allowed(&self) -> bool {
+        self.routines_status.as_deref() == Some(ROUTINES_NOT_ALLOWED)
+    }
+
     pub fn active_home_name(&self) -> &str {
         self.homes
             .iter()
@@ -1389,7 +1395,7 @@ impl State {
     /// Home rows filtered by the selected room and the search, grouped by room in the order
     /// the rail lists rooms, with the devices in no room together last.
     pub fn grouped_things(&self) -> Vec<(String, Vec<&ThingRecord>)> {
-        let query = self.thing_search.text.trim().to_ascii_lowercase();
+        let query = search_key(self.thing_search.text.trim());
         let rooms = self.room_list();
         let mut groups: BTreeMap<Option<String>, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
@@ -1415,11 +1421,8 @@ impl State {
                 .as_deref()
                 .map_or_else(|| crate::rooms::NO_ROOM.to_owned(), |id| self.room_name(id));
             if !query.is_empty() {
-                let name_hit = self
-                    .device_name(&thing.primary_path)
-                    .to_ascii_lowercase()
-                    .contains(&query);
-                let room_hit = room_label.to_ascii_lowercase().contains(&query);
+                let name_hit = search_key(&self.device_name(&thing.primary_path)).contains(&query);
+                let room_hit = search_key(&room_label).contains(&query);
                 let path_hit = thing.primary_path.to_ascii_lowercase().contains(&query);
                 let schema_hit = thing
                     .schemas_emitted
@@ -2214,7 +2217,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if observed_locked.is_none() {
                 let sentence = format!(
                     "{} hasn't said whether it's locked, so nothing was sent.",
-                    human_thing_name(&path)
+                    state.device_name(&path)
                 );
                 row_failure(state, &path, sentence);
                 return Vec::new();
@@ -2254,7 +2257,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if current.is_none() || current != confirm.observed_locked {
                 let sentence = format!(
                     "{} changed since you asked. Nothing was sent.",
-                    human_thing_name(&path)
+                    state.device_name(&path)
                 );
                 row_failure(state, &path, sentence);
                 return Vec::new();
@@ -2317,7 +2320,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             if confirm.observed_position.is_some() && current != confirm.observed_position {
                 let sentence = format!(
                     "{} moved since you asked. Nothing was sent.",
-                    human_thing_name(&path)
+                    state.device_name(&path)
                 );
                 row_failure(state, &path, sentence);
                 return Vec::new();
@@ -2752,6 +2755,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.dry_run.running = false;
             Vec::new()
         }
+        Msg::OpenNewRoutine if state.routines_not_allowed() => Vec::new(),
         Msg::OpenNewRoutine => {
             let target = state
                 .routine_target_options(ActionKind::Light)
@@ -3698,6 +3702,9 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
     {
         crate::rooms::apply_layout(state, &event.payload);
     }
+    if matches!(event.kind, EventKind::Fact) && event.schema.split('@').next() == Some("name") {
+        crate::rooms::apply_name_fact(state, &event.path, &event.payload);
+    }
 
     let mut effects = Vec::new();
     let mut skip_timeline_dup = false;
@@ -3711,7 +3718,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
         } else if let EventKind::Rejection { ref reason, .. } = event.kind {
             state.last_error = Some(crate::hub_error::rejection_sentence(
-                &human_thing_name(&event.path),
+                &state.device_name(&event.path),
                 reason,
             ));
             // A rejection ends any compare-and-set hold on this Thing so the real state wins.
@@ -3735,7 +3742,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                 .and_then(Value::as_str)
                 .unwrap_or("the adapter could not carry out that request");
             state.last_error = Some(crate::hub_error::device_failure_sentence(
-                &human_thing_name(&event.path),
+                &state.device_name(&event.path),
                 code,
                 message,
             ));
@@ -3773,7 +3780,8 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                 &ask.path,
                 &ask.schema,
                 req_payload.as_ref(),
-            );
+            )
+            .replace(&human_thing_name(&ask.path), &state.device_name(&ask.path));
             if !state
                 .approvals
                 .iter()
@@ -3872,7 +3880,7 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
                 generation: 0,
             });
         let name = if item.device_name.trim().is_empty() {
-            human_thing_name(&item.device_path)
+            state.device_name(&item.device_path)
         } else {
             item.device_name.clone()
         };
@@ -4262,7 +4270,7 @@ fn build_routine_proposal(state: &State) -> Option<RoutineProposal> {
         .map(|scene| (scene.id.clone(), scene.name.clone()))
         .collect();
     let outcome =
-        crate::nl_parser::parse_in_home(&sentence, &state.things, &scenes, &state.rooms.layout.home);
+        crate::nl_parser::parse_in_home(&sentence, &state.things, &scenes, totem_routines::Home::layout(state));
     let mut proposal = crate::routine_edit::proposal_from(
         &state.routine_builder.spec,
         sentence,
@@ -4968,6 +4976,7 @@ fn trigger_room(state: &State, target: &str) -> Option<String> {
 /// that watches a room says that room's new name after a rename, and its sensor's name once
 /// the room is removed.
 pub(crate) fn refresh_routine_rooms(state: &mut State) {
+    state.rooms.layout.for_routines = Some(crate::rooms::routine_layout(&state.rooms.layout));
     let fresh: Vec<Option<(String, String, RoutineSpec)>> = state
         .flows
         .iter()
@@ -5779,6 +5788,38 @@ fn derive_adapters_from_snapshot(things: &[ThingRecord], grants: &[Grant]) -> Ve
             }
         })
         .collect()
+}
+
+/// A name as search compares it: lowercase in any script, accents dropped from Latin letters,
+/// and every apostrophe the same, so "ete", "ÉTÉ" and "jo's" find "Café d’Été" and "Jo’s lamp".
+pub fn search_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+            'æ' => out.push_str("ae"),
+            'ç' | 'ć' | 'č' | 'ĉ' | 'ċ' => out.push('c'),
+            'ď' | 'đ' => out.push('d'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => out.push('g'),
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
+            'ł' | 'ľ' | 'ĺ' | 'ļ' => out.push('l'),
+            'ñ' | 'ń' | 'ň' | 'ņ' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => out.push('o'),
+            'œ' => out.push_str("oe"),
+            'ŕ' | 'ř' => out.push('r'),
+            'ś' | 'š' | 'ş' | 'ș' => out.push('s'),
+            'ß' => out.push_str("ss"),
+            'ť' | 'ţ' | 'ț' => out.push('t'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ů' | 'ű' | 'ų' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            'ź' | 'ż' | 'ž' => out.push('z'),
+            'ё' => out.push('е'),
+            '’' | '‘' | 'ʼ' | '`' | '´' => out.push('\''),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Human actor name for a principal or emitter path.

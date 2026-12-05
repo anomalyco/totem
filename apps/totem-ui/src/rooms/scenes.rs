@@ -153,7 +153,39 @@ fn one_room_grid(s: &mut State, dark: bool) {
 }
 
 /// Every rooms scene.
+/// Rooms and devices named in many languages, the way people name them: Arabic (written right
+/// to left, and still at the left of its row), Chinese, accents, an apostrophe, an emoji, a
+/// 40-character name, and two devices called Lamp in different rooms.
+fn every_language(s: &mut State, dark: bool) {
+    demo(s, dark);
+    s.home_layout = HomeLayout::Grid;
+    for (id, name) in [("living", "غرفة المعيشة"), ("kitchen", "客厅"), ("den", "Salle à manger"), ("porch", "🎮 Game room")] {
+        rooms(s, RoomsMsg::StartRenameRoom(id.to_owned()));
+        s.rooms.settings.edit = TextEdit::new(name);
+        rooms(s, RoomsMsg::SubmitRenameRoom);
+    }
+    for (path, name) in [
+        (paths::FLOOR_LAMP, "Jo's lamp"),
+        (paths::TV, "Télé du salon"),
+        (paths::FAN, "Lamp"),
+        (paths::PATIO_LIGHTS, "Lamp"),
+        (paths::DRYER, "Reading lamp by the big window upstairs!"),
+        (paths::PORCH_PLUG, "Night light 🌙"),
+    ] {
+        rooms(s, RoomsMsg::StartRenameDevice(path.to_owned()));
+        s.rooms.rename_text = TextEdit::new(name);
+        rooms(s, RoomsMsg::SubmitRenameDevice);
+    }
+}
+
 pub const SCENES: &[RoomScene] = &[
+    ("rooms-every-language-grid-dark", true, WIDE, |s| every_language(s, true)),
+    ("rooms-every-language-settings-light", false, WIDE, |s| {
+        every_language(s, false);
+        s.section = Section::System;
+        s.system_tab = SystemTab::Rooms;
+    }),
+    ("rooms-narrow-every-language-dark", true, PHONE, |s| every_language(s, true)),
     ("rooms-one-room-grid-open-dark", true, WIDE, |s| one_room_grid(s, true)),
     ("rooms-home-grid-dark", true, WIDE, |s| {
         demo(s, true);

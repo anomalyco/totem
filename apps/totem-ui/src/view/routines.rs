@@ -85,7 +85,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
         .center_y()
         .gap(8.0);
 
-    if s.routines_tab == RoutinesTab::Routines {
+    if s.routines_tab == RoutinesTab::Routines && !s.routines_not_allowed() {
         controls = controls.child(pill_action_button_compact(
             k,
             dark,
@@ -172,13 +172,15 @@ fn status_strip(s: &State, k: &Kit) -> El {
 
     // Where the list is from, then, on a line of its own, what just happened: one muted
     // label and one sentence the person reads, never run together.
+    // A token the hub refuses routines to is told why, and nothing is loading.
+    let source = !s.routines_not_allowed() || s.preview_mode;
     col()
         .key("routines-status-strip")
         .w_full()
         .px(super::page_gutter())
         .py(7.0)
         .gap(4.0)
-        .child(
+        .children(source.then(|| {
             text(if s.preview_mode {
                 "Sample routines and scenes in the demo home"
             } else if live {
@@ -190,8 +192,8 @@ fn status_strip(s: &State, k: &Kit) -> El {
             })
             .key("routines-live-affordance")
             .font(k.ty.text_xsmall)
-            .color(k.c.text_muted),
-        )
+            .color(k.c.text_muted)
+        }))
         .children(s.routines_status.as_deref().map(|status| {
             text(status)
                 .key("routines-status-text")
@@ -263,6 +265,10 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
     }
 
     if s.flows.is_empty() {
+        if s.routines_not_allowed() {
+            // The status line says why there is nothing to show; "none yet" would be a guess.
+            return el().key("routines-card");
+        }
         return card.child(empty_state(k));
     }
 
@@ -337,10 +343,13 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
     // The name and summary are the row's Edit button: Run now and the switch beside them are
     // buttons of their own, and a button inside a button is left out of the accessibility tree.
     let edit_from_text = edit_id.clone();
+    let described = if flow.active { summary.clone() } else { format!("Off. {summary}") };
     let mut text_col = col()
         .key(format!("routine-edit-{}", flow.id))
         .role("button")
         .label(format!("Edit {}", flow.name))
+        // What it does, read after its name: the summary drawn under it is part of the button.
+        .description(described)
         .checked(selected)
         .focusable(true)
         .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_from_text.clone()), tx))
@@ -379,6 +388,8 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
                 dispatch(s, Msg::Routine(RoutineMsg::RunNow(run_id.clone())), tx);
             })
             .build(k)
+            // Every row has one: its name says which routine runs.
+            .label(format!("Run {} now", flow.name))
             .key(format!("routine-run-{}", flow.id)),
     );
     if has_conditions {
@@ -390,6 +401,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
                     dispatch(s, Msg::Routine(RoutineMsg::RunNowIfConditions(checked_id.clone())), tx);
                 })
                 .build(k)
+                .label(format!("Run {} if its conditions are met", flow.name))
                 .key(format!("routine-run-checked-{}", flow.id)),
         );
     }
@@ -493,6 +505,8 @@ fn builder_card(s: &State, k: &Kit, dark: bool) -> El {
     // Cancel / Save are always reachable however many conditions and actions a routine grows.
     col()
         .key("routine-builder-card")
+        // Escape closes the builder, as its close button does.
+        .on_escape(|s: &mut State, tx| dispatch(s, Msg::CloseRoutineBuilder, tx))
         .w_full()
         .h_full()
         .min_h(0.0)

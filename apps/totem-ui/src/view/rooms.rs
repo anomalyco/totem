@@ -165,7 +165,8 @@ pub(super) fn device_strip(s: &State, k: &Kit, dark: bool, thing: &ThingRecord) 
                 .on_change(send(RoomsMsg::Edited))
                 .on_submit(send(RoomsMsg::SubmitRenameDevice))
                 .build(k)
-                .key(format!("rename-input-{path}"));
+                .key(format!("rename-input-{path}"))
+                .on_escape(send(RoomsMsg::CancelRenameDevice));
             row()
                 .center_y()
                 .gap(8.0)
@@ -385,7 +386,10 @@ pub(super) fn settings_section(s: &State, k: &Kit, dark: bool) -> El {
         .child(text(summary).key("rooms-summary").font(k.ty.text_xsmall).color(k.c.text_muted));
 
     let mut section = col().key("rooms-section").w_full().gap(12.0).child(header);
-    if let Some(reason) = s.rooms.access.reason() {
+    // A change just refused for the same reason the rooms are locked says it once, as the alert.
+    if let Some(reason) = s.rooms.access.reason()
+        && ui.notice.as_deref() != Some(reason)
+    {
         section = section.child(muted_line(k, "rooms-locked".to_owned(), reason));
     }
     if let Some(notice) = &ui.notice {
@@ -481,6 +485,8 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
         };
         return col()
             .key(format!("room-remove-{room_id}"))
+            // Escape takes the first press back, as Cancel does.
+            .on_escape(send(RoomsMsg::CancelRemove))
             .role("alertdialog")
             .label(format!("Remove {name}?"))
             .w_full()
@@ -530,6 +536,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
             .on_submit(send(RoomsMsg::SubmitRenameRoom))
             .build(k)
             .key(format!("room-rename-input-{key}"))
+            .on_escape(send(RoomsMsg::CancelRenameRoom))
     } else {
         text(name)
             .key(format!("room-name-{key}"))
@@ -570,7 +577,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
     let count_toggle = row()
         .key(format!("room-devices-toggle-{key}"))
         .role("button")
-        .label(format!("{}, {}", device_count(count), if open { "hide them" } else { "show them" }))
+        .label(format!("{name}: {}, {}", device_count(count), if open { "hide them" } else { "show them" }))
         .checked(open)
         .focusable(count > 0)
         .h(24.0)

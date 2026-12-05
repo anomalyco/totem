@@ -634,3 +634,282 @@ fn another_hub_starts_from_nothing() {
     let _ = app_update(&mut s, Msg::SnapshotLoaded(Box::new(snapshot)));
     assert!(s.rooms.picker.is_none() && s.rooms.layout.devices.is_empty(), "nothing of the first hub is kept");
 }
+
+/// A fact for `path` with this schema and payload, as the event stream delivers it.
+fn fact_event(path: &str, schema: &str, payload: Value) -> Msg {
+    let Msg::EventReceived(mut event) = layout_event(payload) else { unreachable!() };
+    event.path = path.to_owned();
+    event.schema = schema.to_owned();
+    event.thing_id = ThingId { id: format!("thing-{path}"), generation: 1 };
+    Msg::EventReceived(event)
+}
+
+#[test]
+fn a_name_that_arrives_after_the_devices_were_read_is_the_one_shown() {
+    // A switch just added: the app read the hub's devices on its first fact, before the hub
+    // had its name, so the hub answered with a name made from the path. The name the person
+    // typed arrives a moment later as the device's `name@1` fact.
+    let mut s = loaded();
+    assert_eq!(s.device_name("/helpers/guest-mode"), "Guest Mode");
+    let _ = app_update(&mut s, fact_event("/helpers/guest-mode", "name@1", json!({"name":"Guest mode"})));
+    assert_eq!(s.device_name("/helpers/guest-mode"), "Guest mode");
+    assert_eq!(s.own_device_name("/helpers/guest-mode"), "Guest mode");
+    // Exactly as typed, in any language; a name the person gave in the app still wins.
+    let _ = app_update(&mut s, fact_event("/shelly/porch-plug", "name@1", json!({"name":"  غرفة d’Été 🌞 "})));
+    assert_eq!(s.device_name("/shelly/porch-plug"), "غرفة d’Été 🌞");
+    s.rooms.layout.home.device_names.insert("/shelly/porch-plug".to_owned(), "Porch".to_owned());
+    let _ = app_update(&mut s, fact_event("/shelly/porch-plug", "name@1", json!({"name":"Plug"})));
+    assert_eq!((s.device_name("/shelly/porch-plug").as_str(), s.own_device_name("/shelly/porch-plug").as_str()), ("Porch", "Plug"));
+    // An empty name changes nothing.
+    let _ = app_update(&mut s, fact_event("/helpers/guest-mode", "name@1", json!({"name":"  "})));
+    assert_eq!(s.device_name("/helpers/guest-mode"), "Guest mode");
+}
+
+#[test]
+fn routines_name_devices_by_the_names_they_were_given_in_any_language() {
+    // Two switches added with names their paths can't carry: an apostrophe, and Chinese (the
+    // hub makes `/helpers/device-...` of it). The hub lists them under those names.
+    let mut s = hub_state();
+    s.things.push(thing("d5", "/helpers/jo-s-lamp", "/adapters/helpers"));
+    s.things.push(thing("d6", "/helpers/device-3eb05537", "/adapters/helpers"));
+    let mut devices = devices_json();
+    let list = devices["devices"].as_array_mut().expect("a list");
+    list.push(json!({"id":"d5","path":"/helpers/jo-s-lamp","name":"Jo's lamp","own_name":"Jo's lamp",
+        "room":"Kitchen","room_id":"kitchen","room_source":"assigned"}));
+    list.push(json!({"id":"d6","path":"/helpers/device-3eb05537","name":"客厅灯","own_name":"客厅灯",
+        "room":null,"room_id":null,"room_source":null}));
+    hub(&mut s, RoomOp::Devices, devices);
+
+    // A sentence finds a device by its name, and the proposal says it.
+    app_update(&mut s, Msg::OpenNewRoutine);
+    s.routine_builder.prompt = rune::TextEdit::new("At 8pm, turn on 客厅灯");
+    app_update(&mut s, Msg::SubmitRoutinePrompt);
+    let proposal = s.routine_proposal.clone().expect("a proposal");
+    assert!(proposal.unresolved.is_empty(), "{:?}", proposal.unresolved);
+    assert_eq!(proposal.candidate.action_summary(), "Turn on 客厅灯");
+    let lamp = crate::routine_wire::compile(&s, &proposal.candidate, "evening", true).expect("compiles");
+
+    // The hub lists two routines; their rows name the devices as they were named.
+    s.routine_builder.prompt = rune::TextEdit::new("At 7am, turn on Jo's lamp");
+    app_update(&mut s, Msg::SubmitRoutinePrompt);
+    let proposal = s.routine_proposal.clone().expect("a proposal");
+    let jo = crate::routine_wire::compile(&s, &proposal.candidate, "morning", true).expect("compiles");
+    let mut flows = match layout_event(json!({})) {
+        Msg::EventReceived(event) => *event,
+        _ => unreachable!(),
+    };
+    flows.path = crate::protocol::FLOW_MANAGEMENT_PATH.to_owned();
+    flows.schema = crate::protocol::FLOW_LIST_RESPONSE_SCHEMA.to_owned();
+    flows.payload = json!({ "ok": true, "flows": [lamp, jo] });
+    app_update(&mut s, Msg::EventReceived(Box::new(flows)));
+    let summaries: Vec<&str> = s.flows.iter().map(|f| f.action_summary.as_str()).collect();
+    assert_eq!(summaries, ["Turn on 客厅灯", "Turn on Kitchen Jo's lamp"]);
+}
+
+#[test]
+fn a_refusal_names_the_device_as_it_is_named() {
+    let mut s = hub_state();
+    s.things.push(thing("d6", "/helpers/device-3eb05537", "/adapters/helpers"));
+    let mut devices = devices_json();
+    devices["devices"].as_array_mut().expect("a list").push(json!({"id":"d6",
+        "path":"/helpers/device-3eb05537","name":"客厅灯","own_name":"客厅灯",
+        "room":null,"room_id":null,"room_source":null}));
+    hub(&mut s, RoomOp::Devices, devices);
+    let Msg::EventReceived(mut refused) = fact_event("/helpers/device-3eb05537", "switch@1", json!({"on":true})) else {
+        unreachable!()
+    };
+    refused.kind = EventKind::Rejection {
+        correlation_id: "c1".to_owned(),
+        reason: json!({"message":"Your access does not allow that."}),
+    };
+    app_update(&mut s, Msg::EventReceived(refused));
+    let said = s.last_error.clone().expect("the refusal is shown");
+    assert!(said.contains("客厅灯") && !said.contains("Device 3eb05537"), "{said}");
+}
+
+#[test]
+fn search_finds_names_in_any_case_with_or_without_accents_and_either_apostrophe() {
+    let mut s = hub_state();
+    s.things.push(thing("d5", "/helpers/device-1a2b3c4d", "/adapters/helpers"));
+    s.things.push(thing("d6", "/helpers/jo-s-lamp", "/adapters/helpers"));
+    let mut devices = devices_json();
+    let list = devices["devices"].as_array_mut().expect("a list");
+    list.push(json!({"id":"d5","path":"/helpers/device-1a2b3c4d","name":"Ёлка у ОКНА","own_name":"Ёлка у ОКНА",
+        "room":null,"room_id":null,"room_source":null}));
+    list.push(json!({"id":"d6","path":"/helpers/jo-s-lamp","name":"Jo’s Été lamp","own_name":"Jo’s Été lamp",
+        "room":null,"room_id":null,"room_source":null}));
+    hub(&mut s, RoomOp::Devices, devices);
+    let found = |s: &mut State, query: &str| -> Vec<String> {
+        s.thing_search = rune::TextEdit::new(query);
+        s.grouped_things()
+            .into_iter()
+            .flat_map(|(_, things)| things.into_iter().map(|t| t.primary_path.clone()))
+            .collect()
+    };
+    for query in ["été", "ÉTÉ", "ete", "jo's", "JO’S", "ёлка", "окна"] {
+        let paths = found(&mut s, query);
+        assert_eq!(paths.len(), 1, "{query}: {paths:?}");
+    }
+}
+
+#[test]
+fn the_home_grid_keeps_the_rooms_in_the_order_the_rail_lists_them() {
+    // Rooms the same size sit in the person's order, as the rail lists them, whatever their
+    // names' letters: not Latin first and an emoji last.
+    let mut s = loaded();
+    app_update(&mut s, layout_event(json!({
+        "rooms": [{"id":"zeta","name":"Zeta"},{"id":"alpha","name":"Alpha"},{"id":"game","name":"🎮 Game"}],
+        "device_rooms": {"/home/kitchen/pendants":"zeta","/home/kitchen/kettle":"alpha","/shelly/porch-plug":"game"},
+        "device_names": {}
+    })));
+    let rail: Vec<String> = s.rooms().into_iter().map(|r| r.label).collect();
+    assert_eq!(rail, ["Zeta", "Alpha", "🎮 Game", NO_ROOM]);
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let mut headings: Vec<(f32, f32, String)> = nodes
+        .iter()
+        .filter(|n| n["k"] != "button" && rail.iter().any(|r| n["t"] == r.as_str()))
+        .filter_map(|n| {
+            let [x, y, _, _] = serde_json::from_value::<[f32; 4]>(n["r"].clone()).ok()?;
+            (x > 230.0).then(|| (y, x, n["t"].as_str().unwrap_or_default().to_owned()))
+        })
+        .collect();
+    headings.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let order: Vec<&str> = headings.iter().map(|h| h.2.as_str()).collect();
+    assert_eq!(order, ["Zeta", "Alpha", "🎮 Game", NO_ROOM]);
+}
+
+#[test]
+fn two_devices_with_one_name_can_be_told_apart_by_their_controls() {
+    // Two lamps called Lamp, one in the kitchen and one in no room: on screen each sits under
+    // its room, but a screen reader reaches each switch on its own, so its name says which.
+    let mut s = hub_state();
+    let mut devices = devices_json();
+    let list = devices["devices"].as_array_mut().expect("a list");
+    list[1] = json!({"id":"d2","path":"/home/kitchen/kettle","name":"Lamp","own_name":"Lamp",
+        "room":"Kitchen","room_id":"kitchen","room_source":"assigned"});
+    list[3] = json!({"id":"d4","path":"/shelly/porch-plug","name":"Lamp","own_name":"Lamp",
+        "room":null,"room_id":null,"room_source":null});
+    hub(&mut s, RoomOp::Devices, devices);
+    hub(&mut s, RoomOp::List, json!({"rooms":[{"id":"kitchen","name":"Kitchen","device_count":2}]}));
+    for thing in s.things.clone() {
+        s.values.insert((thing.primary_path, "switch@1".to_owned()), json!({"on": false}));
+    }
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let mut switches: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n["o"] == "switch")
+        .filter_map(|n| n["t"].as_str())
+        .filter(|t| t.contains("Lamp"))
+        .collect();
+    switches.sort_unstable();
+    assert_eq!(switches, ["Kitchen Lamp power", "Lamp power"]);
+    // A name no other device has stays as it is.
+    assert!(nodes.iter().any(|n| n["o"] == "switch" && n["t"] == "Pendants power"));
+}
+
+#[test]
+fn a_token_that_never_reads_the_layout_lists_rooms_in_the_hubs_order() {
+    // A guest can't read the hub's layout fact, so its rooms come from the devices and from
+    // the hub's list of rooms. The list is in the person's order; the devices are not.
+    let mut s = hub_state();
+    hub(&mut s, RoomOp::Devices, json!({"devices":[
+        {"id":"d1","path":"/home/kitchen/pendants","name":"Pendants","own_name":"Pendants",
+         "room":"Den","room_id":"den","room_source":"assigned"},
+        {"id":"d2","path":"/home/kitchen/kettle","name":"Kettle","own_name":"Kettle",
+         "room":"Kitchen","room_id":"kitchen","room_source":"assigned"}
+    ]}));
+    hub(&mut s, RoomOp::List, json!({"rooms":[
+        {"id":"kitchen","name":"Kitchen","device_count":1},
+        {"id":"den","name":"Den","device_count":1},
+        {"id":"hallway","name":"Hallway","device_count":0}
+    ]}));
+    let rail: Vec<String> = s.rooms().into_iter().map(|r| r.label).collect();
+    assert_eq!(rail, ["Kitchen", "Den", "Hallway", NO_ROOM]);
+    // Once the layout fact arrives it is the order.
+    app_update(&mut s, layout_event(json!({
+        "rooms": [{"id":"hallway","name":"Hallway"},{"id":"den","name":"Den"},{"id":"kitchen","name":"Kitchen"}],
+        "device_rooms": {"/home/kitchen/pendants":"den","/home/kitchen/kettle":"kitchen"},
+        "device_names": {}
+    })));
+    let rail: Vec<String> = s.rooms().into_iter().map(|r| r.label).collect();
+    assert_eq!(rail, ["Hallway", "Den", "Kitchen", NO_ROOM]);
+}
+
+#[test]
+fn a_refused_room_change_is_said_once() {
+    // A guest presses Save on a room's new name; the hub refuses. The page says why once, not
+    // once as the reason the rooms are locked and again as the change that failed.
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::StartRenameRoom("kitchen".to_owned()));
+    s.rooms.settings.edit = rune::TextEdit::new("Cuisine");
+    r(&mut s, RoomsMsg::SubmitRenameRoom);
+    refuse(&mut s, RoomOp::Rename("kitchen".to_owned()), 403,
+        r#"{"error":{"code":"forbidden","message":"Your access does not allow changing rooms."}}"#);
+    s.section = crate::state::Section::System;
+    s.system_tab = crate::state::SystemTab::Rooms;
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let said = nodes.iter().filter(|n| n["t"] == NOT_ALLOWED).count();
+    assert_eq!(said, 1, "{NOT_ALLOWED}");
+}
+
+#[test]
+fn each_rows_details_button_names_its_device() {
+    // Every row's disclosure was "Show room and name": a screen reader moving from control to
+    // control couldn't tell whose.
+    let mut s = loaded();
+    for thing in s.things.clone() {
+        s.values.insert((thing.primary_path, "switch@1".to_owned()), json!({"on": false}));
+    }
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let details: Vec<&str> = nodes
+        .iter()
+        .filter_map(|n| n["t"].as_str())
+        .filter(|t| t.starts_with("Show "))
+        .collect();
+    assert!(details.contains(&"Show room and name for Pendants"), "{details:?}");
+    let mut unique = details.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), details.len(), "{details:?}");
+}
+
+#[test]
+fn each_rooms_device_count_says_which_room() {
+    // Settings > Rooms: every room's count was "1 device, show them", the same for each room.
+    let mut s = loaded();
+    s.section = crate::state::Section::System;
+    s.system_tab = crate::state::SystemTab::Rooms;
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let counts: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n["k"] == "button")
+        .filter_map(|n| n["t"].as_str())
+        .filter(|t| t.contains("show them"))
+        .collect();
+    assert!(counts.contains(&"Kitchen: 2 devices, show them"), "{counts:?}");
+    assert!(counts.contains(&"No room: 2 devices, show them"), "{counts:?}");
+}
+
+#[test]
+fn a_refused_device_rename_says_names_cant_change_not_only_rooms() {
+    // A guest renames a device; the hub refuses. The app said "can't change rooms", which is
+    // not what was tried.
+    let mut s = loaded();
+    r(&mut s, RoomsMsg::StartRenameDevice("/shelly/porch-plug".to_owned()));
+    s.rooms.rename_text = rune::TextEdit::new("Lantern");
+    r(&mut s, RoomsMsg::SubmitRenameDevice);
+    refuse(&mut s, RoomOp::Name("/shelly/porch-plug".to_owned()), 403,
+        r#"{"error":{"code":"not_allowed","message":"Your access does not allow that."}}"#);
+    let reason = s.rooms.access.reason().expect("the reason names and rooms are locked");
+    assert!(reason.contains("device names"), "{reason}");
+}

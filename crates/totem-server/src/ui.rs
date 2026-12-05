@@ -664,6 +664,44 @@ mod tests {
         assert!(!policy.contains("'unsafe-eval'"));
     }
 
+    /// The web app's own page: its first script takes a sign-in link's token out of the address
+    /// bar, so it must run; the policy the hub serves the page with lists every inline script
+    /// on it by the hash of its exact text.
+    #[test]
+    fn the_web_apps_page_runs_every_inline_script_under_its_policy() {
+        use base64::Engine as _;
+        let page = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/totem-ui/web/index.html"
+        ))
+        .expect("the web app's page");
+        let policy = page_policy(&inline_script_hashes(page.as_bytes()));
+        let script_src = policy
+            .split(';')
+            .find(|part| part.trim().starts_with("script-src"))
+            .expect("script-src");
+        assert!(!script_src.contains("'unsafe-inline'"), "{policy}");
+        let mut inline = 0;
+        for piece in page.split("<script").skip(1) {
+            let (open, rest) = piece.split_once('>').expect("a whole tag");
+            if open.contains("src=") {
+                continue;
+            }
+            let (text, _) = rest.split_once("</script>").expect("a closed script");
+            let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(text));
+            assert!(script_src.contains(&format!("'sha256-{hash}'")), "{policy}");
+            if inline == 0 {
+                assert!(
+                    text.contains("token=") && text.contains("history.replaceState"),
+                    "the page's first script takes the sign-in token out of the address bar"
+                );
+            }
+            inline += 1;
+        }
+        assert_eq!(inline_script_hashes(page.as_bytes()).len(), inline);
+        assert!(inline >= 1);
+    }
+
     #[test]
     fn etags_match_weak_strong_and_any() {
         assert!(etag_matches("\"abc\"", "\"abc\""));

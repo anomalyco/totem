@@ -10,6 +10,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { launch, Page } from './cdp.mjs';
+import { signInWithHeldApp, watchAddressBar } from './sign-in-link.mjs';
 
 const [base, tokenFile, out] = process.argv.slice(2);
 if (!base || !tokenFile || !out || !process.env.CHROME) {
@@ -74,11 +75,14 @@ async function nothingBlocked() {
   expect(blocked.length === 0, `the hub's content security policy blocked: ${blocked.join(', ')}`);
 }
 
+await watchAddressBar(session);
+
 try {
-  // 1. Sign in with the one-click link totemd token prints. The loading cover is dark.
-  await p.goto(`${base}/#token=${encodeURIComponent(token)}`);
-  await p.until("document.querySelector('#loading')", 'the loading cover');
-  await cover('loading-cover-dark', 'rgb(22, 22, 22)');
+  // 1. Sign in with the one-click link totemd token prints, on a load slow enough to see: the
+  //    token is out of the address bar and the history entry before the app has loaded (see
+  //    check/sign-in-link.mjs). The loading cover is dark.
+  await signInWithHeldApp({ p, session, url: `${base}/#token=${encodeURIComponent(token)}`, token, expect,
+    whileHeld: () => cover('loading-cover-dark', 'rgb(22, 22, 22)') });
   await p.until("document.querySelector('[data-rune-a11y]')", 'the app to start', 30000);
   await p.find('Settings', { role: 'tab', timeoutMs: 20000 });
   await p.waitText('Add an integration', 20000);
