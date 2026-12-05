@@ -149,6 +149,10 @@ fn item(group: &FieldSpec, n: u8, name: &str) -> Value {
             item.insert(field.key.to_string(), value);
         }
     }
+    // A password the form requires is sealed with its user name.
+    if item.contains_key("password") && group.items.iter().any(|field| field.key == "username") {
+        item.insert("username".to_string(), json!(format!("user{n}")));
+    }
     Value::Object(item)
 }
 
@@ -159,7 +163,14 @@ fn sample(field: &FieldSpec, n: u8, name: &str) -> Option<Value> {
     }
     match field.kind {
         FieldKind::Host => Some(json!(format!("10.255.255.{n}"))),
-        FieldKind::Select => field.options.first().map(|(value, _)| json!(value)),
+        // A list whose devices come in types takes the type whose sign-in is a user name and a
+        // password, so the fields below belong to the type chosen.
+        FieldKind::Select => field
+            .options
+            .iter()
+            .find(|(value, _)| *value == "reolink")
+            .or_else(|| field.options.first())
+            .map(|(value, _)| json!(value)),
         FieldKind::Secret if field.required => Some(json!(match field.key {
             "local_key" => format!("{n:0>16}"),
             _ => format!("secret-{n}"),
@@ -308,7 +319,12 @@ async fn rename_keeps_secrets(spec: Spec, group: &'static FieldSpec) -> Vec<Stri
     let id = spec.id;
     let dir = TempDir::new();
     let mut problems = Vec::new();
-    let secrets: Vec<&FieldSpec> = group.items.iter().filter(|field| field.kind == FieldKind::Secret).collect();
+    // Frigate's access token belongs to its other device type, which takes no password.
+    let secrets: Vec<&FieldSpec> = group
+        .items
+        .iter()
+        .filter(|field| field.kind == FieldKind::Secret && !(id == "frigate" && field.key == "token"))
+        .collect();
 
     // Add one device with every secret its form takes (and the user name a secret is sealed
     // with), plus a second device that is left alone.
