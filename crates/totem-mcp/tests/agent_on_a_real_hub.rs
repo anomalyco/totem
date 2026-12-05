@@ -1,0 +1,345 @@
+//! The assistant server against a real hub, with a token minted for the `agent` role exactly
+//! as `totemd access mint --role agent` mints it.
+//!
+//! An assistant controls everyday devices and never a protected one; a device that answers
+//! that it did not do something is reported as a failure; a name two devices share is
+//! ambiguous; routines and scenes are visible and a scene can be activated; the hub's status
+//! never claims there are no integrations; and every answer is in words.
+
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use totem_adapter_state::PrincipalRole;
+use totem_core::{
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
+    Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
+    PrincipalKind, RouteFilter, SafetyClass, SandboxCapability, Schema, SchemaName, SchemaPattern,
+    SubscriberClass,
+};
+use totem_daemon::config::DaemonConfig;
+use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
+use totem_mcp::McpServer;
+use uuid::Uuid;
+
+const ROOT_TOKEN: &str = "totem_e2e_root_token_assistant_real_hub_01";
+const LAMP: &str = "/home/hall/lamp";
+const BROKEN: &str = "/home/hall/broken-lamp";
+const DOOR: &str = "/home/entry/front-door";
+// Two switches both named "Porch light": one in the porch, one in no room.
+const PORCH_ONE: &str = "/home/porch/porch-light";
+const PORCH_TWO: &str = "/home/porch-light";
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn p(raw: &str) -> Path {
+    Path::new(raw).unwrap()
+}
+
+fn schema(raw: &str) -> SchemaName {
+    SchemaName::parse(raw).unwrap()
+}
+
+fn hub_config(dir: &FsPath) -> DaemonConfig {
+    let dir = dir.display();
+    let toml = format!(
+        r#"
+[daemon]
+bus_id = "totem-assistant-e2e"
+bind_addr = "127.0.0.1:0"
+data_dir = "{dir}"
+state_db = "{dir}/state.db"
+root_token = "${{TOTEM_ROOT_TOKEN}}"
+log_level = "warn"
+
+[clock]
+enabled = true
+
+[[clock.schedules]]
+name = "e2e"
+interval_ms = 3600000
+emit_on_start = false
+
+[sun]
+enabled = true
+latitude = 51.4779
+longitude = -0.0015
+clock_glob = "/adapters/clock/**"
+emit_on_start = false
+
+[flows]
+enabled = true
+max_concurrent_requests = 8
+definitions = []
+"#
+    );
+    DaemonConfig::from_toml_str_with_env(&toml, |name| {
+        (name == "TOTEM_ROOT_TOKEN").then(|| ROOT_TOKEN.to_string())
+    })
+    .unwrap()
+}
+
+fn things() -> [(&'static str, &'static str); 5] {
+    [
+        (LAMP, "switch@1"),
+        (BROKEN, "switch@1"),
+        (DOOR, "lock@1"),
+        (PORCH_ONE, "switch@1"),
+        (PORCH_TWO, "switch@1"),
+    ]
+}
+
+/// A home whose broken lamp answers every request with an integration error.
+struct SimHome {
+    manifest: AdapterManifest,
+    ready: watch::Sender<bool>,
+}
+
+#[async_trait]
+impl Adapter for SimHome {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(
+        &self,
+        ctx: AdapterContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        let mut subs = Vec::new();
+        for (path, name) in things() {
+            ctx.register_thing(p(path), vec![schema(name)], vec![schema(name)])?;
+            subs.push((
+                path,
+                ctx.subscribe(
+                    RouteFilter::new(GrantTarget::ExactPath(p(path)), SchemaPattern::Exact(schema(name)))
+                        .with_retained(false),
+                    DeliveryClass::Reliable { capacity: 16 },
+                ),
+            ));
+        }
+        let _ = self.ready.send(true);
+        let mut tasks = Vec::new();
+        for (path, sub) in subs {
+            let ctx = ctx.clone();
+            tasks.push(tokio::spawn(async move {
+                while let Some(delivery) = sub.recv().await {
+                    let request = delivery.event;
+                    if matches!(request.kind, EventKind::Request { .. }) {
+                        let answer = if path == BROKEN {
+                            Event::response_to(
+                                &request,
+                                schema("adapter.error@1"),
+                                json!({ "ok": false, "code": "egress_failed", "message": "outbound request failed" }),
+                                ctx.principal().clone(),
+                                Origin::Adapter,
+                            )
+                        } else {
+                            Event::response_to(
+                                &request,
+                                schema("home.confirmed@1"),
+                                json!({ "applied": true }),
+                                ctx.principal().clone(),
+                                Origin::Adapter,
+                            )
+                        };
+                        let _ = ctx.emit(answer);
+                    }
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                }
+            }));
+        }
+        let _ = shutdown.changed().await;
+        for task in tasks {
+            task.abort();
+        }
+        Ok(())
+    }
+}
+
+async fn start_home(daemon: &RunningDaemon) {
+    let bus = daemon.bus();
+    for descriptor in [
+        Schema::new(schema("switch@1"), json!({ "type": "object" })).with_retained(true),
+        Schema::new(schema("lock@1"), json!({ "type": "object" }))
+            .with_retained(true)
+            .with_safety(SafetyClass::Critical),
+        Schema::new(schema("home.confirmed@1"), json!({ "type": "object" })),
+        Schema::new(schema("adapter.error@1"), json!({ "type": "object" })),
+    ] {
+        let _ = bus.schemas().register(descriptor);
+    }
+    let me = PrincipalId::new("/adapters/sim-assistant-home").unwrap();
+    let bus_grants = [BusAction::Receive, BusAction::Emit]
+        .into_iter()
+        .map(|action| {
+            Grant::new(
+                me.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::new("/home/**").unwrap()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            )
+        })
+        .collect();
+    let (ready, mut ready_rx) = watch::channel(false);
+    let names = vec![schema("switch@1"), schema("lock@1")];
+    let home = SimHome {
+        manifest: AdapterManifest {
+            name: "sim-assistant-home".to_string(),
+            version: "0.1.0".to_string(),
+            principal: me,
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: p("/home"),
+            is_policy_adapter: false,
+            schemas_emitted: names
+                .iter()
+                .cloned()
+                .chain([schema("home.confirmed@1"), schema("adapter.error@1")])
+                .collect(),
+            schemas_accepted: names,
+            bus_grants,
+            sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
+        },
+        ready,
+    };
+    daemon.start_adapter(Arc::new(home)).unwrap();
+    while !*ready_rx.borrow() {
+        ready_rx.changed().await.unwrap();
+    }
+}
+
+async fn call(server: &McpServer, name: &str, arguments: Value) -> (bool, Value) {
+    let raw = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments },
+    })
+    .to_string();
+    let response = server.handle_raw_message(&raw).await.expect("a response");
+    if let Some(error) = response.error {
+        return (true, json!({ "protocol_error": error.message }));
+    }
+    let result = response.result.unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    (
+        result["isError"].as_bool().unwrap_or(false),
+        serde_json::from_str(text).unwrap(),
+    )
+}
+
+fn no_internals(body: &Value) {
+    let text = body.to_string();
+    for word in ["hop_count", "/system/bus", "thing_id", "request.rejected", "grant ", "f64", "u64", "expected a"] {
+        assert!(!text.contains(word), "internal detail {word:?} reached the assistant: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
+    let dir = TempDir(std::env::temp_dir().join(format!("totem-mcp-e2e-{}", Uuid::now_v7())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    start_home(&daemon).await;
+    let token = daemon
+        .state_store()
+        .mint_principal(
+            PrincipalId::new("/principals/assistant").unwrap(),
+            PrincipalRole::Agent,
+            "Assistant",
+        )
+        .unwrap()
+        .bearer_token;
+    let url = format!("http://{}", daemon.http_addr());
+    let assistant = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
+
+    // An everyday device: done.
+    let (failed, body) = call(&assistant, "control_device", json!({ "device": "Lamp", "action": "turn_on" })).await;
+    assert!(!failed, "an assistant turns on a lamp: {body}");
+    assert_eq!(body["status"], json!("ok"), "{body}");
+
+    // A protected device: refused, in words.
+    let (failed, body) = call(&assistant, "send_device_request", json!({
+        "path": DOOR, "schema": "lock@1", "payload": { "locked": false }
+    }))
+    .await;
+    assert!(failed, "an assistant unlocked the door: {body}");
+    assert_eq!(body["status"], json!("denied"), "{body}");
+    no_internals(&body);
+
+    // A device that answered no is not "on".
+    let (failed, body) = call(&assistant, "control_device", json!({ "device": "Broken lamp", "action": "turn_on" })).await;
+    assert!(failed, "a failed device was reported as done: {body}");
+    assert_eq!(body["status"], json!("failed"), "{body}");
+    let (failed, body) = call(&assistant, "send_device_request", json!({
+        "path": BROKEN, "schema": "switch@1", "payload": { "on": true }
+    }))
+    .await;
+    assert!(failed, "{body}");
+    assert_eq!(body["status"], json!("failed"), "{body}");
+
+    // Two devices with one name: ambiguous, both listed.
+    let (failed, body) = call(&assistant, "control_device", json!({ "device": "Porch light", "action": "turn_on" })).await;
+    assert!(failed, "one of two same-named devices was picked silently: {body}");
+    assert_eq!(body["status"], json!("ambiguous_device"), "{body}");
+    assert_eq!(body["candidates"].as_array().map(Vec::len), Some(2), "{body}");
+
+    // Routines and scenes are what the promise says they are.
+    for tool in ["list_routines", "list_scenes"] {
+        let (failed, body) = call(&assistant, tool, json!({})).await;
+        assert!(!failed, "{tool}: {body}");
+    }
+
+    // The hub's status never says it has no integrations when it has some.
+    let (failed, body) = call(&assistant, "hub_status", json!({})).await;
+    assert!(!failed, "{body}");
+    assert!(
+        body["integrations"].as_array().is_some_and(|list| !list.is_empty())
+            || body["integrations_running"].as_u64().is_some_and(|n| n > 0),
+        "the hub runs the sun integration, but the assistant was told there are none: {body}"
+    );
+
+    // Arguments of the wrong kind are explained in words.
+    let (failed, body) = call(&assistant, "control_device", json!({ "device": "Lamp", "action": "set_brightness", "value": "75" })).await;
+    assert!(failed);
+    no_internals(&body);
+    let (failed, body) = call(&assistant, "send_device_request", json!({ "path": LAMP, "schema": "switch@1", "payload": {}, "deadline_ms": -5 })).await;
+    assert!(failed);
+    no_internals(&body);
+
+    // Rooms: a wrong kind of value is refused; a misspelled room is named, with a suggestion.
+    let (failed, _) = call(&assistant, "list_devices", json!({ "room": 7 })).await;
+    assert!(failed, "a number was taken for a room");
+    let (failed, body) = call(&assistant, "list_devices", json!({ "room": "Hal" })).await;
+    assert!(!failed, "a room's first letters find it: {body}");
+    let (failed, body) = call(&assistant, "list_devices", json!({ "room": "Kitchen" })).await;
+    assert!(failed, "a room that does not exist listed no devices: {body}");
+    assert_eq!(body["status"], json!("unknown_room"), "{body}");
+
+    // Publishing raw events is not offered: no role an assistant has may do it.
+    let tools = assistant
+        .handle_raw_message(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string())
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert!(
+        !tools.to_string().contains("publish_event"),
+        "a tool no assistant can use is offered"
+    );
+
+    daemon.shutdown().await.unwrap();
+}

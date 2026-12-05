@@ -320,11 +320,12 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
         "list_technical_paths",
         "list_message_types",
         "show_my_access",
-        "publish_event",
         "send_device_request",
     ] {
         assert!(tool_names.contains(&required), "missing tool {required}");
     }
+    // No assistant role may publish events, so the tool is not offered.
+    assert!(!tool_names.contains(&"publish_event"));
 
     // 3. resources/list & resources/read expose live paths & schemas safely
     let res_list = mcp.call(3, "resources/list", json!({})).await;
@@ -383,7 +384,7 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
     assert_eq!(grants_resp.principal, agent);
     assert_eq!(grants_resp.grants.len(), 4);
 
-    // 5. tools/call: totem_emit_event (verifies bus-stamped LlmDerived provenance)
+    // 5. tools/call: publish_event is refused in words, and nothing is published.
     let emit_call = mcp
         .call(
             7,
@@ -399,16 +400,14 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
         )
         .await;
     let (is_err, emit_val) = parse_tool_text_json(&emit_call);
-    assert!(!is_err, "unexpected emit error: {emit_val}");
-    assert_eq!(emit_val["status"], "accepted");
-
-    let observed_fact = tokio::time::timeout(Duration::from_secs(1), fact_sub.recv())
-        .await
-        .expect("fact event expected")
-        .unwrap();
-    assert_eq!(observed_fact.event.provenance.origin, Origin::LlmDerived);
-    assert!(observed_fact.event.provenance.llm_derived);
-    assert_eq!(observed_fact.event.emitter, agent);
+    assert!(is_err, "publishing is not available to an assistant: {emit_val}");
+    assert_eq!(emit_val["status"], "not_available");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), fact_sub.recv())
+            .await
+            .is_err(),
+        "nothing was published"
+    );
 
     // 6. tools/call: totem_send_request
     let req_call = mcp
@@ -685,10 +684,10 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
         "sticky session taint MUST block subsequent call without caused_by: {opt_out_body}"
     );
     assert_eq!(opt_out_body["status"], "denied");
-    assert!(opt_out_body["reason"]["detail"]
-        .as_str()
-        .unwrap_or("")
-        .contains("tainted LLM provenance"));
+    assert!(
+        opt_out_body.get("reason").is_none(),
+        "the hub's internal reason stays out of the answer: {opt_out_body}"
+    );
 
     // Step 3: Model tries passing a clean event's `caused_by` to launder taint -> STILL BLOCKED!
     let launder_resp = mcp
@@ -735,7 +734,7 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
         .await;
     let (is_err, unauth_emit_body) = parse_tool_text_json(&unauth_emit);
     assert!(is_err);
-    assert_eq!(unauth_emit_body["http_status"], 403);
+    assert_eq!(unauth_emit_body["status"], "not_available");
 
     mcp.close().await;
     supervisor.shutdown_all();

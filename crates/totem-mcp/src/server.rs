@@ -34,7 +34,7 @@ use totem_client::home::find::{self, Found};
 use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
 use totem_protocol::{
-    Device, EmitEventRequest, Event, EventId, EventKind, EventStreamQuery, GrantAskPayload,
+    Device, Event, EventId, EventKind, EventStreamQuery, GrantAskPayload,
     IntegrationState, Path, PrincipalId, RejectionReason, RequestResponse, SchemaName,
     StreamControl, SubmitRequestBody,
 };
@@ -508,38 +508,6 @@ impl McpServer {
                 "inputSchema": no_args
             }),
             json!({
-                "name": "publish_event",
-                "description": "Advanced: publish a raw event on a technical path as this assistant. Everything published is marked as coming from an assistant.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Technical path from list_technical_paths"
-                        },
-                        "schema": {
-                            "type": "string",
-                            "description": "Message type in name@major form"
-                        },
-                        "payload": {
-                            "type": "object",
-                            "description": "Message body matching the message type"
-                        },
-                        "caused_by": {
-                            "type": "string",
-                            "format": "uuid",
-                            "description": "Optional id of the event that led to this one"
-                        },
-                        "idempotency_key": {
-                            "type": "string",
-                            "description": "Optional key so a retried publish is not counted twice"
-                        }
-                    },
-                    "required": ["path", "schema", "payload"],
-                    "additionalProperties": false
-                }
-            }),
-            json!({
                 "name": "send_device_request",
                 "description": "Advanced: send a raw request to a technical path and wait for the answer. Prefer control_device. If a person must approve it, returns status \"pending_approval\" with the approval id, and the request waits for them.",
                 "inputSchema": {
@@ -642,7 +610,13 @@ impl McpServer {
                 Ok(resp) => JsonRpcResponse::ok(id, tool_ok(&resp)),
                 Err(err) => JsonRpcResponse::ok(id, self.client_err(&err)),
             },
-            "publish_event" => self.exec_emit_event(id, args).await,
+            "publish_event" => JsonRpcResponse::ok(
+                id,
+                tool_error(&json!({
+                    "status": "not_available",
+                    "message": "Assistants cannot publish events on the hub. Use control_device to change a device.",
+                })),
+            ),
             "send_device_request" => self.exec_send_request(id, args).await,
             unknown => JsonRpcResponse::err(
                 id,
@@ -658,62 +632,14 @@ impl McpServer {
         tool_client_err(err, self.client.base_url())
     }
 
-    async fn exec_emit_event(&self, id: Value, args: Value) -> JsonRpcResponse {
-        let parsed: EmitToolArgs = match serde_json::from_value(args) {
-            Ok(a) => a,
-            Err(err) => {
-                return JsonRpcResponse::err(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    format!("invalid arguments for publish_event: {err}"),
-                    None,
-                );
-            }
-        };
-
-        let path = match Path::new(&parsed.path) {
-            Ok(p) => p,
-            Err(err) => {
-                return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, err.to_string(), None);
-            }
-        };
-        let schema = match SchemaName::parse(&parsed.schema) {
-            Ok(s) => s,
-            Err(err) => {
-                return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, err.to_string(), None);
-            }
-        };
-
-        let caused_by = self.effective_caused_by(parsed.caused_by).await;
-
-        let body = EmitEventRequest {
-            path,
-            schema,
-            payload: parsed.payload,
-            caused_by,
-            idempotency_key: parsed.idempotency_key,
-        };
-
-        match self.client.emit_event(&body).await {
-            Ok(resp) => JsonRpcResponse::ok(
-                id,
-                tool_ok(&json!({
-                    "status": "accepted",
-                    "event_id": resp.event_id,
-                })),
-            ),
-            Err(err) => JsonRpcResponse::ok(id, self.client_err(&err)),
-        }
-    }
-
     async fn exec_send_request(&self, id: Value, args: Value) -> JsonRpcResponse {
-        let parsed: RequestToolArgs = match serde_json::from_value(args) {
+        let parsed: RequestToolArgs = match serde_json::from_value(args.clone()) {
             Ok(a) => a,
-            Err(err) => {
+            Err(_) => {
                 return JsonRpcResponse::err(
                     id,
                     ERR_INVALID_PARAMS,
-                    format!("invalid arguments for send_device_request: {err}"),
+                    argument_problem("send_device_request", &args),
                     None,
                 );
             }
@@ -740,16 +666,20 @@ impl McpServer {
             .await;
         let result = match sent {
             Sent::Reply(reply) => match &reply.outcome.kind {
-                EventKind::Response { .. } => tool_ok(&json!({
-                    "status": "ok",
-                    "correlation_id": reply.correlation_id,
-                    "outcome": reply.outcome,
-                })),
                 EventKind::Rejection { reason, .. } => tool_error(&json!({
                     "status": rejection_status(reason),
                     "message": rejection_message(reason, &what),
                     "correlation_id": reply.correlation_id,
-                    "reason": reason,
+                })),
+                _ if answered_failure(&reply.outcome) => tool_error(&json!({
+                    "status": "failed",
+                    "message": format!("{what} did not work: the device answered that it could not do it."),
+                    "correlation_id": reply.correlation_id,
+                    "answer": reply.outcome.payload,
+                })),
+                EventKind::Response { .. } => tool_ok(&json!({
+                    "status": "ok",
+                    "correlation_id": reply.correlation_id,
                     "outcome": reply.outcome,
                 })),
                 _ => tool_ok(&reply),
@@ -885,19 +815,34 @@ impl McpServer {
             .iter()
             .filter(|i| matches!(i.state, IntegrationState::Failed | IntegrationState::Retrying))
             .count();
-        JsonRpcResponse::ok(
-            id,
-            tool_ok(&json!({
-                "hub": { "name": hub.name, "version": hub.version },
-                "status": if not_working == 0 { "ok" } else { "something needs attention" },
-                "integrations": integrations.iter().map(|i| json!({
-                    "name": i.name,
-                    "state": i.state,
-                    "message": i.message,
-                })).collect::<Vec<_>>(),
-                "approvals_waiting": waiting,
-            })),
-        )
+        let mut body = json!({
+            "hub": { "name": hub.name, "version": hub.version },
+            "status": if not_working == 0 { "ok" } else { "something needs attention" },
+            "integrations": integrations.iter().map(|i| json!({
+                "name": i.name,
+                "state": i.state,
+                "message": i.message,
+            })).collect::<Vec<_>>(),
+            "approvals_waiting": waiting,
+        });
+        // The hub shows integrations by name only to people who manage them. Its public
+        // health still counts them, so an empty list is never passed off as "none".
+        if integrations.is_empty() {
+            if let Ok(health) = self.client.health().await {
+                let counts = health.integrations;
+                if counts.running + counts.failed > 0 {
+                    body["status"] =
+                        json!(if counts.failed == 0 { "ok" } else { "something needs attention" });
+                    body["integrations_running"] = json!(counts.running);
+                    body["integrations_not_working"] = json!(counts.failed);
+                    body["integrations_note"] = json!(format!(
+                        "This assistant cannot see the integrations by name. {} running, {} not working.",
+                        counts.running, counts.failed
+                    ));
+                }
+            }
+        }
+        JsonRpcResponse::ok(id, tool_ok(&body))
     }
 
     /// The devices this assistant can see, and the schemas each accepts.
@@ -924,11 +869,42 @@ impl McpServer {
     }
 
     async fn exec_list_devices(&self, id: Value, args: Value) -> JsonRpcResponse {
-        let room = args
-            .get("room")
-            .and_then(Value::as_str)
-            .map(find::normalize)
-            .filter(|r| !r.is_empty());
+        let room = match args.get("room") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => Some(raw.clone()),
+            Some(_) => {
+                return JsonRpcResponse::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "The room must be a room's name in words, for example \"Kitchen\".",
+                    None,
+                );
+            }
+        };
+        let mut room = room;
+        if let Some(asked) = room.clone().filter(|r| find::normalize(r) != "no room") {
+            match self.client.list_rooms().await {
+                Ok(rooms) => match find::find_room(&rooms.rooms, &asked) {
+                    Found::One(found) => room = Some(found.name.clone()),
+                    Found::Many(_) => {}
+                    Found::None(close) => {
+                        let names: Vec<String> = close.iter().map(|r| r.name.clone()).collect();
+                        return JsonRpcResponse::ok(
+                            id,
+                            tool_error(&json!({
+                                "status": "unknown_room",
+                                "message": format!(
+                                    "No room is called \"{asked}\". Call list_rooms to see the rooms."
+                                ),
+                                "did_you_mean": names,
+                            })),
+                        );
+                    }
+                },
+                Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
+            }
+        }
+        let room = room.map(|r| find::normalize(&r)).filter(|r| !r.is_empty());
         let devices = match self.devices_with_abilities().await {
             Ok(list) => list,
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
@@ -963,13 +939,13 @@ impl McpServer {
     }
 
     async fn exec_control_device(&self, id: Value, args: Value) -> JsonRpcResponse {
-        let parsed: ControlToolArgs = match serde_json::from_value(args) {
+        let parsed: ControlToolArgs = match serde_json::from_value(args.clone()) {
             Ok(a) => a,
-            Err(err) => {
+            Err(_) => {
                 return JsonRpcResponse::err(
                     id,
                     ERR_INVALID_PARAMS,
-                    format!("invalid arguments for control_device: {err}"),
+                    argument_problem("control_device", &args),
                     None,
                 );
             }
@@ -988,10 +964,26 @@ impl McpServer {
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
         let only: Vec<Device> = devices.iter().map(|(d, _)| d.clone()).collect();
-        let device = match find::find_device(&only, &parsed.device) {
+        let found = match find::find_device(&only, &parsed.device) {
+            // A device found by its room and name can still share that exact name with a
+            // device in no room, whose full label is the bare name: that is two devices.
+            Found::One(device) => {
+                let same_name = same_named(&only, device, &parsed.device);
+                if same_name.len() > 1 {
+                    Found::Many(same_name)
+                } else {
+                    Found::One(device)
+                }
+            }
+            other => other,
+        };
+        let device = match found {
             Found::One(device) => device.clone(),
             Found::Many(list) => {
-                let labels: Vec<String> = list.iter().map(|d| find::label(d)).collect();
+                let labels: Vec<Value> = list
+                    .iter()
+                    .map(|d| json!({ "name": find::label(d), "id": d.id }))
+                    .collect();
                 return JsonRpcResponse::ok(
                     id,
                     tool_error(&json!({
@@ -1048,6 +1040,14 @@ impl McpServer {
                 EventKind::Rejection { reason, .. } => tool_error(&json!({
                     "status": rejection_status(reason),
                     "message": rejection_message(reason, &plan.doing),
+                    "device": device_json,
+                })),
+                _ if answered_failure(&reply.outcome) => tool_error(&json!({
+                    "status": "failed",
+                    "message": format!(
+                        "{} did not work: {} answered that it could not do it. It may be off or unreachable.",
+                        plan.doing, device.name
+                    ),
                     "device": device_json,
                 })),
                 _ => tool_ok(&json!({
@@ -1192,18 +1192,7 @@ impl McpServer {
             .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what)
             .await
         {
-            Ok(result) => JsonRpcResponse::ok(
-                id,
-                tool_ok(&json!({
-                    "status": "ok",
-                    "message": format!("Activated {name}."),
-                    "requested": result.get("requested"),
-                    "confirmed": result.get("confirmed"),
-                    "rejected": result.get("rejected"),
-                    "no_answer": result.get("no_answer"),
-                    "not_sent": result.get("not_sent"),
-                })),
-            ),
+            Ok(result) => JsonRpcResponse::ok(id, scene_result(&name, &result)),
             Err(result) => JsonRpcResponse::ok(id, result),
         }
     }
@@ -1479,17 +1468,6 @@ struct ReadResourceParams {
 }
 
 #[derive(Debug, Deserialize)]
-struct EmitToolArgs {
-    path: String,
-    schema: String,
-    payload: Value,
-    #[serde(default)]
-    caused_by: Option<Uuid>,
-    #[serde(default)]
-    idempotency_key: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct RequestToolArgs {
     path: String,
     schema: String,
@@ -1605,6 +1583,105 @@ fn display_name(item: &Value) -> String {
         .join(" ")
 }
 
+/// Whether a device's answer says it did not do what it was asked: an integration's error
+/// reply, or an answer carrying `"ok": false`.
+fn answered_failure(outcome: &Event) -> bool {
+    outcome.schema.as_str() == "adapter.error@1"
+        || outcome.payload.get("ok").and_then(Value::as_bool) == Some(false)
+}
+
+/// Every device named exactly as `query` asks, when `found` is one of them.
+fn same_named<'a>(devices: &'a [Device], found: &'a Device, query: &str) -> Vec<&'a Device> {
+    let wanted = find::normalize(query);
+    if find::normalize(&found.name) != wanted {
+        return vec![found];
+    }
+    devices
+        .iter()
+        .filter(|d| find::normalize(&d.name) == wanted)
+        .collect()
+}
+
+/// What activating scene `name` did, from the routines engine's counts.
+fn scene_result(name: &str, result: &Value) -> Value {
+    let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (requested, confirmed) = (count("requested"), count("confirmed"));
+    let counts = json!({
+        "requested": requested,
+        "confirmed": confirmed,
+        "rejected": count("rejected"),
+        "no_answer": count("no_answer"),
+        "not_sent": count("not_sent"),
+    });
+    let mut body = json!({});
+    let (status, message) = if requested == 0 {
+        (
+            "nothing_changed",
+            format!("Nothing was changed: none of the devices in {name} could be reached."),
+        )
+    } else if confirmed == requested {
+        ("ok", format!("Activated {name}."))
+    } else if confirmed == 0 {
+        (
+            "nothing_changed",
+            format!("Nothing was changed: no device in {name} confirmed the change."),
+        )
+    } else {
+        (
+            "partly_done",
+            format!("{name} was only partly activated: {confirmed} of {requested} devices confirmed."),
+        )
+    };
+    body["status"] = json!(status);
+    body["message"] = json!(message);
+    if let (Some(target), Some(source)) = (body.as_object_mut(), counts.as_object()) {
+        target.extend(source.clone());
+    }
+    if confirmed == 0 {
+        tool_error(&body)
+    } else {
+        tool_ok(&body)
+    }
+}
+
+/// What is wrong with a tool's arguments, as a sentence an assistant can act on. Never a Rust
+/// type name.
+fn argument_problem(tool: &str, args: &Value) -> String {
+    let field = |name: &str| args.get(name);
+    let is_text = |name: &str| field(name).is_some_and(Value::is_string);
+    match tool {
+        "control_device" => {
+            if !is_text("device") {
+                return "The device must be its name in words, Room/Name, or the id from list_devices.".to_owned();
+            }
+            if !is_text("action") {
+                return format!("The action must be one of: {}.", CONTROL_ACTIONS.join(", "));
+            }
+            if field("value").is_some_and(|v| !v.is_number() && !v.is_null()) {
+                return "The value must be a number, for example 75, not text.".to_owned();
+            }
+        }
+        "send_device_request" => {
+            if !is_text("path") {
+                return "The path must be a technical path from list_technical_paths, for example /home/hall/light.".to_owned();
+            }
+            if !is_text("schema") {
+                return "The schema must be a message type in name@major form, for example switch@1.".to_owned();
+            }
+            if field("payload").is_none() {
+                return "The payload is missing: give the request body as an object.".to_owned();
+            }
+            for name in ["deadline_ms", "timeout_ms"] {
+                if field(name).is_some_and(|v| !v.is_u64() && !v.is_null()) {
+                    return format!("{name} must be a whole number of milliseconds from 1 to 600000.");
+                }
+            }
+        }
+        _ => {}
+    }
+    format!("The arguments for {tool} are not valid. Check the tool's description for what it takes.")
+}
+
 fn rejection_status(reason: &RejectionReason) -> &'static str {
     match reason {
         RejectionReason::Denied { .. } => "denied",
@@ -1619,7 +1696,7 @@ fn rejection_status(reason: &RejectionReason) -> &'static str {
 fn rejection_message(reason: &RejectionReason, what: &str) -> String {
     match reason {
         RejectionReason::Denied { .. } => format!(
-            "{what} was refused: this assistant is not allowed to do it, or a person denied it."
+            "{what} was refused: this assistant is not allowed to do it, or a person said no."
         ),
         RejectionReason::NoRoute => format!(
             "{what} could not be done: nothing is handling that device right now."
@@ -1747,6 +1824,26 @@ mod tests {
         assert!(body.contains("needs a person's approval"), "{body}");
         assert!(!body.contains("totem approvals"), "no ready-made approval command: {body}");
         assert_eq!(display_name(&json!({"id": "scene-movie-night"})), "Movie Night");
+    }
+
+    #[test]
+    fn a_scene_that_changed_nothing_is_not_reported_as_activated() {
+        let text = |value: Value| -> (bool, Value) {
+            (
+                value["isError"].as_bool().unwrap(),
+                serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap(),
+            )
+        };
+        let (failed, body) = text(scene_result("Porch scene", &json!({"requested": 0, "confirmed": 0})));
+        assert!(failed);
+        assert_eq!(body["status"], "nothing_changed");
+        assert!(!body["message"].as_str().unwrap().contains("Activated"));
+        let (failed, body) = text(scene_result("Evening", &json!({"requested": 3, "confirmed": 1, "rejected": 2})));
+        assert!(!failed);
+        assert_eq!(body["status"], "partly_done");
+        let (failed, body) = text(scene_result("Evening", &json!({"requested": 3, "confirmed": 3})));
+        assert!(!failed);
+        assert_eq!(body["message"], "Activated Evening.");
     }
 
     #[test]
