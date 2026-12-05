@@ -158,8 +158,11 @@ totem scenes rename "movie night" --to "Film night"
 keeps what devices can be set to, not readings such as the weather:
 
 ```text
-Saved Porch on: 4 settings. Bring it back with: totem scenes activate "Porch on"
+Saved Porch on: 2 devices. Bring it back with: totem scenes activate "Porch on"
 ```
+
+`totem scenes activate` says how many devices it set, or, when some of it did not go through,
+how many settings were applied and how many were refused.
 
 `totem routines add` reads the sentence the way **Fill in** does in the app, against your own
 devices, prints the steps it understood and asks before it saves. `--yes` saves without asking;

@@ -401,6 +401,15 @@ pub fn room_of(thing: &crate::ThingRecord, layout: &HomeLayout) -> Option<String
         .map(|room| room.name)
 }
 
+/// Whether `shown`, the name the hub shows for the device at `path`, was given to it (by the
+/// person, or by the device as it was added) rather than made up from its path the way
+/// [`name_of`] makes one up. A given name is shown exactly as it was typed, so a reader that
+/// only knows the path has to be told it: `Guest mode` at `/helpers/guest-mode` is given,
+/// `Porch Light` at `/helpers/porch-light` is not.
+pub fn is_given_name(path: &str, shown: &str) -> bool {
+    !shown.trim().is_empty() && shown != crate::names::human_thing_name(path)
+}
+
 /// The name a listed Thing shows: the person's name for it, or the one its path gives it.
 pub fn name_of(thing: &crate::ThingRecord, layout: &HomeLayout) -> String {
     let own = crate::names::human_thing_name(&thing.primary_path);
@@ -1072,6 +1081,15 @@ mod tests {
         );
         assign_room(&mut layout, &listed, "/shelly/kettle", None).unwrap();
         assert_eq!(layout.device_rooms.get("/shelly/kettle"), Some(&None));
+    }
+
+    #[test]
+    fn only_names_made_up_from_the_path_are_left_to_the_path() {
+        assert!(is_given_name("/helpers/guest-mode", "Guest mode"));
+        assert!(is_given_name("/helpers/guest-mode", "Visitors"));
+        assert!(!is_given_name("/helpers/porch-light", "Porch Light"));
+        assert!(!is_given_name("/ha/den/light.lamp", "Lamp"));
+        assert!(!is_given_name("/helpers/porch-light", "  "));
     }
 
     #[test]

@@ -25,6 +25,7 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use serde_json::{json, Value};
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
@@ -32,6 +33,8 @@ use totem_adapter_sdk::{
 use crate::config::{parse_path, validate_name};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, CounterAction, CounterRequest, CounterState};
+use crate::names;
+use crate::store::HelperStore;
 
 /// Largest step a counter accepts, in configuration and in a Request.
 ///
@@ -302,9 +305,34 @@ where
 /// Returns [`SdkError`] when the configuration is invalid, the Thing cannot be mounted, or the
 /// Request route cannot be registered.
 pub fn install(builder: AdapterAppBuilder, cfg: &CounterConfig) -> SdkResult<AdapterAppBuilder> {
+    install_with_store(builder, cfg, Arc::new(HelperStore::in_memory()))
+}
+
+/// The value a counter starts with: what it held before the restart when that is still inside
+/// its bounds, else its setting.
+fn starting_value(cfg: &CounterConfig, store: &HelperStore) -> i64 {
+    store
+        .saved(&cfg.path)
+        .and_then(|saved| saved.get("value").and_then(Value::as_i64))
+        .filter(|value| {
+            cfg.min.is_none_or(|min| *value >= min) && cfg.max.is_none_or(|max| *value <= max)
+        })
+        .unwrap_or(cfg.initial)
+}
+
+/// [`install`], starting from the value `store` kept and keeping every change there.
+///
+/// # Errors
+///
+/// See [`install`].
+pub fn install_with_store(
+    builder: AdapterAppBuilder,
+    cfg: &CounterConfig,
+    store: Arc<HelperStore>,
+) -> SdkResult<AdapterAppBuilder> {
     cfg.validate()?;
 
-    let value: Arc<Mutex<i64>> = Arc::new(Mutex::new(cfg.initial));
+    let value: Arc<Mutex<i64>> = Arc::new(Mutex::new(starting_value(cfg, &store)));
     let path = cfg.path.clone();
     // Immutable rules every Request is applied against; each closure gets its own clone.
     let init_rules = cfg.clone();
@@ -317,7 +345,7 @@ pub fn install(builder: AdapterAppBuilder, cfg: &CounterConfig) -> SdkResult<Ada
     // accepted. Without this the helper would have no Thing to publish state on.
     let builder = builder.mount_thing(
         &cfg.path,
-        vec![schemas::helper_counter()],
+        vec![schemas::helper_counter(), names::name()],
         vec![schemas::helper_counter_request()],
     )?;
     let builder = builder.on_init(move |rt: AdapterRuntime<()>| {
@@ -331,6 +359,7 @@ pub fn install(builder: AdapterAppBuilder, cfg: &CounterConfig) -> SdkResult<Ada
                     format!("counter '{path}' was not mounted before startup"),
                 )
             })?;
+            names::publish(&thing, &rules.name)?;
             // Emitted while the guard is held, for the same reason as in `apply_locked`: a
             // Request can already be in flight during startup, and the retained Fact must never
             // be overtaken by one. `emit` is synchronous and never re-enters adapter code.
@@ -353,10 +382,15 @@ pub fn install(builder: AdapterAppBuilder, cfg: &CounterConfig) -> SdkResult<Ada
         move |req: RequestContext<()>, payload: CounterRequest| {
             let value = Arc::clone(&handler_value);
             let rules = handler_rules.clone();
+            let store = Arc::clone(&store);
             async move {
                 // One critical section covers read → validate → store → emit; see `apply_locked`.
                 let state = apply_locked(&value, &payload, &rules, |state| {
-                    req.emit_typed_fact_caused_by(state).map(|_id| ())
+                    req.emit_typed_fact_caused_by(state).map(|_id| ())?;
+                    // Kept while the guard is still held, so two quick writes reach the store
+                    // in order.
+                    store.save(&rules.path, json!({ "value": state.value }));
+                    Ok(())
                 })?;
                 HandlerResponse::typed(&state)
             }
@@ -367,6 +401,17 @@ pub fn install(builder: AdapterAppBuilder, cfg: &CounterConfig) -> SdkResult<Ada
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starts_from_the_value_kept_before_a_restart_while_it_is_inside_the_bounds() {
+        let store = HelperStore::in_memory();
+        let visits = CounterConfig::new("/helpers/visits", "Visits").with_initial(1);
+        assert_eq!(starting_value(&visits, &store), 1);
+        store.save("/helpers/visits", json!({ "value": 7 }));
+        assert_eq!(starting_value(&visits, &store), 7);
+        let bounded = visits.clone().with_bounds(Some(0), Some(5));
+        assert_eq!(starting_value(&bounded, &store), 1, "outside the bounds now: its setting");
+    }
 
     #[test]
     fn apply_step_adds_and_subtracts_plainly() {

@@ -27,13 +27,15 @@
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use serde_json::{json, Value};
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkResult,
 };
 
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{InputNumberRequest, InputNumberState, NumberAction};
-use crate::{config, schemas};
+use crate::store::HelperStore;
+use crate::{config, names, schemas};
 
 /// Maximum length of a helper's unit label, in characters.
 const MAX_UNIT_LEN: usize = 32;
@@ -332,6 +334,7 @@ where
 ///
 /// The whole update happens inside [`commit_request`]'s critical section, so the guard is never
 /// held across an `.await`.
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     req: RequestContext<()>,
     state: Arc<Mutex<f64>>,
@@ -340,15 +343,43 @@ async fn handle_request(
     max: f64,
     step: f64,
     unit: Option<String>,
+    store: Arc<HelperStore>,
+    path: String,
 ) -> SdkResult<HandlerResponse> {
     // Causal link back to the Request keeps the fact traceable in the provenance chain.
     let snapshot = commit_request(&state, &request, min, max, step, unit, |snapshot| {
-        req.emit_typed_fact_caused_by(snapshot).map(|_id| ())
+        req.emit_typed_fact_caused_by(snapshot).map(|_id| ())?;
+        // Kept while the guard is still held, so two quick writes reach the store in order.
+        store.save(&path, json!({ "value": snapshot.value }));
+        Ok(())
     })?;
     HandlerResponse::typed(&snapshot)
 }
 
-/// Registers one input number helper on `builder`.
+/// The value an input number starts with: what it held before the restart, snapped onto the
+/// configured range and step, else its setting.
+fn starting_value(cfg: &InputNumberConfig, store: &HelperStore) -> f64 {
+    let saved = store
+        .saved(&cfg.path)
+        .and_then(|saved| saved.get("value").and_then(Value::as_f64))
+        .filter(|value| value.is_finite() && *value >= cfg.min && *value <= cfg.max);
+    snap_to_step(saved.unwrap_or(cfg.initial), cfg.min, cfg.max, cfg.step)
+}
+
+/// Registers one input number helper on `builder`, keeping its value only while it runs.
+///
+/// # Errors
+///
+/// See [`install_with_store`].
+pub fn install(
+    builder: AdapterAppBuilder,
+    cfg: &InputNumberConfig,
+) -> SdkResult<AdapterAppBuilder> {
+    install_with_store(builder, cfg, Arc::new(HelperStore::in_memory()))
+}
+
+/// Registers one input number helper on `builder`, starting from the value `store` kept and
+/// keeping every change there.
 ///
 /// Schemas are registered centrally by [`crate::adapter::build_adapter`], so this only mounts
 /// the Thing, publishes the initial retained state and installs the Request handler.
@@ -357,27 +388,31 @@ async fn handle_request(
 ///
 /// Returns [`totem_adapter_sdk::SdkError`] when the path cannot be mounted or a route cannot
 /// be registered.
-pub fn install(
+pub fn install_with_store(
     builder: AdapterAppBuilder,
     cfg: &InputNumberConfig,
+    store: Arc<HelperStore>,
 ) -> SdkResult<AdapterAppBuilder> {
     let (min, max, step) = (cfg.min, cfg.max, cfg.step);
     let unit = cfg.unit.clone();
-    let state: Arc<Mutex<f64>> = Arc::new(Mutex::new(snap_to_step(cfg.initial, min, max, step)));
+    let state: Arc<Mutex<f64>> = Arc::new(Mutex::new(starting_value(cfg, &store)));
+    let path = cfg.path.clone();
 
     let init_state = Arc::clone(&state);
     let init_path = cfg.path.clone();
     let init_unit = unit.clone();
+    let init_name = cfg.name.clone();
     let builder = builder
         .mount_thing(
             &cfg.path,
-            vec![schemas::helper_number()],
+            vec![schemas::helper_number(), names::name()],
             vec![schemas::helper_number_request()],
         )?
         .on_init(move |rt: AdapterRuntime<()>| {
             let state = Arc::clone(&init_state);
             let path = init_path.clone();
             let unit = init_unit.clone();
+            let name = init_name.clone();
             async move {
                 let Some(thing) = rt.thing(&path) else {
                     tracing::error!(
@@ -386,6 +421,7 @@ pub fn install(
                     );
                     return Ok(());
                 };
+                names::publish(&thing, &name)?;
                 // Seeded while the guard is held, so a Request that is already in flight during
                 // startup can never be overtaken by the initial Fact. `emit` is synchronous and
                 // never re-enters adapter code.
@@ -403,7 +439,11 @@ pub fn install(
         move |req: RequestContext<()>, payload: InputNumberRequest| {
             let state = Arc::clone(&state);
             let unit = unit.clone();
-            async move { handle_request(req, state, payload, min, max, step, unit).await }
+            let store = Arc::clone(&store);
+            let path = path.clone();
+            async move {
+                handle_request(req, state, payload, min, max, step, unit, store, path).await
+            }
         },
     )
 }
@@ -414,6 +454,21 @@ mod tests {
 
     fn cfg(min: f64, max: f64, step: f64, initial: f64) -> InputNumberConfig {
         InputNumberConfig::new("/helpers/target", "Target", min, max, step, initial)
+    }
+
+    #[test]
+    fn starts_from_the_value_kept_before_a_restart_while_it_is_still_allowed() {
+        let store = HelperStore::in_memory();
+        let target = cfg(0.0, 100.0, 1.0, 20.0);
+        assert_eq!(starting_value(&target, &store), 20.0);
+        store.save("/helpers/target", json!({ "value": 42.0 }));
+        assert_eq!(starting_value(&target, &store), 42.0);
+        // Settings narrowed since: a kept value outside the bounds is not used.
+        assert_eq!(starting_value(&cfg(0.0, 30.0, 1.0, 20.0), &store), 20.0);
+        // A coarser step snaps the kept value onto it.
+        assert_eq!(starting_value(&cfg(0.0, 100.0, 5.0, 20.0), &store), 40.0);
+        store.save("/helpers/target", json!({ "value": "lots" }));
+        assert_eq!(starting_value(&target, &store), 20.0);
     }
 
     fn set(value: f64) -> InputNumberRequest {

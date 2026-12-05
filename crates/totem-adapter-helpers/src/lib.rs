@@ -15,6 +15,8 @@
 //! | Derived sensor | aggregate | `derived.aggregate@1` | — |
 //!
 //! Every state Fact is `retained`, so a Flow attaching later still sees the current value.
+//! Input booleans, numbers, selects, counters and timers also keep their value across a hub
+//! restart through [`store::HelperStore`], so a switch that was on comes back on.
 //! Every Request is validated before it changes anything and answers with either a correlated
 //! Response carrying the new state or a correlated `adapter.error@1`.
 //!
@@ -61,7 +63,9 @@ pub mod groups;
 pub mod input_boolean;
 pub mod input_number;
 pub mod input_select;
+pub mod names;
 pub mod schemas;
+pub mod store;
 pub mod timer;
 pub mod utility_meter;
 

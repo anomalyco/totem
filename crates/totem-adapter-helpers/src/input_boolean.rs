@@ -32,7 +32,8 @@ use totem_adapter_sdk::{
 };
 
 use crate::error::HelpersResult;
-use crate::{config, schemas};
+use crate::store::HelperStore;
+use crate::{config, names, schemas};
 
 /// Configuration for one input boolean helper.
 #[derive(Debug, Clone)]
@@ -131,17 +132,42 @@ async fn handle_write(
     req: RequestContext<()>,
     state: Arc<Mutex<bool>>,
     requested: bool,
+    store: Arc<HelperStore>,
+    path: String,
 ) -> SdkResult<HandlerResponse> {
     let on = commit_write(&state, requested, |on| {
         req.emit_fact_caused_by(schemas::helper_boolean(), state_payload(on))?;
         req.emit_fact_caused_by(sdk_schemas::switch(), state_payload(on))?;
+        // Kept while the guard is still held, so two quick writes reach the store in order.
+        store.save(&path, state_payload(on));
         Ok(())
     })?;
 
     Ok(HandlerResponse::json(state_payload(on)))
 }
 
-/// Registers one input boolean helper on `builder`.
+/// The value an input boolean starts with: what it held before the restart, else its setting.
+fn starting_value(cfg: &InputBooleanConfig, store: &HelperStore) -> bool {
+    store
+        .saved(&cfg.path)
+        .and_then(|saved| saved.get("on").and_then(Value::as_bool))
+        .unwrap_or(cfg.initial)
+}
+
+/// Registers one input boolean helper on `builder`, keeping its value only while it runs.
+///
+/// # Errors
+///
+/// See [`install_with_store`].
+pub fn install(
+    builder: AdapterAppBuilder,
+    cfg: &InputBooleanConfig,
+) -> SdkResult<AdapterAppBuilder> {
+    install_with_store(builder, cfg, Arc::new(HelperStore::in_memory()))
+}
+
+/// Registers one input boolean helper on `builder`, starting from the value `store` kept and
+/// keeping every change there.
 ///
 /// Schemas are registered centrally by [`crate::adapter::build_adapter`], so this only mounts
 /// the Thing, publishes the initial retained state and installs the two Request handlers.
@@ -150,23 +176,26 @@ async fn handle_write(
 ///
 /// Returns [`totem_adapter_sdk::SdkError`] when the path cannot be mounted or a route cannot
 /// be registered.
-pub fn install(
+pub fn install_with_store(
     builder: AdapterAppBuilder,
     cfg: &InputBooleanConfig,
+    store: Arc<HelperStore>,
 ) -> SdkResult<AdapterAppBuilder> {
-    let state: Arc<Mutex<bool>> = Arc::new(Mutex::new(cfg.initial));
+    let state: Arc<Mutex<bool>> = Arc::new(Mutex::new(starting_value(cfg, &store)));
 
     let init_state = Arc::clone(&state);
     let init_path = cfg.path.clone();
+    let init_name = cfg.name.clone();
     let builder = builder
         .mount_thing(
             &cfg.path,
-            vec![schemas::helper_boolean(), sdk_schemas::switch()],
+            vec![schemas::helper_boolean(), sdk_schemas::switch(), names::name()],
             vec![schemas::helper_boolean(), sdk_schemas::switch()],
         )?
         .on_init(move |rt: AdapterRuntime<()>| {
             let state = Arc::clone(&init_state);
             let path = init_path.clone();
+            let name = init_name.clone();
             async move {
                 let Some(thing) = rt.thing(&path) else {
                     tracing::error!(
@@ -175,6 +204,7 @@ pub fn install(
                     );
                     return Ok(());
                 };
+                names::publish(&thing, &name)?;
                 // Seeded while the guard is held, so a Request that is already in flight during
                 // startup can never be overtaken by the initial Facts. `emit` is synchronous and
                 // never re-enters adapter code.
@@ -191,22 +221,29 @@ pub fn install(
     // rather than the SDK's `SwitchState`: both are `{ "on": bool }`, but only ours rejects
     // unknown fields, so a typo in a `switch@1` Request can never be silently ignored.
     let switch_state = Arc::clone(&state);
+    let switch_store = Arc::clone(&store);
+    let switch_path = cfg.path.clone();
     let builder = builder.on_request::<schemas::InputBooleanState, _, _>(
         &cfg.path,
         sdk_schemas::switch(),
         move |req: RequestContext<()>, payload: schemas::InputBooleanState| {
             let state = Arc::clone(&switch_state);
-            async move { handle_write(req, state, payload.on).await }
+            let store = Arc::clone(&switch_store);
+            let path = switch_path.clone();
+            async move { handle_write(req, state, payload.on, store, path).await }
         },
     )?;
 
     let helper_state = Arc::clone(&state);
+    let helper_path = cfg.path.clone();
     builder.on_request::<schemas::InputBooleanState, _, _>(
         &cfg.path,
         schemas::helper_boolean(),
         move |req: RequestContext<()>, payload: schemas::InputBooleanState| {
             let state = Arc::clone(&helper_state);
-            async move { handle_write(req, state, payload.on).await }
+            let store = Arc::clone(&store);
+            let path = helper_path.clone();
+            async move { handle_write(req, state, payload.on, store, path).await }
         },
     )
 }
@@ -276,6 +313,17 @@ mod tests {
             cfg(&long, "Guest Mode").validate().unwrap_err(),
             HelpersError::TooMany { .. }
         ));
+    }
+
+    #[test]
+    fn starts_from_the_value_kept_before_a_restart() {
+        let store = HelperStore::in_memory();
+        let porch = InputBooleanConfig::new("/helpers/porch-light", "Porch light", false);
+        assert!(!starting_value(&porch, &store), "nothing kept: its setting");
+        store.save("/helpers/porch-light", state_payload(true));
+        assert!(starting_value(&porch, &store));
+        store.save("/helpers/porch-light", json!({ "on": "yes" }));
+        assert!(!starting_value(&porch, &store), "a kept value of the wrong shape is ignored");
     }
 
     #[test]

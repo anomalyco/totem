@@ -10,7 +10,7 @@ use std::io::{BufRead, Write};
 use serde_json::{json, Value};
 use totem_routines::build::{overlay_parsed_routine, PARSED_COLOUR_SCHEMA};
 use totem_routines::format::TempUnit;
-use totem_routines::reader::parse_in_home;
+use totem_routines::reader::{describe_condition_in, parse_in_home};
 use totem_routines::rooms::{HomeLayout, LayoutRoom};
 use totem_routines::spec::RoutineSpec;
 use totem_routines::{HomeSnapshot, ThingRecord};
@@ -36,6 +36,8 @@ pub struct Reading {
     pub name: String,
     /// The routine the hub runs, with the id `draft`.
     pub wire: Value,
+    /// The conditions that must hold, in words, naming devices the way the hub lists them.
+    pub conditions: Vec<String>,
 }
 
 impl Reading {
@@ -46,7 +48,7 @@ impl Reading {
 
     /// The conditions that must hold, in words.
     pub fn only_if(&self) -> Vec<String> {
-        self.spec.condition_summaries()
+        self.conditions.clone()
     }
 
     /// The actions in order, in words.
@@ -103,7 +105,13 @@ pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, Str
         .clone()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| spec.suggested_name());
-    Ok(Reading { spec, name, wire })
+    // Worded with the home's names and rooms, like the actions, never from the path alone.
+    let conditions = parsed
+        .conditions
+        .iter()
+        .map(|condition| describe_condition_in(condition, &home.things, &home.layout))
+        .collect();
+    Ok(Reading { spec, name, wire, conditions })
 }
 
 /// The id a new routine is saved under, the way the app picks one: `flow-<name>-<n>`, with the
@@ -215,7 +223,9 @@ pub fn layout_from_hub(devices: &[totem_protocol::Device], rooms: &[totem_protoc
             }
             (None, _) => {}
         }
-        if !device.own_name.is_empty() && device.name != device.own_name {
+        // Any name the reader could not make up from the path itself: one the person gave the
+        // device, or the one it was added with ("Guest mode", never "Guest Mode").
+        if totem_routines::rooms::is_given_name(&path, &device.name) {
             layout.device_names.insert(path, device.name.clone());
         }
     }
@@ -480,5 +490,31 @@ mod tests {
         assert_eq!(reading.then(), ["Turn off Study Visitors"]);
         assert_eq!(home.layout.device_rooms.get("/helpers/porch-light"), Some(&None));
         assert!(!home.layout.device_names.contains_key("/home/living/lamp"));
+    }
+
+    #[test]
+    fn a_name_the_person_typed_when_adding_a_device_is_read_back_exactly() {
+        let device = |path: &str, name: &str| {
+            serde_json::from_value::<totem_protocol::Device>(json!({
+                "id": "0190a5c4-7d1e-7b3a-9f00-2c5e8d1a4b6f", "path": path, "name": name,
+                "own_name": name, "room": null, "room_id": null, "room_source": null,
+                "integration": "helpers", "kind": "switch", "available": true,
+                "summary": "Off", "state": {}, "capabilities": []
+            }))
+            .expect("a device")
+        };
+        // The hub lists the switch by the name it was added with, not one made from its path.
+        let devices = vec![device("/helpers/guest-mode", "Guest mode"), device("/helpers/porch-light", "Porch Light")];
+        let mut home = home();
+        home.layout = layout_from_hub(&devices, &[]);
+        let reading = read_sentence(
+            "At 10:30 pm, turn off the porch light only if guest mode is on",
+            &home,
+            &[],
+        )
+        .expect("understood");
+        assert_eq!(reading.only_if(), ["Guest mode is on"]);
+        // A name the hub made up from the path needs no carrying.
+        assert!(!home.layout.device_names.contains_key("/helpers/porch-light"));
     }
 }

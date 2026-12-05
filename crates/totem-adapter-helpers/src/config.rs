@@ -127,6 +127,10 @@ pub struct HelpersConfig {
     pub utility_meters: Vec<UtilityMeterConfig>,
     /// Aggregate (min/max/mean/sum) sensors.
     pub aggregate_sensors: Vec<AggregateSensorConfig>,
+    /// File the values helpers hold are kept in across a restart (see [`crate::store`]).
+    ///
+    /// `None` keeps them only while the adapter runs.
+    pub state_file: Option<std::path::PathBuf>,
 }
 
 impl HelpersConfig {
@@ -152,6 +156,12 @@ impl HelpersConfig {
     /// Overrides the adapter name (and therefore its `/adapters/<name>` principal).
     pub fn with_adapter_name(mut self, name: impl Into<String>) -> Self {
         self.adapter_name = name.into();
+        self
+    }
+
+    /// Keeps the values helpers hold in `file`, so they come back as they were after a restart.
+    pub fn with_state_file(mut self, file: impl Into<std::path::PathBuf>) -> Self {
+        self.state_file = Some(file.into());
         self
     }
 

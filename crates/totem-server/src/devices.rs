@@ -1079,13 +1079,26 @@ pub fn derive_devices(
             )
         })
         .collect();
+    // Rooms and names are compared the way a person reads them, whatever their capitals
+    // ("guest WiFi" before "Sun"); the exact text and the path only break ties.
+    let folded = |text: Option<&str>| text.map(str::to_lowercase);
     devices.sort_by(|a, b| {
-        (a.room.is_none(), a.room.as_deref(), a.name.as_str(), a.path.as_str()).cmp(&(
-            b.room.is_none(),
-            b.room.as_deref(),
-            b.name.as_str(),
-            b.path.as_str(),
-        ))
+        (
+            a.room.is_none(),
+            folded(a.room.as_deref()),
+            a.name.to_lowercase(),
+            a.room.as_deref(),
+            a.name.as_str(),
+            a.path.as_str(),
+        )
+            .cmp(&(
+                b.room.is_none(),
+                folded(b.room.as_deref()),
+                b.name.to_lowercase(),
+                b.room.as_deref(),
+                b.name.as_str(),
+                b.path.as_str(),
+            ))
     });
     devices
 }
@@ -1607,6 +1620,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("bedroom", 1), ("kitchen", 1)]
         );
+    }
+
+    #[test]
+    fn devices_are_sorted_by_name_whatever_their_capitals() {
+        let sun = record("/astronomy/sun", &["sun@1"], &[], Some("/adapters/sun"));
+        let guest = record("/helpers/guest-mode", &["switch@1", "name@1"], &[], Some("/adapters/helpers"));
+        let porch = record("/helpers/porch-light", &["switch@1"], &[], Some("/adapters/helpers"));
+        let mut retained = RetainedState::new();
+        retained.insert(guest.thing_id, facts(&[("name", json!({"name": "guest WiFi"}))]));
+        let devices = derive_devices(&[sun, guest, porch], &retained, &[], &HomeLayout::EMPTY);
+        let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["guest WiFi", "Porch Light", "Sun"]);
     }
 
     #[test]

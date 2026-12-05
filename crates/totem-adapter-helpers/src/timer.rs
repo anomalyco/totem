@@ -57,6 +57,8 @@ use crate::config::{
 };
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, TimerAction, TimerFinished, TimerPhase, TimerRequest, TimerState};
+use crate::names;
+use crate::store::HelperStore;
 
 /// Configuration for one timer helper.
 #[derive(Debug, Clone)]
@@ -392,6 +394,49 @@ impl TimerMachine {
     }
 }
 
+/// What a timer keeps across a restart, from the state it published at `at`.
+///
+/// The published state is enough to rebuild the machine exactly: a paused run keeps its banked
+/// time, and an active run is kept as "this much had elapsed at `at`, and it was still running",
+/// which [`TimerMachine::restored`] turns back into the same deadline.
+fn kept_timer(state: &TimerState, at: DateTime<Utc>) -> serde_json::Value {
+    serde_json::json!({
+        "state": state.state,
+        "duration_secs": state.duration_secs,
+        "elapsed_secs": state.elapsed_secs,
+        "at": at.to_rfc3339(),
+    })
+}
+
+impl TimerMachine {
+    /// Rebuilds a timer whose default duration is `configured_secs` from what [`kept_timer`]
+    /// kept, or `None` when the kept value is not one this build wrote or is out of bounds.
+    ///
+    /// An active run keeps counting from the instant it was kept, so the time the hub was off
+    /// counts: a run whose deadline passed while the hub was off finishes on the first tick.
+    fn restored(configured_secs: f64, kept: &serde_json::Value) -> Option<Self> {
+        let phase: TimerPhase = serde_json::from_value(kept.get("state")?.clone()).ok()?;
+        let mut machine = Self::new(configured_secs);
+        if phase == TimerPhase::Idle {
+            return Some(machine);
+        }
+        let duration = kept.get("duration_secs")?.as_f64()?;
+        validate_duration(duration).ok()?;
+        let elapsed = kept.get("elapsed_secs")?.as_f64()?;
+        if !elapsed.is_finite() || elapsed < 0.0 || elapsed > duration {
+            return None;
+        }
+        let at = DateTime::parse_from_rfc3339(kept.get("at")?.as_str()?)
+            .ok()?
+            .with_timezone(&Utc);
+        machine.phase = phase;
+        machine.duration_secs = duration;
+        machine.elapsed_secs = elapsed;
+        machine.started_at = (phase == TimerPhase::Active).then_some(at);
+        Some(machine)
+    }
+}
+
 /// Applies one validated Request transition and returns the new state plus an optional
 /// `timer.finished@1` payload.
 ///
@@ -586,6 +631,25 @@ pub fn install(
     cfg: &TimerConfig,
     max_clock_skew_secs: i64,
 ) -> SdkResult<AdapterAppBuilder> {
+    install_with_store(
+        builder,
+        cfg,
+        max_clock_skew_secs,
+        Arc::new(HelperStore::in_memory()),
+    )
+}
+
+/// [`install`], starting from the run `store` kept and keeping every change of phase there.
+///
+/// # Errors
+///
+/// See [`install`].
+pub fn install_with_store(
+    builder: AdapterAppBuilder,
+    cfg: &TimerConfig,
+    max_clock_skew_secs: i64,
+    store: Arc<HelperStore>,
+) -> SdkResult<AdapterAppBuilder> {
     // Defensive: `crate::adapter` validates the whole configuration first, but a direct caller
     // must not be able to mount a timer whose duration could never be emitted as JSON.
     cfg.validate()?;
@@ -600,22 +664,29 @@ pub fn install(
         .into());
     }
 
-    let machine = Arc::new(Mutex::new(TimerMachine::new(cfg.duration_secs)));
+    let machine = Arc::new(Mutex::new(
+        store
+            .saved(&cfg.path)
+            .and_then(|kept| TimerMachine::restored(cfg.duration_secs, &kept))
+            .unwrap_or_else(|| TimerMachine::new(cfg.duration_secs)),
+    ));
     // Latches the first refused tick per timer instance; see `first_implausible_tick`.
     let warned = Arc::new(AtomicBool::new(false));
     let path = cfg.path.clone();
 
     let builder = builder.mount_thing(
         &cfg.path,
-        vec![schemas::helper_timer(), schemas::timer_finished()],
+        vec![schemas::helper_timer(), schemas::timer_finished(), names::name()],
         vec![schemas::helper_timer_request()],
     )?;
 
     let init_machine = Arc::clone(&machine);
     let init_path = path.clone();
+    let init_name = cfg.name.clone();
     let builder = builder.on_init(move |rt: AdapterRuntime<()>| {
         let machine = Arc::clone(&init_machine);
         let path = init_path.clone();
+        let name = init_name.clone();
         async move {
             let Some(thing) = rt.thing(&path) else {
                 tracing::error!(
@@ -624,6 +695,7 @@ pub fn install(
                 );
                 return Ok(());
             };
+            names::publish(&thing, &name)?;
             let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
             // Seeded while the guard is held, so a Request that is already in flight during
             // startup can never be overtaken by the initial Fact.
@@ -633,11 +705,15 @@ pub fn install(
     });
 
     let request_machine = Arc::clone(&machine);
+    let request_store = Arc::clone(&store);
+    let request_path = path.clone();
     let builder = builder.on_request::<TimerRequest, _, _>(
         &cfg.path,
         schemas::helper_timer_request(),
         move |req: RequestContext<()>, payload: TimerRequest| {
             let machine = Arc::clone(&request_machine);
+            let store = Arc::clone(&request_store);
+            let path = request_path.clone();
             async move {
                 let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
                 // One critical section covers validate → compute → store → emit; see
@@ -648,6 +724,9 @@ pub fn install(
                     &payload,
                     now,
                     |state: &TimerState, finished: Option<&TimerFinished>| -> SdkResult<()> {
+                        // The machine already holds the new run, so it is kept whether or not
+                        // the bus accepts the Facts; still inside the guard, so in order.
+                        store.save(&path, kept_timer(state, now));
                         req.emit_typed_fact_caused_by(state)?;
                         if let Some(finished) = finished {
                             req.emit_typed_fact_caused_by(finished)?;
@@ -667,6 +746,7 @@ pub fn install(
         let machine = Arc::clone(&run_machine);
         let path = run_path.clone();
         let warned = Arc::clone(&run_warned);
+        let store = Arc::clone(&store);
         async move {
             let Some(thing) = rt.thing(&path) else {
                 tracing::error!(
@@ -726,6 +806,8 @@ pub fn install(
                         };
                         // Applied and emitted inside one critical section; see `tick_locked`.
                         tick_locked(&machine, now, |state: &TimerState, finished: Option<&TimerFinished>| {
+                            // Only a change of phase reaches here; keep it, still in order.
+                            store.save(&path, kept_timer(state, now));
                             if let Err(err) = thing.emit_typed(state) {
                                 tracing::error!(error = %err, "failed to emit timer state Fact");
                             }
@@ -890,6 +972,53 @@ mod tests {
                 "{err:?}"
             );
             assert_eq!(m.state_at(at(10)), before, "state changed for {bad}");
+        }
+    }
+
+    #[test]
+    fn a_kept_paused_run_comes_back_paused_with_its_banked_time() {
+        let mut m = machine(60.0);
+        m.start(at(0), Some(90.0)).expect("start");
+        m.pause(at(20)).expect("pause");
+        let kept = kept_timer(&m.state_at(at(20)), at(20));
+        let back = TimerMachine::restored(60.0, &kept).expect("restored");
+        let state = back.state_at(at(5_000));
+        assert_eq!(state.state, TimerPhase::Paused);
+        assert_close(state.duration_secs, 90.0);
+        assert_close(state.elapsed_secs, 20.0);
+        // `start` without an override still uses the configured duration.
+        assert_close(back.configured_secs, 60.0);
+    }
+
+    #[test]
+    fn a_kept_active_run_keeps_its_deadline_and_finishes_on_the_first_tick_after_it() {
+        let mut m = machine(60.0);
+        m.start(at(0), None).expect("start");
+        let kept = kept_timer(&m.state_at(at(10)), at(10));
+        let mut back = TimerMachine::restored(60.0, &kept).expect("restored");
+        let state = back.state_at(at(40));
+        assert_eq!(state.state, TimerPhase::Active);
+        assert_close(state.elapsed_secs, 40.0);
+        assert!(back.tick(at(59)).is_none());
+        let finished = back.tick(at(3_600)).expect("the deadline passed while the hub was off");
+        assert_close(finished.elapsed_secs, 60.0);
+        assert_eq!(back.phase(), TimerPhase::Idle);
+    }
+
+    #[test]
+    fn a_kept_run_that_is_not_one_this_build_wrote_is_not_used() {
+        assert_eq!(
+            TimerMachine::restored(60.0, &serde_json::json!({ "state": "idle" }))
+                .map(|m| m.phase()),
+            Some(TimerPhase::Idle)
+        );
+        for bad in [
+            serde_json::json!({ "state": "running" }),
+            serde_json::json!({ "state": "paused", "duration_secs": 60.0, "elapsed_secs": 61.0, "at": "2026-01-01T00:00:00Z" }),
+            serde_json::json!({ "state": "paused", "duration_secs": -1.0, "elapsed_secs": 0.0, "at": "2026-01-01T00:00:00Z" }),
+            serde_json::json!({ "state": "active", "duration_secs": 60.0, "elapsed_secs": 1.0, "at": "yesterday" }),
+        ] {
+            assert!(TimerMachine::restored(60.0, &bad).is_none(), "{bad}");
         }
     }
 

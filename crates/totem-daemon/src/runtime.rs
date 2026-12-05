@@ -500,6 +500,9 @@ struct IntegrationContext {
     ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
     /// The one store for the home's configuration tree, shared with the rooms routes.
     config_store: Option<Arc<ConfigStore>>,
+    /// The hub's clock, when it runs: integrations that only report on a tick are given one as
+    /// soon as they start, so they never show "No data" until the clock's next tick.
+    clock_driver: Option<ClockDriver>,
 }
 
 impl IntegrationContext {
@@ -891,7 +894,10 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
     }
 
     match id {
-        "sun" => start_sun_adapter(supervisor, grants, section!(sun)),
+        "sun" => {
+            let schedules = config.clock.as_ref().filter(|clock| clock.enabled).map_or(&[][..], |clock| &clock.schedules[..]);
+            start_sun_adapter(supervisor, grants, section!(sun), ctx.clock_driver.as_ref(), schedules).await
+        }
         "discovery" => start_discovery_adapter(supervisor, grants, section!(discovery)),
         "setup" => start_setup_adapter(supervisor, grants, section!(setup), vault).await,
         "ha_bridge" => {
@@ -1002,7 +1008,10 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                 .await
         }
         "diagnostics" => start_diagnostics_adapter(supervisor, grants, section!(diagnostics)).await,
-        "helpers" => start_helpers_adapter(supervisor, grants, section!(helpers)).await,
+        "helpers" => {
+            start_helpers_adapter(supervisor, grants, section!(helpers), &config.daemon.data_dir)
+                .await
+        }
         "shelly" => start_shelly_adapters(supervisor, grants, section!(shelly), vault).await,
         "media" => start_media_adapter(supervisor, grants, section!(media), vault).await,
         "calendar" => start_calendar_adapter(supervisor, grants, section!(calendar), vault).await,
@@ -1062,19 +1071,63 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
     }
 }
 
-fn start_sun_adapter(
+/// Starts the sun and, once it listens, gives it one clock tick so it reports where the sun is
+/// right away instead of on the clock's next tick (up to a minute later).
+///
+/// The tick goes to the first clock schedule the sun listens to; every other listener of that
+/// schedule (timers, meter cycles) treats it like any other tick. Without a running clock, or
+/// when the tick cannot be sent, the sun reports on its first scheduled tick as before.
+async fn start_sun_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     sun: &crate::config::SunSection,
+    clock: Option<&ClockDriver>,
+    schedules: &[crate::config::ClockScheduleConfig],
 ) -> Result<(), DaemonError> {
     let coordinates = SolarCoordinates::new(sun.latitude, sun.longitude)
         .map_err(|err| adapter_failed("sun", err))?;
     let sun_config = SunConfig::new(coordinates)
         .with_clock_glob(sun.clock_glob.clone())
         .with_emit_on_start(sun.emit_on_start);
-    let app = build_sun_adapter(sun_config).map_err(|err| adapter_failed("sun", err))?;
-    start_guarded_root_adapter(supervisor, grants, Arc::new(app) as Arc<dyn Adapter>)?;
+    let app = Arc::new(build_sun_adapter(sun_config).map_err(|err| adapter_failed("sun", err))?);
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async {
+            app.wait_ready()
+                .await
+                .map_err(|err| CoreError::Adapter(err.to_string()))
+        },
+        "sun",
+    )
+    .await?;
+    let Some(clock) = clock else {
+        return Ok(());
+    };
+    let Some(schedule) = first_schedule_matching(&sun.clock_glob, schedules) else {
+        return Ok(());
+    };
+    if let Err(err) = clock.tick(schedule.as_str()).await {
+        tracing::warn!(error = %err, "the sun reports on the clock's next tick instead");
+    }
     Ok(())
+}
+
+/// The first clock schedule whose ticks (`/adapters/clock/<name>`) `glob` listens to.
+fn first_schedule_matching(
+    glob: &str,
+    schedules: &[crate::config::ClockScheduleConfig],
+) -> Option<String> {
+    let glob = PathGlob::new(glob.trim()).ok()?;
+    schedules
+        .iter()
+        .map(|schedule| schedule.name.trim())
+        .find(|name| {
+            TotemPath::new(format!("/adapters/clock/{name}")).is_ok_and(|path| glob.matches(&path))
+        })
+        .map(str::to_owned)
 }
 
 /// How long startup waits for every integration's first attempt before going on.
@@ -1420,6 +1473,7 @@ impl DaemonRuntime {
             vault_store: vault_store.clone(),
             ha_bridge: Arc::clone(&ha_bridge),
             config_store: config_store.clone(),
+            clock_driver: clock_driver.clone(),
         });
         let started_principals: Arc<
             StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
@@ -2983,14 +3037,20 @@ fn helpers_schema(raw: &str, field: &str) -> Result<SchemaName, DaemonError> {
         .map_err(|err| adapter_failed("helpers", format!("{field}: {err}")))
 }
 
+/// File in the data folder where switches, numbers, choices, counters and timers that live in
+/// the hub keep their values across a restart.
+pub const HELPERS_STATE_FILE: &str = "helpers.json";
+
 async fn start_helpers_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::HelpersSection,
+    data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
     let mut config = HelpersConfig::new(section.owned_prefix.trim())
         .with_adapter_name(section.adapter_name.trim())
-        .with_max_clock_skew_secs(section.max_clock_skew_secs);
+        .with_max_clock_skew_secs(section.max_clock_skew_secs)
+        .with_state_file(data_dir.join(HELPERS_STATE_FILE));
 
     for helper in &section.input_booleans {
         config = config.with_input_boolean(InputBooleanConfig::new(
@@ -6320,6 +6380,26 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sun_is_ticked_on_the_first_schedule_it_listens_to() {
+        let schedule = |name: &str| crate::config::ClockScheduleConfig {
+            name: name.to_string(),
+            interval_ms: Some(60_000),
+            emit_on_start: false,
+        };
+        let schedules = [schedule("minute"), schedule("sun-poll")];
+        assert_eq!(
+            first_schedule_matching("/adapters/clock/**", &schedules).as_deref(),
+            Some("minute")
+        );
+        assert_eq!(
+            first_schedule_matching("/adapters/clock/sun-poll", &schedules).as_deref(),
+            Some("sun-poll")
+        );
+        assert_eq!(first_schedule_matching("/adapters/clock/hourly", &schedules), None);
+        assert_eq!(first_schedule_matching("/adapters/clock/**", &[]), None);
+    }
 
     fn setup_step_denies(grants: &GrantTable, principal: &PrincipalId) -> usize {
         grants
