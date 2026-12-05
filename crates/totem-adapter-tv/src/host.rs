@@ -406,6 +406,29 @@ impl TvConfig {
         Ok(config)
     }
 
+    /// [`TvConfig::new`] for a deployment that keeps pairing credentials in `vault`: a television
+    /// with a saved key (a Sony pre-shared key, a paired LG or Samsung) can only be configured
+    /// with the vault that keeps it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever [`TvConfig::validate`] reports.
+    pub fn with_vault_for<I: IntoIterator<Item = TvEndpoint>>(tvs: I, vault: Arc<VaultStore>) -> SdkResult<Self> {
+        let config = Self {
+            name: DEFAULT_NAME.to_owned(),
+            owned_prefix: DEFAULT_OWNED_PREFIX.to_owned(),
+            tvs: tvs.into_iter().collect(),
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            egress_cidrs: DEFAULT_DEVICE_CIDRS.iter().map(|cidr| (*cidr).to_owned()).collect(),
+            broadcast_host: endpoint::LIMITED_BROADCAST_HOST.to_owned(),
+            broadcast_port: DEFAULT_BROADCAST_PORT,
+            vault: Some(vault),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Sets the adapter name and, with it, the derived principal.
     #[must_use]
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
@@ -1817,8 +1840,17 @@ mod tests {
 
         let mut raw = TvConfig::new([tv()]).expect("valid");
         raw.tvs[0].secret_handle = Some("hunter2".to_owned());
-        raw.vault = Some(vault);
+        raw.vault = Some(Arc::clone(&vault));
         assert!(raw.validate().is_err(), "a raw credential is refused");
+
+        // A deployment that keeps credentials hands its vault over with the televisions.
+        let paired = TvConfig::with_vault_for([tv().with_secret_handle("secret://living-room")], Arc::clone(&vault))
+            .expect("a television with a saved key and the vault that keeps it");
+        assert!(paired.validate().is_ok());
+        assert!(
+            TvConfig::with_vault_for([tv().with_secret_handle("hunter2")], vault).is_err(),
+            "a raw credential is refused"
+        );
     }
 
     #[test]

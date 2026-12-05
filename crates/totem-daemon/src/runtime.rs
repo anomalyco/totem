@@ -4463,7 +4463,12 @@ async fn start_tv_adapter(
         televisions.push(endpoint);
     }
 
-    let mut config = TvConfig::new(televisions)
+    // A television with a saved key is configured together with the vault that keeps it.
+    let config = match vault_store {
+        Some(vault) => TvConfig::with_vault_for(televisions, Arc::clone(vault)),
+        None => TvConfig::new(televisions),
+    };
+    let config = config
         .map_err(|err| adapter_failed("tv", err))?
         .with_name(section.name.trim())
         .with_owned_prefix(section.owned_prefix.trim())
@@ -4477,9 +4482,6 @@ async fn start_tv_adapter(
         )
         .with_broadcast(section.broadcast_host.trim(), section.broadcast_port)
         .map_err(|err| adapter_failed("tv", err))?;
-    if let Some(vault) = vault_store {
-        config = config.with_vault(Arc::clone(vault));
-    }
 
     let adapter = Arc::new(build_tv_adapter(config).map_err(|err| adapter_failed("tv", err))?);
     let principal =
