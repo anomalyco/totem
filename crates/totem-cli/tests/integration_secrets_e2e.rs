@@ -148,6 +148,14 @@ async fn a_saved_secret_follows_its_type_and_can_be_replaced_or_cleared_from_the
         )
         .await);
     assert_eq!(hub.secrets().await["devices.drive-camera.password"]["saved"], true);
+    // The user name is kept sealed with the password: it reads as saved, never as missing.
+    assert_eq!(hub.secrets().await["devices.drive-camera.username"]["saved"], true);
+    let shown = ok(&hub.totem(&["integrations", "settings", "frigate"]).await);
+    assert!(shown.contains("devices.1.username = Saved, not shown"), "{shown}");
+    // A new user name alone says why the password is needed with it.
+    let alone = hub.totem(&["integrations", "change", "frigate", "--set", "devices.1.username=installer"]).await;
+    assert_ne!(alone.status.code(), Some(0), "{}", stdout(&alone));
+    assert!(stderr(&alone).contains("kept sealed with"), "{}", stderr(&alone));
 
     // Its password is needed while it is a Reolink camera, so it is replaced, not cleared.
     let refused = hub.totem(&["integrations", "change", "frigate", "--clear", "devices.1.password"]).await;

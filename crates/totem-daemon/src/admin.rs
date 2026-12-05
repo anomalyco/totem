@@ -1960,6 +1960,10 @@ impl IntegrationAdmin for HubIntegrationAdmin {
                 totem_protocol::FieldKind::Secret => {
                     let saved = usable(field.key, top_host);
                     secrets.insert(field.key.to_string(), SecretState { saved });
+                    // A user name kept sealed with this secret is saved exactly when it is.
+                    if let catalog::Seal::WithUser(user) = field.seal {
+                        secrets.insert(user.to_string(), SecretState { saved });
+                    }
                 }
                 // One entry per secret of every listed device, by its id: `devices.kitchen.password`,
                 // only for the secrets its type takes.
@@ -1981,6 +1985,9 @@ impl IntegrationAdmin for HubIntegrationAdmin {
                             let key = format!("{}.{device}.{}", field.key, sub.key);
                             let saved = usable(&key, host);
                             secrets.insert(key, SecretState { saved });
+                            if let catalog::Seal::WithUser(user) = sub.seal {
+                                secrets.insert(format!("{}.{device}.{user}", field.key), SecretState { saved });
+                            }
                         }
                     }
                 }

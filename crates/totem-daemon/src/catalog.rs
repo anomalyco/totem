@@ -1662,7 +1662,11 @@ fn check_secret_users(
             (true, false) => {
                 return Err(FieldError::invalid(
                     field.key,
-                    format!("Enter the {} too.", in_sentence(field.label)),
+                    format!(
+                        "Enter the {} too: the {} is kept sealed with it, so they are saved together.",
+                        in_sentence(field.label),
+                        in_sentence(user_label)
+                    ),
                 )
                 .at(group.key, index));
             }
