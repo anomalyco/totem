@@ -529,8 +529,33 @@ pub fn describe_fields(fields: &[FormField]) -> Vec<String> {
             FieldKind::Group => {
                 let most = field.max_items.map(|m| format!(", at most {m}")).unwrap_or_default();
                 lines.push(format!("{}.N  {} ({need}{most}): {}", field.key, field.label, field.help));
-                for sub in field.fields.as_deref().unwrap_or_default() {
+                let subs = field.fields.as_deref().unwrap_or_default();
+                for sub in subs.iter().filter(|sub| sub.only_when.is_none()) {
                     lines.push(format!("  {}.N.{}", field.key, describe_one(sub)));
+                }
+                // A field of one type only is listed under that type, so "required" is read
+                // as required for that type.
+                for select in subs.iter().filter(|sub| sub.kind == FieldKind::Select) {
+                    for option in select.options.as_deref().unwrap_or_default() {
+                        let own: Vec<&FormField> = subs
+                            .iter()
+                            .filter(|sub| {
+                                sub.only_when
+                                    .as_ref()
+                                    .is_some_and(|only| only.field == select.key && only.value == option.value)
+                            })
+                            .collect();
+                        if own.is_empty() {
+                            continue;
+                        }
+                        lines.push(format!(
+                            "  Only with {}.N.{}={} ({}):",
+                            field.key, select.key, option.value, option.label
+                        ));
+                        for sub in own {
+                            lines.push(format!("    {}.N.{}", field.key, describe_one(sub)));
+                        }
+                    }
                 }
             }
             _ => lines.push(describe_one(field)),
@@ -788,6 +813,19 @@ mod tests {
         assert!(missing(&frigate, &values).is_empty(), "a Frigate source needs no Reolink password: {:?}", missing(&frigate, &values));
         apply_settings(&frigate, &mut values, &["devices.1.backend=reolink".into()]).unwrap();
         assert_eq!(missing(&frigate, &values)[0].key, "devices.1.password");
+
+        // `available` lists the fields of each type under that type, never as asked of all.
+        let lines = describe_fields(&frigate.fields);
+        assert_eq!(
+            lines,
+            [
+                "devices.N  DEVICES (required): ",
+                "  devices.N.name  NAME (required)",
+                "  devices.N.backend  BACKEND (required, one of frigate, reolink, default frigate)",
+                "  Only with devices.N.backend=reolink (Reolink camera):",
+                "    devices.N.password  PASSWORD (required, a secret: use --secret-env or --secret-stdin)",
+            ]
+        );
     }
 
     #[test]

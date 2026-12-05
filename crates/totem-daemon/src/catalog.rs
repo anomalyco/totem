@@ -552,15 +552,18 @@ const TPLINK_ITEMS: &[FieldSpec] = &[
     text(
         "email",
         "TP-Link account email",
-        "For Tapo and newer Kasa devices. Kept in the hub's vault with the password.",
+        "Only for Tapo and newer Kasa devices. Kept in the hub's vault with the password.",
     )
-    .feeds_secret(),
+    .feeds_secret()
+    .only_when("transport", "klap"),
     secret(
         "password",
         "TP-Link account password",
-        "For Tapo and newer Kasa devices. Saved in the hub's vault.",
+        "Only for Tapo and newer Kasa devices. Saved in the hub's vault.",
     )
-    .sealed(Seal::WithUser("email")),
+    .required()
+    .sealed(Seal::WithUser("email"))
+    .only_when("transport", "klap"),
 ];
 
 const WLED_ITEMS: &[FieldSpec] = &[
@@ -693,7 +696,8 @@ const TV_ITEMS: &[FieldSpec] = &[
         "key",
         "Pre-shared key",
         "Only for Sony TVs: the key set on the TV under Network, IP control. Saved in the hub's vault.",
-    ),
+    )
+    .only_when("brand", "bravia"),
 ];
 
 const FRIGATE_ITEMS: &[FieldSpec] = &[
@@ -741,7 +745,8 @@ const SOLAR_ITEMS: &[FieldSpec] = &[
         "token",
         "Access token",
         "Only for an Enphase Envoy that asks for one. Saved in the hub's vault.",
-    ),
+    )
+    .only_when("dialect", "envoy"),
 ];
 
 const EV_ITEMS: &[FieldSpec] = &[
@@ -3546,6 +3551,75 @@ mod tests {
         assert!(!format!("{with_secret:?}").contains("abc"));
         let code = check("homekit_controller", json!({"host":"192.168.1.60","port":5001,"setup_code":"1234"}));
         assert_eq!(code.unwrap_err().field, "setup_code");
+    }
+
+    /// Every list item with a type (a select) of every integration: each field that belongs to
+    /// one type says so, and an item of each type is taken with only its own type's fields,
+    /// while a field of another type is refused by name.
+    #[test]
+    fn every_type_asks_only_for_its_own_fields() {
+        let mut typed = Vec::new();
+        for id in addable_ids() {
+            let spec = spec(id).expect("listed");
+            for group in spec.fields.iter().filter(|field| field.kind == FieldKind::Group) {
+                let Some(select) = group.items.iter().find(|item| item.kind == FieldKind::Select && !item.serial_ports) else {
+                    continue;
+                };
+                typed.push(id);
+                for field in group.items {
+                    if field.help.starts_with("Only for") {
+                        assert!(field.only_when.is_some(), "{id}: {} says it is only for one type but does not say which", field.key);
+                    }
+                    if let Some((on, option)) = field.only_when {
+                        assert_eq!(on, select.key, "{id}: {} belongs to a type of another field", field.key);
+                        assert!(select.options.iter().any(|(value, _)| *value == option), "{id}: {} names no type", field.key);
+                    }
+                }
+                for (option, label) in select.options {
+                    // The fewest values an item of this type takes: its required fields.
+                    let mut item = serde_json::Map::new();
+                    for field in group.items {
+                        let value = match (field.key, field.kind) {
+                            (_, FieldKind::Select) if field.key == select.key => json!(option),
+                            ("name", _) => json!("Unit"),
+                            (_, FieldKind::Host) => json!("192.168.1.50"),
+                            (_, FieldKind::Select) => json!(field.options[0].0),
+                            ("local_key", _) => json!("0123456789abcdef"),
+                            ("access_code", _) => json!("12345678"),
+                            (_, FieldKind::Secret | FieldKind::Text) => json!("x1"),
+                            (_, FieldKind::Number) => json!(field.default_number.unwrap_or(1.0)),
+                            (_, FieldKind::Toggle) => json!(false),
+                            _ => continue,
+                        };
+                        if field.required && field.only_when.is_none_or(|(_, only)| only == *option) {
+                            item.insert(field.key.to_string(), value);
+                            // A secret sealed with a user name is given with it.
+                            if let Seal::WithUser(user) = field.seal {
+                                item.insert(user.to_string(), json!("someone"));
+                            }
+                        }
+                    }
+                    let taken = check(id, json!({ group.key: [Value::Object(item.clone())] }));
+                    assert!(taken.is_ok(), "{id}: a {label} with only its required fields was refused: {:?}", taken.err().map(|e| e.message));
+                    for other in group.items.iter().filter(|field| field.only_when.is_some_and(|(_, only)| only != *option)) {
+                        let mut wrong = item.clone();
+                        wrong.insert(other.key.to_string(), json!("x1"));
+                        let refused = check(id, json!({ group.key: [Value::Object(wrong)] }))
+                            .err()
+                            .unwrap_or_else(|| panic!("{id}: a {label} took {}", other.key));
+                        assert_eq!(refused.field, format!("{}.0.{}", group.key, other.key), "{id}");
+                    }
+                }
+            }
+        }
+        for id in ["frigate", "tv", "solar", "tplink"] {
+            assert!(typed.contains(&id), "{id} was not walked: {typed:?}");
+        }
+        let only = |id: &str, key: &str| spec(id).unwrap().field_at(&format!("devices.x.{key}")).unwrap().only_when;
+        assert_eq!(only("tv", "key"), Some(("brand", "bravia")));
+        assert_eq!(only("solar", "token"), Some(("dialect", "envoy")));
+        assert_eq!(only("tplink", "email"), Some(("transport", "klap")));
+        assert_eq!(only("tplink", "password"), Some(("transport", "klap")));
     }
 
     #[test]
