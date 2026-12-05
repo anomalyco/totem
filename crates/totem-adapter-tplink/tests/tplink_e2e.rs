@@ -23,7 +23,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::totem_core::{EventKind, SchemaName};
 use totem_adapter_sdk::TestHarness;
-use totem_adapter_tplink::{build_tplink_adapter, klap, xor, KlapCredentials, TplinkConfig};
+use totem_adapter_tplink::{
+    build_tplink_adapter, klap, xor, KlapCredentials, TplinkConfig, MIN_POLL_INTERVAL,
+};
 
 /// Which legacy device the fake Kasa server pretends to be.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,111 @@ struct FakeKasaState {
     relay: Mutex<bool>,
     children: Mutex<Vec<(String, bool)>>,
     commands: Mutex<Vec<Value>>,
+    hold: Hold,
+}
+
+/// Which reply the fake device holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the next status read (a poll).
+    PollReply,
+    /// The reply to the next command.
+    CommandReply,
+}
+
+/// Where the fake device is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the device works out its reply when the held request arrives (so it describes the
+/// device at that moment), keeps it, and writes it when the test calls [`Hold::release`].
+/// Ordering is decided by the device and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the device hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the device for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the device once a held reply has been written.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake device never reached {stage:?}"))
+            .expect("the fake device is running");
+    }
+
+    /// Waits, bounded, until the device receives a request sent after the held reply was
+    /// written. The integration reads and handles one reply before it sends its next poll
+    /// request, so by then the held reply has been handled.
+    async fn handled(&self) {
+        let mut rx = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            rx.wait_for(|(seen, at_release)| seen > at_release),
+        )
+        .await
+        .expect("the integration sends another request after the held reply")
+        .expect("the fake device is running");
+    }
 }
 
 impl FakeKasaState {
@@ -146,6 +253,7 @@ impl FakeKasa {
                 ("8006A2".to_string(), false),
             ]),
             commands: Mutex::new(Vec::new()),
+            hold: Hold::new(),
         });
 
         let task_state = Arc::clone(&state);
@@ -202,11 +310,22 @@ async fn serve_kasa(stream: &mut TcpStream, state: Arc<FakeKasaState>) {
         .push(document.clone());
 
     let reply = state.reply(&document);
+    let kind = if document["system"].get("get_sysinfo").is_some() {
+        Some(HoldTarget::PollReply)
+    } else if document["system"].get("set_relay_state").is_some() {
+        Some(HoldTarget::CommandReply)
+    } else {
+        None
+    };
+    let held = state.hold.gate(kind).await;
     let Ok(frame) = xor::encode_tcp_frame(reply.to_string().as_bytes()) else {
         return;
     };
     let _ = stream.write_all(&frame).await;
     let _ = stream.flush().await;
+    if held {
+        state.hold.written();
+    }
 }
 
 /// A fake legacy Kasa device answering over UDP.
@@ -226,6 +345,7 @@ impl FakeKasaUdp {
             relay: Mutex::new(true),
             children: Mutex::new(Vec::new()),
             commands: Mutex::new(Vec::new()),
+            hold: Hold::new(),
         });
 
         let task_state = Arc::clone(&state);
@@ -467,6 +587,8 @@ async fn serve_klap(stream: &mut TcpStream, state: Arc<FakeKlapState>) {
         }
     }
 }
+
+const SWITCH_PATH: &str = "/tplink-sim/switch/0";
 
 fn schema_name(raw: &str) -> SchemaName {
     SchemaName::parse(raw).expect("static schema name")
@@ -720,4 +842,89 @@ async fn a_schema_the_channel_does_not_accept_is_refused() {
             .any(|document| document.get("smartlife.iot.dimmer").is_some()),
         "a refused command must never reach the device"
     );
+}
+
+/// Every switch fact still queued for `path`, oldest first.
+async fn queued_switch_facts(harness: &TestHarness, path: &str) -> Vec<Value> {
+    let mut published = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(path, schemas::switch(), Duration::ZERO)
+        .await
+    {
+        published.push(fact.payload["on"].clone());
+    }
+    published
+}
+
+/// A poll's status read goes out before a command, and its reply (still `on`) reaches the
+/// integration only after the command was confirmed `off`. That reply describes the plug before
+/// the command; publishing it would show the plug bouncing back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let device = FakeKasa::spawn(KasaKind::Plug).await;
+    let config = sim_config(device.port).with_poll_interval(MIN_POLL_INTERVAL);
+    let app = build_tplink_adapter(config).expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    let start_up = harness
+        .next_fact_matching(SWITCH_PATH, schemas::switch(), Duration::from_secs(5))
+        .await
+        .expect("the start-up switch fact");
+    assert_eq!(start_up.payload, json!({ "on": true }));
+
+    device.state.hold.arm(HoldTarget::PollReply);
+    device.state.hold.reached(HoldStage::Holding).await;
+    let response = harness
+        .request(SWITCH_PATH, schemas::switch(), json!({ "on": false }))
+        .await
+        .expect("a correlated response");
+    assert_eq!(response.payload, json!({ "on": false }));
+    device.state.hold.release();
+    device.state.hold.reached(HoldStage::Released).await;
+    device.state.hold.handled().await;
+
+    let published = queued_switch_facts(&harness, SWITCH_PATH).await;
+    assert!(!published.is_empty(), "the confirmation was published");
+    assert!(
+        published.iter().all(|on| *on == json!(false)),
+        "after the confirmed off the plug was published as {published:?}"
+    );
+    assert!(!device.relay());
+}
+
+/// Two switch commands race: the device answers the newer one (`on`) first and the older one
+/// (`off`) last. The plug is on; publishing the older answer last would show it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let device = FakeKasa::spawn(KasaKind::Plug).await;
+    let app = build_tplink_adapter(sim_config(device.port)).expect("build the adapter");
+    let harness = TestHarness::new();
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    harness
+        .next_fact_matching(SWITCH_PATH, schemas::switch(), Duration::from_secs(5))
+        .await
+        .expect("the start-up switch fact");
+
+    device.state.hold.arm(HoldTarget::CommandReply);
+    let older = harness.request(SWITCH_PATH, schemas::switch(), json!({ "on": false }));
+    let newer_then_release = async {
+        device.state.hold.reached(HoldStage::Holding).await;
+        let newer = harness
+            .request(SWITCH_PATH, schemas::switch(), json!({ "on": true }))
+            .await
+            .expect("the newer command is answered");
+        device.state.hold.release();
+        newer
+    };
+    let (older, newer) = tokio::join!(older, newer_then_release);
+    assert_eq!(newer.payload, json!({ "on": true }));
+    older.expect("the older command is answered");
+
+    // The plug was on before both commands, so nothing needs publishing, and `off` never may.
+    let published = queued_switch_facts(&harness, SWITCH_PATH).await;
+    assert!(
+        published.iter().all(|on| *on == json!(true)),
+        "the plug is on, yet the switch facts published were {published:?}"
+    );
+    assert!(device.relay());
 }

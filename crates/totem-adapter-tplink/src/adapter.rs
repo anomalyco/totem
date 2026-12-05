@@ -21,6 +21,16 @@
 //! no shared mutable transport state. The cost is two extra round trips per KLAP poll, which at a
 //! poll interval of seconds is irrelevant next to the correctness win.
 //!
+//! # An older answer never overwrites a newer one
+//!
+//! Polls run in their own task while Request handlers send commands, each exchange on its own
+//! connection, so answers can arrive in any order: a poll read sent before a command can be
+//! answered after the command was confirmed, and of two commands to one Thing the older one can
+//! be answered last. Each describes the device before the newer change. Every read and command is
+//! stamped in the SDK's [`StateFence`] when it goes out, and a fact the fence calls stale is not
+//! published. A superseded command is still answered; only its fact is withheld, and the next
+//! poll publishes the device's state again.
+//!
 //! # Credentials
 //!
 //! KLAP proves possession of a TP-Link account by hashing the username and password into the
@@ -46,7 +56,8 @@ use tokio::net::{TcpStream, UdpSocket};
 use totem_adapter_sdk::pure::{SchemaTag, ThingKey};
 use totem_adapter_sdk::totem_core::{PrincipalId, SafetyClass, Schema, SchemaName};
 use totem_adapter_sdk::{
-    schemas, AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
+    schemas, AdapterApp, AdapterRuntime, FenceStamp, HandlerResponse, RequestContext, SdkError,
+    SdkResult, StateFence,
 };
 use totem_adapter_vault::network::ip_in_cidrs;
 use totem_adapter_vault::{is_valid_secret_name, normalize_secret_name, VaultStore};
@@ -767,6 +778,9 @@ struct Shared {
     link: Link,
     codec: TplinkCodec,
     prefix: String,
+    /// Orders polls and commands per Thing so an older answer is never published over a newer
+    /// one; see the module documentation.
+    fence: Mutex<StateFence>,
 }
 
 impl Shared {
@@ -782,7 +796,12 @@ impl Shared {
     }
 
     /// Performs the effects of a poll: mounts, Facts and diagnostics.
-    fn apply_poll_effects(&self, rt: &AdapterRuntime, effects: Vec<TplinkEffect>) {
+    fn apply_poll_effects(
+        &self,
+        rt: &AdapterRuntime,
+        stamp: FenceStamp,
+        effects: Vec<TplinkEffect>,
+    ) {
         for effect in effects {
             match effect {
                 TplinkEffect::MountThing {
@@ -805,6 +824,10 @@ impl Shared {
                     schema,
                     payload,
                 } => {
+                    if !self.fence.lock().is_current(key.as_str(), stamp) {
+                        tracing::debug!(key = %key.as_str(), "dropping a TP-Link poll answer older than a command");
+                        continue;
+                    }
                     let path = self.bus_path(&key);
                     match rt.thing(&path) {
                         Some(handle) => {
@@ -846,6 +869,8 @@ impl Shared {
         };
         let mut failure: Option<String> = None;
         for request in requests {
+            // Taken before the read goes out: a command sent after this makes its answer stale.
+            let stamp = self.fence.lock().read_started();
             let input = match self.link.exchange(&request).await {
                 Ok(body) => TplinkInput::Poll {
                     purpose: request.purpose,
@@ -861,7 +886,7 @@ impl Shared {
                 }
             };
             let effects = self.reduce(input);
-            self.apply_poll_effects(rt, effects);
+            self.apply_poll_effects(rt, stamp, effects);
         }
         match failure {
             None => {
@@ -915,7 +940,17 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
         SdkError::Protocol("the codec produced no request for this command".to_string())
     })?;
 
-    let body = shared.link.exchange(&plan.request).await?;
+    let stamp = shared.fence.lock().command_started(key.as_str());
+    let body = match shared.link.exchange(&plan.request).await {
+        Ok(body) => body,
+        Err(err) => {
+            let _ = shared.fence.lock().command_settled(key.as_str(), stamp);
+            return Err(err);
+        }
+    };
+    // False when a newer command to this Thing went out meanwhile: its answer, not this one,
+    // describes the device now, so this one is answered but not published.
+    let publish = shared.fence.lock().command_settled(key.as_str(), stamp);
     let effects = shared.reduce(TplinkInput::CommandReply { plan, body });
 
     let mut response: Option<HandlerResponse> = None;
@@ -928,7 +963,11 @@ async fn handle_command(req: RequestContext, shared: Arc<Shared>) -> SdkResult<H
             } => {
                 let name = schema_name(schema.as_str())?;
                 if fact_key == key {
-                    req.emit_fact_caused_by(name, payload)?;
+                    if publish {
+                        req.emit_fact_caused_by(name, payload)?;
+                    }
+                } else if !shared.fence.lock().is_current(fact_key.as_str(), stamp) {
+                    continue;
                 } else if let Some(handle) = req.runtime.thing(shared.bus_path(&fact_key)) {
                     handle.emit(name, payload)?;
                 }
@@ -1026,6 +1065,7 @@ pub fn build_tplink_adapter_with_vault(
         link: Link::new(&config, credentials),
         codec: config.codec(),
         prefix,
+        fence: Mutex::new(StateFence::new()),
     });
 
     let mut builder = AdapterApp::builder(&config.name, &config.owned_prefix)?
