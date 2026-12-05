@@ -177,7 +177,8 @@ pub enum AddStage {
     Form,
     /// The form or pairing start is on its way.
     Sending,
-    Pairing(PairingView),
+    /// Boxed: a pairing's step form is far larger than the other stages.
+    Pairing(Box<PairingView>),
     /// Added; the integration's first status when the hub sent one.
     Added(Option<Value>),
 }
@@ -1227,14 +1228,14 @@ fn pairing_update(state: &mut State, pairing: wire::Pairing) -> Vec<Effect> {
     });
     if !same || step_changed {
         let fields = pairing.step.as_ref().map(|s| s.fields.clone()).unwrap_or_default();
-        adding.stage = AddStage::Pairing(PairingView {
+        adding.stage = AddStage::Pairing(Box::new(PairingView {
             pairing_id: pairing.pairing_id.clone(),
             status: pairing.status,
             step: pairing.step.clone(),
             step_form: Form::for_add(&fields, &Map::new()),
             message: None,
             busy: false,
-        });
+        }));
     }
     let AddStage::Pairing(view) = &mut adding.stage else {
         return Vec::new();

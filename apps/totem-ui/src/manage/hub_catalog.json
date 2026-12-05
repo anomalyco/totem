@@ -866,16 +866,24 @@
        "label": "TP-Link account email",
        "kind": "text",
        "required": false,
-       "help": "For Tapo and newer Kasa devices. Kept in the hub's vault with the password.",
-       "default": null
+       "help": "Only for Tapo and newer Kasa devices. Kept in the hub's vault with the password.",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "klap"
+       }
       },
       {
        "key": "password",
        "label": "TP-Link account password",
        "kind": "secret",
-       "required": false,
-       "help": "For Tapo and newer Kasa devices. Saved in the hub's vault.",
-       "default": null
+       "required": true,
+       "help": "Only for Tapo and newer Kasa devices. Saved in the hub's vault.",
+       "default": null,
+       "only_when": {
+        "field": "transport",
+        "value": "klap"
+       }
       }
      ],
      "max_items": 32,
@@ -1155,7 +1163,11 @@
        "kind": "secret",
        "required": false,
        "help": "Only for Sony TVs: the key set on the TV under Network, IP control. Saved in the hub's vault.",
-       "default": null
+       "default": null,
+       "only_when": {
+        "field": "brand",
+        "value": "bravia"
+       }
       }
      ],
      "max_items": 32,
@@ -1400,7 +1412,11 @@
        "kind": "secret",
        "required": false,
        "help": "Only for an Enphase Envoy that asks for one. Saved in the hub's vault.",
-       "default": null
+       "default": null,
+       "only_when": {
+        "field": "dialect",
+        "value": "envoy"
+       }
       }
      ],
      "max_items": 32,
