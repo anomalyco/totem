@@ -2090,10 +2090,10 @@ impl Adapter for FoundWatcher {
 mod tests {
     #[test]
     fn a_part_of_the_hub_has_no_settings_rather_than_being_unknown() {
-        let refused = super::settings_spec("discovery").err().expect("no settings");
+        let refused = super::settings_spec("discovery").expect_err("no settings");
         assert_eq!(refused.code, "no_settings");
         assert_eq!(refused.message, "Device discovery is part of the hub and has no settings to change.");
-        let unknown = super::settings_spec("toaster").err().expect("unknown");
+        let unknown = super::settings_spec("toaster").expect_err("unknown");
         assert_eq!(unknown.code, "unknown_integration");
         assert!(super::settings_spec("helpers").is_ok());
     }
