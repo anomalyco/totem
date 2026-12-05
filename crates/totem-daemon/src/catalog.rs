@@ -1321,6 +1321,64 @@ pub fn renamed_items(spec: &Spec, saved: &BTreeMap<String, Value>, submitted: &F
     out
 }
 
+/// A device given a new address while a password or key saved for it is kept: that secret
+/// only works at the address it was saved for, so the change must give it again. Returns the
+/// field to give and the sentence that says so, or `None` when nothing is in that state.
+pub fn address_moved_from_saved_secret(
+    spec: &Spec,
+    saved: &BTreeMap<String, Value>,
+    saved_secrets: &BTreeSet<String>,
+    submitted: &FieldValues,
+) -> Option<(String, String)> {
+    for group in spec.fields.iter().filter(|field| field.kind == FieldKind::Group) {
+        if !group.items.iter().any(|item| item.key == "host") {
+            continue;
+        }
+        let (Some(before), Some(after)) = (
+            saved.get(group.key).and_then(Value::as_array),
+            submitted.get(group.key).and_then(Value::as_array),
+        ) else {
+            continue;
+        };
+        let text = |item: &Value, key: &str| {
+            item.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
+        };
+        for (index, item) in after.iter().enumerate() {
+            let Some(shown) = text(item, "name") else {
+                continue;
+            };
+            let Some(name) = slug(&shown) else {
+                continue;
+            };
+            let Some(old) = before
+                .iter()
+                .find(|old| text(old, "name").and_then(|n| slug(&n)).as_deref() == Some(name.as_str()))
+            else {
+                continue;
+            };
+            let (Some(was), Some(now)) = (text(old, "host"), text(item, "host")) else {
+                continue;
+            };
+            if was == now {
+                continue;
+            }
+            for secret in group.items.iter().filter(|field| field.kind == FieldKind::Secret) {
+                let kept = saved_secrets.contains(&format!("{}.{name}.{}", group.key, secret.key));
+                if kept && text(item, secret.key).is_none() {
+                    let label = secret.label.to_lowercase();
+                    return Some((
+                        format!("{}.{index}.{}", group.key, secret.key),
+                        format!(
+                            "The saved {label} for {shown} only works at its old address, {was}. Give the {label} again with the new address."
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Checks `submitted` against `spec`.
 ///
 /// `current` holds the saved non-secret values (on a change, unsent fields keep them) and
@@ -2883,6 +2941,42 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_device_moved_to_a_new_address_needs_its_saved_password_again() {
+        let shelly = spec("shelly").expect("shelly");
+        let saved: BTreeMap<String, Value> = [(
+            "devices".to_string(),
+            serde_json::json!([{ "name": "kitchen", "host": "192.168.1.21", "family": "switch" }]),
+        )]
+        .into_iter()
+        .collect();
+        let secrets: BTreeSet<String> = ["devices.kitchen.password".to_string()].into_iter().collect();
+        let moved: FieldValues = [(
+            "devices".to_string(),
+            serde_json::json!([{ "name": "Kitchen", "host": "192.168.1.22", "family": "switch" }]),
+        )]
+        .into_iter()
+        .collect();
+        let (field, message) = address_moved_from_saved_secret(&shelly, &saved, &secrets, &moved)
+            .expect("the saved password only works at the old address");
+        assert_eq!(field, "devices.0.password");
+        assert_eq!(
+            message,
+            "The saved password for Kitchen only works at its old address, 192.168.1.21. Give the password again with the new address."
+        );
+        // Given again with the new address, it goes through.
+        let again: FieldValues = [(
+            "devices".to_string(),
+            serde_json::json!([{ "name": "Kitchen", "host": "192.168.1.22", "family": "switch", "password": "new" }]),
+        )]
+        .into_iter()
+        .collect();
+        assert_eq!(address_moved_from_saved_secret(&shelly, &saved, &secrets, &again), None);
+        // The same address, or no saved password: nothing to say.
+        assert_eq!(address_moved_from_saved_secret(&shelly, &saved, &secrets, &saved.clone().into_iter().collect()), None);
+        assert_eq!(address_moved_from_saved_secret(&shelly, &saved, &BTreeSet::new(), &moved), None);
+    }
+
     use super::*;
     use serde_json::json;
 

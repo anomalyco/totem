@@ -1271,6 +1271,13 @@ impl Inner {
             let moved: Vec<String> = saved_secrets.iter().filter_map(|key| rename.moved_key(key)).collect();
             saved_secrets.extend(moved);
         }
+        // A saved password only works at the address it was saved for: a device given a new
+        // address needs it again, said plainly, rather than a change that cannot connect.
+        if let Some((field, message)) =
+            catalog::address_moved_from_saved_secret(&spec, &saved.values, &saved_secrets, &submitted)
+        {
+            return Err(err(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field", message).with_field(field));
+        }
         let cidrs = local_cidrs(&config);
         let ports = offered_serial_ports(&config);
         let validated = catalog::validate_values(
