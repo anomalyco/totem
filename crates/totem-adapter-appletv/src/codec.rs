@@ -372,6 +372,9 @@ impl PureReducer for AppleTvCodec {
                 if let Some(device) = device {
                     touched = Some(device.clone());
                     if let Some(entry) = self.entry(&mut next, &device) {
+                        // A device that has never answered has no state to tell: a failed poll
+                        // of it is not "idle" either.
+                        unheard = !entry.reachable && entry.model.is_none();
                         entry.reachable = false;
                     }
                 }
@@ -992,6 +995,21 @@ mod tests {
         );
         assert!(deltas.is_empty(), "{deltas:?}");
         assert!(state.devices[DEVICE].paired);
+    }
+
+    #[test]
+    fn a_failed_poll_of_a_device_never_heard_from_does_not_tell_it_as_idle() {
+        let codec = AppleTvCodec::new();
+        // No pairing in the settings, and the first poll found nothing at the address.
+        let (_, deltas) = codec.step(
+            &AppleTvState::default(),
+            AppleTvInput::PollFailed { device: Some(DEVICE.to_owned()) },
+        );
+        let device_deltas: Vec<_> = deltas
+            .iter()
+            .filter(|delta| device_id_of(delta.key()).is_some())
+            .collect();
+        assert!(device_deltas.is_empty(), "{device_deltas:?}");
     }
 
     #[test]
