@@ -1,4 +1,13 @@
 //! Totem [`AdapterApp`] wrapper for the Insteon 2413S Serial PLM protocol.
+//!
+//! # The last word is the device's newest
+//!
+//! The modem router hands a command's Direct ACK to the waiting handler and every other
+//! message (a paddle press, a thermostat report) to the event loop: two tasks publishing about
+//! one device. Both publish through one [`LastWord`] and carry the place the router read their
+//! message at, so what is published last is always what the modem passed on last: a handler
+//! that wakes after a newer paddle press was published does not publish its older ACK, and of
+//! two commands the older one's ACK is never published last. Nothing changes on the wire.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -7,10 +16,11 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 use totem_adapter_sdk::schemas::{
     BrightnessState, HumidityReading, SwitchState, TemperatureReading, ThermostatState,
+    TypedSchema,
 };
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, ByteTransport, HandlerResponse, RequestContext, SdkError,
-    SdkResult,
+    AdapterApp, AdapterRuntime, ByteTransport, HandlerResponse, LastWord, RequestContext,
+    SdkError, SdkResult,
 };
 use totem_adapter_sdk::totem_core::Path;
 
@@ -67,6 +77,27 @@ struct AdapterState {
     session: Mutex<Option<InsteonPlmSession>>,
     by_address: RwLock<HashMap<InsteonAddress, ManagedDevice>>,
     by_path: RwLock<HashMap<Path, InsteonAddress>>,
+    /// The ordered path every publish about a device goes through: what the event loop hears
+    /// and what a command's Direct ACK confirms are published in the order the modem passed
+    /// them on, never in the order two tasks happen to get there.
+    words: LastWord,
+}
+
+impl AdapterState {
+    /// Publishes what a device said, read at `position` by the modem router, unless something
+    /// the router read later was already published for the device.
+    fn say<T: TypedSchema>(&self, device: &ManagedDevice, position: u64, payload: &T) {
+        let Ok(value) = serde_json::to_value(payload) else {
+            return;
+        };
+        let _ = self.words.device_said_in_order(
+            device.thing.path().as_str(),
+            T::schema_name().as_str(),
+            &value,
+            position,
+            || device.thing.emit_typed(payload),
+        );
+    }
 }
 
 impl AdapterState {
@@ -336,7 +367,7 @@ impl InsteonAdapter {
             }
             DeviceCategory::Thermostat => {
                 let reply = session.query_thermostat_status(address).await?;
-                apply_thermostat_reply(&self.state, &device, reply, None);
+                apply_thermostat_reply(&self.state, &device, reply, Reported::Polled);
             }
         }
         Ok(())
@@ -416,7 +447,7 @@ async fn run_plm_loop<T: ByteTransport>(
                     }
                     DeviceCategory::Thermostat => {
                         if let Ok(reply) = poll_session.query_thermostat_status(addr).await {
-                            apply_thermostat_reply(&poll_state, &device, reply, None);
+                            apply_thermostat_reply(&poll_state, &device, reply, Reported::Polled);
                         }
                     }
                 }
@@ -439,12 +470,13 @@ async fn run_plm_loop<T: ByteTransport>(
                 let Some(msg) = maybe_msg else {
                     break;
                 };
-                match msg {
+                let position = msg.position;
+                match msg.message {
                     UnsolicitedInsteonMessage::Standard(std_msg) => {
-                        handle_unsolicited_standard(&state, std_msg);
+                        handle_unsolicited_standard(&state, std_msg, position);
                     }
                     UnsolicitedInsteonMessage::Extended(ext_msg) => {
-                        handle_unsolicited_extended(&state, ext_msg);
+                        handle_unsolicited_extended(&state, ext_msg, position);
                     }
                 }
             }
@@ -574,9 +606,11 @@ async fn handle_switch_request(
     } else {
         (CMD_LIGHT_OFF, 0x00)
     };
-    let ack = session
-        .send_direct_standard(device.address, cmd1, cmd2)
+    let command = state.words.command_started(device.thing.path().as_str());
+    let positioned = session
+        .send_direct_standard_positioned(device.address, cmd1, cmd2)
         .await?;
+    let ack = positioned.message;
 
     let confirmed_on = ack.cmd1 != CMD_LIGHT_OFF && (ack.cmd2 != 0 || desired.on);
     let confirmed_raw = if confirmed_on {
@@ -584,17 +618,24 @@ async fn handle_switch_request(
     } else {
         0x00
     };
-    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-        entry.last_level = Some(confirmed_raw);
-    }
-
     let confirmed = SwitchState { on: confirmed_on };
-    let _ = req.emit_typed_fact_caused_by(&confirmed);
-    if device.category == DeviceCategory::Dimmer {
-        let _ = req.emit_typed_fact_caused_by(&BrightnessState {
-            level: insteon_to_brightness(confirmed_raw),
-        });
-    }
+    // Published only when nothing the router read after this ACK was published already.
+    state.words.confirm_in_order(
+        device.thing.path().as_str(),
+        command,
+        positioned.position,
+        || {
+            if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                entry.last_level = Some(confirmed_raw);
+            }
+            let _ = req.emit_typed_fact_caused_by(&confirmed);
+            if device.category == DeviceCategory::Dimmer {
+                let _ = req.emit_typed_fact_caused_by(&BrightnessState {
+                    level: insteon_to_brightness(confirmed_raw),
+                });
+            }
+        },
+    );
     HandlerResponse::typed(&confirmed)
 }
 
@@ -618,26 +659,35 @@ async fn handle_brightness_request(
     } else {
         (CMD_LIGHT_ON, raw_level)
     };
-    let ack = session
-        .send_direct_standard(device.address, cmd1, cmd2)
+    let command = state.words.command_started(device.thing.path().as_str());
+    let positioned = session
+        .send_direct_standard_positioned(device.address, cmd1, cmd2)
         .await?;
+    let ack = positioned.message;
 
     let confirmed_raw = if ack.cmd1 == CMD_LIGHT_OFF {
         0x00
     } else {
         ack.cmd2
     };
-    if let Some(entry) = state.by_address.write().get_mut(&device.address) {
-        entry.last_level = Some(confirmed_raw);
-    }
-
     let confirmed = BrightnessState {
         level: insteon_to_brightness(confirmed_raw),
     };
-    let _ = req.emit_typed_fact_caused_by(&confirmed);
-    let _ = req.emit_typed_fact_caused_by(&SwitchState {
-        on: confirmed_raw > 0,
-    });
+    // Published only when nothing the router read after this ACK was published already.
+    state.words.confirm_in_order(
+        device.thing.path().as_str(),
+        command,
+        positioned.position,
+        || {
+            if let Some(entry) = state.by_address.write().get_mut(&device.address) {
+                entry.last_level = Some(confirmed_raw);
+            }
+            let _ = req.emit_typed_fact_caused_by(&confirmed);
+            let _ = req.emit_typed_fact_caused_by(&SwitchState {
+                on: confirmed_raw > 0,
+            });
+        },
+    );
     HandlerResponse::typed(&confirmed)
 }
 
@@ -657,12 +707,19 @@ async fn handle_thermostat_request(
 
     let mut effective_mode = device.thermostat_mode;
     let mut did_write = false;
+    let command = state.words.command_started(device.thing.path().as_str());
+    let mut last_position = 0;
 
     if let Some(mode_str) = desired.mode.as_deref() {
         let mode = ThermostatMode::parse(mode_str)?;
-        session
-            .send_direct_standard(device.address, CMD_THERMOSTAT_CONTROL, mode.to_control_cmd2())
-            .await?;
+        last_position = session
+            .send_direct_standard_positioned(
+                device.address,
+                CMD_THERMOSTAT_CONTROL,
+                mode.to_control_cmd2(),
+            )
+            .await?
+            .position;
         effective_mode = Some(mode);
         if let Some(entry) = state.by_address.write().get_mut(&device.address) {
             entry.thermostat_mode = Some(mode);
@@ -676,9 +733,11 @@ async fn handle_thermostat_request(
             Some(ThermostatMode::Cool) => CMD_THERMOSTAT_COOL_SETPOINT,
             _ => CMD_THERMOSTAT_HEAT_SETPOINT,
         };
-        let ack = session
-            .send_direct_standard(device.address, cmd1, raw_half_f)
+        let positioned = session
+            .send_direct_standard_positioned(device.address, cmd1, raw_half_f)
             .await?;
+        last_position = positioned.position;
+        let ack = positioned.message;
         let confirmed_c = insteon_half_f_to_celsius(if ack.cmd2 > 0 { ack.cmd2 } else { raw_half_f });
         if let Some(entry) = state.by_address.write().get_mut(&device.address) {
             entry.target_celsius = Some(confirmed_c);
@@ -688,16 +747,23 @@ async fn handle_thermostat_request(
 
     if !did_write {
         let reply = session.query_thermostat_status(device.address).await?;
-        let confirmed = apply_thermostat_reply(&state, &device, reply, Some(&req));
+        let confirmed =
+            apply_thermostat_reply(&state, &device, reply, Reported::ForRequest(&req));
         return HandlerResponse::typed(&confirmed);
     }
 
     let confirmed = current_thermostat_state(&state, device.address);
-    let _ = req.emit_typed_fact_caused_by(&confirmed);
+    // Published only when nothing the router read after the last ACK was published already.
+    state.words.confirm_in_order(
+        device.thing.path().as_str(),
+        command,
+        last_position,
+        || req.emit_typed_fact_caused_by(&confirmed),
+    );
     HandlerResponse::typed(&confirmed)
 }
 
-fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage) {
+fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, position: u64) {
     let Some(device) = state.device_by_address(msg.from) else {
         tracing::debug!(from = %msg.from, cmd1 = format!("0x{:02X}", msg.cmd1), "ignored message from unknown Insteon address");
         return;
@@ -729,20 +795,24 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage) {
                     if let Some(entry) = state.by_address.write().get_mut(&device.address) {
                         entry.last_level = Some(level_raw);
                     }
-                    let _ = device.thing.emit_typed(&SwitchState { on: true });
+                    state.say(&device, position, &SwitchState { on: true });
                     if device.category == DeviceCategory::Dimmer {
-                        let _ = device.thing.emit_typed(&BrightnessState {
-                            level: insteon_to_brightness(level_raw),
-                        });
+                        state.say(
+                            &device,
+                            position,
+                            &BrightnessState {
+                                level: insteon_to_brightness(level_raw),
+                            },
+                        );
                     }
                 }
                 CMD_LIGHT_OFF | CMD_LIGHT_FAST_OFF => {
                     if let Some(entry) = state.by_address.write().get_mut(&device.address) {
                         entry.last_level = Some(0x00);
                     }
-                    let _ = device.thing.emit_typed(&SwitchState { on: false });
+                    state.say(&device, position, &SwitchState { on: false });
                     if device.category == DeviceCategory::Dimmer {
-                        let _ = device.thing.emit_typed(&BrightnessState { level: 0.0 });
+                        state.say(&device, position, &BrightnessState { level: 0.0 });
                     }
                 }
                 _ => {}
@@ -755,16 +825,20 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage) {
                     if let Some(entry) = state.by_address.write().get_mut(&device.address) {
                         entry.current_celsius = Some(celsius);
                     }
-                    let _ = device.thing.emit_typed(&TemperatureReading {
-                        celsius,
-                        raw_value: Some(f64::from(msg.cmd2) / 2.0),
-                        unit: Some("F".to_string()),
-                    });
+                    state.say(
+                        &device,
+                        position,
+                        &TemperatureReading {
+                            celsius,
+                            raw_value: Some(f64::from(msg.cmd2) / 2.0),
+                            unit: Some("F".to_string()),
+                        },
+                    );
                 }
             }
             CMD_THERMOSTAT_HUMIDITY_CHANGE => {
                 let percent = f64::from(msg.cmd2.min(100));
-                let _ = device.thing.emit_typed(&HumidityReading { percent });
+                state.say(&device, position, &HumidityReading { percent });
             }
             CMD_THERMOSTAT_MODE_CHANGE | CMD_THERMOSTAT_CONTROL => {
                 if let Some(mode) = ThermostatMode::from_wire_byte(msg.cmd2) {
@@ -772,7 +846,7 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage) {
                         entry.thermostat_mode = Some(mode);
                     }
                     let snapshot = current_thermostat_state(state, device.address);
-                    let _ = device.thing.emit_typed(&snapshot);
+                    state.say(&device, position, &snapshot);
                 }
             }
             _ => {}
@@ -780,20 +854,36 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage) {
     }
 }
 
-fn handle_unsolicited_extended(state: &AdapterState, msg: ExtendedMessage) {
+fn handle_unsolicited_extended(state: &AdapterState, msg: ExtendedMessage, position: u64) {
     let Some(device) = state.device_by_address(msg.from) else {
         return;
     };
     if device.category == DeviceCategory::Thermostat && msg.cmd1 == CMD_THERMOSTAT_STATUS {
-        apply_thermostat_reply(state, &device, ThermostatStatusReply::Extended(msg), None);
+        apply_thermostat_reply(
+            state,
+            &device,
+            ThermostatStatusReply::Extended(msg),
+            Reported::At(position),
+        );
     }
+}
+
+/// Who a thermostat report is published for.
+#[derive(Clone, Copy)]
+enum Reported<'a> {
+    /// A report the event loop heard, read at this place by the modem router.
+    At(u64),
+    /// The answer to a status query a request asked for.
+    ForRequest(&'a RequestContext),
+    /// The answer to a status query nobody asked for (start-up or an explicit refresh).
+    Polled,
 }
 
 fn apply_thermostat_reply(
     state: &AdapterState,
     device: &ManagedDevice,
     reply: ThermostatStatusReply,
-    req: Option<&RequestContext>,
+    req: Reported<'_>,
 ) -> ThermostatState {
     match reply {
         ThermostatStatusReply::Standard(msg) => {
@@ -807,10 +897,10 @@ fn apply_thermostat_reply(
                     raw_value: Some(f64::from(msg.cmd2) / 2.0),
                     unit: Some("F".to_string()),
                 };
-                emit_fact(device, req, &reading);
+                emit_fact(state, device, req, &reading);
             }
             let snapshot = current_thermostat_state(state, device.address);
-            emit_fact(device, req, &snapshot);
+            emit_fact(state, device, req, &snapshot);
             snapshot
         }
         ThermostatStatusReply::Extended(msg) => {
@@ -844,6 +934,7 @@ fn apply_thermostat_reply(
 
             if let Some(c) = current_c {
                 emit_fact(
+                    state,
                     device,
                     req,
                     &TemperatureReading {
@@ -854,6 +945,7 @@ fn apply_thermostat_reply(
                 );
             }
             emit_fact(
+                state,
                 device,
                 req,
                 &HumidityReading {
@@ -861,21 +953,26 @@ fn apply_thermostat_reply(
                 },
             );
             let snapshot = current_thermostat_state(state, device.address);
-            emit_fact(device, req, &snapshot);
+            emit_fact(state, device, req, &snapshot);
             snapshot
         }
     }
 }
 
 fn emit_fact<T: totem_adapter_sdk::TypedSchema>(
+    state: &AdapterState,
     device: &ManagedDevice,
-    req: Option<&RequestContext>,
+    req: Reported<'_>,
     payload: &T,
 ) {
-    if let Some(req) = req {
-        let _ = req.emit_typed_fact_caused_by(payload);
-    } else {
-        let _ = device.thing.emit_typed(payload);
+    match req {
+        Reported::At(position) => state.say(device, position, payload),
+        Reported::ForRequest(req) => {
+            let _ = req.emit_typed_fact_caused_by(payload);
+        }
+        Reported::Polled => {
+            let _ = device.thing.emit_typed(payload);
+        }
     }
 }
 
