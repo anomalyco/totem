@@ -569,10 +569,7 @@ impl FlowShared {
     /// Keeps `run` as `spec`'s last run, and tells the home's activity when it is notable.
     fn record(&self, ctx: &AdapterContext, spec: &FlowSpec, run: RoutineRun) {
         if run.outcome.is_notable() {
-            let name = spec
-                .name
-                .clone()
-                .unwrap_or_else(|| spec.id.clone());
+            let name = timing::routine_display_name(spec);
             tracing::info!(flow_id = %spec.id, outcome = ?run.outcome, "{}", run.summary);
             let session = ctx
                 .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)

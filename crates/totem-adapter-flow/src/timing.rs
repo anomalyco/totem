@@ -104,6 +104,24 @@ pub struct RoutineRun {
     pub due_at: Option<DateTime<Utc>>,
 }
 
+/// The name a routine is shown by: the one it was given, else the words of its id
+/// (`flow-porch-light-at-7` reads `Porch light at 7`).
+pub fn routine_display_name(spec: &FlowSpec) -> String {
+    if let Some(name) = spec.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+        return name.to_owned();
+    }
+    let body = ["flow-", "flow_", "routine-", "routine_"]
+        .iter()
+        .find_map(|prefix| spec.id.strip_prefix(prefix))
+        .unwrap_or(&spec.id);
+    let words = body.split(['-', '_']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => spec.id.clone(),
+    }
+}
+
 /// The `routine.run@1` payload for `run` of routine `id` called `name`.
 pub fn routine_run_payload(id: &str, name: &str, run: &RoutineRun) -> Value {
     let mut payload = json!({
