@@ -2613,7 +2613,13 @@ async fn writable_new_services_round_trip_write_read_over_an_encrypted_session()
         assert_eq!(chars["characteristics"][0]["value"], json!(true));
 
         // Security System target state. A security system is Critical, so it needs a
-        // HAP Timed Write before the write is dispatched.
+        // HAP Timed Write before the write is dispatched, and Apple Home may only change it
+        // through a grant pinned to that one device (otherwise the command asks first).
+        pin_thing(
+            &bus,
+            owner.thing_id("/rooms/entry/alarm"),
+            &[PrincipalId::new("/adapters/homekit").unwrap()],
+        );
         let (alarm_aid, alarm_target_iid) = find_char_iid(
             &accessories,
             "alarm",
@@ -3332,6 +3338,103 @@ async fn setup_payload_uri_round_trips_and_matches_the_mdns_setup_hash() {
         bounded(client.pair_setup(setup_code)).await.unwrap();
         bounded(client.pair_verify()).await.unwrap();
         assert_eq!(bounded(client.get_accessories()).await.unwrap().0, 200);
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
+
+/// A garage door that was already on the hub when Apple Home was turned on is still protected:
+/// Apple Home never moves it by itself (docs/apple-home.md). Only a Thing-pinned grant (the
+/// documented Genie Aladdin Connect exception) lets the write through.
+#[tokio::test]
+async fn critical_write_to_a_device_older_than_the_bridge_is_refused() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-older-garage");
+        register_all_schemas(&bus, true);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+
+        // The garage door mounts FIRST, so the bridge's path-glob grant is newer than it.
+        let owner = Arc::new(HomeThingsAdapter::new(
+            vec![ThingSpec::new(
+                "/rooms/garage/door",
+                &["cover@1"],
+                &["cover.request@1"],
+            )],
+            false,
+        ));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start garage owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // The owner hears requests for its own door (in the hub, its own grants do this).
+        pin_thing(&bus, owner.thing_id("/rooms/garage/door"), &[owner.principal()]);
+
+        let setup_code = "975-31-864";
+        let store = Arc::new(InMemoryPairingStore::new("02:6A:00:00:00:02", setup_code).unwrap());
+        let advertiser = Arc::new(InMemoryAdvertiser::new());
+        let addr = start_bridge(&supervisor, store, advertiser).await;
+
+        let mut client = bounded(HapControllerClient::connect(
+            addr,
+            ControllerIdentity::generate(b"ios-older-garage"),
+        ))
+        .await
+        .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+
+        let (status, accessories) = bounded(client.get_accessories()).await.unwrap();
+        assert_eq!(status, 200);
+        let (aid, target_iid) =
+            find_char_iid(&accessories, "door", hap_uuid::TARGET_DOOR_STATE).unwrap();
+
+        const DOOR_PID: u64 = 0xD00E;
+        let (prepare_status, _) =
+            bounded(client.prepare_timed_write(5_000, DOOR_PID)).await.unwrap();
+        assert_eq!(prepare_status, 200);
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": aid, "iid": target_iid, "value": 0, "pid": DOOR_PID }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 207, "the write must be refused: {put_body:?}");
+        assert_eq!(
+            put_body.expect("207 body")["characteristics"][0]["status"],
+            json!(HapStatus::InsufficientPrivileges.as_i32())
+        );
+        assert_eq!(
+            owner.requests_received.load(Ordering::SeqCst),
+            0,
+            "Apple Home must not move a garage door by itself, however old the device is"
+        );
+
+        // The documented exception still works: a grant pinned to the door lets it through.
+        let homekit_principal = PrincipalId::new("/adapters/homekit").unwrap();
+        bus.grants()
+            .add_grant(Grant::new(
+                homekit_principal,
+                BusAction::Request,
+                GrantTarget::Thing(owner.thing_id("/rooms/garage/door")),
+                SchemaPattern::Exact(SchemaName::parse("cover.request@1").unwrap()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .expect("pin the door for Apple Home");
+        let (prepare_status, _) =
+            bounded(client.prepare_timed_write(5_000, DOOR_PID + 1)).await.unwrap();
+        assert_eq!(prepare_status, 200);
+        let (put_status, put_body) = bounded(client.put_characteristics(&json!({
+            "characteristics": [
+                { "aid": aid, "iid": target_iid, "value": 0, "pid": DOOR_PID + 1 }
+            ]
+        })))
+        .await
+        .unwrap();
+        assert_eq!(put_status, 204, "pinned write failed: {put_body:?}");
+        assert_eq!(owner.requests_received.load(Ordering::SeqCst), 1);
 
         supervisor.shutdown_all();
     })

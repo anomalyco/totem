@@ -15,7 +15,7 @@ use totem_adapter_sdk::totem_core::{
     RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern, SecretMode, SubscriberClass,
 };
 
-use crate::mapper::ProjectionRegistry;
+use crate::mapper::{is_critical_rule, ProjectionRegistry};
 use crate::mdns::{Advertiser, InMemoryAdvertiser};
 use crate::server::{serve_hap_listener, BridgeState, HomeKitBridgeConfig};
 use crate::store::PairingStore;
@@ -91,9 +91,62 @@ impl HomeKitBridgeAdapter {
     }
 
     /// Replaces the schema-to-HAP `ProjectionRegistry` with a custom or extended one.
+    ///
+    /// Every protected capability the new registry projects gets the same `Ask` grant the
+    /// built-in ones have (see [`HomeKitBridgeAdapter::protected_request_grants`]).
     pub fn with_projection_registry(mut self, registry: ProjectionRegistry) -> Self {
+        for grant in Self::protected_request_grants(&self.config.scope, &registry) {
+            let present = self.manifest.bus_grants.iter().any(|existing| {
+                existing.action == grant.action
+                    && existing.effect == grant.effect
+                    && existing.schema == grant.schema
+                    && existing.target == grant.target
+            });
+            if !present {
+                self.manifest.bus_grants.push(grant);
+            }
+        }
         self.registry = registry;
         self
+    }
+
+    /// `Ask` grants that keep Apple Home from moving a protected device by itself.
+    ///
+    /// The bridge's `Request` grant is a path glob. The core already turns it into an `Ask` for a
+    /// protected (`SafetyClass::Critical`) device mounted after the grant, but a device that was
+    /// already on the hub when Apple Home was turned on would match the glob's plain `Allow`. One
+    /// `Ask` per schema family of every critical projection (state and request schema, since a
+    /// device may accept either) outranks the `Any` allow on the same glob, so every lock, garage
+    /// door, alarm and valve command from Apple Home asks first, whatever the mount order. A grant
+    /// pinned to one device (the documented Genie Aladdin Connect exception) still outranks it.
+    pub fn protected_request_grants(scope: &PathGlob, registry: &ProjectionRegistry) -> Vec<Grant> {
+        let principal =
+            PrincipalId::new("/adapters/homekit").expect("static homekit principal valid");
+        let mut families = std::collections::BTreeSet::new();
+        for rule in registry.rules().iter().filter(|rule| is_critical_rule(rule)) {
+            for name in &rule.required_schemas {
+                families.insert(name.family().to_string());
+            }
+            for ch in &rule.characteristics {
+                families.insert(ch.state_schema.family().to_string());
+                if let Some(request) = &ch.request_schema {
+                    families.insert(request.family().to_string());
+                }
+            }
+        }
+        families
+            .into_iter()
+            .map(|family| {
+                Grant::new(
+                    principal.clone(),
+                    BusAction::Request,
+                    GrantTarget::PathGlob(scope.clone()),
+                    SchemaPattern::Family(family),
+                    GrantEffect::Ask,
+                    PrincipalId::root(),
+                )
+            })
+            .collect()
     }
 
     /// Overrides the adapter manifest (for example, to test narrower or restricted bus grants).
@@ -170,7 +223,13 @@ impl HomeKitBridgeAdapter {
                     GrantEffect::Allow,
                     PrincipalId::root(),
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(Self::protected_request_grants(
+                scope,
+                &ProjectionRegistry::with_builtins(),
+            ))
+            .collect(),
             sandbox: vec![
                 SandboxCapability::Egress(EgressRule::LocalOnly {
                     cidrs: vec![
