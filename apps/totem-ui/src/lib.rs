@@ -2357,6 +2357,59 @@ mod tests {
     }
 
     #[test]
+    fn a_token_the_hub_refuses_routines_to_is_offered_nothing_it_cannot_do() {
+        // A guest: the hub refuses to list routines and scenes. Routines says why, once, and
+        // offers no new routine or scene, no "loading", and no "none yet" it can't know.
+        let guest = || {
+            let mut s = State::default();
+            let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+            s.flows.clear();
+            s.scenes.clear();
+            s.section = crate::state::Section::Routines;
+            let _ = update(
+                &mut s,
+                Msg::RequestRefused {
+                    path: crate::protocol::FLOW_MANAGEMENT_PATH.to_owned(),
+                    message: "Your access does not allow that.".to_owned(),
+                },
+            );
+            s
+        };
+        for tab in [crate::state::RoutinesTab::Routines, crate::state::RoutinesTab::Scenes] {
+            let mut s = guest();
+            s.routines_tab = tab;
+            let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+            rt.frame(0.0);
+            let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+            let says = |t: &str| nodes.iter().any(|n| n["t"] == t);
+            assert!(says("This access token can't see or change routines. Ask the person who runs the hub."), "{tab:?}");
+            for absent in ["New routine", "New scene", "No routines yet", "No scenes yet", "Loading from your hub"] {
+                assert!(!says(absent), "{tab:?}: a guest is shown {absent:?}");
+            }
+        }
+        let mut s = guest();
+        let _ = update(&mut s, Msg::OpenNewRoutine);
+        assert!(!s.routine_builder.open, "the routine builder opens for a token that can't save");
+    }
+
+    #[test]
+    fn a_token_that_cannot_read_integrations_is_not_told_there_are_none() {
+        // A guest: the hub keeps its integrations to the hub's own token, so an empty list says
+        // nothing about the hub; the reason Add is unavailable is all the page says.
+        let mut s = State::default();
+        let _ = update(&mut s, Msg::SnapshotLoaded(Box::new(empty_snapshot())));
+        s.values.clear();
+        s.section = crate::state::Section::System;
+        s.manage.unavailable = Some(crate::manage::ROOT_ONLY.to_owned());
+        let mut rt = Runtime::new(s, view::view, (1280.0, 800.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+        let says = |t: &str| nodes.iter().any(|n| n["t"] == t);
+        assert!(says(crate::manage::ROOT_ONLY));
+        assert!(!says("No integrations yet") && !says("Add one to bring in lights, locks and sensors."));
+    }
+
+    #[test]
     fn a_routine_can_be_opened_from_the_accessibility_tree() {
         // The row was a button holding Run now and its switch, and a button inside a button is
         // left out, so a screen reader (and the web check) could not open a routine to edit it.

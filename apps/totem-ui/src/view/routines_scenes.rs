@@ -22,7 +22,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .key("scenes-pane")
         .w_full()
         .gap(16.0)
-        .child(scenes_header(k, dark));
+        .child(scenes_header(s, k, dark));
 
     if s.scene_inspector.is_open() {
         pane = pane.child(scene_inspector_card(s, k, dark, &s.scene_inspector));
@@ -32,7 +32,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 }
 
 /// Title, one-line explainer and the primary capture button.
-fn scenes_header(k: &Kit, dark: bool) -> El {
+fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
+    let allowed = !s.routines_not_allowed();
     col()
         .key("scenes-header")
         .w_full()
@@ -50,7 +51,7 @@ fn scenes_header(k: &Kit, dark: bool) -> El {
                         .font(ty_section_title())
                         .color(k.c.text_base),
                 )
-                .child(pill_action_button_compact(
+                .children(allowed.then(|| pill_action_button_compact(
                     k,
                     dark,
                     "scene-capture-btn".to_owned(),
@@ -70,7 +71,7 @@ fn scenes_header(k: &Kit, dark: bool) -> El {
                             tx,
                         );
                     },
-                )),
+                ))),
         )
         .child(
             text("A new scene saves how your devices are set right now. Activate brings it back in one tap.")
@@ -95,6 +96,10 @@ fn scenes_card(s: &State, k: &Kit, dark: bool) -> El {
         .clip_rounded(14.0);
 
     if s.scenes.is_empty() {
+        if s.routines_not_allowed() {
+            // The status line says why there is nothing to show.
+            return el().key("scenes-card");
+        }
         return card.child(empty_state(k));
     }
 

@@ -1331,6 +1331,12 @@ impl State {
     }
 
     /// Returns the display name of the currently selected Home profile.
+    /// `true` when the hub refused this token its routines and scenes (a guest's): nothing
+    /// about them is offered, and Routines says why once.
+    pub fn routines_not_allowed(&self) -> bool {
+        self.routines_status.as_deref() == Some(ROUTINES_NOT_ALLOWED)
+    }
+
     pub fn active_home_name(&self) -> &str {
         self.homes
             .iter()
@@ -2752,6 +2758,7 @@ pub fn update(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.dry_run.running = false;
             Vec::new()
         }
+        Msg::OpenNewRoutine if state.routines_not_allowed() => Vec::new(),
         Msg::OpenNewRoutine => {
             let target = state
                 .routine_target_options(ActionKind::Light)
