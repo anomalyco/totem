@@ -19,6 +19,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The tests count the SQLite instructions a write runs, never the time it takes.
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 totem-core = { path = "../totem-core" }
 totem-adapter-flow = { path = "../totem-adapter-flow" }
 
