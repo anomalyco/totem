@@ -10,6 +10,8 @@ description = "Runs Totem routines and scenes."
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 async-trait.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
+iana-time-zone.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
