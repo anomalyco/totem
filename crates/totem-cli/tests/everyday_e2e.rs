@@ -80,8 +80,10 @@ fn allow(bus: &EventBus, who: &PrincipalId, action: BusAction, glob: &str) {
         .unwrap();
 }
 
-/// A small home: two lamps that share a name, a ceiling lamp and a front door lock, all owned
-/// by a demo integration that answers every request and reports the new state.
+/// A small home: two lamps that share a name, a ceiling lamp, a front door lock and a heater
+/// that cannot be reached, all owned by a demo integration that answers every request and
+/// reports the new state, except the heater's: for it the integration answers that the device
+/// did not answer.
 async fn start_home() -> Home {
     let bus = EventBus::new("home");
     bus.grants().set_policy_active(true);
@@ -99,7 +101,9 @@ async fn start_home() -> Home {
     bus.schemas()
         .register(Schema::new(schema("lock@1"), json!({})).with_retained(true))
         .unwrap();
+    bus.schemas().register(Schema::new(schema("adapter.error@1"), json!({}))).unwrap();
     for (path, family) in [
+        ("/home/garage/heater", "switch@1"),
         ("/home/living-room/ceiling-lamp", "switch@1"),
         ("/home/bedroom/lamp", "switch@1"),
         ("/home/patio/lamp", "switch@1"),
@@ -130,6 +134,16 @@ async fn start_home() -> Home {
         while let Some(delivery) = requests.recv().await {
             let event = &delivery.event;
             if !matches!(event.kind, EventKind::Request { .. }) {
+                continue;
+            }
+            if event.path.as_str() == "/home/garage/heater" {
+                let _ = integration_bus.emit(Event::response_to(
+                    event,
+                    schema("adapter.error@1"),
+                    json!({"ok": false, "code": "http_transport", "message": "http transport error: error sending request"}),
+                    owner.clone(),
+                    Origin::Adapter,
+                ));
                 continue;
             }
             let _ = integration_bus.emit(Event::response_to(
@@ -248,7 +262,7 @@ async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     assert!(!shown.contains("/home/"), "no technical paths in the table: {shown}");
 
     let listed = json_of(&run(home.totem(), &["--json", "devices"]).await);
-    assert_eq!(listed["devices"].as_array().unwrap().len(), 4, "{listed}");
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 5, "{listed}");
     let in_room = json_of(&run(home.totem(), &["--json", "devices", "--room", "patio"]).await);
     assert_eq!(in_room["devices"].as_array().unwrap().len(), 1, "{in_room}");
 
@@ -265,6 +279,18 @@ async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     assert_eq!(off["device"]["room"], json!("Bedroom"));
     let toggled = run(home.totem(), &["toggle", "patio lamp"]).await;
     assert_eq!(text(&toggled.stdout), "Lamp is on\n", "{}", text(&toggled.stderr));
+
+    // A device that did not do it is never reported as done.
+    let unreachable = run(home.totem(), &["on", "heater"]).await;
+    assert_eq!(unreachable.status.code(), Some(1), "{}", text(&unreachable.stdout));
+    assert_eq!(text(&unreachable.stdout), "");
+    assert_eq!(
+        text(&unreachable.stderr),
+        "Heater didn't answer, so nothing changed. Check that it is powered and on the network, then try again.\n"
+    );
+    let as_json = run(home.totem(), &["--json", "off", "heater"]).await;
+    assert_eq!(as_json.status.code(), Some(1));
+    assert_eq!(json_of(&as_json)["error"]["code"], json!("device_unreachable"));
 
     // A device that can't do it says what it can.
     let wrong = run(home.totem(), &["set", "front door", "brightness", "40"]).await;
@@ -339,13 +365,13 @@ async fn zero_flags_find_the_hubs_address_and_token_like_totemd_does() {
     let status = json_of(&status);
     assert_eq!(status["hub"]["name"], json!("Totem"));
     assert_eq!(status["hub"]["address"], json!(home.url));
-    assert_eq!(status["devices"], json!(4));
+    assert_eq!(status["devices"], json!(5));
     assert_eq!(status["approvals"], json!(0));
 
     let human = run(home.bare(), &["status"]).await;
     let said = text(&human.stdout);
     assert!(said.contains("Hub           Totem"), "{said}");
-    assert!(said.contains("4 devices in 4 rooms"), "{said}");
+    assert!(said.contains("5 devices in 5 rooms"), "{said}");
 }
 
 #[tokio::test]

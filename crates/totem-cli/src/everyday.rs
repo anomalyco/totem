@@ -12,6 +12,7 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use totem_client::{ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
+use totem_protocol::answer::Refusal;
 use totem_protocol::{
     Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
     PendingApproval, PrincipalId, RejectionReason, RequestResponse, SchemaName, StreamControl,
@@ -423,6 +424,9 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
 fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Value, Problem> {
     let reply = sent.reply.as_ref().map_err(|e| hub.problem(e))?;
     let name = &device.name;
+    if let Some(refusal) = Refusal::of(&reply.outcome.payload) {
+        return Err(Problem::failed(refusal.code(), refusal.message(name)));
+    }
     match &reply.outcome.kind {
         EventKind::Response { .. } => Ok(reply.outcome.payload.clone()),
         EventKind::Rejection { reason, .. } => Err(match reason {
@@ -834,6 +838,15 @@ async fn run_routine<W: Write>(
     let chosen = pick_named(flows, query, "routine")?;
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     let name = display_name(chosen);
+    if let Some(gone) = missing_target(hub, chosen).await? {
+        return Err(Problem::failed(
+            "device_gone",
+            format!(
+                "{name} didn't run: a device it changes is no longer in the hub ({gone}). Change \
+                 the routine in the app, or add the device back."
+            ),
+        ));
+    }
     let result = manage(
         hub,
         ROUTINE_RUN,
@@ -841,6 +854,12 @@ async fn run_routine<W: Write>(
         "Routines",
     )
     .await?;
+    if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(Problem::failed(
+            "routine_failed",
+            format!("{name} didn't run: the hub could not start it. Try again in a moment."),
+        ));
+    }
     let ran = result.get("ran").and_then(Value::as_bool).unwrap_or(false);
     let not_run = result.get("not_run").cloned().unwrap_or(Value::Null);
     if hub.json {
@@ -945,6 +964,29 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     }
     let outcome = SceneOutcome { requested, confirmed, rejected, unresolved: count("unresolved"), no_answer, not_sent };
     print(out, &activated_line(&name, scene_devices(chosen), outcome))
+}
+
+/// The first device a routine changes that the hub no longer has, by its path, or `None`
+/// when every one is there.
+async fn missing_target(hub: &Hub, routine: &Value) -> Result<Option<String>, Problem> {
+    let targets: Vec<&str> = routine
+        .get("emit_actions")
+        .and_then(Value::as_array)
+        .map(|actions| {
+            actions
+                .iter()
+                .filter_map(|action| action.get("target_path").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?.paths;
+    Ok(targets
+        .into_iter()
+        .find(|target| !paths.iter().any(|known| known.primary_path.as_str() == *target))
+        .map(str::to_owned))
 }
 
 /// The devices a scene sets: its entries counted by device. A device can be kept under more
