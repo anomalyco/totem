@@ -175,6 +175,110 @@ fn parse_query(query: &str) -> Vec<(String, String)> {
 struct FakeController {
     port: u16,
     state: Arc<Mutex<ControllerState>>,
+    hold: Arc<Hold>,
+}
+/// Which reply the fake device holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the next status read (a poll).
+    PollReply,
+    /// The reply to the next command.
+    CommandReply,
+}
+
+/// Where the fake device is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the device works out its reply when the held request arrives (so it describes the
+/// device at that moment), keeps it, and writes it when the test calls [`Hold::release`].
+/// Ordering is decided by the device and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the device hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the device for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the device once a held reply has been written.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake device never reached {stage:?}"))
+            .expect("the fake device is running");
+    }
+
+    /// Waits, bounded, until the device receives a request sent after the held reply was
+    /// written. The integration reads and handles one reply before it sends its next poll
+    /// request, so by then the held reply has been handled.
+    async fn handled(&self) {
+        let mut rx = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            rx.wait_for(|(seen, at_release)| seen > at_release),
+        )
+        .await
+        .expect("the integration sends another request after the held reply")
+        .expect("the fake device is running");
+    }
 }
 
 impl FakeController {
@@ -196,17 +300,22 @@ impl FakeController {
         let state = Arc::new(Mutex::new(ControllerState::new()));
         let password_hash = password.map(|raw| md5_hex(raw.as_bytes()));
 
+        let hold = Arc::new(Hold::new());
         let task_state = Arc::clone(&state);
         let task_hash = password_hash.clone();
+        let task_hold = Arc::clone(&hold);
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let state = Arc::clone(&task_state);
                 let hash = task_hash.clone();
-                tokio::spawn(async move { serve(&mut stream, state, hash, lenient_reads).await });
+                let hold = Arc::clone(&task_hold);
+                tokio::spawn(
+                    async move { serve(&mut stream, state, hash, lenient_reads, &hold).await },
+                );
             }
         });
 
-        Self { port, state }
+        Self { port, state, hold }
     }
 
     fn targets(&self) -> Vec<String> {
@@ -260,6 +369,7 @@ async fn serve(
     state: Arc<Mutex<ControllerState>>,
     hash: Option<String>,
     lenient_reads: bool,
+    hold: &Hold,
 ) {
     let Some(head) = read_request_head(stream).await else {
         return;
@@ -302,7 +412,16 @@ async fn serve(
             other => guard.apply(other, query),
         }
     };
+    let kind = match path {
+        "/js" => Some(HoldTarget::PollReply),
+        "/cm" => Some(HoldTarget::CommandReply),
+        _ => None,
+    };
+    let held = hold.gate(kind).await;
     write_json(stream, &body).await;
+    if held {
+        hold.written();
+    }
 }
 
 fn schema_name(raw: &str) -> SchemaName {
@@ -860,4 +979,109 @@ async fn a_zone_thing_reports_the_controller_state_it_was_asked_for() {
     }
     assert!(fact.payload["remaining_duration"].is_number());
     assert!(fact.payload["system_remaining_duration"].is_number());
+}
+
+/// Boots against a controller polled every `poll_interval` and waits for zone 1's named state.
+async fn boot_polled(poll_interval: Duration) -> (TestHarness, FakeController) {
+    let device = FakeController::spawn(Some(PASSWORD)).await;
+    let config = sim_config(device.port)
+        .with_poll_interval(poll_interval)
+        .with_credential(ControllerCredential {
+            password: PASSWORD.to_string(),
+        });
+    let harness = TestHarness::new();
+    let app = build_irrigation_adapter(config).expect("build the adapter");
+    let _handle = harness.mount_app(app).await.expect("mount the adapter");
+    pin_critical_surfaces(&harness);
+    loop {
+        let fact = harness
+            .next_fact_matching(zone_path(1), schema_name(VALVE_SCHEMA_TAG), FACT_TIMEOUT)
+            .await
+            .expect("a zone fact");
+        if fact.payload["zone_name"].is_string() {
+            assert_eq!(fact.payload["in_use"], json!(false));
+            break;
+        }
+    }
+    (harness, device)
+}
+
+/// Every `in_use` zone 1 was published with that is still queued, oldest first.
+async fn queued_in_use(harness: &TestHarness) -> Vec<Value> {
+    let mut published = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(zone_path(1), schema_name(VALVE_SCHEMA_TAG), Duration::ZERO)
+        .await
+    {
+        published.push(fact.payload["in_use"].clone());
+    }
+    published
+}
+
+/// A poll's station read goes out before a manual run, and its reply (zone 1 idle) reaches the
+/// integration only after the run was confirmed. That reply describes the zone before the run;
+/// publishing it would show a watering zone as idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let (harness, device) = boot_polled(Duration::from_secs(2)).await;
+
+    device.hold.arm(HoldTarget::PollReply);
+    device.hold.reached(HoldStage::Holding).await;
+    let response = harness
+        .request(
+            zone_path(1),
+            schema_name(VALVE_SCHEMA_TAG),
+            json!({ "active": true, "set_duration_secs": 300 }),
+        )
+        .await
+        .expect("a correlated response");
+    assert_eq!(response.payload["in_use"], json!(true));
+    device.hold.release();
+    device.hold.reached(HoldStage::Released).await;
+    device.hold.handled().await;
+
+    let published = queued_in_use(&harness).await;
+    assert!(!published.is_empty(), "the confirmation was published");
+    assert!(
+        published.iter().all(|in_use| *in_use == json!(true)),
+        "after the confirmed run zone 1 was published as {published:?}"
+    );
+    assert!(device.zone_open(1));
+}
+
+/// Two commands race: the controller answers the newer one (stop) first and the older one (run)
+/// last. The zone is closed; publishing the older answer last would show it watering.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let (harness, device) = boot_polled(Duration::from_secs(300)).await;
+
+    device.hold.arm(HoldTarget::CommandReply);
+    let older = harness.request(
+        zone_path(1),
+        schema_name(VALVE_SCHEMA_TAG),
+        json!({ "active": true, "set_duration_secs": 300 }),
+    );
+    let newer_then_release = async {
+        device.hold.reached(HoldStage::Holding).await;
+        let newer = harness
+            .request(
+                zone_path(1),
+                schema_name(VALVE_SCHEMA_TAG),
+                json!({ "active": false }),
+            )
+            .await
+            .expect("the newer command is answered");
+        device.hold.release();
+        newer
+    };
+    let (older, newer) = tokio::join!(older, newer_then_release);
+    assert_eq!(newer.payload["in_use"], json!(false));
+    older.expect("the older command is answered");
+
+    let published = queued_in_use(&harness).await;
+    assert!(
+        published.iter().all(|in_use| *in_use == json!(false)),
+        "zone 1 is closed, yet it was published as {published:?}"
+    );
+    assert!(!device.zone_open(1));
 }
