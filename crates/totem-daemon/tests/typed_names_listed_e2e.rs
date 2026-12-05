@@ -122,6 +122,8 @@ fn sample(field: &FieldSpec, n: u8, name: &str) -> Option<Value> {
         FieldKind::Select => field.options.first().map(|(value, _)| json!(value)),
         FieldKind::Secret if field.required => Some(json!(match field.key {
             "local_key" => format!("{n:0>16}"),
+            // A printer's access code is 8 letters and numbers.
+            "access_code" => format!("code{n:0>4}"),
             _ => format!("secret-{n}"),
         })),
         FieldKind::Text if field.required => Some(json!(match field.key {
@@ -260,14 +262,6 @@ async fn listed(spec: Spec, group: &'static FieldSpec) -> (Vec<(String, String, 
     (shown, unlisted)
 }
 
-/// List integrations that still mount a device only from what its first answer says (a TP-Link
-/// device's model and outlets, a Tuya device's data points, a recorder's cameras, a meter's
-/// readings), so a device entered for one of them is not listed until it answers. Each is a
-/// known gap to close, and leaves this list when it is: the test fails for any integration not
-/// named here. How the hub reaches a device (its connection status) does not count as listing it.
-const NOT_LISTED_UNTIL_IT_ANSWERS: &[&str] =
-    &["bambu"];
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_list_integration_lists_its_devices_by_the_names_given() {
     let walks: Vec<_> = named_lists()
@@ -279,7 +273,8 @@ async fn every_list_integration_lists_its_devices_by_the_names_given() {
     let mut unlisted = Vec::new();
     for (id, walk) in walks {
         let (shown, missing) = walk.await.unwrap_or_else(|err| panic!("{id}: {err}"));
-        if !missing.is_empty() && !NOT_LISTED_UNTIL_IT_ANSWERS.contains(&id) {
+        // How the hub reaches a device (its connection status) does not count as listing it.
+        if !missing.is_empty() {
             unlisted.push(format!("{id}: {missing:?}"));
         }
         if !shown.is_empty() {

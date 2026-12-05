@@ -1829,6 +1829,11 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
         }
         return Ok(Zeroizing::new(code));
     }
+    // Checked now, with the rule the Bambu Lab integration reads it by, so a code no printer has
+    // is never saved (it would only fail when the printer is reached).
+    if field.key == "access_code" && totem_adapter_bambu::AccessCode::new(text).is_err() {
+        return Err(FieldError::invalid(field.key, BAMBU_ACCESS_CODE_MESSAGE));
+    }
     // Checked now, with the rule the Tuya integration reads it by, so a key it cannot use is
     // never saved.
     if field.key == "local_key" && totem_adapter_tuya::session::parse_local_key(text).is_none() {
@@ -1836,6 +1841,10 @@ fn check_secret(field: &FieldSpec, value: &Value) -> Result<Zeroizing<String>, F
     }
     Ok(Zeroizing::new(text.to_string()))
 }
+
+/// Shown for a Bambu Lab access code no printer has.
+pub const BAMBU_ACCESS_CODE_MESSAGE: &str = "Enter the access code as the printer shows it under \
+     Network: 8 letters and numbers.";
 
 /// Shown for a setup code no accessory has.
 pub const SAMPLE_SETUP_CODE_MESSAGE: &str = "That is a sample code from the documentation, not one an \
@@ -3847,6 +3856,19 @@ mod tests {
         assert_eq!(half.unwrap_err().field, "devices.0.username");
         // A charger with no password needs neither.
         assert!(check("ev", sample("ev")).unwrap().secrets.is_empty());
+    }
+
+    #[test]
+    fn a_bambu_access_code_the_printer_cannot_have_is_refused_when_it_is_added() {
+        let printer = |code: &str| {
+            json!({"devices": [{"name": "X1", "host": "192.168.1.96", "serial": "01S00A000000001", "access_code": code}]})
+        };
+        assert!(check("bambu", printer("1a2B3c4D")).is_ok());
+        for code in ["secret-1", "1234567", "123456789", "1234 678"] {
+            let err = check("bambu", printer(code)).unwrap_err();
+            assert_eq!(err.field, "devices.0.access_code", "{code}");
+            assert_eq!(err.message, BAMBU_ACCESS_CODE_MESSAGE, "{code}");
+        }
     }
 
     #[test]
