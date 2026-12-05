@@ -70,6 +70,7 @@ fn sources_with(history: totem_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             all.push(sdk::doorbell_ring_schema(history));
             all.push(totem_adapter_sdk::interpreter::manifest::adapter_ack_schema());
             all.push(totem_adapter_sdk::interpreter::manifest::adapter_error_schema());
+            all.push(totem_adapter_sdk::names::name_schema());
             all
         }),
         source(

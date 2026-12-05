@@ -34,6 +34,7 @@ pub mod secret_uses;
 pub mod start_check;
 pub mod serial_ports;
 pub mod supervise;
+pub mod typed_names;
 pub mod vault_cli;
 pub mod web_app;
 

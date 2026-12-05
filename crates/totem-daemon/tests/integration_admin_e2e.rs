@@ -654,7 +654,8 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
         listed,
         vec![
             ("Kitchen".to_string(), "shelly".to_string()),
-            ("Porch Light".to_string(), "shelly".to_string()),
+            // Listed by the name it was given, as typed.
+            ("Porch light".to_string(), "shelly".to_string()),
         ]
     );
 

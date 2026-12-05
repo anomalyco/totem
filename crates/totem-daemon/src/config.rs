@@ -45,7 +45,7 @@
 //! Every section that carries a secret implements a redacting [`fmt::Debug`]
 //! so a log line can never reveal a token.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -845,6 +845,12 @@ pub struct DaemonConfig {
     pub bambu: Option<BambuSection>,
     /// Optional local HVAC and thermal-comfort Adapter section.
     pub hvac: Option<HvacSection>,
+    /// The names each integration's listed devices were given, exactly as typed, by integration
+    /// id and then by the id each device is kept by. They come from the settings saved by the
+    /// app or the totem command (`[device_names]`), never from totem.toml, and each listed
+    /// device publishes its own (see [`crate::typed_names`]).
+    #[serde(skip)]
+    pub typed_names: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl DaemonConfig {

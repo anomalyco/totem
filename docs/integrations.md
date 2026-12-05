@@ -17,7 +17,9 @@ configuration file; the steps are in
 `totem integrations change <id> --set devices.2.name="Front Porch"`, changes only what you
 change:
 
-- A device's name is kept exactly as you type it, in any language. Renaming a device keeps it
+- A device's name is kept exactly as you type it, in any language, and the device list, the
+  app and Apple Home show it that way, with a channel's number or a part's name after it
+  ("Café Strip 2", "Café Strip Battery"). Renaming a device keeps it
   the same device: its room, routines, scenes, history and saved password stay with it. A device
   you take off the list and a different one you add is a new device.
 - A password or key saved for a device follows it through any change of its other settings: a

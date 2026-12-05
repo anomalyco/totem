@@ -488,6 +488,9 @@ tokio::task_local! {
     /// Collects every principal started while one integration attempt runs, so the
     /// supervisor can watch (and on failure stop) exactly that integration's Adapters.
     static STARTED_PRINCIPALS: Arc<StdMutex<Vec<PrincipalId>>>;
+    /// The names the devices of the integration being started were given, as typed: each of
+    /// its Adapters publishes them for the Things it mounts ([`crate::typed_names`]).
+    static TYPED_NAMES: Arc<totem_adapter_sdk::names::TypedNames>;
 }
 
 /// Everything an integration start needs, shared by its retry task.
@@ -1631,8 +1634,14 @@ impl DaemonRuntime {
                         collected: Arc::clone(&collected),
                         known: Arc::clone(&started_principals),
                     };
+                    let names = Arc::new(totem_adapter_sdk::names::TypedNames::new(
+                        context.config().typed_names.get(id).cloned().unwrap_or_default(),
+                    ));
                     let result = STARTED_PRINCIPALS
-                        .scope(Arc::clone(&collected), start_integration(id, &context))
+                        .scope(
+                            Arc::clone(&collected),
+                            TYPED_NAMES.scope(names, start_integration(id, &context)),
+                        )
                         .await;
                     let principals = collected
                         .lock()
@@ -2010,6 +2019,11 @@ fn start_guarded_root_adapter(
     // adapter task so there is not even a microsecond window where a dynamically
     // started non-setup adapter could subscribe without the Deny in place.
     deny_setup_step_receive(grants, &principal)?;
+    // A device listed with a name publishes the name as typed.
+    let adapter = match TYPED_NAMES.try_with(Arc::clone) {
+        Ok(names) if !names.is_empty() => crate::typed_names::publishing(adapter, names),
+        _ => adapter,
+    };
     // A panic in its task stops it as failed, so it is never left marked running.
     supervisor.start_root_adapter(crate::supervise::catch_panics(Arc::clone(&adapter)))?;
     // Inside an integration start attempt, remember the principal so its supervisor

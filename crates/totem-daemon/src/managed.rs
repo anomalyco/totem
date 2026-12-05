@@ -59,6 +59,10 @@ macro_rules! single_sections {
 
         /// Replaces `id`'s section in `to` with the one in `from`.
         fn copy_section(to: &mut DaemonConfig, from: DaemonConfig, id: &str) {
+            match from.typed_names.get(id) {
+                Some(names) => to.typed_names.insert(id.to_string(), names.clone()),
+                None => to.typed_names.remove(id),
+            };
             match id {
                 $($id => to.$field = from.$field,)*
                 "homekit_controller" => {
@@ -71,6 +75,7 @@ macro_rules! single_sections {
 
         /// Removes `id`'s section from `config`.
         pub fn clear_section(config: &mut DaemonConfig, id: &str) {
+            config.typed_names.remove(id);
             match id {
                 $($id => config.$field = None,)*
                 "homekit_controller" => {
@@ -180,7 +185,7 @@ pub fn parse_managed<F>(id: &str, raw: &str, lookup: F) -> Result<DaemonConfig, 
 where
     F: Fn(&str) -> Option<String>,
 {
-    let (raw, _) = split_names(raw)?;
+    let (raw, names) = split_names(raw)?;
     let raw = raw.as_str();
     let table: toml::Table = toml::from_str(raw)?;
     let expected = section_key(id);
@@ -194,7 +199,16 @@ where
             "the file has no [{expected}] section"
         )));
     }
-    DaemonConfig::parse_unvalidated(raw, lookup)
+    let mut config = DaemonConfig::parse_unvalidated(raw, lookup)?;
+    // `<list>.<id>` -> the name as typed, by the device's id.
+    let typed: BTreeMap<String, String> = names
+        .into_iter()
+        .filter_map(|(key, name)| key.split_once('.').map(|(_, item)| (item.to_string(), name)))
+        .collect();
+    if !typed.is_empty() {
+        config.typed_names.insert(id.to_string(), typed);
+    }
+    Ok(config)
 }
 
 /// `config` with `id`'s section replaced by the one in `fragment`, validated as a whole.

@@ -968,6 +968,29 @@ fn display_name(
     }
 }
 
+/// Channels of one device that are listed by the same name (a listed device publishes the name
+/// it was given on each of its channels) add their number, counted from 1, as channels named
+/// for their device do: `Café Strip 1`, `Café Strip 2`. A channel with a name of its own keeps it.
+fn number_channels_sharing_a_name(devices: &mut [Device], channels: &BTreeMap<String, Vec<u32>>) {
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for device in devices.iter() {
+        if let Some((base, _, _)) = channel_of(device.path.as_str()) {
+            *seen.entry((base.to_owned(), device.name.clone())).or_default() += 1;
+        }
+    }
+    for device in devices.iter_mut() {
+        let Some((base, _, index)) = channel_of(device.path.as_str()) else {
+            continue;
+        };
+        if seen.get(&(base.to_owned(), device.name.clone())).copied().unwrap_or_default() < 2 {
+            continue;
+        }
+        let from_zero = channels.get(base).is_some_and(|siblings| siblings.contains(&0));
+        let number = if from_zero { index.saturating_add(1) } else { index };
+        device.name = format!("{} {number}", device.name);
+    }
+}
+
 /// Derives one device. `retained` holds the latest retained payload per schema family.
 pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Value>>) -> Device {
     derive_listed_device(record, retained, &BTreeMap::new(), &[], &HomeLayout::EMPTY)
@@ -1079,6 +1102,7 @@ pub fn derive_devices(
             )
         })
         .collect();
+    number_channels_sharing_a_name(&mut devices, &channels);
     // Rooms and names are compared the way a person reads them, whatever their capitals
     // ("guest WiFi" before "Sun"); the exact text and the path only break ties.
     let folded = |text: Option<&str>| text.map(str::to_lowercase);
@@ -1740,6 +1764,19 @@ mod tests {
         // A name the device reports still wins.
         assert_eq!(name_of(&named).0, "Stair light");
         assert_eq!(name_of(&named_b).0, "Hall 2");
+        // A listed device publishes the name it was given on each channel: the channels add
+        // their numbers, so each reads differently.
+        let typed_a = record("/shelly/cafe-strip/switch/0", &["switch@1"], &["switch@1"], Some("/adapters/shelly-cafe-strip"));
+        let typed_b = record("/shelly/cafe-strip/switch/1", &["switch@1"], &["switch@1"], Some("/adapters/shelly-cafe-strip"));
+        let mut retained: RetainedState = BTreeMap::new();
+        for rec in [&typed_a, &typed_b] {
+            retained.entry(rec.thing_id).or_default().insert("name".to_owned(), json!({ "name": "Café Strip" }));
+        }
+        let typed = derive_devices(&[typed_a.clone(), typed_b.clone()], &retained, &known, &HomeLayout::EMPTY);
+        let names: Vec<&str> = typed.iter().map(|device| device.name.as_str()).collect();
+        assert_eq!(names, ["Café Strip 1", "Café Strip 2"]);
+        let single = derive_devices(std::slice::from_ref(&typed_a), &retained, &known, &HomeLayout::EMPTY);
+        assert_eq!(single[0].name, "Café Strip");
         // Paths that do not end in a channel number keep their own name.
         let lamp = record("/home/den/lamp", &["switch@1"], &["switch@1"], None);
         assert_eq!(derive_device(&lamp, None).name, "Lamp");

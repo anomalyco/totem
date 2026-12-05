@@ -161,9 +161,26 @@ pub struct AdapterContext {
     supervisor: Weak<Supervisor>,
     /// The launch this context belongs to; a stopped launch may no longer mount.
     generation: u64,
+    /// Told of every Thing mounted through this context (see [`AdapterContext::with_mount_hook`]).
+    mount_hook: Option<MountHook>,
 }
 
+/// Called with the context, the Thing and its path right after a Thing is mounted.
+pub type MountHook = Arc<dyn Fn(&AdapterContext, ThingId, &Path) + Send + Sync>;
+
 impl AdapterContext {
+    /// This context, telling `hook` of every Thing mounted through it or any of its clones.
+    ///
+    /// For the host, which wraps an adapter to add to what it does when it mounts a Thing (for
+    /// example publishing the name a person gave the Thing) without the adapter's own code
+    /// knowing. The hook runs as this adapter, with nothing more than its access.
+    pub fn with_mount_hook(&self, hook: MountHook) -> Self {
+        Self {
+            mount_hook: Some(hook),
+            ..self.clone()
+        }
+    }
+
     pub fn bus_id(&self) -> &BusId {
         self.bus.bus_id()
     }
@@ -209,12 +226,17 @@ impl AdapterContext {
         let supervisor = self.supervisor.upgrade();
         let entries = supervisor.as_ref().map(|sup| sup.entries.read());
         self.ensure_current(entries.as_deref())?;
-        self.bus.paths().register_owned(
-            path,
+        let thing = self.bus.paths().register_owned(
+            path.clone(),
             schemas_emitted,
             schemas_accepted,
             self.manifest.principal.clone(),
-        )
+        )?;
+        drop(entries);
+        if let Some(hook) = &self.mount_hook {
+            hook(self, thing, &path);
+        }
+        Ok(thing)
     }
 
     /// Refuses once this launch of the adapter was stopped or replaced: a stopping adapter
@@ -982,6 +1004,7 @@ impl Supervisor {
             bus: Arc::clone(&self.bus),
             supervisor: Arc::downgrade(self),
             generation: launch_gen,
+            mount_hook: None,
         };
         let sup_weak = Arc::downgrade(self);
         let task_principal = principal.clone();

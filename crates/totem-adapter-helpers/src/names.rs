@@ -4,54 +4,16 @@
 //! name made back up from a path can only guess the capitals (`Guest Mode`). So every input
 //! helper publishes its configured name as a retained `name@1` Fact, `{ "name": "Guest mode" }`,
 //! once at start; the hub's device list shows that name instead of one made from the path.
+//!
+//! The definition is the hub's one shared definition of `name@1` ([`totem_adapter_sdk::names`]).
 
-use serde_json::{json, Value};
-use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
-use totem_adapter_sdk::{SdkResult, ThingHandle};
-
-/// Schema of the name Fact.
-pub const NAME_SCHEMA: &str = "name@1";
-
-/// The `name@1` schema name.
-pub fn name() -> SchemaName {
-    SchemaName::parse(NAME_SCHEMA).expect("static name@1 schema is valid")
-}
-
-/// The `name@1` descriptor: one retained, standard Fact carrying the name as given.
-pub fn name_schema() -> Schema {
-    Schema::new(
-        name(),
-        json!({
-            "type": "object",
-            "required": ["name"],
-            "additionalProperties": false,
-            "properties": {
-                "name": { "type": "string", "minLength": 1, "maxLength": crate::config::MAX_NAME_LEN }
-            }
-        }),
-    )
-    .with_retained(true)
-    .with_safety(SafetyClass::Standard)
-    .with_description("The name a person gave a device, shown exactly as it was typed")
-}
-
-/// The `name@1` payload for `name`.
-pub fn name_payload(name: &str) -> Value {
-    json!({ "name": name })
-}
-
-/// Publishes `name` for `thing`.
-///
-/// # Errors
-///
-/// Returns the error the bus reported.
-pub fn publish(thing: &ThingHandle, name: &str) -> SdkResult<()> {
-    thing.emit(self::name(), name_payload(name)).map(|_id| ())
-}
+pub use totem_adapter_sdk::names::{name, name_payload, name_schema, publish, NAME_SCHEMA};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use totem_adapter_sdk::totem_core::SafetyClass;
 
     #[test]
     fn the_name_is_carried_exactly_as_given() {

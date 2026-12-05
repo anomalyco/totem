@@ -52,6 +52,8 @@ pub mod health;
 pub mod http;
 #[deny(missing_docs)]
 pub mod last_word;
+#[deny(missing_docs)]
+pub mod names;
 pub mod panic;
 #[cfg(feature = "interpreter")]
 #[deny(missing_docs)]
