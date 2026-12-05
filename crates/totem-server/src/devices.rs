@@ -37,6 +37,13 @@ use totem_routines::rooms::{self, HomeLayout, Placement};
 /// Summary used whenever nothing is known about a device's state.
 pub const NO_DATA: &str = "No data";
 
+/// Summary of a device its integration cannot reach.
+pub const NOT_ANSWERING: &str = "Not answering";
+
+/// The parts of integrations that cannot reach their device, by the principal that owns the
+/// device (`/adapters/wled-cafe-strip`), and since when, in Unix milliseconds.
+pub type NotAnswering = BTreeMap<String, i64>;
+
 /// Retained state the caller may read, keyed by Thing then schema family
 /// (`switch`, `brightness`, ...; the `@major` suffix is dropped).
 pub type RetainedState = BTreeMap<ThingId, BTreeMap<String, Value>>;
@@ -1206,7 +1213,7 @@ fn follow_renamed_parents(devices: &mut [Device]) {
 
 /// Derives one device. `retained` holds the latest retained payload per schema family.
 pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Value>>) -> Device {
-    derive_listed_device(record, retained, &BTreeMap::new(), &[], &HomeLayout::EMPTY)
+    derive_listed_device(record, retained, None, &BTreeMap::new(), &[], &HomeLayout::EMPTY)
 }
 
 /// Derives one device of a listing: `channels` holds every device's channel numbers and
@@ -1214,6 +1221,7 @@ pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Va
 fn derive_listed_device(
     record: &ThingRecord,
     retained: Option<&BTreeMap<String, Value>>,
+    not_answering_since: Option<i64>,
     channels: &BTreeMap<String, Vec<u32>>,
     integrations: &[String],
     layout: &HomeLayout,
@@ -1245,8 +1253,15 @@ fn derive_listed_device(
     project_readings(&facts, &mut projection, lead);
 
     let offline = reports_offline(&facts);
-    let available = !facts.is_empty() && !offline;
-    let summary = if offline {
+    let available = !facts.is_empty() && !offline && not_answering_since.is_none();
+    // What it said before it stopped answering is not its state now, and nothing it offers can
+    // be done until it answers.
+    if not_answering_since.is_some() {
+        projection.state = Map::new();
+    }
+    let summary = if not_answering_since.is_some() {
+        NOT_ANSWERING.to_owned()
+    } else if offline {
         "Offline".to_owned()
     } else if projection.parts.is_empty() {
         NO_DATA.to_owned()
@@ -1282,6 +1297,7 @@ fn derive_listed_device(
         kind,
         available,
         summary,
+        not_answering_since_ms: not_answering_since,
         state: projection.state,
         capabilities,
     }
@@ -1300,6 +1316,7 @@ fn wire_source(source: rooms::RoomSource) -> RoomSource {
 pub fn derive_devices(
     records: &[ThingRecord],
     retained: &RetainedState,
+    not_answering: &NotAnswering,
     integrations: &[String],
     layout: &HomeLayout,
 ) -> Vec<Device> {
@@ -1308,9 +1325,11 @@ pub fn derive_devices(
         .iter()
         .filter(|record| is_device(record))
         .map(|record| {
+            let owner = record.owner.as_ref().map(|owner| owner.as_str().to_owned());
             derive_listed_device(
                 record,
                 retained.get(&record.thing_id),
+                owner.and_then(|owner| not_answering.get(&owner).copied()),
                 &channels,
                 integrations,
                 layout,
@@ -1709,6 +1728,40 @@ mod tests {
     }
 
     #[test]
+    fn a_device_its_integration_cannot_reach_reads_as_not_answering_since_then() {
+        let owner = Some("/adapters/wled-cafe-strip");
+        let strip = record("/wled/cafe-strip/strip", &["switch@1", "name@1"], &["switch@1"], owner);
+        let health = record("/wled/cafe-strip/connection", &["adapter.health@1"], &[], owner);
+        let other = record("/wled/desk/strip", &["switch@1"], &["switch@1"], Some("/adapters/wled-desk"));
+        let mut retained = RetainedState::new();
+        retained.insert(
+            strip.thing_id,
+            facts(&[("switch", json!({"on": true})), ("name", json!({"name": "Café Strip"}))]),
+        );
+        retained.insert(other.thing_id, facts(&[("switch", json!({"on": true}))]));
+        let since = 1_796_300_000_000;
+        let mut not_answering = NotAnswering::new();
+        not_answering.insert("/adapters/wled-cafe-strip".to_string(), since);
+
+        let devices = derive_devices(
+            &[strip, health, other],
+            &retained,
+            &not_answering,
+            &[],
+            &HomeLayout::EMPTY,
+        );
+        assert_eq!(devices.len(), 2, "how the hub reaches a device is not a device: {devices:?}");
+        let cafe = devices.iter().find(|d| d.name == "Café Strip").expect("listed by its name");
+        assert!(!cafe.available, "its controls are not offered");
+        assert_eq!(cafe.summary, NOT_ANSWERING);
+        assert_eq!(cafe.not_answering_since_ms, Some(since));
+        assert!(cafe.state.is_empty(), "what it said before it stopped answering is not its state now");
+        let desk = devices.iter().find(|d| d.path.as_str() == "/wled/desk/strip").expect("listed");
+        assert!(desk.available);
+        assert_eq!(desk.not_answering_since_ms, None);
+    }
+
+    #[test]
     fn every_other_kind_has_a_summary() {
         let fan = record("/home/bedroom/fan", &["fan@1"], &[], None);
         assert_eq!(
@@ -1935,7 +1988,7 @@ mod tests {
         retained.insert(battery.thing_id, facts(&[("name", json!({"name": "Robot vacuum Battery"}))]));
         let mut layout = HomeLayout::default();
         layout.device_names.insert("/vacuum/downstairs/robot".into(), "Downstairs robot".into());
-        let devices = derive_devices(&[robot, battery], &retained, &[], &layout);
+        let devices = derive_devices(&[robot, battery], &retained, &NotAnswering::new(), &[], &layout);
         let mut names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["Downstairs robot", "Downstairs robot Battery"]);
@@ -1949,7 +2002,7 @@ mod tests {
         let internal = record("/system/bus", &["grant.ask@1"], &[], None);
         let mut retained = RetainedState::new();
         retained.insert(a.thing_id, facts(&[("switch", json!({"on": true}))]));
-        let devices = derive_devices(&[a, b, c, internal], &retained, &[], &HomeLayout::EMPTY);
+        let devices = derive_devices(&[a, b, c, internal], &retained, &NotAnswering::new(), &[], &HomeLayout::EMPTY);
         let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
         // Devices in no room come last.
         assert_eq!(names, ["Lamp", "Pendants", "Kettle"]);
@@ -1970,7 +2023,7 @@ mod tests {
         let porch = record("/helpers/porch-light", &["switch@1"], &[], Some("/adapters/helpers"));
         let mut retained = RetainedState::new();
         retained.insert(guest.thing_id, facts(&[("name", json!({"name": "guest WiFi"}))]));
-        let devices = derive_devices(&[sun, guest, porch], &retained, &[], &HomeLayout::EMPTY);
+        let devices = derive_devices(&[sun, guest, porch], &retained, &NotAnswering::new(), &[], &HomeLayout::EMPTY);
         let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["guest WiFi", "Porch Light", "Sun"]);
     }
@@ -2004,7 +2057,7 @@ mod tests {
         layout.device_rooms.insert("/shelly/kitchen-plug".into(), Some("kitchen".into()));
         layout.device_rooms.insert("/ha/den/light.lamp".into(), None);
         layout.device_names.insert("/helpers/guest-mode".into(), "Guest mode".into());
-        let devices = derive_devices(&[plug, helper, lamp], &RetainedState::new(), &[], &layout);
+        let devices = derive_devices(&[plug, helper, lamp], &RetainedState::new(), &NotAnswering::new(), &[], &layout);
         let by_path = |path: &str| devices.iter().find(|d| d.path.as_str() == path).unwrap();
 
         let plug = by_path("/shelly/kitchen-plug");
@@ -2062,6 +2115,7 @@ mod tests {
         let devices = derive_devices(
             &[one.clone(), two_a.clone(), two_b.clone(), ev.clone(), ev2.clone(), named.clone(), named_b.clone()],
             &retained,
+            &NotAnswering::new(),
             &known,
             &HomeLayout::EMPTY,
         );
@@ -2089,10 +2143,10 @@ mod tests {
         for rec in [&typed_a, &typed_b] {
             retained.entry(rec.thing_id).or_default().insert("name".to_owned(), json!({ "name": "Café Strip" }));
         }
-        let typed = derive_devices(&[typed_a.clone(), typed_b.clone()], &retained, &known, &HomeLayout::EMPTY);
+        let typed = derive_devices(&[typed_a.clone(), typed_b.clone()], &retained, &NotAnswering::new(), &known, &HomeLayout::EMPTY);
         let names: Vec<&str> = typed.iter().map(|device| device.name.as_str()).collect();
         assert_eq!(names, ["Café Strip 1", "Café Strip 2"]);
-        let single = derive_devices(std::slice::from_ref(&typed_a), &retained, &known, &HomeLayout::EMPTY);
+        let single = derive_devices(std::slice::from_ref(&typed_a), &retained, &NotAnswering::new(), &known, &HomeLayout::EMPTY);
         assert_eq!(single[0].name, "Café Strip");
         // Paths that do not end in a channel number keep their own name.
         let lamp = record("/home/den/lamp", &["switch@1"], &["switch@1"], None);

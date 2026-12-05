@@ -72,9 +72,13 @@ totem devices
 ```text
 Room     Device      State
 Office   Lamp        On
+Office   Desk strip  Not answering since 14:32
 No room  Guest Mode  Off
 No room  Sun         No data
 ```
+
+A device its integration cannot reach reads "Not answering", with the time (by the home's
+clock) it stopped answering; the day comes first when that was before today.
 
 Name a device the way the app does: by its name, or as `Room/Name`, in any case. A shorter name
 works when only one device matches it. A device in no room is named by its name alone. When

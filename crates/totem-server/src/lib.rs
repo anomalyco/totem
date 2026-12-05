@@ -1177,11 +1177,25 @@ fn session_devices(
         .subscribe(retained_filter("/**", SchemaPattern::Any), snapshot_delivery())
         .map_err(ApiError::from_core)?;
     let mut retained: devices::RetainedState = BTreeMap::new();
+    // The parts of integrations that say they cannot reach their device, and since when.
+    let mut not_answering = devices::NotAnswering::new();
     for event in drain_retained(sub) {
-        retained.entry(event.thing_id).or_default().insert(
-            devices::schema_family(event.schema.as_str()).to_owned(),
-            event.payload,
-        );
+        let family = devices::schema_family(event.schema.as_str());
+        if family == "adapter.health"
+            && event.payload.get("status").and_then(serde_json::Value::as_str) == Some("disconnected")
+        {
+            let owner = records
+                .iter()
+                .find(|record| record.thing_id == event.thing_id)
+                .and_then(|record| record.owner.as_ref());
+            if let Some(owner) = owner {
+                not_answering.insert(owner.as_str().to_owned(), event.timestamp.timestamp_millis());
+            }
+        }
+        retained
+            .entry(event.thing_id)
+            .or_default()
+            .insert(family.to_owned(), event.payload);
     }
     // The integrations the hub runs, so a device lists its integration's id rather than the
     // name of one instance. A caller who may not read them sees the owner's own name.
@@ -1197,7 +1211,7 @@ fn session_devices(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(devices::derive_devices(&records, &retained, &integration_ids, layout))
+    Ok(devices::derive_devices(&records, &retained, &not_answering, &integration_ids, layout))
 }
 
 async fn handle_list_devices(

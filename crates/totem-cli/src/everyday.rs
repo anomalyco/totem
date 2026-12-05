@@ -321,13 +321,19 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
     if devices.is_empty() {
         return print(out, &no_devices_message(room_name.as_deref()));
     }
+    // Since when a device has not answered is told by the home's clock.
+    let home = match devices.iter().any(|d| d.not_answering_since_ms.is_some()) {
+        true => crate::home_time::fetch(&hub.client).await,
+        false => None,
+    };
+    let now = Utc::now();
     let rows: Vec<Vec<String>> = devices
         .iter()
         .map(|d| {
-            let state = if d.available || d.summary != "No data" {
-                d.summary.clone()
-            } else {
-                "No data".to_owned()
+            let state = match d.not_answering_since_ms.and_then(DateTime::from_timestamp_millis) {
+                Some(since) => format!("Not answering since {}", since_words(since, now, home.as_ref())),
+                None if d.available || d.summary != "No data" => d.summary.clone(),
+                None => "No data".to_owned(),
             };
             vec![crate::rooms::room_label(d), d.name.clone(), state]
         })
@@ -1512,6 +1518,21 @@ pub async fn approvals<W: Write>(hub: &Hub, command: Option<&ApprovalsCommand>, 
 // Live activity
 // ---------------------------------------------------------------------------------------
 
+/// When something started, by the home's wall clock: the time of day when it was today
+/// (`14:32`), else the day too (`4 Dec 14:32`).
+fn since_words(at: DateTime<Utc>, now: DateTime<Utc>, home: Option<&crate::home_time::HomeTime>) -> String {
+    let local = |when: DateTime<Utc>| match home {
+        Some(home) => home.local(when),
+        None => when.with_timezone(&Local).naive_local(),
+    };
+    let (at, now) = (local(at), local(now));
+    if at.date() == now.date() {
+        at.format("%H:%M").to_string()
+    } else {
+        at.format("%-d %b %H:%M").to_string()
+    }
+}
+
 /// `at` as the home's wall clock reads it (this computer's when the hub does not say).
 fn clock(at: DateTime<Utc>, home: Option<&crate::home_time::HomeTime>) -> String {
     match home {
@@ -1930,6 +1951,17 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn since_when_a_device_stopped_answering_is_read_on_the_home_clock() {
+        use chrono::TimeZone;
+        let home = crate::home_time::HomeTime { name: None, offset_minutes: 60, offsets: Vec::new() };
+        let now = Utc.with_ymd_and_hms(2026, 12, 5, 15, 0, 0).unwrap();
+        let today = Utc.with_ymd_and_hms(2026, 12, 5, 13, 32, 0).unwrap();
+        let yesterday = Utc.with_ymd_and_hms(2026, 12, 4, 13, 32, 0).unwrap();
+        assert_eq!(since_words(today, now, Some(&home)), "14:32");
+        assert_eq!(since_words(yesterday, now, Some(&home)), "4 Dec 14:32");
+    }
     use super::*;
 
     fn device_named(path: &str, name: &str) -> Device {

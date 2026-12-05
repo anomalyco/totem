@@ -211,8 +211,12 @@ pub struct Device {
     pub kind: DeviceKind,
     /// `false` when the hub holds no state for the device, or the device reports itself offline.
     pub available: bool,
-    /// One-line state in words, for example `On, 55%`, or `No data`.
+    /// One-line state in words, for example `On, 55%`, `No data`, or `Not answering` when its
+    /// integration cannot reach it.
     pub summary: String,
+    /// When its integration stopped reaching it, in Unix milliseconds; absent while it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_answering_since_ms: Option<i64>,
     /// Normalised state values (keys depend on `kind`). Empty when nothing is known.
     #[schema(value_type = Object)]
     pub state: serde_json::Map<String, serde_json::Value>,

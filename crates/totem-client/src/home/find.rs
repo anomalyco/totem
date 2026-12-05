@@ -253,6 +253,7 @@ pub(crate) mod tests {
             kind,
             available: true,
             summary: "Off".to_owned(),
+            not_answering_since_ms: None,
             state: Map::new(),
             capabilities: Vec::new(),
         }
