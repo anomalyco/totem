@@ -200,13 +200,16 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
         } => Problem::not_found(code, sentence(message, "The hub doesn't know that.")),
         ClientError::Api {
             status, code, message,
-        } if *status >= 500 => Problem::failed(
-            code,
-            format!(
-                "{} Check the hub's log for details.",
-                sentence(message, "The hub ran into a problem.")
-            ),
-        ),
+        } if *status >= 500 => {
+            let said = sentence(message, "The hub ran into a problem.");
+            // The hub may already have said where to look; say it once.
+            let said = if said.contains("log") {
+                said
+            } else {
+                format!("{said} Check the hub's log for details.")
+            };
+            Problem::failed(code, said)
+        }
         // The hub names what it does not know (`unknown_path`, `unknown_device`) whatever
         // the status it answers with: that is "not found" here, like every everyday command.
         ClientError::Api { code, message, .. } if code.starts_with("unknown_") => {
@@ -310,6 +313,15 @@ mod tests {
             code: code.into(),
             message: message.into(),
         }
+    }
+
+    #[test]
+    fn the_hubs_own_advice_is_not_repeated() {
+        let url = "http://127.0.0.1:8787";
+        let said = from_client(&api(500, "internal", "The hub could not keep that change. Its log says why."), url, None);
+        assert_eq!(said.message.matches("log").count(), 1, "{}", said.message);
+        let bare = from_client(&api(500, "internal", "Something broke."), url, None);
+        assert!(bare.message.contains("Check the hub's log"), "{}", bare.message);
     }
 
     #[test]

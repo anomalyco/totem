@@ -111,11 +111,24 @@ fn unknown_device() -> AdminError {
 
 fn saving_failed(detail: &str) -> AdminError {
     tracing::error!(error = %detail, "could not keep the change to rooms");
-    AdminError::new(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "internal",
-        "The hub could not keep that change. Try again; if it keeps happening, check the hub's log.",
-    )
+    AdminError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", not_kept_message(detail))
+}
+
+/// Why a change to the rooms could not be kept, in plain words, with what to do, once.
+fn not_kept_message(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("read-only file system") || lower.contains("operation not permitted") {
+        "The hub could not keep that change: it may not write to its data folder. Nothing was \
+         changed. Let the hub's user write to its data folder, then make the change again."
+            .to_string()
+    } else if lower.contains("no space left") || lower.contains("disk full") || lower.contains("quota") {
+        "The hub could not keep that change: the disk its data folder is on is full. Nothing was \
+         changed. Free some space, then make the change again."
+            .to_string()
+    } else {
+        "The hub could not keep that change, so nothing was changed. The hub's log says why."
+            .to_string()
+    }
 }
 
 fn layout_error(err: LayoutError, what: &str) -> AdminError {
@@ -388,4 +401,24 @@ async fn handle_rename_device(
         return saving_failed(&err).into_response();
     }
     device_answer(&session, &layout, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_that_could_not_be_kept_says_why_and_says_it_once() {
+        let denied = not_kept_message("/data/history/.rev-01a2: Permission denied (os error 13)");
+        assert!(denied.contains("may not write to its data folder"), "{denied}");
+        assert!(denied.contains("Nothing was changed"), "{denied}");
+        assert!(!denied.contains("os error"), "{denied}");
+        let full = not_kept_message("/data/rooms.json: No space left on device (os error 28)");
+        assert!(full.contains("full"), "{full}");
+        let other = not_kept_message("the disk went away");
+        for message in [&denied, &full, &other] {
+            assert_eq!(message.matches("log").count(), usize::from(message == &other), "{message}");
+            assert!(!message.contains("Try again;"), "{message}");
+        }
+    }
 }
