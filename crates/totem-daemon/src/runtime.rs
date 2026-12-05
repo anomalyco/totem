@@ -4043,6 +4043,12 @@ async fn start_lifx_adapter(
                 .iter()
                 .map(|target| target.trim().to_string()),
         )
+        .with_entered_lights(
+            section
+                .lights
+                .iter()
+                .map(|light| (light.id.trim().to_string(), light.target.trim().to_string())),
+        )
         .with_transition_ms(section.transition_ms)
         .with_intervals(
             Duration::from_secs(section.discovery_interval_secs.max(1)),

@@ -6484,6 +6484,9 @@ pub struct LifxSection {
     pub broadcast_addr: String,
     /// Extra unicast `host:port` destinations probed in addition to the broadcast.
     pub static_targets: Vec<String>,
+    /// Lights the person entered, each listed from the start under `<owned_prefix>/<id>`,
+    /// before it answers, and asked directly at its address.
+    pub lights: Vec<LifxLight>,
     /// Transition duration requested for colour and power changes, in milliseconds.
     pub transition_ms: u32,
     /// Interval between discovery broadcasts in seconds.
@@ -6500,6 +6503,16 @@ pub struct LifxSection {
     pub allowed_cidrs: Vec<String>,
 }
 
+/// One LIFX light the person entered.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct LifxLight {
+    /// The id the light is kept by: the last segment of its path.
+    pub id: String,
+    /// Its `address:port`, a local address literal.
+    pub target: String,
+}
+
 impl Default for LifxSection {
     fn default() -> Self {
         Self {
@@ -6509,6 +6522,7 @@ impl Default for LifxSection {
             bind_addr: totem_adapter_lifx::DEFAULT_BIND_ADDR.to_string(),
             broadcast_addr: totem_adapter_lifx::DEFAULT_BROADCAST_ADDR.to_string(),
             static_targets: Vec::new(),
+            lights: Vec::new(),
             transition_ms: totem_adapter_lifx::DEFAULT_TRANSITION_MS,
             discovery_interval_secs: 30,
             poll_interval_secs: 15,

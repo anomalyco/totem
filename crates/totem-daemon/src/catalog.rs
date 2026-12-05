@@ -643,11 +643,14 @@ const GOVEE_ITEMS: &[FieldSpec] = &[host(
 )
 .ip_only()];
 
-const LIFX_ITEMS: &[FieldSpec] = &[host(
-    "Address",
-    "A bulb's address, for example 192.168.1.40. Only needed when a bulb is not found on its own.",
-)
-.ip_only()];
+const LIFX_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host(
+        "Address",
+        "A bulb's address, for example 192.168.1.40. Only needed when a bulb is not found on its own.",
+    )
+    .ip_only(),
+];
 
 const TUYA_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
@@ -2152,6 +2155,23 @@ pub fn build_section(
                     .collect();
                 table.insert("static_targets".into(), strings(targets));
             }
+            // A LIFX light entered with a name is listed under it from the start.
+            if id == "lifx" {
+                let entered: Vec<toml::Value> = lights
+                    .iter()
+                    .filter_map(|light| {
+                        let name = light.get("name")?.as_str()?;
+                        let host = light.get("host")?.as_str()?;
+                        let mut entry = toml::Table::new();
+                        entry.insert("id".into(), toml::Value::String(name.to_string()));
+                        entry.insert("target".into(), toml::Value::String(format!("{}:{port}", url_host(host))));
+                        Some(toml::Value::Table(entry))
+                    })
+                    .collect();
+                if !entered.is_empty() {
+                    table.insert("lights".into(), toml::Value::Array(entered));
+                }
+            }
         }
         "ble" => {}
         "insteon" => {
@@ -2677,8 +2697,14 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
         }
         "lifx" => {
             let section = config.lifx.as_ref()?;
+            for light in &section.lights {
+                items.push(serde_json::json!({"name": light.id, "host": split_target(&light.target).0}));
+            }
+            // Saved before lights were named: an address alone.
             for target in &section.static_targets {
-                items.push(serde_json::json!({"host": split_target(target).0}));
+                if !section.lights.iter().any(|light| &light.target == target) {
+                    items.push(serde_json::json!({"host": split_target(target).0}));
+                }
             }
             put(values, "lights", Value::Array(std::mem::take(&mut items)));
             section.enabled
@@ -3106,7 +3132,7 @@ mod tests {
             "weather" | "sun" => json!({"latitude": 52.37, "longitude": 4.9}),
             "zwave" => json!({"host": "192.168.1.30"}),
             "zigbee" => json!({"host": "192.168.1.31", "username": "totem", "password": "pw"}),
-            "lifx" => json!({"lights": [{"host": "192.168.1.40"}]}),
+            "lifx" => json!({"lights": [{"name": "Desk lamp", "host": "192.168.1.40"}]}),
             "govee" => json!({}),
             "ble" => json!({}),
             "insteon" => json!({"serial_port": "/dev/ttyUSB0"}),

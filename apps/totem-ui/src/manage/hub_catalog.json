@@ -978,6 +978,14 @@
      "default": null,
      "fields": [
       {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
        "key": "host",
        "label": "Address",
        "kind": "host",

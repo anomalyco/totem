@@ -102,6 +102,9 @@ pub struct LifxAdapterConfig {
     pub broadcast_addr: String,
     /// Extra unicast destinations probed in addition to the broadcast.
     pub static_targets: Vec<String>,
+    /// Lights the person entered, as the id each is kept by and its `address:port`: each is
+    /// listed from the start under `<owned_prefix>/<id>`, before it answers, and probed directly.
+    pub entered_lights: Vec<(String, String)>,
     /// Client identifier stamped into every frame.
     pub source_id: u32,
     /// Transition duration requested for colour and power changes, in milliseconds.
@@ -128,6 +131,7 @@ impl Default for LifxAdapterConfig {
             bind_addr: DEFAULT_BIND_ADDR.to_string(),
             broadcast_addr: DEFAULT_BROADCAST_ADDR.to_string(),
             static_targets: Vec::new(),
+            entered_lights: Vec::new(),
             source_id: DEFAULT_SOURCE_ID,
             transition_ms: DEFAULT_TRANSITION_MS,
             discovery_interval: DEFAULT_DISCOVERY_INTERVAL,
@@ -180,6 +184,16 @@ impl LifxAdapterConfig {
         S: Into<String>,
     {
         self.static_targets = targets.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Lights the person entered, as `(id, "address:port")`; see
+    /// [`LifxAdapterConfig::entered_lights`].
+    pub fn with_entered_lights<I>(mut self, lights: I) -> Self
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        self.entered_lights = lights.into_iter().collect();
         self
     }
 
@@ -504,6 +518,13 @@ impl LifxAdapter {
         for raw in &config.static_targets {
             static_targets.push(parse_static_target(raw)?);
         }
+        // A light entered by its address is asked directly, as well as found on its own.
+        for (_, raw) in &config.entered_lights {
+            let endpoint = parse_static_target(raw)?;
+            if !static_targets.contains(&endpoint) {
+                static_targets.push(endpoint);
+            }
+        }
 
         let prefix = config.owned_prefix.trim_end_matches('/').to_string();
         let request_glob = format!("{prefix}/**");
@@ -706,6 +727,11 @@ async fn apply_effects(
     for effect in effects {
         match effect {
             LifxEffect::MountThing { path, schemas } => {
+                // A light entered by its address was listed before it answered.
+                if rt.thing(&path).is_some() {
+                    shell.mark_discovered();
+                    continue;
+                }
                 let names: Vec<SchemaName> = schemas.into_iter().map(schema_name).collect();
                 match rt.mount_thing(&path, names.clone(), names) {
                     Ok(_) => shell.mark_discovered(),
@@ -989,6 +1015,13 @@ async fn run_io_loop(rt: AdapterRuntime, shell: Arc<LifxShell>) -> SdkResult<()>
 
 /// Startup: bind, start the receive loop, probe once, then wait a bounded time for a device.
 async fn run_init(rt: AdapterRuntime, shell: Arc<LifxShell>) -> SdkResult<()> {
+    // The lights the person entered exist from the start, under the names they gave them,
+    // whether or not they answer.
+    for (id, raw) in &shell.config.entered_lights {
+        let endpoint = parse_static_target(raw)?;
+        let effects = shell.reducer.write().enter(id, &endpoint);
+        apply_effects(&shell, &rt, ApplyMode::Loop, effects).await?;
+    }
     shell.socket().await?;
 
     let loop_rt = rt.clone();

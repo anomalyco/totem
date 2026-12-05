@@ -743,3 +743,54 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
     assert_eq!(device.snapshot().power, 65_535);
     harness.shutdown();
 }
+
+/// Whether a device is listed at `path` on the harness's hub.
+fn listed(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_core::Path::new(path).expect("a path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entered_light_is_listed_before_it_answers_and_refuses_a_command_as_not_answering() {
+    // Nothing answers at this address.
+    let silent = {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        socket.local_addr().expect("addr")
+    };
+    let config = LifxAdapterConfig::new()
+        .with_bind_addr("127.0.0.1:0")
+        .with_broadcast_addr(silent.to_string())
+        .with_entered_lights([("porch".to_string(), silent.to_string())])
+        .with_discovery_wait(Duration::from_secs(3))
+        .with_request_budget(Duration::from_millis(100), 0)
+        .with_intervals(Duration::from_secs(30), Duration::from_secs(30));
+    let adapter = LifxAdapter::build(config).expect("adapter builds");
+    let harness = TestHarness::new();
+    harness.mount_app(adapter.app()).await.expect("adapter becomes ready");
+
+    assert!(listed(&harness, "/lifx/porch"), "the light entered is listed before it answers");
+    let response = harness
+        .request("/lifx/porch", switch(), json!({ "on": true }))
+        .await
+        .expect("a correlated error response");
+    assert_eq!(response.payload["ok"], json!(false), "{}", response.payload);
+    assert_eq!(response.payload["code"], json!("device_unreachable"), "{}", response.payload);
+    harness.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entered_light_that_answers_keeps_the_place_it_was_listed_at() {
+    let device = FakeDevice::start_with(FakeDeviceConfig::default()).await;
+    let config = config(&device).with_entered_lights([("desk-lamp".to_string(), device.addr.to_string())]);
+    let adapter = LifxAdapter::build(config).expect("adapter builds");
+    let harness = TestHarness::new();
+    harness.mount_app(adapter.app()).await.expect("adapter becomes ready");
+
+    let switch_fact = harness
+        .next_fact_matching("/lifx/**", switch(), Duration::from_secs(3))
+        .await
+        .expect("a switch fact once it answers");
+    assert_eq!(switch_fact.path.as_str(), "/lifx/desk-lamp");
+    assert!(!listed(&harness, DEVICE_PATH), "the light is listed once, where it was entered");
+    harness.shutdown();
+}

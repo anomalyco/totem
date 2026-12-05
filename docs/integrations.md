@@ -362,13 +362,14 @@ allowed_cidrs = ["192.168.1.91/32"]
 `[lifx]`. Finds and controls LIFX bulbs on your home network, with no cloud account.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **LIFX**. It asks
-for nothing; bulbs are found on their own. You can list bulbs to ask directly by address. The
-configuration file below is the alternative.
+for nothing; bulbs are found on their own. You can list bulbs to ask directly, each with a name
+and its address. The configuration file below is the alternative.
 
 **You need:** nothing. The bulbs must be on the same network as the hub.
 
 **Devices that appear:** every LIFX bulb, with on and off, brightness, color and color
-temperature.
+temperature. A bulb you list is there from the moment it is added, under the name you gave it,
+before it answers, so it can be put in a room and used in a routine while it is switched off.
 
 ```toml
 [lifx]
@@ -378,6 +379,7 @@ enabled = true
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `static_targets` | none | Bulb addresses to ask directly, like `"192.168.1.40:56700"`, if they are not found on their own. |
+| `lights` | none | Bulbs listed from the start, each `{ id = "desk-lamp", target = "192.168.1.40:56700" }`: shown at `/lifx/<id>` before it answers, and asked directly. |
 | `transition_ms` | built in | How long a change of color or brightness takes. |
 | `discovery_interval_secs` | `30` | How often to look for new bulbs. |
 | `poll_interval_secs` | `15` | How often to read each bulb. |

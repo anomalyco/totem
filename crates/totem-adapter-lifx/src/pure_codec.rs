@@ -693,6 +693,9 @@ pub struct LifxState {
     device_paths: BTreeMap<String, MacAddress>,
     zone_paths: BTreeMap<String, (MacAddress, u8)>,
     allocated_paths: BTreeSet<String>,
+    /// Lights the person entered, by the address they gave: the path each is listed at from
+    /// the start, which the light that answers from that address takes.
+    entered: BTreeMap<String, String>,
 }
 
 impl LifxState {
@@ -712,7 +715,13 @@ impl LifxState {
             device_paths: BTreeMap::new(),
             zone_paths: BTreeMap::new(),
             allocated_paths: BTreeSet::new(),
+            entered: BTreeMap::new(),
         }
+    }
+
+    /// Whether `path` is a light the person entered that has not answered yet.
+    fn entered_unanswered(&self, path: &str) -> bool {
+        self.entered.values().any(|entered| entered == path) && !self.device_paths.contains_key(path)
     }
 
     /// Returns the owned prefix every path is built under.
@@ -795,6 +804,28 @@ impl LifxReducer {
     /// Returns the current projection.
     pub fn state(&self) -> &LifxState {
         &self.state
+    }
+
+    /// Lists a light the person entered at `endpoint`, as `id` under the prefix, before it
+    /// answers: it can be named, put in a room and used in a routine while it is off. The light
+    /// that answers from that address takes this path; until then a command to it is refused
+    /// as not answering. Returns the mount, or nothing when `id` is not a usable path segment or
+    /// is taken.
+    pub fn enter(&mut self, id: &str, endpoint: &LifxEndpoint) -> Vec<LifxEffect> {
+        let segment = slugify_segment(id);
+        if segment.is_empty() || segment != id {
+            return Vec::new();
+        }
+        let path = format!("{}/{segment}", self.state.prefix);
+        if self.state.allocated_paths.contains(&path) || self.state.allocated_paths.len() >= MAX_TOTAL_PATHS {
+            return Vec::new();
+        }
+        self.state.allocated_paths.insert(path.clone());
+        self.state.entered.insert(endpoint.host.clone(), path.clone());
+        vec![LifxEffect::MountThing {
+            path,
+            schemas: device_schemas(),
+        }]
     }
 
     /// Applies one input and returns the effects it produced.
@@ -888,6 +919,18 @@ fn build_datagram(
         expect,
         command,
     })
+}
+
+/// The refusal for a command to `path` that no light answers at: a light the person entered
+/// that has not answered yet is not answering; anything else is not there.
+fn missing(state: &LifxState, path: &str) -> Vec<LifxEffect> {
+    if state.entered_unanswered(path) {
+        return vec![LifxEffect::Rejected {
+            code: CODE_UNREACHABLE.to_string(),
+            message: format!("the LIFX light at '{path}' has not answered yet"),
+        }];
+    }
+    not_found(path)
 }
 
 fn not_found(path: &str) -> Vec<LifxEffect> {
@@ -1049,6 +1092,21 @@ fn ensure_device_path(state: &mut LifxState, mac: MacAddress, label: Option<&str
     }
     if state.allocated_paths.len() >= MAX_TOTAL_PATHS {
         return None;
+    }
+    // A light the person entered by its address takes the path it was listed at from the start.
+    let entered = state
+        .devices
+        .get(&mac)
+        .and_then(|device| device.endpoint.as_ref())
+        .and_then(|endpoint| state.entered.get(&endpoint.host))
+        .filter(|path| !state.device_paths.contains_key(*path))
+        .cloned();
+    if let Some(path) = entered {
+        state.device_paths.insert(path.clone(), mac);
+        if let Some(device) = state.devices.get_mut(&mac) {
+            device.path = Some(path.clone());
+        }
+        return Some(path);
     }
     let base = match label {
         Some(text) => slugify_segment(text),
@@ -1338,7 +1396,7 @@ fn command_reply(
     observed: ObservedState,
 ) -> Vec<LifxEffect> {
     let Some(target) = state.target_for_path(path) else {
-        return not_found(path);
+        return missing(state, path);
     };
 
     let mut effects = Vec::new();
@@ -1418,7 +1476,7 @@ fn apply_intent(base: Hsbk, intent: &CommandIntent) -> Hsbk {
 
 fn switch_request(state: &mut LifxState, path: &str, on: bool) -> Vec<LifxEffect> {
     let Some(target) = state.target_for_path(path) else {
-        return not_found(path);
+        return missing(state, path);
     };
     if target.zone_index().is_some() {
         return vec![LifxEffect::Rejected {
@@ -1458,7 +1516,7 @@ fn switch_request(state: &mut LifxState, path: &str, on: bool) -> Vec<LifxEffect
 
 fn plan_color_command(state: &mut LifxState, path: &str, intent: CommandIntent) -> Vec<LifxEffect> {
     let Some(target) = state.target_for_path(path) else {
-        return not_found(path);
+        return missing(state, path);
     };
     let mac = target.mac();
     let Some(device) = state.devices.get(&mac) else {
