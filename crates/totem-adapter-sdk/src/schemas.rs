@@ -73,6 +73,16 @@ pub fn adapter_error() -> SchemaName {
     SchemaName::parse("adapter.error@1").expect("static schema valid")
 }
 
+/// Canonical schema name for `energy.kwh@1` (a cumulative energy counter).
+pub fn energy_kwh() -> SchemaName {
+    SchemaName::parse("energy.kwh@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `power.watts@1` (instantaneous active power).
+pub fn power_watts() -> SchemaName {
+    SchemaName::parse("power.watts@1").expect("static schema valid")
+}
+
 /// Descriptor for `switch@1` (retained, `SafetyClass::Standard`).
 pub fn switch_schema() -> Schema {
     Schema::new(
@@ -283,6 +293,51 @@ pub fn adapter_error_schema() -> Schema {
     .with_description("Non-retained correlated error response from an Adapter Request handler")
 }
 
+/// Descriptor for `energy.kwh@1` (retained, `SafetyClass::Standard`).
+///
+/// A cumulative energy counter in kilowatt-hours, as a metering plug or meter reports it. A
+/// device can reset its counter (Shelly's `ResetCounters`, a replaced meter), so a consumer
+/// reads a drop as a reset, never as negative energy. Every integration that reports or reads
+/// this reading registers this one descriptor.
+pub fn energy_kwh_schema() -> Schema {
+    Schema::new(
+        energy_kwh(),
+        json!({
+            "type": "object",
+            "required": ["kwh"],
+            "properties": {
+                "kwh": { "type": "number", "minimum": 0.0 },
+                "timestamp": { "type": "string", "format": "date-time" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Cumulative energy counter in kilowatt-hours; a drop means the counter was reset")
+}
+
+/// Descriptor for `power.watts@1` (retained, `SafetyClass::Standard`).
+///
+/// Instantaneous active power in watts. It has no lower bound: a meter on a solar or battery
+/// circuit reads negative while power flows back. Every integration that reports or reads
+/// this reading registers this one descriptor.
+pub fn power_watts_schema() -> Schema {
+    Schema::new(
+        power_watts(),
+        json!({
+            "type": "object",
+            "required": ["watts"],
+            "properties": {
+                "watts": { "type": "number" },
+                "timestamp": { "type": "string", "format": "date-time" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Instantaneous active power in watts")
+}
+
 /// Returns all standard reusable SDK schema descriptors.
 pub fn common_schemas() -> Vec<Schema> {
     vec![
@@ -297,6 +352,8 @@ pub fn common_schemas() -> Vec<Schema> {
         sun_schema(),
         clock_tick_schema(),
         adapter_error_schema(),
+        energy_kwh_schema(),
+        power_watts_schema(),
     ]
 }
 
