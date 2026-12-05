@@ -1077,6 +1077,17 @@ mod tests {
         Arc::new(MockMediaTransport::seeded())
     }
 
+    #[test]
+    fn the_pure_media_player_document_is_the_shared_definition() {
+        let shared = totem_adapter_sdk::schemas::media_player_schema();
+        assert_eq!(crate::schema::media_player_json_schema(), shared.json_schema);
+        assert_eq!(
+            crate::schema::MAX_TEXT_CHARS,
+            totem_adapter_sdk::schemas::MEDIA_TEXT_MAX_CHARS
+        );
+        assert_eq!(media_player_schema().expect("descriptor"), shared);
+    }
+
     /// A transport whose snapshots can be held open, failed on demand and counted.
     ///
     /// It is the fixture for the two properties that cannot be observed through the mock:
