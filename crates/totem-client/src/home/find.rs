@@ -146,8 +146,10 @@ fn suggestions<'a, T>(items: &'a [T], query: &str, names: impl Fn(&T) -> Vec<Str
 
 /// Finds the device `query` names.
 ///
-/// In order: the exact id or technical path; the exact room and name; the exact name; then
-/// every device whose name (or room and name) starts with the query's words. A query with no
+/// In order: the exact id or technical path; the exact room and name or the exact name (all of
+/// them: a device in no room called "Lamp" and a kitchen lamp called "Lamp" are both offered
+/// for "lamp"); the device's own name; then every device whose name (or room and name) starts
+/// with the query's words. A query with no
 /// letters (empty, spaces, separators) names no device.
 pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> {
     let trimmed = query.trim();
@@ -163,13 +165,14 @@ pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> 
     }
     let full = |d: &Device| normalize(&room_and_name(d));
 
-    let exact_full: Vec<&Device> = devices.iter().filter(|d| full(d) == q).collect();
-    if !exact_full.is_empty() {
-        return one_or_many(exact_full);
-    }
-    let exact_name: Vec<&Device> = devices.iter().filter(|d| normalize(&d.name) == q).collect();
-    if !exact_name.is_empty() {
-        return one_or_many(exact_name);
+    // A device in no room is labelled by its name alone, so its whole label matching is no
+    // better than another device's name matching: both are exact, and both are offered.
+    let exact: Vec<&Device> = devices
+        .iter()
+        .filter(|d| full(d) == q || normalize(&d.name) == q)
+        .collect();
+    if !exact.is_empty() {
+        return one_or_many(exact);
     }
     let exact_own: Vec<&Device> = devices.iter().filter(|d| normalize(&d.own_name) == q).collect();
     if !exact_own.is_empty() {
@@ -303,6 +306,25 @@ pub(crate) mod tests {
             name(find_device(&devices, "living")),
             "many: Living Room/Ceiling Lamp, Living Room/Front Door Lock"
         );
+    }
+
+    /// A device in no room is labelled by its bare name, so "lamp" is its whole label; a lamp
+    /// in the kitchen is called "Lamp" too. Neither is a better answer: both are offered.
+    #[test]
+    fn a_name_shared_by_a_device_in_no_room_and_one_in_a_room_is_never_guessed() {
+        let devices = vec![
+            device("", "Lamp", DeviceKind::Light),
+            device("Kitchen", "Lamp", DeviceKind::Light),
+            device("Kitchen", "Fan", DeviceKind::Switch),
+        ];
+        assert_eq!(name(find_device(&devices, "lamp")), "many: Lamp, Kitchen/Lamp");
+        assert_eq!(name(find_device(&devices, "LAMP")), "many: Lamp, Kitchen/Lamp");
+        // Each is still found by the label that tells it apart.
+        assert_eq!(name(find_device(&devices, "Kitchen/Lamp")), "Kitchen/Lamp");
+        let Found::Many(both) = find_device(&devices, "lamp") else {
+            panic!("two lamps");
+        };
+        assert_eq!(telling_labels(&both), ["Lamp", "Kitchen/Lamp"]);
     }
 
     #[test]

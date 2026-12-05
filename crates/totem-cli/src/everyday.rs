@@ -1414,6 +1414,36 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
 mod tests {
     use super::*;
 
+    fn lamp(path: &str, room: Option<&str>) -> Device {
+        serde_json::from_value(json!({
+            "id": uuid::Uuid::now_v7(),
+            "path": path,
+            "name": "Lamp",
+            "own_name": "Lamp",
+            "room": room,
+            "integration": "demo",
+            "kind": "light",
+            "available": true,
+            "summary": "Off",
+            "state": {},
+            "capabilities": [],
+        }))
+        .expect("a device")
+    }
+
+    /// A lamp in no room and a kitchen lamp are both "Lamp": the command says it cannot tell
+    /// which and lists both, never picking one.
+    #[test]
+    fn a_name_two_devices_share_is_ambiguous_and_both_are_listed() {
+        let devices = vec![lamp("/helpers/lamp", None), lamp("/home/kitchen/lamp", Some("Kitchen"))];
+        let problem = pick_device(&devices, &["lamp".to_string()], "on").expect_err("ambiguous");
+        let said = format!("{problem:?}");
+        assert!(said.contains("ambiguous_device"), "{said}");
+        assert!(said.contains("could be Lamp, Kitchen/Lamp"), "{said}");
+        let found = pick_device(&devices, &["Kitchen/Lamp".to_string()], "on").expect("one");
+        assert_eq!(found.path.as_str(), "/home/kitchen/lamp");
+    }
+
     /// Two switches that live in the hub, each kept as an on/off switch and as a helper.
     fn two_switches() -> Value {
         json!({
