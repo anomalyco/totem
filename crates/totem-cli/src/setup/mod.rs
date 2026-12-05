@@ -438,7 +438,10 @@ async fn add<R: BufRead, W: Write, E: Write>(
             .blocked_reason
             .clone()
             .unwrap_or_else(|| format!("{} is set up in the hub's totem.toml file.", entry.name));
-        return Err(Problem::failed("managed_by_config_file", format!("{reason} See docs/integrations.md.")));
+        return Err(Problem::failed(
+            "managed_by_config_file",
+            format!("{reason} The guide: {}", guide_link(&entry.name)),
+        ));
     }
 
     form::apply_settings(entry, &mut values, &args.set)?;
@@ -926,8 +929,41 @@ async fn apple_home<W: Write>(hub: &Hub, out: &mut W) -> Done {
     print(out, &text)
 }
 
+/// Where the integrations guide is published, readable from any machine.
+const GUIDE: &str = "https://github.com/anomalyco/totem/blob/dev/docs/integrations.md";
+
+/// The link to an integration's own section of the guide, from the name people see.
+fn guide_link(name: &str) -> String {
+    let anchor: String = name
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-')
+        .map(|c| if c == ' ' { '-' } else { c })
+        .collect();
+    format!("{GUIDE}#{anchor}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_guide_is_a_link_to_the_integrations_own_section() {
+        assert_eq!(
+            guide_link("Schedules"),
+            "https://github.com/anomalyco/totem/blob/dev/docs/integrations.md#schedules"
+        );
+        assert_eq!(guide_link("Battery backup (UPS)"), format!("{GUIDE}#battery-backup-ups"));
+        let guide = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/integrations.md"),
+        )
+        .expect("the guide");
+        for name in [
+            "Schedules", "Alarm panel", "Webhooks and web polling", "Notifications", "Presence",
+            "Energy", "Voice control", "Adaptive lighting", "Power estimates",
+        ] {
+            assert!(guide.lines().any(|line| line == format!("### {name}")), "{name} has a section");
+        }
+    }
+
     use super::*;
 
     fn status(state: IntegrationState, message: Option<&str>) -> IntegrationStatus {
