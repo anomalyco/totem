@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use serde_json::{json, Value};
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
@@ -34,6 +35,7 @@ use totem_adapter_sdk::{
 use crate::config::{parse_path, validate_name, MAX_SELECT_OPTIONS};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, InputSelectRequest, InputSelectState, SelectAction};
+use crate::store::HelperStore;
 
 /// Maximum length of a single option, in characters.
 ///
@@ -287,11 +289,33 @@ pub fn install(
     builder: AdapterAppBuilder,
     cfg: &InputSelectConfig,
 ) -> SdkResult<AdapterAppBuilder> {
+    install_with_store(builder, cfg, Arc::new(HelperStore::in_memory()))
+}
+
+/// The option an input select starts on: the one it held before the restart when that is
+/// still one of its options, else its setting.
+fn saved_option(cfg: &InputSelectConfig, store: &HelperStore) -> Option<String> {
+    store
+        .saved(&cfg.path)
+        .and_then(|saved| saved.get("option").and_then(Value::as_str).map(str::to_owned))
+        .filter(|option| cfg.options.contains(option))
+}
+
+/// [`install`], starting from the option `store` kept and keeping every change there.
+///
+/// # Errors
+///
+/// See [`install`].
+pub fn install_with_store(
+    builder: AdapterAppBuilder,
+    cfg: &InputSelectConfig,
+    store: Arc<HelperStore>,
+) -> SdkResult<AdapterAppBuilder> {
     cfg.validate()?;
 
     // `validate` guarantees a non-empty allowlist; the `ok_or_else` keeps `install` panic-free
     // even if it is ever called without validation.
-    let seed = match cfg.initial.clone() {
+    let seed = match saved_option(cfg, &store).or_else(|| cfg.initial.clone()) {
         Some(option) => option,
         None => cfg.options.first().cloned().ok_or_else(|| {
             HelpersError::Config("an input select needs at least one option".to_owned())
@@ -346,10 +370,16 @@ pub fn install(
         move |req: RequestContext<()>, payload: InputSelectRequest| {
             let options = Arc::clone(&handler_options);
             let current = Arc::clone(&handler_current);
+            let store = Arc::clone(&store);
+            let path = path.clone();
             async move {
                 // One critical section covers read → validate → store → emit; see `apply_locked`.
                 let state = apply_locked(&current, options.as_ref(), &payload, |state| {
-                    req.emit_typed_fact_caused_by(state).map(|_id| ())
+                    req.emit_typed_fact_caused_by(state).map(|_id| ())?;
+                    // Kept while the guard is still held, so two quick writes reach the store
+                    // in order.
+                    store.save(&path, json!({ "option": state.option }));
+                    Ok(())
                 })?;
                 HandlerResponse::typed(&state)
             }
@@ -363,6 +393,21 @@ mod tests {
 
     fn options() -> Vec<String> {
         vec!["home".to_owned(), "away".to_owned(), "night".to_owned()]
+    }
+
+    #[test]
+    fn starts_on_the_option_kept_before_a_restart_while_it_is_still_an_option() {
+        let store = HelperStore::in_memory();
+        let mode = InputSelectConfig::new("/helpers/mode", "Mode", options());
+        assert_eq!(saved_option(&mode, &store), None);
+        store.save("/helpers/mode", json!({ "option": "night" }));
+        assert_eq!(saved_option(&mode, &store).as_deref(), Some("night"));
+        let fewer = InputSelectConfig::new(
+            "/helpers/mode",
+            "Mode",
+            vec!["home".to_owned(), "away".to_owned()],
+        );
+        assert_eq!(saved_option(&fewer, &store), None, "an option since removed is not used");
     }
 
     #[test]

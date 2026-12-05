@@ -1002,7 +1002,10 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                 .await
         }
         "diagnostics" => start_diagnostics_adapter(supervisor, grants, section!(diagnostics)).await,
-        "helpers" => start_helpers_adapter(supervisor, grants, section!(helpers)).await,
+        "helpers" => {
+            start_helpers_adapter(supervisor, grants, section!(helpers), &config.daemon.data_dir)
+                .await
+        }
         "shelly" => start_shelly_adapters(supervisor, grants, section!(shelly), vault).await,
         "media" => start_media_adapter(supervisor, grants, section!(media), vault).await,
         "calendar" => start_calendar_adapter(supervisor, grants, section!(calendar), vault).await,
@@ -2983,14 +2986,20 @@ fn helpers_schema(raw: &str, field: &str) -> Result<SchemaName, DaemonError> {
         .map_err(|err| adapter_failed("helpers", format!("{field}: {err}")))
 }
 
+/// File in the data folder where switches, numbers, choices, counters and timers that live in
+/// the hub keep their values across a restart.
+pub const HELPERS_STATE_FILE: &str = "helpers.json";
+
 async fn start_helpers_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::HelpersSection,
+    data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
     let mut config = HelpersConfig::new(section.owned_prefix.trim())
         .with_adapter_name(section.adapter_name.trim())
-        .with_max_clock_skew_secs(section.max_clock_skew_secs);
+        .with_max_clock_skew_secs(section.max_clock_skew_secs)
+        .with_state_file(data_dir.join(HELPERS_STATE_FILE));
 
     for helper in &section.input_booleans {
         config = config.with_input_boolean(InputBooleanConfig::new(

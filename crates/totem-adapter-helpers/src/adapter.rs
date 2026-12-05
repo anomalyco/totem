@@ -5,6 +5,7 @@
 //! private hook, no direct state write into another adapter, and no egress: helpers hold
 //! state, aggregate observations and forward Requests, they never talk to the network.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tokio::sync::Semaphore;
@@ -12,6 +13,7 @@ use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{AdapterApp, SdkError, SdkResult};
 
 use crate::config::{HelpersConfig, MAX_FANOUT_CONCURRENCY};
+use crate::store::HelperStore;
 use crate::{
     aggregate_sensor, counter, groups, input_boolean, input_number, input_select, schemas, timer,
     utility_meter,
@@ -66,20 +68,37 @@ pub fn build_adapter(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
             sdk_schemas::occupancy_schema(),
         ]);
 
+    // What the helpers held before a restart; values of helpers no longer configured are
+    // forgotten, so a helper added again later starts from its settings.
+    let store = Arc::new(match &config.state_file {
+        Some(file) => HelperStore::open(file),
+        None => HelperStore::in_memory(),
+    });
+    let held: BTreeSet<String> = config
+        .input_booleans
+        .iter()
+        .map(|cfg| cfg.path.clone())
+        .chain(config.input_numbers.iter().map(|cfg| cfg.path.clone()))
+        .chain(config.input_selects.iter().map(|cfg| cfg.path.clone()))
+        .chain(config.counters.iter().map(|cfg| cfg.path.clone()))
+        .chain(config.timers.iter().map(|cfg| cfg.path.clone()))
+        .collect();
+    store.keep_only(&held);
+
     for cfg in &config.input_booleans {
-        builder = input_boolean::install(builder, cfg)?;
+        builder = input_boolean::install_with_store(builder, cfg, Arc::clone(&store))?;
     }
     for cfg in &config.input_numbers {
-        builder = input_number::install(builder, cfg)?;
+        builder = input_number::install_with_store(builder, cfg, Arc::clone(&store))?;
     }
     for cfg in &config.input_selects {
-        builder = input_select::install(builder, cfg)?;
+        builder = input_select::install_with_store(builder, cfg, Arc::clone(&store))?;
     }
     for cfg in &config.counters {
-        builder = counter::install(builder, cfg)?;
+        builder = counter::install_with_store(builder, cfg, Arc::clone(&store))?;
     }
     for cfg in &config.timers {
-        builder = timer::install(builder, cfg, max_clock_skew_secs)?;
+        builder = timer::install_with_store(builder, cfg, max_clock_skew_secs, Arc::clone(&store))?;
     }
     for cfg in &expanded_groups {
         builder = groups::install_with_limiter(builder, cfg, Arc::clone(&fanout))?;
