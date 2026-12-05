@@ -267,6 +267,10 @@ pub struct EncryptedFileVault {
     path: PathBuf,
     derived_key: Zeroizing<[u8; 32]>,
     state: RwLock<VaultFileDisk>,
+    /// The file's bytes as this vault last read or wrote them. Another process (`totemd vault
+    /// seal-secret` while the hub runs) may change the file; when it no longer reads like this,
+    /// the records are read again before anything is read or written ([`Self::refresh`]).
+    on_disk: parking_lot::Mutex<Vec<u8>>,
 }
 
 impl EncryptedFileVault {
@@ -295,9 +299,11 @@ impl EncryptedFileVault {
         }
 
         let existed = path.exists();
+        let mut read_bytes: Vec<u8> = Vec::new();
         let (disk, salt, effective_params) = if existed {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| VaultError::StorageIo(format!("failed reading vault file: {e}")))?;
+            read_bytes = raw.as_bytes().to_vec();
             let disk: VaultFileDisk = serde_json::from_str(&raw)
                 .map_err(|e| VaultError::StorageIo(format!("corrupt vault file: {e}")))?;
             if disk.version != VAULT_FORMAT_VERSION {
@@ -341,6 +347,7 @@ impl EncryptedFileVault {
             path,
             derived_key,
             state: RwLock::new(disk),
+            on_disk: parking_lot::Mutex::new(read_bytes),
         };
         // Prove the key before anything else touches the vault: a key that does not open
         // what is already stored must never read from it or write to it.
@@ -506,6 +513,44 @@ impl EncryptedFileVault {
 
         fs::rename(&tmp_path, &self.path)
             .map_err(|e| VaultError::StorageIo(format!("failed committing vault file: {e}")))?;
+        *self.on_disk.lock() = serialized;
+        Ok(())
+    }
+
+    /// Reads the records again when another process changed the file since this vault last
+    /// read or wrote it, so a secret saved there is seen at once and never written over.
+    ///
+    /// A file that is gone is left to the next write to make again. A file that now holds a
+    /// different vault (another salt) is refused: its records were not sealed with this key.
+    fn refresh(&self, disk: &mut VaultFileDisk) -> Result<(), VaultError> {
+        let bytes = match fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(VaultError::StorageIo(format!(
+                    "failed reading vault file: {e}"
+                )))
+            }
+        };
+        let mut seen = self.on_disk.lock();
+        if *seen == bytes {
+            return Ok(());
+        }
+        let now: VaultFileDisk = serde_json::from_slice(&bytes)
+            .map_err(|e| VaultError::StorageIo(format!("corrupt vault file: {e}")))?;
+        if now.version != disk.version
+            || now.kdf != disk.kdf
+            || now.salt_b64 != disk.salt_b64
+            || now.kdf_params != disk.kdf_params
+        {
+            return Err(VaultError::StorageIo(format!(
+                "the vault file {} was replaced by another vault while it was open",
+                self.path.display()
+            )));
+        }
+        disk.key_check = now.key_check;
+        disk.records = now.records;
+        *seen = bytes;
         Ok(())
     }
 }
@@ -541,6 +586,7 @@ impl VaultBackend for EncryptedFileVault {
         };
 
         let mut guard = self.state.write();
+        self.refresh(&mut guard)?;
         guard.records.insert(Self::record_id(&key), record);
         self.persist_locked(&guard)?;
         Ok(())
@@ -548,7 +594,8 @@ impl VaultBackend for EncryptedFileVault {
 
     fn get(&self, key: &SecretKey) -> Result<Option<SecretEntry>, VaultError> {
         let record = {
-            let guard = self.state.read();
+            let mut guard = self.state.write();
+            self.refresh(&mut guard)?;
             match guard.records.get(&Self::record_id(key)) {
                 Some(r) => r.clone(),
                 None => return Ok(None),
@@ -565,6 +612,7 @@ impl VaultBackend for EncryptedFileVault {
 
     fn delete(&self, key: &SecretKey) -> Result<bool, VaultError> {
         let mut guard = self.state.write();
+        self.refresh(&mut guard)?;
         let removed = guard.records.remove(&Self::record_id(key)).is_some();
         if removed {
             self.persist_locked(&guard)?;
@@ -576,7 +624,8 @@ impl VaultBackend for EncryptedFileVault {
         &self,
         adapter_id: Option<&PrincipalId>,
     ) -> Result<Vec<SecretMetadata>, VaultError> {
-        let guard = self.state.read();
+        let mut guard = self.state.write();
+        self.refresh(&mut guard)?;
         Ok(guard
             .records
             .values()
