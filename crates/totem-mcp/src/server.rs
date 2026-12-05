@@ -12,10 +12,11 @@
 //! - Pending `Ask` approvals are matched strictly by `(known_principal, path, schema, payload_hash)`
 //!   and expose ONLY `approval_id` and a human-readable summary (never `correlation_id`,
 //!   `payload_hash`, or copy-paste approval commands).
-//! - Sticky session taint: once any returned event/response carries `tainted_by_external`,
-//!   the server latches `sticky_tainted_event_id` and forces it as `caused_by` on all
-//!   subsequent emits and requests so the model can never opt out of taint. The latched id
-//!   is always the tainted event/outcome id, never a caller-supplied `caused_by`.
+//! - Untrusted content marks the request it causes, not the assistant: what the assistant
+//!   read or was answered never marks its later requests. A `caused_by` it passes is sent as
+//!   is, and the hub carries that cause's marks into the request; the bus stamps every request
+//!   LLM-derived, so none can approve anything, and the `agent` role never reaches a lock,
+//!   garage door, cover, valve or alarm (decision 0007).
 //! - The `grant.ask@1` watcher mutex is never held across network awaits, so one slow
 //!   stream connect cannot stall unrelated tool calls.
 //! - Concurrent JSON-RPC handling with bounded stdin line length and safe invalid-UTF-8 handling.
@@ -165,9 +166,6 @@ pub struct McpServer {
     ask_tx: broadcast::Sender<GrantAskPayload>,
     ask_watcher: Arc<Mutex<AskWatcherState>>,
     claimed_asks: Arc<Mutex<ClaimedAsks>>,
-    /// Sticky session taint: once latched by any `tainted_by_external` event/response,
-    /// forced as `caused_by` on every subsequent emit and request in this session.
-    sticky_tainted_event_id: Arc<Mutex<Option<EventId>>>,
 }
 
 impl McpServer {
@@ -203,7 +201,6 @@ impl McpServer {
                 principal: None,
             })),
             claimed_asks: Arc::new(Mutex::new(ClaimedAsks::default())),
-            sticky_tainted_event_id: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -345,34 +342,6 @@ impl McpServer {
             ),
         };
         Some(response)
-    }
-
-    /// Latches sticky session taint if `event` is marked `tainted_by_external`.
-    ///
-    /// The latched id is ALWAYS `event.id` — never a caller-supplied `caused_by`, which a
-    /// model could otherwise pass as a clean event to defeat the latch.
-    async fn latch_taint_if_external(&self, event: &Event) {
-        if event.provenance.tainted_by_external {
-            let mut guard = self.sticky_tainted_event_id.lock().await;
-            if guard.is_none() {
-                // Pin to the first tainted event ID so hop_count stays healthy while
-                // keeping `tainted_by_external = true` sticky for the entire session.
-                *guard = Some(event.id);
-            }
-        }
-    }
-
-    /// Resolves the effective `caused_by` for any outgoing emit or request.
-    ///
-    /// Once sticky session taint is latched, it ALWAYS overrides any caller-supplied
-    /// (or omitted) `caused_by` so the model can never opt out of taint.
-    async fn effective_caused_by(&self, caller_caused_by: Option<Uuid>) -> Option<EventId> {
-        let sticky = *self.sticky_tainted_event_id.lock().await;
-        if let Some(tainted_id) = sticky {
-            Some(tainted_id)
-        } else {
-            caller_caused_by.map(EventId)
-        }
     }
 
     fn handle_initialize(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
@@ -695,7 +664,7 @@ impl McpServer {
     /// Submits a request as this assistant and watches for the hub asking a person to
     /// approve it.
     ///
-    /// Sticky taint always overrides `caller_caused_by`. When a matching approval request
+    /// `caller_caused_by` is sent as the request's cause. When a matching approval request
     /// appears, this returns [`Sent::Pending`] while the request itself stays open on the hub
     /// until a person answers or it expires.
     async fn send_watching(
@@ -706,7 +675,7 @@ impl McpServer {
         deadline_ms: u64,
         caller_caused_by: Option<Uuid>,
     ) -> Sent {
-        let caused_by = self.effective_caused_by(caller_caused_by).await;
+        let caused_by = caller_caused_by.map(EventId);
 
         // Ensure the SSE watcher for `grant.ask@1` is connected and resolve our
         // exact authenticated principal before submitting the request.
@@ -726,31 +695,16 @@ impl McpServer {
         // the request on `Ask`, returning `pending_approval` keeps the HTTP request
         // open on `totem-server` until an authorized human approves or denies it.
         let client = self.client.clone();
-        let sticky_taint = Arc::clone(&self.sticky_tainted_event_id);
         let (done_tx, mut done_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let result = client.send_request(&body).await;
-            if let Ok(ref reply) = result {
-                if reply.outcome.provenance.tainted_by_external {
-                    let mut guard = sticky_taint.lock().await;
-                    if guard.is_none() {
-                        // Latch the tainted outcome itself; a caller-supplied `caused_by`
-                        // must never be able to stand in for it.
-                        *guard = Some(reply.outcome.id);
-                    }
-                }
-            }
-            let _ = done_tx.send(result);
+            let _ = done_tx.send(client.send_request(&body).await);
         });
 
         loop {
             tokio::select! {
                 res = &mut done_rx => {
                     return match res {
-                        Ok(Ok(reply)) => {
-                            self.latch_taint_if_external(&reply.outcome).await;
-                            Sent::Reply(Box::new(reply))
-                        }
+                        Ok(Ok(reply)) => Sent::Reply(Box::new(reply)),
                         Ok(Err(err)) => Sent::from_error(err),
                         Err(_) => Sent::Stopped,
                     };
@@ -785,10 +739,7 @@ impl McpServer {
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(broadcast::error::RecvError::Closed) => {
                             return match done_rx.await {
-                                Ok(Ok(reply)) => {
-                                    self.latch_taint_if_external(&reply.outcome).await;
-                                    Sent::Reply(Box::new(reply))
-                                }
+                                Ok(Ok(reply)) => Sent::Reply(Box::new(reply)),
                                 Ok(Err(err)) => Sent::from_error(err),
                                 Err(_) => Sent::Stopped,
                             };
@@ -1289,17 +1240,10 @@ impl McpServer {
         if let Some(mut stream) = stream_to_spawn {
             let ask_tx = self.ask_tx.clone();
             let watcher_state = Arc::clone(&self.ask_watcher);
-            let sticky_taint = Arc::clone(&self.sticky_tainted_event_id);
             tokio::spawn(async move {
                 while let Some(item) = stream.next_message().await {
                     match item {
                         Ok(SseMessage::Event(frame)) => {
-                            if frame.event.provenance.tainted_by_external {
-                                let mut taint_guard = sticky_taint.lock().await;
-                                if taint_guard.is_none() {
-                                    *taint_guard = Some(frame.event.id);
-                                }
-                            }
                             if frame.event.schema == SchemaName::grant_ask() {
                                 if let Ok(ask) =
                                     serde_json::from_value::<GrantAskPayload>(frame.event.payload)

@@ -436,7 +436,7 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
 }
 
 #[tokio::test]
-async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by() {
+async fn mcp_untrusted_content_marks_the_request_it_causes_never_the_session() {
     let bus = EventBus::new("bus-mcp-sticky-taint");
     let (supervisor, addr) = start_test_server(&bus).await;
     let base_url = format!("http://{addr}");
@@ -597,9 +597,10 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
         }
     });
 
-    // Safety owner tracks whether any tainted request ever slips through.
-    let owner_received = Arc::new(AtomicBool::new(false));
-    let owner_received_bg = Arc::clone(&owner_received);
+    // The actuator's owner answers every request it hears, and records whether a request
+    // marked as caused by untrusted content ever reached it.
+    let tainted_reached = Arc::new(AtomicBool::new(false));
+    let tainted_reached_bg = Arc::clone(&tainted_reached);
     let safety_sub = bus.subscribe(Route::new(
         safety_owner.clone(),
         SubscriberClass::Standard,
@@ -609,9 +610,20 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
         ),
         DeliveryClass::Latest { capacity: 8 },
     ));
+    let bus_owner = Arc::clone(&bus);
+    let safety_owner_bg = safety_owner.clone();
     tokio::spawn(async move {
-        if safety_sub.recv().await.is_some() {
-            owner_received_bg.store(true, Ordering::SeqCst);
+        while let Some(d) = safety_sub.recv().await {
+            if d.event.provenance.tainted_by_external {
+                tainted_reached_bg.store(true, Ordering::SeqCst);
+            }
+            let _ = bus_owner.emit(Event::response_to(
+                &d.event,
+                actuator_ack.clone(),
+                json!({"engaged": true}),
+                safety_owner_bg.clone(),
+                Origin::Adapter,
+            ));
         }
     });
 
@@ -661,9 +673,14 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
     assert!(!is_err, "feed fetch should succeed: {feed_body}");
     assert_eq!(feed_body["outcome"]["provenance"]["tainted_by_external"], true);
 
-    // Step 2: Model omits `caused_by` completely trying to opt out of taint ->
-    // McpServer sticky session taint forces tainted caused_by -> BLOCKED by totem-core!
-    let opt_out_resp = mcp
+    let feed_answer_id = feed_body["outcome"]["id"]
+        .as_str()
+        .expect("the feed answer has an id")
+        .to_string();
+
+    // Step 2: The model acts BECAUSE of the feed and names it -> the request carries the
+    // feed's mark and `deny_tainted_llm` refuses it.
+    let because_resp = mcp
         .call(
             2,
             "tools/call",
@@ -673,50 +690,44 @@ async fn mcp_sticky_session_taint_blocks_subsequent_calls_even_without_caused_by
                     "path": "/zones/safety/actuator-1",
                     "schema": "actuator.cmd@1",
                     "payload": { "engage": true },
+                    "caused_by": feed_answer_id,
                     "deadline_ms": 1500
                 }
             }),
         )
         .await;
-    let (is_err, opt_out_body) = parse_tool_text_json(&opt_out_resp);
-    assert!(
-        is_err,
-        "sticky session taint MUST block subsequent call without caused_by: {opt_out_body}"
-    );
+    let (is_err, because_body) = parse_tool_text_json(&because_resp);
+    assert!(is_err, "a request caused by untrusted content MUST be refused: {because_body}");
     // The hub refuses it with 403 and a plain sentence; its internal reason stays in the hub.
-    assert_eq!(opt_out_body["status"], "denied");
-    assert!(opt_out_body["message"].as_str().unwrap_or("").contains("was refused"), "{opt_out_body}");
+    assert_eq!(because_body["status"], "denied");
+    assert!(because_body["message"].as_str().unwrap_or("").contains("was refused"), "{because_body}");
     assert!(
-        opt_out_body.get("reason").is_none(),
-        "the hub's internal reason stays out of the answer: {opt_out_body}"
+        because_body.get("reason").is_none(),
+        "the hub's internal reason stays out of the answer: {because_body}"
     );
 
-    // Step 3: Model tries passing a clean event's `caused_by` to launder taint -> STILL BLOCKED!
-    let launder_resp = mcp
-        .call(
-            3,
-            "tools/call",
-            json!({
-                "name": "send_device_request",
-                "arguments": {
-                    "path": "/zones/safety/actuator-1",
-                    "schema": "actuator.cmd@1",
-                    "payload": { "engage": true },
-                    "caused_by": clean_event_id.0.to_string(),
-                    "deadline_ms": 1500
-                }
-            }),
-        )
-        .await;
-    let (is_err, launder_body) = parse_tool_text_json(&launder_resp);
+    // Step 3: Reading the feed marked nothing about this assistant: a request with no cause,
+    // and one naming a clean cause, are judged on their own and go through.
+    for (id, caused_by) in [(3, None), (31, Some(clean_event_id.0.to_string()))] {
+        let mut arguments = json!({
+            "path": "/zones/safety/actuator-1",
+            "schema": "actuator.cmd@1",
+            "payload": { "engage": true },
+            "deadline_ms": 1500
+        });
+        if let Some(cause) = caused_by {
+            arguments["caused_by"] = json!(cause);
+        }
+        let resp = mcp
+            .call(id, "tools/call", json!({ "name": "send_device_request", "arguments": arguments }))
+            .await;
+        let (is_err, body) = parse_tool_text_json(&resp);
+        assert!(!is_err, "an unrelated request after reading the feed was refused: {body}");
+        assert_eq!(body["status"], "ok", "{body}");
+    }
     assert!(
-        is_err,
-        "sticky session taint MUST override clean caused_by attempts: {launder_body}"
-    );
-    assert_eq!(launder_body["status"], "denied");
-    assert!(
-        !owner_received.load(Ordering::SeqCst),
-        "safety owner must NEVER receive a sticky-tainted request"
+        !tainted_reached.load(Ordering::SeqCst),
+        "a request caused by untrusted content reached the actuator"
     );
 
     // Step 4: Unauthorized emit & request on restricted path are also blocked.
