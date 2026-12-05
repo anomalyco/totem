@@ -1,8 +1,9 @@
 //! `totem-mcp` stdio MCP server binary.
 //!
-//! The hub's address is found like `totem` finds it: `--url`, `$TOTEM_URL`, the address in
-//! the hub's configuration on this machine (located exactly as `totemd` locates it), then
-//! `http://127.0.0.1:8787`. The access token is the assistant's own (`--token` or
+//! The hub's address is found by the same lookup `totem` uses ([`totem_daemon::connect`]):
+//! `--url`, `$TOTEM_URL`, the address in the hub's configuration on this machine, then
+//! `http://127.0.0.1:8787`. A configuration file named with `--config` or `$TOTEM_CONFIG` is
+//! used, or `totem-mcp` stops: it never falls back to another hub. The access token is the assistant's own (`--token` or
 //! `$TOTEM_AGENT_TOKEN`), never the hub's own token: an assistant always acts as itself, so
 //! its changes are marked as an assistant's and can need a person's approval.
 
@@ -13,11 +14,8 @@ use std::sync::Arc;
 
 use clap::Parser;
 use tokio::io::BufReader;
-use totem_daemon::locate::{self, Located};
-use totem_daemon::{banner, DaemonConfig};
+use totem_daemon::connect;
 use totem_mcp::McpServer;
-
-const DEFAULT_URL: &str = "http://127.0.0.1:8787";
 
 const MISSING_TOKEN: &str = "totem-mcp needs an access token for the assistant. Create one on \
 the hub's machine with\n  totemd access mint --id /principals/assistant --role agent --name \
@@ -42,16 +40,6 @@ struct Args {
     config: Option<PathBuf>,
 }
 
-/// The address the hub on this machine listens on, when its configuration can be read.
-fn configured_url(flag: Option<&std::path::Path>) -> Option<String> {
-    match locate::locate_from_env(flag) {
-        Ok(Located::Found(path, _)) => DaemonConfig::load(&path)
-            .ok()
-            .map(|config| banner::open_url(config.daemon.bind_addr)),
-        _ => None,
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
@@ -69,11 +57,16 @@ async fn main() -> ExitCode {
         let _ = writeln!(io::stderr(), "{MISSING_TOKEN}");
         return ExitCode::from(2);
     };
-    let url = args
-        .url
-        .filter(|u| !u.trim().is_empty())
-        .or_else(|| configured_url(args.config.as_deref()))
-        .unwrap_or_else(|| DEFAULT_URL.to_owned());
+    // The address only: an assistant never uses the hub's own token.
+    let lookup = connect::discover(args.config.as_deref());
+    let found = connect::resolve(args.url.as_deref(), None, &lookup);
+    if let Some(problem) = &found.config_problem {
+        let _ = writeln!(io::stderr(), "{}", problem.message);
+        if problem.stop {
+            return ExitCode::from(2);
+        }
+    }
+    let url = found.url;
 
     let server = match McpServer::try_new(url.as_str(), token.as_str()) {
         Ok(server) => Arc::new(server),
