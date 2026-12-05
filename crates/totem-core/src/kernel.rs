@@ -1673,12 +1673,14 @@ impl KernelGrantState {
             current = ancestor;
         }
 
-        // Deduplicate rate-limit buckets by (owner_principal, grant_id), keeping the FIRST
-        // occurrence. With at most one bucket there is nothing to drop, so the pass (and its
-        // set) is skipped entirely on the common path.
+        // Deduplicate rate-limit buckets by (owner_principal, limit), keeping the FIRST
+        // occurrence: grants of one principal that carry the same limit draw on one budget
+        // (see [`KernelRateLimiter`]), so one action is counted once, however many of them
+        // match. With at most one bucket there is nothing to drop, so the pass (and its set)
+        // is skipped entirely on the common path.
         if combined_limits.len() > 1 {
-            let mut seen_buckets: HashSet<(PrincipalId, Uuid)> = HashSet::new();
-            combined_limits.retain(|(owner, gid, _)| seen_buckets.insert((owner.clone(), *gid)));
+            let mut seen_buckets: HashSet<(PrincipalId, RateLimit)> = HashSet::new();
+            combined_limits.retain(|(owner, _, limit)| seen_buckets.insert((owner.clone(), *limit)));
         }
 
         (combined_decision, combined_limits)
@@ -2234,13 +2236,21 @@ struct KernelRateBucket {
     last_event: Option<u64>,
 }
 
-/// In-memory sliding-window rate limiter and cooldown tracker per `(PrincipalId, GrantId)`.
+/// In-memory sliding-window rate limiter and cooldown tracker, one budget per
+/// `(PrincipalId, RateLimit)`.
+///
+/// A rate limit is a budget of the principal whose grant carries it, not of the grant: every
+/// grant of one principal with the same limit draws on the same budget. A role that allows
+/// several kinds of change, each "at most 30 a minute", therefore allows 30 changes a minute in
+/// all, whatever their kind. A grant with a different limit is a budget of its own, and every
+/// budget that matches an action must have room for it. The grant id that comes with each limit
+/// only says which grant it came from.
 ///
 /// Pure: the caller supplies the current time in NANOSECONDS on its own monotonic scale, so
 /// sub-millisecond windows and cooldowns keep their full resolution.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KernelRateLimiter {
-    buckets: HashMap<(PrincipalId, Uuid), KernelRateBucket>,
+    buckets: HashMap<(PrincipalId, RateLimit), KernelRateBucket>,
 }
 
 impl KernelRateLimiter {
@@ -2262,8 +2272,14 @@ impl KernelRateLimiter {
         // timestamp is pruned until every limit has passed. A rejected check therefore leaves
         // the limiter byte-for-byte unchanged, so a rejected step stays atomic.
         let mut max_retry: Option<u64> = None;
-        for (owner, grant_id, limit) in limits {
-            let entry = self.buckets.get(&(owner.clone(), *grant_id));
+        // One action is counted once per budget, however many of its grants share it.
+        let mut seen: Vec<(&PrincipalId, &RateLimit)> = Vec::with_capacity(limits.len());
+        for (owner, _grant_id, limit) in limits {
+            if seen.contains(&(owner, limit)) {
+                continue;
+            }
+            seen.push((owner, limit));
+            let entry = self.buckets.get(&(owner.clone(), *limit));
             let window_ns = limit.window_ms.max(1).saturating_mul(NANOS_PER_MS);
 
             if let Some(cooldown_ms) = limit.cooldown_ms {
@@ -2303,9 +2319,12 @@ impl KernelRateLimiter {
         }
 
         // Phase 2: all passed -> prune and record `now_ns` in every matching bucket.
-        for (owner, grant_id, limit) in limits {
+        for (index, (owner, _grant_id, limit)) in limits.iter().enumerate() {
+            if limits[..index].iter().any(|(o, _, l)| o == owner && l == limit) {
+                continue;
+            }
             let window_ns = limit.window_ms.max(1).saturating_mul(NANOS_PER_MS);
-            let entry = self.buckets.entry((owner.clone(), *grant_id)).or_default();
+            let entry = self.buckets.entry((owner.clone(), *limit)).or_default();
             while let Some(&front) = entry.timestamps.front() {
                 if now_ns.saturating_sub(front) >= window_ns {
                     entry.timestamps.pop_front();

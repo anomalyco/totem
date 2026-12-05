@@ -1967,13 +1967,27 @@ fn apply_household_role(grants: &GrantTable, record: &PrincipalRecord) -> Result
         grants.revoke_grant(grant.id, &PrincipalId::root())?;
     }
     for wanted in record.role.default_grants(&record.principal) {
-        let held = live.iter().any(|grant| {
+        let same_rule = |grant: &&Grant| {
             grant.action == wanted.action
                 && grant.target == wanted.target
                 && grant.schema == wanted.schema
                 && grant.effect == wanted.effect
                 && !record.role.retired_grant(grant)
-        });
+        };
+        // A rule the role still has, but with other limits (an older hub counted reading
+        // routines as an action): the role's limits now replace it, and the copies the hub
+        // pinned from it to each device go with it.
+        let mut held = false;
+        for grant in live.iter().filter(same_rule) {
+            if grant.constraints == wanted.constraints {
+                held = true;
+                continue;
+            }
+            for pinned in live.iter().filter(|pin| pin.parent_grant_id == Some(grant.id)) {
+                let _ = grants.revoke_grant(pinned.id, &PrincipalId::root());
+            }
+            let _ = grants.revoke_grant(grant.id, &PrincipalId::root());
+        }
         if !held {
             grants.add_grant(wanted)?;
         }
