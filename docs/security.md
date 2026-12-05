@@ -93,19 +93,27 @@ The token is shown once. `totemd access list` shows who has access; `totemd acce
 
 | Role | What it may do |
 | --- | --- |
-| `admin` | Everything, like your own token. |
-| `family` | Control devices. Locks, garage doors, covers and the alarm need your approval first. Cannot read the vault. |
-| `guest` | See devices and use a short list of everyday controls. Never locks, garage doors, covers or the alarm. |
-| `agent` | For assistants and scripts: lights, switches, climate, fans, media and scenes, at most 30 actions a minute. Never locks, garage doors, covers or the alarm. |
+| `admin` | Everything, like your own token: every device, routines and scenes, integrations, activity history, and answering approvals. |
+| `family` | Control devices, see routines and scenes, and activate a scene. Locks, garage doors, covers, valves and the alarm need your approval first. Cannot answer approvals, not even their own. Cannot read the vault. |
+| `guest` | See devices and use a short list of everyday controls. Never locks, garage doors, covers, valves or the alarm. |
+| `agent` | For assistants and scripts: lights, switches, climate, fans, media and scenes, at most 30 actions a minute, and seeing routines. Never locks, garage doors, covers, valves or the alarm. Can never answer an approval. |
+
+A token keeps its role's access as described here, also when it was made by an older version of
+the hub.
 
 ## Approvals
 
-When someone with the `family` role asks to unlock a door, open the garage, move a cover or change
-the alarm, the hub holds the request and the app shows it at the top of Home with who asked and
-why. Nothing happens until you choose **Allow** or **Deny**. Unanswered requests expire.
+When someone with the `family` role, or a routine, asks to unlock a door, open the garage, move a
+cover, open a valve or change the alarm, the hub holds the request. `totem approvals` lists it,
+and the app shows it at the top of Home with who asked and why. Nothing happens until you, or
+someone with the `admin` role, choose **Allow** or **Deny**. The person who asked can never allow
+it themselves. Unanswered requests expire.
 
-In the app, your own actions on locks, garage doors and the alarm ask you to confirm before they
-are sent.
+A scene that includes one of these devices waits for your approval in the same way, whoever
+activates it.
+
+Your own actions, and an admin's, go straight to the device. In the app and with `totem`, your
+own actions on locks, garage doors and the alarm ask you to confirm before they are sent.
 
 ## The vault
 

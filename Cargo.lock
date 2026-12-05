@@ -4786,10 +4786,13 @@ dependencies = [
 name = "totem-mcp"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "clap",
  "serde",
  "serde_json",
  "tokio",
+ "totem-adapter-flow",
+ "totem-adapter-state",
  "totem-client",
  "totem-core",
  "totem-daemon",

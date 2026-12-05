@@ -143,6 +143,12 @@ impl AdapterContext {
         self.bus.bus_id()
     }
 
+    /// Whether the host trusts `principal` like its owner: the hub's own principal, or one the
+    /// host gave `CriticalRule::Owner`. Read-only; only the host can change the answer.
+    pub fn acts_as_owner(&self, principal: &PrincipalId) -> bool {
+        self.bus.grants().acts_as_owner(principal)
+    }
+
     pub fn manifest(&self) -> &AdapterManifest {
         &self.manifest
     }

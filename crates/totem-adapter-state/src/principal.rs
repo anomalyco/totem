@@ -9,8 +9,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::totem_core::{
-    BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, PathGlob, PrincipalId,
-    PrincipalKind, RateLimit, SchemaPattern, SubscriberClass,
+    BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, Path, PathGlob,
+    PrincipalId, PrincipalKind, RateLimit, SchemaName, SchemaPattern, SubscriberClass,
 };
 
 /// Persisted household principal.
@@ -32,7 +32,8 @@ pub struct PrincipalRecord {
 pub enum PrincipalRole {
     /// Full household administrator.
     Admin,
-    /// Household member with comfort control plus approval rights.
+    /// Household member: controls devices, asks the owner before acting on locks, garage
+    /// doors, covers, valves and the alarm, and never answers approvals.
     Family,
     /// Visitor with read-only and constrained comfort access.
     Guest,
@@ -115,7 +116,7 @@ impl PrincipalRole {
     fn family_grants(principal: &PrincipalId) -> Vec<Grant> {
         let mut grants = Vec::new();
 
-        for action in [BusAction::Receive, BusAction::Emit, BusAction::Approve] {
+        for action in [BusAction::Receive, BusAction::Emit] {
             grants.push(rule(
                 principal,
                 action,
@@ -125,6 +126,16 @@ impl PrincipalRole {
                 true,
             ));
         }
+        // Approvals are the owner's (and admins'): a member who could answer them could allow
+        // what they were told to ask for, or what another member asked for.
+        grants.push(rule(
+            principal,
+            BusAction::Approve,
+            any_target(),
+            SchemaPattern::Any,
+            GrantEffect::Deny,
+            false,
+        ));
 
         // Household secrets and identity state are never readable or actionable by
         // non-admin roles. Deny wins monotonically over any broader Allow.
@@ -269,12 +280,9 @@ impl PrincipalRole {
             GrantEffect::Allow,
             true,
         ));
-        for denied_path in [
-            "/adapters/vault/**",
-            "/adapters/state/**",
-            "/adapters/flow/**",
-            "/system/**",
-        ] {
+        // The routines engine is readable so an assistant hears its answers about routines and
+        // scenes; it can only ask the questions granted below.
+        for denied_path in ["/adapters/vault/**", "/adapters/state/**", "/system/**"] {
             grants.push(rule(
                 principal,
                 BusAction::Receive,
@@ -319,6 +327,31 @@ impl PrincipalRole {
             );
         }
 
+        // Seeing routines and scenes and activating a scene, as `docs/security.md` promises.
+        // The routines engine sends a scene's changes itself, so a lock or alarm in a scene
+        // still waits for a person's approval.
+        for schema in [
+            "flow.list.request@1",
+            "scene.list.request@1",
+            "scene.activate.request@1",
+        ] {
+            grants.push(
+                rule(
+                    principal,
+                    BusAction::Request,
+                    GrantTarget::ExactPath(
+                        Path::new("/adapters/flow").expect("static routines engine path is valid"),
+                    ),
+                    SchemaPattern::Exact(
+                        SchemaName::parse(schema).expect("static routines schema is valid"),
+                    ),
+                    GrantEffect::Allow,
+                    true,
+                )
+                .with_constraints(constraints.clone()),
+            );
+        }
+
         for action in [
             BusAction::Approve,
             BusAction::Mount,
@@ -346,6 +379,27 @@ impl PrincipalRole {
         }
 
         grants
+    }
+
+    /// Grants an older hub minted for this role that the role no longer has. The hub drops
+    /// them from a token's live access when it starts, so a token keeps working as its role
+    /// is defined now.
+    pub fn retired_grant(self, grant: &Grant) -> bool {
+        let everywhere = grant.target == any_target() && grant.schema == SchemaPattern::Any;
+        match self {
+            // Members never answer approvals.
+            Self::Family => {
+                grant.action == BusAction::Approve && grant.effect == GrantEffect::Allow && everywhere
+            }
+            // The routines engine was unreadable, so an assistant never heard its answers.
+            Self::Agent => {
+                grant.action == BusAction::Receive
+                    && grant.effect == GrantEffect::Deny
+                    && grant.schema == SchemaPattern::Any
+                    && grant.target == glob_target("/adapters/flow/**")
+            }
+            Self::Admin | Self::Guest => false,
+        }
     }
 }
 

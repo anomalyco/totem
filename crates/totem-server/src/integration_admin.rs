@@ -15,7 +15,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use totem_core::PrincipalId;
 use totem_protocol::{
     AddIntegrationRequest, ApiErrorDetail, ApiErrorEnvelope, CatalogResponse,
     ChangeIntegrationRequest, ContinuePairingRequest, FoundResponse, HomekitPairingResponse,
@@ -60,7 +59,7 @@ impl AdminError {
         Self::new(
             StatusCode::FORBIDDEN,
             "root_only",
-            "Only the hub's own access token can add or change integrations. Sign in with it, or ask the hub owner.",
+            "Only the hub's owner or an admin can add or change integrations. Sign in as one, or ask the hub owner.",
         )
     }
 
@@ -163,10 +162,11 @@ pub(crate) fn routes() -> Router<AppState> {
         )
 }
 
-/// Authenticates the caller, requires the hub's own token and returns the admin.
+/// Authenticates the caller, requires the owner or an admin and returns the admin.
 fn admin_for(state: &AppState, headers: &HeaderMap) -> Result<Arc<dyn IntegrationAdmin>, Response> {
     let session = authenticate(state, headers).map_err(IntoResponse::into_response)?;
-    if session.principal() != &PrincipalId::root() {
+    // The owner, or an admin: the hub trusts both alike.
+    if !state.ctx.acts_as_owner(session.principal()) {
         tracing::info!("refused an integration change from a member token");
         return Err(AdminError::root_only().into_response());
     }

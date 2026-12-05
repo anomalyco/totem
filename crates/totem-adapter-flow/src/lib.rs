@@ -203,6 +203,34 @@ impl FlowEngineStats {
     }
 }
 
+/// A question the host answers about a principal at the moment of a request, such as "does
+/// the hub trust this person like its owner".
+#[derive(Clone)]
+pub struct PrincipalCheck(Arc<dyn Fn(&PrincipalId) -> bool + Send + Sync>);
+
+impl PrincipalCheck {
+    /// Answers with `check`.
+    pub fn new(check: impl Fn(&PrincipalId) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    /// Answers no for everyone.
+    pub fn nobody() -> Self {
+        Self::new(|_| false)
+    }
+
+    /// Whether `principal` passes.
+    pub fn holds(&self, principal: &PrincipalId) -> bool {
+        (self.0)(principal)
+    }
+}
+
+impl std::fmt::Debug for PrincipalCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrincipalCheck")
+    }
+}
+
 /// Configuration for [`FlowEngineAdapter`].
 #[derive(Debug, Clone)]
 pub struct FlowEngineConfig {
@@ -215,6 +243,14 @@ pub struct FlowEngineConfig {
     pub extra_grants: Vec<Grant>,
     /// Principals (in addition to non-tainted `PrincipalId::root()`) authorized to manage flows.
     pub manager_policies: Vec<FlowManagerPolicy>,
+    /// People the host trusts like its owner (`PrincipalId::root()`): they manage every routine
+    /// and scene exactly as the owner does. Asked at each request, so a person given that trust
+    /// while the hub runs has it at once.
+    pub owners: PrincipalCheck,
+    /// People who may see the routines and scenes and activate a scene, without managing
+    /// them. A scene's changes are sent by this engine, so a lock or alarm in it still waits
+    /// for a person's approval.
+    pub scene_users: PrincipalCheck,
     /// Maximum concurrent in-flight `EmitRequest` tasks.
     pub max_concurrent_requests: usize,
     /// Injectable monotonic clock driving `Hold` and `Debounce` timers (defaults to [`SystemFlowClock`]).
@@ -298,6 +334,8 @@ impl FlowEngineConfig {
             initial_scenes: Vec::new(),
             extra_grants: Vec::new(),
             manager_policies: Vec::new(),
+            owners: PrincipalCheck::nobody(),
+            scene_users: PrincipalCheck::nobody(),
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             clock: Arc::new(SystemFlowClock::new()),
             scene_capture_target: GrantTarget::PathGlob(PathGlob::any()),
@@ -376,6 +414,19 @@ impl FlowEngineConfig {
     /// Adds an explicit scoped [`FlowManagerPolicy`].
     pub fn with_manager_policy(mut self, policy: FlowManagerPolicy) -> Self {
         self.manager_policies.push(policy);
+        self
+    }
+
+    /// Trusts whoever `owners` answers for like the owner (see [`FlowEngineConfig::owners`]).
+    pub fn with_owners(mut self, owners: PrincipalCheck) -> Self {
+        self.owners = owners;
+        self
+    }
+
+    /// Lets whoever `users` answers for see routines and scenes and activate scenes (see
+    /// [`FlowEngineConfig::scene_users`]).
+    pub fn with_scene_users(mut self, users: PrincipalCheck) -> Self {
+        self.scene_users = users;
         self
     }
 
@@ -615,7 +666,7 @@ impl FlowEngineAdapter {
     /// Returns `true` for a non-tainted root request (the only principal allowed to
     /// overwrite another principal's Scene).
     fn is_untainted_root(&self, req: &Event) -> bool {
-        req.emitter.is_root()
+        self.is_owner(&req.emitter)
             && !req.provenance.llm_derived
             && !req.provenance.tainted_by_external
     }
@@ -623,8 +674,18 @@ impl FlowEngineAdapter {
     /// Enforces a scoped manager's READ scope over a Scene capture target: it must be
     /// covered by both the trigger and emit target policies, so a manager can never use
     /// Scene capture as an oracle for state outside its policy.
+    /// The owner, or someone the host trusts like the owner.
+    fn is_owner(&self, principal: &PrincipalId) -> bool {
+        principal.is_root() || self.config.owners.holds(principal)
+    }
+
+    /// May see routines and scenes and activate a scene, though not manage them.
+    fn is_scene_user(&self, req: &Event) -> bool {
+        !req.provenance.tainted_by_external && self.config.scene_users.holds(&req.emitter)
+    }
+
     fn authorize_scene_read(&self, req: &Event, target: &GrantTarget) -> Result<(), String> {
-        if req.emitter.is_root() {
+        if self.is_owner(&req.emitter) {
             return Ok(());
         }
         let Some(policy) = self
@@ -633,10 +694,7 @@ impl FlowEngineAdapter {
             .iter()
             .find(|p| p.principal == req.emitter)
         else {
-            return Err(format!(
-                "unauthorized: principal '{}' is not permitted to capture scenes",
-                req.emitter
-            ));
+            return Err("unauthorized: this access is not permitted to save scenes".to_string());
         };
         if !target_covered_by(target, &policy.allowed_trigger_targets)
             || !target_covered_by(target, &policy.allowed_emit_targets)
@@ -653,7 +711,7 @@ impl FlowEngineAdapter {
 
     /// Returns whether a single captured path is inside the caller's emit policy.
     fn path_allowed_for_scene(&self, req: &Event, path: &Path) -> bool {
-        if req.emitter.is_root() {
+        if self.is_owner(&req.emitter) || self.is_scene_user(req) {
             return true;
         }
         let Some(policy) = self
@@ -673,7 +731,7 @@ impl FlowEngineAdapter {
     /// Returns whether every entry of `scene` is inside the caller's emit policy, so
     /// `scene.list` never leaks state payloads outside a scoped manager's policy.
     fn scene_visible_to(&self, req: &Event, scene: &SceneSpec) -> bool {
-        if req.emitter.is_root() {
+        if self.is_owner(&req.emitter) || self.is_scene_user(req) {
             return true;
         }
         scene
@@ -1090,7 +1148,7 @@ impl FlowEngineAdapter {
     ) -> Result<(), String> {
         let is_tainted = req.provenance.llm_derived || req.provenance.tainted_by_external;
 
-        if req.emitter.is_root() {
+        if self.is_owner(&req.emitter) {
             if is_tainted {
                 return Err(
                     "unauthorized: tainted or llm-derived request cannot upsert flows".to_string(),
@@ -1105,10 +1163,7 @@ impl FlowEngineAdapter {
             .iter()
             .find(|p| p.principal == req.emitter)
         else {
-            return Err(format!(
-                "unauthorized: principal '{}' is not permitted to upsert flows",
-                req.emitter
-            ));
+            return Err("unauthorized: this access is not permitted to change routines".to_string());
         };
 
         if is_tainted && !policy.allow_tainted_or_llm {
@@ -1144,7 +1199,7 @@ impl FlowEngineAdapter {
     ) -> Result<(), String> {
         let is_tainted = req.provenance.llm_derived || req.provenance.tainted_by_external;
 
-        if req.emitter.is_root() {
+        if self.is_owner(&req.emitter) {
             if is_tainted {
                 return Err(
                     "unauthorized: tainted or llm-derived request cannot remove flows".to_string(),
@@ -1159,10 +1214,7 @@ impl FlowEngineAdapter {
             .iter()
             .find(|p| p.principal == req.emitter)
         else {
-            return Err(format!(
-                "unauthorized: principal '{}' is not permitted to remove flows",
-                req.emitter
-            ));
+            return Err("unauthorized: this access is not permitted to remove routines".to_string());
         };
 
         if is_tainted && !policy.allow_tainted_or_llm {
@@ -1188,12 +1240,16 @@ impl FlowEngineAdapter {
     /// (`flow.list`, `scene.list`, `flow.simulate`).
     fn authorize_management(&self, req: &Event, action: &str) -> Result<(), String> {
         let is_tainted = req.provenance.llm_derived || req.provenance.tainted_by_external;
-        if req.emitter.is_root() {
+        if self.is_owner(&req.emitter) {
             if is_tainted {
                 return Err(format!(
                     "unauthorized: tainted or llm-derived request cannot {action}"
                 ));
             }
+            return Ok(());
+        }
+        if matches!(action, "list flows" | "list scenes" | "activate scenes") && self.is_scene_user(req)
+        {
             return Ok(());
         }
 
@@ -1204,8 +1260,8 @@ impl FlowEngineAdapter {
             .find(|p| p.principal == req.emitter)
         else {
             return Err(format!(
-                "unauthorized: principal '{}' is not permitted to {action}",
-                req.emitter
+                "unauthorized: this access is not permitted to {}",
+                action.replace("flows", "routines")
             ));
         };
 
@@ -1226,7 +1282,7 @@ impl FlowEngineAdapter {
     /// Enforces that a scoped manager may only capture or activate Scene entries whose
     /// target paths fall inside its allowed emit targets.
     fn authorize_scene_paths(&self, req: &Event, paths: &[Path]) -> Result<(), String> {
-        if req.emitter.is_root() {
+        if self.is_owner(&req.emitter) || self.is_scene_user(req) {
             return Ok(());
         }
         let Some(policy) = self
@@ -1235,10 +1291,7 @@ impl FlowEngineAdapter {
             .iter()
             .find(|p| p.principal == req.emitter)
         else {
-            return Err(format!(
-                "unauthorized: principal '{}' is not permitted to manage scenes",
-                req.emitter
-            ));
+            return Err("unauthorized: this access is not permitted to change scenes".to_string());
         };
         for path in paths {
             let candidate = GrantTarget::ExactPath(path.clone());
@@ -1255,7 +1308,7 @@ impl FlowEngineAdapter {
     /// Enforces a scoped manager's emit-target policy over a whole `FlowSpec`, including
     /// every Script step target.
     fn authorize_spec_targets(&self, req: &Event, spec: &FlowSpec) -> Result<(), String> {
-        if req.emitter.is_root() {
+        if self.is_owner(&req.emitter) {
             return Ok(());
         }
         let Some(policy) = self
@@ -1264,10 +1317,7 @@ impl FlowEngineAdapter {
             .iter()
             .find(|p| p.principal == req.emitter)
         else {
-            return Err(format!(
-                "unauthorized: principal '{}' is not permitted to manage flows",
-                req.emitter
-            ));
+            return Err("unauthorized: this access is not permitted to change routines".to_string());
         };
         if !policy_covers_flow(policy, spec) {
             return Err(format!(

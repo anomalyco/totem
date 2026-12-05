@@ -558,8 +558,8 @@ async fn a_routine_reads_a_lock_that_appears_after_it_started_but_cannot_unlock_
         .unwrap_or_else(|| panic!("the lock is listed: {devices}"));
     assert_eq!(front["state"]["locked"], json!(true), "{front}");
 
-    // 3. Acting is unchanged: the engine's unlock still needs a person. This hub has no
-    // approver connected, so it is refused outright rather than sent.
+    // 3. Acting is unchanged: the engine's unlock still needs a person, so it waits for an
+    // approval nobody gives here and is never sent.
     assert!(
         !matches!(
             engine_request_decision(&daemon),

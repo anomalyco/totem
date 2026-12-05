@@ -93,4 +93,5 @@ token: give the assistant its own `agent` token, as shown above, and set it as
 
 The assistant acts only as itself, with the access you gave it. A change that needs your
 approval waits for you, and no assistant can approve one. The default `agent` role cannot
-unlock a door, open the garage, move a cover or change the alarm at all.
+unlock a door, open the garage, move a cover, open a valve or change the alarm at all; a scene it
+activates that includes one of them waits for your approval.

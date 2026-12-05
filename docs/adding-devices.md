@@ -32,8 +32,8 @@ Passwords and keys you type go into the hub's vault, an encrypted file. The app 
 again. The hub only accepts addresses on your home network, and the integration may contact only
 the address you gave it.
 
-Only the hub's own access token can add, change or remove integrations. Tokens you give to
-family members and apps cannot.
+Only the hub's own access token or an admin's token can add, change or remove integrations.
+Tokens you give to family members, guests and assistants cannot.
 
 ### Change, turn off or remove
 

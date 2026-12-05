@@ -229,10 +229,10 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert!(nest["blocked_reason"].as_str().unwrap().starts_with("Google Nest needs a sign-in"));
     assert!(catalog["integrations"].as_array().unwrap().iter().all(|entry| entry["id"] != "discovery"));
 
-    // A member token may not manage integrations.
+    // A family member's token may not manage integrations (an admin's may, like the owner's).
     let member = daemon
         .state_store()
-        .mint_principal(PrincipalId::new("/principals/alice").unwrap(), PrincipalRole::Admin, "Alice")
+        .mint_principal(PrincipalId::new("/principals/alice").unwrap(), PrincipalRole::Family, "Alice")
         .expect("member token");
     let as_member = Api::new(&daemon, &member.bearer_token);
     let (status, body) = as_member.get("/v1/integrations/catalog").await;
