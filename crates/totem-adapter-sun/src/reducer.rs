@@ -6,19 +6,21 @@
 //! mutability, so the same tick sequence always replays to byte-identical output.
 //!
 //! Outputs:
-//! - one `sun@1` upsert ([`totem_adapter_sdk::SunPosition`]) per tick, plus `"today"` when
-//!   the sun neither rises nor sets in the next day (`"no_sunrise"` in a polar night,
-//!   `"no_sunset"` in a polar day), and
+//! - one `sun@1` upsert ([`totem_adapter_sdk::SunPosition`]) per tick, with whether the sun
+//!   rises and sets on the home's own day (`"rises_today"`, `"sets_today"`), plus `"today"`
+//!   when it does not (`"no_sunrise"`, `"no_sunset"`; in a polar night or day, the one that
+//!   fits the sun being down or up all day), and
 //! - one `sun.transition@1` event ([`SunTransition`]) on the first tick at or after the sunrise
 //!   or sunset the previous tick reported (`next_rising`, `next_setting`), so "at sunset"
 //!   happens when the sun device says sunset is, never at a different horizon.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::pure::{PureReducer, SchemaTag, ThingDelta, ThingKey};
 use totem_adapter_sdk::{ClockTick, SunPosition};
 
-use crate::noaa::{compute_solar_position, SolarCoordinates};
+use crate::noaa::{compute_solar_position, sunrise_sunset_for_date, SolarCoordinates};
 
 /// Canonical schema tag for the solar position state (`sun@1`).
 pub const SUN_SCHEMA_TAG: &str = "sun@1";
@@ -75,15 +77,49 @@ pub const NO_SUNRISE_TODAY: &str = "no_sunrise";
 /// What `"today"` says on a `sun@1` report when the sun does not set in the next day.
 pub const NO_SUNSET_TODAY: &str = "no_sunset";
 
-/// `"no_sunrise"` or `"no_sunset"` when the sun stays down or up for the whole day from `at`.
-pub fn polar_today(pos: &SunPosition, at: DateTime<Utc>) -> Option<&'static str> {
-    let within_a_day = |when: Option<DateTime<Utc>>| when.is_some_and(|w| w - at <= chrono::Duration::hours(24));
-    if pos.above_horizon && !within_a_day(pos.next_setting) {
-        Some(NO_SUNSET_TODAY)
-    } else if !pos.above_horizon && !within_a_day(pos.next_rising) {
-        Some(NO_SUNRISE_TODAY)
-    } else {
-        None
+/// Whether the sun rises and whether it sets on one of the home's days.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SunDay {
+    /// A sunrise falls on that day, earlier or later than now.
+    pub rises: bool,
+    /// A sunset falls on that day, earlier or later than now.
+    pub sets: bool,
+}
+
+/// The home's day `at` falls on, in `zone` (the computer's own zone when `None`).
+fn home_date(zone: Option<Tz>, at: DateTime<Utc>) -> NaiveDate {
+    match zone {
+        Some(zone) => at.with_timezone(&zone).date_naive(),
+        None => at.with_timezone(&chrono::Local).date_naive(),
+    }
+}
+
+/// Whether the sun rises and sets at `coordinates` on the home's day that `at` falls on: the
+/// day from the home's midnight to the next, in `zone`, never "the next 24 hours".
+pub fn sun_day(coordinates: SolarCoordinates, zone: Option<Tz>, at: DateTime<Utc>) -> SunDay {
+    let today = home_date(zone, at);
+    let mut day = SunDay { rises: false, sets: false };
+    // A local day spans parts of up to three UTC days, and a crossing worked out for one UTC
+    // date can fall on the date before or after it.
+    for offset in -2..=2 {
+        let Some(date) = today.checked_add_signed(Duration::days(offset)) else { continue };
+        let (rising, setting) = sunrise_sunset_for_date(coordinates, date);
+        day.rises |= rising.is_some_and(|r| home_date(zone, r) == today);
+        day.sets |= setting.is_some_and(|s| home_date(zone, s) == today);
+    }
+    day
+}
+
+/// What `"today"` says for `day`: `None` when the sun rises and sets, else what does not
+/// happen. With neither, the sun is down all day (`"no_sunrise"`) or up all day
+/// (`"no_sunset"`), as `above_horizon` says.
+pub fn today_word(above_horizon: bool, day: SunDay) -> Option<&'static str> {
+    match (day.rises, day.sets) {
+        (true, true) => None,
+        (false, true) => Some(NO_SUNRISE_TODAY),
+        (true, false) => Some(NO_SUNSET_TODAY),
+        (false, false) if above_horizon => Some(NO_SUNSET_TODAY),
+        (false, false) => Some(NO_SUNRISE_TODAY),
     }
 }
 
@@ -92,6 +128,9 @@ pub fn polar_today(pos: &SunPosition, at: DateTime<Utc>) -> Option<&'static str>
 pub struct SunReducer {
     coordinates: SolarCoordinates,
     thing_key: ThingKey,
+    /// The home's time zone, which says where its day starts and ends; the computer's own
+    /// zone when `None`.
+    zone: Option<Tz>,
 }
 
 impl SunReducer {
@@ -100,7 +139,14 @@ impl SunReducer {
         Self {
             coordinates,
             thing_key: ThingKey::new(DEFAULT_SUN_KEY).expect("static sun key valid"),
+            zone: None,
         }
+    }
+
+    /// Reads "today" as the home's day in `zone`.
+    pub fn with_zone(mut self, zone: Tz) -> Self {
+        self.zone = Some(zone);
+        self
     }
 
     /// Overrides the relative thing key the reducer writes to.
@@ -146,8 +192,13 @@ impl PureReducer for SunReducer {
         };
 
         let mut report = serde_json::to_value(&pos).expect("SunPosition serializes");
-        if let (Some(today), Some(fields)) = (polar_today(&pos, now), report.as_object_mut()) {
-            fields.insert("today".to_owned(), serde_json::Value::from(today));
+        let day = sun_day(self.coordinates, self.zone, now);
+        if let Some(fields) = report.as_object_mut() {
+            fields.insert("rises_today".to_owned(), serde_json::Value::from(day.rises));
+            fields.insert("sets_today".to_owned(), serde_json::Value::from(day.sets));
+            if let Some(today) = today_word(pos.above_horizon, day) {
+                fields.insert("today".to_owned(), serde_json::Value::from(today));
+            }
         }
         let mut deltas = Vec::with_capacity(1 + crossings.len());
         deltas.push(ThingDelta::Upsert {
@@ -381,6 +432,16 @@ mod tests {
             assert!(pos[0].next_rising.is_none());
             assert!(pos[0].next_setting.is_none());
         }
+    }
+
+    #[test]
+    fn today_says_what_does_not_happen_on_the_homes_day() {
+        let both = SunDay { rises: true, sets: true };
+        assert_eq!(today_word(true, both), None);
+        assert_eq!(today_word(false, SunDay { rises: false, sets: true }), Some(NO_SUNRISE_TODAY));
+        assert_eq!(today_word(true, SunDay { rises: true, sets: false }), Some(NO_SUNSET_TODAY));
+        assert_eq!(today_word(true, SunDay { rises: false, sets: false }), Some(NO_SUNSET_TODAY));
+        assert_eq!(today_word(false, SunDay { rises: false, sets: false }), Some(NO_SUNRISE_TODAY));
     }
 
     #[test]

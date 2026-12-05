@@ -1021,7 +1021,12 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
     match id {
         "sun" => {
             let schedules = config.clock.as_ref().filter(|clock| clock.enabled).map_or(&[][..], |clock| &clock.schedules[..]);
-            start_sun_adapter(supervisor, grants, section!(sun), ctx.clock_driver.as_ref(), schedules).await
+            // "Today" for the sun is the home's day, in the home's time zone.
+            let zone = match config.daemon.home_zone() {
+                Ok(totem_adapter_flow::HomeZone::Named(zone)) => Some(zone),
+                _ => None,
+            };
+            start_sun_adapter(supervisor, grants, section!(sun), zone, ctx.clock_driver.as_ref(), schedules).await
         }
         "discovery" => start_discovery_adapter(supervisor, grants, section!(discovery)),
         "setup" => start_setup_adapter(supervisor, grants, section!(setup), vault).await,
@@ -1232,6 +1237,7 @@ async fn start_sun_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     sun: &crate::config::SunSection,
+    zone: Option<chrono_tz::Tz>,
     clock: Option<&ClockDriver>,
     schedules: &[crate::config::ClockScheduleConfig],
 ) -> Result<(), DaemonError> {
@@ -1239,7 +1245,8 @@ async fn start_sun_adapter(
         .map_err(|err| adapter_failed("sun", err))?;
     let sun_config = SunConfig::new(coordinates)
         .with_clock_glob(sun.clock_glob.clone())
-        .with_emit_on_start(sun.emit_on_start);
+        .with_emit_on_start(sun.emit_on_start)
+        .with_zone(zone);
     let app = Arc::new(build_sun_adapter(sun_config).map_err(|err| adapter_failed("sun", err))?);
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
