@@ -100,6 +100,46 @@ async fn concurrent_counter_increments_never_lose_an_update() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_toggles_of_a_switch_each_flip_it_exactly_once() {
+    const PATH: &str = "/helpers/porch_light";
+    // Odd, and below the bus's cap on one sender's pending Requests (64).
+    const REQUESTS: usize = 61;
+
+    let harness = Arc::new(TestHarness::new());
+    let app = common::helpers_app(HelpersConfig::new("/helpers").with_input_boolean(
+        totem_adapter_helpers::input_boolean::InputBooleanConfig::new(PATH, "Porch light", false),
+    ))
+    .expect("adapter builds");
+    common::mount_helpers(&harness, app).await.expect("mounts");
+
+    let mut tasks = Vec::with_capacity(REQUESTS);
+    for _ in 0..REQUESTS {
+        let harness = Arc::clone(&harness);
+        tasks.push(tokio::spawn(async move {
+            harness
+                .request(PATH, schemas::switch_toggle_request(), json!({}))
+                .await
+        }));
+    }
+    let mut answered_on = 0usize;
+    for task in tasks {
+        let event = task.await.expect("task joins").expect("request resolves");
+        assert_response(&event, "concurrent toggle");
+        if event.payload["on"] == json!(true) {
+            answered_on += 1;
+        }
+    }
+
+    // From off, one flip at a time: the answers alternate on, off, on, ... and the switch
+    // ends on after an odd number of toggles.
+    assert_eq!(answered_on, REQUESTS.div_ceil(2), "each toggle answers the state it left");
+    for schema in [switch(), schemas::helper_boolean()] {
+        let retained = common::retained_payload(&harness, PATH, &schema).expect("retained state");
+        assert_eq!(retained, json!({ "on": true }), "{schema} after {REQUESTS} toggles");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_select_steps_all_land() {
     const PATH: &str = "/helpers/house_mode";
     const REQUESTS: usize = 12;

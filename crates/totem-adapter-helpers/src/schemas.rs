@@ -27,6 +27,16 @@ pub fn helper_boolean() -> SchemaName {
     SchemaName::parse("helper.boolean@1").expect("static schema valid")
 }
 
+/// Canonical schema name for `switch.toggle.request@1`: flip a switch where its state is held.
+///
+/// A person or a routine asking to toggle must never read the state and then send "on" or
+/// "off": two toggles arriving together would both read the same state and one flip would
+/// be lost. This Request carries no value; the switch decides from what it holds, one
+/// Request at a time, and answers with the state it left.
+pub fn switch_toggle_request() -> SchemaName {
+    SchemaName::parse("switch.toggle.request@1").expect("static schema valid")
+}
+
 /// Canonical schema name for `helper.number@1` (retained bounded numeric state).
 pub fn helper_number() -> SchemaName {
     SchemaName::parse("helper.number@1").expect("static schema valid")
@@ -131,6 +141,16 @@ pub fn helper_boolean_schema() -> Schema {
     .with_retained(true)
     .with_safety(SafetyClass::Standard)
     .with_description("Retained user-held boolean state, switch@1 compatible")
+}
+
+/// Descriptor for `switch.toggle.request@1` (a Request with no fields, `SafetyClass::Standard`).
+pub fn switch_toggle_request_schema() -> Schema {
+    Schema::new(
+        switch_toggle_request(),
+        json!({ "type": "object", "additionalProperties": false }),
+    )
+    .with_safety(SafetyClass::Standard)
+    .with_description("Flip a switch where its state is held; answers with the state it left")
 }
 
 /// Descriptor for `helper.number@1` (retained, `SafetyClass::Standard`).
@@ -445,6 +465,7 @@ pub fn power_watts_schema() -> Schema {
 pub fn all_schemas() -> Vec<Schema> {
     vec![
         helper_boolean_schema(),
+        switch_toggle_request_schema(),
         helper_number_schema(),
         helper_number_request_schema(),
         helper_select_schema(),
@@ -485,6 +506,11 @@ impl TypedSchema for InputBooleanState {
         helper_boolean_schema()
     }
 }
+
+/// Payload for `switch.toggle.request@1`: nothing, so a typo can never be read as a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchToggleRequest {}
 
 /// Payload for `helper.number@1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

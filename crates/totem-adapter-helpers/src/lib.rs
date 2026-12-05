@@ -5,7 +5,7 @@
 //!
 //! | Area | Thing | State Fact | Request |
 //! | --- | --- | --- | --- |
-//! | Input helper | input boolean | `helper.boolean@1` (+ `switch@1` mirror) | `switch@1`, `helper.boolean@1` |
+//! | Input helper | input boolean | `helper.boolean@1` (+ `switch@1` mirror) | `switch@1`, `helper.boolean@1`, `switch.toggle.request@1` |
 //! | Input helper | input number | `helper.number@1` | `helper.number.request@1` |
 //! | Input helper | input select | `helper.select@1` | `helper.select.request@1` |
 //! | Input helper | counter | `helper.counter@1` | `helper.counter.request@1` |
