@@ -48,6 +48,14 @@
 //! `camera.stream.request@1` never dials the camera: it reads the upstream the poll loop
 //! cached, and is refused when that cache is empty.
 //!
+//! # Several cameras
+//!
+//! One adapter serves one camera. A home with several runs one adapter per camera, each named
+//! with [`CameraAdapterConfig::with_adapter_name`], so each has its own principal, grants,
+//! credential and connection health. A camera that does not answer, at start or later, reads
+//! as down with the reason and keeps trying on its own; it never fails its adapter, so it never
+//! stops another camera.
+//!
 //! # Privacy: `detection@1` and `doorbell.ring@1`
 //!
 //! Invariant 11 names camera events `private`, but `totem-core`'s `Schema` has no `private`

@@ -74,7 +74,14 @@
 //! The adapter emits `availability@1` on the camera Thing: `up` once after the startup probe
 //! succeeds, `down` with a bounded credential-free `reason` after
 //! [`AVAILABILITY_FAILURE_THRESHOLD`] consecutive failed polls (a backend error or an
-//! adapter-side timeout), and `up` again on recovery. It never emits `stale`. The
+//! adapter-side timeout), and `up` again on recovery. It never emits `stale`.
+//!
+//! A camera that does not answer at start does **not** fail the adapter: a home has several
+//! cameras, the hub watches every camera adapter of the integration together, and one failed
+//! adapter would stop the others. Instead the camera reads as `down` with the reason, its
+//! connection health says it is not connected, nothing it has not seen is published (no
+//! `camera.info@1`, no media source, no stream offer), and every poll tick tries to bring it up
+//! again until it answers. The
 //! `availability_down` flag is only flipped **after** the corresponding event was emitted
 //! successfully, so a failed emit leaves the flag and the retained state agreeing and the next
 //! tick retries.
@@ -153,8 +160,15 @@ pub use crate::stream::MAX_OFFERS_LIMIT;
 /// Re-exported from [`crate::stream`] for the same reason as [`MAX_OFFERS_LIMIT`].
 pub use crate::stream::MAX_OFFERS_PER_PRINCIPAL_LIMIT;
 
-/// Adapter name, and therefore the `/adapters/totem-adapter-camera` principal.
+/// Default adapter name, and therefore the `/adapters/totem-adapter-camera` principal.
+///
+/// Each camera runs as its own adapter. A home with one camera may keep this name; every
+/// further camera needs its own ([`CameraAdapterConfig::with_adapter_name`]), because a
+/// principal can be registered only once.
 pub const ADAPTER_NAME: &str = "totem-adapter-camera";
+
+/// Longest adapter name accepted, in bytes.
+pub const MAX_ADAPTER_NAME_LEN: usize = 128;
 
 /// Default network egress this adapter declares: loopback only.
 ///
@@ -214,6 +228,9 @@ pub const MAX_ERROR_MESSAGE_LEN: usize = 200;
 /// and a secret handle that is not a short opaque token.
 #[derive(Debug, Clone)]
 pub struct CameraAdapterConfig {
+    /// Name this camera's adapter runs as; its principal is `/adapters/<adapter_name>`.
+    /// Defaults to [`ADAPTER_NAME`]. Every camera on one hub needs its own.
+    pub adapter_name: String,
     /// The camera Thing's path, for example `/home/cameras/camera_1`.
     pub path: String,
     /// `totem-media-proxy` source id for this camera, `[A-Za-z0-9_-]` and at most 64 characters.
@@ -276,6 +293,7 @@ impl CameraAdapterConfig {
         proxy_base: Url,
     ) -> CameraResult<Self> {
         let config = Self {
+            adapter_name: ADAPTER_NAME.to_string(),
             path: path.into(),
             source_id: source_id.into(),
             proxy_base,
@@ -291,6 +309,27 @@ impl CameraAdapterConfig {
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// Names the adapter this camera runs as, so several cameras can run side by side: each
+    /// gets its own principal `/adapters/<name>`, its own grants and its own secrets.
+    ///
+    /// The name is 1 to [`MAX_ADAPTER_NAME_LEN`] bytes of `[A-Za-z0-9._-]`, and not `.` or `..`.
+    pub fn with_adapter_name(mut self, name: impl Into<String>) -> CameraResult<Self> {
+        let name = name.into();
+        if !is_valid_adapter_name(&name) {
+            return Err(adapter_name_error());
+        }
+        self.adapter_name = name;
+        Ok(self)
+    }
+
+    /// The principal this camera's adapter runs as: `/adapters/<adapter_name>`.
+    pub fn principal(&self) -> CameraResult<PrincipalId> {
+        if !is_valid_adapter_name(&self.adapter_name) {
+            return Err(adapter_name_error());
+        }
+        PrincipalId::new(format!("/adapters/{}", self.adapter_name)).map_err(CameraError::Core)
     }
 
     /// Sets the poll interval, clamping it to [`MIN_POLL_INTERVAL`]..=[`MAX_POLL_INTERVAL`].
@@ -455,6 +494,9 @@ impl CameraAdapterConfig {
     /// broker's ([`crate::stream::StreamBrokerConfig::validate`]), so a configuration this
     /// accepts is never rejected later by the broker.
     pub fn validate(&self) -> CameraResult<()> {
+        if !is_valid_adapter_name(&self.adapter_name) {
+            return Err(adapter_name_error());
+        }
         validate_thing_path(&self.path)?;
 
         if !is_valid_source_id(&self.source_id) {
@@ -754,7 +796,8 @@ impl CameraAdapter {
             availability_down: AtomicBool::new(false),
         };
 
-        let mut builder = AdapterApp::builder(ADAPTER_NAME, owned_prefix.as_str())
+        let principal = self.config.principal()?;
+        let mut builder = AdapterApp::builder(self.config.adapter_name.as_str(), owned_prefix.as_str())
             .map_err(CameraError::Sdk)?
             .version(env!("CARGO_PKG_VERSION"))
             // The manifest's egress rule and the policy a backend must use come from the same
@@ -775,8 +818,7 @@ impl CameraAdapter {
             // are installed, and an `ExactPath` grant would otherwise downgrade to `Ask`.
             .grant(
                 Grant::new(
-                    PrincipalId::new(format!("/adapters/{ADAPTER_NAME}"))
-                        .map_err(CameraError::Core)?,
+                    principal,
                     BusAction::Receive,
                     GrantTarget::ExactPath(camera_path),
                     SchemaPattern::Exact(media_stream_schema_name()),
@@ -821,23 +863,26 @@ impl CameraAdapter {
         });
 
         let run_path = self.config.path.clone();
+        let run_source_id = self.config.source_id.clone();
         builder = builder.on_run(move |rt: AdapterRuntime<CameraState>| {
             let path = run_path.clone();
-            async move { poll_loop(rt, path).await }
+            let source_id = run_source_id.clone();
+            async move { poll_loop(rt, path, source_id).await }
         });
 
         builder.build().map_err(CameraError::Sdk)
     }
 }
 
-/// Startup hook: probe, cache the stream source, register the upstream source, then publish
-/// the retained camera info and `availability@1` with `status: "up"`.
+/// Startup hook: resets what a previous run left behind, then tries to bring the camera up.
 ///
-/// A probe failure fails startup on purpose. An adapter that mounts a camera it cannot reach
-/// would advertise a Thing that claims nothing and answers nothing, and readiness would be a
-/// lie; the supervisor reports the failure instead. The probe and the stream-source call are
-/// each wrapped in the adapter-side startup timeout ([`CameraState::startup_timeout`]), so a
-/// hanging backend cannot stall startup forever, and every await is raced against shutdown.
+/// A camera that does not answer does **not** fail startup. The hub watches every camera
+/// adapter of the integration together, so one failed adapter would stop every other camera
+/// of the home. Instead the camera reads as down with the reason (`availability@1` and the
+/// adapter's connection health), nothing it has not seen is published, and the poll loop tries
+/// again on every tick. The probe and the stream-source call are each wrapped in the
+/// adapter-side startup timeout ([`CameraState::startup_timeout`]), and every await is raced
+/// against shutdown.
 ///
 /// The shared availability state is reset first: `CameraState` outlives a single run, so a
 /// restart must not inherit a stuck `down` flag or a stale cached source or capability set from
@@ -848,7 +893,6 @@ async fn initialize(
     source_id: String,
 ) -> SdkResult<()> {
     let state = rt.state();
-    let bound = state.startup_timeout;
 
     // A restarted adapter must not report a previous generation's availability or serve a
     // previous generation's upstream.
@@ -863,85 +907,159 @@ async fn initialize(
         *guard = None;
     }
 
-    let capabilities = match bounded_backend_call(
-        &rt,
-        bound,
-        "camera_probe_failed",
-        "the camera backend did not answer the startup probe within the adapter timeout",
-        state.backend.probe(),
-    )
-    .await
-    {
-        Some(result) => result?,
-        None => return Ok(()),
-    };
-    capabilities
-        .validate()
-        .map_err(|err| sdk_error("invalid_camera_capabilities", &err))?;
+    try_bring_up(&rt, path.as_str(), source_id.as_str()).await;
+    Ok(())
+}
 
+/// Tries once to bring the camera up and reports the outcome: connected, or not connected
+/// with the reason (and `availability@1` down, once). Returns `true` when the camera is up.
+async fn try_bring_up(rt: &AdapterRuntime<CameraState>, path: &str, source_id: &str) -> bool {
+    match bring_up(rt, path, source_id).await {
+        Ok(BringUp::Up) => {
+            rt.connected();
+            true
+        }
+        Ok(BringUp::ShuttingDown) => false,
+        Err(err) => {
+            let reason = health_reason(&err);
+            tracing::warn!(
+                error = %safe_message(&err),
+                "the camera could not be reached; trying again on the next tick"
+            );
+            rt.not_connected(reason.as_str());
+            report_down(rt.state(), rt, path, reason);
+            false
+        }
+    }
+}
+
+/// What one attempt to bring the camera up ended with, short of an error.
+enum BringUp {
+    /// The camera answered: its info, stream source and `availability@1` up are published.
+    Up,
+    /// The adapter is shutting down; nothing was published.
+    ShuttingDown,
+}
+
+/// Probes the camera, caches its stream source, registers the upstream source, then publishes
+/// the retained camera info and `availability@1` with `status: "up"`.
+///
+/// Nothing is published unless every step succeeded, so a camera that was never reached never
+/// advertises capabilities or a stream it does not have.
+async fn bring_up(
+    rt: &AdapterRuntime<CameraState>,
+    path: &str,
+    source_id: &str,
+) -> CameraResult<BringUp> {
+    let state = rt.state();
+    let bound = state.startup_timeout;
+
+    let Some(capabilities) = bounded_camera_call(rt, bound, state.backend.probe()).await else {
+        return Ok(BringUp::ShuttingDown);
+    };
+    let capabilities = capabilities?;
+    capabilities.validate()?;
+
+    let thing = rt.thing(path).ok_or_else(|| CameraError::Backend {
+        backend: state.backend.name().to_string(),
+        message: "the camera Thing is not mounted under this adapter".to_string(),
+    })?;
+
+    // The upstream is fetched here and cached, so no camera.stream.request@1 ever costs an
+    // authenticated round trip to the camera. Only the poll loop refreshes it later.
+    let Some(upstream) = bounded_camera_call(rt, bound, state.backend.stream_source()).await
+    else {
+        return Ok(BringUp::ShuttingDown);
+    };
+    let upstream = upstream?;
+
+    if let Some(registry) = state.registry.as_ref() {
+        let source = upstream.to_media_source(source_id, thing.id(), thing.path())?;
+        // A previous attempt may have registered the source before a later step failed.
+        registry.unregister_source(source_id);
+        registry
+            .register_source(source)
+            .await
+            // The proxy's own messages are deliberately generic and carry no URL or header.
+            .map_err(|err| CameraError::SourceRejected(err.to_string()))?;
+    }
+
+    let info = capabilities.to_info(state.backend.name(), monotonic_utc_now())?;
     {
         let mut guard = state.capabilities.write();
         *guard = Some(capabilities);
     }
-
-    let thing = rt.thing(path.as_str()).ok_or_else(|| {
-        SdkError::handler(
-            "thing_not_mounted",
-            "the camera Thing is not mounted under this adapter",
-        )
-    })?;
-
-    // The upstream is fetched exactly once here and cached, so no camera.stream.request@1 ever
-    // costs an authenticated round trip to the camera. Only the poll loop refreshes it later.
-    let upstream = match bounded_backend_call(
-        &rt,
-        bound,
-        "stream_source_failed",
-        "the camera backend did not answer the stream source request within the adapter timeout",
-        state.backend.stream_source(),
-    )
-    .await
-    {
-        Some(result) => result?,
-        None => return Ok(()),
-    };
-
-    if let Some(registry) = state.registry.as_ref() {
-        let source = upstream
-            .to_media_source(source_id.as_str(), thing.id(), thing.path())
-            .map_err(|err| sdk_error("source_rejected", &err))?;
-        registry.register_source(source).await.map_err(|err| {
-            // The proxy's own messages are deliberately generic and carry no URL or header.
-            let rejected = CameraError::SourceRejected(err.to_string());
-            sdk_error("source_rejected", &rejected)
-        })?;
-    }
-
     {
         let mut guard = state.stream_source.write();
         *guard = Some(upstream);
     }
 
-    let info = {
-        let stored = state.capabilities.read();
-        let capabilities = stored.as_ref().ok_or_else(|| {
-            SdkError::handler(
-                "capabilities_missing",
-                "camera capabilities were not stored by the probe",
-            )
-        })?;
-        capabilities
-            .to_info(state.backend.name(), monotonic_utc_now())
-            .map_err(|err| sdk_error("invalid_camera_capabilities", &err))?
-    };
-
-    let payload = serde_json::to_value(&info)?;
+    let payload = serde_json::to_value(&info)
+        .map_err(|err| CameraError::InvalidPayload(err.to_string()))?;
     thing.emit(camera_info(), payload)?;
 
-    // The probe succeeded, so the source is up. This is the only `up` emitted at startup, and
-    // the flag is only left as "not down" because it was reset above and no failure happened.
+    // The camera answered, so it is up. The flag is cleared only once the event is on the bus.
     emit_availability(&thing, &Availability::up())?;
-    Ok(())
+    state.consecutive_poll_failures.store(0, Ordering::Relaxed);
+    state.availability_down.store(false, Ordering::Relaxed);
+    Ok(BringUp::Up)
+}
+
+/// Runs one backend call under `bound`, racing it against shutdown. `None` means shutdown came
+/// first; a timeout is a backend error in plain words.
+async fn bounded_camera_call<T, F>(
+    rt: &AdapterRuntime<CameraState>,
+    bound: Duration,
+    future: F,
+) -> Option<CameraResult<T>>
+where
+    F: std::future::Future<Output = CameraResult<T>>,
+{
+    let mut shutdown = rt.shutdown();
+    tokio::select! {
+        biased;
+        changed = shutdown.changed() => {
+            let _ = changed;
+            None
+        }
+        result = tokio::time::timeout(bound, future) => Some(match result {
+            Ok(outcome) => outcome,
+            Err(_) => Err(CameraError::Backend {
+                backend: rt.state().backend.name().to_string(),
+                message: "the camera did not answer in time (timeout)".to_string(),
+            }),
+        }),
+    }
+}
+
+/// Says the camera is down, with `reason`, unless that was already said.
+fn report_down(state: &CameraState, rt: &AdapterRuntime<CameraState>, path: &str, reason: String) {
+    if state.availability_down.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(thing) = rt.thing(path) else {
+        return;
+    };
+    match emit_availability(&thing, &Availability::down(reason)) {
+        Ok(()) => state.availability_down.store(true, Ordering::Relaxed),
+        Err(err) => tracing::warn!(error = %err, "failed to emit a down availability event"),
+    }
+}
+
+/// Why the camera is not working, in words a person can act on, for the camera's own health
+/// and `availability@1`. Never names an address or a credential.
+fn health_reason(err: &CameraError) -> String {
+    let reason = match err {
+        CameraError::Backend { message, .. } => message.clone(),
+        CameraError::Unsupported(message) if message.contains("credentials") => {
+            "the camera refused the saved user name or password (unauthorized)".to_string()
+        }
+        CameraError::EgressDenied(_) => {
+            "the camera's address is outside the addresses saved for it".to_string()
+        }
+        other => other.to_string(),
+    };
+    sanitize_message(&reason)
 }
 
 /// Refuses a request that does not target this adapter's camera Thing.
@@ -1106,8 +1224,9 @@ async fn handle_ptz_request(req: RequestContext<CameraState>) -> SdkResult<Handl
 /// After [`AVAILABILITY_FAILURE_THRESHOLD`] consecutive failures the camera is reported
 /// `down` through `availability@1`. The first successful poll afterwards reports `up` again and
 /// refreshes the cached stream source, re-registering it with the media proxy when the upstream
-/// changed.
-async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String) -> SdkResult<()> {
+/// changed. A camera that has not answered since start is not polled: each tick tries to bring
+/// it up instead.
+async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String, source_id: String) -> SdkResult<()> {
     let state = rt.state();
     let mut shutdown = rt.shutdown();
 
@@ -1137,6 +1256,12 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String) -> SdkResult<(
             tracing::debug!(pruned, "pruned expired camera stream offers");
         }
 
+        let reached = state.capabilities.read().is_some();
+        if !reached {
+            try_bring_up(&rt, path.as_str(), source_id.as_str()).await;
+            continue;
+        }
+
         let polled = tokio::select! {
             biased;
             changed = shutdown.changed() => {
@@ -1149,8 +1274,7 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String) -> SdkResult<(
                 Ok(inner) => inner,
                 Err(_) => Err(CameraError::Backend {
                     backend: state.backend.name().to_string(),
-                    message: "the backend did not answer the poll within the adapter timeout"
-                        .to_string(),
+                    message: "the camera did not answer in time (timeout)".to_string(),
                 }),
             },
         };
@@ -1162,8 +1286,9 @@ async fn poll_loop(rt: AdapterRuntime<CameraState>, path: String) -> SdkResult<(
                     error = %safe_message(&err),
                     "camera poll failed; retrying on the next tick"
                 );
-                rt.not_connected(safe_message(&err));
-                record_poll_failure(state, &rt, path.as_str());
+                let reason = health_reason(&err);
+                rt.not_connected(reason.as_str());
+                record_poll_failure(state, &rt, path.as_str(), reason);
                 continue;
             }
         };
@@ -1308,7 +1433,12 @@ fn sources_match(left: &BackendStreamSource, right: &BackendStreamSource) -> boo
 /// it, so dropping it would only turn every stream request into a refusal during an outage.
 /// The poll loop refreshes it on the next successful tick instead. The `down` flag is set only
 /// after the event was emitted, so a failed emit is retried on the next tick.
-fn record_poll_failure(state: &CameraState, rt: &AdapterRuntime<CameraState>, path: &str) {
+fn record_poll_failure(
+    state: &CameraState,
+    rt: &AdapterRuntime<CameraState>,
+    path: &str,
+    reason: String,
+) {
     let failures = state
         .consecutive_poll_failures
         .fetch_add(1, Ordering::Relaxed)
@@ -1316,19 +1446,12 @@ fn record_poll_failure(state: &CameraState, rt: &AdapterRuntime<CameraState>, pa
     if failures < AVAILABILITY_FAILURE_THRESHOLD {
         return;
     }
-    if state.availability_down.load(Ordering::Relaxed) {
-        return;
-    }
-    let Some(thing) = rt.thing(path) else {
-        return;
-    };
-    let reason = format!(
-        "the camera backend failed {failures} polls in a row (last failure was logged by the adapter)"
+    report_down(
+        state,
+        rt,
+        path,
+        sanitize_message(&format!("{reason} ({failures} checks in a row)")),
     );
-    match emit_availability(&thing, &Availability::down(reason)) {
-        Ok(()) => state.availability_down.store(true, Ordering::Relaxed),
-        Err(err) => tracing::warn!(error = %err, "failed to emit a down availability event"),
-    }
 }
 
 /// Emits one validated `availability@1` Fact on the camera Thing.
@@ -1447,6 +1570,24 @@ fn is_valid_secret_handle(handle: &str) -> bool {
         && handle.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
 }
 
+/// Returns `true` for an adapter name: 1 to [`MAX_ADAPTER_NAME_LEN`] bytes of
+/// `[A-Za-z0-9._-]`, not `.` or `..`, so `/adapters/<name>` is one principal segment.
+fn is_valid_adapter_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_ADAPTER_NAME_LEN
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn adapter_name_error() -> CameraError {
+    CameraError::InvalidConfig(format!(
+        "adapter_name must be 1 to {MAX_ADAPTER_NAME_LEN} bytes of [A-Za-z0-9._-]"
+    ))
+}
+
 /// Maps a [`CameraError`] onto a structured handler error with a redacted message.
 fn sdk_error(code: &str, err: &CameraError) -> SdkError {
     SdkError::handler(code, safe_message(err))
@@ -1563,6 +1704,45 @@ mod tests {
 
         async fn ptz(&self, command: &PtzCommand) -> CameraResult<crate::backend::PtzOutcome> {
             backend().ptz(command).await
+        }
+    }
+
+    /// Several cameras run side by side: each has its own principal, and the grant that lets
+    /// the media proxy carry its video names that camera's adapter and its own path only.
+    #[test]
+    fn each_named_camera_runs_as_its_own_adapter() {
+        assert_eq!(config().adapter_name, ADAPTER_NAME, "an unnamed camera keeps the old name");
+        let build = |name: &str, path: &str| {
+            let config = CameraAdapterConfig::new(path, name, proxy_base())
+                .expect("valid")
+                .with_adapter_name(format!("camera-{name}"))
+                .expect("a valid name");
+            CameraAdapter::new(config, backend())
+                .expect("builds")
+                .build()
+                .expect("app")
+        };
+        let porch = build("porch", "/cameras/porch");
+        let garden = build("garden", "/cameras/garden");
+        for (app, name, path) in [(&porch, "porch", "/cameras/porch"), (&garden, "garden", "/cameras/garden")] {
+            let manifest = app.manifest();
+            let principal = PrincipalId::new(format!("/adapters/camera-{name}")).expect("principal");
+            assert_eq!(manifest.principal, principal);
+            let media: Vec<_> = manifest
+                .bus_grants
+                .iter()
+                .filter(|grant| grant.schema == SchemaPattern::Exact(media_stream_schema_name()))
+                .collect();
+            assert_eq!(media.len(), 1);
+            assert_eq!(media[0].principal, principal);
+            assert_eq!(
+                media[0].target,
+                GrantTarget::ExactPath(Path::new(path).expect("path"))
+            );
+        }
+
+        for bad in ["", ".", "..", "camera/porch", "camera porch", &"c".repeat(MAX_ADAPTER_NAME_LEN + 1)] {
+            assert!(config().with_adapter_name(bad).is_err(), "{bad:?} must be refused");
         }
     }
 
