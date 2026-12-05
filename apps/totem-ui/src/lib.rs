@@ -2347,7 +2347,7 @@ mod tests {
             }
             let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
             assert!(
-                nodes.iter().any(|n| n["t"] == "Cameras: 1 of 2 devices is not answering. It may not update. Open integrations"),
+                nodes.iter().any(|n| n["t"] == "Cameras: 1 of 2 devices is not answering. Open integrations"),
                 "{name}: Home says one camera is not answering"
             );
             assert!(nodes.iter().any(|n| n["t"] == "Unavailable"), "{name}: the garden camera says it is unavailable");

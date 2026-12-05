@@ -209,11 +209,8 @@ pub fn home_notice<'a>(statuses: &[IntegrationStatus], owners: impl IntoIterator
         [] => None,
         [one] if one.health() == Health::PartlyWorking => Some(match not_answering(one) {
             // The hub's count: "1 of 2 devices is not answering".
-            Some((count, single)) => format!(
-                "{}: {count} not answering. {} may not update.",
-                one.name,
-                if single { "It" } else { "They" }
-            ),
+            // Short enough for a phone's width: the row of the device says which one.
+            Some(count) => format!("{}: {count} not answering.", one.name),
             None => format!("Some {} devices are not answering. They may not update.", one.name),
         }),
         [one] => Some(format!("{} is not working. Its devices may not update.", one.name)),
@@ -224,16 +221,14 @@ pub fn home_notice<'a>(statuses: &[IntegrationStatus], owners: impl IntoIterator
     }
 }
 
-/// "1 of 2 devices is" from the hub's "1 of 2 devices is not answering...", and whether it
-/// is one device; `None` when the message gives no count.
-fn not_answering(status: &IntegrationStatus) -> Option<(String, bool)> {
+/// "1 of 2 devices is" from the hub's "1 of 2 devices is not answering..."; `None` when the
+/// message gives no count.
+fn not_answering(status: &IntegrationStatus) -> Option<String> {
     let (count, _) = status.message.as_deref()?.split_once(" not answering")?;
     let words: Vec<&str> = count.split_whitespace().collect();
     match words.as_slice() {
-        [n, "of", m, "device" | "devices", verb @ ("is" | "are")]
-            if n.parse::<u32>().is_ok() && m.parse::<u32>().is_ok() =>
-        {
-            Some((count.to_owned(), *verb == "is"))
+        [n, "of", m, "device" | "devices", "is" | "are"] if n.parse::<u32>().is_ok() && m.parse::<u32>().is_ok() => {
+            Some(count.to_owned())
         }
         _ => None,
     }
@@ -411,7 +406,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             home_notice(&[partly], ["/adapters/shelly-porch-light"]).as_deref(),
-            Some("Shelly: 1 of 2 devices is not answering. It may not update."),
+            Some("Shelly: 1 of 2 devices is not answering."),
             "one adapter per device is named <integration>-<device>"
         );
         // Two cameras, one not answering: never "Cameras's devices".
@@ -423,7 +418,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             home_notice(&[cameras], ["/adapters/camera-garden"]).as_deref(),
-            Some("Cameras: 2 of 3 devices are not answering. They may not update.")
+            Some("Cameras: 2 of 3 devices are not answering.")
         );
         let vague = IntegrationStatus::from_fact(
             "/system/integrations/camera",
