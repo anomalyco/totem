@@ -196,6 +196,14 @@ pub fn build_preview_bundle() -> FixtureBundle {
             &[],
             "/adapters/homekit-controller",
         ),
+        // Sunrise and sunset, which the demo's sunset routines run from.
+        mk_thing(
+            11,
+            "/astronomy/sun",
+            &["sun@1", "sun.transition@1"],
+            &[],
+            "/adapters/sun",
+        ),
     ];
 
     let mut values = BTreeMap::new();

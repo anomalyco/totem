@@ -62,6 +62,13 @@ impl totem_routines::Home for State {
     fn layout(&self) -> &totem_routines::rooms::HomeLayout {
         &self.rooms.layout.home
     }
+
+    /// Connected to a hub, the devices are the hub's whole list (each connection reads it
+    /// afresh), so a routine needing an integration the hub lacks is refused when it is saved,
+    /// with what to add, just as `totem routines add` refuses it. The demo home is made up.
+    fn lists_every_device(&self) -> bool {
+        !self.preview_mode && self.connection.is_connected()
+    }
 }
 
 /// Deadline for a cover move.
@@ -6797,7 +6804,8 @@ mod tests {
     #[test]
     fn saving_a_routine_without_a_live_target_is_refused_with_a_reason() {
         let mut s = connected_state();
-        s.things.clear();
+        // Only Sunrise and sunset, so a sunset routine has what it runs from and no device.
+        s.things.retain(|thing| thing.primary_path == "/astronomy/sun");
         let before = s.flows.len();
         let _ = update(&mut s, Msg::OpenNewRoutine);
         // With no discovered Things there is no hardcoded fallback group to offer, so the

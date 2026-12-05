@@ -23,6 +23,8 @@ pub mod rooms;
 pub mod routine_choices;
 pub mod routine_edit;
 #[cfg(test)]
+mod hub_needs_tests;
+#[cfg(test)]
 mod routine_flow_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sequence_tests;
