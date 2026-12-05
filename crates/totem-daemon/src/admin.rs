@@ -12,7 +12,8 @@
 //! Pairing (Philips Hue's link button) and the found-on-network table use the guided
 //! setup engine ([`totem_adapter_setup::FlowRegistry`]) directly, so `[setup]` can stay
 //! off. [`FoundWatcher`] feeds the table from `discovery.found@1` / `discovery.lost@1`,
-//! which are not retained, so it lives in memory.
+//! which are not retained, so the table is also kept in a file in the data folder: after a
+//! restart it shows what was found before, with its age, until each entry expires.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -428,6 +429,8 @@ struct Inner {
     runtime: Arc<IntegrationRuntime>,
     books: tokio::sync::Mutex<Books>,
     registry: StdMutex<FlowRegistry>,
+    /// What was found, as last kept on disk. Lock order: `registry`, then this.
+    found: StdMutex<FoundCache>,
     pairings: StdMutex<BTreeMap<String, PairingSession>>,
     /// Learns a printer's certificate the first time it is added (trust on first use).
     certificates: Arc<dyn crate::cert_pin::CertificateLearner>,
@@ -442,15 +445,151 @@ pub struct FoundSink {
 impl FoundSink {
     fn found(&self, payload: &DiscoveryFoundPayload) {
         if let Ok(mut registry) = self.inner.registry.lock() {
-            registry.record_candidate(payload);
+            if registry.record_candidate(payload).is_some() {
+                if let Ok(mut cache) = self.inner.found.lock() {
+                    cache.found(payload);
+                }
+            }
         }
     }
 
     fn lost(&self, payload: &DiscoveryLostPayload) {
         if let Ok(mut registry) = self.inner.registry.lock() {
             registry.forget_candidate(&payload.fingerprint);
+            if let Ok(mut cache) = self.inner.found.lock() {
+                cache.lost(&payload.fingerprint);
+            }
         }
     }
+}
+
+/// File in the data folder that keeps the found-on-network table across restarts.
+pub const FOUND_FILE: &str = "found-on-network.json";
+
+/// Most entries kept; the ones seen longest ago go first.
+const MAX_FOUND_KEPT: usize = 256;
+
+/// How stale a kept entry's "last seen" may get before it is written again. Each device
+/// announces itself every few minutes, so writing every announcement would rewrite the file
+/// all day for nothing; an age off by at most this much is still right in what it says.
+const FOUND_REFRESH: chrono::Duration = chrono::Duration::minutes(10);
+
+/// The found-on-network table as kept on disk: every announcement still in date, by
+/// fingerprint.
+struct FoundCache {
+    file: Option<std::path::PathBuf>,
+    entries: BTreeMap<String, DiscoveryFoundPayload>,
+}
+
+impl FoundCache {
+    /// Reads what was kept in `file`, leaving out what expired meanwhile. A missing or
+    /// unreadable file is an empty table: the list fills again as devices announce.
+    fn load(file: Option<std::path::PathBuf>, now: chrono::DateTime<chrono::Utc>) -> Self {
+        let kept: Vec<DiscoveryFoundPayload> = file
+            .as_ref()
+            .and_then(|file| std::fs::read(file).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let entries = kept
+            .into_iter()
+            .filter(|payload| payload.expires_at > now)
+            .map(|payload| (payload.fingerprint.clone(), payload))
+            .collect();
+        Self { file, entries }
+    }
+
+    fn found(&mut self, payload: &DiscoveryFoundPayload) {
+        let worth_writing = match self.entries.get(&payload.fingerprint) {
+            None => true,
+            Some(kept) => {
+                payload.last_seen - kept.last_seen >= FOUND_REFRESH
+                    || kept.addresses != payload.addresses
+                    || kept.port != payload.port
+                    || kept.instance_name != payload.instance_name
+                    || kept.matched_adapters != payload.matched_adapters
+                    || payload.expires_at < kept.expires_at
+            }
+        };
+        if !worth_writing {
+            return;
+        }
+        self.entries.insert(payload.fingerprint.clone(), payload.clone());
+        while self.entries.len() > MAX_FOUND_KEPT {
+            let Some(oldest) = self
+                .entries
+                .values()
+                .min_by_key(|payload| payload.last_seen)
+                .map(|payload| payload.fingerprint.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.save();
+    }
+
+    fn lost(&mut self, fingerprint: &str) {
+        if self.entries.remove(fingerprint).is_some() {
+            self.save();
+        }
+    }
+
+    /// Drops the entries that expired by `now` and returns their fingerprints. Only the ones
+    /// kept from before a restart can get here: the hub's discovery withdraws the others.
+    fn expire(&mut self, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+        let gone: Vec<String> = self
+            .entries
+            .values()
+            .filter(|payload| payload.expires_at <= now)
+            .map(|payload| payload.fingerprint.clone())
+            .collect();
+        for fingerprint in &gone {
+            self.entries.remove(fingerprint);
+        }
+        if !gone.is_empty() {
+            self.save();
+        }
+        gone
+    }
+
+    fn save(&self) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        let kept: Vec<&DiscoveryFoundPayload> = self.entries.values().collect();
+        let written = serde_json::to_vec(&kept)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| write_private(file, &bytes));
+        if let Err(problem) = written {
+            tracing::debug!(error = %problem, "could not keep the found-on-network list");
+        }
+    }
+}
+
+/// Writes `bytes` to `file` in one step, readable by the hub's user only.
+fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let folder = file.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    let temporary = folder.join(format!(".{FOUND_FILE}.tmp.{}", uuid::Uuid::now_v7()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let written = (|| {
+        let mut out = options.open(&temporary)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&temporary, file)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// The hub's [`IntegrationAdmin`].
@@ -472,17 +611,27 @@ impl HubIntegrationAdmin {
             allowed_cidrs: local_cidrs(&runtime.config()),
             ..FlowsConfig::default()
         };
-        let registry = FlowRegistry::new(
+        let mut registry = FlowRegistry::new(
             flows,
             runtime.vault().cloned(),
             hue_pairer.unwrap_or_else(|| Arc::new(RealHuePairer)),
             lutron_pairer.unwrap_or_else(|| Arc::new(RealLutronPairer)),
         );
+        // What was found before a restart is listed again at once, with its age, instead of
+        // an empty list until each device happens to announce itself again.
+        let found = FoundCache::load(
+            Some(runtime.config().daemon.data_dir.join(FOUND_FILE)),
+            chrono::Utc::now(),
+        );
+        for payload in found.entries.values() {
+            registry.record_candidate(payload);
+        }
         Self {
             inner: Arc::new(Inner {
                 runtime,
                 books: tokio::sync::Mutex::new(Books { base, managed }),
                 registry: StdMutex::new(registry),
+                found: StdMutex::new(found),
                 pairings: StdMutex::new(BTreeMap::new()),
                 certificates: certificates
                     .unwrap_or_else(|| Arc::new(crate::cert_pin::RealCertificateLearner)),
@@ -1608,7 +1757,16 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             .inner
             .registry
             .lock()
-            .map(|registry| {
+            .map(|mut registry| {
+                let expired = self
+                    .inner
+                    .found
+                    .lock()
+                    .map(|mut cache| cache.expire(chrono::Utc::now()))
+                    .unwrap_or_default();
+                for fingerprint in expired {
+                    registry.forget_candidate(&fingerprint);
+                }
                 registry
                     .list(&root(), &SetupFlowListRequest::default())
                     .discovered_candidates
