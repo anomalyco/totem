@@ -726,3 +726,28 @@ fn a_refusal_names_the_device_as_it_is_named() {
     let said = s.last_error.clone().expect("the refusal is shown");
     assert!(said.contains("客厅灯") && !said.contains("Device 3eb05537"), "{said}");
 }
+
+#[test]
+fn search_finds_names_in_any_case_with_or_without_accents_and_either_apostrophe() {
+    let mut s = hub_state();
+    s.things.push(thing("d5", "/helpers/device-1a2b3c4d", "/adapters/helpers"));
+    s.things.push(thing("d6", "/helpers/jo-s-lamp", "/adapters/helpers"));
+    let mut devices = devices_json();
+    let list = devices["devices"].as_array_mut().expect("a list");
+    list.push(json!({"id":"d5","path":"/helpers/device-1a2b3c4d","name":"Ёлка у ОКНА","own_name":"Ёлка у ОКНА",
+        "room":null,"room_id":null,"room_source":null}));
+    list.push(json!({"id":"d6","path":"/helpers/jo-s-lamp","name":"Jo’s Été lamp","own_name":"Jo’s Été lamp",
+        "room":null,"room_id":null,"room_source":null}));
+    hub(&mut s, RoomOp::Devices, devices);
+    let found = |s: &mut State, query: &str| -> Vec<String> {
+        s.thing_search = rune::TextEdit::new(query);
+        s.grouped_things()
+            .into_iter()
+            .flat_map(|(_, things)| things.into_iter().map(|t| t.primary_path.clone()))
+            .collect()
+    };
+    for query in ["été", "ÉTÉ", "ete", "jo's", "JO’S", "ёлка", "окна"] {
+        let paths = found(&mut s, query);
+        assert_eq!(paths.len(), 1, "{query}: {paths:?}");
+    }
+}

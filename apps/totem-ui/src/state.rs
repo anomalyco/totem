@@ -1395,7 +1395,7 @@ impl State {
     /// Home rows filtered by the selected room and the search, grouped by room in the order
     /// the rail lists rooms, with the devices in no room together last.
     pub fn grouped_things(&self) -> Vec<(String, Vec<&ThingRecord>)> {
-        let query = self.thing_search.text.trim().to_ascii_lowercase();
+        let query = search_key(self.thing_search.text.trim());
         let rooms = self.room_list();
         let mut groups: BTreeMap<Option<String>, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
@@ -1421,11 +1421,8 @@ impl State {
                 .as_deref()
                 .map_or_else(|| crate::rooms::NO_ROOM.to_owned(), |id| self.room_name(id));
             if !query.is_empty() {
-                let name_hit = self
-                    .device_name(&thing.primary_path)
-                    .to_ascii_lowercase()
-                    .contains(&query);
-                let room_hit = room_label.to_ascii_lowercase().contains(&query);
+                let name_hit = search_key(&self.device_name(&thing.primary_path)).contains(&query);
+                let room_hit = search_key(&room_label).contains(&query);
                 let path_hit = thing.primary_path.to_ascii_lowercase().contains(&query);
                 let schema_hit = thing
                     .schemas_emitted
@@ -5791,6 +5788,38 @@ fn derive_adapters_from_snapshot(things: &[ThingRecord], grants: &[Grant]) -> Ve
             }
         })
         .collect()
+}
+
+/// A name as search compares it: lowercase in any script, accents dropped from Latin letters,
+/// and every apostrophe the same, so "ete", "ÉTÉ" and "jo's" find "Café d’Été" and "Jo’s lamp".
+pub fn search_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+            'æ' => out.push_str("ae"),
+            'ç' | 'ć' | 'č' | 'ĉ' | 'ċ' => out.push('c'),
+            'ď' | 'đ' => out.push('d'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => out.push('g'),
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => out.push('i'),
+            'ł' | 'ľ' | 'ĺ' | 'ļ' => out.push('l'),
+            'ñ' | 'ń' | 'ň' | 'ņ' => out.push('n'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => out.push('o'),
+            'œ' => out.push_str("oe"),
+            'ŕ' | 'ř' => out.push('r'),
+            'ś' | 'š' | 'ş' | 'ș' => out.push('s'),
+            'ß' => out.push_str("ss"),
+            'ť' | 'ţ' | 'ț' => out.push('t'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ů' | 'ű' | 'ų' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            'ź' | 'ż' | 'ž' => out.push('z'),
+            'ё' => out.push('е'),
+            '’' | '‘' | 'ʼ' | '`' | '´' => out.push('\''),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Human actor name for a principal or emitter path.
