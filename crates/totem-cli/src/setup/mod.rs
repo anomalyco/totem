@@ -953,7 +953,7 @@ mod tests {
         );
         assert_eq!(guide_link("Battery backup (UPS)"), format!("{GUIDE}#battery-backup-ups"));
         let guide = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/integrations.md"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("docs/integrations.md"),
         )
         .expect("the guide");
         for name in [
