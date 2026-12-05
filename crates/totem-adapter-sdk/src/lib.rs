@@ -19,6 +19,9 @@
 //! - [`fence`]: [`StateFence`], per-key bookkeeping that keeps an answer to an older read or an
 //!   older command from being published over a newer confirmed state, for integrations whose
 //!   reads and commands overlap.
+//! - [`last_word`]: [`LastWord`], one ordered path per device through which both the device's
+//!   own pushes and command confirmations are published, so the last word is the device's
+//!   newest, for integrations whose reader and request handlers publish from separate tasks.
 //! - [`health`]: connection health an adapter reports about itself (`adapter.health@1`),
 //!   with a pure [`HealthTracker`] that reports changes only.
 //! - [`app`] & [`thing`]: Fluent [`AdapterApp`] builder with typed shared state
@@ -45,6 +48,8 @@ pub mod error;
 pub mod fence;
 pub mod health;
 pub mod http;
+#[deny(missing_docs)]
+pub mod last_word;
 #[cfg(feature = "interpreter")]
 #[deny(missing_docs)]
 pub mod interpreter;
@@ -81,6 +86,7 @@ pub use pure::{
     StreamAdapter, ThingDelta, ThingKey, VerificationAttempt, VerificationStep,
 };
 pub use fence::{FenceStamp, StateFence};
+pub use last_word::{Answer, Heard, LastWord, WordStamp};
 pub use schemas::{
     AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,
     OccupancyState, SunPosition, SwitchState, TemperatureReading, ThermostatState, TypedSchema,
