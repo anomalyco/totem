@@ -505,3 +505,70 @@ async fn a_credential_of_the_wrong_kind_never_reaches_a_device() {
     );
     assert_eq!(source.request_count(), 0);
 }
+
+/// Whether a device is listed at `path` on the harness's hub.
+fn listed(harness: &TestHarness, path: &str) -> bool {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a path");
+    harness.bus().paths().resolve(&path).is_some()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entered_recorder_is_listed_at_once_before_it_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("address");
+    drop(listener);
+    // The first poll waits a minute, so nothing has been tried yet when the hub looks.
+    let config = FrigateAdapterConfig::new()
+        .with_frigate("127.0.0.1", addr.port())
+        .with_allowed_cidrs(["127.0.0.0/8"])
+        .with_intervals(Duration::from_secs(60), Duration::from_secs(60));
+    let adapter = FrigateAdapter::build(config, DeviceCredential::none()).expect("adapter builds");
+    let harness = TestHarness::new();
+    harness.mount_app(adapter.app()).await.expect("adapter becomes ready");
+    adapter.wait_ready().await.expect("ready without an answer");
+    assert!(listed(&harness, FRIGATE_SOURCE_PATH), "the recorder entered is listed before it answers");
+    harness.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_that_answers_as_another_type_says_so_in_its_status() {
+    // Something answers at the address, but not as a Frigate recorder: a web page.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer).await;
+            let body = "<html>router</html>";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+    let config = FrigateAdapterConfig::new()
+        .with_frigate("127.0.0.1", addr.port())
+        .with_allowed_cidrs(["127.0.0.0/8"])
+        .with_intervals(Duration::from_millis(50), Duration::from_secs(5))
+        .with_budgets(Duration::from_secs(2), Duration::from_secs(2), 1 << 20);
+    let adapter = FrigateAdapter::build(config, DeviceCredential::none()).expect("adapter builds");
+    let harness = TestHarness::new();
+    harness.mount_app(adapter.app()).await.expect("adapter becomes ready");
+
+    let health = harness
+        .next_fact_matching(
+            "/frigate/connection",
+            totem_adapter_sdk::totem_core::SchemaName::adapter_health(),
+            WAIT,
+        )
+        .await
+        .expect("a status after the first answer");
+    assert_eq!(health.payload["status"], json!("degraded"), "{}", health.payload);
+    assert_eq!(
+        health.payload["reason"],
+        json!("It answered, but not as a Frigate recorder: check its type in the integration's settings")
+    );
+    server.abort();
+    harness.shutdown();
+}

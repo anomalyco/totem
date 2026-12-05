@@ -1194,7 +1194,9 @@ is the alternative.
 vault.
 
 **Devices that appear:** each camera with motion, what it detected, doorbell presses and
-whether it is online.
+whether it is online. Each recorder or camera you add is listed from the moment it is added,
+before it answers, as a device that says whether it answers; its cameras follow when it does. One
+that answers but not as the type chosen says so on the integration's status line.
 
 ```toml
 [frigate]

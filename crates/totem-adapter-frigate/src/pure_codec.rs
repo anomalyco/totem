@@ -606,6 +606,7 @@ pub struct FrigateState {
     path_owners: BTreeMap<String, String>,
     config_seen: bool,
     device_known: bool,
+    answered_otherwise: bool,
 }
 
 impl FrigateState {
@@ -624,7 +625,15 @@ impl FrigateState {
             path_owners,
             config_seen: false,
             device_known: false,
+            answered_otherwise: false,
         }
+    }
+
+    /// Whether the last answer was not one the type entered gives (a web page where a Frigate
+    /// recorder was entered).
+    #[must_use]
+    pub fn answered_otherwise(&self) -> bool {
+        self.answered_otherwise
     }
 
     /// Path of the source Thing.
@@ -1212,10 +1221,12 @@ fn apply_config(
         Ok(cameras) => cameras,
         Err(err) => {
             diagnostic("config_unreadable", &err.to_string(), effects);
+            next.answered_otherwise = true;
             source_failed(next, FailureKind::Payload, effects);
             return;
         }
     };
+    next.answered_otherwise = false;
     next.config_seen = true;
     source_ok(next, effects);
     for camera in cameras {
@@ -1313,10 +1324,12 @@ fn apply_reolink(
         Ok(poll) => poll,
         Err(err) => {
             diagnostic("poll_unreadable", &err.to_string(), effects);
+            next.answered_otherwise = true;
             source_failed(next, FailureKind::Payload, effects);
             return;
         }
     };
+    next.answered_otherwise = false;
     source_ok(next, effects);
 
     let camera_id = format!("channel{}", policy.channel);
@@ -1553,6 +1566,14 @@ impl FrigateReducer {
     #[must_use]
     pub fn state(&self) -> &FrigateState {
         &self.state
+    }
+
+    /// The recorder or camera the person entered, mounted before it answers so it is listed at
+    /// once: the source, which says whether it answers. Its cameras follow when it answers.
+    pub fn entered_mounts(&mut self) -> Vec<FrigateEffect> {
+        let mut effects = Vec::new();
+        ensure_source(&mut self.state, &mut effects);
+        effects
     }
 
     /// Folds one input in and returns the effects it implies.

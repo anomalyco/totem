@@ -5489,6 +5489,7 @@ async fn start_frigate_adapters(
     vault_store: Option<&Arc<VaultStore>>,
     event_history: totem_adapter_sdk::schemas::CameraEventHistory,
 ) -> Result<(), DaemonError> {
+    let mut started = Vec::new();
     for source in &section.sources {
         let reolink = source.backend.trim() == "reolink";
         let mut config = FrigateAdapterConfig::new()
@@ -5566,6 +5567,11 @@ async fn start_frigate_adapters(
         let app = adapter.app();
         let principal =
             start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+        started.push((principal, app));
+    }
+    // Every device is started before any is waited for, so each one the person entered is
+    // listed at once, not only after the ones before it have answered or given up.
+    for (principal, app) in started {
         wait_adapter_ready(
             supervisor,
             &principal,

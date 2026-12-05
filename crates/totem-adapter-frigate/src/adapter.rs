@@ -418,6 +418,18 @@ impl Shell {
         let _ = self.ready_tx.send(true);
     }
 
+    /// What the source answered as, in one sentence starting with "It", when its last answer
+    /// is not one the type entered gives.
+    fn answered_otherwise(&self) -> Option<String> {
+        let entered = match self.config.backend {
+            Backend::Frigate => "a Frigate recorder",
+            Backend::Reolink => "a Reolink camera",
+        };
+        self.reducer.lock().state().answered_otherwise().then(|| {
+            format!("It answered, but not as {entered}: check its type in the integration's settings")
+        })
+    }
+
     /// Performs one request and returns the input its answer becomes.
     async fn perform(
         &self,
@@ -438,9 +450,8 @@ impl Shell {
                 outcome
             }
         };
-        match &outcome {
-            Ok(_) => rt.connected(),
-            Err(err) => rt.not_connected(err),
+        if let Err(err) = &outcome {
+            rt.not_connected(err);
         }
         match outcome {
             Ok(body) => match purpose {
@@ -523,7 +534,15 @@ async fn apply_effects(
             FrigateEffect::SendRequest { request } => {
                 let purpose = request.purpose;
                 let input = shell.perform(rt, purpose, &request).await;
+                let answered = !matches!(input, FrigateInput::Failure { .. });
                 let next = shell.step(input);
+                // It answered: whether as what it was entered as is known once its answer is read.
+                if answered {
+                    match shell.answered_otherwise() {
+                        Some(sentence) => rt.answered_otherwise(sentence),
+                        None => rt.connected(),
+                    }
+                }
                 // Boxed: this function calls itself, so the cycle needs one level of indirection.
                 Box::pin(apply_effects(shell, rt, next)).await?;
             }
@@ -585,6 +604,10 @@ async fn run_io_loop(
 
 /// Startup: start the loop, then wait a bounded time for the first Thing.
 async fn run_init(rt: AdapterRuntime, shell: Arc<Shell>) -> SdkResult<()> {
+    // The recorder or camera the person entered exists from the start, under the name they
+    // gave it, whether or not it answers.
+    let entered = shell.reducer.lock().entered_mounts();
+    apply_effects(&shell, &rt, entered).await?;
     // The inbox is taken out of the shell once; a later generation runs without an MQTT feed
     // rather than stealing the first loop's receiver.
     let mqtt_rx = shell.mqtt_rx.lock().take();
