@@ -254,9 +254,10 @@ enum VaultAction {
 
 #[derive(Args)]
 struct SealSecretArgs {
-    /// Integration that may use it, for example /adapters/hue.
+    /// Integration that reads it, for example /adapters/hue. Leave it out to use the one the
+    /// configuration reads secret://<name> as (for a device's key: /adapters/<device name>).
     #[arg(long, value_name = "ID")]
-    adapter: String,
+    adapter: Option<String>,
     /// Name to save it under; the configuration refers to it as secret://<name>.
     #[arg(long, value_name = "NAME")]
     name: String,
@@ -904,11 +905,16 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
 fn run_vault(flag: Option<&Path>, action: VaultAction) -> CliResult {
     quiet_logs();
     let path = existing_config(flag)?;
-    load_settled(&path)?;
+    let config = load_settled(&path)?;
     let report = match action {
         VaultAction::SealSecret(args) => totem_daemon::vault_cli::seal_secret(
             &path,
-            &args.adapter,
+            &totem_daemon::vault_cli::owner_for(
+                &totem_daemon::managed::merge_managed(&config).config,
+                &args.name,
+                args.adapter.as_deref(),
+            )
+                .map_err(CliError::Usage)?,
             &args.name,
             &args.kind,
             &args.allowed_hosts,

@@ -91,15 +91,27 @@ checks this table against the hub's own list.
 | `owned_prefix` | Where its devices appear inside the hub. Leave the default unless you run two of the same kind. |
 | `secret_handle` | A password or key saved in the vault, written `"secret://<name>"`. |
 
-Save a password or key in the vault with:
+Save a password or key in the vault after you write its `"secret://<secret name>"` in the
+section, with:
 
 ```sh
-totemd vault seal-secret --adapter /adapters/<name> --name <secret name> --kind password --allowed-host <device address>
+totemd vault seal-secret --name <secret name> --kind password --allowed-host <device address>
 ```
 
-`<name>` is the integration's `name` setting (or the section name when it has none). Use
-`--kind api-key` or `--kind bearer-token` when the maker calls it that. The command reads the
-value from what you type, or from an environment variable with `--value-env VAR`.
+The command finds the integration that uses that name in `totem.toml` and saves the value
+where the hub reads it. Each section below shows the full command for its example. A saved
+value belongs to one reader, written `--adapter /adapters/<reader>`:
+
+- an integration with one entry per device (Tuya, Meross, Shelly, TP-Link, Sonoff, Solar,
+  EV chargers, Irrigation, Bambu, HVAC, Frigate and Cameras) reads each device's value as that
+  device: `/adapters/<the device's name>`;
+- any other integration reads it as itself: `/adapters/<its name setting>`, or the section name
+  (with `-` for `_`, like `/adapters/ha-bridge`) when it has none.
+
+`totemd vault seal-secret` refuses an `--adapter` the hub would never read that name as, and
+`totemd check` lists every saved value the hub would not find, with the command that saves it.
+Use `--kind api-key` or `--kind bearer-token` when the maker calls it that. The command reads
+the value from what you type, or from an environment variable with `--value-env VAR`.
 
 Contents: [Lights and switches](#lights-and-switches), [Hubs and bridges](#hubs-and-bridges),
 [Climate and energy](#climate-and-energy), [Security and cameras](#security-and-cameras),
@@ -172,6 +184,15 @@ client_cert_secret = "secret://lutron-client-cert"
 client_key_secret = "secret://lutron-client-key"
 allowed_cidrs = ["192.168.1.12/32"]
 friendly_paths = true
+```
+
+To use certificate files you already have instead of pairing, save each one in the vault
+under the name the settings use (the hub reads them as `/adapters/lutron`):
+
+```sh
+totemd vault seal-secret --adapter /adapters/lutron --name lutron-ca --kind password --allowed-host 192.168.1.12 < ca.pem
+totemd vault seal-secret --adapter /adapters/lutron --name lutron-client-cert --kind password --allowed-host 192.168.1.12 < client.pem
+totemd vault seal-secret --adapter /adapters/lutron --name lutron-client-key --kind password --allowed-host 192.168.1.12 < client-key.pem
 ```
 
 | Setting | Default | What it does |
@@ -424,6 +445,13 @@ secret_handle = "secret://meross_garage_key"
 allowed_cidrs = ["192.168.1.102/32"]
 ```
 
+Save the device key as the device: the hub reads each Meross key as `/adapters/<the device's
+name>`, here `/adapters/garage`:
+
+```sh
+totemd vault seal-secret --adapter /adapters/garage --name meross_garage_key --kind password --allowed-host 192.168.1.102
+```
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `host` | none | The device's address. |
@@ -460,6 +488,13 @@ device_id = "bf0123456789abcdef"
 secret_handle = "secret://tuya_fan_key"
 dp_map = '{"bindings": [{"dp": 1, "surface": "switch", "channel": 0}]}'
 allowed_cidrs = ["192.168.1.95/32"]
+```
+
+Save the local key as the device: the hub reads each Tuya key as `/adapters/<the device's name>`,
+here `/adapters/fan`:
+
+```sh
+totemd vault seal-secret --adapter /adapters/fan --name tuya_fan_key --kind password --allowed-host 192.168.1.95
 ```
 
 | Setting | Default | What it does |
@@ -758,6 +793,12 @@ allowed_hosts = ["api.example.com"]
 initial_doors = ["main"]
 ```
 
+Save the Genie sign-in for `/adapters/aladdin`, with the token address your Genie account uses:
+
+```sh
+totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_token --token-url <token address> --allowed-host api.example.com
+```
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `api_mode` | `"legacy_rest"` | `"genie_mobile"` or `"genie_oauth2"` for current Genie accounts. |
@@ -789,7 +830,7 @@ secret_handle = "secret://nest-oauth"
 ```
 
 ```sh
-totemd vault seal-oauth --help
+totemd vault seal-oauth --adapter /adapters/nest --name nest-oauth --token-url https://oauth2.googleapis.com/token --client-id <client id> --client-secret-env NEST_CLIENT_SECRET --allowed-host smartdevicemanagement.googleapis.com --allowed-host oauth2.googleapis.com
 ```
 
 | Setting | Default | What it does |
@@ -864,6 +905,12 @@ dialect = "envoy"
 host = "192.168.1.97"
 secret_handle = "secret://envoy_token"
 allowed_cidrs = ["192.168.1.97/32"]
+```
+
+Save the Enphase access token as the device, `/adapters/roof` here:
+
+```sh
+totemd vault seal-secret --adapter /adapters/roof --name envoy_token --kind password --allowed-host 192.168.1.97
 ```
 
 | Setting | Default | What it does |
@@ -1153,6 +1200,10 @@ mac = "AA:BB:CC:DD:EE:02"
 person = "sam"
 ```
 
+```sh
+totemd vault seal-secret --adapter /adapters/unifi --name unifi_key --kind api-key --allowed-host 192.168.1.1
+```
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `console_host` | none | The console's address. |
@@ -1418,6 +1469,12 @@ secret_handle = "secret://opensprinkler_password"
 allowed_cidrs = ["192.168.1.99/32"]
 ```
 
+Save the controller's password as the controller, `/adapters/garden` here:
+
+```sh
+totemd vault seal-secret --adapter /adapters/garden --name opensprinkler_password --kind password --allowed-host 192.168.1.99
+```
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `host` | none | The controller's address. |
@@ -1474,6 +1531,12 @@ serial = "01S00A000000000"
 access_code_handle = "secret://bambu_access_code"
 tls_insecure = true
 allowed_cidrs = ["192.168.1.103/32"]
+```
+
+Save the printer's access code as the printer, `/adapters/workshop-printer` here:
+
+```sh
+totemd vault seal-secret --adapter /adapters/workshop-printer --name bambu_access_code --kind password --allowed-host 192.168.1.103
 ```
 
 | Setting | Default | What it does |

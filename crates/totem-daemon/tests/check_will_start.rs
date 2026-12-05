@@ -103,16 +103,19 @@ fn an_address_outside_the_home_network_will_not_start() {
 fn a_secret_missing_from_the_vault_names_the_command_that_saves_it() {
     let home = Home::new("missing");
     let config = home.config(true, MEROSS);
-    // Make the vault exist, with the key saved under the integration instead of the device.
-    let sealed = home.totemd(
+    // Make the vault exist, with the key saved under the integration instead of the device,
+    // as the docs used to say (totemd vault seal-secret now refuses that owner).
+    let variable = format!("CHECK_KEY_{}", uuid::Uuid::now_v7().simple());
+    std::env::set_var(&variable, "a-device-key");
+    totem_daemon::vault_cli::seal_secret(
         &config,
-        &[
-            "vault", "seal-secret", "--adapter", "/adapters/meross", "--name", "meross_garage_key",
-            "--kind", "password", "--allowed-host", "192.168.1.102", "--value-env", "CHECK_KEY",
-        ],
-        &[("CHECK_KEY", "a-device-key")],
-    );
-    assert!(sealed.status.success(), "{}", text(&sealed));
+        "/adapters/meross",
+        "meross_garage_key",
+        "password",
+        &["192.168.1.102".to_string()],
+        Some(&variable),
+    )
+    .expect("seal under the integration");
     let out = home.totemd(&config, &["check"], &[]);
     let said = text(&out);
     assert_eq!(out.status.code(), Some(2), "{said}");

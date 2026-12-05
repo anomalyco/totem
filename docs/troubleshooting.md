@@ -135,8 +135,9 @@ Common reasons:
   you gave is wrong. Give the device a fixed address in your router.
 - **Could not connect: the device did not answer in time.** Wrong address, or a firewall between
   the hub and the device.
-- **A saved sign-in it needs is missing from the vault.** Save it with `totemd vault seal-secret`,
-  using the name after `secret://` and the integration's `/adapters/<name>`, then restart.
+- **A saved sign-in it needs is missing from the vault.** Run `totemd check`: it names the value
+  and gives the `totemd vault seal-secret` command that saves it where the hub reads it (for a
+  device's key, `/adapters/<the device's name>`). Then restart.
 - **The device refused the saved sign-in.** The key or password is wrong or was reset. Save it
   again.
 - **Its address is not on your home network, so the hub will not send its saved key there.**
