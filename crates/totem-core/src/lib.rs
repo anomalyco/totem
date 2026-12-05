@@ -40,7 +40,7 @@ pub use grant::{
     PrincipalKind, RateLimit, SandboxCapability, SecretMode, StreamCapabilityToken,
 };
 pub use kernel::{
-    critical_protects, step, ApprovalBindingError, ApprovalInputs, CausalityInputs, CausalityRecord, DeliveryDecision,
+    critical_protects, fit_first_hand_hop_budget, step, ApprovalBindingError, ApprovalInputs, CausalityInputs, CausalityRecord, DeliveryDecision,
     EmitDecision, EmitInputs, FanoutInputs, GrantEvaluator, IdGen, KernelCausalityRing,
     KernelCorrelationRing, KernelEffect, KernelGrantState, KernelInput, KernelPathState,
     KernelRateLimiter, KernelSchemaState, KernelState, MonotonicClock, MountInputs, PathLookup,

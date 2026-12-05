@@ -3292,6 +3292,41 @@ pub fn decide_request_grant<E: GrantEvaluator + ?Sized>(
     grants.evaluate_check_with_limits(&check)
 }
 
+/// Fits a first-hand request's hop budget to the tightest `max_hops` its grants allow.
+///
+/// `hop_count` is a remaining budget: a request starts with [`DEFAULT_HOP_COUNT`] and every
+/// dispatch spends one. A grant's `max_hops` caps how much budget an event it governs may still
+/// carry, so an action under it can set off at most that many further hops (an assistant's
+/// request may ripple through a routine or two, never through a long chain). A request nothing
+/// on the bus caused, that has crossed no bus and still holds the full default budget, never
+/// chose that budget: its sender simply named none. Refusing it would refuse every first-hand
+/// request under a capped grant; instead it is sent with the largest budget the grants allow.
+/// A request that is part of a chain keeps the budget the chain left it, and the cap still
+/// refuses it when that is too much, exactly as before.
+pub fn fit_first_hand_hop_budget<E: GrantEvaluator + ?Sized>(
+    grants: &E,
+    inputs: RequestGrantInputs<'_>,
+    event: &mut Event,
+) {
+    if event.causality.caused_by.is_some()
+        || !event.causality.visited_buses.is_empty()
+        || event.causality.hop_count != DEFAULT_HOP_COUNT
+    {
+        return;
+    }
+    // Each round lowers the budget strictly, so this ends within `DEFAULT_HOP_COUNT` rounds.
+    loop {
+        match decide_request_grant(grants, inputs, event).0 {
+            GrantDecision::Deny(DenyReason::MaxHopsExceeded { max_hops, .. })
+                if max_hops > 0 && max_hops < event.causality.hop_count =>
+            {
+                event.causality.hop_count = max_hops;
+            }
+            _ => return,
+        }
+    }
+}
+
 /// The rejection for a duplicate `correlation_id` (H2). One definition, so the shell and
 /// [`step`] can never report it differently.
 pub fn duplicate_correlation_error(correlation_id: CorrelationId) -> CoreError {
@@ -4525,16 +4560,14 @@ impl KernelState {
             EventKind::Request { deadline_ms, .. } => deadline_ms,
             _ => clamp_request_deadline_ms(1),
         };
-        let (decision, rate_limits) = decide_request_grant(
-            &self.grants,
-            RequestGrantInputs {
-                emitter_class,
-                schema: &schema_desc,
-                thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
-                now,
-            },
-            &event,
-        );
+        let grant_inputs = RequestGrantInputs {
+            emitter_class,
+            schema: &schema_desc,
+            thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
+            now,
+        };
+        fit_first_hand_hop_budget(&self.grants, grant_inputs, &mut event);
+        let (decision, rate_limits) = decide_request_grant(&self.grants, grant_inputs, &event);
 
         match decision {
             GrantDecision::Allow { .. } => {}

@@ -830,16 +830,15 @@ impl EventBus {
         let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
 
         // Grant evaluation + Ask suspension (Invariants 3, 8, 9, H3, H5, M1, M5).
-        let (decision, mut rate_limits) = kernel::decide_request_grant(
-            &self.grants,
-            kernel::RequestGrantInputs {
-                emitter_class,
-                schema: &schema_desc,
-                thing_mounted_at: mounted_at,
-                now,
-            },
-            &event,
-        );
+        let grant_inputs = kernel::RequestGrantInputs {
+            emitter_class,
+            schema: &schema_desc,
+            thing_mounted_at: mounted_at,
+            now,
+        };
+        kernel::fit_first_hand_hop_budget(&self.grants, grant_inputs, &mut event);
+        let (decision, mut rate_limits) =
+            kernel::decide_request_grant(&self.grants, grant_inputs, &event);
         match decision {
             GrantDecision::Allow { .. } => {}
             GrantDecision::Deny(reason) => {
