@@ -615,3 +615,30 @@ async fn timer_emits_no_state_fact_on_every_tick() {
     common::expect_fact(&harness, TIMER_PATH, timer_finished()).await;
     assert_sink_triggered(&common::expect_fact(&harness, SINK_PATH, switch()).await);
 }
+
+/// A timer ends when it is due, not on the next clock tick: a one second timer is not left
+/// running for the rest of the minute. No tick is sent here at all.
+#[tokio::test]
+async fn a_timer_finishes_when_it_is_due_without_waiting_for_a_clock_tick() {
+    const TEA: &str = "/helpers/tea";
+    let harness = harness_with_timer(HelpersConfig::new("/helpers").with_timer(TimerConfig::new(TEA, "Tea timer", 0.2)))
+        .await
+        .expect("helpers boot");
+    let started = harness
+        .request(TEA, helper_timer_request(), json!({ "action": "start" }))
+        .await
+        .expect("the start request is answered");
+    assert_eq!(started.payload["state"], json!("active"), "{}", started.payload);
+
+    let finished = common::expect_fact(&harness, TEA, timer_finished()).await;
+    assert_eq!(finished["duration_secs"], json!(0.2), "{finished}");
+    common::expect_fact_where(&harness, TEA, helper_timer(), |state| state["state"] == json!("idle")).await;
+
+    // Paused, it does not end; resumed, it ends when what was left has run.
+    harness.request(TEA, helper_timer_request(), json!({ "action": "start", "duration_secs": 0.3 })).await.expect("started");
+    let paused = harness.request(TEA, helper_timer_request(), json!({ "action": "pause" })).await.expect("paused");
+    assert_eq!(paused.payload["state"], json!("paused"), "{}", paused.payload);
+    common::assert_no_fact(&harness, TEA, timer_finished(), QUIET).await;
+    harness.request(TEA, helper_timer_request(), json!({ "action": "resume" })).await.expect("resumed");
+    common::expect_fact(&harness, TEA, timer_finished()).await;
+}

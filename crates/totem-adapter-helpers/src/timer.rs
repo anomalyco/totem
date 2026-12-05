@@ -8,7 +8,10 @@
 //!   steps backwards rewind a running timer. Every rule about phases, banking and deadlines
 //!   lives there and is unit tested without a bus or an async runtime.
 //! - [`install`] is a thin bus wrapper: it mounts the Thing, seeds the retained state Fact,
-//!   applies one validated transition per Request, and advances the machine on clock ticks.
+//!   applies one validated transition per Request, and ends a running timer when it is due:
+//!   it waits for the deadline the machine holds (waiting again whenever a Request moves it),
+//!   so a one second timer ends a second later, not on the next minute's clock tick. Clock
+//!   ticks still advance it too.
 //!
 //! Invariants the wrapper enforces:
 //!
@@ -366,6 +369,19 @@ impl TimerMachine {
         })
     }
 
+    /// How long until a running timer is due, from `now`; `None` unless it is running.
+    fn due_in(&self, now: DateTime<Utc>) -> Option<std::time::Duration> {
+        if self.phase != TimerPhase::Active {
+            return None;
+        }
+        let remaining = self.state_at(now).remaining_secs;
+        Some(std::time::Duration::from_secs_f64(if remaining.is_finite() {
+            remaining.max(0.0)
+        } else {
+            0.0
+        }))
+    }
+
     /// Advances the machine to `now`, finishing the run when its deadline has passed.
     ///
     /// Returns the `timer.finished@1` payload when the deadline is reached, otherwise `None`.
@@ -704,6 +720,9 @@ pub fn install_with_store(
         }
     });
 
+    // Told whenever a Request changes the run, so the countdown waits for the new deadline.
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let request_changed = Arc::clone(&changed);
     let request_machine = Arc::clone(&machine);
     let request_store = Arc::clone(&store);
     let request_path = path.clone();
@@ -714,6 +733,7 @@ pub fn install_with_store(
             let machine = Arc::clone(&request_machine);
             let store = Arc::clone(&request_store);
             let path = request_path.clone();
+            let changed = Arc::clone(&request_changed);
             async move {
                 let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
                 // One critical section covers validate → compute → store → emit; see
@@ -734,11 +754,14 @@ pub fn install_with_store(
                         Ok(())
                     },
                 )?;
+                // A start, pause, resume, cancel or finish moves the deadline.
+                changed.notify_one();
                 HandlerResponse::typed(&state)
             }
         },
     )?;
 
+    let run_changed = Arc::clone(&changed);
     let run_machine = Arc::clone(&machine);
     let run_path = path.clone();
     let run_warned = Arc::clone(&warned);
@@ -747,6 +770,7 @@ pub fn install_with_store(
         let path = run_path.clone();
         let warned = Arc::clone(&run_warned);
         let store = Arc::clone(&store);
+        let changed = Arc::clone(&run_changed);
         async move {
             let Some(thing) = rt.thing(&path) else {
                 tracing::error!(
@@ -761,12 +785,42 @@ pub fn install_with_store(
                 DeliveryClass::Latest { capacity: 256 },
             )?;
             let mut shutdown = rt.shutdown();
+            // Publishes a change of phase the countdown or a tick made, in order: see
+            // `tick_locked`.
+            let publish = |state: &TimerState, finished: Option<&TimerFinished>, now: DateTime<Utc>| {
+                store.save(&path, kept_timer(state, now));
+                if let Err(err) = thing.emit_typed(state) {
+                    tracing::error!(error = %err, "Could not publish a timer's state");
+                }
+                if let Some(finished) = finished {
+                    if let Err(err) = thing.emit_typed(finished) {
+                        tracing::error!(error = %err, "Could not say that a timer finished");
+                    }
+                }
+            };
             loop {
+                // A running timer ends when it is due, not on the next clock tick: the
+                // countdown waits for the deadline the machine holds now, and starts again
+                // whenever a Request moves it.
+                let due = machine.lock().due_in(totem_adapter_sdk::totem_core::monotonic_utc_now());
+                let countdown = async {
+                    match due {
+                        Some(wait) => tokio::time::sleep(wait).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
+                    stopping = shutdown.changed() => {
+                        if stopping.is_err() || *shutdown.borrow() {
                             break;
                         }
+                    }
+                    () = changed.notified() => {}
+                    () = countdown => {
+                        let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
+                        tick_locked(&machine, now, |state: &TimerState, finished: Option<&TimerFinished>| {
+                            publish(state, finished, now);
+                        });
                     }
                     maybe = sub.recv() => {
                         let Some(delivery) = maybe else { break };
@@ -807,15 +861,7 @@ pub fn install_with_store(
                         // Applied and emitted inside one critical section; see `tick_locked`.
                         tick_locked(&machine, now, |state: &TimerState, finished: Option<&TimerFinished>| {
                             // Only a change of phase reaches here; keep it, still in order.
-                            store.save(&path, kept_timer(state, now));
-                            if let Err(err) = thing.emit_typed(state) {
-                                tracing::error!(error = %err, "Could not publish a timer's state");
-                            }
-                            if let Some(finished) = finished {
-                                if let Err(err) = thing.emit_typed(finished) {
-                                    tracing::error!(error = %err, "Could not say that a timer finished");
-                                }
-                            }
+                            publish(state, finished, now);
                         });
                     }
                 }
