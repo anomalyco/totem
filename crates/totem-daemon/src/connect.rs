@@ -124,7 +124,11 @@ pub fn resolve(given_url: Option<&str>, given_token: Option<&str>, hub: &HubLook
         .unwrap_or_else(|| DEFAULT_URL.to_owned());
     let config_problem = hub.config_problem.as_ref().map(|report| {
         let stop = !hub.found_running && (hub.named || named_url.is_none());
-        let next = if stop && hub.named {
+        // A report that already says how to fix it keeps that one fix.
+        let has_fix = report.contains("Fix:");
+        let next = if stop && hub.named && has_fix {
+            "Nothing was sent to any hub: the file you named is used or nothing is.".to_owned()
+        } else if stop && hub.named {
             "Nothing was sent to any hub: the file you named is used or nothing is. Fix the file \
              (run `totemd check --config <file>` to check it), or name the right one."
                 .to_owned()
@@ -291,6 +295,7 @@ fn read_token_file(lookup: &mut HubLookup, data_dir: &Path, file: PathBuf) {
 
 /// `Problem in <file>` / `  <setting>: <problem>` / `  Fix: <fix>` as one sentence run.
 fn one_line(report: &str) -> String {
+    let lines = report.lines().filter(|l| !l.trim().is_empty()).count();
     let mut out = String::new();
     for (index, line) in report.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate() {
         if index > 0 {
@@ -298,7 +303,9 @@ fn one_line(report: &str) -> String {
         }
         out.push_str(line);
         let ends = out.ends_with(['.', ':', '!', '?']);
-        if index == 0 && !ends {
+        // A heading ("Problem in <file>") leads into the lines after it; a line on its own
+        // is a sentence.
+        if index == 0 && !ends && lines > 1 {
             out.push(':');
         } else if !ends {
             out.push('.');
@@ -425,6 +432,27 @@ mod tests {
         // Its own hub, found through the data folder the file names, is still that file's hub.
         let own = HubLookup { url: Some("http://127.0.0.1:18803".to_owned()), found_running: true, ..named };
         assert!(!resolve(None, None, &own).config_problem.expect("said").stop);
+    }
+
+    /// A named file that is missing is said in one sentence with its one fix, then that
+    /// nothing was sent: never glued with a colon to advice to fix a file that does not exist.
+    #[test]
+    fn a_missing_named_file_reads_as_one_problem_and_one_fix() {
+        let report = "The configuration file /no/such does not exist. Fix: check the path given to --config, or run `totemd init --output /no/such` to create it";
+        let named = HubLookup { config_problem: Some(report.to_owned()), named: true, ..HubLookup::default() };
+        let stop = resolve(None, None, &named).config_problem.expect("said");
+        assert_eq!(
+            stop.message,
+            "The configuration file /no/such does not exist. Fix: check the path given to --config, or run `totemd init --output /no/such` to create it. Nothing was sent to any hub: the file you named is used or nothing is."
+        );
+        // A file that is there but wrong still gets the way to check it.
+        let parse = "Problem in /srv/totem.toml\n  TOML parse error at line 1\n  Fix: correct the TOML syntax at the line shown";
+        let broken = HubLookup { config_problem: Some(parse.to_owned()), named: true, ..HubLookup::default() };
+        let stop = resolve(None, None, &broken).config_problem.expect("said");
+        assert_eq!(
+            stop.message,
+            "Problem in /srv/totem.toml: TOML parse error at line 1. Fix: correct the TOML syntax at the line shown. Nothing was sent to any hub: the file you named is used or nothing is."
+        );
     }
 
     #[test]
