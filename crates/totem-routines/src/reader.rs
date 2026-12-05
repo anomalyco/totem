@@ -922,7 +922,7 @@ fn label_for_path(path: &str, things: &[ThingRecord], layout: &HomeLayout) -> St
     };
     let name = rooms::name_of(thing, layout);
     match rooms::room_of(thing, layout) {
-        Some(room) => format!("{room} {name}"),
+        Some(room) => rooms::room_and_name(&room, &name),
         None => name,
     }
 }
@@ -1557,11 +1557,7 @@ impl Index {
             if name.is_empty() {
                 continue;
             }
-            let label = if room.is_empty() {
-                name.clone()
-            } else {
-                format!("{room} {name}")
-            };
+            let label = rooms::room_and_name(&room, &name);
             if !room.is_empty() && !rooms.contains(&room) {
                 rooms.push(room.clone());
             }

@@ -331,7 +331,7 @@ pub fn lowercase_first(input: &str) -> String {
 pub fn thing_label_for_path(path: &str) -> String {
     let name = human_thing_name(path);
     match crate::rooms::suggested_room(None, path) {
-        Some(room) => format!("{room} {name}"),
+        Some(room) => crate::rooms::room_and_name(&room, &name),
         None => name,
     }
 }

@@ -410,6 +410,20 @@ pub fn is_given_name(path: &str, shown: &str) -> bool {
     !shown.trim().is_empty() && shown != crate::names::human_thing_name(path)
 }
 
+/// A device's room and name as one label: `Hall Lamp`, or the name alone when it already starts
+/// with the room (`Porch light` in the room Porch), so a room is never said twice.
+pub fn room_and_name(room: &str, name: &str) -> String {
+    let starts_with_room = name
+        .get(..room.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(room))
+        && name[room.len()..].chars().next().is_none_or(char::is_whitespace);
+    if room.is_empty() || starts_with_room {
+        name.to_owned()
+    } else {
+        format!("{room} {name}")
+    }
+}
+
 /// The name a listed Thing shows: the person's name for it, or the one its path gives it.
 pub fn name_of(thing: &crate::ThingRecord, layout: &HomeLayout) -> String {
     let own = crate::names::human_thing_name(&thing.primary_path);

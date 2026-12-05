@@ -453,7 +453,7 @@ pub fn thing_label(thing: &ThingRecord) -> String {
 pub fn thing_label_in(thing: &ThingRecord, layout: &crate::rooms::HomeLayout) -> String {
     let name = crate::rooms::name_of(thing, layout);
     match crate::rooms::room_of(thing, layout) {
-        Some(room) => format!("{room} {name}"),
+        Some(room) => crate::rooms::room_and_name(&room, &name),
         None => name,
     }
 }
