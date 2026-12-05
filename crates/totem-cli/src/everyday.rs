@@ -1028,10 +1028,37 @@ async fn run_routine<W: Write>(
                 ),
             )
         }
+        Some("reading_missing") => {
+            let index = not_run.get("condition").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let condition = chosen
+                .get("conditions")
+                .and_then(Value::as_array)
+                .and_then(|all| all.get(index))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let devices = hub.devices().await.unwrap_or_default();
+            print(out, &format!("{name} didn't run: {}\n", missing_reading_words(&condition, &devices)))
+        }
         _ => Err(Problem::failed(
             "routine_busy",
             format!("{name} is already running. Try again when it has finished."),
         )),
+    }
+}
+
+/// Why a condition could not be checked: the hub has no reading for it, never "it isn't so".
+fn missing_reading_words(condition: &Value, devices: &[Device]) -> String {
+    let when = condition_words(condition, devices);
+    if condition.get("kind").and_then(Value::as_str) == Some("sun") {
+        format!(
+            "it only runs when {when}, and the hub has no reading of the sun to tell. Add the \
+             Sunrise and sunset integration, or check that it is running."
+        )
+    } else {
+        format!(
+            "it only runs when {when}, and the hub has no reading from that device to tell. Check \
+             that the device is in the hub and reporting."
+        )
     }
 }
 

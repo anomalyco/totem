@@ -194,6 +194,21 @@ pub fn evaluate_condition(
     }
 }
 
+/// Whether the hub has no reading to tell if `condition` holds: no sun report for a sun
+/// condition, no report from the device a state condition reads. A time always has an answer.
+pub fn reading_missing(condition: &StateCondition, lookup: &dyn StateLookup) -> bool {
+    match condition {
+        StateCondition::Time { .. } => false,
+        StateCondition::Sun { .. } => SchemaName::parse(SUN_STATE_SCHEMA).map_or(true, |schema| {
+            lookup
+                .latest_of_schema(&schema)
+                .and_then(|payload| payload.get("above_horizon").and_then(Value::as_bool))
+                .is_none()
+        }),
+        StateCondition::State { path, schema, .. } => lookup.latest(path, schema).is_none(),
+    }
+}
+
 /// The index of the first condition that does not hold, or `None` when they all do.
 pub fn first_unmet_condition(
     conditions: &[StateCondition],
@@ -245,6 +260,28 @@ mod tests {
         states.set(&path("/hall/thermo"), &schema("temperature@1"), json!({ "celsius": 21.5 }));
         states.set(&path("/people/house"), &schema("presence.house@1"), json!({ "occupied": false }));
         states
+    }
+
+    #[test]
+    fn a_condition_without_its_reading_says_so_rather_than_that_it_is_false() {
+        let empty = ObservedStates::new();
+        let night = StateCondition::Sun { daytime: false };
+        assert!(reading_missing(&night, &empty));
+        assert!(!reading_missing(&night, &home()));
+        let locked = StateCondition::State {
+            path: path("/entry/back"),
+            schema: schema("lock@1"),
+            predicate: FilterPredicate::FieldEquals { pointer: "/locked".into(), value: json!(true) },
+        };
+        assert!(reading_missing(&locked, &home()));
+        let time = StateCondition::Time {
+            predicate: FilterPredicate::DayOfWeek {
+                days: vec![DayOfWeek::Mon],
+                timezone: TimeZoneSpec::Utc,
+                timestamp_pointer: None,
+            },
+        };
+        assert!(!reading_missing(&time, &empty));
     }
 
     #[test]

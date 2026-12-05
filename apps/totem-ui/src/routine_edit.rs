@@ -314,6 +314,7 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
     let ran = payload.get("ran").and_then(Value::as_bool).unwrap_or(false);
     let not_run = payload.get("not_run").cloned().unwrap_or(Value::Null);
     let busy = not_run.get("reason").and_then(Value::as_str) == Some("already_running");
+    let missing = not_run.get("reason").and_then(Value::as_str) == Some("reading_missing");
     let unmet = not_run
         .get("condition")
         .and_then(Value::as_u64)
@@ -322,7 +323,14 @@ pub fn apply_run_response(state: &mut State, payload: &Value) {
     let waits = spec
         .as_ref()
         .is_some_and(|spec| spec.actions().iter().any(|action| action.kind == ActionKind::Wait));
-    state.routine_ui.last_run = Some((id, run_message(ran, waits, unmet.as_deref(), busy)));
+    let message = match unmet.as_deref() {
+        // The hub has no reading to tell: never say the condition is false.
+        Some(condition) if missing && !ran => format!(
+            "Didn't run: it only runs when {condition}, and the hub has no reading to tell whether it is."
+        ),
+        _ => run_message(ran, waits, unmet.as_deref(), busy),
+    };
+    state.routine_ui.last_run = Some((id, message));
 }
 
 /// Sends the scene panel's name as the open scene's new name. Its settings are untouched.

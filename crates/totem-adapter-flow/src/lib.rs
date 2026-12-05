@@ -491,6 +491,17 @@ impl FlowShared {
         let states = self.states.lock();
         first_unmet_condition(&spec.conditions, trigger, chrono::Utc::now(), &*states)
     }
+
+    /// Why a run by hand does not go ahead: the first condition that does not hold, said as
+    /// a missing reading when the hub has none to tell.
+    fn not_run_for(&self, spec: &FlowSpec, trigger: &Event) -> Option<FlowNotRun> {
+        let condition = self.unmet_condition(spec, trigger)?;
+        let states = self.states.lock();
+        Some(match spec.conditions.get(condition) {
+            Some(unmet) if conditions::reading_missing(unmet, &*states) => FlowNotRun::ReadingMissing { condition },
+            _ => FlowNotRun::ConditionNotMet { condition },
+        })
+    }
 }
 
 struct HoldCompletion {
@@ -2277,12 +2288,12 @@ async fn run_flow_loop(
             Some(run) = run_rx.recv() => {
                 stats.manual_runs.fetch_add(1, Ordering::Relaxed);
                 let unmet = if run.check_conditions {
-                    shared.unmet_condition(&spec, &run.request)
+                    shared.not_run_for(&spec, &run.request)
                 } else {
                     None
                 };
                 let answer = match unmet {
-                    Some(condition) => Err(FlowNotRun::ConditionNotMet { condition }),
+                    Some(not_run) => Err(not_run),
                     None => match flow_script_steps(&spec) {
                         Some(steps) => {
                             let started = admit_or_queue_script_run(

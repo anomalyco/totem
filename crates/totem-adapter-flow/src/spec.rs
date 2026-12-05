@@ -981,6 +981,9 @@ pub struct FlowRunRequest {
 pub enum FlowNotRun {
     /// Condition number `condition` (0-based) did not hold.
     ConditionNotMet { condition: usize },
+    /// The hub has no reading to tell whether condition number `condition` (0-based) holds:
+    /// no sun report, or no report from the device it reads.
+    ReadingMissing { condition: usize },
     /// An earlier run of this flow is still going and its execution mode drops new runs.
     AlreadyRunning,
 }

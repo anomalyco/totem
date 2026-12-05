@@ -823,3 +823,37 @@ fn conditions_and_new_predicates_validate_in_a_routine() {
     });
     assert!(routine.validate().is_err());
 }
+
+/// With no sun reading at all, a checked run says the reading is missing, never that it is not
+/// dark; once the sun reports, the same run says the condition does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_reading_is_reported_as_missing_not_as_false() {
+    let bus = EventBus::new("bus-run-now-missing-reading");
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    allow_owner(&bus);
+    let home = start_home(&supervisor, vec![("/home/sun", "sun@1", false), ("/home/den/lamp", "switch@1", false)]).await;
+    let _engine = start_engine(
+        &supervisor,
+        vec![manual_routine(
+            "dark-lamp",
+            vec![StateCondition::Sun { daytime: false }],
+            TransformSpec::Identity,
+            vec![switch_on("/home/den/lamp")],
+        )],
+    )
+    .await;
+    let checked = run_now(&bus, "dark-lamp", true).await;
+    assert_eq!(checked.not_run, Some(FlowNotRun::ReadingMissing { condition: 0 }), "{checked:?}");
+    home.report("/home/sun", "sun@1", json!({ "above_horizon": true }));
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let checked = run_now(&bus, "dark-lamp", true).await;
+        if checked.not_run == Some(FlowNotRun::ConditionNotMet { condition: 0 }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the sun report was never read: {checked:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(home.received_at("/home/den/lamp").is_empty());
+    supervisor.shutdown_all();
+}
