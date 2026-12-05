@@ -30,6 +30,7 @@ const UNREACHABLE: &[&str] = &[
     "offline",
     "device_unreachable",
     "not_connected",
+    "device_timeout",
 ];
 
 /// Codes an integration answers with when the request itself was not one it takes.
@@ -109,6 +110,14 @@ mod tests {
             Some(Refusal::NotAccepted)
         );
         assert_eq!(Refusal::of(&json!({"ok": false})), Some(Refusal::Failed));
+    }
+
+    #[test]
+    fn a_light_that_did_not_answer_in_time_did_not_answer() {
+        assert_eq!(
+            Refusal::of(&json!({"ok": false, "code": "device_timeout", "message": "x"})),
+            Some(Refusal::Unreachable)
+        );
     }
 
     #[test]
