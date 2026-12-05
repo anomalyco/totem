@@ -75,6 +75,9 @@ struct MockState {
     start_listening_count: u64,
     fabric_id: u64,
     ignore_commands: bool,
+    /// Attribute updates pushed right after the result of the next `device_command`: what
+    /// happens next at the device, for example someone pressing its button.
+    after_command: std::collections::VecDeque<(String, Value)>,
 }
 
 struct MockInner {
@@ -108,6 +111,7 @@ impl MatterMockServer {
                 start_listening_count: 0,
                 fabric_id: 1,
                 ignore_commands: false,
+                after_command: std::collections::VecDeque::new(),
             }),
             notify: Notify::new(),
             close_tx,
@@ -168,6 +172,16 @@ impl MatterMockServer {
         if let Some(node) = state.nodes.get_mut(&node_id) {
             node.attributes.insert(path, value);
         }
+    }
+
+    /// Makes the result of the next `device_command` be followed, on the same connection, by
+    /// an `attribute_updated` event setting `path` to `value`.
+    pub fn push_after_next_command(&self, path: impl Into<String>, value: Value) {
+        self.inner
+            .state
+            .lock()
+            .after_command
+            .push_back((path.into(), value));
     }
 
     /// Pushes an `attribute_updated` event to every connected client.
@@ -450,9 +464,10 @@ fn handle_device_command(
         )];
     }
 
-    let event = {
+    let (event, after) = {
         let mut state = inner.state.lock();
-        apply_command(&mut state, &captured)
+        let event = apply_command(&mut state, &captured);
+        (event, state.after_command.pop_front())
     };
     inner.notify.notify_waiters();
 
@@ -461,6 +476,12 @@ fn handle_device_command(
         "result": Value::Null,
     }))];
     if let Some((path, value)) = event {
+        replies.push(text_message(json!({
+            "event": "attribute_updated",
+            "data": [node_id, path, value],
+        })));
+    }
+    if let Some((path, value)) = after {
         replies.push(text_message(json!({
             "event": "attribute_updated",
             "data": [node_id, path, value],
@@ -606,6 +627,7 @@ mod tests {
                 start_listening_count: 0,
                 fabric_id: 1,
                 ignore_commands: false,
+                after_command: std::collections::VecDeque::new(),
             }),
             notify: Notify::new(),
             close_tx: broadcast::channel(4).0,

@@ -1313,3 +1313,61 @@ async fn transport_blocks_cloud_metadata_and_public_ip_egress() {
         Ok(_) => panic!("IPv6 loopback must be outside 127.0.0.1/32"),
     }
 }
+
+/// Every switch state still queued for `path`, oldest first.
+async fn queued_switch_states(harness: &TestHarness, path: &str) -> Vec<Value> {
+    let mut states = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(path, schemas::switch(), Duration::ZERO)
+        .await
+    {
+        states.push(fact.payload["on"].clone());
+    }
+    states
+}
+
+/// The sidecar answers an On command, reports the light on, and right after that reports it
+/// off (someone pressed its button). The off report is the newer word; whichever task gets
+/// there first, the light must end up published as off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_after_a_command_is_never_overwritten_by_its_confirmation() {
+    const PATH: &str = "/matter/node/1/ep/1";
+    let node = MatterNode::new(1).with_attribute("1/6/0", json!(false));
+    let server = MatterMockServer::spawn(vec![node]).await.unwrap();
+    let harness = TestHarness::new();
+    let app = build_matter_adapter(config_for(&server)).unwrap();
+    harness.mount_app(app).await.unwrap();
+    harness
+        .next_fact_matching(PATH, schemas::switch(), WAIT)
+        .await
+        .unwrap();
+
+    for round in 0..100 {
+        harness.drain_events();
+        server.push_after_next_command("1/6/0", json!(false));
+        let response = harness
+            .request(PATH, schemas::switch(), json!({ "on": true }))
+            .await
+            .unwrap();
+        assert_eq!(response.payload, json!({ "on": true }), "round {round}");
+
+        // The button's off is published at some point; nothing older may follow it.
+        let mut states = Vec::new();
+        loop {
+            let fact = harness
+                .next_fact_matching(PATH, schemas::switch(), WAIT)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the button press was never published: {states:?}"));
+            states.push(fact.payload["on"].clone());
+            if fact.payload["on"] == json!(false) {
+                break;
+            }
+        }
+        states.extend(queued_switch_states(&harness, PATH).await);
+        assert_eq!(
+            states.last(),
+            Some(&json!(false)),
+            "round {round}: the light was turned off at the device, yet it was published as {states:?}"
+        );
+    }
+}

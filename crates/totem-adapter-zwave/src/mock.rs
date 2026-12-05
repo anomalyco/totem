@@ -54,6 +54,9 @@ struct MockState {
     set_value_result: Option<Value>,
     listen_delay: Duration,
     reject_initialize: bool,
+    /// Whether a write to a `targetValue` is followed by a `value updated` event for the
+    /// matching `currentValue`, the way a node reports the state it reached.
+    echo_current_value: bool,
 }
 
 /// Controllable handle to a running [`MockZwaveServer`].
@@ -86,6 +89,7 @@ impl MockZwaveServer {
             raw_state: None,
             set_values: Vec::new(),
             set_value_result: None,
+            echo_current_value: false,
             listen_delay: Duration::ZERO,
             reject_initialize: false,
         }));
@@ -165,6 +169,12 @@ impl MockZwaveServer {
     /// properties, unusual node status codes, partially malformed nodes, ...).
     pub fn set_state_json(&self, state: Value) {
         self.state.write().raw_state = Some(state);
+    }
+
+    /// Makes the mock follow every write to a `targetValue` with a `value updated` event for
+    /// the matching `currentValue`, after the command's result, on the same connection.
+    pub fn set_echo_current_value(&self, echo: bool) {
+        self.state.write().echo_current_value = echo;
     }
 
     /// Makes the mock answer every `node.set_value` with this `result` payload.
@@ -375,9 +385,35 @@ async fn handle_connection(
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
+                        let echo = match &command {
+                            ClientCommand::SetValue { node_id, value_id, value, .. }
+                                if state.read().echo_current_value
+                                    && value_id.property.text() == "targetValue" =>
+                            {
+                                Some(ServerMessage::Event(EventMessage {
+                                    event: ZwaveEvent {
+                                        source: Some("node".to_string()),
+                                        event: "value updated".to_string(),
+                                        node_id: Some(*node_id),
+                                        args: Some(json!({
+                                            "commandClass": value_id.command_class,
+                                            "endpoint": value_id.endpoint,
+                                            "property": "currentValue",
+                                            "newValue": value,
+                                        })),
+                                    },
+                                }))
+                            }
+                            _ => None,
+                        };
                         let reply = process_command(command, &state, &syncs, &mut listening);
                         if send_frame(&mut ws, reply).await.is_err() {
                             break;
+                        }
+                        if let Some(echo) = echo {
+                            if listening && send_frame(&mut ws, echo).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     Message::Ping(payload) => {

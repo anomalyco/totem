@@ -20,6 +20,23 @@
 //! configuration that names a public host, a link-local metadata address or a userinfo-carrying
 //! URL is refused at build time, so the shell never has to decide whether a target is safe.
 //!
+//! # An older answer never overwrites a newer one
+//!
+//! A command is answered with an empty acknowledgement; what the speaker then is arrives as its
+//! GENA event, or with the next poll. The poll loop, request handlers and the callback listener
+//! run side by side, so two orderings need guarding:
+//!
+//! - A poll round that read a speaker before a command, or before an event, can finish after
+//!   the event was published. Every poll read is stamped per speaker in the SDK's
+//!   [`StateFence`]; a command, and an accepted event, count as writes to that speaker, and the
+//!   poll answers they make stale are not folded in.
+//! - Events arrive on separate connections and can be handled out of order. Each carries the
+//!   subscription's `SEQ` number; an event older than one already folded in for its
+//!   subscription is acknowledged and dropped.
+//!
+//! Folding and publishing happen under the state lock, so the order things are folded in is the
+//! order they are published in.
+//!
 //! # Taint
 //!
 //! Track titles, artists and room names are written by whoever controls the speaker. Every fact
@@ -60,6 +77,7 @@ use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, CoreError, Event, Origin, SafetyClass, Schema,
     SchemaName, SchemaPattern,
 };
+use totem_adapter_sdk::{FenceStamp, StateFence};
 
 use crate::codec::{
     self, AnnounceCommand, AnnouncementPlan, ControlCommand, SonosCodec, SonosInput, SonosState,
@@ -465,12 +483,42 @@ struct Shell {
     subscribe_events: bool,
     callback_host: String,
     callback_bind: SocketAddr,
+    /// Orders poll reads against commands and events per speaker; see the module documentation.
+    /// Locked only while the state lock is held.
+    fence: Mutex<StateFence>,
+    /// The `SEQ` of the newest event folded in, per subscription. Locked only while the state
+    /// lock is held.
+    event_seqs: Mutex<BTreeMap<String, u32>>,
 }
 
 impl Shell {
     /// Locks the pure state.
     fn lock_state(&self) -> std::sync::MutexGuard<'_, SonosState> {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Locks the fence. Call it only while holding the state lock.
+    fn lock_fence(&self) -> std::sync::MutexGuard<'_, StateFence> {
+        self.fence.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Records that a command to `speaker` is about to be sent.
+    fn command_started(&self, speaker: &str) -> FenceStamp {
+        let _state = self.lock_state();
+        self.lock_fence().command_started(speaker)
+    }
+
+    /// Records that a command to `speaker` was answered or failed; says whether it is still the
+    /// newest command to that speaker.
+    fn command_settled(&self, speaker: &str, stamp: FenceStamp) -> bool {
+        let _state = self.lock_state();
+        self.lock_fence().command_settled(speaker, stamp)
+    }
+
+    /// Stamps a poll read that is about to be sent.
+    fn read_started(&self) -> FenceStamp {
+        let _state = self.lock_state();
+        self.lock_fence().read_started()
     }
 
     /// The endpoint of one speaker.
@@ -583,6 +631,8 @@ pub fn build_sonos_adapter(config: SonosConfig) -> SdkResult<SonosAdapter> {
         subscribe_events: config.subscribe_events,
         callback_host: config.callback_host.clone(),
         callback_bind: config.callback_bind,
+        fence: Mutex::new(StateFence::new()),
+        event_seqs: Mutex::new(BTreeMap::new()),
     });
 
     let mut builder: AdapterAppBuilder<Arc<Shell>> =
@@ -742,6 +792,20 @@ async fn handle_announce_request(req: RequestContext<Arc<Shell>>) -> SdkResult<H
             .map_err(algebra)?
     };
     let speaker = plan.speaker.clone();
+    let stamp = shell.command_started(&speaker);
+    let outcome = announce(&shell, &runtime, &plan).await;
+    let _ = shell.command_settled(&speaker, stamp);
+    outcome
+}
+
+/// Plays one planned announcement on its speaker and restores what was playing.
+async fn announce(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    plan: &AnnouncementPlan,
+) -> SdkResult<HandlerResponse> {
+    let (shell, runtime) = (Arc::clone(shell), runtime.clone());
+    let speaker = plan.speaker.clone();
 
     let snapshot = match plan.snapshot.clone() {
         Some(snapshot) => snapshot,
@@ -838,6 +902,24 @@ async fn perform_all(
     speaker: &str,
     calls: &[SoapCall],
 ) -> SdkResult<usize> {
+    let stamp = shell.command_started(speaker);
+    let outcome = perform_calls(shell, speaker, calls).await;
+    // False when a newer command to this speaker went out meanwhile: what it reports, not this,
+    // describes the speaker now.
+    let current = shell.command_settled(speaker, stamp);
+    let (performed, inputs) = outcome?;
+    if current && !inputs.is_empty() {
+        fold_and_publish(shell, runtime, inputs).await?;
+    }
+    Ok(performed)
+}
+
+/// Performs planned calls in order and returns how many ran and what their replies teach.
+async fn perform_calls(
+    shell: &Arc<Shell>,
+    speaker: &str,
+    calls: &[SoapCall],
+) -> SdkResult<(usize, Vec<SonosInput>)> {
     let mut inputs: Vec<SonosInput> = Vec::new();
     let mut performed = 0usize;
     for call in calls {
@@ -846,10 +928,7 @@ async fn perform_all(
         inputs
             .extend(codec::inputs_from_outcome(speaker, &call.action, &outcome).map_err(algebra)?);
     }
-    if !inputs.is_empty() {
-        fold_and_publish(shell, runtime, inputs).await?;
-    }
-    Ok(performed)
+    Ok((performed, inputs))
 }
 
 /// Performs one SOAP call against one speaker and parses the reply.
@@ -896,13 +975,16 @@ async fn read_capped(mut response: reqwest::Response, cap: usize) -> SdkResult<V
 
 /// One poll round: every speaker's transport, position, volume and mute, plus the topology.
 async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) -> bool {
-    let mut inputs: Vec<SonosInput> = Vec::new();
+    // What each read taught, with the stamp it left with; filtered by the fence when folded.
+    let mut answers: Vec<(Vec<String>, FenceStamp, Vec<SonosInput>)> = Vec::new();
     let mut ok = true;
     let mut failed: Option<String> = None;
     let mut reason: Option<String> = None;
 
     let ids: Vec<String> = shell.endpoints.keys().cloned().collect();
     for id in &ids {
+        let stamp = shell.read_started();
+        let mut inputs: Vec<SonosInput> = Vec::new();
         for call in [
             SoapCall::get_transport_info(),
             SoapCall::get_position_info(),
@@ -924,14 +1006,17 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
                 }
             }
         }
+        answers.push((vec![id.clone()], stamp, inputs));
     }
 
     if let Some(id) = ids.first() {
         let call = SoapCall::get_zone_group_state();
+        // The topology spans every speaker, so a write to any of them makes it stale.
+        let stamp = shell.read_started();
         match perform(shell, id, &call).await {
             Ok(outcome) => {
-                if let Ok(mut produced) = codec::inputs_from_outcome(id, &call.action, &outcome) {
-                    inputs.append(&mut produced);
+                if let Ok(produced) = codec::inputs_from_outcome(id, &call.action, &outcome) {
+                    answers.push((ids.clone(), stamp, produced));
                 } else {
                     ok = false;
                 }
@@ -943,6 +1028,7 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
         }
     }
 
+    let mut inputs: Vec<SonosInput> = Vec::new();
     inputs.push(SonosInput::SubscriptionCount {
         count: shell.subscription_count(),
     });
@@ -955,10 +1041,26 @@ async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) ->
     if ok {
         runtime.connected();
     } else {
-        runtime.not_connected(reason.as_deref().unwrap_or("the device did not answer as expected"));
+        runtime.not_connected(
+            reason
+                .as_deref()
+                .unwrap_or("the device did not answer as expected"),
+        );
     }
 
-    fold_and_publish(shell, runtime, inputs).await.is_ok() && ok
+    let mut state = shell.lock_state();
+    let mut current: Vec<SonosInput> = Vec::new();
+    {
+        let fence = shell.lock_fence();
+        for (speakers, stamp, mut produced) in answers {
+            // A stale answer is dropped whole; the next round reads the speaker again.
+            if speakers.iter().all(|id| fence.is_current(id, stamp)) {
+                current.append(&mut produced);
+            }
+        }
+    }
+    current.append(&mut inputs);
+    fold_and_publish_locked(shell, runtime, &mut state, current).is_ok() && ok
 }
 
 /// Folds inputs into the pure state and publishes the deltas they produced.
@@ -967,17 +1069,25 @@ async fn fold_and_publish(
     runtime: &AdapterRuntime<Arc<Shell>>,
     inputs: Vec<SonosInput>,
 ) -> SdkResult<()> {
-    let deltas = {
-        let mut state = shell.lock_state();
-        let mut all: Vec<ThingDelta> = Vec::new();
-        for input in inputs {
-            let (next, produced) = shell.codec.step(&state, input);
-            *state = next;
-            all.extend(produced);
-        }
-        all
-    };
-    publish(shell, runtime, deltas)
+    let mut state = shell.lock_state();
+    fold_and_publish_locked(shell, runtime, &mut state, inputs)
+}
+
+/// Folds inputs into the locked state and publishes what they produced before the lock is
+/// released, so things are published in the order they were folded in.
+fn fold_and_publish_locked(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    state: &mut SonosState,
+    inputs: Vec<SonosInput>,
+) -> SdkResult<()> {
+    let mut all: Vec<ThingDelta> = Vec::new();
+    for input in inputs {
+        let (next, produced) = shell.codec.step(state, input);
+        *state = next;
+        all.extend(produced);
+    }
+    publish(shell, runtime, all)
 }
 
 /// Turns deltas into mounted things and bus facts.
@@ -1178,6 +1288,12 @@ async fn unsubscribe_all(shell: &Arc<Shell>) {
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .clear();
+    let _state = shell.lock_state();
+    shell
+        .event_seqs
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clear();
 }
 
 /// Serves the GENA callback listener until shutdown.
@@ -1264,13 +1380,41 @@ async fn handle_notify(
     let Ok(input) = codec::inputs_from_notify(&speaker, &change) else {
         return StatusCode::BAD_REQUEST;
     };
-    if fold_and_publish(&state.shell, &state.runtime, vec![input])
-        .await
-        .is_err()
+    let shell = &state.shell;
+    let mut locked = shell.lock_state();
     {
+        let mut seqs = shell
+            .event_seqs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(last) = seqs.get(&notify.sid) {
+            if gena_seq_is_older(notify.seq, *last) {
+                // A newer event of this subscription was already folded in.
+                return StatusCode::OK;
+            }
+        }
+        seqs.insert(notify.sid.clone(), notify.seq);
+    }
+    {
+        // The event is the speaker's own word: a poll read that left before it is stale.
+        let mut fence = shell.lock_fence();
+        let stamp = fence.command_started(&speaker);
+        let _ = fence.command_settled(&speaker, stamp);
+    }
+    if fold_and_publish_locked(shell, &state.runtime, &mut locked, vec![input]).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
     StatusCode::OK
+}
+
+/// Whether event number `seq` is older than `last`, the newest one folded in for its
+/// subscription.
+///
+/// A speaker numbers a subscription's events from 0 and wraps from `u32::MAX` to 1, so `seq` is
+/// older when it is behind `last` by less than half the number space.
+fn gena_seq_is_older(seq: u32, last: u32) -> bool {
+    let behind = last.wrapping_sub(seq);
+    behind != 0 && behind < u32::MAX / 2
 }
 
 /// Polls every speaker on the configured interval until shutdown.
@@ -1475,6 +1619,15 @@ mod tests {
             .expect("valid")
             .with_callback(SocketAddr::from(([0, 0, 0, 0], 0)), "::1");
         assert_eq!(config.callback_url(1401), "http://[::1]:1401/gena");
+    }
+
+    #[test]
+    fn an_event_number_is_older_only_when_it_is_behind_the_newest() {
+        assert!(gena_seq_is_older(1, 2));
+        assert!(!gena_seq_is_older(2, 2), "a repeated event is not older");
+        assert!(!gena_seq_is_older(3, 2));
+        assert!(!gena_seq_is_older(1, u32::MAX), "the number wraps to 1");
+        assert!(gena_seq_is_older(u32::MAX - 1, u32::MAX));
     }
 
     #[test]

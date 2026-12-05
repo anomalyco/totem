@@ -39,6 +39,7 @@ const MODULE_ADDR: InsteonAddress = InsteonAddress::new(0x22, 0x33, 0x55);
 const THERMOSTAT_ADDR: InsteonAddress = InsteonAddress::new(0x33, 0x44, 0x55);
 
 type DeviceIdMap = Arc<Mutex<std::collections::HashMap<InsteonAddress, (u8, u8, u8)>>>;
+type FollowUps = Arc<Mutex<VecDeque<(InsteonAddress, u8, Vec<u8>)>>>;
 
 #[derive(Clone)]
 struct MockPlmState {
@@ -54,6 +55,9 @@ struct MockPlmState {
     thermostat_ext_status: Arc<Mutex<[u8; 14]>>,
     /// Simulated ID Request (`0x10`) broadcast response `(devcat, subcat, fw)`.
     id_responses: DeviceIdMap,
+    /// Bytes written right after the Direct ACK of the next matching `(to, cmd1)` command:
+    /// what the device does next, for example someone pressing its paddle.
+    follow_ups: FollowUps,
 }
 
 impl MockPlmState {
@@ -127,6 +131,7 @@ impl MockPlmState {
             status_levels: Arc::new(Mutex::new(status_levels)),
             thermostat_ext_status: Arc::new(Mutex::new(ext)),
             id_responses: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            follow_ups: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 }
@@ -325,6 +330,15 @@ fn build_mock_plm_responses(
                         state.status_levels.lock().insert(to, 0x00);
                     }
                     out.push(encode_standard_rx(to, state.modem.address, 0x2F, cmd1, cmd2));
+                    let mut follow_ups = state.follow_ups.lock();
+                    if let Some(index) = follow_ups
+                        .iter()
+                        .position(|(addr, cmd, _)| *addr == to && *cmd == cmd1)
+                    {
+                        if let Some((_, _, bytes)) = follow_ups.remove(index) {
+                            out.push(bytes);
+                        }
+                    }
                 }
             }
             out
@@ -1298,4 +1312,66 @@ async fn open_serial_opens_the_device_lazily_and_fails_cleanly_at_mount() {
     let config = SerialPortConfig::new(missing);
     assert_eq!(config.baud_rate, DEFAULT_PLM_BAUD_RATE);
     assert!(config.validate().is_ok());
+}
+
+/// Every switch state still queued for `path`, oldest first.
+async fn queued_switch_states(harness: &TestHarness, path: &str) -> Vec<serde_json::Value> {
+    let mut states = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(path, schemas::switch(), Duration::ZERO)
+        .await
+    {
+        states.push(fact.payload["on"].clone());
+    }
+    states
+}
+
+/// The switch acknowledges an ON command, and right after it someone turns it off at the wall:
+/// the modem passes on the acknowledgement and then the paddle broadcast. The paddle press is
+/// the newer word; whichever task gets there first, the switch must end up published as off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_after_a_command_is_never_overwritten_by_its_confirmation() {
+    const SWITCH_PATH: &str = "/insteon/switch/22.33.44";
+    let (harness, _adapter, mock) = boot_standard_insteon_fixture().await;
+
+    for round in 0..100 {
+        harness.drain_events();
+        mock.state.follow_ups.lock().push_back((
+            SWITCH_ADDR,
+            CMD_LIGHT_ON,
+            encode_standard_rx(
+                SWITCH_ADDR,
+                InsteonAddress::new(0x00, 0x00, 0x01),
+                0xC7,
+                CMD_LIGHT_OFF,
+                0x00,
+            ),
+        ));
+        let response = harness
+            .request(SWITCH_PATH, schemas::switch(), json!({ "on": true }))
+            .await
+            .expect("the command is answered");
+        assert_eq!(response.payload, json!({ "on": true }), "round {round}");
+
+        // The paddle's OFF is published at some point; nothing older may follow it.
+        let mut states = Vec::new();
+        loop {
+            let fact = harness
+                .next_fact_matching(SWITCH_PATH, schemas::switch(), Duration::from_secs(2))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("round {round}: the paddle press was never published: {states:?}")
+                });
+            states.push(fact.payload["on"].clone());
+            if fact.payload["on"] == json!(false) {
+                break;
+            }
+        }
+        states.extend(queued_switch_states(&harness, SWITCH_PATH).await);
+        assert_eq!(
+            states.last(),
+            Some(&json!(false)),
+            "round {round}: the switch was turned off at the wall, yet it was published as {states:?}"
+        );
+    }
 }

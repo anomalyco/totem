@@ -1123,3 +1123,43 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
     );
     assert_eq!(device.state()["on"], json!(true));
 }
+
+/// A command goes out while the strip has two segments, and its reply (naming those two) is held.
+/// Meanwhile the strip gains a third segment and pushes its new state, which the integration
+/// learns. The held reply then arrives: it is older than the push, and folding it in over what
+/// the push taught would forget the third segment, so a command to it would be refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_reply_older_than_a_push_never_undoes_what_the_push_taught() {
+    let fixture = boot(fixture_state(), true, Vec::new()).await;
+    let (harness, device) = (&fixture.harness, &fixture.device);
+    fact(harness, "/wled/strip", schemas::switch()).await;
+    wait_for_connections(device, 1).await;
+
+    device.hold.arm(HoldTarget::CommandReply);
+    let held = harness.request(STRIP_PATH, schemas::switch(), json!({ "on": false }));
+    let grow_then_release = async {
+        device.hold.reached(HoldStage::Holding).await;
+        {
+            let mut state = device.state.lock().expect("state lock");
+            state["seg"].as_array_mut().expect("segments").push(
+                json!({ "id": 2, "start": 60, "stop": 90, "len": 30, "on": true, "bri": 32 }),
+            );
+        }
+        wait_for_pushed_fact(harness, device, "/wled/seg/2", schemas::switch()).await;
+        device.hold.release();
+    };
+    let (held, ()) = tokio::join!(held, grow_then_release);
+    held.expect("the held command is answered");
+
+    let response = harness
+        .request("/wled/seg/2", schemas::switch(), json!({ "on": false }))
+        .await
+        .expect("a command response");
+    assert_ne!(
+        response.schema.as_str(),
+        "adapter.error@1",
+        "the third segment was forgotten: {}",
+        response.payload
+    );
+    assert_eq!(device.state()["seg"][2]["on"], json!(false));
+}

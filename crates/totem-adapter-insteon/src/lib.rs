@@ -23,7 +23,8 @@ pub use device::{
     DEVCAT_DIMMER, DEVCAT_SWITCH, DEVCAT_THERMOSTAT,
 };
 pub use plm::{
-    InsteonPlmSession, PlmSessionConfig, ThermostatStatusReply, UnsolicitedInsteonMessage,
+    InsteonPlmSession, PlmSessionConfig, Positioned, ThermostatStatusReply,
+    UnsolicitedInsteonMessage,
 };
 pub use protocol::{
     brightness_to_insteon, celsius_to_insteon_half_f, compute_i2cs_checksum,

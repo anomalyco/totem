@@ -38,7 +38,7 @@ use totem_adapter_sdk::totem_core::{
 };
 use totem_adapter_sonos::host::{
     announce_schema_name, build_sonos_adapter, control_schema_name, group_schema_name,
-    media_player_schema_name, status_schema_name, SonosConfig, SpeakerEndpoint,
+    media_player_schema_name, status_schema_name, SonosConfig, SpeakerEndpoint, MIN_POLL_INTERVAL,
 };
 use totem_adapter_sonos::soap::{AV_TRANSPORT_URN, RENDERING_CONTROL_URN, ZONE_GROUP_TOPOLOGY_URN};
 
@@ -75,6 +75,7 @@ struct FakeSpeaker {
     muted: Mutex<bool>,
     transport: Mutex<String>,
     subscriptions: Mutex<Vec<String>>,
+    hold: Hold,
 }
 
 impl FakeSpeaker {
@@ -85,6 +86,7 @@ impl FakeSpeaker {
             muted: Mutex::new(false),
             transport: Mutex::new("PLAYING".to_owned()),
             subscriptions: Mutex::new(Vec::new()),
+            hold: Hold::new(),
         }
     }
 
@@ -195,7 +197,14 @@ async fn control(
         action: action.clone(),
         body: body.clone(),
     });
-    (StatusCode::OK, speaker.reply(&action, &body))
+    // The reply is worked out when the call arrives, so a held reply describes the speaker at
+    // that moment.
+    let reply = speaker.reply(&action, &body);
+    let kind = (action == "GetZoneGroupState").then_some(HoldTarget::PollReply);
+    if speaker.hold.gate(kind).await {
+        speaker.hold.written();
+    }
+    (StatusCode::OK, reply)
 }
 
 /// Grants or releases a GENA subscription.
@@ -292,10 +301,15 @@ async fn start_adapter(
 
 /// Pushes one raw `NOTIFY` at the callback listener and returns the response status.
 async fn push_notify(addr: SocketAddr, sid: &str, body: &str) -> u16 {
+    push_notify_seq(addr, sid, 1, body).await
+}
+
+/// Pushes one raw `NOTIFY` carrying sequence number `seq`.
+async fn push_notify_seq(addr: SocketAddr, sid: &str, seq: u32, body: &str) -> u16 {
     let mut stream = TcpStream::connect(addr).await.expect("callback accepts");
     let request = format!(
         "NOTIFY /gena HTTP/1.1\r\nHOST: {addr}\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\n\
-         SID: {sid}\r\nSEQ: 1\r\nCONTENT-TYPE: text/xml; charset=\"utf-8\"\r\n\
+         SID: {sid}\r\nSEQ: {seq}\r\nCONTENT-TYPE: text/xml; charset=\"utf-8\"\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -821,4 +835,260 @@ async fn an_announcement_uri_outside_the_local_network_is_refused() {
         before,
         "a refused announcement must not actuate anything"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// An older answer never overwrites a newer one.
+//
+// A Sonos command is answered with an empty acknowledgement; what the speaker then is arrives as
+// its GENA event. That event is the confirmation a late poll answer, or an older event, must
+// never overwrite.
+// ---------------------------------------------------------------------------------------------
+
+/// Which reply the fake speaker holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the last call of the next poll round (the zone group state).
+    PollReply,
+}
+
+/// Where the fake speaker is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the speaker works out its reply when the held request arrives (so it describes
+/// the speaker at that moment), keeps it, and writes it when the test calls
+/// [`Hold::release`]. Ordering is decided by the speaker and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the speaker hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the speaker for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the speaker once a held reply is on its way.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake speaker never reached {stage:?}"))
+            .expect("the fake speaker is running");
+    }
+
+    /// Waits, bounded, until the speaker receives a request sent after the held reply was
+    /// written. The integration finishes a poll round, folding its replies, before it starts the
+    /// next one, so by then the held reply has been handled.
+    async fn handled(&self) {
+        let mut rx = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            rx.wait_for(|(seen, at_release)| seen > at_release),
+        )
+        .await
+        .expect("the integration sends another request after the held reply")
+        .expect("the fake speaker is running");
+    }
+}
+
+/// Every volume still queued for the speaker, oldest first.
+async fn queued_volumes(harness: &TestHarness) -> Vec<Value> {
+    let mut volumes = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(
+            SPEAKER_PATH,
+            media_player_schema_name().expect("schema name"),
+            Duration::ZERO,
+        )
+        .await
+    {
+        volumes.push(fact.payload["volume"].clone());
+    }
+    volumes
+}
+
+/// Boots the adapter with events on and the given poll interval, and waits for the start-up
+/// volume.
+async fn start_polling(
+    speaker_addr: SocketAddr,
+    poll_interval: Duration,
+) -> (TestHarness, Arc<totem_adapter_sonos::host::SonosAdapter>) {
+    let harness = TestHarness::new();
+    let config = SonosConfig::new([
+        SpeakerEndpoint::new(SPEAKER_ID, "127.0.0.1").with_port(speaker_addr.port())
+    ])
+    .expect("configuration is valid")
+    .with_callback(SocketAddr::from(([127, 0, 0, 1], 0)), "127.0.0.1")
+    .with_events(true)
+    .with_poll_interval(poll_interval)
+    .with_request_timeout(Duration::from_secs(2))
+    .with_egress_cidrs(["127.0.0.0/8"]);
+    let adapter = Arc::new(build_sonos_adapter(config).expect("adapter builds"));
+    harness
+        .mount_adapter(Arc::clone(&adapter) as Arc<dyn Adapter>)
+        .await
+        .expect("adapter mounts");
+    tokio::time::timeout(Duration::from_secs(10), adapter.wait_ready())
+        .await
+        .expect("adapter becomes ready")
+        .expect("startup succeeds");
+    let _ = await_fact_where(
+        &harness,
+        SPEAKER_PATH,
+        media_player_schema_name().expect("schema name"),
+        |payload| payload["volume"] == 0.25,
+    )
+    .await;
+    (harness, adapter)
+}
+
+/// A poll round reads the volume (25) before a command sets it to 60, and the round finishes only
+/// after the speaker's event confirmed 60. The round describes the speaker before the command;
+/// publishing it would show the volume bouncing back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let (speaker, addr) = start_fake_speaker().await;
+    let (harness, adapter) = start_polling(addr, MIN_POLL_INTERVAL).await;
+    let callback = adapter
+        .callback_addr()
+        .expect("the callback listener is bound");
+
+    speaker.hold.arm(HoldTarget::PollReply);
+    speaker.hold.reached(HoldStage::Holding).await;
+    let response = harness
+        .request(
+            SPEAKER_PATH,
+            media_player_schema_name().expect("schema name"),
+            json!({ "action": "set_volume", "volume": 0.6 }),
+        )
+        .await
+        .expect("the request is answered");
+    assert_eq!(response.payload["ok"], true, "{}", response.payload);
+    let status = push_notify_seq(
+        callback,
+        SUBSCRIPTION_ID,
+        1,
+        &last_change(&[("Volume", "60")]),
+    )
+    .await;
+    assert_eq!(status, 200);
+    speaker.hold.release();
+    speaker.hold.reached(HoldStage::Released).await;
+    speaker.hold.handled().await;
+
+    let volumes = queued_volumes(&harness).await;
+    let confirmed = volumes
+        .iter()
+        .position(|volume| *volume == json!(0.6))
+        .unwrap_or_else(|| panic!("the confirmation was published: {volumes:?}"));
+    assert!(
+        volumes[confirmed..]
+            .iter()
+            .all(|volume| *volume == json!(0.6)),
+        "after the confirmed 0.6 the volume was published as {volumes:?}"
+    );
+    assert_eq!(*speaker.volume.lock().expect("volume"), 60);
+}
+
+/// Two volume commands, 20 then 60: the speaker confirms each with an event, numbered in order,
+/// and the hub receives the newer event first and the older one last. The volume is 60;
+/// publishing the older event last would show 20.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let (speaker, addr) = start_fake_speaker().await;
+    let (harness, adapter) = start_polling(addr, Duration::from_secs(600)).await;
+    let callback = adapter
+        .callback_addr()
+        .expect("the callback listener is bound");
+
+    for volume in [0.2, 0.6] {
+        let response = harness
+            .request(
+                SPEAKER_PATH,
+                media_player_schema_name().expect("schema name"),
+                json!({ "action": "set_volume", "volume": volume }),
+            )
+            .await
+            .expect("the request is answered");
+        assert_eq!(response.payload["ok"], true, "{}", response.payload);
+    }
+    let newer = push_notify_seq(
+        callback,
+        SUBSCRIPTION_ID,
+        3,
+        &last_change(&[("Volume", "60")]),
+    )
+    .await;
+    let older = push_notify_seq(
+        callback,
+        SUBSCRIPTION_ID,
+        2,
+        &last_change(&[("Volume", "20")]),
+    )
+    .await;
+    assert_eq!((newer, older), (200, 200), "both events are accepted");
+
+    let volumes = queued_volumes(&harness).await;
+    assert_eq!(
+        volumes.last(),
+        Some(&json!(0.6)),
+        "the volume is 60, yet the volumes published were {volumes:?}"
+    );
+    assert_eq!(*speaker.volume.lock().expect("volume"), 60);
 }

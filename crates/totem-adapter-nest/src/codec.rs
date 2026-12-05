@@ -387,6 +387,16 @@ pub enum NestInput {
         /// Reply body.
         body: Vec<u8>,
     },
+    /// A confirmed command that was sent at `sent_at_ms` (Unix milliseconds on the host's clock).
+    ///
+    /// Every thermostat field of `key` is marked as known as of that moment, so a Pub/Sub event
+    /// from before the command, delivered late, is not applied over the confirmation.
+    CommandSettled {
+        /// Relative key of the commanded thermostat.
+        key: ThingKey,
+        /// When the command was sent.
+        sent_at_ms: i64,
+    },
     /// A transport failure.
     TransportFailed {
         /// What was being fetched.
@@ -413,6 +423,9 @@ pub struct DeviceSlot {
     pub thermostat: ThermostatTraits,
     /// Last emitted state fact per schema tag, for change-only emission.
     pub last_facts: BTreeMap<String, Value>,
+    /// When each thermostat trait was last reported by an event or a confirmed command, so an
+    /// older event never overwrites a newer state.
+    pub trait_times: sdm::TraitTimes,
 }
 
 /// The codec's whole state: projected devices and the recent-event ring.
@@ -593,6 +606,14 @@ impl NestCodec {
             NestInput::CommandReply { plan, body } => {
                 self.apply_command_reply(&mut next, &mut effects, &plan, &body);
             }
+            NestInput::CommandSettled { key, sent_at_ms } => {
+                if let Some(slot) = next.slots.iter_mut().find(|slot| {
+                    slot.kind == DeviceKind::Thermostat
+                        && slot_key(slot.kind, slot.slot).as_ref() == Some(&key)
+                }) {
+                    slot.trait_times.hold_from(sent_at_ms);
+                }
+            }
             NestInput::TransportFailed { purpose, message } => {
                 effects.push(diagnostic(
                     "transport_failed",
@@ -763,6 +784,7 @@ impl NestCodec {
                 online: device.online,
                 thermostat: device.traits,
                 last_facts: BTreeMap::new(),
+                trait_times: sdm::TraitTimes::default(),
             };
             state.next_slot += 1;
             effects.push(NestEffect::MountThing {
@@ -830,7 +852,23 @@ impl NestCodec {
             };
 
             let slot = &mut state.slots[index];
-            let merged = sdm::merge_traits(&slot.thermostat, &event.traits);
+            // Events are not delivered in order: one with a time is applied field by field, and
+            // only where it is at least as new as what is known. One without a time cannot be
+            // ordered and is applied as it comes.
+            let at_ms = event
+                .timestamp
+                .as_deref()
+                .or(message.publish_time.as_deref())
+                .and_then(sdm::timestamp_millis);
+            let merged = match at_ms {
+                Some(at_ms) => sdm::merge_traits_at(
+                    &slot.thermostat,
+                    &event.traits,
+                    &mut slot.trait_times,
+                    at_ms,
+                ),
+                None => sdm::merge_traits(&slot.thermostat, &event.traits),
+            };
             if merged != slot.thermostat {
                 slot.thermostat = merged;
                 emit_changed_facts(slot, effects);

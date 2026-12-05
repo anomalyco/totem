@@ -41,7 +41,7 @@ use totem_adapter_appletv::codec::PlannedCall;
 use totem_adapter_appletv::companion::{CompanionFrame, CompanionMessage, RemoteKey, WireIds};
 use totem_adapter_appletv::host::{
     build_appletv_adapter, media_player_schema_name, remote_schema_name, status_schema_name,
-    AppleTvAdapter, AppleTvConfig, AppleTvEndpoint,
+    AppleTvAdapter, AppleTvConfig, AppleTvEndpoint, MIN_POLL_INTERVAL,
 };
 use totem_adapter_appletv::pairing::PairingHandle;
 use totem_adapter_sdk::testing::TestHarness;
@@ -582,4 +582,318 @@ async fn a_planned_call_is_a_value_before_it_is_a_request() {
         panic!("the second call is the keepalive");
     };
     assert_eq!(frame.message, CompanionMessage::Ping);
+}
+
+// ---------------------------------------------------------------------------------------------
+// An older answer never overwrites a newer one.
+// ---------------------------------------------------------------------------------------------
+
+/// Which reply the fake device holds back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldTarget {
+    /// The reply to the next poll round's Companion Link exchange.
+    PollReply,
+    /// The reply to the next command.
+    CommandReply,
+}
+
+/// Where the fake device is in holding back one reply.
+///
+/// This is how a test forces an answer to reach the integration only after a later command was
+/// confirmed: the device works out its reply when the held request arrives (so it describes
+/// the device at that moment), keeps it, and writes it when the test calls
+/// [`Hold::release`]. Ordering is decided by the device and the test, never by a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldStage {
+    /// Every request is answered at once.
+    Idle,
+    /// The next request of the target kind will be answered late.
+    Armed(HoldTarget),
+    /// A reply is held back.
+    Holding,
+    /// The held reply was written.
+    Released,
+}
+
+struct Hold {
+    stage: tokio::sync::watch::Sender<HoldStage>,
+    release: tokio::sync::Notify,
+    /// Requests received so far, and that count when the held reply was written.
+    requests: tokio::sync::watch::Sender<(usize, usize)>,
+}
+
+impl Hold {
+    fn new() -> Self {
+        Self {
+            stage: tokio::sync::watch::channel(HoldStage::Idle).0,
+            release: tokio::sync::Notify::new(),
+            requests: tokio::sync::watch::channel((0, 0)).0,
+        }
+    }
+
+    /// Makes the device hold back the reply to the next request of `target`.
+    fn arm(&self, target: HoldTarget) {
+        self.stage.send_replace(HoldStage::Armed(target));
+    }
+
+    /// Writes the held reply now.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// Called by the device for every request, with the kind of reply it is about to write.
+    /// Returns once the reply may be written; `true` means it was held.
+    async fn gate(&self, kind: Option<HoldTarget>) -> bool {
+        self.requests.send_modify(|(seen, _)| *seen += 1);
+        let held = match kind {
+            Some(kind) => self.stage.send_if_modified(|stage| {
+                let armed = *stage == HoldStage::Armed(kind);
+                if armed {
+                    *stage = HoldStage::Holding;
+                }
+                armed
+            }),
+            None => false,
+        };
+        if held {
+            self.release.notified().await;
+        }
+        held
+    }
+
+    /// Called by the device once a held reply is on its way.
+    fn written(&self) {
+        self.requests
+            .send_modify(|(seen, at_release)| *at_release = *seen);
+        self.stage.send_replace(HoldStage::Released);
+    }
+
+    /// Waits, bounded, until the hold reaches `stage`.
+    async fn reached(&self, stage: HoldStage) {
+        let mut rx = self.stage.subscribe();
+        tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|now| *now == stage))
+            .await
+            .unwrap_or_else(|_| panic!("the fake device never reached {stage:?}"))
+            .expect("the fake device is running");
+    }
+
+    /// Waits, bounded, until the device receives a request sent after the held reply was
+    /// written. The integration finishes a poll round, folding its replies, before it starts the
+    /// next one, so by then the held reply has been handled.
+    async fn handled(&self) {
+        let mut rx = self.requests.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            rx.wait_for(|(seen, at_release)| seen > at_release),
+        )
+        .await
+        .expect("the integration sends another request after the held reply")
+        .expect("the fake device is running");
+    }
+}
+
+/// A fake Companion Link endpoint with one piece of state, the application in the foreground: a
+/// launch frame changes it, and every exchange (a poll's keepalive or a launch) is answered with a
+/// now-playing frame naming it.
+async fn start_stateful_companion(hold: Arc<Hold>) -> (Arc<Mutex<String>>, SocketAddr) {
+    let ids = WireIds::default();
+    let app = Arc::new(Mutex::new("com.example.first".to_owned()));
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("fake companion binds");
+    let addr = listener.local_addr().expect("fake companion address");
+    let task_app = Arc::clone(&app);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let (app, hold, ids) = (Arc::clone(&task_app), Arc::clone(&hold), ids.clone());
+            tokio::spawn(async move {
+                let mut buffer: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let frame = loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    }
+                    let decoded = totem_adapter_appletv::companion::decode_frames(&ids, &buffer);
+                    if let Ok((mut frames, _)) = decoded {
+                        if !frames.is_empty() {
+                            break frames.remove(0);
+                        }
+                    }
+                };
+                // The reply is worked out when the frame arrives, so a held reply describes the
+                // device at that moment.
+                let (kind, now) = {
+                    let mut app = app.lock().expect("app");
+                    match &frame.message {
+                        CompanionMessage::LaunchApp { bundle_id } => {
+                            *app = bundle_id.clone();
+                            (Some(HoldTarget::CommandReply), app.clone())
+                        }
+                        _ => (Some(HoldTarget::PollReply), app.clone()),
+                    }
+                };
+                let reply = CompanionFrame::control(
+                    &ids,
+                    frame.transaction,
+                    CompanionMessage::NowPlaying {
+                        title: None,
+                        artist: None,
+                        app: Some(now),
+                        state: None,
+                        volume: None,
+                        muted: None,
+                    },
+                )
+                .encode(&ids)
+                .expect("reply encodes");
+                let held = hold.gate(kind).await;
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                if held {
+                    hold.written();
+                }
+            });
+        }
+    });
+    (app, addr)
+}
+
+/// Every application name still queued for the device, oldest first.
+async fn queued_apps(harness: &TestHarness) -> Vec<Value> {
+    let mut apps = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(
+            DEVICE_PATH,
+            media_player_schema_name().expect("schema name"),
+            Duration::ZERO,
+        )
+        .await
+    {
+        apps.push(fact.payload["app"].clone());
+    }
+    apps
+}
+
+/// Boots the adapter against a stateful Companion Link endpoint, polling every second.
+async fn start_stateful(
+    poll_interval: Duration,
+) -> (
+    TestHarness,
+    Arc<AppleTvAdapter>,
+    Arc<Hold>,
+    Arc<Mutex<String>>,
+) {
+    let (_airplay, airplay_addr) = start_fake_airplay().await;
+    let hold = Arc::new(Hold::new());
+    let (app, companion_addr) = start_stateful_companion(Arc::clone(&hold)).await;
+    let device = AppleTvEndpoint::new(DEVICE_ID, "127.0.0.1")
+        .with_airplay_port(airplay_addr.port())
+        .with_companion_port(companion_addr.port())
+        .with_credential(PairingHandle::parse("appletv-test").expect("credential handle"));
+    let config = AppleTvConfig::new([device])
+        .expect("configuration is valid")
+        .with_poll_interval(poll_interval)
+        .with_request_timeout(Duration::from_secs(2))
+        .with_companion_read_window(Duration::from_secs(2))
+        .with_session_id("e2e-session")
+        .with_egress_cidrs(["127.0.0.0/8"]);
+    let adapter = Arc::new(build_appletv_adapter(config).expect("adapter builds"));
+    let harness = TestHarness::new();
+    harness
+        .mount_adapter(Arc::clone(&adapter) as Arc<dyn Adapter>)
+        .await
+        .expect("adapter mounts");
+    tokio::time::timeout(Duration::from_secs(10), adapter.wait_ready())
+        .await
+        .expect("adapter becomes ready")
+        .expect("startup succeeds");
+    let _ = await_fact_where(
+        &harness,
+        DEVICE_PATH,
+        media_player_schema_name().expect("schema name"),
+        |payload| payload["app"] == "com.example.first",
+    )
+    .await;
+    (harness, adapter, hold, app)
+}
+
+/// A poll's Companion Link exchange reads the application (`first`) before a launch command
+/// switches to `second`, and its reply reaches the integration only after the launch was
+/// confirmed. That reply describes the device before the command; publishing it would show the
+/// application switching back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_poll_reply_requested_before_a_command_never_overwrites_its_confirmation() {
+    let (harness, _adapter, hold, app) = start_stateful(MIN_POLL_INTERVAL).await;
+
+    hold.arm(HoldTarget::PollReply);
+    hold.reached(HoldStage::Holding).await;
+    let response = harness
+        .request(
+            DEVICE_PATH,
+            remote_schema_name().expect("schema name"),
+            json!({ "action": "launch_app", "bundle_id": "com.example.second" }),
+        )
+        .await
+        .expect("the request is answered");
+    assert_eq!(response.payload["ok"], true, "{}", response.payload);
+    hold.release();
+    hold.reached(HoldStage::Released).await;
+    hold.handled().await;
+
+    let apps = queued_apps(&harness).await;
+    let confirmed = apps
+        .iter()
+        .position(|app| *app == json!("com.example.second"))
+        .unwrap_or_else(|| panic!("the confirmation was published: {apps:?}"));
+    assert!(
+        apps[confirmed..]
+            .iter()
+            .all(|app| *app == json!("com.example.second")),
+        "after the confirmed launch the application was published as {apps:?}"
+    );
+    assert_eq!(*app.lock().expect("app"), "com.example.second");
+}
+
+/// Two launch commands race: the device answers the newer one (`third`) first and the older one
+/// (`second`) last. The device shows `third`; publishing the older answer last would show
+/// `second`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_older_of_two_racing_commands_never_has_the_last_word() {
+    let (harness, _adapter, hold, app) = start_stateful(Duration::from_secs(600)).await;
+
+    hold.arm(HoldTarget::CommandReply);
+    let older = harness.request(
+        DEVICE_PATH,
+        remote_schema_name().expect("schema name"),
+        json!({ "action": "launch_app", "bundle_id": "com.example.second" }),
+    );
+    let newer_then_release = async {
+        hold.reached(HoldStage::Holding).await;
+        let newer = harness
+            .request(
+                DEVICE_PATH,
+                remote_schema_name().expect("schema name"),
+                json!({ "action": "launch_app", "bundle_id": "com.example.third" }),
+            )
+            .await
+            .expect("the newer command is answered");
+        hold.release();
+        newer
+    };
+    let (older, newer) = tokio::join!(older, newer_then_release);
+    assert_eq!(newer.payload["ok"], true, "{}", newer.payload);
+    older.expect("the older command is answered");
+
+    let apps = queued_apps(&harness).await;
+    assert_eq!(
+        apps.last(),
+        Some(&json!("com.example.third")),
+        "the device shows third, yet the applications published were {apps:?}"
+    );
+    assert_eq!(*app.lock().expect("app"), "com.example.third");
 }

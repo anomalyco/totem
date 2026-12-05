@@ -21,7 +21,8 @@ use totem_adapter_sdk::schemas::{
     ThermostatState,
 };
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
+    AdapterApp, AdapterRuntime, HandlerResponse, LastWord, RequestContext, SdkError, SdkResult,
+    ThingHandle, WordStamp,
 };
 use tracing::{debug, info, warn};
 use url::Url;
@@ -389,6 +390,7 @@ pub fn build_matter_adapter_with_transport(
             status: status_rx,
             timeout: config.request_timeout,
         },
+        words: LastWord::new(),
     });
 
     let mut builder = AdapterApp::builder(&config.adapter_name, &config.owned_prefix)?
@@ -472,15 +474,15 @@ impl CommandClient {
         })
     }
 
-    async fn send_device(&self, args: DeviceCommandArgs) -> SdkResult<Value> {
+    async fn send_device(&self, args: DeviceCommandArgs) -> SdkResult<Answered> {
         self.send(Outbound::Device(args)).await
     }
 
-    async fn send_write(&self, args: WriteAttributeArgs) -> SdkResult<Value> {
+    async fn send_write(&self, args: WriteAttributeArgs) -> SdkResult<Answered> {
         self.send(Outbound::WriteAttribute(args)).await
     }
 
-    async fn send(&self, outbound: Outbound) -> SdkResult<Value> {
+    async fn send(&self, outbound: Outbound) -> SdkResult<Answered> {
         let generation = {
             let state = self.status.borrow();
             match &*state {
@@ -544,12 +546,15 @@ struct CommandJob {
     generation: u64,
     deadline: tokio::time::Instant,
     outbound: Outbound,
-    reply: oneshot::Sender<SdkResult<Value>>,
+    reply: oneshot::Sender<SdkResult<Answered>>,
 }
+
+/// A command's `result`, and when the reader read it in the order [`LastWord`] keeps.
+type Answered = (Value, WordStamp);
 
 /// A correlated reply still awaiting its `result` frame.
 struct PendingReply {
-    reply: oneshot::Sender<SdkResult<Value>>,
+    reply: oneshot::Sender<SdkResult<Answered>>,
     deadline: tokio::time::Instant,
 }
 
@@ -558,6 +563,11 @@ struct MatterShared {
     topology: RwLock<MatterTopology>,
     diagnostics: Arc<MatterDiagnostics>,
     commands: CommandClient,
+    /// The ordered path every publish about an endpoint goes through. The sidecar reader
+    /// resolves command results and publishes attribute updates in one task, in the order
+    /// the sidecar sent them, and stamps each result there, so a handler that wakes after a
+    /// newer update was published never publishes its older confirmation over it.
+    words: LastWord,
 }
 
 /// Fixed-size, allowlisted cache of projected Matter attributes.
@@ -653,7 +663,8 @@ async fn handle_switch(
         return Err(not_supported("switch", "OnOff"));
     }
 
-    shared
+    let command = shared.words.command_started(req.path().as_str());
+    let (_, as_of) = shared
         .commands
         .send_device(DeviceCommandArgs {
             endpoint_id,
@@ -670,7 +681,11 @@ async fn handle_switch(
         .await?;
 
     let state = SwitchState { on: desired.on };
-    let _ = req.emit_typed_fact_caused_by(&state);
+    shared
+        .words
+        .confirm(req.path().as_str(), command, as_of, || {
+            req.emit_typed_fact_caused_by(&state)
+        });
     HandlerResponse::typed(&state)
 }
 
@@ -697,7 +712,8 @@ async fn handle_brightness(
     }
 
     let matter_level = (desired.level * 254.0).round().clamp(0.0, 254.0) as u8;
-    shared
+    let command = shared.words.command_started(req.path().as_str());
+    let (_, as_of) = shared
         .commands
         .send_device(DeviceCommandArgs {
             endpoint_id,
@@ -712,7 +728,11 @@ async fn handle_brightness(
     let state = BrightnessState {
         level: f64::from(matter_level) / 254.0,
     };
-    let _ = req.emit_typed_fact_caused_by(&state);
+    shared
+        .words
+        .confirm(req.path().as_str(), command, as_of, || {
+            req.emit_typed_fact_caused_by(&state)
+        });
     HandlerResponse::typed(&state)
 }
 
@@ -740,7 +760,8 @@ async fn handle_color_temp(
 
     // `kelvin` is validated to at least 1000, so this division can never be by zero.
     let mireds = ((1_000_000.0 / f64::from(desired.kelvin)).round() as u32).clamp(50, 1000) as u16;
-    shared
+    let command = shared.words.command_started(req.path().as_str());
+    let (_, as_of) = shared
         .commands
         .send_device(DeviceCommandArgs {
             endpoint_id,
@@ -756,7 +777,11 @@ async fn handle_color_temp(
         kelvin: desired.kelvin,
         mireds: Some(u32::from(mireds)),
     };
-    let _ = req.emit_typed_fact_caused_by(&state);
+    shared
+        .words
+        .confirm(req.path().as_str(), command, as_of, || {
+            req.emit_typed_fact_caused_by(&state)
+        });
     HandlerResponse::typed(&state)
 }
 
@@ -879,8 +904,10 @@ async fn handle_thermostat(
 
     // Real Matter thermostats are written with `write_attribute`; there is no
     // SetSystemMode / SetOccupiedHeatingSetpoint command on the Thermostat cluster.
+    let command = shared.words.command_started(req.path().as_str());
+    let mut as_of = shared.words.stamp();
     if let Some(mode) = requested_mode {
-        shared
+        (_, as_of) = shared
             .commands
             .send_write(WriteAttributeArgs::new(
                 node_id,
@@ -898,7 +925,7 @@ async fn handle_thermostat(
         } else {
             ATTR_OCCUPIED_HEATING_SETPOINT
         };
-        shared
+        (_, as_of) = shared
             .commands
             .send_write(WriteAttributeArgs::new(
                 node_id,
@@ -934,7 +961,11 @@ async fn handle_thermostat(
             });
     }
 
-    let _ = req.emit_typed_fact_caused_by(&state);
+    shared
+        .words
+        .confirm(req.path().as_str(), command, as_of, || {
+            req.emit_typed_fact_caused_by(&state)
+        });
     HandlerResponse::typed(&state)
 }
 
@@ -1219,7 +1250,12 @@ fn project_nodes(
             }
 
             for (handle, (schema, payload)) in events {
-                let _ = handle.emit(schema, payload);
+                let _ = shared.words.device_said(
+                    handle.path().as_str(),
+                    schema.as_str(),
+                    &payload,
+                    || handle.emit(schema.clone(), payload.clone()),
+                );
             }
         }
     }
@@ -1268,7 +1304,11 @@ fn apply_attribute(shared: &MatterShared, node_id: u64, path: &AttributePath, va
     drop(guard);
 
     if let Some((schema, payload)) = event {
-        let _ = handle.emit(schema, payload);
+        let _ = shared
+            .words
+            .device_said(handle.path().as_str(), schema.as_str(), &payload, || {
+                handle.emit(schema.clone(), payload.clone())
+            });
     }
 }
 
@@ -1936,7 +1976,7 @@ fn handle_incoming(
     match parse_incoming(text)? {
         IncomingFrame::Result { message_id, result } => {
             if let Some(entry) = pending.remove(&message_id) {
-                let _ = entry.reply.send(Ok(result));
+                let _ = entry.reply.send(Ok((result, shared.words.stamp())));
             } else {
                 debug!(message_id = %message_id, "unmatched Matter result");
             }

@@ -1064,3 +1064,47 @@ async fn the_older_of_two_racing_commands_never_has_the_last_word() {
         "the robot runs at max, yet the fan speeds published were {published:?}"
     );
 }
+
+/// Every battery level still queued for the robot, oldest first.
+async fn queued_battery_levels(harness: &TestHarness) -> Vec<Value> {
+    let mut levels = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching("/vacuum/robot/battery", battery(), Duration::ZERO)
+        .await
+    {
+        levels.push(fact.payload["level"].clone());
+    }
+    levels
+}
+
+/// A fan speed command goes out while the battery is at 87, and its reply (a state document
+/// saying 87) is held. Meanwhile the battery drops to 40 and a poll publishes it. The held reply
+/// then arrives: it is older than the poll, and folding it in would put the battery back at 87.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_reply_older_than_a_poll_never_undoes_what_the_poll_taught() {
+    let fixture = boot_polled(Duration::from_secs(2)).await;
+    let (harness, robot) = (&fixture.harness, &fixture.robot);
+    let start_up = fact(harness, "/vacuum/robot/battery", battery()).await;
+    assert_eq!(start_up.payload["level"], json!(87));
+
+    robot.hold.arm(HoldTarget::CommandReply);
+    let held = harness.request(ROBOT_PATH, vacuum(), set_fan_speed("max"));
+    let drain_then_release = async {
+        robot.hold.reached(HoldStage::Holding).await;
+        robot.set_attribute("BatteryStateAttribute", "level", json!(40));
+        let polled = harness
+            .next_fact_matching("/vacuum/robot/battery", battery(), Duration::from_secs(10))
+            .await
+            .expect("a poll publishes the lower battery");
+        assert_eq!(polled.payload["level"], json!(40));
+        robot.hold.release();
+    };
+    let (held, ()) = tokio::join!(held, drain_then_release);
+    held.expect("the held command is answered");
+
+    let levels = queued_battery_levels(harness).await;
+    assert!(
+        levels.iter().all(|level| *level == json!(40)),
+        "the battery is at 40, yet after the poll it was published as {levels:?}"
+    );
+}

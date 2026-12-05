@@ -55,8 +55,21 @@ impl Default for PlmSessionConfig {
     }
 }
 
+/// A message read from the modem, with its place in the order the modem passed messages on.
+///
+/// The router numbers every `0x50`/`0x51` message it reads, so a Direct ACK handed to a waiting
+/// command and a broadcast handed to the event loop can be told apart in time even though two
+/// different tasks publish what they mean. Nothing is added to the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Positioned<T> {
+    /// Place in the order the router read messages, starting at 1.
+    pub position: u64,
+    /// The message itself.
+    pub message: T,
+}
+
 struct WaiterRegistry {
-    direct: Mutex<HashMap<InsteonAddress, oneshot::Sender<StandardMessage>>>,
+    direct: Mutex<HashMap<InsteonAddress, oneshot::Sender<Positioned<StandardMessage>>>>,
     extended: Mutex<HashMap<InsteonAddress, oneshot::Sender<ExtendedMessage>>>,
     id_broadcast: Mutex<HashMap<InsteonAddress, oneshot::Sender<StandardMessage>>>,
 }
@@ -123,8 +136,8 @@ fn forward_aldb_record(tx: &mpsc::Sender<AllLinkRecord>, record: AllLinkRecord) 
 
 /// Forwards an unsolicited device message to the adapter event loop without blocking.
 fn forward_unsolicited(
-    tx: &mpsc::Sender<UnsolicitedInsteonMessage>,
-    message: UnsolicitedInsteonMessage,
+    tx: &mpsc::Sender<Positioned<UnsolicitedInsteonMessage>>,
+    message: Positioned<UnsolicitedInsteonMessage>,
 ) {
     match tx.try_send(message) {
         Ok(()) => {}
@@ -153,7 +166,7 @@ impl InsteonPlmSession {
         transport: T,
         config: PlmSessionConfig,
         shutdown: watch::Receiver<bool>,
-    ) -> (Self, mpsc::Receiver<UnsolicitedInsteonMessage>) {
+    ) -> (Self, mpsc::Receiver<Positioned<UnsolicitedInsteonMessage>>) {
         let (client, mut inbound_rx) = SerialFrameClient::spawn(
             transport,
             InsteonPlmCodec::new(),
@@ -161,12 +174,14 @@ impl InsteonPlmSession {
             shutdown.clone(),
         );
         let (aldb_tx, aldb_rx) = mpsc::channel::<AllLinkRecord>(64);
-        let (unsolicited_tx, unsolicited_rx) = mpsc::channel::<UnsolicitedInsteonMessage>(128);
+        let (unsolicited_tx, unsolicited_rx) =
+            mpsc::channel::<Positioned<UnsolicitedInsteonMessage>>(128);
         let waiters = Arc::new(WaiterRegistry::new());
 
         let router_waiters = Arc::clone(&waiters);
         let mut router_shutdown = shutdown;
         tokio::spawn(async move {
+            let mut read: u64 = 0;
             loop {
                 tokio::select! {
                     changed = router_shutdown.changed() => {
@@ -183,15 +198,20 @@ impl InsteonPlmSession {
                                 forward_aldb_record(&aldb_tx, rec);
                             }
                             PlmFrame::StandardMessageReceived(msg) => {
+                                read += 1;
+                                let position = read;
                                 match msg.flags.message_type() {
                                     MessageType::DirectAck | MessageType::DirectNak => {
                                         let waiter = router_waiters.direct.lock().remove(&msg.from);
                                         if let Some(tx) = waiter {
-                                            let _ = tx.send(msg);
+                                            let _ = tx.send(Positioned { position, message: msg });
                                         } else {
                                             forward_unsolicited(
                                                 &unsolicited_tx,
-                                                UnsolicitedInsteonMessage::Standard(msg),
+                                                Positioned {
+                                                    position,
+                                                    message: UnsolicitedInsteonMessage::Standard(msg),
+                                                },
                                             );
                                         }
                                     }
@@ -203,26 +223,37 @@ impl InsteonPlmSession {
                                         } else {
                                             forward_unsolicited(
                                                 &unsolicited_tx,
-                                                UnsolicitedInsteonMessage::Standard(msg),
+                                                Positioned {
+                                                    position,
+                                                    message: UnsolicitedInsteonMessage::Standard(msg),
+                                                },
                                             );
                                         }
                                     }
                                     _ => {
                                         forward_unsolicited(
                                             &unsolicited_tx,
-                                            UnsolicitedInsteonMessage::Standard(msg),
+                                            Positioned {
+                                                position,
+                                                message: UnsolicitedInsteonMessage::Standard(msg),
+                                            },
                                         );
                                     }
                                 }
                             }
                             PlmFrame::ExtendedMessageReceived(msg) => {
+                                read += 1;
+                                let position = read;
                                 let waiter = router_waiters.extended.lock().remove(&msg.from);
                                 if let Some(tx) = waiter {
                                     let _ = tx.send(msg);
                                 } else {
                                     forward_unsolicited(
                                         &unsolicited_tx,
-                                        UnsolicitedInsteonMessage::Extended(msg),
+                                        Positioned {
+                                            position,
+                                            message: UnsolicitedInsteonMessage::Extended(msg),
+                                        },
                                     );
                                 }
                             }
@@ -348,6 +379,17 @@ impl InsteonPlmSession {
         cmd1: u8,
         cmd2: u8,
     ) -> SdkResult<StandardMessage> {
+        Ok(self.send_direct_standard_positioned(to, cmd1, cmd2).await?.message)
+    }
+
+    /// [`InsteonPlmSession::send_direct_standard`], also saying where the Direct ACK came in
+    /// the order the modem passed messages on.
+    pub async fn send_direct_standard_positioned(
+        &self,
+        to: InsteonAddress,
+        cmd1: u8,
+        cmd2: u8,
+    ) -> SdkResult<Positioned<StandardMessage>> {
         let _guard = self.command_lock.lock().await;
         self.send_direct_standard_locked(to, cmd1, cmd2).await
     }
@@ -357,7 +399,7 @@ impl InsteonPlmSession {
         to: InsteonAddress,
         cmd1: u8,
         cmd2: u8,
-    ) -> SdkResult<StandardMessage> {
+    ) -> SdkResult<Positioned<StandardMessage>> {
         let (tx, rx) = oneshot::channel();
         self.waiters.direct.lock().insert(to, tx);
         let _waiter_guard = DirectWaiterGuard {
@@ -368,7 +410,7 @@ impl InsteonPlmSession {
         self.transmit_standard_with_nak_retry(to, MessageFlags::direct_standard(), cmd1, cmd2)
             .await?;
 
-        let msg = tokio::time::timeout(self.config.device_ack_timeout, rx)
+        let positioned = tokio::time::timeout(self.config.device_ack_timeout, rx)
             .await
             .map_err(|_| {
                 SdkError::Timeout(format!(
@@ -376,9 +418,10 @@ impl InsteonPlmSession {
                 ))
             })?
             .map_err(|_| SdkError::Disconnected("PLM direct-ACK waiter dropped".to_string()))?;
+        let msg = &positioned.message;
 
         match msg.flags.message_type() {
-            MessageType::DirectAck => Ok(msg),
+            MessageType::DirectAck => Ok(positioned),
             MessageType::DirectNak => Err(SdkError::handler(
                 "device_nak",
                 format!(
@@ -460,7 +503,8 @@ impl InsteonPlmSession {
                     "timed out waiting for 0x50 Direct ACK from Insteon device {to} (ext cmd1=0x{cmd1:02X})"
                 ))
             })?
-            .map_err(|_| SdkError::Disconnected("PLM direct-ACK waiter dropped".to_string()))?;
+            .map_err(|_| SdkError::Disconnected("PLM direct-ACK waiter dropped".to_string()))?
+            .message;
 
         match msg.flags.message_type() {
             MessageType::DirectAck => Ok(msg),
@@ -546,7 +590,7 @@ impl InsteonPlmSession {
                     Ok(ThermostatStatusReply::Extended(msg))
                 }
                 res = direct_rx => {
-                    let msg = res.map_err(|_| SdkError::Disconnected("direct waiter dropped".to_string()))?;
+                    let msg = res.map_err(|_| SdkError::Disconnected("direct waiter dropped".to_string()))?.message;
                     match msg.flags.message_type() {
                         MessageType::DirectAck => Ok(ThermostatStatusReply::Standard(msg)),
                         MessageType::DirectNak => Err(SdkError::handler(
@@ -631,14 +675,17 @@ mod tests {
         }
     }
 
-    fn sample_unsolicited() -> UnsolicitedInsteonMessage {
-        UnsolicitedInsteonMessage::Standard(StandardMessage {
-            from: InsteonAddress::new(0x11, 0x22, 0x33),
-            to: InsteonAddress::new(0xAA, 0xBB, 0xCC),
-            flags: MessageFlags::direct_standard(),
-            cmd1: 0x11,
-            cmd2: 0xFF,
-        })
+    fn sample_unsolicited() -> Positioned<UnsolicitedInsteonMessage> {
+        Positioned {
+            position: 1,
+            message: UnsolicitedInsteonMessage::Standard(StandardMessage {
+                from: InsteonAddress::new(0x11, 0x22, 0x33),
+                to: InsteonAddress::new(0xAA, 0xBB, 0xCC),
+                flags: MessageFlags::direct_standard(),
+                cmd1: 0x11,
+                cmd2: 0xFF,
+            }),
+        }
     }
 
     #[test]
@@ -651,7 +698,8 @@ mod tests {
         assert!(aldb_rx.try_recv().is_ok());
         assert!(aldb_rx.try_recv().is_err());
 
-        let (unsolicited_tx, mut unsolicited_rx) = mpsc::channel::<UnsolicitedInsteonMessage>(1);
+        let (unsolicited_tx, mut unsolicited_rx) =
+            mpsc::channel::<Positioned<UnsolicitedInsteonMessage>>(1);
         forward_unsolicited(&unsolicited_tx, sample_unsolicited());
         forward_unsolicited(&unsolicited_tx, sample_unsolicited());
         assert!(unsolicited_rx.try_recv().is_ok());

@@ -49,6 +49,14 @@
 //! publishes the robot's state again. MQTT messages carry no sequence, so one the robot sent
 //! before a command but that arrives after its reply cannot be told from a later change.
 //!
+//! The codec's own state (status, battery, fan speed, segments) is folded from poll answers,
+//! MQTT messages and REST command replies. A document is folded in, and its deltas applied, only
+//! when it is not older than the one the state was last folded from: a poll answer counts from
+//! when it was asked for, an MQTT message from when it arrived, a command reply from when the
+//! command went out. The fold reads and writes the state under one lock, so nothing learned
+//! while a command was awaiting its reply is lost, and a command that brings back no document
+//! leaves the state alone.
+//!
 //! # Provenance
 //!
 //! The adapter declares [`PrincipalKind::ExternalUntrusted`], so every fact and every command
@@ -357,6 +365,33 @@ struct ShellState {
     /// The last payload emitted per `(thing key, schema tag)`, so an unchanged reading is not
     /// re-emitted.
     snapshots: BTreeMap<(String, String), Value>,
+    /// When the document `codec_state` was last folded from was asked for, received or sent.
+    folded_as_of: Option<Document>,
+}
+
+/// Where a state document came from, and when, in the order the fence keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Document {
+    /// A poll answer, stamped when the read went out, or an MQTT message, stamped when it
+    /// arrived.
+    Read(FenceStamp),
+    /// A REST command reply, stamped when the command went out.
+    Command(FenceStamp),
+}
+
+impl Document {
+    /// Whether this document may be folded over state last folded from `folded`.
+    ///
+    /// A read that left after a command went out may describe the robot after it, so a read at
+    /// the command's own stamp is newer and a command reply at a read's stamp is not.
+    fn is_not_older_than(self, folded: Option<Document>) -> bool {
+        match (self, folded) {
+            (_, None) => true,
+            (Self::Read(this), Some(Self::Read(that) | Self::Command(that))) => this >= that,
+            (Self::Command(this), Some(Self::Read(that))) => this > that,
+            (Self::Command(this), Some(Self::Command(that))) => this >= that,
+        }
+    }
 }
 
 /// Shared state every hook and handler of one adapter instance reads.
@@ -388,6 +423,28 @@ impl VacuumShared {
     #[must_use]
     pub fn codec_state(&self) -> VacuumState {
         self.shell.lock().codec_state.clone()
+    }
+
+    /// Folds one document into the codec's state, reading and writing it under one lock, and
+    /// returns its deltas, or `None` when it is older than the document the state was last
+    /// folded from (always folded when `document` is `None`); see the module documentation.
+    fn fold_document(
+        &self,
+        document: Option<Document>,
+        decode: impl FnOnce(&VacuumState) -> Result<(VacuumState, Vec<ThingDelta>), AlgebraError>,
+    ) -> Result<Option<Vec<ThingDelta>>, AlgebraError> {
+        let mut shell = self.shell.lock();
+        if let Some(document) = document {
+            if !document.is_not_older_than(shell.folded_as_of) {
+                return Ok(None);
+            }
+        }
+        let (next, deltas) = decode(&shell.codec_state)?;
+        shell.codec_state = next;
+        if let Some(document) = document {
+            shell.folded_as_of = Some(document);
+        }
+        Ok(Some(deltas))
     }
 
     /// Whether `key` is currently mounted and therefore commandable.
@@ -659,7 +716,6 @@ async fn handle_command(
         .plan(&state, &key, &tag, &cmd)
         .map_err(algebra_error)?;
 
-    let mut next_state = state.clone();
     let mut deltas: Vec<ThingDelta> = Vec::new();
     // Whether the REST reply may still be published, and the command's stamp.
     let mut fenced: Option<(FenceStamp, bool)> = None;
@@ -682,12 +738,17 @@ async fn handle_command(
             Fetched::Body(bytes) => bytes,
             Fetched::Status(status) => return Err(device_status_error(shared, &state, &key, status)),
         };
-        let (next, produced, _payload) = shared
-            .codec
-            .decode_command_response(&state, &key, 200, &bytes)
-            .map_err(algebra_error)?;
-        next_state = next;
-        deltas = produced;
+        // `None`: a newer poll answer, message or reply was folded in while this command was
+        // in flight, and this reply is older than it.
+        deltas = shared
+            .fold_document(Some(Document::Command(stamp)), |current| {
+                let (next, produced, _payload) = shared
+                    .codec
+                    .decode_command_response(current, &key, 200, &bytes)?;
+                Ok((next, produced))
+            })
+            .map_err(algebra_error)?
+            .unwrap_or_default();
     }
 
     if shared.config.command_transport.uses_mqtt() {
@@ -710,10 +771,6 @@ async fn handle_command(
         bridge.publish(&publish).await?;
     }
 
-    {
-        let mut shell = shared.shell.lock();
-        shell.codec_state = next_state;
-    }
     match fenced {
         Some((stamp, publish)) => apply_fenced(&req.runtime, &deltas, |delta_key| {
             if *delta_key == key {
@@ -757,13 +814,9 @@ async fn poll_state(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
     // Taken before the read goes out: a command sent after this makes its answer stale.
     let stamp = shared.fence.lock().read_started();
     let fetched = fetch(shared, Method::GET, &url, None::<&Value>).await?;
-    let state = shared.codec_state();
 
-    let (next, deltas) = match fetched {
-        Fetched::Body(bytes) => shared
-            .codec
-            .decode_state(&state, 200, &bytes)
-            .map_err(algebra_error)?,
+    let bytes = match fetched {
+        Fetched::Body(bytes) => bytes,
         Fetched::Status(status) => {
             return Err(algebra_error(AlgebraError::UnexpectedStatus {
                 status,
@@ -771,11 +824,14 @@ async fn poll_state(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
             }));
         }
     };
-
-    {
-        let mut shell = shared.shell.lock();
-        shell.codec_state = next;
-    }
+    let Some(deltas) = shared
+        .fold_document(Some(Document::Read(stamp)), |current| {
+            shared.codec.decode_state(current, 200, &bytes)
+        })
+        .map_err(algebra_error)?
+    else {
+        return Ok(());
+    };
     let fence = &shared.fence;
     apply_fenced(rt, &deltas, |key| fence.lock().is_current(key.as_str(), stamp));
     Ok(())
@@ -790,30 +846,22 @@ async fn sync_capabilities(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
 
     let fan_url = shared.url_for(&shared.codec.fan_speed_capability_spec())?;
     if let Fetched::Body(bytes) = fetch(shared, Method::GET, &fan_url, None::<&Value>).await? {
-        let state = shared.codec_state();
-        match shared
-            .codec
-            .decode_fan_speed_capability(&state, 200, &bytes)
-        {
-            Ok((next, deltas)) => {
-                shared.shell.lock().codec_state = next;
-                apply_deltas(rt, &deltas);
-            }
+        match shared.fold_document(None, |current| {
+            shared.codec.decode_fan_speed_capability(current, 200, &bytes)
+        }) {
+            Ok(deltas) => apply_deltas(rt, &deltas.unwrap_or_default()),
             Err(err) => warn!(error = %err, "Valetudo fan speed capability unusable"),
         }
     }
 
     let segments_url = shared.url_for(&shared.codec.map_segmentation_capability_spec())?;
     if let Fetched::Body(bytes) = fetch(shared, Method::GET, &segments_url, None::<&Value>).await? {
-        let state = shared.codec_state();
-        match shared
-            .codec
-            .decode_map_segmentation_capability(&state, 200, &bytes)
-        {
-            Ok((next, deltas)) => {
-                shared.shell.lock().codec_state = next;
-                apply_deltas(rt, &deltas);
-            }
+        match shared.fold_document(None, |current| {
+            shared
+                .codec
+                .decode_map_segmentation_capability(current, 200, &bytes)
+        }) {
+            Ok(deltas) => apply_deltas(rt, &deltas.unwrap_or_default()),
             Err(err) => warn!(error = %err, "Valetudo segmentation capability unusable"),
         }
     }
@@ -843,20 +891,19 @@ async fn run_loop(rt: AdapterRuntime<VacuumShared>) -> SdkResult<()> {
                 match message {
                     Some(message) => {
                         if let Some(base) = shared.topic_base() {
-                            let state = shared.codec_state();
-                            match shared.codec.decode_mqtt_message(
-                                &state,
-                                base,
-                                &message.topic,
-                                &message.payload,
-                            ) {
-                                Ok((next, deltas)) => {
-                                    {
-                                        let mut shell = shared.shell.lock();
-                                        shell.codec_state = next;
-                                    }
-                                    apply_deltas(&rt, &deltas);
-                                }
+                            // A message is the robot's word as of when it arrived.
+                            let stamp = shared.fence.lock().read_started();
+                            let folded =
+                                shared.fold_document(Some(Document::Read(stamp)), |current| {
+                                    shared.codec.decode_mqtt_message(
+                                        current,
+                                        base,
+                                        &message.topic,
+                                        &message.payload,
+                                    )
+                                });
+                            match folded {
+                                Ok(deltas) => apply_deltas(&rt, &deltas.unwrap_or_default()),
                                 Err(err) => warn!(error = %err, "Valetudo MQTT message rejected"),
                             }
                         }

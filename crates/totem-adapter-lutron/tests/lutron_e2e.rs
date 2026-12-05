@@ -45,6 +45,9 @@ struct MockBridgeState {
     drop_tx: Mutex<Option<oneshot::Sender<()>>>,
     synced_tx: watch::Sender<usize>,
     synced_rx: watch::Receiver<usize>,
+    /// Frames the bridge writes right after its answer to the next command: what happens next
+    /// at the zone, for example someone dimming it at a keypad.
+    after_command: Mutex<std::collections::VecDeque<Value>>,
 }
 
 impl MockLeapBridge {
@@ -65,6 +68,7 @@ impl MockLeapBridge {
             drop_tx: Mutex::new(None),
             synced_tx,
             synced_rx,
+            after_command: Mutex::new(std::collections::VecDeque::new()),
         });
 
         let task_state = Arc::clone(&state);
@@ -118,9 +122,18 @@ impl MockLeapBridge {
                                 &mut saw_zone_sub,
                                 &mut saw_occ_sub,
                             );
+                            let is_command = req["Header"]["Url"]
+                                .as_str()
+                                .is_some_and(|url| url.ends_with("/commandprocessor"));
                             if let Some(resp) = reply {
                                 let mut bytes = serde_json::to_vec(&resp).unwrap();
                                 bytes.push(b'\n');
+                                if is_command {
+                                    if let Some(next) = task_state.after_command.lock().pop_front() {
+                                        bytes.extend(serde_json::to_vec(&next).unwrap());
+                                        bytes.push(b'\n');
+                                    }
+                                }
                                 if write_half.write_all(&bytes).await.is_err() {
                                     break;
                                 }
@@ -895,4 +908,64 @@ fn leap_envelope_classification_and_tls_config_defaults() {
     assert_eq!(tls.extra_ca_pems.len(), 1);
     assert!(tls.client_cert_pem.is_some());
     assert!(tls.client_key_pem.is_some());
+}
+
+/// Every brightness level still queued for `path`, oldest first.
+async fn queued_levels(harness: &TestHarness, path: &str) -> Vec<Value> {
+    let mut levels = Vec::new();
+    while let Ok(fact) = harness
+        .next_fact_matching(path, schemas::brightness(), Duration::ZERO)
+        .await
+    {
+        levels.push(fact.payload["level"].clone());
+    }
+    levels
+}
+
+/// The bridge answers a GoToLevel 65, and right after it someone turns the zone off at a
+/// keypad: the bridge sends the answer and then the zone's new status on the same connection.
+/// The status is the newer word; whichever task gets there first, the zone must end up
+/// published as off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_push_after_a_command_is_never_overwritten_by_its_confirmation() {
+    let harness = TestHarness::new();
+    let (bridge, connector) = MockLeapBridge::spawn();
+    let cfg = LutronConfig::default().with_keepalive_interval(Duration::from_secs(60));
+    let app = build_lutron_adapter(cfg, connector).unwrap();
+    harness.mount_app(app).await.unwrap();
+    bridge.wait_synced(1).await;
+
+    for round in 0..100 {
+        harness.drain_events();
+        bridge.state.after_command.lock().push_back(json!({
+            "CommuniqueType": "UpdateResponse",
+            "Header": { "Url": "/zone/status", "StatusCode": "200 OK" },
+            "Body": { "ZoneStatus": { "Zone": { "href": "/zone/1" }, "Level": 0 } }
+        }));
+        let response = harness
+            .request("/lutron/zone/1", schemas::brightness(), json!({ "level": 0.65 }))
+            .await
+            .unwrap();
+        assert_eq!(response.payload, json!({ "level": 0.65 }), "round {round}");
+
+        // The keypad's 0 is published at some point; nothing older may follow it.
+        let mut levels = Vec::new();
+        loop {
+            let fact = harness
+                .next_fact_matching("/lutron/zone/1", schemas::brightness(), Duration::from_secs(2))
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the keypad change was never published: {levels:?}"));
+            levels.push(fact.payload["level"].clone());
+            if fact.payload["level"] == json!(0.0) {
+                break;
+            }
+        }
+        levels.extend(queued_levels(&harness, "/lutron/zone/1").await);
+        assert_eq!(
+            levels.last(),
+            Some(&json!(0.0)),
+            "round {round}: the zone was turned off at a keypad, yet it was published as {levels:?}"
+        );
+    }
+    harness.shutdown();
 }

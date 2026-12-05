@@ -1368,7 +1368,16 @@ pub fn snapshot_calls(dialect: TvDialect) -> Result<Vec<TvCall>, AlgebraError> {
                 true,
             ),
         ],
-        TvDialect::Tizen => Vec::new(),
+        // The remote channel is write-only, so the device description is the one thing a Tizen
+        // television answers: it says the television is there, and on newer models whether it
+        // is on.
+        TvDialect::Tizen => vec![TvCall::Http {
+            method: WireMethod::Get,
+            path: tizen::DEVICE_INFO_PATH.to_owned(),
+            body: None,
+            headers: Vec::new(),
+            label: tizen::DEVICE_INFO_PATH.to_owned(),
+        }],
         TvDialect::Bravia => vec![
             http_call(bravia::get_power_status(1)),
             http_call(bravia::get_volume_information(2)),
@@ -2700,7 +2709,10 @@ mod tests {
 
     #[test]
     fn every_dialect_plans_the_snapshot_it_can_answer() {
-        assert_eq!(snapshot_calls(TvDialect::Tizen).expect("plan").len(), 0);
+        assert_eq!(snapshot_calls(TvDialect::Tizen).expect("plan").len(), 1);
+        for call in snapshot_calls(TvDialect::Tizen).expect("plan") {
+            assert!(matches!(call, TvCall::Http { .. }), "{call:?}");
+        }
         assert_eq!(snapshot_calls(TvDialect::Webos).expect("plan").len(), 4);
         assert_eq!(snapshot_calls(TvDialect::Bravia).expect("plan").len(), 4);
         assert_eq!(snapshot_calls(TvDialect::Roku).expect("plan").len(), 4);

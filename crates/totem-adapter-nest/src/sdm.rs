@@ -374,6 +374,184 @@ pub fn merge_traits(base: &ThermostatTraits, update: &ThermostatTraits) -> Therm
     }
 }
 
+/// When each thermostat trait was last reported, as Unix milliseconds on the cloud's clock.
+///
+/// Pub/Sub does not deliver events in order, so an event is applied field by field, and a field
+/// is applied only when the event is at least as new as the last report of that field. A
+/// confirmed command marks every field with the moment it was sent: an event from before the
+/// command describes the thermostat before it and is not applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TraitTimes {
+    /// `ThermostatMode.mode`.
+    pub mode: Option<i64>,
+    /// `ThermostatHvac.status`.
+    pub hvac_status: Option<i64>,
+    /// `Temperature.ambientTemperatureCelsius`.
+    pub ambient_celsius: Option<i64>,
+    /// `Humidity.ambientHumidityPercent`.
+    pub humidity_percent: Option<i64>,
+    /// `ThermostatTemperatureSetpoint.heatCelsius`.
+    pub heat_celsius: Option<i64>,
+    /// `ThermostatTemperatureSetpoint.coolCelsius`.
+    pub cool_celsius: Option<i64>,
+    /// `ThermostatEco.mode`.
+    pub eco: Option<i64>,
+    /// `Fan.timerMode`.
+    pub fan_timer_mode: Option<i64>,
+}
+
+impl TraitTimes {
+    /// Marks every field as known at least as of `at_ms`.
+    pub fn hold_from(&mut self, at_ms: i64) {
+        for field in self.fields_mut() {
+            *field = Some(field.map_or(at_ms, |known| known.max(at_ms)));
+        }
+    }
+
+    fn fields_mut(&mut self) -> [&mut Option<i64>; 8] {
+        [
+            &mut self.mode,
+            &mut self.hvac_status,
+            &mut self.ambient_celsius,
+            &mut self.humidity_percent,
+            &mut self.heat_celsius,
+            &mut self.cool_celsius,
+            &mut self.eco,
+            &mut self.fan_timer_mode,
+        ]
+    }
+}
+
+/// Merges a partial trait update reported at `at_ms` over an earlier snapshot: a present update
+/// field wins only when it is at least as new as that field's last report, and then `times`
+/// records it.
+#[must_use]
+pub fn merge_traits_at(
+    base: &ThermostatTraits,
+    update: &ThermostatTraits,
+    times: &mut TraitTimes,
+    at_ms: i64,
+) -> ThermostatTraits {
+    fn pick<T: Copy>(
+        base: Option<T>,
+        update: Option<T>,
+        time: &mut Option<i64>,
+        at: i64,
+    ) -> Option<T> {
+        match update {
+            Some(value) if time.is_none_or(|known| at >= known) => {
+                *time = Some(at);
+                Some(value)
+            }
+            _ => base,
+        }
+    }
+    ThermostatTraits {
+        mode: pick(base.mode, update.mode, &mut times.mode, at_ms),
+        hvac_status: pick(
+            base.hvac_status,
+            update.hvac_status,
+            &mut times.hvac_status,
+            at_ms,
+        ),
+        ambient_celsius: pick(
+            base.ambient_celsius,
+            update.ambient_celsius,
+            &mut times.ambient_celsius,
+            at_ms,
+        ),
+        humidity_percent: pick(
+            base.humidity_percent,
+            update.humidity_percent,
+            &mut times.humidity_percent,
+            at_ms,
+        ),
+        heat_celsius: pick(
+            base.heat_celsius,
+            update.heat_celsius,
+            &mut times.heat_celsius,
+            at_ms,
+        ),
+        cool_celsius: pick(
+            base.cool_celsius,
+            update.cool_celsius,
+            &mut times.cool_celsius,
+            at_ms,
+        ),
+        eco: pick(base.eco, update.eco, &mut times.eco, at_ms),
+        fan_timer_mode: pick(
+            base.fan_timer_mode,
+            update.fan_timer_mode,
+            &mut times.fan_timer_mode,
+            at_ms,
+        ),
+    }
+}
+
+/// The Unix milliseconds an RFC 3339 timestamp names, for ordering events.
+///
+/// Accepts what [`valid_timestamp`] accepts; the fractional second is kept to the millisecond
+/// and a numeric offset is applied. Returns `None` for anything else.
+///
+/// ```
+/// use totem_adapter_nest::sdm::timestamp_millis;
+///
+/// assert_eq!(timestamp_millis("1970-01-01T00:00:01.5Z"), Some(1_500));
+/// assert_eq!(timestamp_millis("1970-01-01T01:00:00+01:00"), Some(0));
+/// assert!(timestamp_millis("not a time").is_none());
+/// ```
+#[must_use]
+pub fn timestamp_millis(raw: &str) -> Option<i64> {
+    let valid = valid_timestamp(raw)?;
+    let bytes = valid.as_bytes();
+    let number = |range: std::ops::Range<usize>| -> Option<i64> {
+        std::str::from_utf8(&bytes[range]).ok()?.parse().ok()
+    };
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut cursor = 19;
+    let mut millis = 0i64;
+    if bytes[cursor] == b'.' {
+        cursor += 1;
+        let mut scale = 100i64;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            millis += i64::from(bytes[cursor] - b'0') * scale;
+            scale /= 10;
+            cursor += 1;
+        }
+    }
+    let offset_minutes = match bytes[cursor] {
+        b'Z' => 0,
+        sign => {
+            let hours = number(cursor + 1..cursor + 3)?;
+            let minutes = number(cursor + 4..cursor + 6)?;
+            let magnitude = hours * 60 + minutes;
+            if sign == b'-' {
+                -magnitude
+            } else {
+                magnitude
+            }
+        }
+    };
+    // Days from the civil date (proleptic Gregorian), after Howard Hinnant's published algorithm.
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let year_of_era = shifted - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
+    Some(seconds * 1_000 + millis)
+}
+
 /// A validated device resource name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceRef {
