@@ -14,7 +14,7 @@ No configuration found, so the hub created one
 Totem 0.1.0 is running
   Open      http://127.0.0.1:8787
   Sign in   run `totemd token` for a one-click link
-  Running   1 integration
+  Starting  Device discovery (each says here when it works, or what is wrong)
 ```
 
 What it created:
