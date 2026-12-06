@@ -1,0 +1,70 @@
+
+# Added to the totem.toml of the hub check/hub-features.mjs runs on (see real-hub-check.sh).
+# @SHELLY_PORT@ is the port check/fake-shelly.mjs listens on.
+
+[helpers]
+enabled = true
+
+[[helpers.input_booleans]]
+path = "/helpers/porch"
+name = "Porch"
+initial = false
+
+[[helpers.input_booleans]]
+path = "/helpers/hall"
+name = "Hall"
+initial = true
+
+[[helpers.input_numbers]]
+path = "/helpers/volume"
+name = "Volume"
+min = 0.0
+max = 100.0
+step = 1.0
+initial = 42.0
+
+[[helpers.input_selects]]
+path = "/helpers/house-mode"
+name = "House mode"
+options = ["home", "away", "night"]
+
+[[helpers.counters]]
+path = "/helpers/visits"
+name = "Visits"
+initial = 0
+step = 1
+
+[[helpers.timers]]
+path = "/helpers/tea"
+name = "Tea timer"
+duration_secs = 600.0
+
+[[helpers.groups]]
+path = "/helpers/all-lights"
+name = "All lights"
+kind = "switch"
+
+[[helpers.groups.members]]
+path = "/helpers/porch"
+state_schema = "switch@1"
+
+[[helpers.groups.members]]
+path = "/helpers/hall"
+state_schema = "switch@1"
+
+[alarm]
+enabled = true
+require_pin_to_arm = false
+require_pin_to_disarm = false
+require_pin_to_panic = false
+
+[shelly]
+enabled = true
+
+[[shelly.devices]]
+name = "kitchen-lamp"
+family = "switch"
+device_base_url = "http://127.0.0.1:@SHELLY_PORT@"
+owned_prefix = "/shelly/kitchen-lamp"
+initial_channels = [0]
+allowed_cidrs = ["127.0.0.1/32"]

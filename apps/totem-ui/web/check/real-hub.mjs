@@ -250,8 +250,10 @@ try {
   await p.waitText('Saved.', 30000);
   {
     const kept = (await hub('/v1/integrations/shelly/settings')).json;
-    const hosts = kept.values.devices.map((d) => `${d.name} ${d.host} ${d.family}`);
-    expect(JSON.stringify(hosts) === JSON.stringify(['kitchen 10.255.255.3 switch', 'porch-light 10.255.255.2 light']),
+    // The hub keeps each name as typed beside the id it made from it once; the app sends the
+    // id back, so neither device became a new one.
+    const hosts = kept.values.devices.map((d) => `${d.id} ${d.name} ${d.host} ${d.family}`);
+    expect(JSON.stringify(hosts) === JSON.stringify(['kitchen Kitchen 10.255.255.3 switch', 'porch-light Porch light 10.255.255.2 light']),
       `the hub kept ${JSON.stringify(hosts)}`);
     expect(kept.secrets['devices.porch-light.password']?.saved === true, 'the porch light lost its saved password');
   }
