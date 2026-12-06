@@ -382,6 +382,35 @@ pub fn removal(entry: &CatalogEntry, saved: &Values, raw: &str) -> Result<(Strin
     })
 }
 
+/// [`removal`], also taking the name the hub shows for a device the person renamed there:
+/// `--remove switches.Second` removes the switch shown as Second, whatever the integration's
+/// own list calls it. The integration's own names are tried first.
+pub fn removal_shown(
+    entry: &CatalogEntry,
+    saved: &Values,
+    raw: &str,
+    devices: &[totem_protocol::Device],
+) -> Result<(String, usize), Problem> {
+    let first = removal(entry, saved, raw);
+    let Err(problem) = &first else {
+        return first;
+    };
+    if problem.code != "unknown_device" {
+        return first;
+    }
+    let Some((list, device)) = raw.split_once('.') else {
+        return first;
+    };
+    let own: Vec<totem_protocol::Device> =
+        devices.iter().filter(|d| d.integration == entry.id).cloned().collect();
+    match find::find_device(&own, device) {
+        find::Found::One(found) if !found.own_name.trim().is_empty() => {
+            removal(entry, saved, &format!("{list}.{}", found.own_name))
+        }
+        _ => first,
+    }
+}
+
 /// The place of the device of `items` called `device`, by the rule every lookup follows: a name
 /// in either Unicode form and any case, then an id, and only then the name without accents
 /// while one device fits. Several that fit are never guessed at.
@@ -1140,6 +1169,47 @@ mod tests {
         assert_eq!(several.code, "ambiguous_device", "{}", several.message);
         assert!(several.message.contains("Cr\u{e8}me") && several.message.contains("Cr\u{e9}me"), "{}", several.message);
     }
+    #[test]
+    fn a_device_renamed_on_the_hub_is_removed_by_the_name_the_hub_shows() {
+        let shelly = shelly();
+        let saved: Values = serde_json::from_value(json!({
+            "devices": [
+                { "id": "porch-light", "name": "Porch light", "host": "192.168.1.20" },
+                { "id": "counter", "name": "Counter", "host": "192.168.1.21" }
+            ]
+        }))
+        .unwrap();
+        let shown = |own: &str, name: &str, integration: &str| {
+            let mut device: totem_protocol::Device = serde_json::from_value(json!({
+                "id": uuid::Uuid::now_v7(),
+                "path": format!("/shelly/{}", own.to_lowercase().replace(' ', "-")),
+                "name": name,
+                "own_name": own,
+                "integration": integration,
+                "kind": "switch",
+                "available": true,
+                "summary": "Off",
+                "state": {},
+                "capabilities": [],
+            }))
+            .expect("a device");
+            device.room = None;
+            device
+        };
+        // `totem devices rename /shelly/counter --to Second`: the hub shows it as Second.
+        let devices = vec![
+            shown("Porch light", "Porch light", "shelly"),
+            shown("Counter", "Second", "shelly"),
+            shown("Second", "Second", "other"),
+        ];
+        let at = |raw: &str| removal_shown(&shelly, &saved, raw, &devices).map(|(_, index)| index);
+        assert_eq!(at("devices.Second").unwrap(), 1, "the name the device list shows");
+        assert_eq!(at("devices.Counter").unwrap(), 1, "its own name still finds it");
+        assert_eq!(at("devices.2").unwrap(), 1);
+        let unknown = at("devices.Garden").unwrap_err();
+        assert_eq!(unknown.code, "unknown_device");
+    }
+
     #[test]
     fn one_setting_given_twice_for_the_new_device_is_refused_never_overwritten() {
         let saved: Values = serde_json::from_value(json!({ "switches": [{ "id": "a", "name": "A" }] })).unwrap();
