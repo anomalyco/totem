@@ -32,6 +32,12 @@ pub fn loose_key(name: &str) -> String {
     key(name).nfd().filter(|c| !is_combining_mark(*c)).nfc().collect()
 }
 
+/// [`key`] with only its letters and digits (accents kept): "Porch light" and "porch-light"
+/// have the same letters, "Café" and "Cafe" do not. Empty for a name with no letters.
+pub fn letters_key(name: &str) -> String {
+    key(name).chars().filter(|c| c.is_alphanumeric() || is_combining_mark(*c)).collect()
+}
+
 /// Whether `a` and `b` are the same name (see [`key`]).
 pub fn same(a: &str, b: &str) -> bool {
     key(a) == key(b)
@@ -137,6 +143,9 @@ mod tests {
         assert!(same("Double  space", "double space"));
         assert!(!same(COMPOSED, "Cafe"), "an accent makes another name");
         assert_eq!(key(DECOMPOSED), "caf\u{e9}");
+        assert_eq!(letters_key("Porch-light!"), letters_key("porch light"));
+        assert_ne!(letters_key(COMPOSED), letters_key("Cafe"));
+        assert_eq!(letters_key("\u{1f525}"), "");
     }
 
     #[test]

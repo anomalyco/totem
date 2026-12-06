@@ -1532,19 +1532,25 @@ fn check_group(
                 None => kept.get(index).is_some_and(|(_, name)| name == typed),
             }
         };
-        let mut seen: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        // Two names are one name when they look the same (one Unicode form, any case), and too
+        // close when only spaces and punctuation tell them apart; an accent makes another name.
+        let mut seen: Vec<(usize, String)> = Vec::new();
         for (index, item) in objects.iter().enumerate() {
             let raw_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
             let typed = totem_routines::rooms::check_name(raw_name)
                 .map_err(|problem| FieldError::invalid("name", problem.message("device")).at(group.key, index))?;
-            if let Some((earlier_at, earlier)) =
-                seen.insert(totem_routines::rooms::name_id(&typed), (index, typed.clone()))
-            {
-                let same = earlier.to_lowercase() == typed.to_lowercase();
+            let letters = totem_routines::same_name::letters_key(&typed);
+            let clash = seen.iter().find(|(_, earlier)| {
+                totem_routines::same_name::same(earlier, &typed)
+                    || (!letters.is_empty() && totem_routines::same_name::letters_key(earlier) == letters)
+            });
+            if let Some((earlier_at, earlier)) = clash.cloned() {
+                let same = totem_routines::same_name::same(&earlier, &typed);
                 let message = if same { DUPLICATE_NAME_MESSAGE } else { CLOSE_NAME_MESSAGE };
                 let blamed = if unchanged(index, &typed) && !unchanged(earlier_at, &earlier) { earlier_at } else { index };
                 return Err(FieldError::invalid("name", message).at(group.key, blamed));
             }
+            seen.push((index, typed.clone()));
             typed_names.push(typed);
         }
     }
@@ -3400,6 +3406,19 @@ mod tests {
         assert_eq!((renamed.field.as_str(), renamed.message.as_str()), ("switches.0.name", DUPLICATE_NAME_MESSAGE));
         assert!(check("helpers", json!({"switches": []})).is_err());
         assert_eq!(helper_switch_name("guest-mode"), "Guest mode");
+
+        // "Café" typed with one accented letter or with an accent after the `e` is one name;
+        // "Cafe" without the accent is another, and gets a device of its own.
+        let forms = check("helpers", json!({"switches": [{"name": "Caf\u{e9}"}, {"name": "Cafe\u{301}"}]})).unwrap_err();
+        assert_eq!((forms.field.as_str(), forms.message.as_str()), ("switches.1.name", DUPLICATE_NAME_MESSAGE));
+        let accent = check("helpers", json!({"switches": [{"name": "Caf\u{e9}"}, {"name": "Cafe"}]})).unwrap();
+        let section = build_section("helpers", &accent, &BTreeMap::new(), true, &ctx(false)).unwrap();
+        let file = render_managed_file("helpers", section, &BTreeMap::new());
+        let config = crate::config::DaemonConfig::from_toml_str(&format!("{}{file}", base("/tmp/catalog-test", false)))
+            .unwrap_or_else(|err| panic!("{err}\n{file}"));
+        let paths: Vec<&str> = config.helpers.as_ref().unwrap().input_booleans.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths.len(), 2);
+        assert_ne!(paths[0], paths[1]);
     }
 
     #[test]

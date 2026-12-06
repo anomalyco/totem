@@ -602,7 +602,9 @@ fn plain_letters(c: char) -> Option<&'static str> {
 /// from the whole name added, so two such names never share an id, and the same name always
 /// gets the same id. An id given back is the same id.
 pub fn name_id(name: &str) -> String {
-    let lower = name.trim().to_lowercase();
+    use unicode_normalization::UnicodeNormalization;
+    // One Unicode form first, so a name typed either way makes the same id.
+    let lower = name.trim().nfc().collect::<String>().to_lowercase();
     let mut words = String::new();
     let mut lost = false;
     for c in lower.chars() {
@@ -654,12 +656,13 @@ pub enum LayoutError {
     UnknownRoom(String),
 }
 
+/// The room other than `except_id` that already has `name`: the same name typed in another
+/// Unicode form or letter case is the same name (see [`crate::same_name`]).
 fn name_taken(listed: &[ListedRoom], name: &str, except_id: Option<&str>) -> Option<String> {
-    let wanted = name.to_lowercase();
     listed
         .iter()
         .filter(|room| Some(room.id.as_str()) != except_id)
-        .find(|room| room.name.to_lowercase() == wanted)
+        .find(|room| crate::same_name::same(&room.name, name))
         .map(|room| room.name.clone())
 }
 
@@ -1183,6 +1186,31 @@ mod tests {
         let listed = list_rooms(&layout, &placements);
         let twin = create_room(&mut layout, &listed, "Dining: room").unwrap();
         assert_eq!(twin.id, "dining-room-2");
+    }
+
+    #[test]
+    fn a_room_name_in_two_unicode_forms_is_one_name_but_an_accent_makes_another() {
+        let mut layout = HomeLayout::default();
+        let listed = list_rooms(&layout, &[]);
+        let cafe = create_room(&mut layout, &listed, "Caf\u{e9}").unwrap();
+        let listed = list_rooms(&layout, &[]);
+        assert_eq!(
+            create_room(&mut layout, &listed, "Cafe\u{301}"),
+            Err(LayoutError::RoomExists("Caf\u{e9}".into()))
+        );
+        assert_eq!(
+            create_room(&mut layout, &listed, " CAF\u{c9} "),
+            Err(LayoutError::RoomExists("Caf\u{e9}".into()))
+        );
+        let plain = create_room(&mut layout, &listed, "Cafe").unwrap();
+        assert_ne!(plain.id, cafe.id);
+        let listed = list_rooms(&layout, &[]);
+        assert_eq!(
+            rename_room(&mut layout, &listed, &plain.id, "cafe\u{301}"),
+            Err(LayoutError::RoomExists("Caf\u{e9}".into()))
+        );
+        // The same name typed either way makes the same id.
+        assert_eq!(name_id("Caf\u{e9} lamp"), name_id("Cafe\u{301} lamp"));
     }
 
     #[test]
