@@ -177,7 +177,20 @@ async fn asking_again_while_it_waits_and_a_change_that_changes_nothing_raise_no_
     save_routine(&home, &[json!({ "locked": true }), json!({ "locked": false })]).await;
     patio_light_on(&home).await;
     listed(&home, 1).await;
+    let runs = home.bus.subscribe(totem_core::Route::observer(
+        PrincipalId::root(),
+        totem_core::SubscriberClass::Standard,
+        totem_core::RouteFilter::new(
+            totem_core::GrantTarget::ExactPath(Path::new("/adapters/flow").unwrap()),
+            totem_core::SchemaPattern::Exact(SchemaName::parse("routine.run@1").unwrap()),
+        ),
+        totem_core::DeliveryClass::Latest { capacity: 16 },
+    ));
     patio_light_on(&home).await;
+    // The second run says its change is the one already waiting, not that it was refused.
+    let run = tokio::time::timeout(WAIT, runs.recv()).await.expect("the run is told").expect("bus");
+    let summary = run.event.payload["summary"].as_str().unwrap_or_default().to_owned();
+    assert!(summary.contains("already waiting for approval"), "{summary}");
     let list = approvals(&home).await;
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(list[0]["change"], json!("Unlock"));

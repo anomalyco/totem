@@ -3067,6 +3067,13 @@ fn dispatch_outputs(
                                         RejectionReason::Timeout if asks => {
                                             format!("no one allowed the change to {name} in time")
                                         }
+                                        RejectionReason::Denied { detail }
+                                            if asks
+                                                && detail
+                                                    == totem_adapter_sdk::totem_core::kernel::ALREADY_WAITING_FOR_APPROVAL =>
+                                        {
+                                            format!("the change to {name} was already waiting for approval")
+                                        }
                                         RejectionReason::Denied { .. } if asks => {
                                             format!("the change to {name} was not allowed")
                                         }
