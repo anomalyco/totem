@@ -2469,7 +2469,7 @@ async fn mqtt_with_an_unreachable_broker_reads_as_not_working() {
     .expect("mqtt status");
     assert_eq!(
         mqtt.message.as_deref(),
-        Some("Could not connect: nothing is answering at that address")
+        Some("Could not connect: nothing is answering at the MQTT broker's address")
     );
     assert!(mqtt.problem_line(mqtt.since_ms).is_some());
 
@@ -2491,7 +2491,7 @@ async fn mqtt_with_an_unreachable_broker_reads_as_not_working() {
             .expect("the status Fact is published")
             .payload;
     }
-    assert_eq!(latest["message"], "Could not connect: nothing is answering at that address");
+    assert_eq!(latest["message"], "Could not connect: nothing is answering at the MQTT broker's address");
 
     daemon.shutdown().await.expect("clean shutdown");
 }
