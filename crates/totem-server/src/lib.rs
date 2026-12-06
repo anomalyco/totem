@@ -1580,6 +1580,20 @@ async fn handle_submit_request(
         && totem_protocol::answer::Refusal::of(&outcome.payload)
             == Some(totem_protocol::answer::Refusal::NotAccepted)
     {
+        // A value outside the range a device takes: the range is the answer, so say it.
+        let out_of_range = outcome.payload.get("code").and_then(serde_json::Value::as_str) == Some("out_of_range");
+        if let Some(said) = outcome
+            .payload
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|_| out_of_range)
+        {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_payload",
+                format!("The device does not take that value: {}.", said.trim_end_matches('.')),
+            ));
+        }
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_payload",

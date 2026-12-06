@@ -51,7 +51,7 @@ pub enum HelpersError {
     },
 
     /// A numeric value falls outside its configured bounds.
-    #[error("{field} value {value} is outside the allowed range {min}..={max}")]
+    #[error("{field} {value} is outside the range it takes, {min} to {max}")]
     OutOfRange {
         /// Name of the offending field.
         field: &'static str,
@@ -142,7 +142,7 @@ mod tests {
         assert_eq!(err.code(), "out_of_range");
         let rendered = err.to_string();
         assert!(rendered.contains("11"), "{rendered}");
-        assert!(rendered.contains("0..=10"), "{rendered}");
+        assert!(rendered.contains("0 to 10"), "{rendered}");
     }
 
     #[test]
