@@ -91,6 +91,11 @@ async fn a_rooms_file_the_hub_cannot_use_reads_as_not_loaded_and_is_never_writte
 
     let (status, body) = call(&daemon, Method::POST, "/v1/rooms", Some(json!({"name": "Kitchen"}))).await;
     assert!(!status.is_success(), "{status} {body}");
+    // The refusal says why, as the rooms list does, rather than "the hub's log says why".
+    assert_eq!(body["error"]["code"], "not_loaded", "{body}");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("rooms.toml"), "{body}");
+    assert!(message.contains("Nothing was changed."), "{body}");
     assert_eq!(std::fs::read_to_string(&rooms).expect("rooms"), broken, "nothing is written over the file");
     daemon.shutdown().await.expect("clean shutdown");
     assert_eq!(std::fs::read_to_string(&rooms).expect("rooms"), broken);

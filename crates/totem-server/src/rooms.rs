@@ -122,6 +122,20 @@ fn unknown_device() -> AdminError {
     )
 }
 
+/// Why a change to the rooms was not made: the rooms the person set are not loaded (their file
+/// cannot be used, so it is never written over), or the change could not be kept.
+async fn refused(detail: &str, store: &dyn RoomsStore) -> AdminError {
+    if let Some(why) = store.not_loaded().await {
+        tracing::info!(error = %detail, "refused a change to rooms that are not loaded");
+        return AdminError::new(
+            StatusCode::CONFLICT,
+            "not_loaded",
+            format!("Nothing was changed. {why}"),
+        );
+    }
+    saving_failed(detail, store)
+}
+
 fn saving_failed(detail: &str, store: &dyn RoomsStore) -> AdminError {
     tracing::error!(error = %detail, "could not keep the change to rooms");
     let message = not_kept_message(detail, store.folder().as_deref());
@@ -226,7 +240,7 @@ async fn handle_create_room(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
+        Err(err) => return refused(&err, store.as_ref()).await.into_response(),
     };
     let listed = match view(&session, &layout) {
         Ok((_, listed)) => listed,
@@ -237,7 +251,7 @@ async fn handle_create_room(
         Err(err) => return layout_error(err, "room").into_response(),
     };
     if let Err(err) = store.save(layout, session.principal()).await {
-        return saving_failed(&err, store.as_ref()).into_response();
+        return refused(&err, store.as_ref()).await.into_response();
     }
     (
         StatusCode::CREATED,
@@ -265,7 +279,7 @@ async fn handle_rename_room(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
+        Err(err) => return refused(&err, store.as_ref()).await.into_response(),
     };
     let listed = match view(&session, &layout) {
         Ok((_, listed)) => listed,
@@ -275,7 +289,7 @@ async fn handle_rename_room(
         return layout_error(err, "room").into_response();
     }
     if let Err(err) = store.save(layout.clone(), session.principal()).await {
-        return saving_failed(&err, store.as_ref()).into_response();
+        return refused(&err, store.as_ref()).await.into_response();
     }
     match listed_room(&session, &layout, &id) {
         Ok(room) => (StatusCode::OK, Json(RoomResponse { room })).into_response(),
@@ -295,7 +309,7 @@ async fn handle_delete_room(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
+        Err(err) => return refused(&err, store.as_ref()).await.into_response(),
     };
     let (devices, listed) = match view(&session, &layout) {
         Ok(view) => view,
@@ -311,7 +325,7 @@ async fn handle_delete_room(
         Err(err) => return layout_error(err, "room").into_response(),
     };
     if let Err(err) = store.save(layout, session.principal()).await {
-        return saving_failed(&err, store.as_ref()).into_response();
+        return refused(&err, store.as_ref()).await.into_response();
     }
     (
         StatusCode::OK,
@@ -366,7 +380,7 @@ async fn handle_set_device_room(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
+        Err(err) => return refused(&err, store.as_ref()).await.into_response(),
     };
     let (devices, listed) = match view(&session, &layout) {
         Ok(view) => view,
@@ -380,7 +394,7 @@ async fn handle_set_device_room(
         return layout_error(err, "room").into_response();
     }
     if let Err(err) = store.save(layout.clone(), session.principal()).await {
-        return saving_failed(&err, store.as_ref()).into_response();
+        return refused(&err, store.as_ref()).await.into_response();
     }
     device_answer(&session, &layout, &path)
 }
@@ -407,7 +421,7 @@ async fn handle_rename_device(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
+        Err(err) => return refused(&err, store.as_ref()).await.into_response(),
     };
     let devices = match crate::session_devices(&session, &layout) {
         Ok(devices) => devices,
@@ -446,7 +460,7 @@ async fn handle_rename_device(
         return layout_error(err, "device").into_response();
     }
     if let Err(err) = store.save(layout.clone(), session.principal()).await {
-        return saving_failed(&err, store.as_ref()).into_response();
+        return refused(&err, store.as_ref()).await.into_response();
     }
     device_answer(&session, &layout, &path)
 }
