@@ -27,5 +27,8 @@ totem-core = { path = "../../crates/totem-core" }
 totem-server = { path = "../../crates/totem-server" }
 tracing.workspace = true
 
+[dev-dependencies]
+reqwest = { workspace = true, features = ["json"] }
+
 [lints]
 workspace = true

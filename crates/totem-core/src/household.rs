@@ -2,8 +2,8 @@
 //! that answers approvals, defined once.
 //!
 //! The hub (`totemd`) and the demo hub (`simulated-home`) both call these functions, so a
-//! routine that unlocks a door waits for a person on both, and neither can drift from the
-//! other by keeping its own copy. [`household_access`] reads back what was given, so a test
+//! routine's request on a Critical Thing waits for a person on both, and neither can drift
+//! from the other by keeping its own copy. [`household_access`] reads back what was given, so a test
 //! can compare two running hubs.
 
 use crate::error::CoreError;
@@ -22,10 +22,9 @@ const OWNER_ACTIONS: [BusAction; 7] = [
     BusAction::RegisterSchema,
 ];
 
-/// Gives the hub's owner (the root principal) every action on every device, and the owner's
-/// rule for locks, garage doors, covers, valves and the alarm: the owner is the person an
-/// approval goes to, so their own changes go straight to the device (the app and `totem` ask
-/// them to confirm first).
+/// Gives the hub's owner (the root principal) every action on every Thing, and the owner's
+/// rule for Critical Things: the owner is the person an approval goes to, so their own
+/// requests are not held (the clients ask them to confirm first).
 pub fn grant_owner_access(grants: &GrantTable) -> Result<(), CoreError> {
     let root = PrincipalId::root();
     grants.register_principal(root.clone(), PrincipalKind::Human, SubscriberClass::Standard);
@@ -45,10 +44,10 @@ pub fn grant_owner_access(grants: &GrantTable) -> Result<(), CoreError> {
 
 /// Gives the routines engine (`engine`) what it needs and nothing a person must decide:
 ///
-/// - it reads the state of every lock, garage door, cover, valve and alarm, also one added
-///   after it started ("when the front door unlocks", "only if the garage is closed");
-/// - each change it makes to one of them on its own (a routine's trigger, a scene it activates
-///   for itself) waits for a person's approval, and it can never answer an approval;
+/// - it reads every Critical Thing, also one mounted after it started (for triggers and
+///   conditions);
+/// - each request it sends to one of them on its own (a routine's trigger) waits for a
+///   person's approval, and it can never answer an approval;
 /// - what it does because someone asked (a routine run by hand, a scene, a toggle) it does as
 ///   that person, with their access and their approvals (decision 0008).
 pub fn grant_routines_engine_access(grants: &GrantTable, engine: &PrincipalId) {

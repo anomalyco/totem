@@ -392,6 +392,13 @@ pub struct SceneActivateResponse {
     /// The devices, by path, that are no longer in the hub.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_paths: Vec<String>,
+    /// Settings for a lock, garage door, cover, valve or the alarm that wait for a person to
+    /// allow them: they happen if, and only if, someone allows them in time.
+    #[serde(default)]
+    pub waiting_approval: usize,
+    /// The devices, by path, whose setting waits for a person to allow it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_approval_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

@@ -145,6 +145,21 @@ and the app shows it at the top of Home with who asked and why. Nothing happens 
 someone with the `admin` role, choose **Allow** or **Deny**. The person who asked can never allow
 it themselves. Unanswered requests expire.
 
+Each request says who asked, which device, what would change (for example "Unlock") and, when a
+routine or scene asked, its name. `totem approvals` and the app show when it expires.
+
+- A change a routine or a scene asks for waits 5 minutes for an answer. When no one answers in
+  time it expires and never happens: allowing it later does nothing, and the routine's last run
+  says no one allowed it in time. A family member's own change from the app or `totem` waits as
+  long as they chose to wait.
+- An allowed request happens once, exactly as it was shown. A request that expired, was denied
+  or was already answered can never be allowed, and nothing a hub restart left behind can be
+  allowed: after a restart the change must be asked for again.
+- Asking again for a change that is already waiting (a routine that runs twice, a scene activated
+  twice) does not make a second request: the first one is the one to answer.
+- A routine or scene never asks for a change that would change nothing, such as locking a door
+  that is already locked.
+
 A scene, a toggle or a routine run by hand that changes one of these devices is decided for the
 person who asked: a family member's waits for your approval in the same way, a guest's or an
 assistant's is refused, and yours and an admin's go straight to the device.

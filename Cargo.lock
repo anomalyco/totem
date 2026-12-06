@@ -3102,6 +3102,7 @@ dependencies = [
  "async-trait",
  "getrandom 0.4.3",
  "parking_lot",
+ "reqwest",
  "serde_json",
  "tokio",
  "totem-adapter-flow",

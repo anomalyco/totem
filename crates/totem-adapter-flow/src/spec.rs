@@ -159,6 +159,7 @@ pub fn flow_management_schemas() -> Vec<Schema> {
         .with_description("Observability fact describing one finished multi-step Script run"),
     );
     schemas.push(crate::timing::routine_run_schema());
+    schemas.push(crate::protected::routine_asks_schema());
     schemas.extend(crate::scene::scene_management_schemas());
     schemas.extend(crate::simulate::simulation_schemas());
     schemas.extend(crate::toggle::device_toggle_schemas());

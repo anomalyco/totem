@@ -3420,6 +3420,24 @@ pub fn validate_request_shape(
     Ok(schema_desc)
 }
 
+/// What a request that asks for a change already waiting for approval is told: the change is
+/// held once, and only a person's answer to that one approval can release it.
+pub const ALREADY_WAITING_FOR_APPROVAL: &str = "the same change is already waiting for approval";
+
+/// Whether `ask` asks for exactly a change already waiting for approval: the same requester,
+/// Thing, schema and payload. Asking again never raises a second approval for it.
+pub fn same_change_waiting<'a, I>(waiting: I, ask: &GrantAskPayload) -> bool
+where
+    I: IntoIterator<Item = &'a GrantAskPayload>,
+{
+    waiting.into_iter().any(|held| {
+        held.principal == ask.principal
+            && held.thing_id == ask.thing_id
+            && held.schema == ask.schema
+            && held.payload_hash == ask.payload_hash
+    })
+}
+
 /// Builds the `grant.ask@1` payload binding an approval to the exact request (C3, BUG-4).
 pub fn build_ask_payload(
     approval_id: Uuid,
@@ -4815,6 +4833,18 @@ impl KernelState {
                     &reason.to_string(),
                 );
 
+                if same_change_waiting(self.pending_asks.values().map(|entry| &entry.ask), &ask) {
+                    self.emit_rejection(
+                        &event,
+                        correlation_id,
+                        RejectionReason::Denied {
+                            detail: ALREADY_WAITING_FOR_APPROVAL.to_string(),
+                        },
+                        now,
+                        effects,
+                    );
+                    return Ok(());
+                }
                 let active_for_principal = count_pending_asks(
                     self.pending_asks.values().map(|entry| &entry.ask),
                     &event.emitter,

@@ -62,6 +62,8 @@ enum AskOutcome {
 #[derive(Debug)]
 struct PendingAskEntry {
     ask: GrantAskPayload,
+    /// The held request's payload, exactly as it would be sent: what a person allows.
+    payload: serde_json::Value,
     responder: oneshot::Sender<AskOutcome>,
 }
 
@@ -330,6 +332,15 @@ impl EventBus {
             .read()
             .get(&approval_id)
             .map(|entry| entry.ask.clone())
+    }
+
+    /// The payload of the request held by approval `approval_id`, while it is held: exactly
+    /// what would be sent if a person allowed it (its hash is the approval's `payload_hash`).
+    pub fn pending_ask_payload(&self, approval_id: Uuid) -> Option<serde_json::Value> {
+        self.pending_asks
+            .read()
+            .get(&approval_id)
+            .map(|entry| entry.payload.clone())
     }
 
     /// Current nanosecond reading on the pure rate limiter's monotonic scale.
@@ -874,6 +885,16 @@ impl EventBus {
                 let (ask_tx, ask_rx) = oneshot::channel();
                 {
                     let mut pending = self.pending_asks.write();
+                    if kernel::same_change_waiting(pending.values().map(|e| &e.ask), &ask_payload) {
+                        drop(pending);
+                        return Ok(self.emit_synthetic_rejection(
+                            &event,
+                            correlation_id,
+                            RejectionReason::Denied {
+                                detail: kernel::ALREADY_WAITING_FOR_APPROVAL.to_string(),
+                            },
+                        ));
+                    }
                     let active_for_principal =
                         kernel::count_pending_asks(pending.values().map(|e| &e.ask), &event.emitter);
                     kernel::check_pending_ask_cap(active_for_principal, &event.emitter)?;
@@ -881,6 +902,7 @@ impl EventBus {
                         approval_id,
                         PendingAskEntry {
                             ask: ask_payload.clone(),
+                            payload: event.payload.clone(),
                             responder: ask_tx,
                         },
                     );

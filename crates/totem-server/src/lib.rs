@@ -250,6 +250,8 @@ struct AppState {
 /// [`APPROVAL_WATCH_CAPACITY`] announcements may wait between two listings.
 struct ApprovalTracker {
     watch: Subscription,
+    /// Which routine or scene each held change belongs to (`routine.asks@1`).
+    asked_for: Subscription,
     index: Mutex<ApprovalIndex>,
     /// Payloads of requests received over HTTP that are still waiting for an answer.
     in_flight: Arc<Mutex<InFlightRequests>>,
@@ -270,8 +272,19 @@ impl ApprovalTracker {
                 capacity: APPROVAL_WATCH_CAPACITY,
             },
         );
+        let asked_for = ctx.subscribe_observer(
+            RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new(approvals::ROUTINES_GLOB).expect("static glob valid")),
+                SchemaPattern::Exact(approvals::routine_asks_schema()),
+            )
+            .with_retained(false),
+            DeliveryClass::Latest {
+                capacity: APPROVAL_WATCH_CAPACITY,
+            },
+        );
         Self {
             watch,
+            asked_for,
             index: Mutex::new(ApprovalIndex::new()),
             in_flight: Arc::new(Mutex::new(InFlightRequests::new())),
         }
@@ -304,6 +317,13 @@ impl ApprovalTracker {
             .index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Which routine or scene asked is told just before its change is held, so it is read
+        // first and joined to the approval it belongs to.
+        while let Some(delivery) = self.asked_for.try_recv() {
+            if let Some((correlation_id, asked_by)) = approvals::asked_by(&delivery.event) {
+                index.asked_by(correlation_id, asked_by);
+            }
+        }
         while let Some(delivery) = self.watch.try_recv() {
             match serde_json::from_value::<GrantAskPayload>(delivery.event.payload) {
                 Ok(ask) => index.record(ask, delivery.event.timestamp),
@@ -359,6 +379,15 @@ pub fn hub_view_grants() -> Vec<Grant> {
             BusAction::Receive,
             GrantTarget::PathGlob(PathGlob::new("/system/bus").expect("static glob valid")),
             SchemaPattern::Exact(SchemaName::grant_ask()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ),
+        // Which routine or scene a change waiting for approval belongs to.
+        Grant::new(
+            me.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::new(approvals::ROUTINES_GLOB).expect("static glob valid")),
+            SchemaPattern::Exact(approvals::routine_asks_schema()),
             GrantEffect::Allow,
             PrincipalId::root(),
         ),
@@ -1258,9 +1287,19 @@ async fn handle_list_approvals(
             Some(live) => {
                 if approvals::visible_to(&live, session.principal(), &grants, now) {
                     entry.ask = live;
-                    let in_flight = state.approvals.in_flight();
-                    let payload = approvals::verified_payload(&entry.ask, &in_flight);
-                    approvals.push(approvals::to_pending_approval(&entry, payload));
+                    // What the bus holds is what would be sent; a request that came over HTTP
+                    // is also remembered here. Either is shown only when it hashes to the
+                    // approval's `payload_hash`.
+                    let held = session
+                        .pending_ask_payload(entry.ask.approval_id)
+                        .map_err(ApiError::from_core)?;
+                    let payload = held
+                        .filter(|payload| approvals::matches_hash(&entry.ask, payload))
+                        .or_else(|| {
+                            let in_flight = state.approvals.in_flight();
+                            approvals::verified_payload(&entry.ask, &in_flight).cloned()
+                        });
+                    approvals.push(approvals::to_pending_approval(&entry, payload.as_ref()));
                 }
             }
             None => state.approvals.index().forget(entry.ask.approval_id),

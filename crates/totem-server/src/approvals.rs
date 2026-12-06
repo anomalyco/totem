@@ -25,11 +25,53 @@ use crate::devices::human_name_from_segment;
 /// backstop against an index that is never pruned.
 pub const MAX_TRACKED_APPROVALS: usize = 1_024;
 
+/// Where the routines engine says which routine or scene a held change belongs to.
+pub const ROUTINES_GLOB: &str = "/adapters/flow";
+
+/// The routines engine's `routine.asks@1` fact: which routine or scene a held change is for.
+pub fn routine_asks_schema() -> totem_protocol::SchemaName {
+    totem_protocol::SchemaName::parse("routine.asks@1").expect("static schema valid")
+}
+
+/// Which routine or scene asked for a held change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskedBy {
+    Routine(String),
+    Scene(String),
+}
+
+/// Reads a `routine.asks@1` fact: the held change's correlation id and what asked for it.
+/// Only the routines engine itself may say so; anything else is ignored.
+pub fn asked_by(event: &totem_protocol::Event) -> Option<(CorrelationId, AskedBy)> {
+    if event.emitter.as_str() != ROUTINES_GLOB || event.schema != routine_asks_schema() {
+        return None;
+    }
+    let correlation_id: CorrelationId =
+        serde_json::from_value(event.payload.get("correlation_id")?.clone()).ok()?;
+    let text = |key: &str| {
+        event
+            .payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
+    let by = match (text("routine_name"), text("scene_name")) {
+        (Some(routine), _) => AskedBy::Routine(routine),
+        (None, Some(scene)) => AskedBy::Scene(scene),
+        (None, None) => return None,
+    };
+    Some((correlation_id, by))
+}
+
 /// One remembered ask and when it was announced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackedAsk {
     pub ask: GrantAskPayload,
     pub announced_at: DateTime<Utc>,
+    /// The routine or scene that asked, when one did.
+    pub asked_by: Option<AskedBy>,
 }
 
 /// Asks the server has seen announced, oldest first, bounded by [`MAX_TRACKED_APPROVALS`].
@@ -37,6 +79,8 @@ pub struct TrackedAsk {
 pub struct ApprovalIndex {
     entries: BTreeMap<Uuid, TrackedAsk>,
     order: VecDeque<Uuid>,
+    /// What asked for changes not announced yet, by correlation id, oldest first.
+    asked: VecDeque<(CorrelationId, AskedBy)>,
 }
 
 impl ApprovalIndex {
@@ -44,12 +88,26 @@ impl ApprovalIndex {
         Self::default()
     }
 
+    /// Remembers that the change `correlation_id` was asked for by a routine or a scene.
+    pub fn asked_by(&mut self, correlation_id: CorrelationId, by: AskedBy) {
+        self.asked.push_back((correlation_id, by));
+        while self.asked.len() > MAX_TRACKED_APPROVALS {
+            self.asked.pop_front();
+        }
+    }
+
     /// Remembers an announced ask, evicting the oldest when full.
     pub fn record(&mut self, ask: GrantAskPayload, announced_at: DateTime<Utc>) {
         let id = ask.approval_id;
+        let asked_by = self
+            .asked
+            .iter()
+            .position(|(correlation_id, _)| *correlation_id == ask.correlation_id)
+            .and_then(|at| self.asked.remove(at))
+            .map(|(_, by)| by);
         if self
             .entries
-            .insert(id, TrackedAsk { ask, announced_at })
+            .insert(id, TrackedAsk { ask, announced_at, asked_by })
             .is_none()
         {
             self.order.push_back(id);
@@ -142,10 +200,14 @@ pub fn action_text(schema: &str) -> String {
     }
 }
 
-/// Who asked, in words: the hub owner, or the title-cased last segment of the principal.
+/// Who asked, in words: the hub owner, a routine, or the title-cased last segment of the
+/// principal.
 pub fn requester_text(principal: &PrincipalId) -> String {
     if principal.is_root() {
         return "Hub owner".to_owned();
+    }
+    if principal.as_str() == ROUTINES_GLOB {
+        return "A routine".to_owned();
     }
     let raw = principal.as_str();
     let leaf = raw.rsplit('/').next().unwrap_or(raw);
@@ -213,6 +275,11 @@ impl InFlightRequests {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
+
+/// Whether `payload` is exactly what `ask` holds (it hashes to its `payload_hash`).
+pub fn matches_hash(ask: &GrantAskPayload, payload: &Value) -> bool {
+    compute_request_payload_hash(ask.thing_id, &ask.schema, payload) == ask.payload_hash
 }
 
 /// The remembered payload for `ask`, only when it hashes to exactly what the bus is holding.
@@ -408,8 +475,20 @@ pub fn to_pending_approval(tracked: &TrackedAsk, payload: Option<&Value>) -> Pen
         device_path: ask.path.clone(),
         device_name,
         action: action_text(ask.schema.as_str()),
-        requested_by: requester_text(&ask.principal),
-        reason: reason_text(&ask.reason),
+        requested_by: match &tracked.asked_by {
+            Some(AskedBy::Routine(name)) => format!("Routine {name}"),
+            _ => requester_text(&ask.principal),
+        },
+        reason: match &tracked.asked_by {
+            Some(AskedBy::Routine(name)) => {
+                format!("The routine {name} asks for this change when it runs.")
+            }
+            Some(AskedBy::Scene(name)) => format!(
+                "Part of the scene {name}, activated by {}.",
+                requester_text(&ask.principal)
+            ),
+            None => reason_text(&ask.reason),
+        },
         created_ms: tracked.announced_at.timestamp_millis(),
         expires_ms: ask.expires_at.timestamp_millis(),
         change: payload.map(|payload| change_text(ask.schema.as_str(), payload)),
@@ -538,6 +617,7 @@ mod tests {
         let tracked = TrackedAsk {
             ask: pending.clone(),
             announced_at: at(30),
+            asked_by: None,
         };
         let wire = to_pending_approval(&tracked, None);
         assert_eq!(wire.device_name, "Front Door");
@@ -647,6 +727,7 @@ mod tests {
             &TrackedAsk {
                 ask: pending.clone(),
                 announced_at: at(0),
+                asked_by: None,
             },
             verified_payload(&pending, &in_flight),
         );
