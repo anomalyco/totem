@@ -444,10 +444,18 @@ pub fn payload_for(schema: &SchemaName, s: &DeviceState) -> Option<Value> {
         "motion@1" | "smoke@1" | "co@1" | "leak@1" => json!({ "detected": s.detected }),
         "occupancy@1" => json!({ "occupied": s.occupied }),
         "contact@1" => json!({ "state": if s.open { 1 } else { 0 }, "open": s.open }),
+        // While it moves a lock is still where it was: `locked` and `current_state` keep saying
+        // so, `target_state` says where it is going, and `state` says it is on its way.
         "lock@1" => json!({
             "locked": s.locked,
-            "current_state": if s.lock_pending { 3 } else if s.locked { 1 } else { 0 },
+            "current_state": if s.locked { 1 } else { 0 },
             "target_state": if s.lock_target { 1 } else { 0 },
+            "state": match (s.lock_pending, s.lock_target, s.locked) {
+                (true, true, _) => "locking",
+                (true, false, _) => "unlocking",
+                (false, _, true) => "locked",
+                (false, _, false) => "unlocked",
+            },
         }),
         "thermostat@1" => json!({
             "current_mode": thermostat_current_mode(s),
@@ -1293,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_request_transitions_through_unknown_then_settles() {
+    fn a_moving_lock_says_it_is_unlocking_and_keeps_its_current_state_until_it_has_moved() {
         let mut house = house();
         let path = path_of(&house, "front-door-lock");
         let applied = house
@@ -1303,7 +1311,10 @@ mod tests {
                 &json!({ "locked": false, "target_state": 0 }),
             )
             .expect("lock request applies");
-        assert_eq!(applied.payload["current_state"], 3);
+        // Still locked while it moves: only the target and the word say where it is going.
+        assert_eq!(applied.payload["state"], "unlocking", "{}", applied.payload);
+        assert_eq!(applied.payload["locked"], true, "{}", applied.payload);
+        assert_eq!(applied.payload["current_state"], 1, "{}", applied.payload);
         assert_eq!(applied.payload["target_state"], 0);
 
         let mut settled = None;
@@ -1317,5 +1328,12 @@ mod tests {
         let settled = settled.expect("lock state emitted");
         assert_eq!(settled["locked"], false);
         assert_eq!(settled["current_state"], 0);
+        assert_eq!(settled["state"], "unlocked");
+
+        let relock = house
+            .apply_request(&path, &schemas::name("lock.request@1"), &json!({ "locked": true }))
+            .expect("lock request applies");
+        assert_eq!(relock.payload["state"], "locking", "{}", relock.payload);
+        assert_eq!(relock.payload["locked"], false, "{}", relock.payload);
     }
 }

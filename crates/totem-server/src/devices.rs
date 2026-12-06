@@ -747,6 +747,14 @@ fn project_lock(facts: &Facts<'_>, p: &mut Projection) {
     if reported_unknown {
         return;
     }
+    // On its way: still where it was (`locked` says so), and said as moving.
+    if let Some(moving) = word.as_deref().filter(|word| matches!(*word, "locking" | "unlocking")) {
+        if let Some(locked) = facts.bool("lock", "locked") {
+            p.set("locked", locked);
+        }
+        p.part(sentence_word(moving));
+        return;
+    }
     let locked = facts.bool("lock", "locked").or(match numeric {
         Some(1) => Some(true),
         Some(0) => Some(false),
@@ -1585,6 +1593,22 @@ mod tests {
         let unknown = device(&rec, &[("lock", json!({"locked": false, "state": 3}))]);
         assert_eq!(unknown.summary, NO_DATA);
         assert!(!unknown.state.contains_key("locked"));
+    }
+
+    #[test]
+    fn a_moving_lock_reads_locking_or_unlocking() {
+        let rec = record("/homekit/front-door-lock", &["lock@1"], &["lock.request@1"], None);
+        let locking = device(
+            &rec,
+            &[("lock", json!({"locked": false, "current_state": 0, "target_state": 1, "state": "locking"}))],
+        );
+        assert_eq!(locking.summary, "Locking");
+        assert_eq!(locking.state["locked"], json!(false), "still unlocked while it moves");
+        let unlocking = device(
+            &rec,
+            &[("lock", json!({"locked": true, "current_state": 1, "target_state": 0, "state": "unlocking"}))],
+        );
+        assert_eq!(unlocking.summary, "Unlocking");
     }
 
     #[test]
