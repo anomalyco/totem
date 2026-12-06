@@ -98,3 +98,31 @@ fn a_routines_last_run_is_listed_in_the_hubs_words() {
         "{effects:?}"
     );
 }
+
+#[test]
+fn a_scene_names_the_devices_that_did_not_answer_or_wait_for_approval() {
+    let mut s = connected();
+    let mut said = |n: &str, payload: Value| {
+        let _ = update(
+            &mut s,
+            from_flow(n, crate::protocol::SCENE_ACTIVATE_RESPONSE_SCHEMA, EventKind::Response { correlation_id: format!("c-{n}") }, payload),
+        );
+        s.routines_status.clone().unwrap_or_default()
+    };
+    assert_eq!(
+        said("sc-1", json!({ "ok": true, "id": "scene-1", "requested": 3, "confirmed": 1, "rejected": 0, "unresolved": 0,
+            "no_answer": 2, "not_sent": 0, "no_answer_paths": ["/home/kitchen/pendants", "/home/studio/desk-lamp"] })),
+        "Scene set, but Pendants and Desk Lamp didn't answer in time, so they may not have changed. Check them on Home."
+    );
+    assert_eq!(
+        said("sc-2", json!({ "ok": true, "id": "scene-1", "requested": 3, "confirmed": 1, "rejected": 1, "unresolved": 0,
+            "no_answer": 0, "not_sent": 0, "refused_paths": ["/home/kitchen/pendants"],
+            "waiting_approval": 1, "waiting_approval_paths": ["/home/entry/front-lock"] })),
+        "Scene set, but Pendants didn't change. Check it on Home. Front Lock waits for approval."
+    );
+    assert_eq!(
+        said("sc-3", json!({ "ok": true, "id": "scene-1", "requested": 2, "confirmed": 1, "rejected": 0, "unresolved": 0,
+            "no_answer": 0, "not_sent": 0, "waiting_approval": 1, "waiting_approval_paths": ["/home/entry/front-lock"] })),
+        "Scene set: 1 device changed. Front Lock waits for approval."
+    );
+}

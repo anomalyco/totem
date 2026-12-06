@@ -4615,50 +4615,88 @@ fn bool_field(value: &Value, key: &str) -> Option<bool> {
 }
 
 /// What the hub's answer to setting a scene means, in one or two sentences: every device
-/// changed, or how many didn't change, didn't answer in time (they may still have changed) or
-/// weren't reached before the scene's time ran out. The hub counts these; it doesn't say which.
-fn scene_set_message(payload: &Value) -> String {
+/// changed, or which devices didn't change, didn't answer in time (they may still have changed)
+/// or weren't reached before the scene's time ran out, by name when the hub said which; then
+/// which wait for someone to allow them.
+fn scene_set_message(state: &State, payload: &Value) -> String {
     let confirmed = count_field(payload, "confirmed");
     let missed = count_field(payload, "rejected") + count_field(payload, "unresolved");
     let no_answer = count_field(payload, "no_answer");
     let not_sent = count_field(payload, "not_sent");
+    let waiting = count_field(payload, "waiting_approval");
+    let names = |keys: &[&str]| -> Vec<String> {
+        keys.iter()
+            .flat_map(|key| array_field(payload, key).iter().filter_map(Value::as_str))
+            .map(|path| state.device_name(path))
+            .collect()
+    };
+    let waiting_line = match names(&["waiting_approval_paths"]) {
+        named if waiting > 0 && named.len() == waiting => Some(format!(
+            "{} {} for approval.",
+            join_names(&named),
+            if waiting == 1 { "waits" } else { "wait" }
+        )),
+        _ if waiting > 0 => Some(format!(
+            "{waiting} {} for approval.",
+            if waiting == 1 { "device waits" } else { "devices wait" }
+        )),
+        _ => None,
+    };
+    let with_waiting = |sentence: String| match &waiting_line {
+        Some(line) => format!("{sentence} {line}"),
+        None => sentence,
+    };
     if missed == 0 && no_answer == 0 && not_sent == 0 {
-        return format!(
+        return with_waiting(format!(
             "Scene set: {confirmed} {} changed.",
             if confirmed == 1 { "device" } else { "devices" }
-        );
+        ));
     }
     let mut parts = Vec::new();
     let mut first = true;
-    let mut clause = |n: usize, one: &str, many: &str| {
+    let mut clause = |n: usize, named: Vec<String>, one: &str, many: &str| {
         if n == 0 {
             return;
         }
-        let noun = if !first {
-            ""
+        let subject = if named.len() == n {
+            join_names(&named)
+        } else if !first {
+            n.to_string()
         } else if n == 1 {
-            "device "
+            "1 device".to_owned()
         } else {
-            "devices "
+            format!("{n} devices")
         };
         first = false;
-        parts.push(format!("{n} {noun}{}", if n == 1 { one } else { many }));
+        parts.push(format!("{subject} {}", if n == 1 { one } else { many }));
     };
-    clause(missed, "didn't change", "didn't change");
+    clause(missed, names(&["refused_paths", "unresolved_paths"]), "didn't change", "didn't change");
     let only_no_answer = missed == 0 && not_sent == 0;
     clause(
         no_answer,
+        names(&["no_answer_paths"]),
         if only_no_answer { "didn't answer in time, so it may not have changed" } else { "didn't answer in time" },
         if only_no_answer { "didn't answer in time, so they may not have changed" } else { "didn't answer in time" },
     );
-    clause(not_sent, "wasn't reached in time", "weren't reached in time");
+    clause(not_sent, names(&["not_sent_paths"]), "wasn't reached in time", "weren't reached in time");
     let listed = match parts.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         Some((last, _)) => last.clone(),
         None => String::new(),
     };
     let one = missed + no_answer + not_sent == 1;
-    format!("Scene set, but {listed}. Check {} on Home.", if one { "it" } else { "them" })
+    with_waiting(format!("Scene set, but {listed}. Check {} on Home.", if one { "it" } else { "them" }))
+}
+
+/// "Kitchen", "Kitchen and Porch light", "Hall, Kitchen and 2 more".
+fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b} and {c}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+    }
 }
 
 fn count_field(value: &Value, key: &str) -> usize {
@@ -4918,7 +4956,7 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
         }
         SCENE_ACTIVATE_RESPONSE_SCHEMA => {
             if ok {
-                state.routines_status = Some(scene_set_message(payload));
+                state.routines_status = Some(scene_set_message(state, payload));
             } else {
                 let _ = error;
                 state.routines_status =
