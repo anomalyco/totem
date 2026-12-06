@@ -3,8 +3,13 @@
 The hub reads one file, `totem.toml`, when it starts. This page covers the hub's own sections.
 Device integrations are in the [integrations reference](integrations.md).
 
-- `totemd check` validates the file and lists what will start. Run it after every edit.
+- `totemd check` validates the file, and every other file the hub reads (see
+  [Files you may edit by hand](#files-you-may-edit-by-hand)), and lists what will start. Run it
+  after every edit.
 - The hub never writes to this file. Restart the hub to apply a change.
+- An empty file is valid: every setting takes its default. `totemd check` and the start screen
+  then say that the defaults are in use and where the data lives, so a file emptied by accident
+  is noticed before the hub starts a new, empty home in another folder.
 - Integrations you add from the app are saved separately, one file each, in
   `<data_dir>/integrations/`. If `totem.toml` also has a section for the same integration,
   `totem.toml` wins and the app shows that integration as set in the hub's config file.
@@ -27,6 +32,54 @@ started from when the file did not name them. The first time this version starts
 says so. It never replaces a file already in the data folder: if both exist it uses the one in
 the data folder and tells you where the older copy is. `totemd check` shows both places before
 anything moves.
+
+## Files you may edit by hand
+
+Besides `totem.toml`, the hub keeps a few plain TOML files in its data folder that you may open
+and change:
+
+| File | What it holds | The hub writes it when |
+| --- | --- | --- |
+| `<data_dir>/integrations/<id>.toml` | One integration added from the app or with `totem integrations` | you add, change or remove that integration |
+| `<data_dir>/config/rooms.toml` | Your rooms, which room each device is in, the names you gave devices | you add, rename or remove a room, or move or rename a device |
+| `<data_dir>/config/home.toml` | The home's name, time zone and units | a tool or assistant changes them through the API |
+| `<data_dir>/config/flows/<id>.toml` | One routine written through the API | that routine is saved or removed through the API |
+
+Routines and scenes you make in the app or with `totem routines` and `totem scenes` are kept in
+the hub's database, not in these files: change them in the app or with the `totem` command.
+`home.toml` and the `flows/` folder exist only once something has written them.
+
+**When the hub reads them.** All of them when it starts, and the files win: an edit made while
+the hub is stopped is used, and a routine file you add is loaded. While the hub runs it reads
+`home.toml`, `rooms.toml` and the routine files again each time it needs them, so an edit there
+is used at once. An edit to an integration's file is used at the next start: `totem status` says
+which ones changed since the hub read them, so run `totemd check`, then restart the hub.
+
+**When the hub cannot use an edit.** It never replaces your file with an empty or default one,
+leaves the file exactly as you wrote it, and one bad file never takes the others down:
+
+- a routine file or an integration's file the hub cannot use turns off only that routine or
+  integration;
+- a `rooms.toml` it cannot use leaves the hub running with no rooms loaded: every device shows
+  in No room, `totem status` and `totem rooms` say why, and a change to rooms is refused rather
+  than written over the file;
+- a `home.toml` it cannot use leaves the home's settings unloaded.
+
+`totemd check` names each such file, the line where the file gives one and the problem in one
+sentence, and exits with status 2. A file that is a folder or that the hub may not read is
+reported the same way, never skipped.
+
+**When the hub writes a file you changed.** Before the hub writes or deletes one of these files
+whose contents are not what it last read or wrote, or that it could not read, it keeps your
+version beside it as `<name>.kept-<date and time>`, for example
+`rooms.toml.kept-2026-12-05-103000` (the time is UTC). The answer to the command that made the
+change, the hub's log and `totem status` say so, and `totemd check` lists every kept copy until
+you delete it. A kept copy is never read as settings. A file in the way that is a folder or a
+link is never written over: the change is refused and says why.
+
+**A file from a newer hub.** A file whose top-level `version` setting is above 1 was written by a
+newer Totem. This hub refuses it with a sentence saying so; it never loads it half understood,
+and never writes over it without keeping your copy first. The same goes for `totem.toml`.
 
 ## Hub
 
@@ -175,10 +228,12 @@ enabled = true
 
 ## Home layout files
 
-`[config]`. Keeps your home's name, rooms and routines as plain files in `<data_dir>/config`
-(`home.toml`, `rooms.toml` and one file per routine), which tools and assistants can edit through
-the API. The hub keeps your rooms, where you put devices and their names in `rooms.toml` in this
-folder whether or not `[config]` is turned on (see [Rooms and device names](rooms.md)).
+`[config]`. Lets tools and assistants read and change the files in `<data_dir>/config`
+(`home.toml`, `rooms.toml` and the routine files in `flows/`) through the API. The hub keeps your
+rooms, where you put devices and their names in `rooms.toml` in this folder whether or not
+`[config]` is turned on (see [Rooms and device names](rooms.md)). Every change is also kept as a
+numbered copy in `history/`. You may edit these files by hand too: see
+[Files you may edit by hand](#files-you-may-edit-by-hand).
 
 ```toml
 [config]
