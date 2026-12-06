@@ -8,6 +8,7 @@ description = "Keeps a Totem home's name, rooms and routines as plain files that
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 serde.workspace = true

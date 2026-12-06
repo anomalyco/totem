@@ -24,6 +24,7 @@ pub mod config_report;
 pub(crate) mod helpers_check;
 pub mod connect;
 pub mod ha_readonly;
+pub mod hand_files;
 pub mod home_time;
 pub mod homekit_setup;
 pub mod integrations;

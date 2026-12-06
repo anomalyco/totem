@@ -93,6 +93,7 @@ impl IntegrationAdmin for FakeAdmin {
         Ok(IntegrationChangeResponse {
             integration: Self::status(id),
             source: SettingsSource::App,
+            kept: None,
         })
     }
 
@@ -101,6 +102,7 @@ impl IntegrationAdmin for FakeAdmin {
         Ok(IntegrationChangeResponse {
             integration: Self::status(id),
             source: SettingsSource::App,
+            kept: None,
         })
     }
 

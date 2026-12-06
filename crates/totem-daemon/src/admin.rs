@@ -1084,7 +1084,7 @@ impl Inner {
         if enabled && Self::watch_only(&candidate) && crate::config::first_write_adapter_section(&candidate).is_some() {
             return Err(watch_only());
         }
-        managed::write_file(&current.daemon.data_dir, id, &contents)
+        let kept = managed::write_file(&current.daemon.data_dir, id, &contents)
             .map_err(|problem| not_kept(&current.daemon.data_dir, problem))?;
         self.runtime.stop(id).await;
         // Whatever it mounted goes with it: a device the new settings leave out is not left
@@ -1116,6 +1116,12 @@ impl Inner {
         Ok(IntegrationChangeResponse {
             integration: to_wire(&status),
             source: SettingsSource::App,
+            kept: kept.map(|copy| {
+                totem_adapter_config::kept::kept_sentence(
+                    &managed::managed_file(&current.daemon.data_dir, id).display().to_string(),
+                    &copy.display().to_string(),
+                )
+            }),
         })
     }
 

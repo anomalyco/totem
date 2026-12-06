@@ -1273,8 +1273,14 @@ async fn handle_list_rooms(
 ) -> Result<Json<RoomsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let layout = rooms::current_layout(&state).await;
+    let (not_loaded, notes) = match state.rooms.as_ref() {
+        Some(store) => (store.not_loaded().await, store.notes().await),
+        None => (None, Vec::new()),
+    };
     Ok(Json(RoomsResponse {
         rooms: devices::derive_rooms(&session_devices(&session, &layout)?, &layout),
+        not_loaded,
+        notes,
     }))
 }
 

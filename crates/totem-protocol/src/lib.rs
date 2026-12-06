@@ -244,6 +244,15 @@ pub struct Room {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct RoomsResponse {
     pub rooms: Vec<Room>,
+    /// Why the rooms the person set are not loaded (their file cannot be used), so every
+    /// device shows in no room until it is fixed; absent when they are loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_loaded: Option<String>,
+    /// Short sentences about the hub's files that need a person's attention: a file it
+    /// cannot use, one changed by hand that it reads at the next start, copies it kept of
+    /// files changed by hand. Never a file's contents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// SSE data frame emitted under `event: totem` for each delivered Event.

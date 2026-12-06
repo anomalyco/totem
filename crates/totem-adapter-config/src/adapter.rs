@@ -712,15 +712,19 @@ impl ConfigAdapter {
         if let Err(error) = parse_request::<HomeGetRequest>(event, CONFIG_HOME_GET_REQUEST_SCHEMA) {
             return self.respond(ctx, event, schema, &home_get_failed(error));
         }
-        match self.run_blocking(|store| store.snapshot()).await {
-            Ok(snapshot) => self.respond(
+        // Only home.toml is read: a broken rooms or routine file never hides the home.
+        match self
+            .run_blocking(|store| Ok((store.load_home()?, store.head_revision()?)))
+            .await
+        {
+            Ok((home, revision)) => self.respond(
                 ctx,
                 event,
                 schema,
                 &HomeGetResponse {
                     ok: true,
-                    home: snapshot.home,
-                    revision: snapshot.revision,
+                    home,
+                    revision,
                     error: None,
                 },
             ),
@@ -737,15 +741,19 @@ impl ConfigAdapter {
         {
             return self.respond(ctx, event, schema, &room_list_failed(error));
         }
-        match self.run_blocking(|store| store.snapshot()).await {
-            Ok(snapshot) => self.respond(
+        // Only rooms.toml is read: a broken home or routine file never hides the rooms.
+        match self
+            .run_blocking(|store| Ok((store.load_rooms()?, store.head_revision()?)))
+            .await
+        {
+            Ok((rooms, revision)) => self.respond(
                 ctx,
                 event,
                 schema,
                 &RoomListResponse {
                     ok: true,
-                    rooms: snapshot.rooms.rooms,
-                    revision: snapshot.revision,
+                    rooms: rooms.rooms,
+                    revision,
                     error: None,
                 },
             ),
@@ -762,16 +770,27 @@ impl ConfigAdapter {
         {
             return self.respond(ctx, event, schema, &flow_list_failed(error));
         }
-        match self.run_blocking(|store| store.snapshot()).await {
-            Ok(snapshot) => self.respond(
+        // One broken routine file is left out and named; the others are listed.
+        match self
+            .run_blocking(|store| Ok((store.list_usable_flows()?, store.head_revision()?)))
+            .await
+        {
+            Ok(((flows, problems), revision)) => self.respond(
                 ctx,
                 event,
                 schema,
                 &FlowListResponse {
                     ok: true,
-                    flows: snapshot.flows,
-                    revision: snapshot.revision,
+                    flows,
+                    revision,
                     error: None,
+                    not_loaded: problems
+                        .into_iter()
+                        .map(|problem| match problem.line {
+                            Some(line) => format!("{} (line {line}): {}", problem.file, problem.problem),
+                            None => format!("{}: {}", problem.file, problem.problem),
+                        })
+                        .collect(),
                 },
             ),
             Err(error) => self.respond(ctx, event, schema, &flow_list_failed(error)),
@@ -821,6 +840,7 @@ impl ConfigAdapter {
                         dry_run: true,
                         revision: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         error: None,
                     },
                 ),
@@ -843,6 +863,7 @@ impl ConfigAdapter {
                         dry_run: false,
                         revision: Some(applied.revision),
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         error: None,
                     },
                 );
@@ -915,6 +936,7 @@ impl ConfigAdapter {
                         dry_run: true,
                         revision: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         room_id,
                         error: None,
                     },
@@ -943,6 +965,7 @@ impl ConfigAdapter {
                         dry_run: false,
                         revision: Some(applied.revision),
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         room_id: room_id.clone(),
                         error: None,
                     },
@@ -1021,6 +1044,7 @@ impl ConfigAdapter {
                         dry_run: true,
                         revision: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         flow_id,
                         error: None,
                     },
@@ -1049,6 +1073,7 @@ impl ConfigAdapter {
                         dry_run: false,
                         revision: Some(applied.revision),
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         flow_id: flow_id.clone(),
                         error: None,
                     },
@@ -1127,6 +1152,7 @@ impl ConfigAdapter {
                         dry_run: true,
                         revision: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         id,
                         removed: false,
                         error: None,
@@ -1153,6 +1179,7 @@ impl ConfigAdapter {
                         dry_run: false,
                         revision: Some(applied.revision),
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         id: id.clone(),
                         // A no-op publishes nothing, so nothing was deleted.
                         removed: !applied.changed_paths.is_empty(),
@@ -1227,6 +1254,7 @@ impl ConfigAdapter {
                         revision: None,
                         rolled_back_to: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         error: None,
                     },
                 ),
@@ -1250,6 +1278,7 @@ impl ConfigAdapter {
                         revision: Some(applied.revision),
                         rolled_back_to: applied.rolled_back_to,
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         error: None,
                     },
                 );
@@ -1532,6 +1561,7 @@ fn room_list_failed(error: String) -> RoomListResponse {
 
 fn flow_list_failed(error: String) -> FlowListResponse {
     FlowListResponse {
+        not_loaded: Vec::new(),
         ok: false,
         flows: Vec::new(),
         revision: 0,
@@ -1545,6 +1575,7 @@ fn home_set_failed(dry_run: bool, error: String) -> HomeSetResponse {
         dry_run,
         revision: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         error: Some(error),
     }
 }
@@ -1555,6 +1586,7 @@ fn room_upsert_failed(room_id: &str, dry_run: bool, error: String) -> RoomUpsert
         dry_run,
         revision: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         room_id: room_id.to_string(),
         error: Some(error),
     }
@@ -1566,6 +1598,7 @@ fn flow_upsert_failed(flow_id: &str, dry_run: bool, error: String) -> FlowUpsert
         dry_run,
         revision: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         flow_id: flow_id.to_string(),
         error: Some(error),
     }
@@ -1577,6 +1610,7 @@ fn flow_remove_failed(id: &str, dry_run: bool, error: String) -> FlowRemoveRespo
         dry_run,
         revision: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         id: id.to_string(),
         removed: false,
         error: Some(error),
@@ -1590,6 +1624,7 @@ fn rollback_failed(dry_run: bool, error: String) -> RollbackResponse {
         revision: None,
         rolled_back_to: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         error: Some(error),
     }
 }

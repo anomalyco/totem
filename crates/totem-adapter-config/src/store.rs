@@ -45,11 +45,22 @@
 //! fails, nothing is published, an error says that revision *N* is authoritative, and a
 //! warning is logged.
 //!
-//! [`ConfigStore::open`] reconciles: while holding the lock it compares the live tree
-//! with the head revision's snapshot and, when they differ, rolls the live tree forward
-//! to the head revision. This is idempotent, and it is what repairs a crash between steps
-//! 2 and 3 or part-way through step 3.
+//! # The files on disk are the truth
 //!
+//! [`ConfigStore::open`] reads every live file with the same parser the reads use. A file the
+//! hub can use is taken as it is, so an edit made while the hub was stopped (or a routine file
+//! added by hand) is used; when the usable tree differs from the head revision it is published
+//! as a new revision, so history and the files never disagree. A file the hub cannot use is
+//! left exactly as it is on disk and reported by [`ConfigStore::check_live`] and
+//! [`ConfigStore::check`] (which `totemd check` runs without opening the store). The same
+//! rule repairs a crash between steps 2 and 3: the files as they are win.
+//!
+//! While the store is open, reads go to the live files each time, so a hand edit is used at
+//! once. Before a mutation writes or deletes a file whose bytes on disk are not what the
+//! store last read at open or wrote, or that it could not read, the person's version is kept
+//! beside it as `<name>.kept-<date>` ([`crate::kept`]) and the copy is named in
+//! [`AppliedChange::kept`]. A file that cannot be kept stops the mutation.
+
 //! # Other guarantees
 //!
 //! - every file write is atomic: a uniquely named temp file (`.tmp-<uuid>`) in the same
@@ -94,11 +105,13 @@
 //! blocking the recovery path. Such a snapshot is not restorable, and
 //! [`ConfigStore::validate_rollback`] reports that.
 //!
-//! # Machine-owned documents
+//! # Documents a person may edit
 //!
-//! `home.toml`, `rooms.toml` and `flows/*.toml` are written by Totem, not by hand. A
-//! rewrite drops hand-written comments, and an unknown key is a validation error
-//! (`deny_unknown_fields`), not a silently ignored typo.
+//! `home.toml`, `rooms.toml` and `flows/*.toml` are written by Totem and may be edited by
+//! hand. A rewrite drops hand-written comments (the hand-written version is kept first), and
+//! an unknown key is a validation error (`deny_unknown_fields`), not a silently ignored typo.
+//! A file whose top-level `version` is above [`crate::kept::SUPPORTED_FILE_VERSION`] was written by a
+//! newer hub and is refused.
 //!
 //! # Known limits of the path-based defences
 //!
@@ -146,10 +159,9 @@ const LOCK_FILE: &str = ".lock";
 const STAGE_PREFIX: &str = ".rev-";
 /// Prefix of a temporary file written before an atomic rename.
 const TEMP_PREFIX: &str = ".tmp-";
-/// Prefix of a directory holding a live tree that diverged from the head revision and was
-/// preserved before a roll-forward. Never a revision: it is not listed, pruned or
-/// rolled back to.
-const RECOVERED_PREFIX: &str = "recovered-";
+/// Reason recorded on the revision that takes in files changed by hand while the hub was
+/// stopped.
+const ADOPTED_REASON: &str = "files changed by hand while the hub was stopped";
 /// Width, in digits, of a revision directory name.
 const REVISION_WIDTH: usize = 12;
 /// Largest revision number that still fits a revision directory name.
@@ -176,7 +188,7 @@ pub const MAX_REVISIONS: usize = 256;
 /// Hard cap, in bytes, on a live file read as opaque bytes for recovery.
 ///
 /// This is the only limit applied when [`ConfigStore::rollback`], `RemoveFlow` or the
-/// reconciliation at open read the live tree; nothing is parsed on that path. Reads that
+/// the read at open take in the live tree; nothing is parsed on that path. Reads that
 /// parse a file keep failing closed at [`MAX_CONFIG_FILE_BYTES`].
 pub const MAX_RAW_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -243,6 +255,30 @@ pub struct AppliedChange {
     pub changed_paths: Vec<String>,
     /// Set when this mutation was a rollback, naming the revision restored.
     pub rolled_back_to: Option<u64>,
+    /// Root-relative paths of the copies kept of files a person had changed by hand since
+    /// the hub last read or wrote them (see [`crate::kept`]); empty when nothing was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
+}
+
+/// One file in the configuration tree the hub could not use, in words a person reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileProblem {
+    /// Root-relative path of the file, for example `rooms.toml` or `flows/evening.toml`.
+    pub file: String,
+    /// The line the problem is on, when the format gives one.
+    pub line: Option<usize>,
+    /// The problem in one sentence.
+    pub problem: String,
+}
+
+/// What reading the live tree found: the files the hub cannot use and the kept copies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeCheck {
+    /// Files the hub cannot use, in path order. The hub leaves each one as it is.
+    pub problems: Vec<FileProblem>,
+    /// Root-relative paths of copies the hub kept of files changed by hand.
+    pub kept: Vec<String>,
 }
 
 /// Metadata stored as `meta.toml` in every revision directory.
@@ -286,6 +322,56 @@ struct TreeFiles {
     home: Option<Vec<u8>>,
     rooms: Option<Vec<u8>>,
     flows: BTreeMap<String, Vec<u8>>,
+    /// Root-relative paths of files that exist but could not be read (a folder, a link, a
+    /// file the hub may not read), with why. Only a raw read of the live tree fills it; such a
+    /// file reads as absent above and is never written over without keeping it first.
+    blocked: BTreeMap<String, String>,
+}
+
+impl TreeFiles {
+    /// The bytes held for a root-relative path.
+    fn get(&self, rel: &str) -> Option<&Vec<u8>> {
+        match rel {
+            HOME_FILE => self.home.as_ref(),
+            ROOMS_FILE => self.rooms.as_ref(),
+            _ => rel
+                .strip_prefix(&format!("{FLOWS_DIR}/"))
+                .and_then(|name| name.strip_suffix(".toml"))
+                .and_then(|id| self.flows.get(id)),
+        }
+    }
+
+    /// Sets (or removes) the bytes held for a root-relative path.
+    fn set(&mut self, rel: &str, bytes: Option<Vec<u8>>) {
+        match rel {
+            HOME_FILE => self.home = bytes,
+            ROOMS_FILE => self.rooms = bytes,
+            _ => {
+                let Some(id) = rel
+                    .strip_prefix(&format!("{FLOWS_DIR}/"))
+                    .and_then(|name| name.strip_suffix(".toml"))
+                else {
+                    return;
+                };
+                match bytes {
+                    Some(bytes) => {
+                        self.flows.insert(id.to_string(), bytes);
+                    }
+                    None => {
+                        self.flows.remove(id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same files without the record of unreadable ones.
+    fn readable(&self) -> TreeFiles {
+        TreeFiles {
+            blocked: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
 }
 
 /// The parsed, validated tree.
@@ -301,13 +387,17 @@ pub struct ConfigStore {
     root: PathBuf,
     lock: Mutex<()>,
     /// Kept for the whole lifetime of the store: closing it releases the exclusive
-    /// advisory lock on `<root>/.lock`. Never read, only dropped.
+    /// advisory lock on `<root>/.lock`. Never read, only dropped. `None` for the read-only
+    /// view [`ConfigStore::check`] uses, which never writes.
     #[allow(dead_code)]
-    lock_file: File,
+    lock_file: Option<File>,
     /// Highest revision number this store has published or seen on disk. Kept in memory
     /// as well as in `history/HEAD` so that wiping `history/` while the store is open
     /// cannot make it reuse a number.
     high_water: AtomicU64,
+    /// The bytes of each file as the hub last read it at start or wrote it. A file whose
+    /// bytes on disk differ from these was changed by hand, and is kept before a write.
+    known: Mutex<TreeFiles>,
 }
 
 impl ConfigStore {
@@ -318,8 +408,8 @@ impl ConfigStore {
     /// store or process on the same root fails fast; `flows/` and `history/` are created
     /// with mode `0700`; leftovers from a crashed run are swept; and, while the lock is
     /// held, a baseline revision `0` snapshot is written when `history/` holds no
-    /// revision directory yet and the pre-existing tree validates, then the live tree is
-    /// reconciled with the head revision.
+    /// revision directory yet and the pre-existing tree validates, then every live file the
+    /// hub can use is taken as it is (see the module docs).
     ///
     /// A pre-existing tree that does not validate (invalid TOML, a model rule, an
     /// oversized file or a plaintext secret) gets **no** baseline snapshot and does not
@@ -354,8 +444,9 @@ impl ConfigStore {
         let store = Self {
             root: canonical,
             lock: Mutex::new(()),
-            lock_file,
+            lock_file: Some(lock_file),
             high_water: AtomicU64::new(0),
+            known: Mutex::new(TreeFiles::default()),
         };
         store.ensure_dir(FLOWS_DIR)?;
         store.ensure_dir(HISTORY_DIR)?;
@@ -367,9 +458,64 @@ impl ConfigStore {
             if store.dir_numbers()?.is_empty() {
                 store.write_baseline()?;
             }
-            store.reconcile();
+            store.adopt_live();
         }
         Ok(store)
+    }
+
+    /// Reads the live tree under `root` the way [`ConfigStore::open`] does at start, without
+    /// taking the lock, creating anything or writing: what `totemd check` runs, so check and
+    /// start cannot disagree. A root that does not exist yet has nothing to report.
+    pub fn check(root: impl Into<PathBuf>) -> Result<TreeCheck, ConfigError> {
+        let root: PathBuf = root.into();
+        match fs::symlink_metadata(&root) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(TreeCheck::default()),
+            Err(err) => return Err(io_error(&root.display().to_string(), err)),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(ConfigError::SymlinkRejected {
+                    path: root.display().to_string(),
+                    reason: "configuration root is not a folder".to_string(),
+                })
+            }
+            Ok(_) => {}
+        }
+        let canonical =
+            fs::canonicalize(&root).map_err(|err| io_error(&root.display().to_string(), err))?;
+        let view = Self {
+            root: canonical,
+            lock: Mutex::new(()),
+            lock_file: None,
+            high_water: AtomicU64::new(0),
+            known: Mutex::new(TreeFiles::default()),
+        };
+        let (_, problems) = view.examine_live()?;
+        Ok(TreeCheck {
+            problems,
+            kept: view.kept_rel(),
+        })
+    }
+
+    /// What the live tree holds now that the hub cannot use, and the kept copies: the same
+    /// reading as [`ConfigStore::check`], for a store that is open.
+    pub fn check_live(&self) -> Result<TreeCheck, ConfigError> {
+        let _guard = self.lock.lock();
+        let (_, problems) = self.examine_live()?;
+        Ok(TreeCheck {
+            problems,
+            kept: self.kept_rel(),
+        })
+    }
+
+    /// Root-relative paths of the kept copies under the root.
+    fn kept_rel(&self) -> Vec<String> {
+        crate::kept::kept_copies(&self.root)
+            .into_iter()
+            .filter_map(|path| {
+                path.strip_prefix(&self.root)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            })
+            .collect()
     }
 
     /// Returns the canonical configuration root.
@@ -441,6 +587,24 @@ impl ConfigStore {
         Ok(flows)
     }
 
+    /// Every routine the hub can use, sorted by id, and one problem for each routine file it
+    /// cannot use: one broken routine file never hides the others.
+    pub fn list_usable_flows(&self) -> Result<(Vec<FlowConfig>, Vec<FileProblem>), ConfigError> {
+        let _guard = self.lock.lock();
+        let (live, problems) = self.examine_live()?;
+        let mut flows = Vec::new();
+        for (id, bytes) in &live.flows {
+            if let Ok(flow) = check_flow_id(id).and_then(|()| parse_flow(id, bytes)) {
+                flows.push(flow);
+            }
+        }
+        let problems = problems
+            .into_iter()
+            .filter(|problem| problem.file.starts_with(&format!("{FLOWS_DIR}/")))
+            .collect();
+        Ok((flows, problems))
+    }
+
     /// Reads the whole tree plus the highest published revision.
     ///
     /// Fails closed: every file is parsed, validated and scanned for secrets.
@@ -493,6 +657,7 @@ impl ConfigStore {
                 previous_revision,
                 changed_paths: Vec::new(),
                 rolled_back_to: None,
+                kept: Vec::new(),
             });
         }
         let changed_paths = diff_paths(&before, &after);
@@ -506,12 +671,13 @@ impl ConfigStore {
             changed_paths: changed_paths.clone(),
             rolled_back_to: None,
         };
-        self.commit(&before, &after, &meta)?;
+        let kept = self.commit(&before, &after, &meta)?;
         Ok(AppliedChange {
             revision,
             previous_revision,
             changed_paths,
             rolled_back_to: None,
+            kept,
         })
     }
 
@@ -590,12 +756,13 @@ impl ConfigStore {
         let target = self.read_snapshot(revision)?;
         let before = self.read_tree_raw()?;
         let previous_revision = self.head_locked()?;
-        if before == target {
+        if before.readable() == target {
             return Ok(AppliedChange {
                 revision: previous_revision,
                 previous_revision,
                 changed_paths: Vec::new(),
                 rolled_back_to: Some(revision),
+                kept: Vec::new(),
             });
         }
         let changed_paths = diff_paths(&before, &target);
@@ -609,12 +776,13 @@ impl ConfigStore {
             changed_paths: changed_paths.clone(),
             rolled_back_to: Some(revision),
         };
-        self.commit(&before, &target, &meta)?;
+        let kept = self.commit(&before, &target, &meta)?;
         Ok(AppliedChange {
             revision: new_revision,
             previous_revision,
             changed_paths,
             rolled_back_to: Some(revision),
+            kept,
         })
     }
 
@@ -677,21 +845,75 @@ impl ConfigStore {
     /// Stages the target snapshot, publishes it as `meta.revision` and only then applies
     /// the live tree. A failed live apply is compensated by restoring the pre-image and
     /// publishing it as the next revision.
+    ///
+    /// Before anything is staged, every file the change writes or deletes whose bytes on
+    /// disk are not what the hub last read or wrote (or that could not be read) is kept
+    /// beside it ([`crate::kept`]); a file that cannot be kept stops the change with nothing
+    /// written. Returns the kept copies' root-relative paths.
     fn commit(
         &self,
         before: &TreeFiles,
         after: &TreeFiles,
         meta: &RevisionMeta,
-    ) -> Result<(), ConfigError> {
-        let staged = self.stage_snapshot(after, meta)?;
+    ) -> Result<Vec<String>, ConfigError> {
+        let kept = self.keep_hand_edits(before, after)?;
+        let staged = self.stage_snapshot(&after.readable(), meta)?;
         if let Err(err) = self.publish_staged(&staged, meta.revision) {
             self.discard_staged(&staged);
             return Err(err);
         }
         match self.apply_tree(before, after, false) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let mut known = self.known.lock();
+                for rel in &meta.changed_paths {
+                    known.set(rel, after.get(rel).cloned());
+                }
+                Ok(kept)
+            }
             Err(err) => Err(self.compensate(before, after, meta, err)),
         }
+    }
+
+    /// Keeps, beside it, every file `before -> after` writes or deletes that a person changed
+    /// by hand since the hub last read or wrote it, or that the hub could not read.
+    fn keep_hand_edits(
+        &self,
+        before: &TreeFiles,
+        after: &TreeFiles,
+    ) -> Result<Vec<String>, ConfigError> {
+        let known = self.known.lock().clone();
+        let stamp = crate::kept::stamp_now();
+        let mut kept = Vec::new();
+        for rel in diff_paths(before, after) {
+            let changed_by_hand = match (before.blocked.get(&rel), before.get(&rel)) {
+                (Some(_), _) => true,
+                (None, Some(bytes)) => known.get(&rel) != Some(bytes),
+                (None, None) => false,
+            };
+            if !changed_by_hand {
+                continue;
+            }
+            self.ensure_safe(&rel)?;
+            let full = self.root.join(&rel);
+            let copy = crate::kept::keep_beside(&full, &stamp).map_err(|err| ConfigError::Io {
+                path: rel.clone(),
+                message: format!(
+                    "{rel} was changed by hand and the hub could not keep a copy of it ({err}), so nothing was changed; move it away or fix it, then try again"
+                ),
+            })?;
+            let copy_rel = copy
+                .strip_prefix(&self.root)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| copy.display().to_string());
+            tracing::warn!(
+                file = %rel,
+                kept = %copy_rel,
+                "{}",
+                crate::kept::kept_sentence(&rel, &copy_rel)
+            );
+            kept.push(copy_rel);
+        }
+        Ok(kept)
     }
 
     /// Undoes a failed live apply: restores `before` from a fresh raw read of the live
@@ -718,7 +940,7 @@ impl ConfigStore {
             return ConfigError::Io {
                 path: HISTORY_DIR.to_string(),
                 message: format!(
-                    "failed to apply revision {head} ({cause}) and restoring the previous tree failed ({restore_err}); revision {head} is authoritative and reconciliation will roll forward on the next open"
+                    "failed to apply revision {head} ({cause}) and restoring the previous tree failed ({restore_err}); revision {head} is authoritative in history, and the files as they are on disk are used when the hub next starts"
                 ),
             };
         }
@@ -734,7 +956,7 @@ impl ConfigStore {
                 return ConfigError::Io {
                     path: HISTORY_DIR.to_string(),
                     message: format!(
-                        "failed to apply revision {head} ({cause}); the previous tree was restored but no compensating revision could be numbered ({err}); revision {head} is authoritative and reconciliation will roll forward on the next open"
+                        "failed to apply revision {head} ({cause}); the previous tree was restored but no compensating revision could be numbered ({err}); revision {head} is authoritative in history, and the files as they are on disk are used when the hub next starts"
                     ),
                 };
             }
@@ -769,7 +991,7 @@ impl ConfigStore {
                 ConfigError::Io {
                     path: HISTORY_DIR.to_string(),
                     message: format!(
-                        "failed to apply revision {head} ({cause}); the previous tree was restored but publishing the compensating revision failed ({err}); revision {head} is authoritative and reconciliation will roll forward on the next open"
+                        "failed to apply revision {head} ({cause}); the previous tree was restored but publishing the compensating revision failed ({err}); revision {head} is authoritative in history, and the files as they are on disk are used when the hub next starts"
                     ),
                 }
             }
@@ -813,111 +1035,132 @@ impl ConfigStore {
         Ok(())
     }
 
-    /// Rolls the live tree forward to the head revision when the two differ, which is how
-    /// a crash between publishing and applying is repaired. Idempotent, and a no-op when
-    /// no revision exists. A failure is logged rather than returned: reads and
-    /// [`ConfigStore::rollback`] must stay available.
-    fn reconcile(&self) {
-        match self.dir_numbers() {
-            Ok(numbers) if numbers.is_empty() => return,
-            Ok(_) => {}
+    /// Makes the files on disk the truth at start.
+    ///
+    /// Each live file that the hub can use is taken as it is: a valid edit made while the
+    /// hub was stopped (or a routine file added by hand) is used, and published as a new
+    /// revision when it differs from the head, so history and the files never disagree. A
+    /// file the hub cannot use (it does not parse, breaks a rule, is a folder or cannot be
+    /// read) is left exactly as it is on disk and reported by [`ConfigStore::check_live`];
+    /// the revision keeps the head's version of it. Nothing on disk is written here.
+    ///
+    /// This also covers a crash between publishing a revision and writing the files: the
+    /// files as they are win, and the unapplied revision is followed by one that records them.
+    /// A failure is logged rather than returned: reads must stay available.
+    fn adopt_live(&self) {
+        let head_files = match self.dir_numbers() {
+            Ok(numbers) if numbers.is_empty() => TreeFiles::default(),
+            Ok(_) => match self.head_locked().and_then(|head| self.read_snapshot(head)) {
+                Ok(files) => files,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "the last saved copy of the configuration files could not be read; the files on disk are used as they are"
+                    );
+                    TreeFiles::default()
+                }
+            },
             Err(err) => {
-                tracing::warn!(error = %err, "could not list revisions; skipping reconciliation");
-                return;
-            }
-        }
-        let head = match self.head_locked() {
-            Ok(head) => head,
-            Err(err) => {
-                tracing::warn!(error = %err, "could not read the head revision; skipping reconciliation");
-                return;
-            }
-        };
-        let target = match self.read_snapshot(head) {
-            Ok(files) => files,
-            Err(err) => {
-                tracing::warn!(
-                    revision = head,
-                    error = %err,
-                    "the head revision could not be read or does not validate; skipping reconciliation"
-                );
-                return;
-            }
-        };
-        let live = match self.read_tree_raw() {
-            Ok(files) => files,
-            Err(err) => {
-                tracing::warn!(error = %err, "the live configuration tree could not be read; skipping reconciliation");
+                tracing::warn!(error = %err, "could not list the saved copies of the configuration files");
                 return;
             }
         };
-        if live == target {
-            return;
-        }
-        // Never destroy bytes silently. A tree edited while the store was closed (a
-        // `git checkout`, for example) is preserved outside the revision sequence before
-        // the live tree is rolled forward to the published head.
-        match self.preserve_divergent(&live) {
-            Ok(Some(preserved)) => tracing::warn!(
-                revision = head,
-                preserved = %preserved,
-                "the live configuration tree differs from the head revision; the divergent bytes were preserved and the tree is being rolled forward"
-            ),
-            Ok(None) => tracing::warn!(
-                revision = head,
-                "the live configuration tree differs from the head revision; rolling forward"
-            ),
+        let (live, problems) = match self.examine_live() {
+            Ok(found) => found,
             Err(err) => {
-                tracing::error!(
-                    revision = head,
-                    error = %err,
-                    "could not preserve the divergent live tree; skipping reconciliation so no bytes are lost"
-                );
+                tracing::warn!(error = %err, "the configuration files could not be read");
+                *self.known.lock() = head_files;
                 return;
             }
+        };
+        let unusable: BTreeSet<&str> = problems.iter().map(|problem| problem.file.as_str()).collect();
+        let mut target = TreeFiles::default();
+        let mut paths: BTreeSet<String> = diff_paths(&TreeFiles::default(), &head_files)
+            .into_iter()
+            .collect();
+        paths.extend(diff_paths(&TreeFiles::default(), &live.readable()));
+        paths.extend(live.blocked.keys().cloned());
+        for rel in &paths {
+            let bytes = if unusable.contains(rel.as_str()) {
+                head_files.get(rel).cloned()
+            } else {
+                live.get(rel).cloned()
+            };
+            target.set(rel, bytes);
         }
-        if let Err(err) = self.apply_tree(&live, &target, true) {
-            tracing::error!(
-                revision = head,
-                error = %err,
-                "failed to roll the live configuration tree forward to the head revision"
+        for problem in &problems {
+            tracing::warn!(
+                file = %problem.file,
+                line = problem.line,
+                "{}: {} The hub left the file as it is and does not use it.",
+                problem.file,
+                problem.problem
             );
         }
+        if target != head_files {
+            let changed_paths = diff_paths(&head_files, &target);
+            let published = self.next_revision().and_then(|revision| {
+                let meta = RevisionMeta {
+                    revision,
+                    created_at: monotonic_utc_now().to_rfc3339(),
+                    actor_principal: "/system/config-adapter".to_string(),
+                    actor_origin: "human".to_string(),
+                    reason: Some(ADOPTED_REASON.to_string()),
+                    changed_paths: changed_paths.clone(),
+                    rolled_back_to: None,
+                };
+                let staged = self.stage_snapshot(&target, &meta)?;
+                if let Err(err) = self.publish_staged(&staged, revision) {
+                    self.discard_staged(&staged);
+                    return Err(err);
+                }
+                Ok(revision)
+            });
+            match published {
+                Ok(revision) => tracing::warn!(
+                    revision,
+                    files = %changed_paths.join(", "),
+                    "using {} as changed by hand while the hub was stopped",
+                    changed_paths.join(", ")
+                ),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "the hub uses the files changed by hand while it was stopped, but could not save a copy of them in its history"
+                ),
+            }
+        }
+        *self.known.lock() = target;
     }
 
-    /// Copies a divergent live tree into `history/recovered-<uuid>/` as raw bytes.
-    ///
-    /// This is deliberately not a revision: it is never listed by [`ConfigStore::revisions`],
-    /// never pruned and never a rollback target. It exists only so a roll-forward can never
-    /// discard bytes silently.
-    fn preserve_divergent(&self, live: &TreeFiles) -> Result<Option<String>, ConfigError> {
-        if live.home.is_none() && live.rooms.is_none() && live.flows.is_empty() {
-            return Ok(None);
+    /// Reads the live tree as raw bytes and tries every file with the same parser the reads
+    /// use. Returns the bytes and, for each file the hub cannot use, one problem.
+    fn examine_live(&self) -> Result<(TreeFiles, Vec<FileProblem>), ConfigError> {
+        let live = self.read_tree_raw()?;
+        let mut problems = Vec::new();
+        for (rel, reason) in &live.blocked {
+            problems.push(FileProblem {
+                file: rel.clone(),
+                line: None,
+                problem: format!("The hub could not read it: {reason}."),
+            });
         }
-        let rel = format!("{HISTORY_DIR}/{RECOVERED_PREFIX}{}", Uuid::now_v7());
-        self.ensure_safe(&rel)?;
-        create_dir_exclusive(&self.root.join(&rel)).map_err(|err| io_error(&rel, err))?;
-        let written = (|| -> Result<(), ConfigError> {
-            if let Some(bytes) = &live.home {
-                self.write_atomic_raw(&join_rel(&rel, HOME_FILE), bytes)?;
+        let mut found = |rel: String, result: Result<(), ConfigError>| {
+            if let Err(err) = result {
+                problems.push(file_problem(&rel, &err));
             }
-            if let Some(bytes) = &live.rooms {
-                self.write_atomic_raw(&join_rel(&rel, ROOMS_FILE), bytes)?;
-            }
-            if !live.flows.is_empty() {
-                let flows_rel = join_rel(&rel, FLOWS_DIR);
-                self.ensure_dir(&flows_rel)?;
-                for (id, bytes) in &live.flows {
-                    self.write_atomic_raw(&join_rel(&flows_rel, &format!("{id}.toml")), bytes)?;
-                }
-            }
-            fsync_dir(&self.root.join(&rel), &rel)
-        })();
-        if let Err(err) = written {
-            let _ = fs::remove_dir_all(self.root.join(&rel));
-            return Err(err);
+        };
+        if let Some(bytes) = &live.home {
+            found(HOME_FILE.to_string(), parse_home(bytes).map(|_| ()));
         }
-        Ok(Some(rel))
+        if let Some(bytes) = &live.rooms {
+            found(ROOMS_FILE.to_string(), parse_rooms(bytes).map(|_| ()));
+        }
+        for (id, bytes) in &live.flows {
+            let result = check_flow_id(id).and_then(|()| parse_flow(id, bytes).map(|_| ()));
+            found(flow_rel(id), result);
+        }
+        problems.sort_by(|a, b| a.file.cmp(&b.file));
+        Ok((live, problems))
     }
 
     /// Stages a snapshot under an unpredictable name created exclusively, so a leftover
@@ -971,8 +1214,7 @@ impl ConfigStore {
     /// the high-water mark. Prunes old revisions afterwards.
     ///
     /// If the `fsync` or the high-water mark fails after the rename succeeded, the rename
-    /// is rolled back, so a revision the caller was told failed can never be applied by
-    /// reconciliation at the next `open`.
+    /// is rolled back, so a revision the caller was told failed never stays in history.
     fn publish_staged(&self, staged_rel: &str, revision: u64) -> Result<(), ConfigError> {
         let final_rel = revision_dir_rel(revision);
         self.ensure_safe(&final_rel)?;
@@ -1000,7 +1242,7 @@ impl ConfigStore {
                 return Err(ConfigError::Io {
                     path: final_rel,
                     message: format!(
-                        "publishing revision {revision} failed after the rename ({err}) and the revision could not be unpublished ({unpublish_err}); revision {revision} is authoritative and reconciliation will roll forward on the next open"
+                        "publishing revision {revision} failed after the rename ({err}) and the revision could not be unpublished ({unpublish_err}); revision {revision} is authoritative in history, and the files as they are on disk are used when the hub next starts"
                     ),
                 });
             }
@@ -1289,24 +1531,90 @@ impl ConfigStore {
         let home = self.read_optional(&join_rel(base, HOME_FILE))?;
         let rooms = self.read_optional(&join_rel(base, ROOMS_FILE))?;
         let flows = self.read_flow_files(base, false)?;
-        Ok(TreeFiles { home, rooms, flows })
+        Ok(TreeFiles {
+            home,
+            rooms,
+            flows,
+            blocked: BTreeMap::new(),
+        })
     }
 
     /// Reads the live tree as opaque bytes with only the [`MAX_RAW_FILE_BYTES`] cap and no
     /// parsing, so recovery keeps working on a damaged tree.
+    ///
+    /// A file that exists but cannot be read (a folder, a link, a special file, one the hub
+    /// may not read) is recorded in `blocked` instead of failing the read, so one such file
+    /// never stops a change to its neighbours.
     fn read_tree_raw(&self) -> Result<TreeFiles, ConfigError> {
-        let home = match self.read_file_raw(HOME_FILE) {
-            Ok(bytes) => Some(bytes),
-            Err(ConfigError::NotFound(_)) => None,
-            Err(err) => return Err(err),
+        let mut blocked = BTreeMap::new();
+        let mut read = |rel: &str| match self.read_file_raw(rel) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(ConfigError::NotFound(_)) => Ok(None),
+            Err(err) => match unreadable_reason(&err) {
+                Some(reason) => {
+                    blocked.insert(rel.to_string(), reason);
+                    Ok(None)
+                }
+                None => Err(err),
+            },
         };
-        let rooms = match self.read_file_raw(ROOMS_FILE) {
-            Ok(bytes) => Some(bytes),
-            Err(ConfigError::NotFound(_)) => None,
-            Err(err) => return Err(err),
+        let home = read(HOME_FILE)?;
+        let rooms = read(ROOMS_FILE)?;
+        let (flows, blocked_flows) = self.read_flow_files_raw()?;
+        blocked.extend(blocked_flows);
+        Ok(TreeFiles {
+            home,
+            rooms,
+            flows,
+            blocked,
+        })
+    }
+
+    /// Lists the live Flow files as raw bytes, recording the ones that cannot be read
+    /// instead of failing: a folder or link named `<id>.toml`, or a file the hub may not read.
+    #[allow(clippy::type_complexity)]
+    fn read_flow_files_raw(
+        &self,
+    ) -> Result<(BTreeMap<String, Vec<u8>>, BTreeMap<String, String>), ConfigError> {
+        self.ensure_safe(FLOWS_DIR)?;
+        let entries = match fs::read_dir(self.root.join(FLOWS_DIR)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok((BTreeMap::new(), BTreeMap::new()))
+            }
+            Err(err) => return Err(io_error(FLOWS_DIR, err)),
         };
-        let flows = self.read_flow_files("", true)?;
-        Ok(TreeFiles { home, rooms, flows })
+        let mut flows = BTreeMap::new();
+        let mut blocked = BTreeMap::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| io_error(FLOWS_DIR, err))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".toml") else {
+                continue;
+            };
+            if !is_recoverable_stem(stem) {
+                continue;
+            }
+            let rel = join_rel(FLOWS_DIR, &name);
+            if flows.len() + blocked.len() >= MAX_RAW_FLOW_FILES {
+                return Err(ConfigError::TooLarge(format!(
+                    "at most {MAX_RAW_FLOW_FILES} flow files are allowed"
+                )));
+            }
+            match self.read_file_raw(&rel) {
+                Ok(bytes) => {
+                    flows.insert(stem.to_string(), bytes);
+                }
+                Err(ConfigError::NotFound(_)) => {}
+                Err(err) => match unreadable_reason(&err) {
+                    Some(reason) => {
+                        blocked.insert(rel, reason);
+                    }
+                    None => return Err(err),
+                },
+            }
+        }
+        Ok((flows, blocked))
     }
 
     /// Lists the Flow files of one tree. In `raw` mode nothing is parsed and only names
@@ -1898,27 +2206,167 @@ fn scan_on_disk(label: &str, text: &str) -> Result<(), ConfigError> {
 /// Maps a model validation failure on a document read from disk to a message built only
 /// from the file label and a fixed reason, so no file content can reach an error. A
 /// rejected secret is passed through: `model` guarantees its key path is value-free.
+///
+/// A model rule's own message is kept: the model builds it from key paths and limits, never
+/// from a value (the same message a change request gets back).
 fn check_on_disk(label: &str, result: Result<(), ConfigError>) -> Result<(), ConfigError> {
     result.map_err(|err| match err {
         ConfigError::SecretRejected { .. } => err,
-        _ => ConfigError::Validation(format!("{label}: failed validation")),
+        ConfigError::Validation(message) => ConfigError::Validation(format!("{label}: {message}")),
+        _ => ConfigError::Validation(format!("{label}: a setting breaks one of the hub's rules")),
     })
+}
+
+/// Why a file that exists could not be read, in words, or `None` when the error is not about
+/// that one file.
+fn unreadable_reason(err: &ConfigError) -> Option<String> {
+    match err {
+        ConfigError::SymlinkRejected { reason, .. } => Some(match reason.as_str() {
+            "not a regular file" => "it is a folder, a link or another special file, not a plain file".to_string(),
+            other => other.to_string(),
+        }),
+        ConfigError::Io { message, .. } => Some(message.clone()),
+        ConfigError::TooLarge(_) => Some(format!(
+            "it is larger than {} KiB",
+            MAX_CONFIG_FILE_BYTES / 1024
+        )),
+        _ => None,
+    }
+}
+
+/// The line a `label: line N: ...` or `label: invalid TOML at line N` message names.
+fn line_in(message: &str) -> Option<usize> {
+    let at = message.find("line ")?;
+    let digits: String = message[at + 5..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// One problem a person reads for a file the hub cannot use.
+fn file_problem(rel: &str, err: &ConfigError) -> FileProblem {
+    let message = match err {
+        ConfigError::Toml(message) | ConfigError::Validation(message) => message.clone(),
+        other => other.to_string(),
+    };
+    let line = line_in(&message);
+    // `home.toml: line 3: has a setting ...` reads as the sentence after the label and line.
+    let mut sentence = message
+        .strip_prefix(&format!("{rel}: "))
+        .unwrap_or(&message)
+        .to_string();
+    if let Some(n) = line {
+        for prefix in [format!("line {n}: "), format!("invalid TOML at line {n}")] {
+            if let Some(rest) = sentence.strip_prefix(&prefix) {
+                sentence = if rest.is_empty() {
+                    "It is not valid TOML.".to_string()
+                } else {
+                    rest.to_string()
+                };
+            }
+        }
+    }
+    if let ConfigError::SecretRejected { key_path, .. } = err {
+        sentence = format!(
+            "{key_path} looks like a password or key written out in full; put it in the vault and refer to it as secret://name instead."
+        );
+    }
+    let mut sentence = capitalise_first(sentence.trim());
+    if !sentence.ends_with('.') {
+        sentence.push('.');
+    }
+    FileProblem {
+        file: rel.to_string(),
+        line,
+        problem: sentence,
+    }
+}
+
+fn capitalise_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Refuses a file written by a newer hub ([`crate::kept::newer_version`]). Such a file is
+/// never loaded half-understood, and never written over without keeping it first.
+fn refuse_future(label: &str, text: &str) -> Result<(), ConfigError> {
+    match crate::kept::newer_version(text) {
+        Some((version, line)) => Err(ConfigError::Validation(format!(
+            "{label}: line {line}: {}",
+            crate::kept::newer_version_sentence(version)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Deserialises a document read from disk, reporting a failure as the file, the line and
+/// one sentence built from key names only, never a value from the file.
+fn from_disk<T: DeserializeOwned>(label: &str, text: &str) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|err| {
+        let line = err.span().map(|span| {
+            text.as_bytes()[..span.start.min(text.len())]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1
+        });
+        let sentence = plain_toml_problem(err.message());
+        match line {
+            Some(line) => ConfigError::Toml(format!("{label}: line {line}: {sentence}")),
+            None => ConfigError::Toml(format!("{label}: {sentence}")),
+        }
+    })
+}
+
+/// A `toml`/`serde` message in plain words, quoting only key names (never values).
+fn plain_toml_problem(message: &str) -> String {
+    let quoted = |text: &str| -> Option<String> {
+        let start = text.find('`')? + 1;
+        let end = start + text[start..].find('`')?;
+        Some(text[start..end].to_string())
+    };
+    if let Some(rest) = message.strip_prefix("unknown field") {
+        let field = quoted(rest).unwrap_or_default();
+        return format!("it has a setting named {field} that the hub does not know; check the spelling, or remove it");
+    }
+    if let Some(rest) = message.strip_prefix("missing field") {
+        let field = quoted(rest).unwrap_or_default();
+        return format!("the setting {field} is missing");
+    }
+    if message.starts_with("invalid type") || message.starts_with("invalid value") {
+        let expected = message
+            .rsplit_once("expected ")
+            .map(|(_, expected)| expected.trim_end_matches('.').to_string())
+            .unwrap_or_else(|| "something else".to_string());
+        return format!("a value has the wrong type: it must be {expected}");
+    }
+    if message.contains("duplicate key") {
+        return "a setting or section is written twice".to_string();
+    }
+    if message.starts_with("unknown variant") {
+        return "a value is not one of the choices this setting allows".to_string();
+    }
+    "it is not valid TOML".to_string()
 }
 
 fn parse_home(bytes: &[u8]) -> Result<HomeConfig, ConfigError> {
     let text = to_text(bytes, HOME_FILE)?;
+    refuse_future(HOME_FILE, &text)?;
     scan_on_disk(HOME_FILE, &text)?;
-    let home: HomeConfig = toml::from_str(&text)
-        .map_err(|_| ConfigError::Toml(format!("{HOME_FILE}: invalid TOML")))?;
+    let home: HomeConfig = from_disk(HOME_FILE, &text)?;
     check_on_disk(HOME_FILE, home.validate())?;
     Ok(home)
 }
 
 fn parse_rooms(bytes: &[u8]) -> Result<RoomsConfig, ConfigError> {
     let text = to_text(bytes, ROOMS_FILE)?;
+    refuse_future(ROOMS_FILE, &text)?;
     scan_on_disk(ROOMS_FILE, &text)?;
-    let rooms: RoomsConfig = toml::from_str(&text)
-        .map_err(|_| ConfigError::Toml(format!("{ROOMS_FILE}: invalid TOML")))?;
+    let rooms: RoomsConfig = from_disk(ROOMS_FILE, &text)?;
     check_on_disk(ROOMS_FILE, rooms.validate())?;
     Ok(rooms)
 }
@@ -1926,9 +2374,9 @@ fn parse_rooms(bytes: &[u8]) -> Result<RoomsConfig, ConfigError> {
 fn parse_flow(stem: &str, bytes: &[u8]) -> Result<FlowConfig, ConfigError> {
     let rel = flow_rel(stem);
     let text = to_text(bytes, &rel)?;
+    refuse_future(&rel, &text)?;
     scan_on_disk(&rel, &text)?;
-    let flow: FlowConfig =
-        toml::from_str(&text).map_err(|_| ConfigError::Toml(format!("{rel}: invalid TOML")))?;
+    let flow: FlowConfig = from_disk(&rel, &text)?;
     check_on_disk(&rel, flow.validate())?;
     if flow.id != stem {
         return Err(ConfigError::Validation(format!(
@@ -2261,7 +2709,7 @@ mod tests {
     }
 
     #[test]
-    fn open_reconciles_a_live_tree_that_differs_from_the_head() {
+    fn open_takes_in_the_usable_live_files_and_leaves_the_rest() {
         let (dir, store) = open_store();
         store
             .apply(ConfigChange::SetHome(HomeConfig::new("One")), &actor())
@@ -2270,7 +2718,6 @@ mod tests {
             .apply(ConfigChange::UpsertFlow(flow("alpha")), &actor())
             .expect("rev2");
         let root = store.root().to_path_buf();
-        let head_files = store.read_snapshot(2).expect("head snapshot");
         drop(store);
 
         // Hand-modify the live tree so it no longer matches the head revision.
@@ -2279,18 +2726,20 @@ mod tests {
         fs::write(root.join("flows/rogue.toml"), "id = \"rogue\"\n").expect("write rogue");
 
         let reopened = ConfigStore::open(&root).expect("reopen");
-        assert_eq!(reopened.read_tree_raw().expect("live"), head_files);
-        assert_eq!(reopened.head_revision().expect("head"), 2);
-        assert!(!root.join("flows/rogue.toml").exists());
-        let snapshot = reopened.snapshot().expect("snapshot");
-        assert_eq!(snapshot.home.map(|home| home.name), Some("One".to_string()));
-        assert_eq!(snapshot.flows.len(), 1);
+        assert_eq!(reopened.head_revision().expect("head"), 3);
+        assert_eq!(
+            fs::read_to_string(root.join("flows/rogue.toml")).expect("rogue"),
+            "id = \"rogue\"\n",
+            "a file the hub cannot use is left as it is"
+        );
+        let head = reopened.read_snapshot(3).expect("head snapshot");
+        assert_eq!(head.home.as_deref(), Some(&b"name = \"Handwritten\"\n"[..]));
+        assert!(head.flows.is_empty(), "the removed flow is gone, the broken one is not taken in");
 
-        // Reconciliation is idempotent and publishes nothing.
+        // Taking in the files is idempotent and publishes nothing more.
         drop(reopened);
         let again = ConfigStore::open(&root).expect("reopen again");
-        assert_eq!(again.read_tree_raw().expect("live"), head_files);
-        assert_eq!(revision_numbers(&again), vec![0, 1, 2]);
+        assert_eq!(revision_numbers(&again), vec![0, 1, 2, 3]);
         drop(dir);
     }
 
@@ -2525,11 +2974,33 @@ mod tests {
             store.list_flows(),
             Err(ConfigError::SymlinkRejected { .. })
         ));
+        // A link in place of one routine never stops a change to another (it is left as
+        // it is), and a change to the linked file itself is refused.
+        store
+            .apply(ConfigChange::UpsertFlow(flow("evening")), &actor())
+            .expect("a neighbour still changes");
+        assert!(fs::symlink_metadata(store.root().join("flows/evil.toml"))
+            .expect("link")
+            .file_type()
+            .is_symlink());
         assert!(matches!(
-            store.apply(ConfigChange::UpsertFlow(flow("evening")), &actor()),
+            store.apply(ConfigChange::UpsertFlow(flow("evil")), &actor()),
             Err(ConfigError::SymlinkRejected { .. })
         ));
-        assert_eq!(store.revisions().expect("revisions").len(), 1);
+        assert_eq!(fs::read_to_string(&outside).expect("outside"), "name = \"outside\"\n");
+        assert_eq!(store.revisions().expect("revisions").len(), 2);
+    }
+
+    #[test]
+    fn a_folder_where_a_file_goes_is_refused_before_anything_is_published() {
+        let (_dir, store) = open_store();
+        fs::create_dir(store.root().join("flows/beta.toml")).expect("squat");
+        let err = store
+            .apply(ConfigChange::UpsertFlow(flow("beta")), &actor())
+            .expect_err("refused");
+        assert!(err.to_string().contains("folder"), "{err}");
+        assert_eq!(revision_numbers(&store), vec![0]);
+        assert!(store.root().join("flows/beta.toml").is_dir());
     }
 
     #[test]
@@ -3165,10 +3636,10 @@ mod tests {
             .expect("rev2");
         let before = store.read_tree_raw().expect("pre-image");
 
-        // A directory squatting where a file must be written makes the live apply fail
-        // after the revision has already been published.
-        let squatted = store.root().join("flows/beta.toml");
-        fs::create_dir(&squatted).expect("squat");
+        // A write that fails makes the live apply fail after the revision has already been
+        // published. (A folder squatting there is refused before anything is published: see
+        // `a_folder_where_a_file_goes_is_refused_before_anything_is_published`.)
+        fail_strict_writes(&["flows/beta.toml"]);
 
         let err = store
             .apply(ConfigChange::UpsertFlow(flow("beta")), &actor())
@@ -3229,23 +3700,26 @@ mod tests {
         assert!(matches!(err, ConfigError::Io { .. }), "{err:?}");
         let message = err.to_string();
         assert!(message.contains("authoritative"), "{message}");
-        assert!(message.contains("reconciliation"), "{message}");
+        assert!(message.contains("used when the hub next starts"), "{message}");
 
         // The intent revision is the head and nothing was published after it.
         assert_eq!(revision_numbers(&store), vec![0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(store.head_revision().expect("head"), 6);
         assert_eq!(store.revision(6).expect("intent").rolled_back_to, Some(3));
 
-        // The next open rolls the mixed live tree forward to the head revision.
+        // The next open takes the files as they are and records them as the next revision,
+        // so history agrees with the files; nothing on disk is rewritten.
         let root = store.root().to_path_buf();
+        let live = store.read_tree_raw().expect("live");
         drop(store);
         let reopened = ConfigStore::open(&root).expect("reopen");
-        assert_eq!(reopened.head_revision().expect("head"), 6);
+        assert_eq!(reopened.head_revision().expect("head"), 7);
+        assert_eq!(reopened.read_tree_raw().expect("live"), live);
+        assert_eq!(reopened.read_snapshot(7).expect("head snapshot"), live);
         assert_eq!(
-            reopened.read_tree_raw().expect("live"),
-            reopened.read_snapshot(6).expect("head snapshot")
+            reopened.revision(7).expect("taken in").reason.as_deref(),
+            Some(ADOPTED_REASON)
         );
-        assert_eq!(revision_numbers(&reopened), vec![0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -3333,6 +3807,7 @@ mod tests {
             home: Some(b"a".to_vec()),
             rooms: None,
             flows: BTreeMap::from([("alpha".to_string(), b"x".to_vec())]),
+            blocked: BTreeMap::new(),
         };
         let after = TreeFiles {
             home: Some(b"b".to_vec()),
@@ -3341,6 +3816,7 @@ mod tests {
                 ("alpha".to_string(), b"x".to_vec()),
                 ("beta".to_string(), b"y".to_vec()),
             ]),
+            blocked: BTreeMap::new(),
         };
         assert_eq!(
             diff_paths(&before, &after),
@@ -3404,58 +3880,6 @@ mod tests {
             .apply(ConfigChange::SetHome(HomeConfig::new("Brisbane")), &actor())
             .expect("a later apply succeeds");
         assert!(store.home_path().exists());
-    }
-
-    #[test]
-    fn a_divergent_live_tree_is_preserved_before_roll_forward() {
-        let (dir, store) = open_store();
-        store
-            .apply(ConfigChange::SetHome(HomeConfig::new("Brisbane")), &actor())
-            .expect("apply");
-        let head = store.head_revision().expect("head");
-        let head_home = fs::read(store.home_path()).expect("head home bytes");
-        drop(store);
-
-        // Simulate an offline hand edit, for example a `git checkout` while the store was
-        // closed. It must not be discarded silently.
-        let root = dir.path().join("config");
-        fs::write(root.join(HOME_FILE), b"name = \"Handwritten\"\n").expect("hand edit");
-
-        let store = ConfigStore::open(root).expect("reopen");
-        assert_eq!(
-            fs::read(store.home_path()).expect("home"),
-            head_home,
-            "the live tree must still be rolled forward to the head revision"
-        );
-        let preserved: Vec<String> = fs::read_dir(store.root().join(HISTORY_DIR))
-            .expect("history")
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(RECOVERED_PREFIX))
-            .collect();
-        assert_eq!(
-            preserved.len(),
-            1,
-            "the divergent bytes must be preserved exactly once"
-        );
-        assert_eq!(
-            fs::read(
-                store
-                    .root()
-                    .join(HISTORY_DIR)
-                    .join(&preserved[0])
-                    .join(HOME_FILE)
-            )
-            .expect("preserved home"),
-            b"name = \"Handwritten\"\n"
-        );
-        // A preserved directory is not a revision.
-        assert!(store.revision(head).is_ok());
-        assert!(store
-            .revisions()
-            .expect("revisions")
-            .iter()
-            .all(|meta| meta.revision <= head));
     }
 
     #[test]
@@ -3540,3 +3964,7 @@ mod tests {
         assert_eq!(store.load_rooms().expect("load"), rooms);
     }
 }
+
+#[cfg(test)]
+#[path = "store_hand_tests.rs"]
+mod hand_tests;

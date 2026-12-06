@@ -42,6 +42,15 @@ pub trait RoomsStore: Send + Sync {
     fn folder(&self) -> Option<std::path::PathBuf> {
         None
     }
+    /// Why the rooms the person set are not loaded, when their file cannot be used.
+    async fn not_loaded(&self) -> Option<String> {
+        None
+    }
+    /// Sentences about the hub's files that need a person's attention (see
+    /// `RoomsResponse::notes`).
+    async fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The routes, mounted by every router.

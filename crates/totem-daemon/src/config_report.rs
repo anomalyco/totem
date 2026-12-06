@@ -138,8 +138,16 @@ fn setting_of(error: &ConfigError) -> Option<String> {
     match error {
         ConfigError::Parse(parse) => {
             let display = parse.to_string();
-            let (_, keys) = display.rsplit_once("\nin `")?;
-            Some(keys.trim().trim_end_matches('`').to_string())
+            let (message, keys) = display.rsplit_once("\nin `")?;
+            let keys = keys.trim().trim_end_matches('`');
+            // An unknown setting is named by the table it is in; find the setting itself.
+            match message
+                .rsplit_once("unknown field `")
+                .and_then(|(_, rest)| rest.split_once('`'))
+            {
+                Some((unknown, _)) => Some(format!("{keys}.{unknown}")),
+                None => Some(keys.to_string()),
+            }
         }
         ConfigError::Validation(message) => {
             let rest = message.strip_prefix('[')?;
@@ -185,19 +193,43 @@ pub fn line_of(raw: &str, keys: &str) -> Option<usize> {
 
 /// Renders the full message for `path`.
 pub fn render(path: &Path, error: &ConfigError) -> String {
+    // The file is read again only to find a line, and never past what the hub would read: an
+    // endless or huge "file" (`/dev/zero`) is refused, not read whole.
+    let raw = match setting_of(error) {
+        Some(_) => {
+            use std::io::Read as _;
+            let mut raw = String::new();
+            if let Ok(file) = std::fs::File::open(path) {
+                let _ = file.take(LINE_SEARCH_LIMIT).read_to_string(&mut raw);
+            }
+            raw
+        }
+        None => String::new(),
+    };
+    render_with(path, error, &raw)
+}
+
+/// Most bytes of a configuration file read again to find the line a problem is on.
+const LINE_SEARCH_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// What `error` means in `raw`, with the line it is on named where the file gives one.
+pub fn explain_in(error: &ConfigError, raw: &str) -> Explanation {
     let mut explanation = explain(error);
     // Name the line, so a long file needs no search.
-    let line = setting_of(error).and_then(|keys| {
-        let raw = std::fs::read_to_string(path).ok()?;
-        Some((field_label(&keys), line_of(&raw, &keys)?))
-    });
+    let line = setting_of(error).and_then(|keys| Some((field_label(&keys), line_of(raw, &keys)?)));
     if let Some((label, line)) = line {
         if let Some(rest) = explanation.problem.strip_prefix(&label) {
             explanation.problem = format!("{label} (line {line}){rest}");
-        } else {
+        } else if !explanation.problem.contains(&format!("line {line}")) {
             explanation.problem = format!("line {line}: {}", explanation.problem);
         }
     }
+    explanation
+}
+
+/// Renders the full message for `path`, whose text is `raw`.
+pub fn render_with(path: &Path, error: &ConfigError, raw: &str) -> String {
+    let explanation = explain_in(error, raw);
     let mut out = format!("Problem in {}\n", path.display());
     for line in explanation.problem.lines() {
         out.push_str("  ");
@@ -405,5 +437,24 @@ mod tests {
         assert!(text.starts_with("Problem in /etc/totem/totem.toml\n"), "{text}");
         assert!(text.contains("line 1"), "{text}");
         assert!(text.contains("Fix: "), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_setting_names_its_line() {
+        let raw = "# my hub\n[daemon]\nbind_addr = \"127.0.0.1:8787\"\nbind_addrr = \"x\"\n";
+        let err = DaemonConfig::from_toml_str_with_env(raw, |_| None).expect_err("unknown key");
+        let text = render_with(Path::new("totem.toml"), &err, raw);
+        assert!(text.contains("line 4"), "{text}");
+        assert!(text.contains("bind_addrr"), "{text}");
+    }
+
+    #[test]
+    fn a_file_from_a_newer_hub_is_refused_with_a_sentence() {
+        let raw = "version = 2\n[daemon]\nbind_addr = \"127.0.0.1:8787\"\n";
+        let err = DaemonConfig::from_toml_str_with_env(raw, |_| None).expect_err("newer");
+        let text = render_with(Path::new("totem.toml"), &err, raw);
+        assert!(text.contains("line 1"), "{text}");
+        assert!(text.contains("newer Totem"), "{text}");
+        assert!(!text.contains("does not know"), "{text}");
     }
 }

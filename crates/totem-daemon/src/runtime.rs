@@ -1665,21 +1665,22 @@ impl DaemonRuntime {
                 None
             }
         };
+        // A rooms.toml the hub cannot use leaves the rooms part running with no rooms loaded
+        // and says why (see `HubRooms::open`); it never makes the rooms vanish silently.
         let hub_rooms = match config_store.as_ref() {
-            Some(store) => match crate::rooms::HubRooms::open(Arc::clone(store), Arc::clone(&state_store)) {
-                Ok((rooms, layout)) => {
-                    start_guarded_root_adapter(
-                        &supervisor,
-                        grants.as_ref(),
-                        Arc::new(crate::rooms::HomeLayoutAdapter::new(layout)?) as Arc<dyn Adapter>,
-                    )?;
-                    Some(Arc::new(rooms))
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "Couldn't read the home's rooms. Fix or remove rooms.toml, then restart the hub.");
-                    None
-                }
-            },
+            Some(store) => {
+                let (rooms, layout) = crate::rooms::HubRooms::open(
+                    Arc::clone(store),
+                    Arc::clone(&state_store),
+                    config.clone(),
+                );
+                start_guarded_root_adapter(
+                    &supervisor,
+                    grants.as_ref(),
+                    Arc::new(crate::rooms::HomeLayoutAdapter::new(layout)?) as Arc<dyn Adapter>,
+                )?;
+                Some(Arc::new(rooms))
+            }
             None => None,
         };
         let started_principals: Arc<
