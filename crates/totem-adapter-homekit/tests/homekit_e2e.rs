@@ -3515,3 +3515,123 @@ async fn apple_home_shows_the_totem_name_and_a_rename_bumps_the_configuration_nu
     })
     .await;
 }
+
+/// A change made from the hub side (a routine, the app, the device's own buttons) moves what
+/// Apple Home shows as the target too, for every kind that has one: a device that reports only
+/// where it is now must not leave Apple Home waiting for it to reach an old target.
+#[tokio::test]
+async fn a_change_made_from_the_hub_side_moves_the_target_apple_home_shows() {
+    watchdog(async {
+        let bus = EventBus::new("homekit-test-bus-hub-side-targets");
+        register_all_schemas(&bus, false);
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        let owner = Arc::new(HomeThingsAdapter::new(
+            vec![
+                ThingSpec::new("/rooms/entry/alarm", &["security_system@1"], &["security_system.request@1"]),
+                ThingSpec::new("/rooms/garage/door", &["cover@1"], &["cover.request@1"]),
+                ThingSpec::new("/rooms/bedroom/blind", &["blind@1"], &["blind.request@1"]),
+                ThingSpec::new("/rooms/hall/lock", &["lock@1"], &["lock.request@1"]),
+                ThingSpec::new("/rooms/living/thermostat", &["thermostat@1"], &["thermostat.request@1"]),
+            ],
+            false,
+        ));
+        supervisor
+            .start_root_adapter(Arc::clone(&owner) as Arc<dyn Adapter>)
+            .expect("start owner adapter");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let setup_code = "246-81-357";
+        let store = Arc::new(InMemoryPairingStore::new("02:57:00:00:00:07", setup_code).unwrap());
+        let addr = start_bridge(&supervisor, store, Arc::new(InMemoryAdvertiser::new())).await;
+        let mut client = bounded(HapControllerClient::connect(addr, ControllerIdentity::generate(b"ios-hub-side")))
+            .await
+            .unwrap();
+        bounded(client.pair_setup(setup_code)).await.unwrap();
+        bounded(client.pair_verify()).await.unwrap();
+        let (status, accessories) = bounded(client.get_accessories()).await.unwrap();
+        assert_eq!(status, 200);
+
+        // (accessory, path, schema, what the device reports, current type, target type,
+        //  current then target as Apple Home must show them)
+        let cases = [
+            (
+                "alarm",
+                "/rooms/entry/alarm",
+                "security_system@1",
+                json!({ "state": "armed_away" }),
+                hap_uuid::CURRENT_SECURITY_SYSTEM_STATE,
+                hap_uuid::TARGET_SECURITY_SYSTEM_STATE,
+                (json!(1), json!(1)),
+            ),
+            (
+                "door",
+                "/rooms/garage/door",
+                "cover@1",
+                json!({ "state": "open", "position": 1.0 }),
+                hap_uuid::CURRENT_DOOR_STATE,
+                hap_uuid::TARGET_DOOR_STATE,
+                (json!(0), json!(0)),
+            ),
+            (
+                "blind",
+                "/rooms/bedroom/blind",
+                "blind@1",
+                json!({ "position": 0.4, "state": "stopped" }),
+                hap_uuid::CURRENT_POSITION,
+                hap_uuid::TARGET_POSITION,
+                (json!(40), json!(40)),
+            ),
+            (
+                "lock",
+                "/rooms/hall/lock",
+                "lock@1",
+                json!({ "locked": false, "current_state": 0 }),
+                hap_uuid::LOCK_CURRENT_STATE,
+                hap_uuid::LOCK_TARGET_STATE,
+                (json!(0), json!(0)),
+            ),
+            (
+                "thermostat",
+                "/rooms/living/thermostat",
+                "thermostat@1",
+                json!({ "mode": "heat", "current_mode": 1, "current_temp": 19.5, "target_temp": 21.0 }),
+                hap_uuid::CURRENT_HEATING_COOLING_STATE,
+                hap_uuid::TARGET_HEATING_COOLING_STATE,
+                (json!(1), json!(1)),
+            ),
+        ];
+        for (name, path, schema_name, reported, current_type, target_type, (current, target)) in cases {
+            let (aid, current_iid) = find_char_iid(&accessories, name, current_type)
+                .unwrap_or_else(|| panic!("{name}: no current characteristic"));
+            let (_, target_iid) = find_char_iid(&accessories, name, target_type)
+                .unwrap_or_else(|| panic!("{name}: no target characteristic"));
+            let (sub, _) = bounded(client.put_characteristics(&json!({
+                "characteristics": [ { "aid": aid, "iid": current_iid, "ev": true } ]
+            })))
+            .await
+            .unwrap();
+            assert_eq!(sub, 204, "{name}");
+
+            owner.emit_fact(path, schema_name, reported.clone());
+            // One report is applied whole before it is told: once the current state has
+            // arrived, the target reads as that same report left it.
+            let event = bounded(client.recv_event()).await.expect("an EVENT/1.0");
+            assert_eq!(event["characteristics"][0]["iid"], json!(current_iid), "{name}: {event}");
+            let (_, read) = bounded(client.get_characteristics(&format!("{aid}.{current_iid},{aid}.{target_iid}")))
+                .await
+                .unwrap();
+            assert_eq!(read["characteristics"][0]["value"], current, "{name} current after {reported}: {read}");
+            assert_eq!(read["characteristics"][1]["value"], target, "{name} target after {reported}: {read}");
+
+            let (unsub, _) = bounded(client.put_characteristics(&json!({
+                "characteristics": [ { "aid": aid, "iid": current_iid, "ev": false } ]
+            })))
+            .await
+            .unwrap();
+            assert_eq!(unsub, 204, "{name}");
+        }
+
+        supervisor.shutdown_all();
+    })
+    .await;
+}
