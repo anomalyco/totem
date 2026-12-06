@@ -3080,9 +3080,13 @@ async fn toml_parse_errors_never_echo_file_contents() {
         )
         .await,
     );
-    assert!(!response.ok, "an unparseable Flow file must fail closed");
-    let error = error_of(&response.error).to_string();
-    assert!(!error.is_empty(), "the failure must carry an error");
+    // One unparseable Flow file is left out and named; it never hides the others, and it is
+    // never quoted.
+    assert!(response.ok, "{:?}", response.error);
+    assert!(response.flows.is_empty());
+    assert_eq!(response.not_loaded.len(), 1, "{:?}", response.not_loaded);
+    let error = response.not_loaded[0].clone();
+    assert!(error.contains("flows/broken.toml"), "{error}");
     assert!(
         !error.contains("ghp_"),
         "a TOML parse failure must never echo file contents: {error:?}"
@@ -3106,6 +3110,50 @@ async fn toml_parse_errors_never_echo_file_contents() {
         response.error
     );
     assert!(response.flows.is_empty());
+
+    rig.harness.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 17b. One broken file never hides its neighbours
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn one_broken_file_never_hides_its_neighbours() {
+    let rig = rig().await;
+    send(
+        &rig,
+        flow_upsert_request_schema_name(),
+        flow_upsert_response_schema_name(),
+        json!({ "flow": flow_json("evening"), "reason": "set up" }),
+    )
+    .await;
+    std::fs::write(rig.root.join("flows/late.toml"), "id = \"late\"\n").expect("broken flow");
+    std::fs::create_dir_all(rig.root.join("rooms.toml")).expect("rooms folder");
+
+    let flows: FlowListResponse = parse(
+        &send(
+            &rig,
+            flow_list_request_schema_name(),
+            flow_list_response_schema_name(),
+            serde_json::to_value(FlowListRequest {}).expect("serialize"),
+        )
+        .await,
+    );
+    assert!(flows.ok, "{:?}", flows.error);
+    assert_eq!(flows.flows.len(), 1, "the good routine is still listed");
+    assert_eq!(flows.not_loaded.len(), 1, "{:?}", flows.not_loaded);
+
+    let home: HomeGetResponse = parse(
+        &send(
+            &rig,
+            home_get_request_schema_name(),
+            home_get_response_schema_name(),
+            serde_json::to_value(HomeGetRequest {}).expect("serialize"),
+        )
+        .await,
+    );
+    assert!(home.ok, "a folder in place of rooms.toml never hides the home: {:?}", home.error);
 
     rig.harness.shutdown();
 }

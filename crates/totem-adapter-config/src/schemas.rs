@@ -579,7 +579,8 @@ pub fn config_management_schemas() -> Vec<Schema> {
                 json!(["ok", "flows", "revision"]),
                 json!({
                     "flows": { "type": "array", "items": flow_json() },
-                    "revision": { "type": "integer", "minimum": 0 }
+                    "revision": { "type": "integer", "minimum": 0 },
+                    "not_loaded": { "type": "array", "items": { "type": "string" }, "description": "Routine files the hub cannot use and left out, each with the problem" }
                 }),
             ),
             SafetyClass::Standard,
@@ -944,6 +945,10 @@ pub struct FlowListResponse {
     /// Redaction-safe failure reason; `None` when `ok` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// One sentence for each routine file the hub cannot use and left out of `flows`: the
+    /// file, the line where it has one, and the problem. Empty when every file is used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_loaded: Vec<String>,
 }
 
 /// Payload of `config.rollback.request@1`.
@@ -1497,6 +1502,7 @@ mod tests {
         assert_eq!(remove_response, back);
 
         let flow_list = FlowListResponse {
+            not_loaded: Vec::new(),
             ok: true,
             flows: vec![sample_flow()],
             revision: 10,

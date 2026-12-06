@@ -587,6 +587,24 @@ impl ConfigStore {
         Ok(flows)
     }
 
+    /// Every routine the hub can use, sorted by id, and one problem for each routine file it
+    /// cannot use: one broken routine file never hides the others.
+    pub fn list_usable_flows(&self) -> Result<(Vec<FlowConfig>, Vec<FileProblem>), ConfigError> {
+        let _guard = self.lock.lock();
+        let (live, problems) = self.examine_live()?;
+        let mut flows = Vec::new();
+        for (id, bytes) in &live.flows {
+            if let Ok(flow) = check_flow_id(id).and_then(|()| parse_flow(id, bytes)) {
+                flows.push(flow);
+            }
+        }
+        let problems = problems
+            .into_iter()
+            .filter(|problem| problem.file.starts_with(&format!("{FLOWS_DIR}/")))
+            .collect();
+        Ok((flows, problems))
+    }
+
     /// Reads the whole tree plus the highest published revision.
     ///
     /// Fails closed: every file is parsed, validated and scanned for secrets.

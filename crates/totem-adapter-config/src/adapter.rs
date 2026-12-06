@@ -712,15 +712,19 @@ impl ConfigAdapter {
         if let Err(error) = parse_request::<HomeGetRequest>(event, CONFIG_HOME_GET_REQUEST_SCHEMA) {
             return self.respond(ctx, event, schema, &home_get_failed(error));
         }
-        match self.run_blocking(|store| store.snapshot()).await {
-            Ok(snapshot) => self.respond(
+        // Only home.toml is read: a broken rooms or routine file never hides the home.
+        match self
+            .run_blocking(|store| Ok((store.load_home()?, store.head_revision()?)))
+            .await
+        {
+            Ok((home, revision)) => self.respond(
                 ctx,
                 event,
                 schema,
                 &HomeGetResponse {
                     ok: true,
-                    home: snapshot.home,
-                    revision: snapshot.revision,
+                    home,
+                    revision,
                     error: None,
                 },
             ),
@@ -737,15 +741,19 @@ impl ConfigAdapter {
         {
             return self.respond(ctx, event, schema, &room_list_failed(error));
         }
-        match self.run_blocking(|store| store.snapshot()).await {
-            Ok(snapshot) => self.respond(
+        // Only rooms.toml is read: a broken home or routine file never hides the rooms.
+        match self
+            .run_blocking(|store| Ok((store.load_rooms()?, store.head_revision()?)))
+            .await
+        {
+            Ok((rooms, revision)) => self.respond(
                 ctx,
                 event,
                 schema,
                 &RoomListResponse {
                     ok: true,
-                    rooms: snapshot.rooms.rooms,
-                    revision: snapshot.revision,
+                    rooms: rooms.rooms,
+                    revision,
                     error: None,
                 },
             ),
@@ -762,16 +770,27 @@ impl ConfigAdapter {
         {
             return self.respond(ctx, event, schema, &flow_list_failed(error));
         }
-        match self.run_blocking(|store| store.snapshot()).await {
-            Ok(snapshot) => self.respond(
+        // One broken routine file is left out and named; the others are listed.
+        match self
+            .run_blocking(|store| Ok((store.list_usable_flows()?, store.head_revision()?)))
+            .await
+        {
+            Ok(((flows, problems), revision)) => self.respond(
                 ctx,
                 event,
                 schema,
                 &FlowListResponse {
                     ok: true,
-                    flows: snapshot.flows,
-                    revision: snapshot.revision,
+                    flows,
+                    revision,
                     error: None,
+                    not_loaded: problems
+                        .into_iter()
+                        .map(|problem| match problem.line {
+                            Some(line) => format!("{} (line {line}): {}", problem.file, problem.problem),
+                            None => format!("{}: {}", problem.file, problem.problem),
+                        })
+                        .collect(),
                 },
             ),
             Err(error) => self.respond(ctx, event, schema, &flow_list_failed(error)),
@@ -1542,6 +1561,7 @@ fn room_list_failed(error: String) -> RoomListResponse {
 
 fn flow_list_failed(error: String) -> FlowListResponse {
     FlowListResponse {
+        not_loaded: Vec::new(),
         ok: false,
         flows: Vec::new(),
         revision: 0,
