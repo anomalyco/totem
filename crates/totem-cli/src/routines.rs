@@ -110,6 +110,76 @@ pub fn read_sentence(sentence: &str, home: &HomeSnapshot, scenes: &[(String, Str
     Ok(Reading { spec, name, wire, conditions })
 }
 
+/// Why a routine read from a sentence would be refused by a device every time it runs: a
+/// number in the hub set outside the range it takes, or a choice set to an option it does not
+/// have, as `devices` (the hub's list) says. `None` when every change fits.
+pub fn out_of_reach(spec: &RoutineSpec, devices: &[totem_protocol::Device]) -> Option<String> {
+    for action in spec.actions() {
+        let Some(request) = action.request.as_ref() else { continue };
+        let Some(device) = action
+            .target_path
+            .as_deref()
+            .and_then(|path| devices.iter().find(|device| device.path.as_str() == path))
+        else {
+            continue;
+        };
+        let state = &device.state;
+        let payload = &request.payload;
+        match request.schema.as_str() {
+            "helper.number.request@1" if payload.get("action").and_then(Value::as_str) == Some("set") => {
+                let (Some(value), Some(min), Some(max)) = (
+                    payload.get("value").and_then(Value::as_f64),
+                    state.get("min").and_then(Value::as_f64),
+                    state.get("max").and_then(Value::as_f64),
+                ) else {
+                    continue;
+                };
+                if value < min || value > max {
+                    return Some(format!(
+                        "{} takes {} to {}, so it can't be set to {}.",
+                        device.name,
+                        number_words(min),
+                        number_words(max),
+                        number_words(value)
+                    ));
+                }
+            }
+            "helper.select.request@1" => {
+                let (Some(option), Some(options)) = (
+                    payload.get("option").and_then(Value::as_str),
+                    state.get("options").and_then(Value::as_array),
+                ) else {
+                    continue;
+                };
+                let options: Vec<&str> = options.iter().filter_map(Value::as_str).collect();
+                if !options.contains(&option) {
+                    return Some(format!(
+                        "{} can be set to {}, so not to {option}.",
+                        device.name,
+                        options_words(&options)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `21` for a whole number, `21.5` otherwise.
+fn number_words(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 { format!("{}", value as i64) } else { format!("{value}") }
+}
+
+/// `home, away or night`.
+fn options_words(options: &[&str]) -> String {
+    match options {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
 /// The id a new routine called `name` is saved under, the way the app picks one: its name as
 /// words, with a number only when another routine already has that id.
 pub fn new_routine_id(name: &str, taken: &[&str]) -> String {
@@ -288,6 +358,11 @@ async fn add<R: BufRead, W: Write, E: Write>(
     let (home, scenes) = home(hub).await?;
     let reading = read_sentence(&asked.sentence, &home, &scenes)
         .map_err(|reason| Problem::usage("routine_not_understood", format!("{reason} Nothing was saved.")))?;
+    // A change its device would refuse every time it runs is said now, not at the first run.
+    let devices = hub.client.list_devices().await.map_err(|e| hub.problem(&e))?.devices;
+    if let Some(reason) = out_of_reach(&reading.spec, &devices) {
+        return Err(Problem::usage("routine_not_understood", format!("{reason} Nothing was saved.")));
+    }
     let taken: Vec<&str> = flows.iter().filter_map(|f| f.get("id").and_then(Value::as_str)).collect();
     let typed = chosen.as_deref().unwrap_or(&reading.name);
     let id = new_routine_id(typed, &taken);
@@ -654,5 +729,34 @@ mod tests {
         assert_eq!(reading.only_if(), ["Guest mode is on"]);
         // A name the hub made up from the path needs no carrying.
         assert!(!home.layout.device_names.contains_key("/helpers/porch-light"));
+    }
+    #[test]
+    fn a_number_or_choice_the_device_would_refuse_every_time_is_said_before_saving() {
+        let things = vec![
+            thing("/astronomy/sun", &["sun@1", "sun.transition@1"], &[]),
+            thing("/helpers/volume", &["helper.number@1"], &["helper.number.request@1"]),
+            thing("/helpers/house-mode", &["helper.select@1"], &["helper.select.request@1"]),
+        ];
+        let home = HomeSnapshot { layout: HomeLayout::default(), things, scene_ids: Vec::new() };
+        let device = |path: &str, name: &str, state: Value| -> totem_protocol::Device {
+            serde_json::from_value(json!({
+                "id": "01a248e3-74cc-77d5-bad8-972ebbcdd382", "path": path, "name": name, "own_name": name,
+                "room": null, "integration": "helpers", "kind": "other", "available": true, "summary": "",
+                "state": state, "capabilities": []
+            }))
+            .expect("a device")
+        };
+        let devices = vec![
+            device("/helpers/volume", "Volume", json!({ "min": 0.0, "max": 100.0, "step": 1.0, "value": 42.0 })),
+            device("/helpers/house-mode", "House mode", json!({ "option": "home", "options": ["home", "away", "night"] })),
+        ];
+        let reach = |sentence: &str| out_of_reach(&read_sentence(sentence, &home, &[]).expect(sentence).spec, &devices);
+        assert_eq!(reach("At 7am, set Volume to 30"), None);
+        assert_eq!(reach("At 7am, set Volume to 150").as_deref(), Some("Volume takes 0 to 100, so it can't be set to 150."));
+        assert_eq!(reach("At 7am, set House mode to away"), None);
+        assert_eq!(
+            reach("At 7am, set House mode to holiday").as_deref(),
+            Some("House mode can be set to home, away or night, so not to holiday.")
+        );
     }
 }
