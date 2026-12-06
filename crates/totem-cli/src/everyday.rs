@@ -614,38 +614,6 @@ fn needs_confirmation(device: &Device) -> bool {
     matches!(device.kind, DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Alarm)
 }
 
-/// What `action` would leave on `device` when the hub says it is already so, in words (`Front
-/// Door Lock is already locked`); `None` when it would change something or the hub does not
-/// know. Such a change is never sent, so it never asks anyone to approve it.
-fn already_so(device: &Device, action: &Action) -> Option<String> {
-    let name = &device.name;
-    let state = &device.state;
-    let word = |key: &str| state.get(key).and_then(Value::as_str).map(str::to_ascii_lowercase);
-    match (device.kind, action) {
-        (DeviceKind::Lock, Action::Lock) if state.get("locked") == Some(&Value::Bool(true)) => {
-            Some(format!("{name} is already locked"))
-        }
-        (DeviceKind::Lock, Action::Unlock) if state.get("locked") == Some(&Value::Bool(false)) => {
-            Some(format!("{name} is already unlocked"))
-        }
-        (DeviceKind::GarageDoor, Action::Open) if word("state").as_deref() == Some("open") => {
-            Some(format!("{name} is already open"))
-        }
-        (DeviceKind::GarageDoor, Action::Close) if word("state").as_deref() == Some("closed") => {
-            Some(format!("{name} is already closed"))
-        }
-        (DeviceKind::Alarm, Action::Disarm) if word("state").as_deref() == Some("disarmed") => {
-            Some(format!("{name} is already disarmed"))
-        }
-        (DeviceKind::Alarm, Action::Arm(mode)) => {
-            let now = word("state")?;
-            let armed = now.starts_with("armed") || now.ends_with("armed");
-            (armed && now.contains(mode.word())).then(|| format!("{name} is already armed {}", mode.word()))
-        }
-        _ => None,
-    }
-}
-
 async fn run_action<W: Write, E: Write>(
     hub: &Hub,
     device: &Device,
@@ -656,20 +624,9 @@ async fn run_action<W: Write, E: Write>(
     err: &mut E,
 ) -> Done {
     let wait_secs = wait.wait;
-    if let Some(words) = already_so(device, &action) {
-        if hub.json {
-            return json_out(
-                out,
-                &json!({
-                    "ok": true,
-                    "device": { "id": device.id, "name": device.name, "room": device.room },
-                    "done": words,
-                    "unchanged": true,
-                }),
-            );
-        }
-        return print(out, &format!("{words}\n"));
-    }
+    // A change to a lock, garage door, cover, valve or the alarm is always sent, never
+    // skipped on the state the hub holds: that state is stale while an earlier change is still
+    // on its way, and the device has the last word (`docs/security.md`).
     let accepted = hub.accepted(device).await?;
     let done_words = control::done_words(&action);
     let plan = control::plan(device, &accepted, action)
@@ -2427,22 +2384,6 @@ mod tests {
         assert!(needs_confirmation(&protected("alarm", "Alarm", json!({}))));
         assert!(!needs_confirmation(&protected("cover", "Blinds", json!({}))));
         assert!(!needs_confirmation(&lamp("/home/lamp", None)));
-    }
-
-    #[test]
-    fn a_change_that_is_already_so_is_said_and_never_sent() {
-        let locked = protected("lock", "Front Door", json!({ "locked": true }));
-        assert_eq!(already_so(&locked, &Action::Lock).as_deref(), Some("Front Door is already locked"));
-        assert_eq!(already_so(&locked, &Action::Unlock), None);
-        let closed = protected("garage_door", "Garage", json!({ "state": "closed", "position": 0.0 }));
-        assert_eq!(already_so(&closed, &Action::Close).as_deref(), Some("Garage is already closed"));
-        assert_eq!(already_so(&closed, &Action::Open), None);
-        let away = protected("alarm", "Alarm", json!({ "state": "armed_away" }));
-        assert_eq!(already_so(&away, &Action::Arm(ArmMode::Away)).as_deref(), Some("Alarm is already armed away"));
-        assert_eq!(already_so(&away, &Action::Arm(ArmMode::Night)), None);
-        assert_eq!(already_so(&away, &Action::Disarm), None);
-        // Unknown state is never taken as already so.
-        assert_eq!(already_so(&protected("lock", "Back Door", json!({})), &Action::Lock), None);
     }
 
     #[test]

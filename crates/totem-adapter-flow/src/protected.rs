@@ -4,7 +4,7 @@
 //! The core holds such a request until a person allows or denies it (decision 0005). Here the
 //! routines engine makes that wait one a person can meet: it waits [`APPROVAL_WAIT_MS`], it
 //! says which routine or scene asks ([`announce`]), and it never asks for a change that would
-//! change nothing ([`already_holds`]).
+//! change nothing ([`already_done`]), judged only on the device's own word.
 
 use serde_json::{json, Value};
 use totem_adapter_sdk::totem_core::{
@@ -112,25 +112,19 @@ pub fn device_states(ctx: &AdapterContext, path: &Path) -> Vec<Value> {
     states
 }
 
+/// Whether the change `request` asks for may be skipped without asking anyone: the device's
+/// own report shows it already, and no change to the device is on its way or unconfirmed
+/// (decision 0013). While an earlier change is still on its way the state the hub holds is
+/// stale, so the change is asked for and the device has the last word.
+pub fn already_done(ctx: &AdapterContext, request: &Event) -> bool {
+    ctx.change_settled(&request.path) && already_holds(&request.payload, &device_states(ctx, &request.path))
+}
+
 /// Whether the change `payload` asks for already holds: one state the device reports has
 /// every field `payload` sets, with the same value (`{"locked": true}` for a locked door).
 /// An empty change, or one the device's reports do not cover, never holds.
 pub fn already_holds(payload: &Value, states: &[Value]) -> bool {
-    let Some(wanted) = payload.as_object().filter(|wanted| !wanted.is_empty()) else {
-        return false;
-    };
-    states.iter().any(|state| {
-        wanted
-            .iter()
-            .all(|(field, value)| state.get(field).is_some_and(|now| same_value(now, value)))
-    })
-}
-
-fn same_value(left: &Value, right: &Value) -> bool {
-    match (left.as_f64(), right.as_f64()) {
-        (Some(a), Some(b)) => (a - b).abs() < 1e-9,
-        _ => left == right,
-    }
+    states.iter().any(|state| totem_adapter_sdk::totem_core::settled::holds(payload, state))
 }
 
 #[cfg(test)]

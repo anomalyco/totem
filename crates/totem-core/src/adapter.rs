@@ -197,6 +197,16 @@ impl AdapterContext {
         self.bus.grants().critical_rule(principal) == Some(crate::grant::CriticalRule::AskFirst)
     }
 
+    /// Whether the state the hub holds for the Thing at `path` is the Thing's own word: no
+    /// change to it is in flight and its reports show every change sent to it (decision 0013).
+    /// `false` for a path that names no Thing. Read-only.
+    pub fn change_settled(&self, path: &Path) -> bool {
+        self.bus
+            .paths()
+            .resolve(path)
+            .is_some_and(|thing_id| self.bus.change_settled(thing_id))
+    }
+
     /// Whether `schema` is registered as `SafetyClass::Critical`. Read-only.
     pub fn is_protected_schema(&self, schema: &SchemaName) -> bool {
         self.bus

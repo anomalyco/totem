@@ -861,3 +861,151 @@ async fn a_missing_reading_is_reported_as_missing_not_as_false() {
     assert!(home.received_at("/home/den/lamp").is_empty());
     supervisor.shutdown_all();
 }
+
+/// A routine's lock of a door the hub holds as locked is skipped only while the lock's own
+/// report says so and no change to it is on its way: right after an unlock that the lock took
+/// but has not finished, the hub still holds "locked", and the routine must ask (decision 0013).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routines_lock_is_asked_while_an_unlock_is_still_on_its_way() {
+    let bus = EventBus::new("bus-lock-after-unlock");
+    bus.grants().set_policy_active(true);
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    allow_owner(&bus);
+    let lock = EmitAction::EmitRequest {
+        target_path: p("/home/entry/front"),
+        schema: schema("lock@1"),
+        deadline_ms: 30_000,
+        payload_override: Some(json!({ "locked": true })),
+        idempotency_key_template: None,
+    };
+    let on_button = FlowSpec {
+        id: "lock-on-button".to_string(),
+        name: None,
+        enabled: true,
+        trigger_route: TriggerRoute::new(
+            RouteFilter::new(GrantTarget::ExactPath(p("/home/entry/button")), SchemaPattern::Exact(schema("switch@1")))
+                .with_retained(false),
+        ),
+        filter_predicates: Vec::new(),
+        transform: TransformSpec::Identity,
+        conditions: Vec::new(),
+        emit_actions: vec![lock],
+    };
+    let engine = start_engine(&supervisor, vec![on_button]).await;
+    // A lock's state is kept by the hub, as its real integration registers it.
+    bus.schemas()
+        .register(
+            Schema::new(schema("lock@1"), json!({ "type": "object" }))
+                .with_retained(true)
+                .with_safety(SafetyClass::Critical),
+        )
+        .unwrap();
+    // As the hub does: the routines engine asks a person before it changes a protected device.
+    bus.grants().set_critical_rule(engine.manifest().principal.clone(), totem_core::CriticalRule::AskFirst);
+    let home = start_home(
+        &supervisor,
+        vec![("/home/entry/button", "switch@1", false), ("/home/entry/front", "lock@1", true)],
+    )
+    .await;
+    let lock_tid = bus.paths().resolve(&p("/home/entry/front")).unwrap();
+    for (who, actions) in [
+        (principal(HOME_PRINCIPAL), vec![BusAction::Emit, BusAction::Receive]),
+        (principal("/adapters/flow"), vec![BusAction::Receive]),
+    ] {
+        for action in actions {
+            bus.grants()
+                .add_grant(Grant::new(
+                    who.clone(),
+                    action,
+                    GrantTarget::Thing(lock_tid),
+                    SchemaPattern::Exact(schema("lock@1")),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ))
+                .unwrap();
+        }
+    }
+    let watcher = principal("/users/owner");
+    bus.grants()
+        .register_principal(watcher.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Receive, BusAction::Approve] {
+        bus.grants()
+            .add_grant(Grant::new(
+                watcher.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    let asks = bus.subscribe(Route::new(
+        watcher.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Exact(SchemaName::grant_ask())),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let allow = |ask: &GrantAskPayload| {
+        bus.submit_approval(
+            &watcher,
+            GrantApprovalPayload {
+                approval_id: ask.approval_id,
+                correlation_id: ask.correlation_id,
+                payload_hash: ask.payload_hash.clone(),
+                expires_at: ask.expires_at,
+                approved: true,
+                reason: None,
+            },
+        )
+        .unwrap();
+    };
+
+    // The lock says it is locked and nothing is on its way: locking it again asks no one.
+    home.report("/home/entry/front", "lock@1", json!({ "locked": true, "state": 1 }));
+    let before = engine.stats().requests_confirmed;
+    home.report("/home/entry/button", "switch@1", json!({ "on": true }));
+    wait_for("the routine to find the door locked", || engine.stats().requests_confirmed == before + 1).await;
+    assert_eq!(bus.pending_ask_count(), 0);
+    assert!(home.received_at("/home/entry/front").is_empty());
+
+    // The owner unlocks it: the lock takes the change and starts to move, but has not yet
+    // reported it, so the hub still holds "locked".
+    let unlock_bus = Arc::clone(&bus);
+    let unlock = tokio::spawn(async move {
+        let request = Event::request(
+            lock_tid,
+            p("/home/entry/front"),
+            schema("lock@1"),
+            json!({ "locked": false }),
+            30_000,
+            PrincipalId::root(),
+            Origin::Human,
+        );
+        unlock_bus.request(request).await.unwrap()
+    });
+    // The owner's unlock may wait for a person too, depending on its grants: allow it if so.
+    let mut unlock = unlock;
+    let answered = loop {
+        tokio::select! {
+            done = &mut unlock => break done.unwrap(),
+            Some(delivery) = asks.recv() => {
+                let ask: GrantAskPayload = serde_json::from_value(delivery.event.payload).unwrap();
+                allow(&ask);
+            }
+        }
+    };
+    assert!(matches!(answered.kind, EventKind::Response { .. }), "{answered:?}");
+    assert_eq!(home.received_at("/home/entry/front").len(), 1);
+
+    // The routine locks it now: the hub's "locked" is stale, so the change is asked for.
+    home.report("/home/entry/button", "switch@1", json!({ "on": false }));
+    let relock = next_ask(&asks).await;
+    assert_eq!(relock.path.as_str(), "/home/entry/front");
+    assert_eq!(relock.principal.as_str(), "/adapters/flow");
+    allow(&relock);
+    wait_for("the lock to reach the device", || home.received_at("/home/entry/front").len() == 2).await;
+    assert_eq!(home.received_at("/home/entry/front")[1].payload, json!({ "locked": true }));
+
+    supervisor.shutdown_all();
+}

@@ -21,6 +21,7 @@ pub mod kernel;
 pub mod path;
 pub mod route;
 pub mod schema;
+pub mod settled;
 
 pub use adapter::{
     Adapter, AdapterContext, AdapterHandle, AdapterHealth, AdapterManifest, AdapterStatus, Flow,
