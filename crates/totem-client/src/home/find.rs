@@ -463,6 +463,31 @@ pub(crate) mod tests {
         assert!(matches!(find_room(&rooms[..1], "cafe"), Found::One(r) if r.id == "caf"));
     }
 
+    /// The rule for names after a rename: the name a device is shown with finds it; a name it
+    /// was given before is forgotten at once; its own name still finds it, unless another
+    /// device is shown with that name.
+    #[test]
+    fn a_renamed_device_is_found_by_its_shown_name_and_its_own_name_never_an_old_given_one() {
+        let mut lamp = device("", "Lamp", DeviceKind::Switch);
+        lamp.name = "Reading light".to_owned();
+        let devices = vec![lamp.clone(), device("", "Counter", DeviceKind::Switch)];
+        assert_eq!(name(find_device(&devices, "Reading light")), "Reading light");
+        assert_eq!(name(find_device(&devices, "Lamp")), "Reading light", "its own name");
+
+        // Renamed again: the name it was given before finds nothing.
+        let mut again = lamp.clone();
+        again.name = "Desk".to_owned();
+        let devices = vec![again.clone(), device("", "Counter", DeviceKind::Switch)];
+        assert!(matches!(find_device(&devices, "Reading light"), Found::None(_)));
+        assert_eq!(name(find_device(&devices, "Lamp")), "Desk");
+
+        // Another device shown as Lamp takes the name; the own name no longer finds the first.
+        let mut counter = device("", "Counter", DeviceKind::Switch);
+        counter.name = "Lamp".to_owned();
+        let devices = vec![again, counter];
+        assert!(matches!(find_device(&devices, "Lamp"), Found::One(d) if d.own_name == "Counter"));
+    }
+
     #[test]
     fn an_empty_name_never_matches_anything() {
         let rooms = vec![Room { id: "kitchen".into(), name: "Kitchen".into(), device_count: 0 }];
