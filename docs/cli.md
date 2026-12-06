@@ -126,6 +126,11 @@ Renamed Office to Study.
 Removed the room Study. 1 device is now in no room.
 ```
 
+A device you renamed is still found by its own name, the one its integration gives it
+(`own_name` in `totem --json devices`), while no other device is called that. Its integration
+keeps that name for it, so another device of the same integration can't be given it; the
+message names the one that has it.
+
 `totem rooms remove` asks before it removes a room that has devices in it; `--yes` skips the
 question, and without a terminal to ask in it stops with exit code 2 and says how to confirm.
 See [Rooms and device names](rooms.md) for where rooms come from.

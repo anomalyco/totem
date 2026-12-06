@@ -1546,8 +1546,15 @@ fn check_group(
             });
             if let Some((earlier_at, earlier)) = clash.cloned() {
                 let same = totem_routines::same_name::same(&earlier, &typed);
-                let message = if same { DUPLICATE_NAME_MESSAGE } else { CLOSE_NAME_MESSAGE };
                 let blamed = if unchanged(index, &typed) && !unchanged(earlier_at, &earlier) { earlier_at } else { index };
+                // The name may be taken by a device that shows under a name a person gave it:
+                // say which one of the list has it, as the settings number it.
+                let (other_at, other) = if blamed == index { (earlier_at, earlier) } else { (index, typed) };
+                let message = format!(
+                    "{} Number {} in this list is called {other} here, also when it shows under a name you gave it.",
+                    if same { DUPLICATE_NAME_MESSAGE } else { CLOSE_NAME_MESSAGE },
+                    other_at + 1
+                );
                 return Err(FieldError::invalid("name", message).at(group.key, blamed));
             }
             seen.push((index, typed.clone()));
@@ -3484,7 +3491,10 @@ mod tests {
         let missing = check("helpers", json!({"switches": [{"name": "  "}]})).unwrap_err();
         assert_eq!(missing.field, "switches.0.name");
         let twice = check("helpers", json!({"switches": [{"name": "Porch"}, {"name": "porch"}]})).unwrap_err();
-        assert_eq!(twice.message, DUPLICATE_NAME_MESSAGE);
+        assert_eq!(
+            twice.message,
+            "Give each device its own name. Number 1 in this list is called Porch here, also when it shows under a name you gave it."
+        );
         // Renaming the first switch to the third's name blames the one that was renamed.
         let saved: BTreeMap<String, Value> =
             BTreeMap::from([("switches".to_owned(), json!([{"name": "Alpha"}, {"name": "Beta"}, {"name": "Gamma"}]))]);
@@ -3495,14 +3505,17 @@ mod tests {
             &BTreeSet::new(),
         )
         .unwrap_err();
-        assert_eq!((renamed.field.as_str(), renamed.message.as_str()), ("switches.0.name", DUPLICATE_NAME_MESSAGE));
+        assert_eq!(renamed.field.as_str(), "switches.0.name");
+        assert!(renamed.message.starts_with(DUPLICATE_NAME_MESSAGE), "{}", renamed.message);
+        assert!(renamed.message.contains("Number 3 in this list is called Gamma"), "{}", renamed.message);
         assert!(check("helpers", json!({"switches": []})).is_err());
         assert_eq!(helper_switch_name("guest-mode"), "Guest mode");
 
         // "Café" typed with one accented letter or with an accent after the `e` is one name;
         // "Cafe" without the accent is another, and gets a device of its own.
         let forms = check("helpers", json!({"switches": [{"name": "Caf\u{e9}"}, {"name": "Cafe\u{301}"}]})).unwrap_err();
-        assert_eq!((forms.field.as_str(), forms.message.as_str()), ("switches.1.name", DUPLICATE_NAME_MESSAGE));
+        assert_eq!(forms.field.as_str(), "switches.1.name");
+        assert!(forms.message.starts_with(DUPLICATE_NAME_MESSAGE), "{}", forms.message);
         let accent = check("helpers", json!({"switches": [{"name": "Caf\u{e9}"}, {"name": "Cafe"}]})).unwrap();
         let section = build_section("helpers", &accent, &BTreeMap::new(), true, &ctx(false)).unwrap();
         let file = render_managed_file("helpers", section, &BTreeMap::new());
@@ -3542,7 +3555,8 @@ mod tests {
 
         let dup = check("wled", json!({"devices": [{"name": "Desk", "host": "192.168.1.91"}, {"name": "desk!", "host": "192.168.1.92"}]}));
         let err = dup.unwrap_err();
-        assert_eq!((err.field.as_str(), err.message.as_str()), ("devices.1.name", CLOSE_NAME_MESSAGE));
+        assert_eq!(err.field.as_str(), "devices.1.name");
+        assert!(err.message.starts_with(CLOSE_NAME_MESSAGE), "{}", err.message);
         let outside = check("wled", json!({"devices": [{"name": "Desk", "host": "8.8.8.8"}]})).unwrap_err();
         assert_eq!((outside.code, outside.field.as_str()), ("host_not_local", "devices.0.host"));
         let unknown = check("wled", json!({"devices": [{"name": "Desk", "host": "192.168.1.91", "owned_prefix": "/x"}]})).unwrap_err();
