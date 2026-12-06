@@ -336,6 +336,14 @@ async fn devices_are_listed_and_controlled_by_the_names_the_app_uses() {
     let wrong = run(home.totem(), &["set", "front door", "brightness", "40"]).await;
     assert_eq!(wrong.status.code(), Some(1));
     assert!(text(&wrong.stderr).contains("It can: lock, unlock"), "{}", text(&wrong.stderr));
+
+    // A setting left out is said in words, with the command that works, never the parser's own
+    // "3 values required".
+    let no_setting = run(home.totem(), &["set", "ceiling lamp", "40"]).await;
+    assert_eq!(no_setting.status.code(), Some(2));
+    let said = text(&no_setting.stderr);
+    assert!(said.contains("totem set \"ceiling lamp\" brightness 40"), "{said}");
+    assert!(!said.contains("values required"), "{said}");
 }
 
 #[tokio::test]

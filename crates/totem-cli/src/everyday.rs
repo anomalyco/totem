@@ -862,6 +862,18 @@ pub async fn set<W: Write, E: Write>(
     err: &mut E,
 ) -> Done {
     let n = args.words.len();
+    // Two words are a device and a value with the setting left out: say so, with the command
+    // that works, before asking the hub anything.
+    if let [device, value] = args.words.as_slice() {
+        return Err(Problem::usage(
+            "missing_setting",
+            format!(
+                "Say which setting to change before the value, for example: totem set \"{device}\" brightness {value}, \
+                 or totem set \"{device}\" value {value} for a number that lives in the hub. totem set --help lists \
+                 every setting."
+            ),
+        ));
+    }
     let (device_words, tail) = args.words.split_at(n - 2);
     let action = set_action(&tail[0], &tail[1], &device_words.join(" "))?;
     let devices = hub.devices().await?;

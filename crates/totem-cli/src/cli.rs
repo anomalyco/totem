@@ -243,7 +243,7 @@ pub struct OptionalDeviceArgs {
 #[derive(Debug, Args)]
 pub struct SetArgs {
     /// The device, then the setting, then the value
-    #[arg(required = true, num_args = 3.., value_name = "DEVICE SETTING VALUE")]
+    #[arg(required = true, num_args = 2.., value_name = "DEVICE SETTING VALUE")]
     pub words: Vec<String>,
 
     #[command(flatten)]
