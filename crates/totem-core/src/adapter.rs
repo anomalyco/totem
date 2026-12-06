@@ -589,60 +589,59 @@ impl PrincipalSession {
     /// and within this capability token's `(target, schema)` scope (M8).
     pub fn list_paths(&self) -> Result<Vec<ThingRecord>, CoreError> {
         self.verify_active()?;
-        let now = Utc::now();
-        let grants = self.bus.grants();
-        let schemas = self.bus.schemas();
-        let all = self.bus.paths().list();
         let fallback_schema = SchemaName::parse("state@1").expect("static schema valid");
-        let (principal_kind, registered_class) = grants.principal_meta(&self.token.principal);
-        let subscriber_class = registered_class.unwrap_or(SubscriberClass::Standard);
-        let origin = principal_kind.origin();
-
         let mut visible = Vec::new();
-        for rec in all {
-            let candidate_schemas: Vec<&SchemaName> = if rec.schemas_emitted.is_empty() {
-                vec![&fallback_schema]
+        for rec in self.bus.paths().list() {
+            let allowed = if rec.schemas_emitted.is_empty() {
+                self.receives(&rec, &fallback_schema)
             } else {
-                rec.schemas_emitted.iter().collect()
+                rec.schemas_emitted.iter().any(|schema| self.receives(&rec, schema))
             };
-
-            let mut all_paths = Vec::with_capacity(1 + rec.aliases.len());
-            all_paths.push(&rec.primary_path);
-            all_paths.extend(rec.aliases.iter());
-
-            let allowed = all_paths.iter().any(|p| {
-                candidate_schemas.iter().any(|s| {
-                    if !self.token.allows_event(rec.thing_id, p, s) {
-                        return false;
-                    }
-                    // One registry lookup per schema instead of two, and no descriptor clone.
-                    let (schema_ephemeral, schema_safety) = match schemas.get_arc(s) {
-                        Some(desc) => (desc.ephemeral, desc.safety),
-                        None => (false, SafetyClass::Standard),
-                    };
-                    let check = GrantCheck {
-                        principal: &self.token.principal,
-                        subscriber_class,
-                        action: BusAction::Receive,
-                        thing_id: rec.thing_id,
-                        path: p,
-                        schema: s,
-                        schema_ephemeral,
-                        schema_safety,
-                        thing_mounted_at: rec.mount_timestamps.get(p.as_str()).copied(),
-                        provenance: Provenance::from_origin(origin),
-                        hop_count: 1,
-                        now,
-                    };
-                    matches!(grants.evaluate(&check), GrantDecision::Allow { .. })
-                })
-            });
-
             if allowed {
                 visible.push(rec);
             }
         }
         Ok(visible)
+    }
+
+    /// Whether this session may receive `schema` from the Thing `rec`, at any of its paths:
+    /// its token's scope and its principal's live `Receive` grants both allow it. `false` for a
+    /// session no longer active.
+    pub fn may_receive(&self, rec: &ThingRecord, schema: &SchemaName) -> bool {
+        self.verify_active().is_ok() && self.receives(rec, schema)
+    }
+
+    fn receives(&self, rec: &ThingRecord, schema: &SchemaName) -> bool {
+        let now = Utc::now();
+        let grants = self.bus.grants();
+        let (principal_kind, registered_class) = grants.principal_meta(&self.token.principal);
+        let subscriber_class = registered_class.unwrap_or(SubscriberClass::Standard);
+        let origin = principal_kind.origin();
+        // One registry lookup per schema instead of two, and no descriptor clone.
+        let (schema_ephemeral, schema_safety) = match self.bus.schemas().get_arc(schema) {
+            Some(desc) => (desc.ephemeral, desc.safety),
+            None => (false, SafetyClass::Standard),
+        };
+        std::iter::once(&rec.primary_path).chain(rec.aliases.iter()).any(|p| {
+            if !self.token.allows_event(rec.thing_id, p, schema) {
+                return false;
+            }
+            let check = GrantCheck {
+                principal: &self.token.principal,
+                subscriber_class,
+                action: BusAction::Receive,
+                thing_id: rec.thing_id,
+                path: p,
+                schema,
+                schema_ephemeral,
+                schema_safety,
+                thing_mounted_at: rec.mount_timestamps.get(p.as_str()).copied(),
+                provenance: Provenance::from_origin(origin),
+                hop_count: 1,
+                now,
+            };
+            matches!(grants.evaluate(&check), GrantDecision::Allow { .. })
+        })
     }
 
     /// Lists schemas matched by this principal's active non-Deny grants and token scope (M8).
