@@ -170,7 +170,7 @@ async fn start() -> Hub {
             }
             // Switching off is a change the integration could not keep on disk.
             let answer = if event.payload["on"] == json!(false) {
-                json!({"ok": false, "code": "not_kept", "message": NOT_KEPT})
+                json!({"ok": false, "code": "not_kept", "message": format!("handler error (not_kept): {NOT_KEPT}")})
             } else {
                 json!({"ok": false, "code": "invalid_payload", "message": "json serialization/deserialization error: invalid type: string \"yes\", expected a boolean"})
             };

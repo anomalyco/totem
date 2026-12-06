@@ -1666,9 +1666,13 @@ async fn handle_submit_request(
             .payload
             .get("message")
             .and_then(serde_json::Value::as_str)
-            .filter(|said| !said.trim().is_empty())
-            .unwrap_or("The hub could not keep that change, so nothing was changed. The hub's log says why.");
-        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "not_kept", said.to_owned()));
+            .map(integration_reason)
+            .filter(|said| !said.is_empty())
+            .map_or_else(
+                || "The hub could not keep that change, so nothing was changed. The hub's log says why.".to_owned(),
+                |said| format!("{said}."),
+            );
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "not_kept", said));
     }
     // A payload the device cannot read is the caller's mistake: say so in the envelope, in
     // plain words, never the integration's own parser message.
