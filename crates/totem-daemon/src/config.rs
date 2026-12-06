@@ -493,6 +493,25 @@ fn lookup_path<'a>(root: &'a toml::Value, path: &[&str]) -> Option<&'a toml::Val
 /// Fails closed if any secret-bearing field holds a literal value or unexpanded
 /// `secret://` string. Every secret in `SECRET_FIELDS` MUST be supplied via an
 /// `${ENV_VAR}` placeholder (never a hardcoded literal or unresolved handle).
+/// Refuses a document written by a newer hub: a top-level `version` above the one this hub
+/// reads. It is never loaded half-understood.
+fn refuse_newer_file(value: &toml::Value, raw: &str) -> Result<(), ConfigError> {
+    if value.get("version").is_none() {
+        return Ok(());
+    }
+    match totem_adapter_config::kept::newer_version(raw) {
+        Some((version, line)) => Err(ConfigError::File {
+            path: PathBuf::new(),
+            problem: format!(
+                "line {line}: {}",
+                totem_adapter_config::kept::newer_version_sentence(version)
+            ),
+            fix: "run the newer Totem that wrote it, or put back the file this hub wrote (`totemd init` writes a fresh one)".to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 fn reject_plaintext_secrets(root: &toml::Value) -> Result<(), ConfigError> {
     for path in SECRET_FIELDS {
         let Some(value) = lookup_path(root, path) else {
@@ -1015,6 +1034,7 @@ impl DaemonConfig {
     {
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut value: toml::Value = toml::from_str(raw)?;
+        refuse_newer_file(&value, raw)?;
         reject_plaintext_secrets(&value)?;
         expand_value(&mut value, &lookup)?;
         let named = NamedFiles::read(&value);

@@ -110,7 +110,7 @@
 //! `home.toml`, `rooms.toml` and `flows/*.toml` are written by Totem and may be edited by
 //! hand. A rewrite drops hand-written comments (the hand-written version is kept first), and
 //! an unknown key is a validation error (`deny_unknown_fields`), not a silently ignored typo.
-//! A file whose top-level `version` is above [`SUPPORTED_FILE_VERSION`] was written by a
+//! A file whose top-level `version` is above [`crate::kept::SUPPORTED_FILE_VERSION`] was written by a
 //! newer hub and is refused.
 //!
 //! # Known limits of the path-based defences
@@ -2273,27 +2273,15 @@ fn capitalise_first(text: &str) -> String {
     }
 }
 
-/// The highest `version` a configuration file may declare. Files written today carry none.
-pub const SUPPORTED_FILE_VERSION: i64 = 1;
-
-/// Refuses a file written by a newer hub: a top-level `version` above
-/// [`SUPPORTED_FILE_VERSION`]. Such a file is never loaded half-understood, and never
-/// written over in the older shape without keeping it first.
+/// Refuses a file written by a newer hub ([`crate::kept::newer_version`]). Such a file is
+/// never loaded half-understood, and never written over without keeping it first.
 fn refuse_future(label: &str, text: &str) -> Result<(), ConfigError> {
-    let Ok(table) = toml::from_str::<toml::Table>(text) else {
-        return Ok(());
-    };
-    match table.get("version").and_then(toml::Value::as_integer) {
-        Some(version) if version > SUPPORTED_FILE_VERSION => {
-            let line = text
-                .lines()
-                .position(|line| line.trim_start().starts_with("version"))
-                .map_or(1, |index| index + 1);
-            Err(ConfigError::Validation(format!(
-                "{label}: line {line}: it says version {version}, so it was written by a newer Totem than this hub, which reads version {SUPPORTED_FILE_VERSION}; update the hub, or put back the file this hub wrote"
-            )))
-        }
-        _ => Ok(()),
+    match crate::kept::newer_version(text) {
+        Some((version, line)) => Err(ConfigError::Validation(format!(
+            "{label}: line {line}: {}",
+            crate::kept::newer_version_sentence(version)
+        ))),
+        None => Ok(()),
     }
 }
 

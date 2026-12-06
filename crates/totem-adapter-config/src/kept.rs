@@ -123,6 +123,35 @@ pub fn kept_copies(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The highest `version` a file the hub reads may declare. Files written today carry none.
+pub const SUPPORTED_FILE_VERSION: i64 = 1;
+
+/// When `text` declares a top-level `version` above [`SUPPORTED_FILE_VERSION`] (a file
+/// written by a newer hub): that version and the line it is on.
+pub fn newer_version(text: &str) -> Option<(i64, usize)> {
+    let table = toml::from_str::<toml::Table>(text).ok()?;
+    let version = table.get("version")?.as_integer()?;
+    if version <= SUPPORTED_FILE_VERSION {
+        return None;
+    }
+    let line = text
+        .lines()
+        .position(|line| {
+            line.trim_start()
+                .strip_prefix("version")
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        })
+        .map_or(1, |index| index + 1);
+    Some((version, line))
+}
+
+/// Why a file from a newer hub is refused, in one sentence.
+pub fn newer_version_sentence(version: i64) -> String {
+    format!(
+        "it says version {version}, so it was written by a newer Totem than this hub, which reads version {SUPPORTED_FILE_VERSION}; update the hub, or put back the file this hub wrote"
+    )
+}
+
 /// One sentence saying that the hub kept `file`'s hand-edited version as `kept`.
 pub fn kept_sentence(file: &str, kept: &str) -> String {
     format!(
