@@ -324,6 +324,15 @@ where
     assert_eq!(yard.count(VALVE), before, "{what}: the valve moved before anyone allowed it");
     allow(client, addr, &approval).await;
     let outcome = held.await.expect("the change finishes");
+    // A scene answers at once that the valve waits for approval; the valve hears it once it
+    // is allowed, which may be just after the scene answered.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while yard.count(VALVE) == before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}: the valve never heard the allowed change"));
     assert_eq!(yard.count(VALVE), before + 1, "{what}: the valve heard it once it was allowed");
     assert_eq!(yard.last(VALVE).emitter, family_id, "{what}: the valve heard it from the member");
     outcome
@@ -501,7 +510,10 @@ async fn every_role_changes_through_the_hub_exactly_what_it_may_change_directly(
                 })
                 .await;
                 assert_eq!(outcome, "response", "{body}");
-                assert_eq!(answer_of(&body)["confirmed"], json!(2), "family activates the scene: {body}");
+                let answer = answer_of(&body);
+                assert_eq!(answer["confirmed"], json!(1), "family activates the scene: {body}");
+                assert_eq!(answer["waiting_approval"], json!(1), "the valve waits for approval: {body}");
+                assert_eq!(answer["waiting_approval_paths"], json!([VALVE]), "{body}");
             }
             Some(PrincipalRole::Agent) => {
                 let (outcome, body) = request(&client, addr, token, "/adapters/flow", "scene.activate.request@1", activate).await;

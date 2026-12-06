@@ -2995,7 +2995,7 @@ fn dispatch_outputs(
                 // A change to a protected device that waits for a person: never asked when it
                 // would change nothing, and given time for a person to answer, with the
                 // routine's name so they know why it is asked.
-                let asks = protected::would_ask(ctx, &out.schema, &requester);
+                let asks = protected::would_ask(ctx, &out, &requester);
                 if asks {
                     if protected::already_holds(&out.payload, &protected::device_states(ctx, &out.path)) {
                         stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
@@ -3073,9 +3073,6 @@ fn dispatch_outputs(
                                                     == totem_adapter_sdk::totem_core::kernel::ALREADY_WAITING_FOR_APPROVAL =>
                                         {
                                             format!("the change to {name} was already waiting for approval")
-                                        }
-                                        RejectionReason::Denied { .. } if asks => {
-                                            format!("the change to {name} was not allowed")
                                         }
                                         _ => refusal_words(&name, &reason),
                                     };
@@ -4351,7 +4348,7 @@ async fn dispatch_scene_activation(
     // could still happen once allowed.
     let mut events_now = Vec::with_capacity(events.len());
     for mut event in events {
-        if !protected::would_ask(ctx, &event.schema, requester) {
+        if !protected::would_ask(ctx, &event, requester) {
             events_now.push(event);
             continue;
         }

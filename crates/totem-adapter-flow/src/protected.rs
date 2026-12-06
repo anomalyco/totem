@@ -52,11 +52,13 @@ pub enum AskedBy {
     Scene(String),
 }
 
-/// Whether `requester`'s change with `schema` waits for a person: it is a protected kind and
-/// `requester` is not the owner or an admin (the routines engine itself, or a family member it
-/// acts for).
-pub fn would_ask(ctx: &AdapterContext, schema: &SchemaName, requester: &PrincipalId) -> bool {
-    ctx.is_protected_schema(schema) && !ctx.acts_as_owner(requester)
+/// Whether `request`, sent as `requester`, waits for a person: it changes a protected kind,
+/// `requester` must ask first (the routines engine itself, or a family member it acts for),
+/// and it does not follow from an assistant (that is refused, never asked).
+pub fn would_ask(ctx: &AdapterContext, request: &Event, requester: &PrincipalId) -> bool {
+    ctx.is_protected_schema(&request.schema)
+        && ctx.asks_first(requester)
+        && !request.provenance.llm_derived
 }
 
 /// Lets `request` wait [`APPROVAL_WAIT_MS`] for a person.

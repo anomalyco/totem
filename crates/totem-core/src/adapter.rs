@@ -191,6 +191,12 @@ impl AdapterContext {
         self.bus.grants().acts_as_owner(principal)
     }
 
+    /// Whether the host set `principal` to ask a person first on Critical Things
+    /// (`CriticalRule::AskFirst`). Read-only; only the host can change the answer.
+    pub fn asks_first(&self, principal: &PrincipalId) -> bool {
+        self.bus.grants().critical_rule(principal) == Some(crate::grant::CriticalRule::AskFirst)
+    }
+
     /// Whether `schema` is registered as `SafetyClass::Critical`. Read-only.
     pub fn is_protected_schema(&self, schema: &SchemaName) -> bool {
         self.bus
