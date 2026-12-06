@@ -3518,6 +3518,16 @@
               }
             },
             "description": "Hub health: `degraded` when an integration has failed or is retrying. Needs no access token."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "No token is needed, but a token that is sent is checked: a wrong, expired or revoked one is refused"
           }
         },
         "tags": [
@@ -3538,6 +3548,16 @@
               }
             },
             "description": "Identifies the hub. Needs no access token."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "No token is needed, but a token that is sent is checked: a wrong, expired or revoked one is refused"
           }
         },
         "tags": [
@@ -4728,7 +4748,17 @@
                 "schema": {}
               }
             },
-            "description": "OpenAPI 3.1 specification JSON"
+            "description": "OpenAPI 3.1 specification JSON. Needs no access token."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "No token is needed, but a token that is sent is checked: a wrong, expired or revoked one is refused"
           }
         },
         "tags": [

@@ -457,7 +457,8 @@ mod openapi_paths {
         path = "/v1/hub",
         tag = "system",
         responses(
-            (status = 200, description = "Identifies the hub. Needs no access token.", body = HubInfoResponse)
+            (status = 200, description = "Identifies the hub. Needs no access token.", body = HubInfoResponse),
+            (status = 401, description = "No token is needed, but a token that is sent is checked: a wrong, expired or revoked one is refused", body = ApiErrorEnvelope)
         )
     )]
     pub fn get_hub() {}
@@ -467,7 +468,8 @@ mod openapi_paths {
         path = "/v1/health",
         tag = "system",
         responses(
-            (status = 200, description = "Hub health: `degraded` when an integration has failed or is retrying. Needs no access token.", body = HealthResponse)
+            (status = 200, description = "Hub health: `degraded` when an integration has failed or is retrying. Needs no access token.", body = HealthResponse),
+            (status = 401, description = "No token is needed, but a token that is sent is checked: a wrong, expired or revoked one is refused", body = ApiErrorEnvelope)
         )
     )]
     pub fn get_health() {}
@@ -525,7 +527,8 @@ mod openapi_paths {
         path = "/v1/openapi.json",
         tag = "system",
         responses(
-            (status = 200, description = "OpenAPI 3.1 specification JSON", body = serde_json::Value)
+            (status = 200, description = "OpenAPI 3.1 specification JSON. Needs no access token.", body = serde_json::Value),
+            (status = 401, description = "No token is needed, but a token that is sent is checked: a wrong, expired or revoked one is refused", body = ApiErrorEnvelope)
         )
     )]
     pub fn get_openapi() {}
