@@ -249,10 +249,12 @@ const INTERNAL_WORDS: &[&str] = &[
 /// Returns `raw` as a sentence a person can read, or `None` if it looks like a dump.
 ///
 /// Rejects anything with braces, quotes, URLs, internal vocabulary or snake_case codes, and
-/// anything too long for a banner; ends the sentence with a full stop.
+/// anything longer than a few of the hub's sentences; ends the sentence with a full stop.
 pub fn plain_server_message(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 160 {
+    // The hub's sentences say who, what and what to do, so they run long; only a dump is
+    // longer than this.
+    if trimmed.is_empty() || trimmed.chars().count() > 400 {
         return None;
     }
     if trimmed.contains(['{', '}', '[', ']', '"', '`', '\\'])
@@ -326,6 +328,19 @@ mod tests {
         assert_eq!(
             classify_status(403, r#"{"error":{"code":"forbidden","message":"grant_denied"}}"#),
             HubError::Forbidden { message: None }
+        );
+        // The hub's longer refusals are its words too, never the app's own.
+        let long = "The hub refuses changes sent by another website. Use the hub's own app, or add the name you open it by to allowed_hosts under [daemon] in totem.toml.";
+        let said = "Only the hub's owner or an admin can add or change integrations. Sign in as one, or ask the hub owner. Nothing was changed, and the integration keeps running as it was.";
+        assert!(said.chars().count() > 160);
+        assert_eq!(
+            classify_status(403, &json!({ "error": { "code": "root_only", "message": said } }).to_string()),
+            HubError::Forbidden { message: Some(said.to_owned()) }
+        );
+        assert_eq!(
+            classify_status(403, &json!({ "error": { "code": "cross_site", "message": long } }).to_string()),
+            HubError::Forbidden { message: None },
+            "a setting's own name is no sentence for a person"
         );
         assert_eq!(classify_status(401, ""), HubError::Unauthorized);
         assert_eq!(classify_status(404, "<html>"), HubError::NotFound);
