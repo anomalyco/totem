@@ -68,18 +68,22 @@ pub fn label(device: &Device) -> String {
 }
 
 /// How each of `devices` is written so a person can name it: its [`label`], or its technical
-/// path when another of them has the same label (two lamps both called `Kitchen/Lamp`).
+/// path when that label would name another of them too (two lamps both called `Kitchen/Lamp`,
+/// or a device called `Room/Name` beside the device `Name` in the room `Room`).
 pub fn telling_labels(devices: &[&Device]) -> Vec<String> {
     let labels: Vec<String> = devices.iter().map(|device| label(device)).collect();
     labels
         .iter()
         .zip(devices)
         .map(|(shown, device)| {
-            if labels.iter().filter(|other| *other == shown).count() > 1 {
-                device.path.to_string()
-            } else {
-                shown.clone()
-            }
+            let wanted = normalize(shown);
+            let shared = devices.iter().zip(&labels).any(|(other, other_label)| {
+                other.path != device.path
+                    && (normalize(other_label) == wanted
+                        || normalize(&other.name) == wanted
+                        || normalize(&room_and_name(other)) == wanted)
+            });
+            if shared { device.path.to_string() } else { shown.clone() }
         })
         .collect()
 }
@@ -349,7 +353,8 @@ pub(crate) mod tests {
         let Found::Many(both) = find_device(&devices, "lamp") else {
             panic!("two lamps");
         };
-        assert_eq!(telling_labels(&both), ["Lamp", "Kitchen/Lamp"]);
+        // "Lamp" would name both again, so the one in no room is offered by its path.
+        assert_eq!(telling_labels(&both), ["/helpers/lamp", "Kitchen/Lamp"]);
     }
 
     #[test]
@@ -396,6 +401,24 @@ pub(crate) mod tests {
         assert!(matches!(find_device(&devices, "/helpers/lamp-b"), Found::One(d) if d.path.as_str() == "/helpers/lamp-b"));
         let all: Vec<&Device> = devices.iter().collect();
         assert_eq!(telling_labels(&all)[2], "Fan");
+    }
+
+    /// A device called "Room/Name" beside the device "Name" in the room "Room": each is offered
+    /// the way that names only it, never the words that were just typed.
+    #[test]
+    fn a_name_with_a_slash_is_offered_the_way_that_tells_it_apart() {
+        let plain = device("Room", "Name", DeviceKind::Switch);
+        let mut slashed = device("Room", "Other", DeviceKind::Switch);
+        slashed.name = "Room/Name".to_owned();
+        let devices = vec![plain, slashed];
+        let Found::Many(both) = find_device(&devices, "Room/Name") else {
+            panic!("both are called that");
+        };
+        let labels = telling_labels(&both);
+        assert_eq!(labels, [devices[0].path.to_string(), "Room/Room/Name".to_owned()]);
+        for shown in &labels {
+            assert!(matches!(find_device(&devices, shown), Found::One(_)), "{shown}");
+        }
     }
 
     const COMPOSED: &str = "Caf\u{e9}";

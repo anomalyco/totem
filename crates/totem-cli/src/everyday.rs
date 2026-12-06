@@ -2056,7 +2056,8 @@ mod tests {
         let problem = pick_device(&devices, &["lamp".to_string()], "on").expect_err("ambiguous");
         let said = format!("{problem:?}");
         assert!(said.contains("ambiguous_device"), "{said}");
-        assert!(said.contains("could be Lamp, Kitchen/Lamp"), "{said}");
+        // "Lamp" would name both again, so the lamp in no room is offered by its path.
+        assert!(said.contains("could be /helpers/lamp, Kitchen/Lamp"), "{said}");
         let found = pick_device(&devices, &["Kitchen/Lamp".to_string()], "on").expect("one");
         assert_eq!(found.path.as_str(), "/home/kitchen/lamp");
     }
