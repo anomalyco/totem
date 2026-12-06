@@ -98,24 +98,23 @@ struct PendingRequestGuard<'a> {
 }
 
 /// Keeps the change ledger (decision 0013) told of one change to a Thing: it starts when the
-/// request is accepted for the Thing, and finishes however the request ends, with its payload
-/// when it reached the Thing's handler.
+/// request is accepted for the Thing, and finishes however the request ends. Its payload is
+/// entered as delivered when it is handed to the Thing's handler.
 struct ChangeGuard<'a> {
     bus: &'a EventBus,
     thing_id: ThingId,
-    delivered: Option<serde_json::Value>,
 }
 
 impl<'a> ChangeGuard<'a> {
     fn start(bus: &'a EventBus, thing_id: ThingId) -> Self {
         bus.changes.write().started(thing_id);
-        Self { bus, thing_id, delivered: None }
+        Self { bus, thing_id }
     }
 }
 
 impl Drop for ChangeGuard<'_> {
     fn drop(&mut self) {
-        self.bus.changes.write().finished(self.thing_id, self.delivered.take());
+        self.bus.changes.write().finished(self.thing_id, None);
     }
 }
 
@@ -825,7 +824,7 @@ impl EventBus {
             return Err(kernel::duplicate_correlation_error(correlation_id));
         }
         // From here until it ends, this is a change in flight to the Thing (decision 0013).
-        let mut change = ChangeGuard::start(self, event.thing_id);
+        let _change = ChangeGuard::start(self, event.thing_id);
 
         let charged_to = event.emitter.clone();
         if let Some(caller) = caller {
@@ -1107,6 +1106,10 @@ impl EventBus {
             },
         );
 
+        // The Thing has the change from the moment its handler can see it: until it reports it,
+        // the state the hub holds may be stale. Entered before the handler can answer, so a
+        // report it makes while answering confirms the change (decision 0013).
+        self.changes.write().delivered(event.thing_id, event.payload.clone());
         let mut delivered_to_handler = 0usize;
         for (entry, decision) in candidate_routes.iter().zip(candidate_decisions.iter()) {
             let outcome = entry.queue.push(Arc::clone(&dispatched));
@@ -1118,14 +1121,13 @@ impl EventBus {
         }
 
         if delivered_to_handler == 0 {
+            self.changes.write().not_delivered(event.thing_id, &event.payload);
             return Ok(self.emit_synthetic_rejection(
                 &event,
                 correlation_id,
                 RejectionReason::NoRoute,
             ));
         }
-        // The Thing has the change: until it reports it, the state the hub holds may be stale.
-        change.delivered = Some(event.payload.clone());
 
         let remaining = total_deadline.saturating_sub(start.elapsed());
         match tokio::time::timeout(remaining, resp_rx).await {

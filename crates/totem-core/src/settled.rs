@@ -59,12 +59,52 @@ impl ChangeLedger {
         }
     }
 
+    /// The change `change` reached `thing`'s handler: from now on a report of `thing` that shows
+    /// it confirms it, also one made while the handler is still answering (an adapter that
+    /// reads the Thing again before it answers).
+    pub fn delivered(&mut self, thing: ThingId, change: Value) {
+        let mark = self.marks.entry(thing).or_default();
+        if mark.unconfirmed.len() >= MAX_UNCONFIRMED_PER_THING {
+            mark.unconfirmed.remove(0);
+        }
+        mark.unconfirmed.push(change);
+    }
+
+    /// The change `change` entered with [`Self::delivered`] never reached a handler after all.
+    pub fn not_delivered(&mut self, thing: ThingId, change: &Value) {
+        let Some(mark) = self.marks.get_mut(&thing) else {
+            return;
+        };
+        if let Some(at) = mark.unconfirmed.iter().rposition(|kept| kept == change) {
+            mark.unconfirmed.remove(at);
+        }
+        if mark.in_flight == 0 && mark.unconfirmed.is_empty() {
+            self.marks.remove(&thing);
+        }
+    }
+
     /// `thing` reported `state`: every delivered change it shows is confirmed.
     pub fn reported(&mut self, thing: ThingId, state: &Value) {
         let Some(mark) = self.marks.get_mut(&thing) else {
             return;
         };
-        mark.unconfirmed.retain(|change| !holds(change, state));
+        // The latest change the report shows also settles every earlier one that set only
+        // fields it set again: the Thing was told those last, and shows them.
+        let latest_shown = mark.unconfirmed.iter().rposition(|change| holds(change, state));
+        let set_again: Vec<String> = latest_shown
+            .and_then(|at| mark.unconfirmed[at].as_object())
+            .map(|fields| fields.keys().cloned().collect())
+            .unwrap_or_default();
+        let mut at = 0usize;
+        mark.unconfirmed.retain(|change| {
+            let earlier = latest_shown.is_some_and(|latest| at < latest);
+            at += 1;
+            let set_over = earlier
+                && change
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().all(|field| set_again.contains(field)));
+            !holds(change, state) && !set_over
+        });
         if mark.in_flight == 0 && mark.unconfirmed.is_empty() {
             self.marks.remove(&thing);
         }
@@ -151,6 +191,42 @@ mod tests {
         ledger.finished(gate, Some(json!({ "locked": true })));
         ledger.reported(gate, &json!({ "locked": true }));
         assert!(ledger.settled(gate));
+    }
+
+    #[test]
+    fn a_later_change_the_thing_shows_settles_an_earlier_one_it_set_over() {
+        // Told one thing and then the other at once: the Thing never reported the first, but
+        // it reports the one it was told last.
+        let hatch = thing();
+        let mut ledger = ChangeLedger::default();
+        for locked in [false, true] {
+            ledger.started(hatch);
+            ledger.delivered(hatch, json!({ "locked": locked }));
+            ledger.finished(hatch, None);
+        }
+        ledger.reported(hatch, &json!({ "locked": true, "state": 1 }));
+        assert!(ledger.settled(hatch), "the last change it was told is the one it shows");
+
+        // An earlier change to another field is not set over by it.
+        let fader = thing();
+        ledger.started(fader);
+        ledger.delivered(fader, json!({ "on": true, "level": 0.4 }));
+        ledger.finished(fader, None);
+        ledger.started(fader);
+        ledger.delivered(fader, json!({ "on": false }));
+        ledger.finished(fader, None);
+        ledger.reported(fader, &json!({ "on": false, "level": 0.2 }));
+        assert!(!ledger.settled(fader), "its level was never shown");
+
+        // A report of what it was told first, after it was told otherwise, settles nothing.
+        let gate = thing();
+        for locked in [false, true] {
+            ledger.started(gate);
+            ledger.delivered(gate, json!({ "locked": locked }));
+            ledger.finished(gate, None);
+        }
+        ledger.reported(gate, &json!({ "locked": false }));
+        assert!(!ledger.settled(gate), "what it was told last is not shown yet");
     }
 
     #[test]

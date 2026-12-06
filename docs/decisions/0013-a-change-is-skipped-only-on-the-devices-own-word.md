@@ -32,6 +32,10 @@ the device has answered the change.
   Thing has shown since. A report shows a change when every field the change sets is in it with
   the same value. A Thing with neither is *settled* (`EventBus::change_settled`,
   `AdapterContext::change_settled`).
+- A change counts as delivered from the moment it is handed to the Thing's integration, so a
+  report it makes while still answering (HomeKit accessories are read again before the answer)
+  shows it. When a report shows a change, it also settles every earlier change that set only
+  fields that change set again: the device was told those last, and shows them.
 - A change a routine or scene would ask a person for is not asked only when the Thing is settled
   and its state already shows the change. Otherwise it is asked.
 - A change whose fields the device's reports never carry (`{"action": "close"}`) is never shown,

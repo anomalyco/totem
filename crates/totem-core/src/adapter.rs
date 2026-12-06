@@ -526,7 +526,7 @@ impl PrincipalSession {
     }
 
     /// The record of the Thing `thing_id`, if registered: what it reports and takes, so the
-    /// caller can tell what kind of device it is. Read-only.
+    /// caller can tell what kind of Thing it is. Read-only.
     pub fn thing_record(&self, thing_id: ThingId) -> Option<ThingRecord> {
         self.bus.paths().get(thing_id)
     }
