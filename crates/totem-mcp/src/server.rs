@@ -1259,7 +1259,8 @@ impl McpServer {
                 })),
                 EventKind::Response { .. } if plan.is_toggle() => {
                     match (
-                        control::toggle_refusal(&device.name, &reply.outcome.payload),
+                        toggle_refused_for_now(&plan.doing, &reply.outcome.payload)
+                            .or_else(|| control::toggle_refusal(&device.name, &reply.outcome.payload)),
                         control::toggled(&device.name, &reply.outcome.payload),
                     ) {
                         (Some((status, message)), _) => tool_error(&json!({
@@ -1715,6 +1716,27 @@ impl McpServer {
                 )
             }
         }
+    }
+}
+
+/// A toggle the hub refused for now, with when to try again, worded like every other change
+/// refused for now: `doing` is the change in words ("Toggling Porch light").
+fn toggle_refused_for_now(doing: &str, answer: &Value) -> Option<(&'static str, String)> {
+    if answer.get("ok").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let secs = answer.get("retry_after_secs").and_then(Value::as_u64)?.max(1);
+    let unit = if secs == 1 { "second" } else { "seconds" };
+    match answer.get("code").and_then(Value::as_str) {
+        Some("too_many_changes") => Some((
+            "rate_limited",
+            format!("{doing} was refused because too many changes were asked for at once. Try again in {secs} {unit}."),
+        )),
+        Some("busy") => Some((
+            "busy",
+            format!("{doing} was refused because too many toggles are waiting. Try again in {secs} {unit}."),
+        )),
+        _ => None,
     }
 }
 

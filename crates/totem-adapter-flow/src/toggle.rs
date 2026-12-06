@@ -56,6 +56,8 @@ const ANSWER_MARGIN_MS: u64 = 250;
 const MIN_DEVICE_DEADLINE_MS: u64 = 100;
 /// Longest time a device is given to answer.
 const MAX_DEVICE_DEADLINE_MS: u64 = 30_000;
+/// [`MAX_DEVICE_DEADLINE_MS`] in seconds: the longest a toggle in flight holds its place.
+pub const MAX_DEVICE_DEADLINE_SECS: u64 = MAX_DEVICE_DEADLINE_MS / 1000;
 /// Families whose `on` field turns a device on and off, in the order they are preferred.
 const POWER_FAMILIES: [&str; 5] = ["switch", "outlet", "fan", "light", "power"];
 
@@ -113,6 +115,10 @@ pub struct DeviceToggleResponse {
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// For a toggle refused for now (too many changes, or too many toggles waiting): how many
+    /// seconds until one can be tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 }
 
 impl DeviceToggleResponse {
@@ -127,6 +133,15 @@ impl DeviceToggleResponse {
             on: None,
             code: Some(code.to_owned()),
             message: Some(message.into()),
+            retry_after_secs: None,
+        }
+    }
+
+    /// A refusal for now, that says when to try again.
+    pub fn refused_for(path: &Path, code: &str, message: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            retry_after_secs: Some(retry_after_secs.max(1)),
+            ..Self::refused(path, code, message)
         }
     }
 }
@@ -267,10 +282,14 @@ pub(crate) async fn toggle(
     };
     let slot = locks.slot(thing);
     let Ok(mut applied) = tokio::time::timeout(budget, slot.lock()).await else {
-        return DeviceToggleResponse::refused(
+        // The toggles ahead of this one each finish within their own wait.
+        let wait = budget.as_millis().max(1);
+        let secs = u64::try_from(wait).unwrap_or(MAX_DEVICE_DEADLINE_MS).div_ceil(1000);
+        return DeviceToggleResponse::refused_for(
             path,
             "busy",
-            "Too many toggles of that device are waiting. Try again in a moment.",
+            format!("Too many toggles of that device are waiting. Try again in {secs} seconds."),
+            secs,
         );
     };
     let left = budget.saturating_sub(started.elapsed());
@@ -323,6 +342,15 @@ pub(crate) async fn toggle(
                 *applied = None;
             }
             let (code, message) = rejection(reason);
+            if let RejectionReason::RateLimited { retry_after_ms } = reason {
+                let secs = retry_after_ms.div_ceil(1000).max(1);
+                return DeviceToggleResponse::refused_for(
+                    path,
+                    code,
+                    format!("{message} Try again in {secs} seconds."),
+                    secs,
+                );
+            }
             return DeviceToggleResponse::refused(path, code, message);
         }
         EventKind::Fact | EventKind::Request { .. } => {
@@ -353,7 +381,7 @@ fn rejection(reason: &RejectionReason) -> (&'static str, &'static str) {
         RejectionReason::Denied { .. } => ("not_allowed", "That change was not allowed, or no one approved it."),
         RejectionReason::Timeout => ("timeout", "The device did not answer in time."),
         RejectionReason::NoRoute => ("not_connected", "Nothing is handling that device right now."),
-        RejectionReason::RateLimited { .. } => ("too_many_changes", "Too many changes to that device at once."),
+        RejectionReason::RateLimited { .. } => ("too_many_changes", "Too many changes were asked for at once."),
         RejectionReason::LoopDetected { .. } => ("loop_stopped", "The hub stopped a change that would repeat itself."),
     }
 }

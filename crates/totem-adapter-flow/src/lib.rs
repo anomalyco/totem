@@ -1619,10 +1619,15 @@ impl FlowEngineAdapter {
             return answer(refused("not_allowed", message));
         }
         let Ok(permit) = Arc::clone(&self.toggle_permits).try_acquire_owned() else {
-            return answer(refused(
-                "busy",
-                "The hub is handling too many toggles. Try again in a moment.".to_string(),
-            ));
+            // A toggle in flight holds its place no longer than the longest a device is given.
+            let secs = toggle::MAX_DEVICE_DEADLINE_SECS;
+            return answer(DeviceToggleResponse {
+                retry_after_secs: Some(secs),
+                ..refused(
+                    "busy",
+                    format!("The hub is handling too many toggles. Try again in {secs} seconds."),
+                )
+            });
         };
         let ctx = ctx.clone();
         let locks = Arc::clone(&self.toggle_locks);
