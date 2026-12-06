@@ -92,7 +92,7 @@ The most used first, by public counts of installed home hubs (Sunrise and sunset
 | TP-Link Kasa and Tapo | TP-Link plugs, power strips, switches and bulbs | Form | Each device's address; for Tapo, the TP-Link account |
 | Z-Wave | Z-Wave devices through a Z-Wave JS server | Form | Z-Wave JS server and its address |
 
-All 52 integrations, with what each needs and a working configuration example, are in [docs/integrations.md](docs/integrations.md).
+All 53 integrations, with what each needs and a working configuration example, are in [docs/integrations.md](docs/integrations.md).
 
 ## Status
 

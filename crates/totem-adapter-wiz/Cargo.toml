@@ -1,0 +1,22 @@
+[package]
+name = "totem-adapter-wiz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Totem integration for WiZ lights and plugs over their local network protocol."
+
+[dependencies]
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
+tracing.workspace = true
+
+[dev-dependencies]
+totem-core = { path = "../totem-core" }
+tokio.workspace = true
+
+[lints]
+workspace = true

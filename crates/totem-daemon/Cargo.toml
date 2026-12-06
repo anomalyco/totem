@@ -103,6 +103,7 @@ totem-adapter-nest = { path = "../totem-adapter-nest" }
 totem-adapter-sonoff = { path = "../totem-adapter-sonoff" }
 totem-adapter-meross = { path = "../totem-adapter-meross" }
 totem-adapter-govee = { path = "../totem-adapter-govee" }
+totem-adapter-wiz = { path = "../totem-adapter-wiz" }
 totem-adapter-bambu = { path = "../totem-adapter-bambu" }
 totem-adapter-hvac = { path = "../totem-adapter-hvac" }
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }

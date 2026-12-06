@@ -300,7 +300,7 @@ pub const DEVICE_LIST_INTEGRATIONS: &[&str] = &[
 pub fn first_answer_within(id: &str) -> Option<Duration> {
     let seconds = match id {
         // A round of UDP polls: a light that is there answers the first one.
-        "lifx" | "govee" | "ble" => 15,
+        "lifx" | "govee" | "wiz" | "ble" => 15,
         // Local devices asked over HTTP or a short TCP connection.
         "shelly" | "tplink" | "wled" | "tuya" | "sonoff" | "meross" | "camera" | "tv" | "appletv"
         | "cast" | "sonos" | "media" | "esphome" | "ups" | "vacuum" | "irrigation" | "ev" | "solar"
@@ -497,6 +497,7 @@ pub const INTEGRATION_IDS: &[&str] = &[
     "sonoff",
     "meross",
     "govee",
+    "wiz",
     "bambu",
     "hvac",
     "federation",
@@ -567,6 +568,7 @@ pub fn display_name(id: &str) -> &str {
         "sonoff" => "Sonoff",
         "meross" => "Meross",
         "govee" => "Govee",
+        "wiz" => "WiZ",
         "bambu" => "Bambu Lab printers",
         "hvac" => "Heating and cooling",
         "federation" => "Linked hubs",

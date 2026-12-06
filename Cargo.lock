@@ -4599,6 +4599,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-adapter-wiz"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totem-adapter-sdk",
+ "totem-core",
+ "tracing",
+]
+
+[[package]]
 name = "totem-adapter-wled"
 version = "0.1.0"
 dependencies = [
@@ -4810,6 +4823,7 @@ dependencies = [
  "totem-adapter-vault",
  "totem-adapter-voice",
  "totem-adapter-weather",
+ "totem-adapter-wiz",
  "totem-adapter-wled",
  "totem-adapter-zigbee",
  "totem-adapter-zwave",

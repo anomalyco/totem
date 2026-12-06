@@ -1232,12 +1232,13 @@ mod tests {
             assert_eq!(matched[0].rule_name, rule_name);
         }
 
-        // Nest, Meross and Govee declare no passive mDNS/SSDP fingerprint: the first is
-        // cloud-only, and the other two are found by their own protocol probe.
+        // Nest, Meross, Govee and WiZ declare no passive mDNS/SSDP fingerprint: the first is
+        // cloud-only, and the others are found by their own protocol probe.
         for adapter_id in [
             "totem-adapter-nest",
             "totem-adapter-meross",
             "totem-adapter-govee",
+            "totem-adapter-wiz",
         ] {
             assert!(
                 !catalog

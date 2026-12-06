@@ -2971,6 +2971,16 @@ allowed_cidrs = ["192.168.0.0/16"]
 "#,
     ),
     (
+        "wiz",
+        r#"[wiz]
+enabled = true
+name = "e2e-wiz"
+owned_prefix = "/wiz/e2e"
+allowed_cidrs = ["192.168.0.0/16"]
+lights = [{ id = "porch", target = "192.168.0.99:38899" }]
+"#,
+    ),
+    (
         "hvac",
         r#"[hvac]
 enabled = true

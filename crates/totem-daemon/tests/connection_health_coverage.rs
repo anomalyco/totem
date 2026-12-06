@@ -87,6 +87,7 @@ const TABLE: &[(&str, Reports)] = &[
     ("vault", Reports::NoConnection("a hub part that keeps secrets")),
     ("voice", Reports::NoConnection("speech services are reached per request, and a failure answers it")),
     ("weather", Reports::PollInterpreter),
+    ("wiz", Reports::RuntimeHelper),
     ("wled", Reports::RuntimeHelper),
     ("zigbee", Reports::RuntimeHelper),
     ("zwave", Reports::RuntimeHelper),

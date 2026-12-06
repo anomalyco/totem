@@ -652,6 +652,15 @@ const LIFX_ITEMS: &[FieldSpec] = &[
     .ip_only(),
 ];
 
+const WIZ_ITEMS: &[FieldSpec] = &[
+    DEVICE_NAME,
+    host(
+        "Address",
+        "A light's address, for example 192.168.1.60. Only needed when a light is not found on its own.",
+    )
+    .ip_only(),
+];
+
 const TUYA_ITEMS: &[FieldSpec] = &[
     DEVICE_NAME,
     host("Address", "The device's address, for example 192.168.1.95."),
@@ -894,6 +903,17 @@ const GOVEE_FIELDS: &[FieldSpec] = &[{
     field.required = false;
     field
 }];
+const WIZ_FIELDS: &[FieldSpec] = &[{
+    let mut field = group(
+        "lights",
+        "Lights to ask directly",
+        "Lights and plugs are found on their own. Add one here only if it is not.",
+        WIZ_ITEMS,
+        MAX_DEVICES,
+    );
+    field.required = false;
+    field
+}];
 const LIFX_FIELDS: &[FieldSpec] = &[{
     let mut field = group(
         "lights",
@@ -1049,6 +1069,7 @@ pub fn spec(id: &str) -> Option<Spec> {
         "zigbee" => (Engine::Generic, ZIGBEE_FIELDS, &[]),
         "lifx" => (Engine::Generic, LIFX_FIELDS, &[]),
         "govee" => (Engine::Generic, GOVEE_FIELDS, &[]),
+        "wiz" => (Engine::Generic, WIZ_FIELDS, &[]),
         "ble" => (Engine::Generic, &[], &[]),
         "insteon" => (Engine::Generic, INSTEON_FIELDS, &[]),
         "shelly" => (Engine::Generic, SHELLY_FIELDS, &[]),
@@ -1165,6 +1186,7 @@ fn describe(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "sonoff" => ("sonoff", "lights", "Sonoff switches and plugs on your network."),
         "meross" => ("meross", "lights", "Meross plugs and switches on your network."),
         "govee" => ("govee", "lights", "Govee lights on your network. They are found on their own."),
+        "wiz" => ("wiz", "lights", "WiZ lights on your network. They are found on their own."),
         "bambu" => ("bambu", "other", "Bambu Lab 3D printers."),
         "hvac" => ("hvac", "climate", "Thermostats, heat pumps and air conditioners."),
         "federation" => ("federation", "hubs", "Other Totem hubs linked to this one."),
@@ -2004,6 +2026,7 @@ fn shared_adapter_name(id: &str) -> Option<&'static str> {
         "ups" => "ups",
         "lifx" => "lifx",
         "govee" => "govee",
+        "wiz" => "wiz",
         "ble" => "ble",
         _ => return None,
     })
@@ -2157,9 +2180,13 @@ pub fn build_section(
             table.insert("latitude".into(), toml::Value::Float(values.f64("latitude")?));
             table.insert("longitude".into(), toml::Value::Float(values.f64("longitude")?));
         }
-        "lifx" | "govee" => {
+        "lifx" | "govee" | "wiz" => {
             let lights = values.items("lights");
-            let port = if id == "lifx" { 56700 } else { 4003 };
+            let port = match id {
+                "lifx" => 56700,
+                "wiz" => totem_adapter_wiz::WIZ_PORT,
+                _ => 4003,
+            };
             if !lights.is_empty() {
                 let targets: Vec<String> = lights
                     .iter()
@@ -2168,8 +2195,8 @@ pub fn build_section(
                     .collect();
                 table.insert("static_targets".into(), strings(targets));
             }
-            // A LIFX light entered with a name is listed under it from the start.
-            if id == "lifx" {
+            // A LIFX or WiZ light entered with a name is listed under it from the start.
+            if id == "lifx" || id == "wiz" {
                 let entered: Vec<toml::Value> = lights
                     .iter()
                     .filter_map(|light| {
@@ -2814,6 +2841,19 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
             put(values, "lights", Value::Array(std::mem::take(&mut items)));
             section.enabled
         }
+        "wiz" => {
+            let section = config.wiz.as_ref()?;
+            for light in &section.lights {
+                items.push(serde_json::json!({"name": light.id, "host": split_target(&light.target).0}));
+            }
+            for target in &section.static_targets {
+                if !section.lights.iter().any(|light| &light.target == target) {
+                    items.push(serde_json::json!({"host": split_target(target).0}));
+                }
+            }
+            put(values, "lights", Value::Array(std::mem::take(&mut items)));
+            section.enabled
+        }
         "govee" => {
             let section = config.govee.as_ref()?;
             for target in &section.static_targets {
@@ -3239,6 +3279,7 @@ mod tests {
             "zigbee" => json!({"host": "192.168.1.31", "username": "totem", "password": "pw"}),
             "lifx" => json!({"lights": [{"name": "Desk lamp", "host": "192.168.1.40"}]}),
             "govee" => json!({}),
+            "wiz" => json!({"lights": [{"name": "Porch", "host": "192.168.1.60"}]}),
             "ble" => json!({}),
             "insteon" => json!({"serial_port": "/dev/ttyUSB0"}),
             "ha_bridge" => json!({"host": "192.168.1.40", "token": "t"}),
