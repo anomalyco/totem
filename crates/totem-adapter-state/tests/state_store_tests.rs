@@ -854,6 +854,10 @@ fn an_assistant_may_change_what_lives_in_the_hub_within_its_one_budget() {
         "helper.select.request@1",
         "helper.counter.request@1",
         "helper.timer.request@1",
+        // What a scene sends to put a number, a choice or a counter back.
+        "helper.number@1",
+        "helper.select@1",
+        "helper.counter@1",
     ] {
         let name = schema(name);
         assert!(
