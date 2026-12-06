@@ -191,6 +191,20 @@ impl AdapterContext {
         self.bus.grants().acts_as_owner(principal)
     }
 
+    /// Whether the host set `principal` to ask a person first on Critical Things
+    /// (`CriticalRule::AskFirst`). Read-only; only the host can change the answer.
+    pub fn asks_first(&self, principal: &PrincipalId) -> bool {
+        self.bus.grants().critical_rule(principal) == Some(crate::grant::CriticalRule::AskFirst)
+    }
+
+    /// Whether `schema` is registered as `SafetyClass::Critical`. Read-only.
+    pub fn is_protected_schema(&self, schema: &SchemaName) -> bool {
+        self.bus
+            .schemas()
+            .get_arc(schema)
+            .is_some_and(|desc| desc.safety == crate::schema::SafetyClass::Critical)
+    }
+
     pub fn manifest(&self) -> &AdapterManifest {
         &self.manifest
     }
@@ -648,6 +662,20 @@ impl PrincipalSession {
     pub fn pending_ask(&self, approval_id: Uuid) -> Result<Option<GrantAskPayload>, CoreError> {
         self.verify_active()?;
         Ok(self.bus.pending_ask(approval_id))
+    }
+
+    /// The payload of the request held by approval `approval_id`, while it is held and only
+    /// when this session's scope covers the Thing it targets: exactly what a person would
+    /// allow.
+    pub fn pending_ask_payload(&self, approval_id: Uuid) -> Result<Option<serde_json::Value>, CoreError> {
+        self.verify_active()?;
+        let Some(ask) = self.bus.pending_ask(approval_id) else {
+            return Ok(None);
+        };
+        if !self.token.allows_event(ask.thing_id, &ask.path, &ask.schema) {
+            return Ok(None);
+        }
+        Ok(self.bus.pending_ask_payload(approval_id))
     }
 
     /// Submits a human approval or denial bound to `(approval_id, correlation_id, payload_hash, expires_at)` (C3, M8).

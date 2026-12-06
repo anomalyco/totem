@@ -210,6 +210,11 @@ pub struct WaitArgs {
     /// Seconds to wait for the device to answer, or for someone to approve the change
     #[arg(long, value_name = "SECONDS", default_value_t = 60)]
     pub wait: u64,
+
+    /// Send a change to a lock, garage door or the alarm without asking to confirm it first
+    /// (for scripts)
+    #[arg(long)]
+    pub yes: bool,
 }
 
 /// A device named in one or more words.

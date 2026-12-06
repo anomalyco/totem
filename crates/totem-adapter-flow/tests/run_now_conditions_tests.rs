@@ -728,7 +728,33 @@ async fn a_routine_cannot_unlock_without_approval_whichever_way_it_runs() {
     assert_eq!(second.path.as_str(), "/home/entry/front");
     assert_eq!(second.principal, PrincipalId::root(), "the one who ran it asks");
 
-    // 3. Through a scene that holds an unlocked door.
+    // Nothing reached the lock while the approvals are pending.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(home.received_at("/home/entry/front").is_empty(), "no unlock without approval");
+
+    // Approving the run by hand releases exactly that request, as any approval does.
+    bus.submit_approval(
+        &watcher,
+        GrantApprovalPayload {
+            approval_id: second.approval_id,
+            correlation_id: second.correlation_id,
+            payload_hash: second.payload_hash.clone(),
+            expires_at: second.expires_at,
+            approved: true,
+            reason: None,
+        },
+    )
+    .unwrap();
+    wait_for("the approved unlock to reach the lock", || {
+        home.received_at("/home/entry/front").len() == 1
+    })
+    .await;
+    let delivered = &home.received_at("/home/entry/front")[0];
+    assert_eq!(delivered.payload, json!({ "locked": false }));
+    assert_eq!(delivered.emitter, PrincipalId::root());
+
+    // 3. Through a scene that holds an unlocked door. While the same unlock waited for the
+    // run by hand it was not asked again; now that one was answered, the scene asks anew.
     home.report("/home/entry/front", "lock@1", json!({ "locked": false }));
     let mut entries = 0;
     for _ in 0..100 {
@@ -760,30 +786,8 @@ async fn a_routine_cannot_unlock_without_approval_whichever_way_it_runs() {
     assert_eq!(third.path.as_str(), "/home/entry/front");
     assert_eq!(third.principal, PrincipalId::root());
 
-    // Nothing reached the lock while the approvals are pending.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(home.received_at("/home/entry/front").is_empty(), "no unlock without approval");
-
-    // Approving the run by hand releases exactly that request, as any approval does.
-    bus.submit_approval(
-        &watcher,
-        GrantApprovalPayload {
-            approval_id: second.approval_id,
-            correlation_id: second.correlation_id,
-            payload_hash: second.payload_hash.clone(),
-            expires_at: second.expires_at,
-            approved: true,
-            reason: None,
-        },
-    )
-    .unwrap();
-    wait_for("the approved unlock to reach the lock", || {
-        home.received_at("/home/entry/front").len() == 1
-    })
-    .await;
-    let delivered = &home.received_at("/home/entry/front")[0];
-    assert_eq!(delivered.payload, json!({ "locked": false }));
-    assert_eq!(delivered.emitter, PrincipalId::root());
+    assert_eq!(home.received_at("/home/entry/front").len(), 1, "the scene's unlock waits");
 
     // A tainted request cannot run a routine at all.
     let tainted = manage(

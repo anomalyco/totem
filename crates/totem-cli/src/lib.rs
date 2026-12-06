@@ -161,6 +161,13 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
     let client = client_for(&conn).map_err(|e| problem::from_client(&e, &conn.url, None))?;
     let hub = Hub { client, conn, json };
 
+    // A change to a lock, garage door or the alarm is confirmed first, as in the app.
+    let interactive = {
+        use std::io::IsTerminal as _;
+        !json && std::io::stdin().is_terminal()
+    };
+    let mut confirm = everyday::Confirm { input: &mut *input, interactive };
+    let confirm = &mut confirm;
     match &cli.command {
         Command::Status => everyday::status(&hub, out).await,
         Command::Devices(args) => match &args.command {
@@ -175,16 +182,16 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
                 rooms::run(&hub, command, input, interactive, out, err).await
             }
         },
-        Command::On(args) => everyday::control(&hub, args, Action::On, "on", out, err).await,
-        Command::Off(args) => everyday::control(&hub, args, Action::Off, "off", out, err).await,
-        Command::Toggle(args) => everyday::control(&hub, args, Action::Toggle, "toggle", out, err).await,
-        Command::Set(args) => everyday::set(&hub, args, out, err).await,
-        Command::Lock(args) => everyday::control(&hub, args, Action::Lock, "lock", out, err).await,
-        Command::Unlock(args) => everyday::control(&hub, args, Action::Unlock, "unlock", out, err).await,
-        Command::Open(args) => everyday::control(&hub, args, Action::Open, "open", out, err).await,
-        Command::Close(args) => everyday::control(&hub, args, Action::Close, "close", out, err).await,
-        Command::Arm(args) => everyday::arm(&hub, args, out, err).await,
-        Command::Disarm(args) => everyday::disarm(&hub, args, out, err).await,
+        Command::On(args) => everyday::control(&hub, args, Action::On, "on", confirm, out, err).await,
+        Command::Off(args) => everyday::control(&hub, args, Action::Off, "off", confirm, out, err).await,
+        Command::Toggle(args) => everyday::control(&hub, args, Action::Toggle, "toggle", confirm, out, err).await,
+        Command::Set(args) => everyday::set(&hub, args, confirm, out, err).await,
+        Command::Lock(args) => everyday::control(&hub, args, Action::Lock, "lock", confirm, out, err).await,
+        Command::Unlock(args) => everyday::control(&hub, args, Action::Unlock, "unlock", confirm, out, err).await,
+        Command::Open(args) => everyday::control(&hub, args, Action::Open, "open", confirm, out, err).await,
+        Command::Close(args) => everyday::control(&hub, args, Action::Close, "close", confirm, out, err).await,
+        Command::Arm(args) => everyday::arm(&hub, args, confirm, out, err).await,
+        Command::Disarm(args) => everyday::disarm(&hub, args, confirm, out, err).await,
         Command::Routines(args) => match &args.command {
             Some(command @ (cli::RoutinesCommand::Add { .. }
             | cli::RoutinesCommand::Remove { .. }

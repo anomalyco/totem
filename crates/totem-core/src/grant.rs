@@ -1159,6 +1159,11 @@ impl GrantTable {
         self.state.write().kernel.allow_reading_new_critical(principal);
     }
 
+    /// Whether the host let `principal` read Critical Things mounted after its grants.
+    pub fn reads_new_critical(&self, principal: &PrincipalId) -> bool {
+        self.state.read().kernel.reads_new_critical(principal)
+    }
+
     /// Lets the host's own `principal` send a request for the one who asked it, decided as
     /// that person's request (decision 0008, [`crate::EventBus::request_for_caller`]). Only the
     /// host calls this, for its own parts that change Things because a person asked them to

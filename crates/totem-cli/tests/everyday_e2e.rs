@@ -356,7 +356,7 @@ async fn a_refused_or_unanswered_change_is_never_done_and_never_exits_0() {
 
     // A change this access may not make is refused with exit 4, never shown as done.
     let watcher = home.watcher_token();
-    let denied = run(home.totem_as(&watcher), &["unlock", "front door"]).await;
+    let denied = run(home.totem_as(&watcher), &["unlock", "front door", "--yes"]).await;
     assert_eq!(denied.status.code(), Some(4), "{}{}", text(&denied.stdout), text(&denied.stderr));
     assert_eq!(text(&denied.stdout), "");
     let denied_raw = run(
@@ -454,7 +454,7 @@ async fn a_change_that_needs_approval_says_so_and_completes_once_allowed() {
 
     let mut asking = home
         .totem_as(&agent)
-        .args(["unlock", "front", "door", "--wait", "20"])
+        .args(["unlock", "front", "door", "--wait", "20", "--yes"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -500,4 +500,25 @@ async fn completions_are_printed_for_each_shell() {
         assert!(out.status.success(), "{shell}");
         assert!(text(&out.stdout).contains("totem"), "{shell}");
     }
+}
+
+#[tokio::test]
+async fn a_lock_change_is_confirmed_first_a_script_says_yes_and_one_already_made_is_not_sent() {
+    let home = start_home().await;
+
+    // Nobody at a terminal, no --yes: nothing is sent, and the message says how to send it.
+    let unconfirmed = run(home.totem(), &["unlock", "front door"]).await;
+    assert_eq!(unconfirmed.status.code(), Some(2), "{}", text(&unconfirmed.stderr));
+    assert!(text(&unconfirmed.stderr).contains("--yes"), "{}", text(&unconfirmed.stderr));
+    let listed = run(home.totem(), &["--json", "devices"]).await;
+    assert!(text(&listed.stdout).contains("\"locked\":true") || text(&listed.stdout).contains("\"locked\": true"));
+
+    let sent = run(home.totem(), &["unlock", "front door", "--yes"]).await;
+    assert!(sent.status.success(), "{}", text(&sent.stderr));
+    assert_eq!(text(&sent.stdout), "Front Door is unlocked\n");
+
+    // Unlocking an unlocked door changes nothing: it is said, and nothing is sent or asked.
+    let again = run(home.totem(), &["unlock", "front door"]).await;
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    assert_eq!(text(&again.stdout), "Front Door is already unlocked\n");
 }

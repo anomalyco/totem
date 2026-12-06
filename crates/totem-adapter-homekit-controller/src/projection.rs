@@ -1648,6 +1648,22 @@ impl Projection {
         })
     }
 
+    /// The state a successful, non-protected write leaves, as Facts.
+    ///
+    /// HAP never pushes a write back to the controller that made it (HAP R2 Section 6.8), so
+    /// what the accessory took is applied to the same values its pushes update. A write to a
+    /// protected kind (lock, garage door, door, valve, alarm) never is: only the accessory's
+    /// own report says a bolt or a barrier moved.
+    pub fn confirmed_write_updates(&self, schema: &SchemaName, plan: &WritePlan) -> Vec<FactUpdate> {
+        if matches!(
+            schema.family(),
+            "lock" | "cover" | "door" | "valve" | "security_system"
+        ) {
+            return Vec::new();
+        }
+        self.event_updates(&plan.body)
+    }
+
     fn compose(
         &self,
         binding: &ThingBinding,
@@ -3733,10 +3749,22 @@ fn color_temperature_mireds(payload: &Value) -> Option<u64> {
 
 /// Resolves the HAP `TargetDoorState` (`0` open / `1` closed) from a `cover@1` payload.
 ///
-/// An explicit `target_state` of `"open"` / `"closed"` wins; otherwise the normalized
-/// `position` (`0.0` fully closed .. `1.0` fully open) decides. Anything else is
-/// rejected rather than guessed, because a wrong guess moves a physical barrier.
+/// The `cover@1` contract's `action` (`open` / `close`) or an explicit `target_state` of
+/// `"open"` / `"closed"` wins; otherwise the normalized `position` (`0.0` fully closed ..
+/// `1.0` fully open) decides. Anything else (`stop`, which a garage door opener cannot do)
+/// is rejected rather than guessed, because a wrong guess moves a physical barrier.
 fn cover_target_closed(payload: &Value) -> Option<bool> {
+    match payload.get("action") {
+        Some(Value::String(action)) => {
+            return match action.as_str() {
+                "open" => Some(false),
+                "close" => Some(true),
+                _ => None,
+            }
+        }
+        Some(_) => return None,
+        None => {}
+    }
     match payload.get("target_state") {
         Some(Value::String(state)) => match state.as_str() {
             "open" => Some(false),
@@ -4836,6 +4864,73 @@ mod tests {
             .iter()
             .find(|update| &update.schema == schema)
             .unwrap_or_else(|| panic!("missing Fact for {schema}"))
+    }
+
+    #[test]
+    fn a_confirmed_fan_write_is_the_fans_state_since_the_accessory_never_echoes_it() {
+        let accessories = accessory(
+            5,
+            "Ceiling Fan",
+            8,
+            "B7",
+            json!([
+                { "iid": 9, "type": "B0", "value": 0, "perms": ["pr", "pw", "ev"] },
+                { "iid": 10, "type": "29", "value": 40.0, "perms": ["pr", "pw", "ev"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let path = Path::new("/homekit/ceiling-fan").expect("path");
+        let plan = projection
+            .write_plan(&path, &fan(), &json!({ "on": true }))
+            .expect("fan on-only write");
+        let updates = projection.confirmed_write_updates(&fan(), &plan);
+        assert_eq!(fact(&updates, &fan()).payload, json!({ "on": true, "speed": 40.0 }));
+    }
+
+    #[test]
+    fn a_protected_write_is_never_taken_as_its_state() {
+        let accessories = accessory(
+            3,
+            "Front Lock",
+            8,
+            "45",
+            json!([
+                { "iid": 9, "type": "1D", "value": 1, "perms": ["pr", "ev"] },
+                { "iid": 10, "type": "1E", "value": 1, "perms": ["pr", "pw", "ev"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let path = Path::new("/homekit/front-lock").expect("path");
+        let plan = projection
+            .write_plan(&path, &lock(), &json!({ "locked": false }))
+            .expect("lock write");
+        assert!(projection.confirmed_write_updates(&lock(), &plan).is_empty());
+    }
+
+    #[test]
+    fn a_garage_door_opens_and_closes_on_the_cover_action() {
+        let accessories = accessory(
+            4,
+            "Garage Door",
+            8,
+            "41",
+            json!([
+                { "iid": 9, "type": "0E", "value": 1, "perms": ["pr", "ev"] },
+                { "iid": 10, "type": "32", "value": 1, "perms": ["pr", "pw", "ev"] },
+                { "iid": 11, "type": "24", "value": false, "perms": ["pr", "ev"] }
+            ]),
+        );
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let path = Path::new("/homekit/garage-door").expect("path");
+        for (action, target) in [("open", 0), ("close", 1)] {
+            let (body, _) = projection
+                .write_body(&path, &schemas::cover(), &json!({ "action": action }))
+                .unwrap_or_else(|| panic!("{action} must be writable"));
+            assert_eq!(body["characteristics"][0]["value"], json!(target), "{action}");
+        }
+        assert!(projection
+            .write_body(&path, &schemas::cover(), &json!({ "action": "stop" }))
+            .is_none());
     }
 
     #[test]

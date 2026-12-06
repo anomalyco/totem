@@ -124,7 +124,15 @@ pub fn integration_counts(running: usize, failed: usize, total: usize) -> String
 
 /// The short id shown for an approval: its first 8 characters.
 pub fn short_id(approval: &PendingApproval) -> String {
-    approval.id.to_string().chars().take(8).collect()
+    short_approval_id(&approval.id)
+}
+
+/// The short form of an approval id people type: its last 8 characters. An approval id starts
+/// with the time it was made, so two made in the same minute share their first characters;
+/// the end is random.
+pub fn short_approval_id(id: &uuid::Uuid) -> String {
+    let full = id.to_string();
+    full[full.len().saturating_sub(8)..].to_owned()
 }
 
 /// What an approval would do, in words: its change when the hub knows it, else its action.

@@ -278,7 +278,7 @@ async fn totem_with_an_assistant_token_keeps_working() {
         totem.lamp_on(&format!("action {attempt} after reading the home")).await;
     }
 
-    let out = totem.run(&["unlock", "Front door"]).await;
+    let out = totem.run(&["unlock", "Front door", "--yes"]).await;
     assert_eq!(out.status.code(), Some(4), "the assistant was not refused the lock: {}", text(&out));
     totem.lamp_on("after being refused the lock").await;
 

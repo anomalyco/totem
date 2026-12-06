@@ -12,6 +12,7 @@
 pub mod clock;
 pub mod conditions;
 pub mod eval;
+pub mod protected;
 pub mod scene;
 pub mod script;
 pub mod script_exec;
@@ -480,6 +481,21 @@ impl FlowEngineConfig {
     pub fn with_scene_users(mut self, users: PrincipalCheck) -> Self {
         self.scene_users = users;
         self
+    }
+
+    /// Who manages and uses routines and scenes in a household, read from the hub's live
+    /// access (`grants`), the same on every hub: the owner manages them; admins (whom the hub
+    /// trusts like the owner, tokens minted while it runs included) do too; every other person
+    /// the hub gave a household rule sees them and may activate a scene. Parts of the hub
+    /// (`/adapters/...`) are never scene users. What anyone may reach is still decided by their
+    /// own access first.
+    pub fn with_household(self, grants: Arc<totem_adapter_sdk::totem_core::GrantTable>) -> Self {
+        let owners = Arc::clone(&grants);
+        self.with_manager(PrincipalId::root())
+            .with_owners(PrincipalCheck::new(move |who| owners.acts_as_owner(who)))
+            .with_scene_users(PrincipalCheck::new(move |who| {
+                grants.critical_rule(who).is_some() && !who.as_str().starts_with("/adapters/")
+            }))
     }
 
     /// Sets the semaphore cap on concurrent in-flight `EmitRequest` tasks.
@@ -2971,9 +2987,27 @@ fn dispatch_outputs(
         }
     }
 
-    for out in built.events {
+    // A run by hand asks as the one who ran it; a run on its own trigger as the engine.
+    let requester = if for_caller { trigger.emitter.clone() } else { ctx.principal().clone() };
+    for mut out in built.events {
         match out.kind {
-            EventKind::Request { .. } => {
+            EventKind::Request { correlation_id, .. } => {
+                // A change to a protected device that waits for a person: never asked when it
+                // would change nothing, and given time for a person to answer, with the
+                // routine's name so they know why it is asked.
+                let asks = protected::would_ask(ctx, &out, &requester);
+                if asks {
+                    if protected::already_holds(&out.payload, &protected::device_states(ctx, &out.path)) {
+                        stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    protected::wait_for_a_person(&mut out);
+                    protected::announce(
+                        ctx,
+                        correlation_id,
+                        &protected::AskedBy::Routine(timing::routine_display_name(spec)),
+                    );
+                }
                 let Ok(permit) = Arc::clone(request_semaphore).try_acquire_owned() else {
                     stats
                         .requests_dropped_backpressure
@@ -3027,7 +3061,21 @@ fn dispatch_outputs(
                                     "flow request rejected"
                                 );
                                 if let Some(sink) = &refusals {
-                                    let words = refusal_words(&device_name(&req_ctx, &target), &reason);
+                                    let name = device_name(&req_ctx, &target);
+                                    let words = match reason {
+                                        // It was never sent: no one allowed it in time.
+                                        RejectionReason::Timeout if asks => {
+                                            format!("no one allowed the change to {name} in time")
+                                        }
+                                        RejectionReason::Denied { detail }
+                                            if asks
+                                                && detail
+                                                    == totem_adapter_sdk::totem_core::kernel::ALREADY_WAITING_FOR_APPROVAL =>
+                                        {
+                                            format!("the change to {name} was already waiting for approval")
+                                        }
+                                        _ => refusal_words(&name, &reason),
+                                    };
                                     sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
                                 }
                             }
@@ -3279,6 +3327,7 @@ impl Adapter for FlowEngineAdapter {
                 flow_run_response_schema_name(),
                 device_toggle_response_schema_name(),
                 timing::routine_run_schema_name(),
+                protected::routine_asks_schema_name(),
             ],
             vec![
                 flow_upsert_request_schema_name(),
@@ -4102,6 +4151,7 @@ fn spawn_scene_activation(
             semaphore,
             Arc::clone(&stats),
             plan.events,
+            (&req.emitter, scene_display_name(&scene)),
             Duration::from_millis(total_ms),
             &mut shutdown,
         )
@@ -4122,6 +4172,8 @@ fn spawn_scene_activation(
                 no_answer_paths: outcome.no_answer_paths,
                 not_sent_paths: outcome.not_sent_paths,
                 unresolved_paths: plan.unresolved_paths,
+                waiting_approval: outcome.waiting_approval,
+                waiting_approval_paths: outcome.waiting_approval_paths,
                 error: None,
             })
             .unwrap_or_default(),
@@ -4257,6 +4309,16 @@ struct SceneOutcome {
     refused_paths: Vec<String>,
     no_answer_paths: Vec<String>,
     not_sent_paths: Vec<String>,
+    waiting_approval: usize,
+    waiting_approval_paths: Vec<String>,
+}
+
+/// A scene's name as people know it: the name it was saved with, else its id.
+fn scene_display_name(scene: &SceneSpec) -> String {
+    match scene.name.trim() {
+        "" => scene.id.clone(),
+        name => name.to_owned(),
+    }
 }
 
 /// Adds `path` to `paths` once, keeping them sorted.
@@ -4275,9 +4337,47 @@ async fn dispatch_scene_activation(
     semaphore: Arc<Semaphore>,
     stats: Arc<FlowEngineStats>,
     events: Vec<Event>,
+    (requester, scene_name): (&PrincipalId, String),
     total_deadline: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> SceneOutcome {
+    let mut outcome = SceneOutcome::default();
+    // A setting for a protected device that waits for a person is sent on its own: it is
+    // never asked when it would change nothing, it gives the person time to answer, and the
+    // scene answers now that it waits, instead of "no answer in time" for something that
+    // could still happen once allowed.
+    let mut events_now = Vec::with_capacity(events.len());
+    for mut event in events {
+        if !protected::would_ask(ctx, &event, requester) {
+            events_now.push(event);
+            continue;
+        }
+        if protected::already_holds(&event.payload, &protected::device_states(ctx, &event.path)) {
+            outcome.confirmed += 1;
+            continue;
+        }
+        let Some(correlation_id) = event.correlation_id() else {
+            continue;
+        };
+        protected::wait_for_a_person(&mut event);
+        protected::announce(ctx, correlation_id, &protected::AskedBy::Scene(scene_name.clone()));
+        outcome.waiting_approval += 1;
+        note_path(&mut outcome.waiting_approval_paths, event.path.as_str());
+        stats.requests_sent.fetch_add(1, Ordering::Relaxed);
+        let ctx = ctx.clone();
+        let stats = Arc::clone(&stats);
+        tokio::spawn(async move {
+            match ctx.request_for_caller(event).await {
+                Ok(resp) if matches!(resp.kind, EventKind::Response { .. }) => {
+                    stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    let events = events_now;
     let states = Arc::new(parking_lot::Mutex::new(vec![SettingState::Waiting; events.len()]));
     let paths: Vec<String> = events.iter().map(|event| event.path.as_str().to_owned()).collect();
     let mut set = JoinSet::new();
@@ -4370,7 +4470,6 @@ async fn dispatch_scene_activation(
             }
         }
     }
-    let mut outcome = SceneOutcome::default();
     for (state, path) in states.lock().iter().zip(&paths) {
         match state {
             SettingState::Confirmed => outcome.confirmed += 1,

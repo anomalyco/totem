@@ -3420,6 +3420,24 @@ pub fn validate_request_shape(
     Ok(schema_desc)
 }
 
+/// What a request that asks for a change already waiting for approval is told: the change is
+/// held once, and only a person's answer to that one approval can release it.
+pub const ALREADY_WAITING_FOR_APPROVAL: &str = "the same change is already waiting for approval";
+
+/// Whether `ask` asks for exactly a change already waiting for approval: the same requester,
+/// Thing, schema and payload. Asking again never raises a second approval for it.
+pub fn same_change_waiting<'a, I>(waiting: I, ask: &GrantAskPayload) -> bool
+where
+    I: IntoIterator<Item = &'a GrantAskPayload>,
+{
+    waiting.into_iter().any(|held| {
+        held.principal == ask.principal
+            && held.thing_id == ask.thing_id
+            && held.schema == ask.schema
+            && held.payload_hash == ask.payload_hash
+    })
+}
+
 /// Builds the `grant.ask@1` payload binding an approval to the exact request (C3, BUG-4).
 pub fn build_ask_payload(
     approval_id: Uuid,
@@ -3538,6 +3556,22 @@ pub fn rate_limited_error(retry_after_ms: u64) -> CoreError {
 /// exhausted (M1, H1).
 pub fn rate_limited_rejection(retry_after_ms: u64) -> RejectionReason {
     RejectionReason::RateLimited { retry_after_ms }
+}
+
+/// The payload of the audit event for an approval decision: the answer itself, who asked
+/// for the change (`requested_by`) and who answered it (`approved_by`), so the home's activity
+/// says who allowed or denied what.
+pub fn approval_audit_payload(
+    approval: &GrantApprovalPayload,
+    requested_by: &PrincipalId,
+    approver: &PrincipalId,
+) -> serde_json::Value {
+    let mut payload = serde_json::to_value(approval).unwrap_or_default();
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("requested_by".to_string(), serde_json::json!(requested_by));
+        object.insert("approved_by".to_string(), serde_json::json!(approver));
+    }
+    payload
 }
 
 /// The reserved audit schema for an approval decision (C3).
@@ -4815,6 +4849,18 @@ impl KernelState {
                     &reason.to_string(),
                 );
 
+                if same_change_waiting(self.pending_asks.values().map(|entry| &entry.ask), &ask) {
+                    self.emit_rejection(
+                        &event,
+                        correlation_id,
+                        RejectionReason::Denied {
+                            detail: ALREADY_WAITING_FOR_APPROVAL.to_string(),
+                        },
+                        now,
+                        effects,
+                    );
+                    return Ok(());
+                }
                 let active_for_principal = count_pending_asks(
                     self.pending_asks.values().map(|entry| &entry.ask),
                     &event.emitter,
@@ -5143,7 +5189,7 @@ impl KernelState {
         let root_trace_id = self.ids.next_uuid();
         let audit_event = build_system_event(
             schema,
-            serde_json::to_value(&approval).unwrap_or_default(),
+            approval_audit_payload(&approval, &pending.ask.principal, &approver),
             None,
             EventKind::Fact,
             &self.bus_id,

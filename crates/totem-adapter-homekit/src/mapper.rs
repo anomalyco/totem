@@ -2090,7 +2090,8 @@ fn extract_target_door_state(v: &Value) -> Option<Value> {
     Some(json!(numeric.round() as u8))
 }
 
-/// HAP `TargetDoorState` write -> `cover.request@1` `{"target_state": "open"|"closed"}`.
+/// HAP `TargetDoorState` write -> the `cover@1` contract's `{"action": "open"|"close"}`,
+/// which every integration with a garage door takes.
 ///
 /// This only produces a Totem Request; whether the door moves is decided by the
 /// owning adapter and totem-core's Critical `Ask`/pin machinery.
@@ -2099,12 +2100,8 @@ fn encode_target_door_state(v: &Value) -> Option<Value> {
     if !(0.0..=1.0).contains(&numeric) {
         return None;
     }
-    let target = if numeric.round() as u8 == 0 {
-        "open"
-    } else {
-        "closed"
-    };
-    Some(json!({ "target_state": target }))
+    let action = if numeric.round() as u8 == 0 { "open" } else { "close" };
+    Some(json!({ "action": action }))
 }
 
 fn extract_obstruction(v: &Value) -> Option<Value> {
@@ -4111,7 +4108,8 @@ mod tests {
 
         // In-range values still encode.
         assert_eq!(encode_hue(&json!(180.0)), Some(json!({ "hue": 180.0 })));
-        assert_eq!(encode_target_door_state(&json!(0)), Some(json!({ "target_state": "open" })));
+        assert_eq!(encode_target_door_state(&json!(0)), Some(json!({ "action": "open" })));
+        assert_eq!(encode_target_door_state(&json!(1)), Some(json!({ "action": "close" })));
         assert_eq!(
             encode_security_target(&json!(1)),
             Some(json!({ "target_state": "armed_away" }))

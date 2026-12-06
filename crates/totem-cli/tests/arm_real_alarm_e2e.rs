@@ -108,7 +108,7 @@ async fn totem_arm_sends_the_alarm_its_own_words_and_every_mode_takes() {
     let url = format!("http://{}", daemon.http_addr());
 
     for (word, mode) in [("away", "armed_away"), ("home", "armed_home"), ("night", "armed_night")] {
-        let armed = totem(&scratch, &url, &["--json", "arm", word]).await;
+        let armed = totem(&scratch, &url, &["--json", "arm", word, "--yes"]).await;
         assert!(
             armed.status.success(),
             "arm {word}: {}{}",
@@ -119,7 +119,7 @@ async fn totem_arm_sends_the_alarm_its_own_words_and_every_mode_takes() {
         let state = panel(&listed)["state"].clone();
         assert_eq!(state["state"], mode, "after arm {word}: {state}");
 
-        let disarmed = totem(&scratch, &url, &["--json", "disarm"]).await;
+        let disarmed = totem(&scratch, &url, &["--json", "disarm", "--yes"]).await;
         assert!(
             disarmed.status.success(),
             "disarm: {}",

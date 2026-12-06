@@ -145,6 +145,8 @@ pub fn critical_schema_names() -> Vec<SchemaName> {
         name("lock.request@1"),
         cover(),
         name("cover.request@1"),
+        security_system(),
+        name("security_system.request@1"),
     ]
 }
 
@@ -307,31 +309,11 @@ pub fn state_schemas() -> Vec<Schema> {
             }),
             "Thermostat modes, setpoint and ambient temperature",
         ),
-        critical(
-            cover(),
-            json!({
-                "type": "object",
-                "properties": {
-                    "position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                    "state": { "type": "string", "enum": ["open", "closed", "opening", "closing", "stopped"] },
-                    "obstructed": { "type": "boolean" },
-                    "target_state": { "type": "string", "enum": ["open", "closed"] }
-                }
-            }),
-            "Motorised barrier position and actuation (SafetyClass::Critical)",
-        ),
-        state(
-            blind(),
-            json!({
-                "type": "object",
-                "properties": {
-                    "position": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "target_position": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "state": { "type": "string", "enum": ["opening", "closing", "stopped"] }
-                }
-            }),
-            "Window covering position in percent",
-        ),
+        // Covers, blinds and the alarm follow the shared definitions every integration uses:
+        // one scale (0.0 fully closed to 1.0 fully open), the same requests, and the alarm is
+        // protected like a lock.
+        totem_adapter_sdk::schemas::cover_schema(),
+        totem_adapter_sdk::schemas::blind_schema(),
         state(
             fan(),
             json!({
@@ -371,17 +353,7 @@ pub fn state_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["detected"], "properties": { "detected": { "type": "boolean" } } }),
             "Water leak detection",
         ),
-        state(
-            security_system(),
-            json!({
-                "type": "object",
-                "properties": {
-                    "state": { "type": "string", "enum": ["disarmed", "armed_home", "armed_away", "armed_night", "alarm"] },
-                    "target_state": { "type": "string", "enum": ["disarmed", "armed_home", "armed_away", "armed_night", "alarm"] }
-                }
-            }),
-            "Security system current and target state",
-        ),
+        totem_adapter_sdk::schemas::security_system_schema(),
         state(
             battery(),
             json!({
@@ -485,15 +457,25 @@ pub fn request_schemas() -> Vec<Schema> {
             name("cover.request@1"),
             json!({
                 "type": "object",
-                "required": ["target_state"],
-                "properties": { "target_state": { "type": "string", "enum": ["open", "closed"] } }
+                "properties": {
+                    "action": { "type": "string", "enum": ["open", "close"] },
+                    "position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "target_state": { "type": "string", "enum": ["open", "closed"] }
+                }
             }),
-            "Open or close a motorised barrier (SafetyClass::Critical)",
+            "Open or close a garage door (SafetyClass::Critical)",
         ),
         request(
             name("blind.request@1"),
-            json!({ "type": "object", "required": ["target_position"], "properties": { "target_position": { "type": "integer", "minimum": 0, "maximum": 100 } } }),
-            "Set window covering target position in percent",
+            json!({
+                "type": "object",
+                "properties": {
+                    "position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "target_position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "action": { "type": "string", "enum": ["open", "close", "stop"] }
+                }
+            }),
+            "Move a blind: a position from 0.0 fully closed to 1.0 fully open, or open, close or stop",
         ),
         request(
             name("fan.request@1"),
@@ -511,7 +493,7 @@ pub fn request_schemas() -> Vec<Schema> {
             json!({ "type": "object", "required": ["on"], "properties": { "on": { "type": "boolean" } } }),
             "Set outlet relay state",
         ),
-        request(
+        critical_request(
             name("security_system.request@1"),
             json!({
                 "type": "object",

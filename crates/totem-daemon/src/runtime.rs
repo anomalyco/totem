@@ -56,7 +56,7 @@ use totem_adapter_federation::{
 use totem_adapter_frigate::{
     CredentialKind, DeviceCredential, FrigateAdapter, FrigateAdapterConfig, VaultSecretResolver,
 };
-use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec, PrincipalCheck};
+use totem_adapter_flow::{FlowEngineAdapter, FlowEngineConfig, FlowSpec};
 use totem_adapter_govee::{GoveeAdapter, GoveeAdapterConfig};
 use totem_adapter_ha_bridge::{BridgeStatus, HaBridgeAdapter, HaBridgeConfig, SecretToken};
 use totem_adapter_health::build_health_app;
@@ -1750,7 +1750,7 @@ impl DaemonRuntime {
         // a request that needs a person is held for one instead of refused. It gains no power
         // over grants: its manifest is not a policy adapter's. It is one of the hub's critical
         // parts, so the hub stops when it does and nothing is left waiting without it.
-        grants.register_policy_principal(http_principal.clone());
+        totem_core::household::answer_approvals_through(&grants, &http_principal);
         critical_adapters.push(http_principal);
 
         for id in &integration_ids {
@@ -1962,38 +1962,11 @@ fn ensure_private_dir(path: &FsPath) -> Result<(), DaemonError> {
 
 fn bootstrap_root_grants(bus: &Arc<EventBus>) -> Result<(), DaemonError> {
     let grants = bus.grants();
-    grants.register_principal(
-        PrincipalId::root(),
-        PrincipalKind::Human,
-        SubscriberClass::Standard,
-    );
-
-    let actions = [
-        BusAction::Emit,
-        BusAction::Receive,
-        BusAction::Request,
-        BusAction::Spawn,
-        BusAction::Mount,
-        BusAction::Approve,
-        BusAction::RegisterSchema,
-    ];
-    for action in actions {
-        let grant = Grant::new(
-            PrincipalId::root(),
-            action,
-            GrantTarget::PathGlob(PathGlob::any()),
-            SchemaPattern::Any,
-            GrantEffect::Allow,
-            PrincipalId::root(),
-        );
-        grants.add_grant(grant)?;
-    }
+    // The owner's access, the same on every hub built on the core (the demo hub included).
+    totem_core::household::grant_owner_access(grants)?;
     // S1-01: root may still Request `setup.flow.step@1` and Receive the resulting
     // `setup.flow.state@1`, but it must never passively observe the ephemeral step itself.
     deny_setup_step_receive(grants.as_ref(), &PrincipalId::root())?;
-    // The owner acts on a lock or alarm they just added: they are the person an approval would
-    // go to. The clients ask the owner to confirm before they send it.
-    grants.set_critical_rule(PrincipalId::root(), CriticalRule::Owner);
     Ok(())
 }
 
@@ -2230,41 +2203,23 @@ async fn start_flow_adapter(
         merged.insert(flow.id.clone(), flow.clone());
     }
 
-    let owners = Arc::clone(grants);
-    let household = Arc::clone(grants);
     let config = FlowEngineConfig::new()
         .with_initial_flows(merged.into_values().collect())
         .with_initial_scenes(restore_report.scenes.clone())
         .with_max_concurrent_requests(flows.max_concurrent_requests)
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
-        .with_manager(PrincipalId::root())
         // A routine or scene is written to the state database before it is answered as saved.
         .with_store(Arc::new(StoredRoutines(Arc::clone(state_store), timing.times_file)))
         // "7 AM" is the home's 7 AM, and no routine acts before the hub has started.
         .with_time_zone(timing.zone)
         .with_start_gate(timing.started)
-        // Admins manage routines and scenes like the owner, tokens minted while the hub runs
-        // included.
-        .with_owners(PrincipalCheck::new(move |who| owners.acts_as_owner(who)))
-        // Everyone else in the household sees routines and scenes and may activate a scene;
-        // whoever may reach the routines engine at all is decided by their own access first.
-        .with_scene_users(PrincipalCheck::new(move |who| {
-            household.critical_rule(who).is_some() && !who.as_str().starts_with("/adapters/")
-        }));
+        // Who manages routines and scenes and who may activate a scene, the same on every hub.
+        .with_household(Arc::clone(grants));
     let adapter =
         Arc::new(FlowEngineAdapter::new(config).map_err(|err| adapter_failed("flow", err))?);
-    // The routines engine starts before the integrations mount their devices, so every lock,
-    // garage door, cover, valve and alarm is newly mounted to its grants. It must still read
-    // their state for triggers and conditions ("when the front door unlocks", "only if the
-    // garage is closed"). Reading is all this allows: its requests to act on them keep the
-    // newly-mounted protection, so an unlock still waits for a person's approval.
-    grants.allow_reading_new_critical(adapter.manifest().principal.clone());
-    // Whoever saved a routine, its unlock, garage door, cover, valve or alarm change waits
-    // for a person's approval, and the engine can never answer an approval itself.
-    grants.set_critical_rule(adapter.manifest().principal.clone(), CriticalRule::AskFirst);
-    // What it does because someone asked (a toggle, a scene, a routine run by hand) it does as
-    // them: their access, their mark and their approvals, never its own (decision 0008).
-    grants.allow_acting_for_callers(adapter.manifest().principal.clone());
+    // It reads every protected device, its own changes to one wait for a person, and what it
+    // does because someone asked it does as them: the same on every hub (decision 0008).
+    totem_core::household::grant_routines_engine_access(grants, &adapter.manifest().principal);
     let principal =
         start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
     wait_adapter_ready(supervisor, &principal, adapter.wait_ready(), "flow").await?;

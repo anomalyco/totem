@@ -471,7 +471,7 @@ async fn send_watching_approval<E: Write>(hub: &Hub, body: SubmitRequestBody, do
                         && ask.payload_hash
                             == compute_request_payload_hash(ask.thing_id, &schema, &payload);
                     if mine && same && approval.is_none() {
-                        let short: String = ask.approval_id.to_string().chars().take(8).collect();
+                        let short = text::short_approval_id(&ask.approval_id);
                         if !hub.json {
                             let _ = writeln!(
                                 err,
@@ -597,18 +597,104 @@ fn lower_first(text: &str) -> String {
     }
 }
 
+/// How `totem` confirms a change to a lock, garage door or the alarm before it sends it, as
+/// the app does (`docs/security.md`): it asks the person at the terminal, and a script says
+/// `--yes`.
+pub struct Confirm<'a> {
+    /// Where the answer is read from.
+    pub input: &'a mut dyn std::io::BufRead,
+    /// Whether a person can answer (standard input is a terminal and the output is not JSON).
+    pub interactive: bool,
+}
+
+/// Whether a change to `device` is one `totem` confirms before sending: a lock, a garage door
+/// or the alarm.
+fn needs_confirmation(device: &Device) -> bool {
+    matches!(device.kind, DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Alarm)
+}
+
+/// What `action` would leave on `device` when the hub says it is already so, in words (`Front
+/// Door Lock is already locked`); `None` when it would change something or the hub does not
+/// know. Such a change is never sent, so it never asks anyone to approve it.
+fn already_so(device: &Device, action: &Action) -> Option<String> {
+    let name = &device.name;
+    let state = &device.state;
+    let word = |key: &str| state.get(key).and_then(Value::as_str).map(str::to_ascii_lowercase);
+    match (device.kind, action) {
+        (DeviceKind::Lock, Action::Lock) if state.get("locked") == Some(&Value::Bool(true)) => {
+            Some(format!("{name} is already locked"))
+        }
+        (DeviceKind::Lock, Action::Unlock) if state.get("locked") == Some(&Value::Bool(false)) => {
+            Some(format!("{name} is already unlocked"))
+        }
+        (DeviceKind::GarageDoor, Action::Open) if word("state").as_deref() == Some("open") => {
+            Some(format!("{name} is already open"))
+        }
+        (DeviceKind::GarageDoor, Action::Close) if word("state").as_deref() == Some("closed") => {
+            Some(format!("{name} is already closed"))
+        }
+        (DeviceKind::Alarm, Action::Disarm) if word("state").as_deref() == Some("disarmed") => {
+            Some(format!("{name} is already disarmed"))
+        }
+        (DeviceKind::Alarm, Action::Arm(mode)) => {
+            let now = word("state")?;
+            let armed = now.starts_with("armed") || now.ends_with("armed");
+            (armed && now.contains(mode.word())).then(|| format!("{name} is already armed {}", mode.word()))
+        }
+        _ => None,
+    }
+}
+
 async fn run_action<W: Write, E: Write>(
     hub: &Hub,
     device: &Device,
     action: Action,
-    wait_secs: u64,
+    wait: &crate::cli::WaitArgs,
+    confirm: &mut Confirm<'_>,
     out: &mut W,
     err: &mut E,
 ) -> Done {
+    let wait_secs = wait.wait;
+    if let Some(words) = already_so(device, &action) {
+        if hub.json {
+            return json_out(
+                out,
+                &json!({
+                    "ok": true,
+                    "device": { "id": device.id, "name": device.name, "room": device.room },
+                    "done": words,
+                    "unchanged": true,
+                }),
+            );
+        }
+        return print(out, &format!("{words}\n"));
+    }
     let accepted = hub.accepted(device).await?;
     let done_words = control::done_words(&action);
     let plan = control::plan(device, &accepted, action)
         .map_err(|cannot| Problem::usage("not_supported", cannot.0))?;
+    if needs_confirmation(device) && !wait.yes {
+        if !confirm.interactive {
+            return Err(Problem::usage(
+                "confirm_change",
+                format!(
+                    "{} needs your confirmation first, so nothing was sent. To send it without \
+                     asking, run the same command with --yes.",
+                    plan.doing
+                ),
+            ));
+        }
+        let _ = write!(err, "{}: type yes to send it: ", plan.doing);
+        let _ = err.flush();
+        let mut line = String::new();
+        confirm
+            .input
+            .read_line(&mut line)
+            .map_err(|e| Problem::failed("input_failed", format!("Couldn't read standard input: {e}.")))?;
+        if !line.trim().eq_ignore_ascii_case("yes") {
+            return Err(Problem::failed("cancelled", "Nothing was sent."));
+        }
+    }
     // A toggle goes to the hub, which decides on or off one toggle at a time per device.
     let path = Path::new(plan.via.as_deref().unwrap_or(device.path.as_str()))
         .map_err(|_| Problem::failed("bad_device", "The hub listed a device it cannot address."))?;
@@ -666,12 +752,13 @@ pub async fn control<W: Write, E: Write>(
     args: &DeviceArgs,
     action: Action,
     verb: &str,
+    confirm: &mut Confirm<'_>,
     out: &mut W,
     err: &mut E,
 ) -> Done {
     let devices = hub.devices().await?;
     let device = pick_device(&devices, &args.device, verb)?;
-    run_action(hub, device, action, args.wait.wait, out, err).await
+    run_action(hub, device, action, &args.wait, confirm, out, err).await
 }
 
 /// The settings `totem set` knows, for messages.
@@ -730,13 +817,19 @@ fn set_action(setting: &str, value: &str, device: &str) -> Result<Action, Proble
     }
 }
 
-pub async fn set<W: Write, E: Write>(hub: &Hub, args: &SetArgs, out: &mut W, err: &mut E) -> Done {
+pub async fn set<W: Write, E: Write>(
+    hub: &Hub,
+    args: &SetArgs,
+    confirm: &mut Confirm<'_>,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
     let n = args.words.len();
     let (device_words, tail) = args.words.split_at(n - 2);
     let action = set_action(&tail[0], &tail[1], &device_words.join(" "))?;
     let devices = hub.devices().await?;
     let device = pick_device(&devices, device_words, "set")?;
-    run_action(hub, device, action, args.wait.wait, out, err).await
+    run_action(hub, device, action, &args.wait, confirm, out, err).await
 }
 
 fn alarm<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a Device, Problem> {
@@ -765,7 +858,13 @@ fn alarm<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Result<&'a 
     }
 }
 
-pub async fn arm<W: Write, E: Write>(hub: &Hub, args: &ArmArgs, out: &mut W, err: &mut E) -> Done {
+pub async fn arm<W: Write, E: Write>(
+    hub: &Hub,
+    args: &ArmArgs,
+    confirm: &mut Confirm<'_>,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
     let mode = match args.mode {
         CliArmMode::Home => ArmMode::Home,
         CliArmMode::Away => ArmMode::Away,
@@ -774,13 +873,19 @@ pub async fn arm<W: Write, E: Write>(hub: &Hub, args: &ArmArgs, out: &mut W, err
     let devices = hub.devices().await?;
     let verb = format!("arm {}", mode.word());
     let device = alarm(&devices, &args.device, &verb)?;
-    run_action(hub, device, Action::Arm(mode), args.wait.wait, out, err).await
+    run_action(hub, device, Action::Arm(mode), &args.wait, confirm, out, err).await
 }
 
-pub async fn disarm<W: Write, E: Write>(hub: &Hub, args: &OptionalDeviceArgs, out: &mut W, err: &mut E) -> Done {
+pub async fn disarm<W: Write, E: Write>(
+    hub: &Hub,
+    args: &OptionalDeviceArgs,
+    confirm: &mut Confirm<'_>,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
     let devices = hub.devices().await?;
     let device = alarm(&devices, &args.device, "disarm")?;
-    run_action(hub, device, Action::Disarm, args.wait.wait, out, err).await
+    run_action(hub, device, Action::Disarm, &args.wait, confirm, out, err).await
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1230,7 +1335,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
     let (requested, confirmed, rejected) = (count("requested"), count("confirmed"), count("rejected"));
     let (no_answer, not_sent) = (count("no_answer"), count("not_sent"));
-    let listed = ["refused_paths", "no_answer_paths", "not_sent_paths", "unresolved_paths"];
+    let listed = ["refused_paths", "no_answer_paths", "not_sent_paths", "unresolved_paths", "waiting_approval_paths"];
     let devices = if listed.iter().any(|key| result.get(*key).is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))) {
         hub.devices().await.unwrap_or_default()
     } else {
@@ -1248,6 +1353,8 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
         no_answer_names: names("no_answer_paths"),
         not_sent_names: names("not_sent_paths"),
         gone_names: names("unresolved_paths"),
+        waiting: count("waiting_approval"),
+        waiting_names: names("waiting_approval_paths"),
     };
     if hub.json {
         return json_out(
@@ -1266,6 +1373,8 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 "no_answer_devices": outcome.no_answer_names,
                 "not_sent_devices": outcome.not_sent_names,
                 "gone_devices": outcome.gone_names,
+                "waiting_approval": outcome.waiting,
+                "waiting_approval_devices": outcome.waiting_names,
             }),
         );
     }
@@ -1356,6 +1465,11 @@ struct SceneOutcome {
     not_sent_names: Vec<String>,
     /// The devices that are gone, by the last part of their path.
     gone_names: Vec<String>,
+    /// Settings for a lock, garage door, cover, valve or the alarm that wait for a person to
+    /// allow them.
+    waiting: u64,
+    /// The devices whose setting waits for approval, by name.
+    waiting_names: Vec<String>,
 }
 
 /// ` (A, B)` when `names` has any, else nothing.
@@ -1381,10 +1495,13 @@ fn activated_line(name: &str, devices: usize, outcome: &SceneOutcome) -> String 
         no_answer_names,
         not_sent_names,
         gone_names,
+        waiting,
+        waiting_names,
     } = outcome;
     let (requested, confirmed, rejected, unresolved, no_answer, not_sent) =
         (*requested, *confirmed, *rejected, *unresolved, *no_answer, *not_sent);
-    if confirmed == requested && rejected == 0 && unresolved == 0 && no_answer == 0 && not_sent == 0 {
+    let waiting = *waiting;
+    if confirmed == requested && rejected == 0 && unresolved == 0 && no_answer == 0 && not_sent == 0 && waiting == 0 {
         return format!("Activated {name}: {} set\n", text::count(devices, "device", "devices"));
     }
     let total = requested.saturating_add(unresolved);
@@ -1400,6 +1517,12 @@ fn activated_line(name: &str, devices: usize, outcome: &SceneOutcome) -> String 
     }
     if unresolved > 0 {
         line.push_str(&format!(", {unresolved} for devices that are gone{}", named(gone_names)));
+    }
+    if waiting > 0 {
+        line.push_str(&format!(
+            ", {waiting} waiting for approval{}: they happen only once allowed (totem approvals)",
+            named(waiting_names)
+        ));
     }
     line.push('\n');
     line
@@ -1460,7 +1583,10 @@ pub async fn approvals<W: Write>(hub: &Hub, command: Option<&ApprovalsCommand>, 
     let wanted = id.trim().to_ascii_lowercase();
     let found: Vec<&PendingApproval> = list
         .iter()
-        .filter(|a| !wanted.is_empty() && a.id.to_string().starts_with(&wanted))
+        .filter(|a| {
+            let full = a.id.to_string();
+            !wanted.is_empty() && (full.starts_with(&wanted) || full.ends_with(&wanted))
+        })
         .collect();
     let pending = match found.as_slice() {
         [one] => *one,
@@ -1541,6 +1667,27 @@ fn clock(at: DateTime<Utc>, home: Option<&crate::home_time::HomeTime>) -> String
     }
 }
 
+/// Who a principal is, in words: the hub's owner, a routine, or the name its id ends with
+/// (`/principals/alex` is Alex).
+fn who(principal: &str) -> String {
+    match principal {
+        "/principals/root" => "Hub owner".to_owned(),
+        "/adapters/flow" => "a routine".to_owned(),
+        other => {
+            let leaf = other.rsplit('/').next().unwrap_or(other);
+            let words: Vec<String> = leaf
+                .split(['-', '_', '.'])
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+                })
+                .collect();
+            if words.is_empty() { "someone".to_owned() } else { words.join(" ") }
+        }
+    }
+}
+
 /// The room `totem watch --room` follows: a room by name, or "No room" for the devices in no
 /// room, as `totem devices --room` reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1590,6 +1737,8 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     let home = crate::home_time::fetch(&hub.client).await;
     let mut stream = hub.client.watch_events(&query).await.map_err(|e| hub.problem(&e))?;
     let mut lines = 0usize;
+    // Changes waiting for approval, by correlation id: their approval, device and who asked.
+    let mut waiting: BTreeMap<String, (uuid::Uuid, String, String)> = BTreeMap::new();
     while let Some(message) = stream.next_message().await {
         let frame = match message.map_err(|e| hub.problem(&e))? {
             SseMessage::Control(StreamControl::Connected { .. }) => {
@@ -1621,12 +1770,66 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                     .get(ask.path.as_str())
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| ask.path.as_str().rsplit('/').next().unwrap_or("").replace('-', " "));
-                let short: String = ask.approval_id.to_string().chars().take(8).collect();
+                let short = text::short_approval_id(&ask.approval_id);
+                let asked_by = who(ask.principal.as_str());
+                if waiting.len() >= 1_024 {
+                    waiting.pop_first();
+                }
+                waiting.insert(ask.correlation_id.to_string(), (ask.approval_id, device.clone(), asked_by.clone()));
                 (
-                    json!({ "type": "approval", "time": time, "approval_id": ask.approval_id, "device": device }),
-                    format!("{}  Needs approval  A change to {device} is waiting: totem approvals allow {short}", clock(time, home.as_ref())),
+                    json!({ "type": "approval", "time": time, "approval_id": ask.approval_id, "device": device, "asked_by": asked_by }),
+                    format!(
+                        "{}  Needs approval  A change to {device} asked by {asked_by} is waiting: totem approvals allow {short}",
+                        clock(time, home.as_ref())
+                    ),
                 )
             })
+        } else if schema == "grant.approved@1" || schema == "grant.denied@1" {
+            // Who allowed or denied a change, and when: the hub records both.
+            let payload = &event.payload;
+            let correlation = payload.get("correlation_id").and_then(Value::as_str).unwrap_or_default();
+            let (approval_id, device, asked_by) = waiting.remove(correlation).unwrap_or_else(|| {
+                let id = payload
+                    .get("approval_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| raw.parse().ok())
+                    .unwrap_or_default();
+                let asked = payload.get("requested_by").and_then(Value::as_str).map_or_else(|| "someone".to_owned(), who);
+                (id, "a device".to_owned(), asked)
+            });
+            let answered_by = payload.get("approved_by").and_then(Value::as_str).map_or_else(|| "someone".to_owned(), who);
+            let allowed = schema == "grant.approved@1";
+            let (word, verb) = if allowed { ("Allowed", "allowed") } else { ("Denied", "denied") };
+            Some((
+                json!({
+                    "type": "approval_answer",
+                    "time": time,
+                    "approval_id": approval_id,
+                    "device": device,
+                    "allowed": allowed,
+                    "asked_by": asked_by,
+                    "answered_by": answered_by,
+                }),
+                format!(
+                    "{}  {word}  The change to {device} asked by {asked_by} was {verb} by {answered_by}",
+                    clock(time, home.as_ref())
+                ),
+            ))
+        } else if schema == "request.rejected@1" {
+            // A change that waited for approval and was never answered: it did not happen.
+            let payload = &event.payload;
+            let correlation = payload.get("correlation_id").and_then(Value::as_str).unwrap_or_default();
+            let timed_out = payload.pointer("/reason/code").and_then(Value::as_str) == Some("timeout");
+            match waiting.remove(correlation) {
+                Some((approval_id, device, asked_by)) if timed_out => Some((
+                    json!({ "type": "approval_expired", "time": time, "approval_id": approval_id, "device": device, "asked_by": asked_by }),
+                    format!(
+                        "{}  Expired  No one allowed the change to {device} asked by {asked_by} in time, so it did not happen",
+                        clock(time, home.as_ref())
+                    ),
+                )),
+                _ => None,
+            }
         } else if schema == "routine.run@1" {
             // A routine that did not run as planned: missed, late, or a step not done.
             let payload = &event.payload;
@@ -1653,13 +1856,18 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                     .any(|prefix| path.starts_with(prefix)))
         {
             // A device's state changed (or a new device appeared): reread the hub's own words
-            // for it and show the line only when they changed.
+            // for it and show the line only when they changed. Only this device's words are
+            // taken: another device's change is shown when its own report arrives, never
+            // absorbed silently here.
             let fresh = hub.devices().await?;
             let mut changed = None;
             for device in fresh {
                 let key = device.path.as_str().to_owned();
+                if key != path {
+                    continue;
+                }
                 let before = known.get(&key).map(|d| d.summary.clone());
-                if key == path && before.as_deref() != Some(device.summary.as_str()) {
+                if before.as_deref() != Some(device.summary.as_str()) {
                     changed = Some((device.clone(), before.is_none()));
                 }
                 known.insert(key, device);
@@ -2145,6 +2353,65 @@ mod tests {
         assert_eq!(condition_words(&state, &devices), "Hall sensor's mode is away");
     }
 
+    fn protected(kind: &str, name: &str, state: Value) -> Device {
+        let mut device = lamp("/home/thing", None);
+        device.name = name.to_owned();
+        device.kind = serde_json::from_value(json!(kind)).expect("a kind");
+        device.state = state.as_object().cloned().unwrap_or_default();
+        device
+    }
+
+    #[test]
+    fn a_lock_garage_door_or_alarm_change_is_confirmed_first_and_nothing_else_is() {
+        assert!(needs_confirmation(&protected("lock", "Front Door", json!({}))));
+        assert!(needs_confirmation(&protected("garage_door", "Garage", json!({}))));
+        assert!(needs_confirmation(&protected("alarm", "Alarm", json!({}))));
+        assert!(!needs_confirmation(&protected("cover", "Blinds", json!({}))));
+        assert!(!needs_confirmation(&lamp("/home/lamp", None)));
+    }
+
+    #[test]
+    fn a_change_that_is_already_so_is_said_and_never_sent() {
+        let locked = protected("lock", "Front Door", json!({ "locked": true }));
+        assert_eq!(already_so(&locked, &Action::Lock).as_deref(), Some("Front Door is already locked"));
+        assert_eq!(already_so(&locked, &Action::Unlock), None);
+        let closed = protected("garage_door", "Garage", json!({ "state": "closed", "position": 0.0 }));
+        assert_eq!(already_so(&closed, &Action::Close).as_deref(), Some("Garage is already closed"));
+        assert_eq!(already_so(&closed, &Action::Open), None);
+        let away = protected("alarm", "Alarm", json!({ "state": "armed_away" }));
+        assert_eq!(already_so(&away, &Action::Arm(ArmMode::Away)).as_deref(), Some("Alarm is already armed away"));
+        assert_eq!(already_so(&away, &Action::Arm(ArmMode::Night)), None);
+        assert_eq!(already_so(&away, &Action::Disarm), None);
+        // Unknown state is never taken as already so.
+        assert_eq!(already_so(&protected("lock", "Back Door", json!({})), &Action::Lock), None);
+    }
+
+    #[test]
+    fn a_scene_says_which_settings_wait_for_approval() {
+        let outcome = SceneOutcome {
+            requested: 3,
+            confirmed: 3,
+            waiting: 2,
+            waiting_names: vec!["Front Door Lock".to_owned(), "Garage Door".to_owned()],
+            ..SceneOutcome::default()
+        };
+        assert_eq!(
+            activated_line("Welcome", 5, &outcome),
+            "Activated Welcome: 3 of 3 settings applied, 2 waiting for approval (Front Door Lock, Garage Door): they happen only once allowed (totem approvals)\n"
+        );
+    }
+
+    #[test]
+    fn a_short_approval_id_is_its_random_end_so_two_made_together_differ() {
+        let first: uuid::Uuid = "01a24845-e881-770c-9f75-6732e2846493".parse().unwrap();
+        let second: uuid::Uuid = "01a24845-e8f2-7a1c-8e2d-0b9d11c0ffee".parse().unwrap();
+        assert_eq!(text::short_approval_id(&first), "e2846493");
+        assert_ne!(text::short_approval_id(&first), text::short_approval_id(&second));
+        assert_eq!(who("/principals/root"), "Hub owner");
+        assert_eq!(who("/principals/alex"), "Alex");
+        assert_eq!(who("/adapters/flow"), "a routine");
+    }
+
     #[test]
     fn activating_a_scene_names_the_devices_that_did_not_go_through() {
         let outcome = SceneOutcome {
@@ -2158,6 +2425,7 @@ mod tests {
             no_answer_names: vec!["Porch light".to_owned()],
             not_sent_names: vec!["Hall lamp".to_owned()],
             gone_names: vec!["old-lamp".to_owned()],
+            ..SceneOutcome::default()
         };
         assert_eq!(
             activated_line("Evening", 4, &outcome),

@@ -823,9 +823,40 @@ pub fn settled(name: &str, plan: &Planned, answer: &Value) -> String {
                 _ => format!("{name} is stopped"),
             }
         }),
+        schema if is_cover_family(schema) => cover_settled(name, answer),
         _ => None,
     }
     .unwrap_or_else(|| plan.done.clone())
+}
+
+/// Whether `schema` moves a blind, shade, curtain or garage door.
+fn is_cover_family(schema: &str) -> bool {
+    let family = schema.split_once('@').map_or(schema, |(family, _)| family);
+    let family = family.strip_suffix(".request").unwrap_or(family);
+    family == "blind" || COVER_FAMILIES.contains(&family)
+}
+
+/// What a blind or garage door said it is doing, from its answer: `Blinds is moving to 50%
+/// (now 40%)`, `Blinds position is 50%`, `Garage Door is opening`. Positions are the shared
+/// scale, 0.0 fully closed to 1.0 fully open. `None` when the answer says neither.
+fn cover_settled(name: &str, answer: &Value) -> Option<String> {
+    let percent = |key: &str| {
+        answer
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|fraction| (0.0..=1.0).contains(fraction))
+            .map(|fraction| (fraction * 100.0).round())
+    };
+    if let Some(target) = percent("target_position") {
+        return Some(match percent("position") {
+            Some(now) if now != target => format!("{name} is moving to {target}% (now {now}%)"),
+            _ => format!("{name} position is {target}%"),
+        });
+    }
+    match answer.get("state").and_then(Value::as_str)? {
+        state @ ("open" | "closed" | "opening" | "closing" | "stopped") => Some(format!("{name} is {state}")),
+        _ => None,
+    }
 }
 
 fn plan_setting(
@@ -1016,6 +1047,26 @@ mod tests {
         let speaker = device("Den", "Speaker", DeviceKind::MediaPlayer);
         let vol = plan(&speaker, &accepts(&["media_player@1"]), Action::Set(Setting::Volume, 30.0)).unwrap();
         assert_eq!(vol.payload, json!({"action": "set_volume", "volume": 0.3}));
+    }
+
+    #[test]
+    fn a_cover_or_blind_says_what_the_device_answered_not_what_was_asked() {
+        let blinds = device("Bedroom", "Blinds", DeviceKind::Cover);
+        let half = plan(&blinds, &accepts(&["blind@1"]), Action::Set(Setting::Position, 50.0)).unwrap();
+        let moving = json!({ "position": 0.4, "target_position": 0.5, "state": "opening" });
+        assert_eq!(settled("Blinds", &half, &moving), "Blinds is moving to 50% (now 40%)");
+        let there = json!({ "position": 0.5, "target_position": 0.5, "state": "stopped" });
+        assert_eq!(settled("Blinds", &half, &there), "Blinds position is 50%");
+        // A device that took something else is reported as it answered.
+        let other = json!({ "position": 1.0, "target_position": 0.01 });
+        assert_eq!(settled("Blinds", &half, &other), "Blinds is moving to 1% (now 100%)");
+
+        let door = device("Garage", "Garage Door", DeviceKind::GarageDoor);
+        let open = plan(&door, &accepts(&["cover@1"]), Action::Open).unwrap();
+        assert_eq!(settled("Garage Door", &open, &json!({ "state": "opening" })), "Garage Door is opening");
+        assert_eq!(settled("Garage Door", &open, &json!({ "state": "open" })), "Garage Door is open");
+        // An answer with nothing to read keeps the plan's words.
+        assert_eq!(settled("Garage Door", &open, &json!({ "action": "open" })), "Garage Door is open");
     }
 
     #[test]

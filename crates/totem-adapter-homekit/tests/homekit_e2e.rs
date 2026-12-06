@@ -1615,9 +1615,14 @@ fn state_response_for(request_schema: &str, payload: &Value) -> Option<(&'static
             }
         }
         "color_temp.request@1" => ("color_temp@1", json!({ "mireds": payload.get("mireds") })),
+        // The `cover@1` contract's request is an `action`; the door reports its target.
         "cover.request@1" => (
             "cover@1",
-            json!({ "target_state": payload.get("target_state") }),
+            json!({ "target_state": match payload.get("action").and_then(Value::as_str) {
+                Some("open") => "open",
+                Some("close") => "closed",
+                _ => return None,
+            } }),
         ),
         "blind.request@1" => (
             "blind@1",
