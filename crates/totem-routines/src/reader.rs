@@ -325,7 +325,7 @@ pub fn parse_in_home(
     }
 
     // One Unicode form, so a name typed with an accent after its letter is the same name.
-    let raw: Vec<char> = normalize_quotes(&sentence.nfc().collect::<Vec<char>>());
+    let raw: Vec<char> = normalize_meridiem(&normalize_quotes(&sentence.nfc().collect::<Vec<char>>()));
     let cleaned = clean_chars(&raw);
     if cleaned.is_empty() {
         let text = "What should this routine do, and when should it run?".to_owned();
@@ -1572,6 +1572,28 @@ fn mark_names(
     (out, names)
 }
 
+/// `8:00 p.m.` as `8:00 pm`: an `a.m.` or `p.m.` right after a number loses its dots.
+fn normalize_meridiem(chars: &[char]) -> Vec<char> {
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let after_number = out.iter().rev().find(|c| !c.is_whitespace()).is_some_and(char::is_ascii_digit);
+        let dotted = matches!(chars.get(i), Some('a' | 'A' | 'p' | 'P'))
+            && chars.get(i + 1) == Some(&'.')
+            && matches!(chars.get(i + 2), Some('m' | 'M'))
+            && chars.get(i + 3) == Some(&'.');
+        if after_number && dotted {
+            out.push(chars[i]);
+            out.push(chars[i + 2]);
+            i += 4;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Day names, Monday first.
 const DAY_NAMES: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 
@@ -1638,6 +1660,16 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
         (leads || joins(after) || near_day(i.checked_sub(1)) || near_day(Some(i + 1))).then_some(day)
     };
     let day_of = |i: usize| day_at(i);
+    // Only a dash (with or without spaces) between two words: `Mon-Fri`, or an en dash between full day names.
+    let dash_between = |i: usize| -> bool {
+        let (Some(left), Some(right)) = (spans.get(i), spans.get(i + 1)) else {
+            return false;
+        };
+        let between: String = chars[left.1..right.0].iter().filter(|c| !c.is_whitespace()).collect();
+        matches!(between.as_str(), "-" | "\u{2013}" | "\u{2014}")
+    };
+    // Character ranges to blank besides the words: the dash of a range.
+    let mut dashes: Vec<(usize, usize)> = Vec::new();
     let mut days = 0_u8;
     let mut used: Vec<usize> = Vec::new();
     let mut i = 0;
@@ -1648,10 +1680,18 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
         } else if matches!(word, "weekend" | "weekends") {
             Some((0x60, i))
         } else if let Some(first) = day_of(i) {
-            // `monday to friday`, `monday through friday`
+            // `monday to friday`, `monday through friday`, `mon-fri`
             let joiner = spans.get(i + 1).map(|s| s.2.as_str());
-            match (joiner, day_of(i + 2)) {
-                (Some("to" | "through" | "thru" | "till" | "until"), Some(last)) => {
+            let range = match (joiner, day_of(i + 2)) {
+                (Some("to" | "through" | "thru" | "till" | "until"), Some(last)) => Some((last, i + 2)),
+                _ if dash_between(i) => day_of(i + 1).map(|last| {
+                    dashes.push((spans[i].1, spans[i + 1].0));
+                    (last, i + 1)
+                }),
+                _ => None,
+            };
+            match range {
+                Some((last, last_word)) => {
                     let mut set = 0_u8;
                     let mut day = first;
                     loop {
@@ -1661,9 +1701,9 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
                         }
                         day = (day + 1) % 7;
                     }
-                    Some((set, i + 2))
+                    Some((set, last_word))
                 }
-                _ => Some((1 << first, i)),
+                None => Some((1 << first, i)),
             }
         } else {
             None
@@ -1691,6 +1731,11 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
     }
     for k in used {
         let (s, e, _) = spans[k];
+        for c in &mut chars[s..e] {
+            *c = ' ';
+        }
+    }
+    for (s, e) in dashes {
         for c in &mut chars[s..e] {
             *c = ' ';
         }
@@ -2975,6 +3020,24 @@ impl Parser<'_> {
         p1 == "the" && p2 == "sun" && matches!(p3.as_str(), "is" | "was")
     }
 
+    /// `at 7 am every day`, `at sunset daily`: the schedule words after a time go with it, as
+    /// they do before it.
+    fn absorb_schedule_after(&self, t: &[usize], end: usize) -> usize {
+        let mut e = end;
+        loop {
+            if SCHEDULE_PAIRS.iter().any(|w| self.lex.seq(t, e, w)) {
+                e += 2;
+                continue;
+            }
+            if matches!(self.w(t, e), "daily" | "nightly") {
+                e += 1;
+                continue;
+            }
+            break;
+        }
+        e
+    }
+
     fn absorb_schedule(&self, t: &[usize], start: usize) -> usize {
         let mut s = start;
         loop {
@@ -3625,6 +3688,7 @@ impl Parser<'_> {
         }
 
         start = self.absorb_schedule(t, start);
+        end = self.absorb_schedule_after(t, end);
         let source = self.text_range(t, start, end);
         let sun = |offset_min: i16| {
             if rise {
@@ -3674,6 +3738,7 @@ impl Parser<'_> {
             ClockRead::Missing => None,
             ClockRead::Ok(hour, minute) => {
                 let start = self.absorb_schedule(t, j);
+                let end = self.absorb_schedule_after(t, end);
                 let source = self.text_range(t, start, end);
                 self.record_trigger(ParsedTrigger::TimeOfDay { hour, minute }, None, &source);
                 // `at 7am and 8pm`: two times are two triggers.
@@ -6276,6 +6341,42 @@ mod tests {
         let range = parse("At 6:30 PM Monday to Thursday, turn on Living Ceiling", &things);
         assert_eq!(range.unresolved, Vec::<String>::new());
         assert_eq!(range.routine.days, Some(0x0F));
+        // A hyphenated range is a range too: "Mon-Fri" is Monday through Friday, never Monday
+        // and Friday.
+        for sentence in [
+            "At 7 am Mon-Fri, turn on Living Ceiling",
+            "At 7 am Mon - Fri, turn on Living Ceiling",
+            "At 7 am Monday\u{2013}Friday, turn on Living Ceiling",
+            "At 7 am on Mon-Fri, turn on Living Ceiling",
+        ] {
+            let hyphen = parse(sentence, &things);
+            assert_eq!(hyphen.unresolved, Vec::<String>::new(), "{sentence}");
+            assert_eq!(hyphen.routine.days, Some(0x1F), "{sentence}");
+            assert_eq!(hyphen.routine.trigger, Some(ParsedTrigger::TimeOfDay { hour: 7, minute: 0 }), "{sentence}");
+        }
+        // "every day" after the time reads as it does before it, and "p.m." as "pm".
+        for (sentence, hour) in [
+            ("At 7 AM every day, turn on Living Ceiling", 7),
+            ("At noon every day, turn on Living Ceiling", 12),
+            ("At 7 am daily, turn on Living Ceiling", 7),
+            ("At 8:00 p.m., turn on Living Ceiling", 20),
+            ("At 8 P.M. turn on Living Ceiling", 20),
+            ("At 6:15 a.m. every day, turn on Living Ceiling", 6),
+        ] {
+            let every = parse(sentence, &things);
+            assert_eq!(every.unresolved, Vec::<String>::new(), "{sentence}");
+            assert_eq!(every.questions, Vec::new(), "{sentence}");
+            let minute = if sentence.contains(":15") { 15 } else { 0 };
+            assert_eq!(every.routine.trigger, Some(ParsedTrigger::TimeOfDay { hour, minute }), "{sentence}");
+            assert_eq!(every.routine.actions.len(), 1, "{sentence}");
+        }
+        let sun = parse("At sunset every day, turn on Living Ceiling", &things);
+        assert_eq!(sun.unresolved, Vec::<String>::new());
+        assert_eq!(sun.routine.trigger, Some(ParsedTrigger::Sunset { offset_min: 0 }));
+        let weekend = parse("At 9 am Sat-Sun, turn on Living Ceiling", &things);
+        assert_eq!(weekend.routine.days, Some(0x60));
+        let around = parse("At 9 am Fri-Mon, turn on Living Ceiling", &things);
+        assert_eq!(around.routine.days, Some(0x71));
 
         // A quoted message keeps its day names.
         let quoted = parse("At 8am on weekends notify \"Sunday brunch\"", &things);
