@@ -1297,7 +1297,7 @@ fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
                     args.id, args.id
                 ))
             } else {
-                CliError::Runtime(err.to_string())
+                state_problem(&config, &err)
             }
         })?;
 
@@ -1382,7 +1382,7 @@ fn run_access_revoke(flag: Option<&Path>, args: AccessRevokeArgs) -> CliResult {
         .list_principals()?
         .into_iter()
         .any(|record| record.principal == principal);
-    if store.revoke_principal(&principal)? {
+    if store.revoke_principal(&principal).map_err(|err| state_problem(&config, &err))? {
         println!("Access removed for {}", args.id);
         println!(
             "  Its tokens no longer work. To give it access again: totemd access mint --id {} --role <role>",
@@ -1408,9 +1408,37 @@ fn open_state_store(config: &DaemonConfig) -> CliResult<StateStore> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    Ok(StateStore::open(&StateStorage::SqliteFile(
-        config.daemon.state_db.clone(),
-    ))?)
+    StateStore::open(&StateStorage::SqliteFile(config.daemon.state_db.clone()))
+        .map_err(|err| state_problem(config, &err))
+}
+
+/// A failure of the hub's state database in plain words: a data folder the hub may not write
+/// to, or a full disk, is said as that, naming the folder; anything else as it is.
+fn state_problem(config: &DaemonConfig, err: &dyn std::fmt::Display) -> CliError {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let folder = config
+        .daemon
+        .state_db
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(&config.daemon.data_dir)
+        .display()
+        .to_string();
+    if ["readonly database", "read-only", "permission denied", "operation not permitted", "unable to open database file"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        CliError::Runtime(format!(
+            "The hub may not write to its data folder {folder}. Nothing was changed. Let the hub's user write to that folder, then try again"
+        ))
+    } else if ["disk is full", "no space left", "quota"].iter().any(|needle| lower.contains(needle)) {
+        CliError::Runtime(format!(
+            "The disk the hub's data folder {folder} is on is full. Nothing was changed. Free some space, then try again"
+        ))
+    } else {
+        CliError::Runtime(raw)
+    }
 }
 
 fn load_persisted_flows(config: &DaemonConfig) -> CliResult<Vec<FlowSpec>> {
