@@ -306,6 +306,14 @@ pub fn protected_kind_schemas(record: &ThingRecord) -> impl Iterator<Item = &Sch
         .filter(|schema| PROTECTED_KIND_FAMILIES.contains(&device_family(schema.as_str())))
 }
 
+/// Whether `record` is a lock, garage door, cover, valve, the alarm or a printer that its
+/// reader may not read what makes it one (`may_receive` says what the reader may read): such a
+/// device is never shown to them, not by its battery nor by another everyday reading
+/// (`docs/security.md`).
+pub fn hidden_protected_kind(record: &ThingRecord, may_receive: impl Fn(&SchemaName) -> bool) -> bool {
+    is_protected_kind(derive_kind(record)) && !protected_kind_schemas(record).all(may_receive)
+}
+
 /// Derives the kind of a device from its schemas (and, for covers, its name and integration).
 pub fn derive_kind(record: &ThingRecord) -> DeviceKind {
     let families: Vec<&str> = all_schemas(record).map(device_family).collect();

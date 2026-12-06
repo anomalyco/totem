@@ -1417,6 +1417,11 @@ async fn handle_stream_events(
     let mut epoch_rx = session.watch_epoch();
     let initial_epoch = session.grant_epoch();
     let principal = session.principal().clone();
+    // Whether each device is a protected kind this reader may not see, by device, so a guest
+    // never hears a lock or a cover by its battery (`docs/security.md`). Kept for the stream:
+    // a change of what the reader may read ends the stream (its grant epoch changes).
+    let stream_session = session.clone();
+    let mut hidden: std::collections::HashMap<totem_core::ThingId, bool> = std::collections::HashMap::new();
 
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(
         capacity.clamp(16, SSE_WRITER_CHANNEL_CAPACITY),
@@ -1503,6 +1508,20 @@ async fn handle_stream_events(
                                 break;
                             }
                         }
+                    }
+                    let thing_id = delivery.event.thing_id;
+                    let is_hidden = *hidden.entry(thing_id).or_insert_with(|| {
+                        stream_session.thing_record(thing_id).is_some_and(|record| {
+                            devices::hidden_protected_kind(&record, |schema| {
+                                stream_session.may_receive(&record, schema)
+                            })
+                        })
+                    });
+                    if is_hidden {
+                        if let Some(ack) = delivery.ack {
+                            ack.ack();
+                        }
+                        continue;
                     }
                     let frame = EventFrame {
                         id: delivery.event.id,
@@ -1674,7 +1693,10 @@ async fn handle_list_paths(
     headers: HeaderMap,
 ) -> Result<Json<PathsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
-    let paths = session.list_paths().map_err(ApiError::from_core)?;
+    let mut paths = session.list_paths().map_err(ApiError::from_core)?;
+    // The app builds its Home from this list: a protected kind is left out for whoever the
+    // device list leaves it out for.
+    paths.retain(|record| !devices::hidden_protected_kind(record, |schema| session.may_receive(record, schema)));
     Ok(Json(PathsResponse { paths }))
 }
 
