@@ -644,6 +644,10 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
     let detail = detail_for(kind, f);
     let presence = presence(f, kind, &detail);
     let (mut subtitle, readout, mut alert) = describe(kind, f, &detail);
+    let group = group_parts(f);
+    if !group.is_empty() {
+        subtitle = join(&subtitle.into_iter().chain(group).collect::<Vec<_>>());
+    }
 
     if let Some(b) = battery
         && b.low
@@ -692,6 +696,28 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
         battery,
         detail,
     }
+}
+
+/// The schemas a group in the hub reports its members under, most specific first.
+const GROUP_SCHEMAS: &[&str] = &["group.light@1", "group.switch@1", "group.binary_sensor@1"];
+
+/// A group's combined state beside its own, in the hub's words: how many members are on when
+/// they differ (always, for sensors), and how many have not reported.
+fn group_parts(f: &DeviceFacts<'_>) -> Vec<String> {
+    let Some((schema, v)) = GROUP_SCHEMAS.iter().find_map(|s| f.get(s).map(|v| (*s, v))) else {
+        return Vec::new();
+    };
+    let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let (members, on, unknown) = (count("member_count"), count("on_count"), count("unknown_count"));
+    let sensors = schema == "group.binary_sensor@1" && members > unknown;
+    let mut parts = Vec::new();
+    if sensors || (on > 0 && on < members) {
+        parts.push(format!("{on} of {members} on"));
+    }
+    if unknown > 0 {
+        parts.push(format!("{unknown} of {members} not reporting"));
+    }
+    parts
 }
 
 fn battery_view(f: &DeviceFacts<'_>) -> Option<BatteryView> {
@@ -817,7 +843,9 @@ fn detail_for(kind: DeviceKind, f: &DeviceFacts<'_>) -> Detail {
 fn light_view(f: &DeviceFacts<'_>) -> LightView {
     let level = f
         .level_override
-        .or_else(|| f64_at(f.get("brightness@1"), "level").map(crate::state::normalize_brightness_unit));
+        .or_else(|| f64_at(f.get("brightness@1"), "level").map(crate::state::normalize_brightness_unit))
+        // A light group in the hub: the mean level of the members that said one.
+        .or_else(|| f64_at(f.get("group.light@1"), "brightness").map(crate::state::normalize_brightness_unit));
     let ct = f.get("color_temp@1");
     let kelvin = f64_at(ct, "kelvin")
         .or_else(|| f64_at(ct, "mireds").filter(|m| *m > 0.0).map(|m| 1_000_000.0 / m))
@@ -1707,6 +1735,44 @@ mod tests {
         let mut never = Fixture::new(&["switch@1"], &["switch@1"]);
         never.not_answering = Some(None);
         assert_eq!(never.view("Porch").subtitle.as_deref(), Some("Not answering"));
+    }
+
+    #[test]
+    fn a_group_says_how_many_of_its_members_are_on_and_switches_as_one() {
+        // A switch group in the hub: switch@1 for the group, group.switch@1 for its members.
+        let group = |counts: Value, on: Option<bool>| {
+            let mut f = Fixture::new(&["group.switch@1", "switch@1"], &["switch@1"])
+                .with("group.switch@1", counts);
+            if let Some(on) = on {
+                f = f.with("switch@1", json!({ "on": on }));
+            }
+            f.view("All lights")
+        };
+        let mixed = group(json!({"any_on": true, "all_on": false, "on_count": 1, "member_count": 2, "unknown_count": 0}), Some(true));
+        assert_eq!(mixed.kind, DeviceKind::Switch);
+        assert_eq!(mixed.subtitle.as_deref(), Some("On, 1 of 2 on"));
+        assert!(mixed.operable());
+        let all = group(json!({"any_on": true, "all_on": true, "on_count": 2, "member_count": 2, "unknown_count": 0}), Some(true));
+        assert_eq!(all.subtitle.as_deref(), Some("On"));
+        let off = group(json!({"any_on": false, "all_on": false, "on_count": 0, "member_count": 2, "unknown_count": 0}), Some(false));
+        assert_eq!(off.subtitle.as_deref(), Some("Off"));
+        // No member has reported: never "Off", and the hub's words for it.
+        let silent = group(json!({"any_on": false, "all_on": false, "on_count": 0, "member_count": 2, "unknown_count": 2}), None);
+        assert_eq!(silent.subtitle.as_deref(), Some("2 of 2 not reporting"));
+        let some = group(json!({"any_on": true, "all_on": false, "on_count": 1, "member_count": 3, "unknown_count": 1}), Some(true));
+        assert_eq!(some.subtitle.as_deref(), Some("On, 1 of 3 on, 1 of 3 not reporting"));
+        // A light group says its level like a light.
+        let lights = Fixture::new(&["group.light@1", "switch@1"], &["switch@1", "brightness@1"])
+            .with("group.light@1", json!({"any_on": true, "all_on": false, "on_count": 1, "member_count": 3, "unknown_count": 0, "brightness": 0.5}))
+            .with("switch@1", json!({ "on": true }))
+            .view("Downstairs");
+        assert_eq!(lights.subtitle.as_deref(), Some("On, 50%, 1 of 3 on"));
+        // Doors: a sensor group always says how many are on.
+        let doors = Fixture::new(&["group.binary_sensor@1"], &[])
+            .with("group.binary_sensor@1", json!({"any_on": true, "all_on": false, "on_count": 1, "member_count": 3, "unknown_count": 0}))
+            .view("Doors");
+        assert_eq!(doors.subtitle.as_deref(), Some("1 of 3 on"));
+        assert_eq!(doors.presence, Presence::Live);
     }
 
     #[test]
