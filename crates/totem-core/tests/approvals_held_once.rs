@@ -189,3 +189,23 @@ async fn expired_it_never_happens_even_when_allowed_afterwards() {
     assert!(home.bus.pending_ask_payload(ask.approval_id).is_none());
     assert!(handed_to_device(&home).is_empty());
 }
+
+#[tokio::test]
+async fn the_answer_says_who_allowed_it() {
+    let home = home();
+    let answers = home.bus.subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(SchemaName::parse("grant.approved@1").unwrap()),
+        ),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let (_sent, ask) = ask(&home, 60_000).await;
+    home.bus.submit_approval(&PrincipalId::root(), answer(&ask, true)).expect("allowed");
+    let audit = tokio::time::timeout(WAIT, answers.recv()).await.expect("recorded").expect("bus");
+    assert_eq!(audit.event.payload["approval_id"], json!(ask.approval_id));
+    assert_eq!(audit.event.payload["approved_by"], json!(PrincipalId::root()));
+    assert_eq!(audit.event.payload["requested_by"], json!(home.member));
+}

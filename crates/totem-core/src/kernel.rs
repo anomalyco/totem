@@ -3558,6 +3558,22 @@ pub fn rate_limited_rejection(retry_after_ms: u64) -> RejectionReason {
     RejectionReason::RateLimited { retry_after_ms }
 }
 
+/// The payload of the audit event for an approval decision: the answer itself, who asked
+/// for the change (`requested_by`) and who answered it (`approved_by`), so the home's activity
+/// says who allowed or denied what.
+pub fn approval_audit_payload(
+    approval: &GrantApprovalPayload,
+    requested_by: &PrincipalId,
+    approver: &PrincipalId,
+) -> serde_json::Value {
+    let mut payload = serde_json::to_value(approval).unwrap_or_default();
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("requested_by".to_string(), serde_json::json!(requested_by));
+        object.insert("approved_by".to_string(), serde_json::json!(approver));
+    }
+    payload
+}
+
 /// The reserved audit schema for an approval decision (C3).
 pub fn approval_audit_schema(approved: bool) -> SchemaName {
     if approved {
@@ -5173,7 +5189,7 @@ impl KernelState {
         let root_trace_id = self.ids.next_uuid();
         let audit_event = build_system_event(
             schema,
-            serde_json::to_value(&approval).unwrap_or_default(),
+            approval_audit_payload(&approval, &pending.ask.principal, &approver),
             None,
             EventKind::Fact,
             &self.bus_id,

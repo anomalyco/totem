@@ -1169,7 +1169,7 @@ impl EventBus {
                 .expect("entry verified above")
         };
 
-        let audit_payload = serde_json::to_value(&approval).unwrap_or_default();
+        let audit_payload = kernel::approval_audit_payload(&approval, &entry.ask.principal, approver);
         let audit_event = self.emit_system_event(
             kernel::approval_audit_schema(approval.approved),
             audit_payload,

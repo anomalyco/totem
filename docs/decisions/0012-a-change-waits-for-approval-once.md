@@ -3,8 +3,9 @@
 Status: proposed, needs both founders
 
 Records a change to `crates/totem-core/src/kernel.rs` (`same_change_waiting`,
-`ALREADY_WAITING_FOR_APPROVAL`, `KernelState::step_request`) and `crates/totem-core/src/bus.rs`
-(the request path, `EventBus::pending_ask_payload`).
+`ALREADY_WAITING_FOR_APPROVAL`, `KernelState::step_request`, `approval_audit_payload`) and
+`crates/totem-core/src/bus.rs` (the request path, `EventBus::pending_ask_payload`, the audit
+event of an answer).
 
 ## Problem
 
@@ -37,6 +38,10 @@ For the same change asked again:
 - When a request would be held and the same principal already has a held request on the same
   Thing, schema and payload, the new one is refused with `ALREADY_WAITING_FOR_APPROVAL`, in the
   pure core and in the bus alike. No second approval is raised; the first one is the one to answer.
+
+- The audit event of an answer (`grant.approved@1`, `grant.denied@1`) also says who asked
+  (`requested_by`) and who answered (`approved_by`), so activity can say who allowed what and
+  when, not only that something was allowed.
 
 Nothing else about holding changes: a held request still expires at its own deadline, is consumed
 by its one answer, and is gone after a restart.
