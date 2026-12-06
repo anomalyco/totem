@@ -96,7 +96,7 @@ access again, mint it again: it gets a new token, and the old one stays refused.
 | --- | --- |
 | `admin` | Everything, like your own token: every device, routines and scenes, integrations, activity history, and answering approvals. |
 | `family` | Control devices, see routines and scenes, and activate a scene. Locks, garage doors, covers, valves and the alarm need your approval first. Cannot answer approvals, not even their own. Cannot read the vault. |
-| `guest` | See devices and use a short list of everyday controls. Never locks, garage doors, covers, valves or the alarm. |
+| `guest` | See devices and use a short list of everyday controls. Never sees or uses locks, garage doors, covers, valves, the alarm or 3D printers, also those added after the token was made. |
 | `agent` | For assistants and scripts: lights, switches, climate, fans, media, scenes, and the numbers, choices, counters and timers that live in the hub, at most 30 actions a minute in all, and seeing routines. Never locks, garage doors, covers, valves or the alarm. Can never answer an approval. |
 
 A token keeps its role's access as described here, also when it was made by an older version of

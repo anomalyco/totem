@@ -199,6 +199,19 @@ impl PrincipalRole {
                 false,
             ));
         }
+        // Locks, garage doors, covers, valves, the alarm and printers are never shown to a guest,
+        // whenever they were added. A rule by kind, so what a guest sees never depends on
+        // whether a device was added before or after the guest's token was made.
+        for family in GUEST_UNSEEN_FAMILIES {
+            grants.push(rule(
+                principal,
+                BusAction::Receive,
+                any_target(),
+                SchemaPattern::Family(family.to_string()),
+                GrantEffect::Deny,
+                false,
+            ));
+        }
         // Routines and scenes stay hidden from guests; the answer to their own toggle does not.
         // Every message the routines engine answers or sends is refused but the toggle's, so a
         // message added to the engine later is hidden too.
@@ -463,6 +476,22 @@ const GUEST_FAMILIES: [&str; 10] = [
     "scene",
     "reading",
     "state",
+];
+
+/// The kinds of device a guest never sees: every family of the hub's protected devices (locks,
+/// garage doors and covers, valves, the alarm, 3D printers), the states they report and the
+/// requests they take.
+const GUEST_UNSEEN_FAMILIES: [&str; 10] = [
+    "lock",
+    "cover",
+    "valve",
+    "alarm",
+    "alarm.control",
+    "alarm.event",
+    "security",
+    "security_system",
+    "security_system.request",
+    "printer3d",
 ];
 
 /// The routines engine's message families a guest never hears: every one but the toggle's.
