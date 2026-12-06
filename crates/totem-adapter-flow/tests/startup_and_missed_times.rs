@@ -345,6 +345,20 @@ async fn a_routine_due_while_the_hub_starts_waits_for_its_device_and_runs_once()
 }
 
 #[tokio::test]
+async fn a_run_at_its_time_is_told_by_the_hubs_clock_whatever_the_day_it_is_now() {
+    // A minute before midnight on a day years away: the run is kept at the clock's time, and
+    // its words never say another day.
+    let hub = start(vec![porch_at(23, 59)], "UTC", kept_through(at(2031, 3, 1, 23, 58, 9)), true, true).await;
+    hub.tick(at(2031, 3, 1, 23, 59, 9)).await;
+    eventually("the porch to be asked", || hub.porch_requests() == 1).await;
+    let run = hub.run_of("flow-porch").await;
+    assert_eq!(run.outcome, RunOutcome::Ran, "{run:?}");
+    assert_eq!(run.summary, "Ran at 11:59 PM.");
+    assert_eq!(run.at, at(2031, 3, 1, 23, 59, 9));
+    assert_eq!(run.due_at, Some(at(2031, 3, 1, 23, 59, 0)));
+}
+
+#[tokio::test]
 async fn a_time_missed_while_the_hub_was_down_runs_late_within_the_window_and_says_so() {
     let hub = start(vec![porch_at(7, 0)], "Asia/Dhaka", kept_through(at(2026, 12, 5, 0, 50, 9)), true, true).await;
     // 7:00 in Dhaka is 01:00 UTC; the hub is back at 7:10.

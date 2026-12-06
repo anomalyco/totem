@@ -578,7 +578,7 @@ impl FlowShared {
             return None;
         }
         let states = self.states.lock();
-        conditions::first_unmet_condition_in(&spec.conditions, trigger, chrono::Utc::now(), &*states, &self.zone)
+        conditions::first_unmet_condition_in(&spec.conditions, trigger, timing::time_of(trigger), &*states, &self.zone)
     }
 
     /// Whether the hub has finished starting.
@@ -3239,7 +3239,7 @@ fn run_record(
     skipped: Option<Option<&conditions::StateCondition>>,
     due: Option<DueRun>,
 ) -> RoutineRun {
-    let now = due.map_or_else(chrono::Utc::now, |due| due.now);
+    let now = due.map_or_else(|| timing::time_of(trigger), |due| due.now);
     let time_routine = timing::is_time_routine(spec);
     let due_at = match due {
         Some(due) => Some(due.at),

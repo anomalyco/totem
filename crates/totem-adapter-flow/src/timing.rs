@@ -230,6 +230,16 @@ pub fn tick_time(event: &Event) -> DateTime<Utc> {
         .map_or(event.timestamp, |at| at.with_timezone(&Utc))
 }
 
+/// The time of day for whatever `trigger` sets off: a clock tick's own time, which is the hub's
+/// clock, or the time now for anything else.
+pub fn time_of(trigger: &Event) -> DateTime<Utc> {
+    if trigger.schema == totem_adapter_sdk::schemas::clock_tick() {
+        tick_time(trigger)
+    } else {
+        Utc::now()
+    }
+}
+
 /// The latest minute in `(after, through]` at which time routine `spec` was due, read with
 /// `tick` as the clock event, or `None`. Looks back at most [`MAX_MISSED_LOOKBACK_DAYS`].
 pub fn latest_due(
