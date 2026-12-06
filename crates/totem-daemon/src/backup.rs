@@ -154,6 +154,9 @@ pub enum BackupError {
     /// A file was to be written where there is a folder.
     #[error("'{}' is a folder", .0.display())]
     IsAFolder(PathBuf),
+    /// A restore found a folder in its target where the backup has a file. Nothing was changed.
+    #[error("'{}' is a folder where the backup has a file", .0.display())]
+    FolderInTheWay(PathBuf),
     /// The restored home could not be put in place, and the old one could not be moved back
     /// either: it is kept, whole, at `old`.
     #[error("the old home could not be put back; it is kept whole at '{}': {source}", .old.display())]
@@ -1218,7 +1221,15 @@ pub fn restore_encrypted_backup_into_folder(
     if let Some(temp) = &config_temp {
         ensure_safe_target(outside_config.unwrap_or(temp.path()))?;
     }
-    let (mut report, written) = write_restored(opened, &targets)?;
+    // A folder in the way is named where the person has it, in the target, never in the
+    // staging folder the restore works in.
+    let (mut report, written) = write_restored(opened, &targets).map_err(|err| match err {
+        BackupError::IsAFolder(path) => match path.strip_prefix(staging.path()) {
+            Ok(inside) => BackupError::FolderInTheWay(target_dir.join(inside)),
+            Err(_) => BackupError::FolderInTheWay(path),
+        },
+        other => other,
+    })?;
 
     // Every file reads back as the backup holds it before anything is swapped.
     for (path, expected) in &written {

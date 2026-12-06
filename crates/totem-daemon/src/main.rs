@@ -1011,6 +1011,11 @@ fn backup_failed(err: BackupError) -> CliError {
             path.display(),
             path.join("home.totembak").display()
         ),
+        BackupError::FolderInTheWay(path) => format!(
+            "{} is a folder, where the backup has a file. Fix: move that folder away (or \
+             remove it), then restore again",
+            path.display()
+        ),
         BackupError::NotAFolder(path) => format!(
             "{} is a file, not a folder. Fix: choose a folder with --target-dir",
             path.display()
