@@ -212,7 +212,7 @@ pub async fn device<W: Write>(hub: &Hub, command: &DevicesCommand, out: &mut W) 
             let room = match (to, no_room) {
                 (Some(room), false) => {
                     let rooms = rooms_of(hub).await?;
-                    Some(pick_room(&rooms, room)?.id.clone())
+                    room_to_move_to(&rooms, room)?
                 }
                 _ => None,
             };
@@ -277,6 +277,15 @@ fn same_name_in_place(devices: &[Device], chosen: &Device, name: &str) -> Option
     ))
 }
 
+/// The room `--to` names, or `None` for "No room": no room can be called that, so it means
+/// what `--no-room` means.
+fn room_to_move_to(rooms: &[Room], to: &str) -> Result<Option<String>, Problem> {
+    if find::normalize(to) == find::normalize(NO_ROOM) {
+        return Ok(None);
+    }
+    Ok(Some(pick_room(rooms, to)?.id.clone()))
+}
+
 /// The room a device is in, in words: its room's name, or "No room".
 pub fn room_label(device: &Device) -> String {
     device.room.clone().unwrap_or_else(|| NO_ROOM.to_owned())
@@ -317,5 +326,15 @@ mod name_tests {
         assert!(said.contains("already a device called Hallway in no room"), "{said}");
         assert!(same_name_in_place(&devices, &devices[1], "Lamp").is_none(), "another room");
         assert!(same_name_in_place(&devices, &devices[0], "Hallway").is_none(), "its own name");
+    }
+
+    /// "No room" is how devices in no room are shown, and no room can be called that: moving a
+    /// device to it takes the device out of its room.
+    #[test]
+    fn moving_a_device_to_no_room_takes_it_out_of_its_room() {
+        let rooms = vec![Room { id: "room".into(), name: "Room".into(), device_count: 1 }];
+        assert_eq!(room_to_move_to(&rooms, "No room").expect("understood"), None);
+        assert_eq!(room_to_move_to(&rooms, "no  ROOM").expect("understood"), None);
+        assert_eq!(room_to_move_to(&rooms, "Room").expect("a room"), Some("room".to_owned()));
     }
 }
