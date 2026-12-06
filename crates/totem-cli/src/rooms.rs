@@ -237,7 +237,7 @@ pub async fn device<W: Write>(hub: &Hub, command: &DevicesCommand, out: &mut W) 
         DevicesCommand::Rename { device, to, own_name } => {
             let chosen = pick_device(&devices, device)?;
             let name = if *own_name { None } else { to.as_deref() };
-            if let Some(problem) = name.and_then(|name| same_name_in_place(&devices, chosen, name)) {
+            if let Some(problem) = same_name_in_place(&devices, chosen, name.unwrap_or(&chosen.own_name)) {
                 return Err(problem);
             }
             let renamed = hub
@@ -259,23 +259,35 @@ pub async fn device<W: Write>(hub: &Hub, command: &DevicesCommand, out: &mut W) 
     }
 }
 
-/// Refuses a name another device already has in the same room (or, like it, in no room): the
-/// two would then be told apart only by their paths.
+/// Refuses a name another device already has in the same room (or, like it, in no room), as
+/// its name or as its own name: the two would then be told apart only by their paths.
 fn same_name_in_place(devices: &[Device], chosen: &Device, name: &str) -> Option<Problem> {
     let wanted = find::normalize(name);
-    let other = devices.iter().find(|other| {
-        other.id != chosen.id && other.room == chosen.room && find::normalize(&other.name) == wanted
-    })?;
-    let place = match other.room.as_deref() {
+    let here = || devices.iter().filter(|other| other.id != chosen.id && other.room == chosen.room);
+    let place = |other: &Device| match other.room.as_deref() {
         Some(room) => format!("in {room}"),
         None => "in no room".to_owned(),
     };
+    if let Some(other) = here().find(|other| find::normalize(&other.name) == wanted) {
+        return Some(Problem::usage(
+            "duplicate_name",
+            format!(
+                "There is already a device called {} {}. Choose another name, or move one of them \
+                 to another room first with `totem devices move`.",
+                other.name,
+                place(other)
+            ),
+        ));
+    }
+    let other = here().find(|other| find::normalize(&other.own_name) == wanted)?;
     Some(Problem::usage(
         "duplicate_name",
         format!(
-            "There is already a device called {} {place}. Choose another name, or move one of them \
-             to another room first with `totem devices move`.",
-            other.name
+            "{name} is the own name of {} {} ({}), which its integration keeps for it, so this \
+             device can't be given it. Choose another name.",
+            other.name,
+            place(other),
+            other.path.as_str()
         ),
     ))
 }

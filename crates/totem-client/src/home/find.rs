@@ -4,7 +4,8 @@
 //! name ("Living Room/Ceiling Lamp" or "living room ceiling lamp"), case-insensitively. The room
 //! and the name are the ones the hub lists (`room` and `name` of each device), so a device the
 //! person moved or renamed is found by its new room and name; a device in no room is found by
-//! its name alone. Its own name still finds it when no device has that name. A
+//! its name alone. Its own name still finds it when no device has that name; when a device in
+//! its room is called that, both are offered. A
 //! name that fits more than one device is never guessed at: the caller gets every candidate
 //! so it can ask which one. Pure: no I/O.
 
@@ -181,11 +182,19 @@ pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> 
 
     // A device in no room is labelled by its name alone, so its whole label matching is no
     // better than another device's name matching: both are exact, and both are offered.
-    let exact: Vec<&Device> = devices
+    let mut exact: Vec<&Device> = devices
         .iter()
         .filter(|d| full(d) == q || normalize(&d.name) == q)
         .collect();
     if !exact.is_empty() {
+        // A device in the same room whose own name is the one asked for is offered too: the
+        // name could mean either, so it is never guessed.
+        let clashing: Vec<&Device> = devices
+            .iter()
+            .filter(|d| normalize(&d.own_name) == q && !exact.iter().any(|e| e.path == d.path))
+            .filter(|d| exact.iter().any(|e| e.room_id == d.room_id))
+            .collect();
+        exact.extend(clashing);
         return one_or_many(exact);
     }
     let exact_own: Vec<&Device> = devices.iter().filter(|d| normalize(&d.own_name) == q).collect();
@@ -491,5 +500,31 @@ pub(crate) mod tests {
         assert_eq!(name(find_device(&devices, "visitors")), "Study/Visitors");
         // Its own name still finds it.
         assert_eq!(name(find_device(&devices, "guest mode")), "Study/Visitors");
+    }
+
+    #[test]
+    fn a_name_that_is_another_devices_own_name_in_its_room_is_never_guessed() {
+        // Two switches in no room: the porch light was renamed Counter, and the counter was
+        // then given the porch light's own name.
+        let mut porch = device("", "Counter", DeviceKind::Switch);
+        porch.own_name = "Porch light".to_owned();
+        let mut counter = device("", "Porch light", DeviceKind::Switch);
+        counter.own_name = "Counter".to_owned();
+        let devices = vec![porch, counter];
+        match find_device(&devices, "porch light") {
+            Found::Many(both) => assert_eq!(both.len(), 2, "{both:?}"),
+            other => panic!("both are offered, never one guessed: {other:?}"),
+        }
+        match find_device(&devices, "counter") {
+            Found::Many(both) => assert_eq!(both.len(), 2, "{both:?}"),
+            other => panic!("both are offered, never one guessed: {other:?}"),
+        }
+        // In another room the own name is no clash: the shown name finds its device.
+        let mut kitchen = device("Kitchen", "Lamp", DeviceKind::Light);
+        kitchen.own_name = "Desk".to_owned();
+        let mut study = device("Study", "Reading", DeviceKind::Light);
+        study.own_name = "Lamp".to_owned();
+        let devices = vec![kitchen, study];
+        assert!(matches!(find_device(&devices, "lamp"), Found::One(found) if found.name == "Lamp"));
     }
 }
