@@ -1490,12 +1490,9 @@ pub fn restore_leftovers(target_dir: &Path) -> Vec<RestoreLeftover> {
         .flatten()
         .filter_map(|entry| {
             let file_name = entry.file_name().to_string_lossy().into_owned();
-            let (kind, suffix) = if let Some(suffix) = file_name.strip_prefix(&building) {
-                (LeftoverKind::Building, suffix.to_owned())
-            } else if let Some(suffix) = file_name.strip_prefix(&set_aside) {
-                (LeftoverKind::SetAside, suffix.to_owned())
-            } else {
-                return None;
+            let (kind, suffix) = match file_name.strip_prefix(&building) {
+                Some(suffix) => (LeftoverKind::Building, suffix.to_owned()),
+                None => (LeftoverKind::SetAside, file_name.strip_prefix(&set_aside)?.to_owned()),
             };
             let meta = std::fs::symlink_metadata(entry.path()).ok()?;
             if !is_restore_suffix(&suffix) || meta.file_type().is_symlink() || !meta.is_dir() {
