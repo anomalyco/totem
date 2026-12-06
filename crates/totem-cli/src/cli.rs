@@ -467,7 +467,10 @@ Run totem integrations available <name> to see an integration's settings.")]
     /// Change an integration's settings: totem integrations change weather --set latitude=48.85
     #[command(after_help = "A saved password or key is replaced by giving it again with \
 --secret-env KEY=VARIABLE or --secret-stdin KEY, and forgotten with --clear KEY, for example \
---clear devices.1.password. Run totem integrations settings <name> to see what is saved.")]
+--clear devices.1.password. One device of a list is removed with --remove devices.Kitchen (or \
+its number, devices.2), and one is added with --add, for example --add devices.name=Kitchen \
+--add devices.host=192.168.1.21; give its password as devices.new.password. Numbers are the \
+ones totem integrations settings <name> shows.")]
     Change {
         #[command(flatten)]
         name: IntegrationName,
@@ -478,6 +481,16 @@ Run totem integrations available <name> to see an integration's settings.")]
         /// Forget a saved password or key, as KEY (repeatable): devices.1.password
         #[arg(long = "clear", value_name = "KEY")]
         clear: Vec<String>,
+
+        /// Remove one device of a list, by its name or number, as LIST.DEVICE (repeatable):
+        /// devices.Kitchen or devices.2
+        #[arg(long = "remove", value_name = "LIST.DEVICE")]
+        remove: Vec<String>,
+
+        /// Add one device to the end of a list, as LIST.KEY=VALUE (repeatable: every --add for
+        /// one list makes one device): devices.name=Kitchen
+        #[arg(long = "add", value_name = "LIST.KEY=VALUE")]
+        add: Vec<String>,
     },
 
     /// Turn an integration off, keeping its settings

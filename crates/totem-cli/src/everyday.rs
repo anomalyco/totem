@@ -673,7 +673,7 @@ async fn run_action<W: Write, E: Write>(
     let accepted = hub.accepted(device).await?;
     let done_words = control::done_words(&action);
     let plan = control::plan(device, &accepted, action)
-        .map_err(|cannot| Problem::usage("not_supported", cannot.0))?;
+        .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
     if needs_confirmation(device) && !wait.yes {
         if !confirm.interactive {
             return Err(Problem::usage(

@@ -793,9 +793,15 @@ pub fn helper_refusal(name: &str, plan: &Planned, answer: &Value) -> Option<Stri
                 "{name} has no option \"{option}\". Run `totem devices` to see its options."
             ))
         }
-        (NUMBER_REQUEST | COUNTER_REQUEST, "out_of_range") => Some(format!(
-            "{name} can't be set to that: it is outside the range it takes. Run `totem devices` to see it."
-        )),
+        (NUMBER_REQUEST | COUNTER_REQUEST, "out_of_range") => Some(
+            match answer.get("message").and_then(Value::as_str).filter(|said| said.contains(" to ")) {
+                // The helper says the range: `value 101 is outside the range it takes, 0 to 100`.
+                Some(said) => format!("{name} can't be set to that: {}.", said.trim_end_matches('.')),
+                None => format!(
+                    "{name} can't be set to that: it is outside the range it takes. Run `totem devices` to see it."
+                ),
+            },
+        ),
         (NUMBER_REQUEST | SELECT_REQUEST | COUNTER_REQUEST | TIMER_REQUEST, "missing_value" | "invalid_request") => {
             Some(format!("{name} didn't take that, so nothing changed."))
         }

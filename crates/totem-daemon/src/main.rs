@@ -430,7 +430,15 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    let start_fut = DaemonRuntime::start(config.clone());
+    // The hub is up at once: nothing here waits on a device, and each integration says in the
+    // log when it knows whether it works.
+    let start_fut = DaemonRuntime::start_with_options(
+        config.clone(),
+        totem_daemon::runtime::DaemonOptions {
+            answer_at_once: true,
+            ..Default::default()
+        },
+    );
     tokio::pin!(start_fut);
 
     let started = {
@@ -1010,6 +1018,11 @@ fn backup_failed(err: BackupError) -> CliError {
              example --output {}",
             path.display(),
             path.join("home.totembak").display()
+        ),
+        BackupError::FolderInTheWay(path) => format!(
+            "{} is a folder, where the backup has a file. Fix: move that folder away (or \
+             remove it), then restore again",
+            path.display()
         ),
         BackupError::NotAFolder(path) => format!(
             "{} is a file, not a folder. Fix: choose a folder with --target-dir",

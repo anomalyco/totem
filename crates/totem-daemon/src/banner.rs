@@ -138,7 +138,24 @@ pub fn render(input: &BannerInput<'_>) -> String {
         n => format!("{n} integrations"),
     };
     out.push_str(&format!("  {:<10}{running_text}\n", "Running"));
+    // The hub is up before its integrations know whether their devices answer.
+    let starting: Vec<&str> = input
+        .integrations
+        .iter()
+        .filter(|status| status.state == IntegrationState::Starting)
+        .map(|status| status.name.as_str())
+        .collect();
+    if !starting.is_empty() {
+        out.push_str(&format!(
+            "  {:<10}{} (each says here when it works, or what is wrong)\n",
+            "Starting",
+            starting.join(", ")
+        ));
+    }
     for status in &input.integrations {
+        if status.state == IntegrationState::Starting {
+            continue;
+        }
         if let Some(line) = status.problem_line(input.now_ms) {
             out.push_str(&format!("  {:<10}{line}\n", "Problem"));
         }

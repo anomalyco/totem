@@ -177,13 +177,41 @@ fn not_answering_sentence(names: &[String]) -> String {
 
 /// [`plain_failure`] for an integration that could not start, naming the devices in `names`
 /// when what went wrong is that they did not answer.
-pub fn named_failure(raw: &str, names: &totem_adapter_sdk::names::TypedNames) -> String {
+pub fn named_failure(id: &str, raw: &str, names: &totem_adapter_sdk::names::TypedNames) -> String {
     let plain = plain_failure(raw);
     let all: Vec<String> = names.iter().map(|(_, name)| name.to_string()).collect();
     if says_not_answering(&plain) && !all.is_empty() {
         return not_answering_sentence(&all);
     }
-    plain
+    in_words_of(id, &plain)
+}
+
+/// What integration `id` reaches, when that is not a device: a broker, a server or a service.
+fn what_it_reaches(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "mqtt" => "the MQTT broker",
+        "ha_bridge" => "Home Assistant",
+        "unifi" => "the UniFi console",
+        "federation" => "the linked hub",
+        "weather" => "the weather service",
+        "calendar" => "the calendar server",
+        _ => return None,
+    })
+}
+
+/// `sentence` (from [`plain_failure`]) in the words of integration `id`: a broker or a server
+/// it reaches is called what it is, never "the device".
+pub fn in_words_of(id: &str, sentence: &str) -> String {
+    let Some(noun) = what_it_reaches(id) else {
+        return sentence.to_string();
+    };
+    let capital = capitalise(noun);
+    sentence
+        .replace("at that address", &format!("at {noun}'s address"))
+        .replace("The device's", &format!("{capital}'s"))
+        .replace("the device's", &format!("{noun}'s"))
+        .replace("The device", &capital)
+        .replace("the device", noun)
 }
 
 /// [`running_health`], naming each part's device by the name it was given (`name_of`) where its
@@ -319,8 +347,20 @@ fn part_names(
     Vec::new()
 }
 
-/// [`integration_health`], naming each device that does not answer by the name in `names`.
+/// [`integration_health`], naming each device that does not answer by the name in `names`, and
+/// a broker or server the integration reaches by what it is ([`in_words_of`]).
 pub fn integration_health_named(
+    id: &str,
+    reports: &[totem_adapter_sdk::HealthReport],
+    parts: usize,
+    waited: Duration,
+    names: &totem_adapter_sdk::names::TypedNames,
+) -> (IntegrationState, Option<String>, Option<i64>) {
+    let (state, message, retry_at) = health_in_device_words(id, reports, parts, waited, names);
+    (state, message.map(|message| in_words_of(id, &message)), retry_at)
+}
+
+fn health_in_device_words(
     id: &str,
     reports: &[totem_adapter_sdk::HealthReport],
     parts: usize,
@@ -533,6 +573,7 @@ pub fn display_name(id: &str) -> &str {
         "recorder" => "Activity history",
         "flows" => "Routines",
         "clock" => "Clock",
+        "vault" => "Vault",
         other => other,
     }
 }
@@ -543,6 +584,7 @@ pub const SOFT_HUB_PARTS: &[(&str, &str, &str)] = &[
     ("recorder", "Activity is not being recorded", "[recorder] db_path"),
     ("flows", "Routines are not running", "the [flows] section"),
     ("clock", "Timed routines are not running", "the [clock] schedules"),
+    ("vault", "The vault will not open at the next start", "the hub's vault.key file"),
 ];
 
 /// One sentence for a soft hub part that could not start or stopped: what no longer
@@ -576,6 +618,12 @@ pub fn plain_failure(raw: &str) -> String {
 
     let lower = raw.to_ascii_lowercase();
     let known = [
+        // Something answered, but with an HTTP status this kind of device never gives.
+        ("unexpected status 401", "The device refused the saved sign-in"),
+        ("unexpected status 403", "The device refused the saved sign-in"),
+        ("unexpected status 404", WRONG_KIND_FAILURE),
+        ("unexpected status 5", "The device answered with an error of its own. Check that it is working, or restart it"),
+        ("unexpected status", WRONG_KIND_FAILURE),
         ("connection refused", "Could not connect: nothing is answering at that address"),
         ("could not open a tcp connection", "Could not connect: the device did not answer"),
         ("transport disconnected", "The device closed the connection. Check that it is on and working"),
@@ -624,6 +672,10 @@ pub fn plain_failure(raw: &str) -> String {
 pub const ADDRESS_NOT_LOCAL_FAILURE: &str =
     "Its address is not on your home network, so the hub will not send its saved key there. Use the device's address on your home network, like 192.168.1.20";
 
+/// Shown when something answered at the address, but not as the device would.
+pub const WRONG_KIND_FAILURE: &str =
+    "Something answered at that address, but not the way this kind of device does. Check the address in the integration's settings";
+
 /// Shown when a password or key an integration needs is not in the hub's vault.
 pub const MISSING_SAVED_KEY_FAILURE: &str =
     "A password or key it needs is not in the hub's vault. Enter it again in the integration's settings, or, when it is set in totem.toml, save it with `totemd vault seal-secret`";
@@ -669,6 +721,7 @@ fn strip_wrappers(raw: &str) -> &str {
             "io error: ",
             "transport error: ",
             "runtime error: ",
+            "algebra error: ",
             // How an SDK integration's readiness carries the reason it stopped with.
             "protocol error: ",
         ] {
@@ -1008,10 +1061,10 @@ mod tests {
         );
         // An integration that could not start because its devices did not answer names them.
         assert_eq!(
-            named_failure("adapter 'wled' did not become ready within 10s", &one),
+            named_failure("wled", "adapter 'wled' did not become ready within 10s", &one),
             "Bedroom TV is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right"
         );
-        assert_eq!(named_failure("401 Unauthorized", &one), "The device refused the saved sign-in");
+        assert_eq!(named_failure("wled", "401 Unauthorized", &one), "The device refused the saved sign-in");
         // A wrong password is not a device that does not answer.
         let refused = HealthReport::disconnected("wled-cafe-strip", "401 Unauthorized");
         let (_, message, _) = integration_health_named("wled", &[refused], 1, soon, &names);
@@ -1102,6 +1155,41 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_is_not_the_devices_reads_plainly() {
+        let raw = "adapter 'shelly' failed: algebra error: unexpected status 404: Shelly.GetStatus returned HTTP 404";
+        let plain = plain_failure(raw);
+        assert_eq!(
+            plain,
+            "Something answered at that address, but not the way this kind of device does. Check the address in the integration's settings"
+        );
+        let refused = plain_failure("algebra error: unexpected status 401: Shelly.GetStatus returned HTTP 401");
+        assert_eq!(refused, "The device refused the saved sign-in");
+        let broken = plain_failure("algebra error: unexpected status 500: Shelly RPC returned HTTP 500");
+        assert_eq!(broken, "The device answered with an error of its own. Check that it is working, or restart it");
+    }
+
+    #[test]
+    fn a_broker_or_a_server_is_never_called_the_device() {
+        use totem_adapter_sdk::HealthReport;
+        let down = HealthReport::disconnected("mqtt", "timed out");
+        let (_, message, _) = integration_health("mqtt", &[down], 1, Duration::ZERO);
+        assert_eq!(message.as_deref(), Some("Could not connect: the MQTT broker did not answer in time"));
+        assert_eq!(
+            named_failure("mqtt", "Connection refused (os error 61)", &Default::default()),
+            "Could not connect: nothing is answering at the MQTT broker's address"
+        );
+        assert_eq!(
+            named_failure("ha_bridge", "timed out", &Default::default()),
+            "Could not connect: Home Assistant did not answer in time"
+        );
+        // A device integration still says the device.
+        assert_eq!(
+            named_failure("wled", "timed out", &Default::default()),
+            "Could not connect: the device did not answer in time"
+        );
+    }
+
+    #[test]
     fn a_device_that_cannot_be_reached_over_tcp_reads_plainly() {
         let plain = plain_failure(
             "Transport disconnected: could not open a TCP connection to '10.255.255.23' on port 6053",
@@ -1122,7 +1210,8 @@ mod tests {
             // Its own time has passed and nothing answered: not answering, in plain words.
             let (state, message, _) = integration_health(id, &[], 1, within);
             assert_eq!(state, IntegrationState::Retrying, "{id}");
-            assert_eq!(message.as_deref(), Some("Could not connect: the device did not answer in time"), "{id}");
+            let expected = in_words_of(id, "Could not connect: the device did not answer in time");
+            assert_eq!(message.as_deref(), Some(expected.as_str()), "{id}");
         }
         // One of two devices answered and the other never did: says so once the time is up.
         let up = HealthReport::running("a");

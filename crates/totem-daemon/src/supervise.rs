@@ -164,8 +164,11 @@ fn log_health(
 ) {
     match (state, message) {
         (IntegrationState::Running, None) => {
+            // The hub said it was running before its integrations knew: each says when it does.
             if last_logged.take().is_some() {
                 tracing::info!("{name} is working again");
+            } else {
+                tracing::info!("{name} is working");
             }
         }
         (_, Some(message)) if last_logged.as_deref() != Some(message) => {
@@ -282,7 +285,7 @@ pub async fn supervise_integration(
         let fault = totem_adapter_sdk::panic_detail(&raw_failure).map(str::to_string);
         let message = match fault {
             Some(_) => totem_adapter_sdk::PANIC_REASON.to_string(),
-            None => named_failure(&raw_failure, &attempt.names),
+            None => named_failure(id, &raw_failure, &attempt.names),
         };
         let delay = backoff.next_delay();
         let retry_at = now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(0));

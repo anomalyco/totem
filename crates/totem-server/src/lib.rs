@@ -1277,6 +1277,8 @@ async fn handle_list_approvals(
         index.prune_expired(now);
         index.tracked()
     };
+    // A device is named in an approval as everywhere else: by the name the person gave it.
+    let layout = rooms::current_layout(&state).await;
     let mut approvals = Vec::new();
     for mut entry in tracked {
         // The bus's pending table is the truth; the index only names candidates.
@@ -1299,7 +1301,14 @@ async fn handle_list_approvals(
                             let in_flight = state.approvals.in_flight();
                             approvals::verified_payload(&entry.ask, &in_flight).cloned()
                         });
-                    approvals.push(approvals::to_pending_approval(&entry, payload.as_ref()));
+                    let mut pending = approvals::to_pending_approval(&entry, payload.as_ref());
+                    pending.device_name = totem_routines::rooms::device_name(
+                        pending.device_path.as_str(),
+                        &pending.device_name,
+                        &layout,
+                    )
+                    .to_owned();
+                    approvals.push(pending);
                 }
             }
             None => state.approvals.index().forget(entry.ask.approval_id),
@@ -1610,6 +1619,20 @@ async fn handle_submit_request(
         && totem_protocol::answer::Refusal::of(&outcome.payload)
             == Some(totem_protocol::answer::Refusal::NotAccepted)
     {
+        // A value outside the range a device takes: the range is the answer, so say it.
+        let out_of_range = outcome.payload.get("code").and_then(serde_json::Value::as_str) == Some("out_of_range");
+        if let Some(said) = outcome
+            .payload
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|_| out_of_range)
+        {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_payload",
+                format!("The device does not take that value: {}.", said.trim_end_matches('.')),
+            ));
+        }
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_payload",

@@ -96,7 +96,9 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         IntegrationsCommand::Continue { pairing } => continue_pairing(hub, pairing, out).await,
         IntegrationsCommand::Cancel { pairing } => cancel_pairing(hub, pairing, out).await,
         IntegrationsCommand::Settings(name) => settings(hub, name, out).await,
-        IntegrationsCommand::Change { name, settings, clear } => change(hub, name, settings, clear, console, out).await,
+        IntegrationsCommand::Change { name, settings, clear, remove, add } => {
+            change(hub, name, settings, clear, ListChanges { remove, add }, console, out).await
+        }
         IntegrationsCommand::Off(name) => turn(hub, name, false, out).await,
         IntegrationsCommand::On(name) => turn(hub, name, true, out).await,
         IntegrationsCommand::Remove { name, yes } => remove(hub, name, *yes, console, out, err).await,
@@ -680,15 +682,30 @@ async fn settings<W: Write>(hub: &Hub, name: &IntegrationName, out: &mut W) -> D
     print(out, &text)
 }
 
+/// What `totem integrations change` was asked to do to the lists: devices to remove, and
+/// settings of one device to add to each list.
+struct ListChanges<'a> {
+    remove: &'a [String],
+    add: &'a [String],
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn change<R: BufRead, W: Write>(
     hub: &Hub,
     name: &IntegrationName,
     args: &SettingArgs,
     clear: &[String],
+    lists: ListChanges<'_>,
     console: &mut Console<'_, R>,
     out: &mut W,
 ) -> Done {
-    if args.set.is_empty() && args.secret_env.is_empty() && args.secret_stdin.is_none() && clear.is_empty() {
+    if args.set.is_empty()
+        && args.secret_env.is_empty()
+        && args.secret_stdin.is_none()
+        && clear.is_empty()
+        && lists.remove.is_empty()
+        && lists.add.is_empty()
+    {
         return Err(Problem::usage(
             "nothing_to_change",
             "Say what to change, for example: totem integrations change weather --set latitude=48.85",
@@ -703,21 +720,45 @@ async fn change<R: BufRead, W: Write>(
         .map_err(|e| admin_problem(hub, Some(entry), e))?;
     // A list of devices is sent whole: start each touched list from what is saved.
     let mut values = Values::new();
+    let removals = lists
+        .remove
+        .iter()
+        .map(|raw| form::removal(entry, &saved.values, raw))
+        .collect::<Result<Vec<_>, _>>()?;
     let touched: Vec<String> = args
         .set
         .iter()
         .chain(args.secret_env.iter())
         .chain(args.secret_stdin.iter())
+        .chain(lists.add.iter())
         .filter_map(|raw| raw.split(['=', '.']).next().map(str::to_owned))
+        .chain(removals.iter().map(|(list, _)| list.clone()))
         .collect();
     for key in touched {
         if let Some(list @ Value::Array(_)) = saved.values.get(&key) {
             values.insert(key, list.clone());
         }
     }
+    // Numbers in --set and --remove are the ones `settings` shows; removed devices leave after
+    // the settings are applied, and an added one goes at the end.
     form::apply_settings(entry, &mut values, &args.set)?;
+    form::remove_items(&mut values, &removals);
+    let (added, numbers) = form::additions(&values, lists.add)?;
+    form::apply_settings(entry, &mut values, &added)?;
+    let secrets = SettingArgs {
+        set: Vec::new(),
+        secret_env: args
+            .secret_env
+            .iter()
+            .map(|raw| match raw.split_once('=') {
+                Some((key, variable)) => form::numbered_new(key.trim(), &numbers).map(|key| format!("{key}={variable}")),
+                None => Ok(raw.clone()),
+            })
+            .collect::<Result<_, _>>()?,
+        secret_stdin: args.secret_stdin.as_deref().map(|key| form::numbered_new(key, &numbers)).transpose()?,
+    };
     let mut sink = std::io::sink();
-    gather_secrets(entry, &mut values, args, console, &mut sink, false)?;
+    gather_secrets(entry, &mut values, &secrets, console, &mut sink, false)?;
     let clear_secrets = clear
         .iter()
         .map(|key| form::saved_secret_key(entry, &saved.values, key))

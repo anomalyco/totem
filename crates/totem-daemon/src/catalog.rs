@@ -846,7 +846,7 @@ const HELPER_SWITCH_ITEMS: &[FieldSpec] = &[text(
 const HELPERS_FIELDS: &[FieldSpec] = &[group(
     "switches",
     "Switches",
-    "One entry per switch. Routines and scenes can turn it on and off, like any switch. Numbers, choices, counters, timers, groups and meters are not part of this form, and its settings do not show them: they are written in the hub's totem.toml file.",
+    "One entry per switch. Routines and scenes can turn it on and off, like any switch. Numbers, choices, counters, timers, groups and meters are not part of this form: they are written in the hub's totem.toml file, and its settings list them.",
     HELPER_SWITCH_ITEMS,
     MAX_DEVICES,
 )];
@@ -2657,6 +2657,98 @@ fn url_host_of(url: &str) -> Option<String> {
     url::Url::parse(url)
         .ok()
         .and_then(|parsed| parsed.host_str().map(|host| host.trim_matches(['[', ']']).to_string()))
+}
+
+/// The helpers the form does not make (numbers, choice lists, counters, timers, groups and
+/// meters, written in totem.toml), as read-only lists for the settings view: each by its name
+/// with what it takes. Lists with nothing in them are left out.
+pub fn helpers_beyond_the_form(config: &DaemonConfig) -> Vec<(String, Value)> {
+    let Some(section) = config.helpers.as_ref() else {
+        return Vec::new();
+    };
+    let number = |value: f64| format!("{value}");
+    let mut lists: Vec<(String, Vec<Value>)> = vec![
+        (
+            "numbers".into(),
+            section
+                .input_numbers
+                .iter()
+                .map(|helper| {
+                    let unit = helper.unit.as_deref().map(|unit| format!(" {unit}")).unwrap_or_default();
+                    serde_json::json!({
+                        "name": helper.name,
+                        "range": format!("{} to {}{unit}, in steps of {}", number(helper.min), number(helper.max), number(helper.step)),
+                    })
+                })
+                .collect(),
+        ),
+        (
+            "choices".into(),
+            section
+                .input_selects
+                .iter()
+                .map(|helper| serde_json::json!({"name": helper.name, "options": helper.options.join(", ")}))
+                .collect(),
+        ),
+        (
+            "counters".into(),
+            section
+                .counters
+                .iter()
+                .map(|helper| {
+                    let mut item = serde_json::json!({"name": helper.name, "step": helper.step});
+                    if let (Some(min), Some(max)) = (helper.min, helper.max) {
+                        item["range"] = Value::from(format!("{min} to {max}"));
+                    }
+                    item
+                })
+                .collect(),
+        ),
+        (
+            "timers".into(),
+            section
+                .timers
+                .iter()
+                .map(|helper| {
+                    let duration = std::time::Duration::try_from_secs_f64(helper.duration_secs).unwrap_or_default();
+                    serde_json::json!({"name": helper.name, "duration": crate::integrations::human_duration(duration)})
+                })
+                .collect(),
+        ),
+        (
+            "groups".into(),
+            section
+                .groups
+                .iter()
+                .map(|helper| {
+                    let members = helper.members.len();
+                    serde_json::json!({
+                        "name": helper.name,
+                        "kind": helper.kind,
+                        "members": format!("{members} device{}", if members == 1 { "" } else { "s" }),
+                    })
+                })
+                .collect(),
+        ),
+        (
+            "meters".into(),
+            section
+                .utility_meters
+                .iter()
+                .map(|helper| serde_json::json!({"name": helper.name, "cycle": helper.cycle}))
+                .collect(),
+        ),
+        (
+            "aggregates".into(),
+            section
+                .aggregates
+                .iter()
+                .map(|helper| serde_json::json!({"name": helper.name}))
+                .collect(),
+        ),
+    ];
+    lists.retain(|(_, items)| !items.is_empty());
+    lists.into_iter().map(|(key, items)| (key, Value::Array(items))).collect()
 }
 
 /// Reads the saved settings of `id` back out of `config`. Secrets are reported only as

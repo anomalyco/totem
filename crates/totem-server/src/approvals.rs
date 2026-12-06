@@ -460,13 +460,28 @@ pub fn change_text(schema: &str, payload: &Value) -> String {
     }
 }
 
+/// The part of `path` that names its device: the last segment, except that a numbered channel
+/// of a device (`/shelly/driveway-gate/cover/0`) is named after the device it belongs to.
+fn device_segment(path: &str) -> &str {
+    const CHANNEL_KINDS: [&str; 7] = ["cover", "switch", "light", "relay", "input", "output", "channel"];
+    let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
+    let mut end = segments.len();
+    let numbered = |segment: &str| !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit());
+    if end > 1 && numbered(segments[end - 1]) {
+        end -= 1;
+        if end > 1 && CHANNEL_KINDS.contains(&segments[end - 1]) {
+            end -= 1;
+        }
+    }
+    segments.get(end.wrapping_sub(1)).copied().unwrap_or(path)
+}
+
 /// The wire form of one pending approval. `payload` is the request's verified payload (see
 /// [`verified_payload`]), when the hub received the request itself.
 pub fn to_pending_approval(tracked: &TrackedAsk, payload: Option<&Value>) -> PendingApproval {
     let ask = &tracked.ask;
     let path = ask.path.as_str();
-    let leaf = path.rsplit('/').next().unwrap_or(path);
-    let device_name = match human_name_from_segment(leaf) {
+    let device_name = match human_name_from_segment(device_segment(path)) {
         name if name.is_empty() => path.to_owned(),
         name => name,
     };
@@ -609,6 +624,22 @@ mod tests {
             ),
         ];
         assert!(!visible_to(&pending, &owner, &denied, at(0)));
+    }
+
+    #[test]
+    fn a_channel_of_a_device_is_named_after_its_device_never_its_number() {
+        for (path, name) in [
+            ("/shelly/driveway-gate/cover/0", "Driveway Gate"),
+            ("/shelly/garage/switch/1", "Garage"),
+            ("/home/hall/front-door", "Front Door"),
+        ] {
+            let tracked = TrackedAsk {
+                ask: ask("/principals/alex", path, 90),
+                announced_at: at(30),
+                asked_by: None,
+            };
+            assert_eq!(to_pending_approval(&tracked, None).device_name, name, "{path}");
+        }
     }
 
     #[test]

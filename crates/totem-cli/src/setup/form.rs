@@ -350,6 +350,97 @@ pub fn apply_settings(entry: &CatalogEntry, values: &mut Values, sets: &[String]
     Ok(())
 }
 
+/// Where `--remove LIST.DEVICE` points in the saved list `saved`: the list, and the device's
+/// place counted from 0. The device is named by its number as `settings` shows it, or by its
+/// name.
+pub fn removal(entry: &CatalogEntry, saved: &Values, raw: &str) -> Result<(String, usize), Problem> {
+    let Some((list, device)) = raw.split_once('.').filter(|(list, device)| !list.is_empty() && !device.is_empty()) else {
+        return Err(Problem::usage(
+            "invalid_argument",
+            format!("--remove takes LIST.DEVICE, like devices.Kitchen or devices.2. \"{raw}\" is not that."),
+        ));
+    };
+    if !entry.fields.iter().any(|f| f.key == list && f.kind == FieldKind::Group) {
+        return Err(Problem::usage(
+            "unknown_setting",
+            format!("{} has no list called {list}.", entry.name),
+        ));
+    }
+    let items = saved.get(list).and_then(Value::as_array).cloned().unwrap_or_default();
+    let index = match device.parse::<usize>() {
+        Ok(n) => (1..=items.len()).contains(&n).then(|| n - 1),
+        Err(_) => {
+            let wanted = find::normalize(device);
+            items.iter().position(|item| {
+                ["name", ITEM_ID]
+                    .iter()
+                    .any(|key| item.get(*key).and_then(Value::as_str).is_some_and(|value| find::normalize(value) == wanted))
+            })
+        }
+    };
+    index.map(|index| (list.to_owned(), index)).ok_or_else(|| {
+        Problem::usage(
+            "unknown_device",
+            format!(
+                "{} has no device \"{device}\" in {list}. Run totem integrations settings {} to see them.",
+                entry.name, entry.id
+            ),
+        )
+    })
+}
+
+/// Takes the devices `removals` names out of their lists.
+pub fn remove_items(values: &mut Values, removals: &[(String, usize)]) {
+    let mut sorted = removals.to_vec();
+    sorted.sort_by_key(|(list, index)| (std::cmp::Reverse(*index), list.clone()));
+    sorted.dedup();
+    for (list, index) in sorted {
+        if let Some(Value::Array(items)) = values.get_mut(&list) {
+            if index < items.len() {
+                items.remove(index);
+            }
+        }
+    }
+}
+
+/// `--add LIST.KEY=VALUE` words as `--set` words for one new device at the end of each list,
+/// and the number each list's new device gets.
+pub fn additions(values: &Values, adds: &[String]) -> Result<(Vec<String>, BTreeMap<String, usize>), Problem> {
+    let mut numbers: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sets = Vec::new();
+    for raw in adds {
+        let (key, value) = assignment(raw, "--add")?;
+        let Some((list, sub)) = key.split_once('.').filter(|(list, sub)| !list.is_empty() && !sub.is_empty() && !sub.contains('.')) else {
+            return Err(Problem::usage(
+                "invalid_argument",
+                format!("--add takes LIST.KEY=VALUE, like devices.name=Kitchen. \"{raw}\" is not that."),
+            ));
+        };
+        let number = *numbers
+            .entry(list.to_owned())
+            .or_insert_with(|| values.get(list).and_then(Value::as_array).map_or(0, Vec::len) + 1);
+        sets.push(format!("{list}.{number}.{sub}={value}"));
+    }
+    Ok((sets, numbers))
+}
+
+/// A password's key with `new` for the device `--add` makes (`devices.new.password`) numbered
+/// as that device.
+pub fn numbered_new(key: &str, numbers: &BTreeMap<String, usize>) -> Result<String, Problem> {
+    match key.split('.').collect::<Vec<_>>().as_slice() {
+        [list, "new", sub] => numbers
+            .get(*list)
+            .map(|number| format!("{list}.{number}.{sub}"))
+            .ok_or_else(|| {
+                Problem::usage(
+                    "invalid_argument",
+                    format!("{key} is for a device added with --add {list}.<setting>=VALUE, and none is added."),
+                )
+            }),
+        _ => Ok(key.to_owned()),
+    }
+}
+
 /// Puts a secret in its slot, after checking the slot is a secret field.
 pub fn apply_secret(entry: &CatalogEntry, values: &mut Values, key: &str, secret: String) -> Result<(), Problem> {
     let slot = Slot::parse(key)?;

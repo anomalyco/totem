@@ -251,6 +251,8 @@ pub struct RunningDaemon {
     _hub_lock: std::fs::File,
     /// Watches activity history, routines and the clock; ends with the hub.
     _hub_parts_task: AbortOnDrop,
+    /// Watches the hub's vault key file, when the vault uses one; ends with the hub.
+    _vault_key_task: Option<AbortOnDrop>,
 }
 
 impl RunningDaemon {
@@ -787,6 +789,11 @@ pub struct DaemonOptions {
     pub lutron_pairer: Option<Arc<dyn totem_adapter_setup::LutronPairer>>,
     /// Replaces how the hub learns a printer's certificate on first use (tests use a fixed one).
     pub certificate_learner: Option<Arc<dyn crate::cert_pin::CertificateLearner>>,
+    /// Starts without waiting for any integration's first attempt, which may wait on a device
+    /// that does not answer: each one reports on the status board when it knows. `totemd` sets
+    /// it; left off, [`DaemonRuntime::start_with_options`] returns once every integration has
+    /// tried once, so a caller reads settled states from [`RunningDaemon::enabled_adapters`].
+    pub answer_at_once: bool,
 }
 
 /// Builds a hub-part failure that names the part, the config key and the fix.
@@ -1428,6 +1435,7 @@ impl DaemonRuntime {
         let mut clock_driver = None;
         let mut recorder_handle = None;
         let mut vault_store: Option<Arc<VaultStore>> = None;
+        let mut vault_key_in_use: Option<(std::path::PathBuf, zeroize::Zeroizing<String>)> = None;
 
         if let Some(vault) = config.vault.as_ref().filter(|section| section.enabled) {
             let passphrase = crate::access::vault_passphrase(&config).map_err(|problem| {
@@ -1450,6 +1458,11 @@ impl DaemonRuntime {
             critical_adapters.push(p);
             vault_store = Some(store);
             enabled_adapters.push("vault");
+            // The hub's own key file can be changed while it runs; say so while it can still be
+            // put back, not at the next start.
+            if vault.passphrase.as_deref().is_none_or(|passphrase| passphrase.trim().is_empty()) {
+                vault_key_in_use = Some((crate::access::vault_key_file(&config), passphrase));
+            }
         }
 
         // Activity history, routines and the clock are the hub's own parts, but none of them
@@ -1594,6 +1607,8 @@ impl DaemonRuntime {
             board_tx.clone(),
             soft_parts,
         )));
+        let vault_key_task = vault_key_in_use
+            .map(|(path, key)| AbortOnDrop(tokio::spawn(watch_vault_key(board_tx.clone(), path, key))));
         let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?;
         let mounted_rx = status_adapter.mounted_watcher();
         let status_principal = start_guarded_root_adapter(
@@ -1764,18 +1779,20 @@ impl DaemonRuntime {
             integration_runtime.spawn(id);
         }
 
-        // Give every integration one attempt before reporting, so the banner says what
-        // actually happened instead of "starting" for everything.
-        let mut first_attempts = board_rx.clone();
-        let _ = tokio::time::timeout(
-            FIRST_ATTEMPT_WAIT,
-            first_attempts.wait_for(|board| {
-                board
-                    .values()
-                    .all(|status| status.state != IntegrationState::Starting)
-            }),
-        )
-        .await;
+        // Unless the hub is to be up at once, give every integration one attempt before
+        // returning, so a caller reads what actually happened instead of "starting".
+        if !options.answer_at_once {
+            let mut first_attempts = board_rx.clone();
+            let _ = tokio::time::timeout(
+                FIRST_ATTEMPT_WAIT,
+                first_attempts.wait_for(|board| {
+                    board
+                        .values()
+                        .all(|status| status.state != IntegrationState::Starting)
+                }),
+            )
+            .await;
+        }
         for (id, status) in board_rx.borrow().iter() {
             // Started: its parts run, whether or not what it reaches has answered yet.
             let parts_run = || {
@@ -1842,6 +1859,7 @@ impl DaemonRuntime {
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
             _hub_parts_task: hub_parts_task,
+            _vault_key_task: vault_key_task,
             _hub_lock: hub_lock,
         })
     }
@@ -1926,6 +1944,66 @@ async fn watch_soft_parts(
             });
             false
         });
+    }
+}
+
+/// How often the hub looks at its vault key file.
+const VAULT_KEY_CHECK_EVERY: Duration = Duration::from_secs(2);
+
+/// What is wrong with the vault key file at `path`, when it no longer holds `key`, the key the
+/// running hub opened its vault with; `None` while it does.
+pub fn vault_key_problem(path: &std::path::Path, key: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(now) if now.trim() == key.trim() => None,
+        Ok(_) => Some(format!(
+            "The vault key in {} was changed while the hub runs, and it is not the key that \
+             sealed the vault. The hub keeps working for now, but will not start again with it. \
+             Put back the key that sealed it (restore it from a backup)",
+            path.display()
+        )),
+        Err(_) => Some(format!(
+            "The vault key {} is missing. The hub keeps working for now, but will not start \
+             again without it. Put it back (restore it from a backup)",
+            path.display()
+        )),
+    }
+}
+
+/// Lists the vault on the status board while its key file no longer holds the key the hub
+/// opened it with, and takes it off once the key is back.
+async fn watch_vault_key(
+    board: watch::Sender<StatusBoard>,
+    path: std::path::PathBuf,
+    key: zeroize::Zeroizing<String>,
+) {
+    let mut tick = tokio::time::interval(VAULT_KEY_CHECK_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut said: Option<String> = None;
+    loop {
+        tick.tick().await;
+        let problem = vault_key_problem(&path, &key);
+        if problem == said {
+            continue;
+        }
+        let now = crate::supervise::now_ms();
+        match &problem {
+            Some(message) => {
+                tracing::warn!("{message}");
+                board.send_modify(|board| {
+                    board
+                        .entry("vault".to_string())
+                        .or_insert_with(|| IntegrationStatus::starting("vault", now))
+                        .transition(IntegrationState::Failed, Some(message.clone()), None, now);
+                });
+            }
+            None => {
+                tracing::info!("The vault key is the one that sealed the vault again");
+                board.send_modify(|board| {
+                    board.remove("vault");
+                });
+            }
+        }
+        said = problem;
     }
 }
 

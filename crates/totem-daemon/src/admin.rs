@@ -1936,11 +1936,16 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             SettingsSource::ConfigFile => managed::section_enabled(&config, id),
             SettingsSource::App => saved.enabled,
         };
-        let values: FieldValues = saved
+        let mut values: FieldValues = saved
             .values
             .into_iter()
             .filter(|(key, _)| spec.field(key).is_some_and(|field| field.kind != totem_protocol::FieldKind::Secret))
             .collect();
+        // Every helper is listed, also those the form does not make (written in totem.toml):
+        // read-only here, never sent back as settings to change.
+        if id == "helpers" {
+            values.extend(catalog::helpers_beyond_the_form(&config));
+        }
         // A secret counts as saved only while it can be used: in the vault, and allowed at the
         // address its device has.
         let usable = |key: &str, host: Option<&str>| {

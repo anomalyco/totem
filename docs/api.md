@@ -36,6 +36,8 @@ Errors always come back the same way, with a plain sentence:
 | `GET /v1/integrations` | Each integration's state and, when something is wrong, why. For a token that may not see them the list is empty and `hidden` is `true`. |
 | `GET /v1/approvals` | Requests waiting for your approval. |
 
+The addresses marked "No token needed" answer without one. A token that is sent is still checked: a wrong or revoked one is refused with `401`, so an app learns its token no longer works.
+
 Live changes stream from the hub as server-sent events; the OpenAPI file describes the addresses
 for sending commands and following changes.
 
