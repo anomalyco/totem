@@ -351,7 +351,7 @@ fn rename_scene(state: &mut State) -> Vec<Effect> {
     if state
         .scenes
         .iter()
-        .any(|other| other.id != id && other.name.eq_ignore_ascii_case(&name))
+        .any(|other| other.id != id && totem_routines::same_name::same(&other.name, &name))
     {
         state.routines_status = Some(format!("Another scene is already called {name}. Choose a different name."));
         return Vec::new();
