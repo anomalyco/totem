@@ -21,7 +21,7 @@
 //!   stream connect cannot stall unrelated tool calls.
 //! - Concurrent JSON-RPC handling with bounded stdin line length and safe invalid-UTF-8 handling.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,12 +42,20 @@ use totem_protocol::{
 use uuid::Uuid;
 
 use crate::jsonrpc::{
-    JsonRpcRequest, JsonRpcResponse, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
+    JsonRpcResponse, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
     ERR_METHOD_NOT_FOUND, ERR_PARSE, JSONRPC_VERSION,
 };
 
-const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+/// The protocol versions whose rules this server keeps, oldest first. 2025-03-26 asks for
+/// JSON-RPC batches, which are answered; 2025-06-18 and later change tool results and
+/// structured output, which this server does not offer, so they are never agreed.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26"];
+/// The version offered to a client that asks for one this server does not keep.
+const LATEST_PROTOCOL_VERSION: &str = "2025-03-26";
+/// How many members of one JSON-RPC batch are handled at once.
+const MAX_CONCURRENT_BATCH_MEMBERS: usize = 8;
+/// How much of a name the assistant typed is repeated back in an error.
+const MAX_ECHO_CHARS: usize = 80;
 /// Maximum permitted JSON-RPC line length over stdio (1 MiB).
 pub const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
 /// Maximum number of concurrent in-flight JSON-RPC handler tasks.
@@ -166,6 +174,107 @@ pub struct McpServer {
     ask_tx: broadcast::Sender<GrantAskPayload>,
     ask_watcher: Arc<Mutex<AskWatcherState>>,
     claimed_asks: Arc<Mutex<ClaimedAsks>>,
+    /// The requests in flight that a client may cancel, by their id.
+    cancels: Cancels,
+}
+
+/// Requests in flight, by id, each with the way to stop it when the client cancels it.
+#[derive(Default)]
+struct Cancels(std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>);
+
+impl Cancels {
+    /// Starts tracking the request `id`; the receiver fires if it is cancelled.
+    fn track(&self, id: &Value) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(id.to_string(), tx);
+        }
+        rx
+    }
+
+    /// Stops the request `id`, if it is still in flight.
+    fn cancel(&self, id: &Value) {
+        let stop = self.0.lock().ok().and_then(|mut map| map.remove(&id.to_string()));
+        if let Some(stop) = stop {
+            let _ = stop.send(());
+        }
+    }
+
+    /// The request `id` finished.
+    fn done(&self, id: &Value) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(&id.to_string());
+        }
+    }
+}
+
+/// One JSON-RPC message read from a line: a request or notification the server can handle,
+/// or why it cannot.
+enum Incoming {
+    Call {
+        id: Option<Value>,
+        method: String,
+        params: Option<Value>,
+    },
+    /// A client's answer to a request: this server sends none, so there is nothing to do.
+    Answer,
+    Invalid {
+        id: Value,
+        message: String,
+    },
+}
+
+impl Incoming {
+    fn read(message: Value) -> Self {
+        let Value::Object(fields) = message else {
+            return Self::Invalid {
+                id: Value::Null,
+                message: "Each message must be a JSON-RPC request object.".to_owned(),
+            };
+        };
+        // The id, when it is one JSON-RPC allows (text or a number), so an error can name it.
+        let id = match fields.get("id") {
+            None => None,
+            Some(id @ (Value::String(_) | Value::Number(_))) => Some(id.clone()),
+            Some(_) => {
+                return Self::Invalid {
+                    id: Value::Null,
+                    message: "A request's id must be text or a number.".to_owned(),
+                }
+            }
+        };
+        let invalid = |message: &str| Self::Invalid {
+            id: id.clone().unwrap_or(Value::Null),
+            message: message.to_owned(),
+        };
+        if fields.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC_VERSION) {
+            return invalid("Each message must say \"jsonrpc\": \"2.0\".");
+        }
+        let Some(method) = fields.get("method") else {
+            if id.is_some() && (fields.contains_key("result") || fields.contains_key("error")) {
+                return Self::Answer;
+            }
+            return invalid("A request must name its method.");
+        };
+        let Some(method) = method.as_str() else {
+            return invalid("A request's method must be text.");
+        };
+        let params = match fields.get("params") {
+            None | Some(Value::Null) => None,
+            Some(params @ (Value::Object(_) | Value::Array(_))) => Some(params.clone()),
+            Some(_) => return invalid("A request's params must be an object."),
+        };
+        Self::Call { id, method: method.to_owned(), params }
+    }
+}
+
+/// `text` as typed, cut short when it is long, for repeating it back in a message.
+fn echo(text: &str) -> String {
+    let mut shown: String = text.chars().filter(|c| !c.is_control()).take(MAX_ECHO_CHARS).collect();
+    if text.chars().count() > MAX_ECHO_CHARS {
+        shown.push_str("...");
+    }
+    shown
 }
 
 impl McpServer {
@@ -201,6 +310,7 @@ impl McpServer {
                 principal: None,
             })),
             claimed_asks: Arc::new(Mutex::new(ClaimedAsks::default())),
+            cancels: Cancels::default(),
         })
     }
 
@@ -241,7 +351,7 @@ impl McpServer {
                         Value::Null,
                         ERR_INVALID_REQUEST,
                         format!(
-                            "JSON-RPC message exceeds maximum line size of {MAX_JSONRPC_LINE_BYTES} bytes"
+                            "The message is longer than the {MAX_JSONRPC_LINE_BYTES} bytes this server reads on one line."
                         ),
                         None,
                     );
@@ -250,13 +360,29 @@ impl McpServer {
                     }
                 }
                 BoundedLine::Line(raw_bytes) => {
-                    let raw_text = match String::from_utf8(raw_bytes) {
-                        Ok(s) => s,
-                        Err(err) => {
+                    let Ok(raw_text) = String::from_utf8(raw_bytes) else {
+                        let err_resp = JsonRpcResponse::err(
+                            Value::Null,
+                            ERR_PARSE,
+                            "The message is not valid UTF-8 text.",
+                            None,
+                        );
+                        if let Ok(encoded) = serde_json::to_string(&err_resp) {
+                            let _ = out_tx.send(encoded).await;
+                        }
+                        continue;
+                    };
+                    let trimmed = raw_text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let message = match serde_json::from_str::<Value>(trimmed) {
+                        Ok(message) => message,
+                        Err(_) => {
                             let err_resp = JsonRpcResponse::err(
                                 Value::Null,
                                 ERR_PARSE,
-                                format!("invalid UTF-8 in JSON-RPC message: {err}"),
+                                "The message is not valid JSON.",
                                 None,
                             );
                             if let Ok(encoded) = serde_json::to_string(&err_resp) {
@@ -265,11 +391,9 @@ impl McpServer {
                             continue;
                         }
                     };
-
-                    let trimmed = raw_text.trim().to_string();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
+                    // Requests are tracked, and cancellations acted on, in the order they were
+                    // read: a cancellation always finds the request sent before it.
+                    let prepared = self.prepare(message);
 
                     // Reap completed tasks without blocking the reader loop.
                     while tasks.try_join_next().is_some() {}
@@ -281,8 +405,8 @@ impl McpServer {
                     let tx = out_tx.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        if let Some(response) = server.handle_raw_message(&trimmed).await {
-                            if let Ok(encoded) = serde_json::to_string(&response) {
+                        if let Some(answer) = server.answer(prepared).await {
+                            if let Ok(encoded) = serde_json::to_string(&answer) {
                                 let _ = tx.send(encoded).await;
                             }
                         }
@@ -298,50 +422,142 @@ impl McpServer {
         Ok(())
     }
 
-    /// Handles a single JSON-RPC 2.0 payload string.
+    /// Reads one line's message: a request, a notification or a batch of them. Requests are
+    /// tracked so a client can cancel them, and a cancellation is acted on at once.
+    fn prepare(&self, message: Value) -> Prepared {
+        let one = |message: Value| {
+            let incoming = Incoming::read(message);
+            let cancel = match &incoming {
+                Incoming::Call { id: Some(id), method, .. } if method != "initialize" => {
+                    Some(self.cancels.track(id))
+                }
+                Incoming::Call { id: None, method, params } if method == "notifications/cancelled" => {
+                    if let Some(id) = params.as_ref().and_then(|p| p.get("requestId")) {
+                        self.cancels.cancel(id);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            (incoming, cancel)
+        };
+        match message {
+            Value::Array(members) if members.is_empty() => Prepared::EmptyBatch,
+            Value::Array(members) => Prepared::Batch(members.into_iter().map(one).collect()),
+            single => {
+                let (incoming, cancel) = one(single);
+                Prepared::One(incoming, cancel)
+            }
+        }
+    }
+
+    /// Answers a prepared message: a response, an array of responses for a batch, or nothing
+    /// when only notifications were sent.
+    async fn answer(self: Arc<Self>, prepared: Prepared) -> Option<Value> {
+        let encode = |response: JsonRpcResponse| serde_json::to_value(response).ok();
+        match prepared {
+            Prepared::EmptyBatch => encode(JsonRpcResponse::err(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "A batch must hold at least one request.",
+                None,
+            )),
+            Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel).await.and_then(encode),
+            Prepared::Batch(members) => {
+                let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH_MEMBERS));
+                let mut set = JoinSet::new();
+                for (index, (incoming, cancel)) in members.into_iter().enumerate() {
+                    let server = Arc::clone(&self);
+                    let limit = Arc::clone(&limit);
+                    set.spawn(async move {
+                        let _permit = limit.acquire_owned().await.ok();
+                        (index, server.handle_incoming(incoming, cancel).await)
+                    });
+                }
+                let mut answers: Vec<(usize, JsonRpcResponse)> = Vec::new();
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((index, Some(response))) = joined {
+                        answers.push((index, response));
+                    }
+                }
+                answers.sort_by_key(|(index, _)| *index);
+                let answers: Vec<JsonRpcResponse> = answers.into_iter().map(|(_, response)| response).collect();
+                // A batch of notifications alone is not answered.
+                (!answers.is_empty()).then(|| serde_json::to_value(answers).ok()).flatten()
+            }
+        }
+    }
+
+    /// Handles a single JSON-RPC 2.0 message (not a batch: those go through [`Self::serve`]).
     ///
     /// Returns `None` for notifications (requests without an `id`).
     pub async fn handle_raw_message(&self, raw: &str) -> Option<JsonRpcResponse> {
-        let req: JsonRpcRequest = match serde_json::from_str(raw) {
-            Ok(req) => req,
-            Err(err) => {
-                return Some(JsonRpcResponse::err(
-                    Value::Null,
-                    ERR_PARSE,
-                    format!("invalid JSON-RPC payload: {err}"),
-                    None,
-                ));
-            }
+        let Ok(message) = serde_json::from_str::<Value>(raw) else {
+            return Some(JsonRpcResponse::err(Value::Null, ERR_PARSE, "The message is not valid JSON.", None));
         };
-
-        if req.jsonrpc != JSONRPC_VERSION {
-            let id = req.id.unwrap_or(Value::Null);
-            return Some(JsonRpcResponse::err(
-                id,
+        match self.prepare(message) {
+            Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel).await,
+            Prepared::EmptyBatch | Prepared::Batch(_) => Some(JsonRpcResponse::err(
+                Value::Null,
                 ERR_INVALID_REQUEST,
-                format!("unsupported jsonrpc version '{}'", req.jsonrpc),
+                "A batch is answered only on the server's own input; send one message here.",
                 None,
-            ));
+            )),
         }
+    }
 
+    /// Handles one message read from a line, unless the client cancels it first.
+    async fn handle_incoming(
+        &self,
+        incoming: Incoming,
+        cancel: Option<oneshot::Receiver<()>>,
+    ) -> Option<JsonRpcResponse> {
+        let (id, method, params) = match incoming {
+            Incoming::Answer => return None,
+            Incoming::Invalid { id, message } => {
+                return Some(JsonRpcResponse::err(id, ERR_INVALID_REQUEST, message, None));
+            }
+            Incoming::Call { id, method, params } => (id, method, params),
+        };
         // JSON-RPC notifications omit `id` and MUST NOT produce a response.
-        let id = req.id?;
+        let id = id?;
+        let handled = self.dispatch(id.clone(), &method, params);
+        let response = match cancel {
+            Some(cancelled) => {
+                tokio::select! {
+                    response = handled => Some(response),
+                    // A cancelled request is never answered (the change it asked for may still
+                    // happen on the hub).
+                    Ok(()) = cancelled => None,
+                }
+            }
+            None => Some(handled.await),
+        };
+        self.cancels.done(&id);
+        response
+    }
 
-        let response = match req.method.as_str() {
-            "initialize" => self.handle_initialize(id, req.params),
+    async fn dispatch(&self, id: Value, method: &str, params: Option<Value>) -> JsonRpcResponse {
+        match method {
+            "initialize" => self.handle_initialize(id, params),
             "ping" => JsonRpcResponse::ok(id, json!({})),
-            "tools/list" => self.handle_tools_list(id),
-            "tools/call" => self.handle_tools_call(id, req.params).await,
-            "resources/list" => self.handle_resources_list(id),
-            "resources/read" => self.handle_resources_read(id, req.params).await,
+            "tools/list" => match one_page(&params) {
+                Ok(()) => self.handle_tools_list(id),
+                Err(message) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None),
+            },
+            "tools/call" => self.handle_tools_call(id, params).await,
+            "resources/list" => match one_page(&params) {
+                Ok(()) => self.handle_resources_list(id),
+                Err(message) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None),
+            },
+            "resources/read" => self.handle_resources_read(id, params).await,
             other => JsonRpcResponse::err(
                 id,
                 ERR_METHOD_NOT_FOUND,
-                format!("method not found: '{other}'"),
+                format!("This server has no method called \"{}\".", echo(other)),
                 None,
             ),
-        };
-        Some(response)
+        }
     }
 
     fn handle_initialize(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
@@ -350,9 +566,10 @@ impl McpServer {
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str);
 
+        // The version asked for when this server keeps its rules, else the latest it keeps.
         let protocol_version = requested_version
             .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
-            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            .unwrap_or(LATEST_PROTOCOL_VERSION);
 
         JsonRpcResponse::ok(
             id,
@@ -531,17 +748,17 @@ impl McpServer {
             return JsonRpcResponse::err(
                 id,
                 ERR_INVALID_PARAMS,
-                "tools/call requires params object with 'name'",
+                "A tools/call request needs params with the tool's name.",
                 None,
             );
         };
         let call: ToolCallParams = match serde_json::from_value(params) {
             Ok(c) => c,
-            Err(err) => {
+            Err(_) => {
                 return JsonRpcResponse::err(
                     id,
                     ERR_INVALID_PARAMS,
-                    format!("invalid tools/call params: {err}"),
+                    "A tools/call request needs the tool's name as text and its arguments as an object.",
                     None,
                 );
             }
@@ -594,7 +811,7 @@ impl McpServer {
             unknown => JsonRpcResponse::err(
                 id,
                 ERR_INVALID_PARAMS,
-                format!("unknown tool '{unknown}'"),
+                format!("There is no tool called \"{}\". Call tools/list to see the tools.", echo(unknown)),
                 None,
             ),
         }
@@ -618,17 +835,21 @@ impl McpServer {
             }
         };
 
-        let path = match Path::new(&parsed.path) {
-            Ok(p) => p,
-            Err(err) => {
-                return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, err.to_string(), None);
-            }
+        let Ok(path) = Path::new(&parsed.path) else {
+            return JsonRpcResponse::err(
+                id,
+                ERR_INVALID_PARAMS,
+                "The path must be a technical path from list_technical_paths, for example /home/hall/light.",
+                None,
+            );
         };
-        let schema = match SchemaName::parse(&parsed.schema) {
-            Ok(s) => s,
-            Err(err) => {
-                return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, err.to_string(), None);
-            }
+        let Ok(schema) = SchemaName::parse(&parsed.schema) else {
+            return JsonRpcResponse::err(
+                id,
+                ERR_INVALID_PARAMS,
+                "The schema must be a message type in name@major form, for example switch@1.",
+                None,
+            );
         };
         let deadline_ms =
             clamp_deadline_ms(parsed.deadline_ms.or(parsed.timeout_ms).unwrap_or(5_000));
@@ -1431,17 +1652,17 @@ impl McpServer {
             return JsonRpcResponse::err(
                 id,
                 ERR_INVALID_PARAMS,
-                "resources/read requires params object with 'uri'",
+                "A resources/read request needs params with the resource's uri.",
                 None,
             );
         };
         let req: ReadResourceParams = match serde_json::from_value(params) {
             Ok(p) => p,
-            Err(err) => {
+            Err(_) => {
                 return JsonRpcResponse::err(
                     id,
                     ERR_INVALID_PARAMS,
-                    format!("invalid resources/read params: {err}"),
+                    "A resources/read request needs the resource's uri as text.",
                     None,
                 );
             }
@@ -1460,7 +1681,7 @@ impl McpServer {
                 return JsonRpcResponse::err(
                     id,
                     ERR_INVALID_PARAMS,
-                    format!("unknown resource URI '{unknown}'"),
+                    format!("There is no resource at \"{}\". Call resources/list to see them.", echo(unknown)),
                     None,
                 );
             }
@@ -1494,6 +1715,22 @@ impl McpServer {
                 )
             }
         }
+    }
+}
+
+/// One line's message, read and ready to answer.
+enum Prepared {
+    One(Incoming, Option<oneshot::Receiver<()>>),
+    Batch(Vec<(Incoming, Option<oneshot::Receiver<()>>)>),
+    EmptyBatch,
+}
+
+/// `tools/list` and `resources/list` fit on one page: a cursor this server never gave out is
+/// refused, as the protocol asks.
+fn one_page(params: &Option<Value>) -> Result<(), &'static str> {
+    match params.as_ref().and_then(|p| p.get("cursor")) {
+        None | Some(Value::Null) => Ok(()),
+        Some(_) => Err("This server lists everything on one page and gives out no cursor, so ask again without one."),
     }
 }
 
