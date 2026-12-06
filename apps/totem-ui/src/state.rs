@@ -6339,6 +6339,11 @@ pub fn human_event_headline(ev: &Event) -> String {
                 "Area vacant".to_owned()
             }
         }
+        schema if matches!(ev.kind, EventKind::Fact)
+            && crate::devices::model::helper_fact_words(schema, &ev.payload).is_some() =>
+        {
+            crate::devices::model::helper_fact_words(schema, &ev.payload).unwrap_or_default()
+        }
         _ => {
             if ev.payload.get("confirmed").and_then(Value::as_bool) == Some(true) {
                 return "Confirmed".to_owned();

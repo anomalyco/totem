@@ -700,6 +700,21 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
     }
 }
 
+/// What one fact of a number, choice, counter, timer or group in the hub says, in the words its
+/// row on Home uses ("43", "Away", "Running, 10 min left", "1 of 2 on"), for Activity.
+pub fn helper_fact_words(schema: &str, payload: &Value) -> Option<String> {
+    if !(schema.starts_with("helper.") || GROUP_SCHEMAS.contains(&schema)) {
+        return None;
+    }
+    let emitted = [schema.to_owned()];
+    let mut f = DeviceFacts { emitted: &emitted, ..DeviceFacts::default() };
+    f.own.insert(schema, payload);
+    if GROUP_SCHEMAS.contains(&schema) {
+        return join(&group_parts(&f));
+    }
+    helper_view(&f).as_ref().and_then(helper_line)
+}
+
 /// The schemas a group in the hub reports its members under, most specific first.
 const GROUP_SCHEMAS: &[&str] = &["group.light@1", "group.switch@1", "group.binary_sensor@1"];
 

@@ -126,3 +126,32 @@ fn a_scene_names_the_devices_that_did_not_answer_or_wait_for_approval() {
         "Scene set: 1 device changed. Front Lock waits for approval."
     );
 }
+
+#[test]
+fn activity_says_a_number_choice_counter_timer_or_group_the_way_home_does() {
+    let fact = |schema: &str, payload: Value| Event {
+        id: "ev-helper".to_owned(),
+        thing_id: ThingId { id: "0196a100-0000-7000-8000-0000000000f2".to_owned(), generation: 1 },
+        path: "/helpers/x".to_owned(),
+        schema: schema.to_owned(),
+        timestamp: "2026-12-06T02:19:10Z".to_owned(),
+        payload,
+        kind: EventKind::Fact,
+        causality: Causality { trace_id: "t".to_owned(), caused_by: None, hop_count: 1, visited_buses: Vec::new() },
+        provenance: Provenance::default(),
+        emitter: "/adapters/helpers".to_owned(),
+        idempotency_key: None,
+    };
+    let said = |schema: &str, payload: Value| crate::state::human_event_headline(&fact(schema, payload));
+    assert_eq!(said("helper.number@1", json!({ "value": 43.0, "min": 0.0, "max": 100.0, "step": 1.0 })), "43");
+    assert_eq!(said("helper.counter@1", json!({ "value": 1, "step": 1 })), "1");
+    assert_eq!(said("helper.select@1", json!({ "option": "away", "options": ["home", "away", "night"] })), "Away");
+    assert_eq!(
+        said("helper.timer@1", json!({ "state": "active", "duration_secs": 600.0, "remaining_secs": 600.0 })),
+        "Running, 10 min left"
+    );
+    assert_eq!(
+        said("group.switch@1", json!({ "any_on": true, "all_on": false, "on_count": 1, "member_count": 2, "unknown_count": 0 })),
+        "1 of 2 on"
+    );
+}
