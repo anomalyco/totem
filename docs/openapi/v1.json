@@ -1563,6 +1563,13 @@
             "$ref": "#/components/schemas/IntegrationStatus",
             "description": "Status after the first start attempt, or after 10 seconds at most."
           },
+          "kept": {
+            "description": "Set when the saved file had been changed by hand since the hub last read it: one\nsentence naming the copy of that version the hub kept before writing over it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "$ref": "#/components/schemas/SettingsSource"
           }
@@ -2236,6 +2243,20 @@
       "RoomsResponse": {
         "description": "Response returned by `GET /v1/rooms`.",
         "properties": {
+          "not_loaded": {
+            "description": "Why the rooms the person set are not loaded (their file cannot be used), so every\ndevice shows in no room until it is fixed; absent when they are loaded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "description": "Short sentences about the hub's files that need a person's attention: a file it\ncannot use, one changed by hand that it reads at the next start, copies it kept of\nfiles changed by hand. Never a file's contents.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "rooms": {
             "items": {
               "$ref": "#/components/schemas/Room"
