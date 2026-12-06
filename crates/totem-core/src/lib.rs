@@ -16,6 +16,7 @@ pub mod bus;
 pub mod error;
 pub mod event;
 pub mod grant;
+pub mod household;
 pub mod kernel;
 pub mod path;
 pub mod route;

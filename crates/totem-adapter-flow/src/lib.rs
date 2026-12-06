@@ -482,6 +482,21 @@ impl FlowEngineConfig {
         self
     }
 
+    /// Who manages and uses routines and scenes in a household, read from the hub's live
+    /// access (`grants`), the same on every hub: the owner manages them; admins (whom the hub
+    /// trusts like the owner, tokens minted while it runs included) do too; every other person
+    /// the hub gave a household rule sees them and may activate a scene. Parts of the hub
+    /// (`/adapters/...`) are never scene users. What anyone may reach is still decided by their
+    /// own access first.
+    pub fn with_household(self, grants: Arc<totem_adapter_sdk::totem_core::GrantTable>) -> Self {
+        let owners = Arc::clone(&grants);
+        self.with_manager(PrincipalId::root())
+            .with_owners(PrincipalCheck::new(move |who| owners.acts_as_owner(who)))
+            .with_scene_users(PrincipalCheck::new(move |who| {
+                grants.critical_rule(who).is_some() && !who.as_str().starts_with("/adapters/")
+            }))
+    }
+
     /// Sets the semaphore cap on concurrent in-flight `EmitRequest` tasks.
     pub fn with_max_concurrent_requests(mut self, cap: usize) -> Self {
         self.max_concurrent_requests = cap.max(1);

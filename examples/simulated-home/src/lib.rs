@@ -41,7 +41,7 @@ use totem_adapter_homekit::{
 };
 use totem_core::{
     Adapter, BusAction, CoreError, EventBus, Grant, GrantEffect, GrantTarget, Path, PathGlob,
-    PrincipalId, PrincipalKind, RouteFilter, SchemaName, SchemaPattern, SubscriberClass,
+    PrincipalId, RouteFilter, SchemaName, SchemaPattern,
     Supervisor,
 };
 use totem_server::{generate_csprng_root_token, provision_root_token, ServerAdapter};
@@ -435,8 +435,9 @@ pub async fn start_simulated_home(
     let bus = EventBus::new("simulated-home");
     let supervisor = Supervisor::new(Arc::clone(&bus));
 
-    // 1. Operator grants, then every schema the house emits or accepts.
-    bootstrap_root_grants(&bus)?;
+    // 1. The owner's access, the same function the hub calls, then every schema the house
+    //    emits or accepts.
+    totem_core::household::grant_owner_access(bus.grants())?;
     for schema in schemas::all_schemas() {
         bus.register_schema_as(&PrincipalId::root(), schema)?;
     }
@@ -524,12 +525,19 @@ pub async fn start_simulated_home(
     let server = ServerAdapter::new(config.bind).with_root_bearer(&bearer_token, cap_token);
     let mut http_bound = server.bound_addr_watcher();
 
+    // The routines engine and the approvals get exactly the hub's access (the same functions):
+    // a routine's unlock, garage door or alarm change waits for a person here too.
     let flow_config = FlowEngineConfig::new()
         .with_initial_flows(default_simulated_flows()?)
         .with_flow_access(GrantTarget::PathGlob(scope.clone()), SchemaPattern::Any)
         .with_scene_capture(GrantTarget::PathGlob(scope.clone()), vec![SchemaPattern::Any])
-        .with_manager(PrincipalId::root());
+        .with_household(Arc::clone(bus.grants()));
     let flow_adapter = Arc::new(FlowEngineAdapter::new(flow_config)?);
+    totem_core::household::grant_routines_engine_access(
+        bus.grants(),
+        &flow_adapter.manifest().principal,
+    );
+    totem_core::household::answer_approvals_through(bus.grants(), &server.manifest().principal);
 
     // 6. Start all four adapters under the supervisor. Each one is wrapped in a
     //    `StopReportingAdapter` so shutdown can observe the moment its `run()` really returns
@@ -607,34 +615,6 @@ fn normalize_setup_code(raw: &str) -> Result<String, SimulatedHomeError> {
     totem_adapter_homekit::validate_setup_code(&dashed)
         .map_err(|e| SimulatedHomeError::Setup(setup::SetupError::SetupCode(e.to_string())))?;
     Ok(dashed)
-}
-
-fn bootstrap_root_grants(bus: &EventBus) -> Result<(), CoreError> {
-    let root = PrincipalId::root();
-    bus.grants().register_principal(
-        root.clone(),
-        PrincipalKind::Human,
-        SubscriberClass::Standard,
-    );
-    for action in [
-        BusAction::Emit,
-        BusAction::Receive,
-        BusAction::Request,
-        BusAction::Spawn,
-        BusAction::Mount,
-        BusAction::Approve,
-        BusAction::RegisterSchema,
-    ] {
-        bus.grants().add_grant(Grant::new(
-            root.clone(),
-            action,
-            GrantTarget::PathGlob(PathGlob::any()),
-            SchemaPattern::Any,
-            GrantEffect::Allow,
-            root.clone(),
-        ))?;
-    }
-    Ok(())
 }
 
 /// Pins `Allow` grants directly to the immutable `ThingId` of every Thing that speaks a
