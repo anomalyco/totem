@@ -394,6 +394,22 @@ async fn handle_rename_device(
         Ok(path) => path,
         Err(response) => return response,
     };
+    if let Some(other) = name.as_deref().and_then(|name| name_taken_in_room(&devices, &path, name)) {
+        let place = match other.room.as_deref() {
+            Some(room) => format!("in {room}"),
+            None => "in no room".to_owned(),
+        };
+        return AdminError::new(
+            StatusCode::CONFLICT,
+            "device_name_taken",
+            format!(
+                "There is already a device called {} {place}. Choose another name, or move one of them to another room first.",
+                other.name
+            ),
+        )
+        .with_field("name")
+        .into_response();
+    }
     if let Err(err) = rooms::set_device_name(&mut layout, &path, name.as_deref()) {
         return layout_error(err, "device").into_response();
     }
@@ -403,9 +419,53 @@ async fn handle_rename_device(
     device_answer(&session, &layout, &path)
 }
 
+/// The other device in the same room as the device at `path` (or in no room with it) that is
+/// already called `name`: the same name typed in another Unicode form or letter case is the
+/// same name (see [`totem_routines::same_name`]).
+fn name_taken_in_room<'a>(devices: &'a [Device], path: &str, name: &str) -> Option<&'a Device> {
+    let me = devices.iter().find(|device| device.path.as_str() == path)?;
+    devices.iter().find(|other| {
+        other.path.as_str() != path
+            && other.room_id == me.room_id
+            && totem_routines::same_name::same(&other.name, name)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(path: &str, name: &str, room: Option<&str>) -> Device {
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::now_v7(),
+            "path": path,
+            "name": name,
+            "own_name": name,
+            "room": room,
+            "room_id": room.map(str::to_lowercase),
+            "integration": "helpers",
+            "kind": "switch",
+            "available": true,
+            "summary": "Off",
+            "state": {},
+            "capabilities": [],
+        }))
+        .expect("a device")
+    }
+
+    #[test]
+    fn a_device_name_in_two_unicode_forms_is_taken_in_its_room_only() {
+        let devices = vec![
+            device("/helpers/a", "Caf\u{e9}", None),
+            device("/helpers/b", "Lamp", None),
+            device("/helpers/c", "Lamp", Some("Kitchen")),
+        ];
+        assert!(name_taken_in_room(&devices, "/helpers/b", "Cafe\u{301}").is_some());
+        assert!(name_taken_in_room(&devices, "/helpers/b", "CAF\u{c9}").is_some());
+        assert!(name_taken_in_room(&devices, "/helpers/b", "Cafe").is_none(), "an accent makes another name");
+        assert!(name_taken_in_room(&devices, "/helpers/c", "Caf\u{e9}").is_none(), "another room");
+        assert!(name_taken_in_room(&devices, "/helpers/a", "caf\u{e9}").is_none(), "its own name");
+    }
 
     #[test]
     fn a_change_that_could_not_be_kept_says_why_and_says_it_once() {

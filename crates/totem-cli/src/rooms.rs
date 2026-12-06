@@ -140,7 +140,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             if hub.json {
                 return json_out(out, &json!({ "ok": true, "room": made.room }));
             }
-            print(out, &format!("Added the room {}.\n", made.room.name))
+            print(out, &format!("Added the room {}.{}\n", made.room.name, spaces_note(&name, &made.room.name)))
         }
         RoomsCommand::Rename { room, to } => {
             let rooms = rooms_of(hub).await?;
@@ -152,7 +152,10 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             if hub.json {
                 return json_out(out, &json!({ "ok": true, "room": renamed.room }));
             }
-            print(out, &format!("Renamed {} to {}.\n", chosen.name, renamed.room.name))
+            print(
+                out,
+                &format!("Renamed {} to {}.{}\n", chosen.name, renamed.room.name, spaces_note(to, &renamed.room.name)),
+            )
         }
         RoomsCommand::Remove { room, yes } => {
             let rooms = rooms_of(hub).await?;
@@ -212,7 +215,7 @@ pub async fn device<W: Write>(hub: &Hub, command: &DevicesCommand, out: &mut W) 
             let room = match (to, no_room) {
                 (Some(room), false) => {
                     let rooms = rooms_of(hub).await?;
-                    Some(pick_room(&rooms, room)?.id.clone())
+                    room_to_move_to(&rooms, room)?
                 }
                 _ => None,
             };
@@ -277,6 +280,26 @@ fn same_name_in_place(devices: &[Device], chosen: &Device, name: &str) -> Option
     ))
 }
 
+/// What to say after a name that was kept without spaces the person typed around it (or a run
+/// of spaces inside it), so a name is never changed without a word.
+pub(crate) fn spaces_note(typed: &str, kept: &str) -> &'static str {
+    let tidied = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if typed != kept && (typed.trim() == kept || tidied == kept) {
+        " It was kept without the extra spaces you typed."
+    } else {
+        ""
+    }
+}
+
+/// The room `--to` names, or `None` for "No room": no room can be called that, so it means
+/// what `--no-room` means.
+fn room_to_move_to(rooms: &[Room], to: &str) -> Result<Option<String>, Problem> {
+    if find::normalize(to) == find::normalize(NO_ROOM) {
+        return Ok(None);
+    }
+    Ok(Some(pick_room(rooms, to)?.id.clone()))
+}
+
 /// The room a device is in, in words: its room's name, or "No room".
 pub fn room_label(device: &Device) -> String {
     device.room.clone().unwrap_or_else(|| NO_ROOM.to_owned())
@@ -317,5 +340,23 @@ mod name_tests {
         assert!(said.contains("already a device called Hallway in no room"), "{said}");
         assert!(same_name_in_place(&devices, &devices[1], "Lamp").is_none(), "another room");
         assert!(same_name_in_place(&devices, &devices[0], "Hallway").is_none(), "its own name");
+    }
+
+    #[test]
+    fn a_name_kept_without_spaces_typed_around_it_says_so() {
+        assert_eq!(spaces_note("  Lead", "Lead"), " It was kept without the extra spaces you typed.");
+        assert_eq!(spaces_note("Evening   porch ", "Evening porch"), " It was kept without the extra spaces you typed.");
+        assert_eq!(spaces_note("Lead", "Lead"), "");
+        assert_eq!(spaces_note("Double  space", "Double  space"), "");
+    }
+
+    /// "No room" is how devices in no room are shown, and no room can be called that: moving a
+    /// device to it takes the device out of its room.
+    #[test]
+    fn moving_a_device_to_no_room_takes_it_out_of_its_room() {
+        let rooms = vec![Room { id: "room".into(), name: "Room".into(), device_count: 1 }];
+        assert_eq!(room_to_move_to(&rooms, "No room").expect("understood"), None);
+        assert_eq!(room_to_move_to(&rooms, "no  ROOM").expect("understood"), None);
+        assert_eq!(room_to_move_to(&rooms, "Room").expect("a room"), Some("room".to_owned()));
     }
 }

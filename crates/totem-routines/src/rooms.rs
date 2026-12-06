@@ -524,7 +524,9 @@ pub fn check_name(name: &str) -> Result<String, NameProblem> {
     if trimmed.chars().all(|c| c.is_whitespace() || is_invisible(c)) {
         return Err(NameProblem::Empty);
     }
-    if trimmed.chars().count() > MAX_NAME_CHARS {
+    // Counted the way a person sees it: an accent typed after its letter, or an emoji made
+    // of several code points, is one character.
+    if crate::same_name::visible_len(trimmed) > MAX_NAME_CHARS {
         return Err(NameProblem::TooLong);
     }
     Ok(trimmed.to_owned())
@@ -602,7 +604,9 @@ fn plain_letters(c: char) -> Option<&'static str> {
 /// from the whole name added, so two such names never share an id, and the same name always
 /// gets the same id. An id given back is the same id.
 pub fn name_id(name: &str) -> String {
-    let lower = name.trim().to_lowercase();
+    use unicode_normalization::UnicodeNormalization;
+    // One Unicode form first, so a name typed either way makes the same id.
+    let lower = name.trim().nfc().collect::<String>().to_lowercase();
     let mut words = String::new();
     let mut lost = false;
     for c in lower.chars() {
@@ -654,12 +658,13 @@ pub enum LayoutError {
     UnknownRoom(String),
 }
 
+/// The room other than `except_id` that already has `name`: the same name typed in another
+/// Unicode form or letter case is the same name (see [`crate::same_name`]).
 fn name_taken(listed: &[ListedRoom], name: &str, except_id: Option<&str>) -> Option<String> {
-    let wanted = name.to_lowercase();
     listed
         .iter()
         .filter(|room| Some(room.id.as_str()) != except_id)
-        .find(|room| room.name.to_lowercase() == wanted)
+        .find(|room| crate::same_name::same(&room.name, name))
         .map(|room| room.name.clone())
 }
 
@@ -1097,6 +1102,12 @@ mod tests {
             Ok(40)
         );
         assert_eq!(check_name("Hall\nway"), Err(NameProblem::ControlCharacters));
+        // Forty characters a person sees, however many code points they take.
+        let accented = "e\u{301}".repeat(40);
+        assert_eq!(check_name(&accented), Ok(accented.clone()));
+        assert_eq!(check_name(&format!("{accented}e\u{301}")), Err(NameProblem::TooLong));
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}".repeat(40);
+        assert_eq!(check_name(&family), Ok(family.clone()));
         for problem in [
             NameProblem::Empty,
             NameProblem::TooLong,
@@ -1183,6 +1194,31 @@ mod tests {
         let listed = list_rooms(&layout, &placements);
         let twin = create_room(&mut layout, &listed, "Dining: room").unwrap();
         assert_eq!(twin.id, "dining-room-2");
+    }
+
+    #[test]
+    fn a_room_name_in_two_unicode_forms_is_one_name_but_an_accent_makes_another() {
+        let mut layout = HomeLayout::default();
+        let listed = list_rooms(&layout, &[]);
+        let cafe = create_room(&mut layout, &listed, "Caf\u{e9}").unwrap();
+        let listed = list_rooms(&layout, &[]);
+        assert_eq!(
+            create_room(&mut layout, &listed, "Cafe\u{301}"),
+            Err(LayoutError::RoomExists("Caf\u{e9}".into()))
+        );
+        assert_eq!(
+            create_room(&mut layout, &listed, " CAF\u{c9} "),
+            Err(LayoutError::RoomExists("Caf\u{e9}".into()))
+        );
+        let plain = create_room(&mut layout, &listed, "Cafe").unwrap();
+        assert_ne!(plain.id, cafe.id);
+        let listed = list_rooms(&layout, &[]);
+        assert_eq!(
+            rename_room(&mut layout, &listed, &plain.id, "cafe\u{301}"),
+            Err(LayoutError::RoomExists("Caf\u{e9}".into()))
+        );
+        // The same name typed either way makes the same id.
+        assert_eq!(name_id("Caf\u{e9} lamp"), name_id("Cafe\u{301} lamp"));
     }
 
     #[test]

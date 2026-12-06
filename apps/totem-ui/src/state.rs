@@ -1421,7 +1421,7 @@ impl State {
                         id == key
                             || rooms
                                 .iter()
-                                .any(|r| r.id == id && r.name.eq_ignore_ascii_case(key))
+                                .any(|r| r.id == id && totem_routines::same_name::same(&r.name, key))
                     }
                 };
                 if !in_room {
@@ -5818,11 +5818,12 @@ fn derive_adapters_from_snapshot(things: &[ThingRecord], grants: &[Grant]) -> Ve
         .collect()
 }
 
-/// A name as search compares it: lowercase in any script, accents dropped from Latin letters,
-/// and every apostrophe the same, so "ete", "ÉTÉ" and "jo's" find "Café d’Été" and "Jo’s lamp".
+/// A name as search compares it: lowercase in any script, accents dropped from Latin letters
+/// (whether a letter was typed with its accent or followed by one), and every apostrophe the
+/// same, so "ete", "ÉTÉ" and "jo's" find "Café d’Été" and "Jo’s lamp".
 pub fn search_key(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
+    for c in totem_routines::same_name::loose_key(text).chars() {
         match c {
             'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
             'æ' => out.push_str("ae"),
@@ -5848,6 +5849,21 @@ pub fn search_key(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod search_key_tests {
+    use super::search_key;
+
+    #[test]
+    fn a_name_typed_in_either_unicode_form_is_found_the_same_way() {
+        let composed = search_key("Caf\u{e9} d\u{2019}\u{c9}t\u{e9}");
+        let decomposed = search_key("Cafe\u{301} d'E\u{301}te\u{301}");
+        assert_eq!(composed, decomposed);
+        assert!(decomposed.contains(&search_key("ete")));
+        assert!(decomposed.contains(&search_key("caf\u{e9}")));
+        assert_eq!(search_key("Stra\u{df}e"), "strasse");
+    }
 }
 
 /// Human actor name for a principal or emitter path.

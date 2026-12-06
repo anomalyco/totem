@@ -344,6 +344,14 @@ impl RoutineCondition {
                         _ => format!("{target} is above {threshold:.0}%"),
                     }
                 }
+                ("value", Value::Object(obj)) => {
+                    let threshold = obj.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
+                    match obj.get("op").and_then(Value::as_str) {
+                        Some("lt") => format!("{target} is below {threshold}"),
+                        _ => format!("{target} is above {threshold}"),
+                    }
+                }
+                ("option", Value::String(option)) => format!("{target} is {option}"),
                 _ => format!("{target} is in a chosen state"),
                 }
             }

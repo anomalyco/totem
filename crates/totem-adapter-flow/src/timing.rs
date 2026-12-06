@@ -286,7 +286,23 @@ pub fn sun_event_of(spec: &FlowSpec) -> Option<&'static str> {
 
 /// Why a sunrise or sunset routine does not happen today, from the sun's latest report:
 /// `None` on an ordinary day.
+///
+/// The sun says whether it rises and sets on the home's own day (`rises_today`, `sets_today`);
+/// a report without those is read from its `today` word alone.
 pub fn sun_not_today(event: &str, sun: &Value) -> Option<&'static str> {
+    let flag = |key: &str| sun.get(key).and_then(Value::as_bool);
+    if let (Some(rises), Some(sets)) = (flag("rises_today"), flag("sets_today")) {
+        let up = flag("above_horizon").unwrap_or(false);
+        return match event {
+            "sunrise" if rises => None,
+            "sunrise" if !sets && up => Some("the sun stays up all day here today, so it does not rise"),
+            "sunrise" => Some("the sun does not rise here today"),
+            "sunset" if sets => None,
+            "sunset" if !rises && !up => Some("the sun stays down all day here today, so it does not set"),
+            "sunset" => Some("the sun does not set here today"),
+            _ => None,
+        };
+    }
     match (event, sun.get("today").and_then(Value::as_str)) {
         ("sunrise", Some("no_sunrise")) => Some("the sun does not rise here today"),
         ("sunset", Some("no_sunset")) => Some("the sun does not set here today"),
@@ -295,6 +311,29 @@ pub fn sun_not_today(event: &str, sun: &Value) -> Option<&'static str> {
         ("sunrise", Some("no_sunset")) => Some("the sun stays up all day here today, so it does not rise"),
         ("sunset", Some("no_sunrise")) => Some("the sun stays down all day here today, so it does not set"),
         _ => None,
+    }
+}
+
+/// Whether a sunrise or sunset routine whose last run is `last` should be told it does not run
+/// today: never once it ran (or was told) on the home's day `now` falls on.
+pub fn tell_not_today(zone: &HomeZone, last: Option<&RoutineRun>, now: DateTime<Utc>) -> bool {
+    last.is_none_or(|run| zone.local_date(run.at) != zone.local_date(now))
+}
+
+/// What a run its conditions stopped says: that a condition did not hold, or, when the hub has
+/// no reading for `missing`, that it could not tell. `at_words` is " at 7:00 AM" or empty.
+pub fn skipped_summary(at_words: &str, missing: Option<&crate::conditions::StateCondition>) -> String {
+    use crate::conditions::StateCondition;
+    match missing {
+        None => format!("Didn't run{at_words}: one of its conditions did not hold."),
+        Some(StateCondition::Sun { daytime }) => format!(
+            "Didn't run{at_words}: the hub could not tell whether it's {}, because the sun has not reported yet.",
+            if *daytime { "daytime" } else { "dark" }
+        ),
+        Some(StateCondition::State { path, .. }) => format!(
+            "Didn't run{at_words}: the hub could not tell whether one of its conditions holds, because {path} has not reported yet."
+        ),
+        Some(StateCondition::Time { .. }) => format!("Didn't run{at_words}: one of its conditions did not hold."),
     }
 }
 
@@ -405,6 +444,42 @@ mod tests {
         assert!(!is_time_routine(&spec));
         assert_eq!(sun_not_today("sunrise", &json!({ "today": "no_sunrise" })), Some("the sun does not rise here today"));
         assert_eq!(sun_not_today("sunrise", &json!({ "above_horizon": true })), None);
+    }
+
+    #[test]
+    fn the_sun_says_which_of_sunrise_and_sunset_happen_on_the_homes_day() {
+        // The day the polar night begins the sun still sets: only a sunrise routine is told.
+        let first_night = json!({ "above_horizon": false, "rises_today": false, "sets_today": true, "today": "no_sunrise" });
+        assert_eq!(sun_not_today("sunrise", &first_night), Some("the sun does not rise here today"));
+        assert_eq!(sun_not_today("sunset", &first_night), None);
+        let polar_day = json!({ "above_horizon": true, "rises_today": false, "sets_today": false, "today": "no_sunset" });
+        assert_eq!(sun_not_today("sunrise", &polar_day), Some("the sun stays up all day here today, so it does not rise"));
+        assert_eq!(sun_not_today("sunset", &polar_day), Some("the sun does not set here today"));
+        let ordinary = json!({ "above_horizon": false, "rises_today": true, "sets_today": true });
+        assert_eq!(sun_not_today("sunrise", &ordinary), None);
+    }
+
+    #[test]
+    fn a_routine_that_ran_today_is_never_told_it_does_not_run_today() {
+        let zone = HomeZone::named("UTC").unwrap();
+        let now = utc(2026, 12, 5, 22, 18);
+        let ran = RoutineRun { outcome: RunOutcome::Ran, summary: "Ran.".into(), at: utc(2026, 12, 5, 22, 18), due_at: None };
+        assert!(!tell_not_today(&zone, Some(&ran), now));
+        let told = RoutineRun { outcome: RunOutcome::NotToday, summary: "Won't run today.".into(), at: utc(2026, 12, 5, 1, 0), due_at: None };
+        assert!(!tell_not_today(&zone, Some(&told), now));
+        let yesterday = RoutineRun { at: utc(2026, 12, 4, 22, 18), ..ran };
+        assert!(tell_not_today(&zone, Some(&yesterday), now));
+        assert!(tell_not_today(&zone, None, now));
+    }
+
+    #[test]
+    fn a_condition_without_its_reading_could_not_be_told() {
+        let dark = crate::conditions::StateCondition::Sun { daytime: false };
+        assert_eq!(
+            skipped_summary(" at 7:00 AM", Some(&dark)),
+            "Didn't run at 7:00 AM: the hub could not tell whether it's dark, because the sun has not reported yet."
+        );
+        assert_eq!(skipped_summary("", None), "Didn't run: one of its conditions did not hold.");
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub(crate) const ROUTINE_LIST: &str = "flow.list.request@1";
 pub(crate) const SCENE_LIST: &str = "scene.list.request@1";
 const SCENE_ACTIVATE: &str = "scene.activate.request@1";
 const SCENE_RENAME: &str = "scene.rename.request@1";
+const SCENE_REMOVE: &str = "scene.remove.request@1";
 const SCENE_CAPTURE: &str = "scene.capture.request@1";
 const ROUTINE_RUN: &str = "flow.run.request@1";
 
@@ -990,7 +991,7 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
                 || item.get("id").and_then(Value::as_str).is_some_and(|id| find::normalize(id) == wanted)
         })
         .collect();
-    let matches = if exact.is_empty() {
+    let mut matches: Vec<&Value> = if exact.is_empty() {
         items
             .iter()
             .filter(|item| {
@@ -1002,6 +1003,11 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
     } else {
         exact
     };
+    // Spelled without its accents ("Cafe" for "Café"): found only while one fits.
+    if matches.is_empty() {
+        let loose = find::loose(query);
+        matches = items.iter().filter(|item| find::loose(&display_name(item)) == loose).collect();
+    }
     match matches.as_slice() {
         [one] => Ok(*one),
         [] => {
@@ -1016,10 +1022,17 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
                 format!("No {what} is called \"{query}\".{hint}"),
             ))
         }
-        _ => Err(Problem::usage(
-            &format!("ambiguous_{what}"),
-            format!("More than one {what} is called \"{query}\". Rename one so each has its own name."),
-        )),
+        many => {
+            let names: Vec<String> = many.iter().map(|item| display_name(item)).collect();
+            Err(Problem::usage(
+                &format!("ambiguous_{what}"),
+                format!(
+                    "\"{query}\" could be {} {what}s: {}. Say which one, or rename one so each has its own name.",
+                    many.len(),
+                    names.join(", ")
+                ),
+            ))
+        }
     }
 }
 
@@ -1299,6 +1312,9 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     if let Some(ScenesCommand::Save { name }) = command {
         return save_scene(hub, &scenes, &name.join(" "), out).await;
     }
+    if let Some(ScenesCommand::Remove { scene }) = command {
+        return remove_scene(hub, &scenes, &scene.join(" "), out).await;
+    }
     let Some(ScenesCommand::Activate { scene }) = command else {
         let list: Vec<Value> = scenes
             .iter()
@@ -1320,7 +1336,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
             .iter()
             .map(|s| {
                 vec![
-                    s["name"].as_str().unwrap_or_default().to_owned(),
+                    shown_exactly(s["name"].as_str().unwrap_or_default()),
                     s["devices"].as_u64().unwrap_or(0).to_string(),
                 ]
             })
@@ -1911,6 +1927,18 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     Ok(())
 }
 
+/// `totem scenes remove`: deletes the scene, so its name can be used again.
+async fn remove_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, out: &mut W) -> Done {
+    let chosen = pick_named(scenes, query, "scene")?;
+    let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let name = display_name(chosen);
+    manage(hub, SCENE_REMOVE, json!({ "id": id }), "Scenes").await?;
+    if hub.json {
+        return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": name } }));
+    }
+    print(out, &format!("Removed the scene {}.\n", sanitize_terminal(&name)))
+}
+
 async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, to: &str, out: &mut W) -> Done {
     let chosen = pick_named(scenes, query, "scene")?;
     let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -1921,7 +1949,10 @@ async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, to: &s
     if hub.json {
         return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": new, "previous_name": old } }));
     }
-    print(out, &format!("Renamed {old} to {new}. Its settings are unchanged.\n"))
+    print(
+        out,
+        &format!("Renamed {old} to {new}. Its settings are unchanged.{}\n", crate::rooms::spaces_note(to, new)),
+    )
 }
 
 /// The first `scene-<n>` id no scene has, the way the app picks one.
@@ -1933,12 +1964,34 @@ fn free_scene_id(scenes: &[Value]) -> String {
         .expect("an unused number exists")
 }
 
+/// A name as it is stored, on one line: a tab, a line break or another control character
+/// kept in an older name is shown escaped (`\t`, `\n`), never folded into a space.
+fn shown_exactly(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Checks a scene name: not empty, not too long, not taken by another scene.
 fn check_scene_name(scenes: &[Value], name: &str, except_id: Option<&str>) -> Result<(), Problem> {
-    if name.is_empty() {
+    if name.chars().any(char::is_control) {
+        return Err(Problem::usage(
+            "invalid_name",
+            "Use a scene name on one line, without tabs or line breaks.",
+        ));
+    }
+    if name.chars().all(totem_routines::rooms::is_invisible) {
         return Err(Problem::usage("empty_name", "Give the scene a name, for example: \"Film night\"."));
     }
-    if name.chars().count() > 96 {
+    if totem_routines::same_name::visible_len(name) > 96 {
         return Err(Problem::usage("name_too_long", "That name is too long. Use 96 characters or fewer."));
     }
     let taken = scenes.iter().any(|s| {
@@ -2083,8 +2136,8 @@ fn left_out_lines(plan: &ScenePlan, kept: &[&str], capture: &Value, devices: &[D
 /// The most kinds of setting one scene capture may name.
 const MAX_SCENE_KINDS: usize = 8;
 
-async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut W) -> Done {
-    let name = name.trim();
+async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], typed: &str, out: &mut W) -> Done {
+    let name = typed.trim();
     check_scene_name(scenes, name, None)?;
     let devices = hub.devices().await?;
     let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?.paths;
@@ -2148,6 +2201,11 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
         );
     }
     let mut text = saved_line(name, device_count);
+    let note = crate::rooms::spaces_note(typed, name);
+    if !note.is_empty() {
+        text.push_str(note.trim_start());
+        text.push('\n');
+    }
     if !left_out.is_empty() {
         text.push_str("Left out:\n");
         for line in &left_out {
@@ -2236,7 +2294,8 @@ mod tests {
         let problem = pick_device(&devices, &["lamp".to_string()], "on").expect_err("ambiguous");
         let said = format!("{problem:?}");
         assert!(said.contains("ambiguous_device"), "{said}");
-        assert!(said.contains("could be Lamp, Kitchen/Lamp"), "{said}");
+        // "Lamp" would name both again, so the lamp in no room is offered by its path.
+        assert!(said.contains("could be /helpers/lamp, Kitchen/Lamp"), "{said}");
         let found = pick_device(&devices, &["Kitchen/Lamp".to_string()], "on").expect("one");
         assert_eq!(found.path.as_str(), "/home/kitchen/lamp");
     }
@@ -2521,6 +2580,30 @@ mod tests {
         assert_eq!(two.exit, Exit::Usage);
         let none = pick_named(&flows, "garage", "routine").unwrap_err();
         assert_eq!(none.exit, Exit::NotFound);
+    }
+
+    #[test]
+    fn a_scene_name_is_one_line_and_shown_as_stored() {
+        let scenes = vec![json!({"id": "scene-1", "name": "Evening"})];
+        for typed in ["STab\there", "SLine\nBreak"] {
+            let refused = check_scene_name(&scenes, typed, None).expect_err("one line");
+            assert!(refused.message.contains("without tabs or line breaks"), "{}", refused.message);
+        }
+        assert!(check_scene_name(&scenes, &"\u{1f525}".repeat(40), None).is_ok());
+        assert!(check_scene_name(&scenes, "\u{200b}", None).is_err());
+        assert_eq!(shown_exactly("STab\there"), "STab\\there");
+        assert_eq!(shown_exactly("SLine\nBreak"), "SLine\\nBreak");
+    }
+
+    #[test]
+    fn a_scene_or_routine_name_in_two_unicode_forms_or_without_accents() {
+        let scenes = vec![json!({"id": "scene-1", "name": "Caf\u{e9}"}), json!({"id": "scene-2", "name": "Lamp"})];
+        assert_eq!(pick_named(&scenes, "Cafe\u{301}", "scene").unwrap()["id"], "scene-1");
+        assert_eq!(pick_named(&scenes, "cafe", "scene").unwrap()["id"], "scene-1");
+        let both = vec![json!({"id": "scene-1", "name": "Caf\u{e9}"}), json!({"id": "scene-2", "name": "Caf\u{e8}"})];
+        let asked = pick_named(&both, "Cafe", "scene").unwrap_err();
+        assert_eq!(asked.exit, Exit::Usage);
+        assert!(asked.message.contains("Caf\u{e9}") && asked.message.contains("Caf\u{e8}"), "{}", asked.message);
     }
 
     #[test]

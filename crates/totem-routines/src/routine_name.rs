@@ -43,7 +43,29 @@ pub fn routine_name(spec: &RoutineSpec) -> String {
     } else {
         what
     };
-    sentence_case(&cut_at_word(&chosen, MAX_NAME_CHARS))
+    let cut = cut_at_word(&chosen, MAX_NAME_CHARS);
+    // A name the person gave a device is kept as they wrote it ("Bed and Breakfast at
+    // sunset"); only names made up from a device's path are put in sentence case.
+    if names_a_given_name(spec, &cut) { cut } else { sentence_case(&cut) }
+}
+
+/// Whether `name` names a device of `spec` by a name a person gave it, not one read from its
+/// path.
+fn names_a_given_name(spec: &RoutineSpec, name: &str) -> bool {
+    let given = |label: &str, path: &str| {
+        let label = label.trim();
+        !label.is_empty()
+            && name.contains(label)
+            && label != crate::names::human_thing_name(path)
+            && label != crate::names::thing_label_for_path(path)
+    };
+    let action = spec
+        .actions()
+        .into_iter()
+        .find(|a| a.kind != ActionKind::Wait)
+        .is_some_and(|a| a.target_path.as_deref().is_some_and(|path| given(&a.target, path)));
+    let subject = spec.subject.as_ref().is_some_and(|s| given(&s.label, &s.path));
+    action || subject
 }
 
 /// The id a new routine called `name` is saved under: `flow-<name as words>`, with `-2`, `-3`
@@ -320,7 +342,7 @@ mod tests {
             trigger_kind: trigger,
             action_kind: ActionKind::Light,
             target: target.to_owned(),
-            target_path: Some("/helpers/porch-light".to_owned()),
+            target_path: Some(format!("/helpers/{}", slugify(target))),
             turn_on: on,
             brightness_pct: 100,
             ..RoutineSpec::default()
@@ -393,6 +415,17 @@ mod tests {
         let tv = light(TriggerKind::Sunset, "Living TV", true);
         assert_eq!(routine_name(&tv), "Living TV at sunset");
         assert_eq!(saved(&tv), "Living TV at sunset");
+    }
+
+    #[test]
+    fn a_name_the_person_gave_a_device_is_kept_as_written() {
+        let mut spec = light(TriggerKind::Sunset, "Bed and Breakfast", true);
+        spec.target_path = Some("/helpers/s1".to_owned());
+        assert_eq!(routine_name(&spec), "Bed and Breakfast at sunset");
+        spec.target = "iPhone Dock".to_owned();
+        assert_eq!(routine_name(&spec), "iPhone Dock at sunset");
+        spec.target = "Caf\u{e9}".to_owned();
+        assert_eq!(routine_name(&spec), "Caf\u{e9} at sunset");
     }
 
     #[test]

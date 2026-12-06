@@ -22,6 +22,8 @@
 //!   question.
 
 use serde_json::{Value, json};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 use crate::thing::ThingRecord;
 use crate::names::{format_time_12h, human_room_name, human_thing_name, is_home_thing};
@@ -142,6 +144,9 @@ pub enum ParsedVerb {
     Colour,
     /// Wait before the next action (`wait_seconds`).
     Wait,
+    /// Send a device an exact request (`request`): set a number or a choice, count a counter
+    /// up, start a timer.
+    Request,
 }
 
 /// One `THEN` action in the cascade.
@@ -162,6 +167,8 @@ pub struct ParsedAction {
     pub colour: Option<String>,
     /// How long `Wait` waits, in seconds; `None` otherwise.
     pub wait_seconds: Option<u32>,
+    /// The exact request for `Request`; `None` otherwise.
+    pub request: Option<crate::model::ActionRequest>,
 }
 
 /// Which clause a description line belongs to.
@@ -317,7 +324,8 @@ pub fn parse_in_home(
         };
     }
 
-    let raw: Vec<char> = normalize_quotes(&sentence.chars().collect::<Vec<char>>());
+    // One Unicode form, so a name typed with an accent after its letter is the same name.
+    let raw: Vec<char> = normalize_quotes(&sentence.nfc().collect::<Vec<char>>());
     let cleaned = clean_chars(&raw);
     if cleaned.is_empty() {
         let text = "What should this routine do, and when should it run?".to_owned();
@@ -333,15 +341,48 @@ pub fn parse_in_home(
         };
     }
 
-    let mut cleaned = cleaned;
+    let index = Index::build(things, layout);
+    let known = known_names(&index, scenes);
+    let spans = name_spans(&cleaned, &known);
+    // A name the home has wins over the words the sentence is read with: every way of reading
+    // the names found in it as names (or as words) is read, most names first, and the first
+    // reading that leaves no question wins. When every reading leaves one, the one that leaves
+    // the fewest does, reading as few names as it can.
+    let mut best: Option<(usize, usize, ParseOutcome)> = None;
+    for marks in name_readings(&spans) {
+        let named = marks.iter().filter(|m| **m).count();
+        let outcome = read_once(&cleaned, &spans, &marks, &known, things, scenes, layout, &index);
+        let asked = outcome.unresolved.len();
+        if asked == 0 {
+            return outcome;
+        }
+        if best.as_ref().is_none_or(|(best_asked, best_named, _)| (asked, named) < (*best_asked, *best_named)) {
+            best = Some((asked, named, outcome));
+        }
+    }
+    best.map(|(_, _, outcome)| outcome).unwrap_or_default()
+}
+
+/// One reading of `cleaned`, with the name `spans` whose `marks` are set read as names.
+#[allow(clippy::too_many_arguments)]
+fn read_once(
+    cleaned: &[char],
+    spans: &[NameSpan],
+    marks: &[bool],
+    known: &[KnownName],
+    things: &[ThingRecord],
+    scenes: &[(String, String)],
+    layout: &HomeLayout,
+    index: &Index,
+) -> ParseOutcome {
+    let (mut cleaned, names) = mark_names(cleaned, spans, marks, known);
     let days = extract_days(&mut cleaned);
     let cleaned = clean_chars(&cleaned);
-    let cleaned_text: String = cleaned.iter().collect();
-    let lex = Lex::new(cleaned);
-    let index = Index::build(things, layout);
+    let lex = Lex::with_names(cleaned, names);
+    let cleaned_text: String = lex.raw(0, lex.chars.len());
     let mut parser = Parser {
         lex: &lex,
-        index: &index,
+        index,
         things,
         layout,
         trigger: None,
@@ -544,6 +585,14 @@ pub fn describe_action(action: &ParsedAction) -> String {
             "Wait {}",
             crate::model::wait_label(action.wait_seconds.unwrap_or(0))
         ),
+        ParsedVerb::Request => match &action.request {
+            Some(request) => crate::model::request_summary(
+                &action.target_label,
+                request,
+                crate::format::TempUnit::Celsius,
+            ),
+            None => format!("Change {}", action.target_label),
+        },
         ParsedVerb::Notify => {
             if action.target_label.is_empty() {
                 return "Send a notification".to_owned();
@@ -791,8 +840,8 @@ fn is_noise_room(room: &str) -> bool {
 fn norm(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut space = true;
-    for c in s.chars() {
-        if !(c.is_alphanumeric() || c == '\'') {
+    for c in s.nfc() {
+        if !(c.is_alphanumeric() || c == '\'' || (is_combining_mark(c) && !space)) {
             if !space {
                 out.push(' ');
                 space = true;
@@ -948,6 +997,16 @@ fn describe_state(field: &str, value: &Value) -> String {
                 format!("above {threshold:.0}°C")
             }
         }
+        ("value", v) => {
+            let op = v.get("op").and_then(Value::as_str).unwrap_or("");
+            let threshold = v.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
+            if op == "lt" {
+                format!("below {threshold}")
+            } else {
+                format!("above {threshold}")
+            }
+        }
+        ("option", Value::String(option)) => option.clone(),
         ("level", v) => {
             let op = v.get("op").and_then(Value::as_str).unwrap_or("");
             let threshold = v.get("threshold").and_then(Value::as_u64);
@@ -970,7 +1029,7 @@ fn verb_schemas(verb: ParsedVerb) -> &'static [&'static str] {
         ParsedVerb::Notify => &["notify.send.request@1"],
         ParsedVerb::Scene => &[],
         ParsedVerb::Colour => &["color@1", "color.request@1", "color_temp@1", "color_temp.request@1"],
-        ParsedVerb::Wait => &[],
+        ParsedVerb::Wait | ParsedVerb::Request => &[],
     }
 }
 
@@ -987,6 +1046,7 @@ fn verb_imperative(verb: ParsedVerb) -> &'static str {
         ParsedVerb::Scene => "set",
         ParsedVerb::Colour => "set the colour of",
         ParsedVerb::Wait => "wait for",
+        ParsedVerb::Request => "change",
     }
 }
 
@@ -1003,6 +1063,7 @@ fn verb_past(verb: ParsedVerb) -> &'static str {
         ParsedVerb::Scene => "set",
         ParsedVerb::Colour => "set to a colour",
         ParsedVerb::Wait => "waited for",
+        ParsedVerb::Request => "changed",
     }
 }
 
@@ -1012,6 +1073,8 @@ fn state_word(field: &str) -> &'static str {
         "locked" => "whether it's locked",
         "open" => "whether it's open",
         "celsius" => "its temperature",
+        "value" => "its number",
+        "option" => "which choice is set",
         _ => "its brightness",
     }
 }
@@ -1025,6 +1088,8 @@ enum TokKind {
     Word,
     Num,
     Punct,
+    /// A name the home has, read whole (see [`name_spans`]).
+    Name,
 }
 
 #[derive(Debug, Clone)]
@@ -1036,6 +1101,8 @@ struct Tok {
     kind: TokKind,
     quoted: bool,
     is_quote: bool,
+    /// For a [`TokKind::Name`], which of the sentence's names it is.
+    name: Option<usize>,
 }
 
 fn is_word_char(c: char) -> bool {
@@ -1071,6 +1138,7 @@ fn make_tok(
         kind,
         quoted,
         is_quote,
+        name: None,
     }
 }
 
@@ -1098,6 +1166,13 @@ fn tokenize(chars: &[char]) -> Vec<Tok> {
             i += 1;
             continue;
         }
+        if let Some(k) = placeholder_index(c) {
+            let mut tok = make_tok(chars, i, i + 1, TokKind::Name, quoted, false);
+            tok.name = Some(k);
+            toks.push(tok);
+            i += 1;
+            continue;
+        }
         if is_word_char(c) && !is_quote_char(c) {
             let mut j = i;
             while j < chars.len() && is_word_char(chars[j]) && !is_quote_char(chars[j]) {
@@ -1122,12 +1197,24 @@ fn tokenize(chars: &[char]) -> Vec<Tok> {
 struct Lex {
     chars: Vec<char>,
     toks: Vec<Tok>,
+    /// The names read whole, by the index a [`TokKind::Name`] token carries.
+    names: Vec<MarkedName>,
 }
 
 impl Lex {
-    fn new(chars: Vec<char>) -> Self {
-        let toks = tokenize(&chars);
-        Self { chars, toks }
+    fn with_names(chars: Vec<char>, names: Vec<MarkedName>) -> Self {
+        let mut toks = tokenize(&chars);
+        for tok in &mut toks {
+            if let Some(name) = tok.name.and_then(|k| names.get(k)) {
+                tok.raw.clone_from(&name.text);
+            }
+        }
+        Self { chars, toks, names }
+    }
+
+    /// The name token `gi` is, when it is one.
+    fn name_at(&self, gi: usize) -> Option<&MarkedName> {
+        self.toks.get(gi).and_then(|t| t.name).and_then(|k| self.names.get(k))
     }
 
     fn tok_is(&self, gi: usize, word: &str) -> bool {
@@ -1189,11 +1276,16 @@ impl Lex {
         })
     }
 
+    /// The sentence's own text from character `a` to `b`, names as typed.
     fn raw(&self, a: usize, b: usize) -> String {
-        self.chars
-            .get(a..b)
-            .map(|s| s.iter().collect())
-            .unwrap_or_default()
+        let mut out = String::new();
+        for c in self.chars.get(a..b).unwrap_or_default() {
+            match placeholder_index(*c).and_then(|k| self.names.get(k)) {
+                Some(name) => out.push_str(&name.text),
+                None => out.push(*c),
+            }
+        }
+        out
     }
 
     /// Joins the original text of `t` with single spaces.
@@ -1275,6 +1367,210 @@ fn clean_chars(chars: &[char]) -> Vec<char> {
         out.pop();
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Names the home has
+// ---------------------------------------------------------------------------
+
+/// The first of the private-use characters that stand for a name read whole.
+const PLACEHOLDER_BASE: u32 = 0xF_0000;
+/// How many names one sentence can read whole.
+const MAX_PLACEHOLDERS: usize = 0xFFFD;
+
+fn placeholder(k: usize) -> Option<char> {
+    if k >= MAX_PLACEHOLDERS {
+        return None;
+    }
+    char::from_u32(PLACEHOLDER_BASE + u32::try_from(k).ok()?)
+}
+
+fn placeholder_index(c: char) -> Option<usize> {
+    let k = (c as u32).checked_sub(PLACEHOLDER_BASE)? as usize;
+    (k < MAX_PLACEHOLDERS).then_some(k)
+}
+
+/// A name some devices or scenes have, in the form names are compared in.
+#[derive(Debug, Clone)]
+struct KnownName {
+    key: Vec<char>,
+    /// Devices called this (indices into [`Index::things`]).
+    devices: Vec<usize>,
+    /// Scenes called this (indices into the scenes).
+    scenes: Vec<usize>,
+}
+
+/// A name read whole in one reading of a sentence.
+#[derive(Debug, Clone)]
+struct MarkedName {
+    /// The words as the person typed them.
+    text: String,
+    devices: Vec<usize>,
+    scenes: Vec<usize>,
+}
+
+/// Where a known name is in the sentence.
+#[derive(Debug, Clone, Copy)]
+struct NameSpan {
+    start: usize,
+    end: usize,
+    known: usize,
+    /// In quotes of its own: always read as a name.
+    quoted: bool,
+}
+
+/// Every name the home's devices and scenes have: a device by its name and by its room and
+/// name, a scene by its name.
+fn known_names(index: &Index, scenes: &[(String, String)]) -> Vec<KnownName> {
+    let mut out: Vec<KnownName> = Vec::new();
+    let mut add = |name: &str, device: Option<usize>, scene: Option<usize>| {
+        let key: Vec<char> = crate::same_name::key(name).chars().collect();
+        if key.is_empty() {
+            return;
+        }
+        let at = match out.iter().position(|known| known.key == key) {
+            Some(at) => at,
+            None => {
+                out.push(KnownName { key, devices: Vec::new(), scenes: Vec::new() });
+                out.len() - 1
+            }
+        };
+        if let Some(device) = device.filter(|d| !out[at].devices.contains(d)) {
+            out[at].devices.push(device);
+        }
+        if let Some(scene) = scene.filter(|s| !out[at].scenes.contains(s)) {
+            out[at].scenes.push(scene);
+        }
+    };
+    for (i, thing) in index.things.iter().enumerate() {
+        add(&thing.name, Some(i), None);
+        add(&thing.label, Some(i), None);
+    }
+    for (i, (_, name)) in scenes.iter().enumerate() {
+        add(name, None, Some(i));
+    }
+    // Longest first, so "Bed and Breakfast" is found before "Bed".
+    out.sort_by_key(|known| std::cmp::Reverse(known.key.len()));
+    out
+}
+
+/// Whether `chars` from `at` spell `key` (compared lower case), and where the match ends.
+fn spells(chars: &[char], at: usize, key: &[char]) -> Option<usize> {
+    let mut k = 0;
+    let mut j = at;
+    while k < key.len() {
+        let c = *chars.get(j)?;
+        for lower in c.to_lowercase() {
+            if key.get(k) != Some(&lower) {
+                return None;
+            }
+            k += 1;
+        }
+        j += 1;
+    }
+    Some(j)
+}
+
+/// The known names `chars` spells, left to right, longest first, never overlapping. A name
+/// starts and ends where a word does, unless its own first or last character is not a letter.
+fn name_spans(chars: &[char], known: &[KnownName]) -> Vec<NameSpan> {
+    let wordy = |c: Option<&char>| c.is_some_and(|c| is_word_char(*c) || is_combining_mark(*c));
+    let quote = |c: Option<&char>| c.is_some_and(|c| is_quote_char(*c));
+    // Where explicit quotes open and close.
+    let mut inside = vec![false; chars.len()];
+    let mut open = false;
+    for (i, c) in chars.iter().enumerate() {
+        if is_quote_char(*c) {
+            open = !open;
+        } else {
+            inside[i] = open;
+        }
+    }
+    let mut out: Vec<NameSpan> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let before = i.checked_sub(1).and_then(|p| chars.get(p));
+        let found = known.iter().enumerate().find_map(|(k, name)| {
+            let end = spells(chars, i, &name.key)?;
+            let starts_ok = !(wordy(before) && wordy(chars.get(i)));
+            let ends_ok = !(wordy(chars.get(end - 1)) && wordy(chars.get(end)));
+            (starts_ok && ends_ok).then_some((k, end))
+        });
+        let Some((k, end)) = found else {
+            i += 1;
+            continue;
+        };
+        let quoted = quote(before) && quote(chars.get(end));
+        // Words inside a quoted message stay words, unless the quotes are the name's own.
+        if inside[i] && !quoted {
+            i = end;
+            continue;
+        }
+        out.push(NameSpan { start: i, end, known: k, quoted });
+        i = end;
+    }
+    out
+}
+
+/// The ways of reading `spans`: each is read as a name (`true`) or as words. A quoted name is
+/// always a name. Readings with more names come first.
+fn name_readings(spans: &[NameSpan]) -> Vec<Vec<bool>> {
+    let free: Vec<usize> = (0..spans.len()).filter(|i| !spans[*i].quoted).collect();
+    let all: Vec<bool> = vec![true; spans.len()];
+    let with = |unmarked: &[usize]| -> Vec<bool> {
+        let mut marks = all.clone();
+        for i in unmarked {
+            marks[*i] = false;
+        }
+        marks
+    };
+    let mut out: Vec<Vec<bool>> = Vec::new();
+    if free.len() <= 6 {
+        let mut subsets: Vec<u32> = (0..(1_u32 << free.len())).collect();
+        // Fewest names read as words first.
+        subsets.sort_by_key(|bits| bits.count_ones());
+        for bits in subsets {
+            let unmarked: Vec<usize> =
+                (0..free.len()).filter(|b| bits & (1 << b) != 0).map(|b| free[b]).collect();
+            out.push(with(&unmarked));
+        }
+    } else {
+        out.push(all.clone());
+        for one in &free {
+            out.push(with(std::slice::from_ref(one)));
+        }
+        out.push(with(&free));
+    }
+    out
+}
+
+/// `chars` with each marked span replaced by one character that stands for its name.
+fn mark_names(
+    chars: &[char],
+    spans: &[NameSpan],
+    marks: &[bool],
+    known: &[KnownName],
+) -> (Vec<char>, Vec<MarkedName>) {
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut names: Vec<MarkedName> = Vec::new();
+    let mut i = 0;
+    for (span, marked) in spans.iter().zip(marks) {
+        if !*marked {
+            continue;
+        }
+        let Some(stand_in) = placeholder(names.len()) else { break };
+        out.extend_from_slice(&chars[i..span.start]);
+        out.push(stand_in);
+        let name = &known[span.known];
+        names.push(MarkedName {
+            text: chars[span.start..span.end].iter().collect(),
+            devices: name.devices.clone(),
+            scenes: name.scenes.clone(),
+        });
+        i = span.end;
+    }
+    out.extend_from_slice(&chars[i..]);
+    (out, names)
 }
 
 /// Day names, Monday first.
@@ -1457,6 +1753,8 @@ struct Indexed {
     path_norm: String,
     label: String,
     label_norm: String,
+    /// The device's name as the hub lists it.
+    name: String,
     name_norm: String,
     room: String,
     accepted: Vec<String>,
@@ -1567,6 +1865,7 @@ impl Index {
                 label_norm: norm(&label),
                 label,
                 name_norm: norm(&name),
+                name,
                 room,
                 accepted: thing.schemas_accepted.clone(),
                 emitted: thing.schemas_emitted.clone(),
@@ -1599,6 +1898,19 @@ impl Index {
         }
         if !exact.is_empty() {
             return collapse(exact);
+        }
+        // A looser spelling (no accents) finds a device only while one could be meant; more
+        // than one is a question.
+        let loose = crate::same_name::loose_key(&p);
+        let loosely: Vec<usize> = (0..self.things.len())
+            .filter(|i| {
+                let thing = &self.things[*i];
+                crate::same_name::loose_key(&thing.label_norm) == loose
+                    || crate::same_name::loose_key(&thing.name_norm) == loose
+            })
+            .collect();
+        if !loosely.is_empty() {
+            return collapse(loosely);
         }
 
         // `the porch lights`, `the fans`: the plural of one device's own name.
@@ -1851,6 +2163,7 @@ fn wait_action(seconds: u32) -> ParsedAction {
         message: None,
         colour: None,
         wait_seconds: Some(seconds),
+        request: None,
     }
 }
 
@@ -2741,13 +3054,16 @@ impl Parser<'_> {
                     .map(|(words, change)| (v, words.len(), *change))
             });
             if let Some((at, words, change)) = state
-                && let Pick::One(i) = self.index.resolve(&self.text_range(t, j, at))
+                && let Pick::One(i) = self.resolve_toks(&t[j..at])
             {
                 let label = self.index.things[i].label.clone();
                 let says = change.sentence(&label, crate::format::TempUnit::Celsius);
                 self.ask(format!("To start it when {label} changes, say \"when {says}\"."));
                 return Some(at + words);
             }
+        }
+        if let Some(end) = self.try_value_change(t, j, limit) {
+            return Some(end);
         }
         let (verb_at, words, change) = (j + 1..limit).find_map(|v| {
             CHANGES
@@ -2768,7 +3084,7 @@ impl Parser<'_> {
         }
         let end = verb_at + words;
         let text = self.text_range(t, j, verb_at);
-        match self.index.resolve(&text) {
+        match self.resolve_toks(&t[j..verb_at]) {
             Pick::One(i) => {
                 let thing = &self.index.things[i];
                 if thing.reports_any(&[change.schema()]).is_none() {
@@ -2787,6 +3103,102 @@ impl Parser<'_> {
             Pick::Many(list) => self.ask(self.ambiguous_question(&text, &list)),
             Pick::None => self.ask(self.unknown_question(&text)),
         }
+        Some(end)
+    }
+
+    /// `Visits reaches 5`, `Volume goes above 50`: a counter or number in the hub starts the
+    /// routine. `Tea timer finishes` and `House mode changes` can't start one yet, and say so.
+    fn try_value_change(&mut self, t: &[usize], j: usize, limit: usize) -> Option<usize> {
+        use crate::model::DeviceChange;
+        enum Said {
+            Reaches,
+            Above,
+            Below,
+            Finishes,
+            Changes,
+        }
+        const PHRASES: &[(&[&str], u8)] = &[
+            (&["reaches"], 0),
+            (&["gets", "to"], 0),
+            (&["goes", "above"], 1),
+            (&["goes", "over"], 1),
+            (&["rises", "above"], 1),
+            (&["gets", "above"], 1),
+            (&["goes", "below"], 2),
+            (&["goes", "under"], 2),
+            (&["drops", "below"], 2),
+            (&["falls", "below"], 2),
+            (&["gets", "below"], 2),
+            (&["finishes"], 3),
+            (&["ends"], 3),
+            (&["is", "done"], 3),
+            (&["is", "finished"], 3),
+            (&["runs", "out"], 3),
+            (&["changes"], 4),
+        ];
+        let (at, len, said) = (j + 1..limit).find_map(|v| {
+            PHRASES.iter().find(|(words, _)| self.lex.seq(t, v, words)).map(|(words, kind)| {
+                let said = match kind {
+                    0 => Said::Reaches,
+                    1 => Said::Above,
+                    2 => Said::Below,
+                    3 => Said::Finishes,
+                    _ => Said::Changes,
+                };
+                (v, words.len(), said)
+            })
+        })?;
+        // Only a device's name comes before the words.
+        if (j..at).any(|k| {
+            let gi = t[k];
+            (self.lex.kind(gi) == TokKind::Punct && !self.lex.quoted(gi))
+                || matches!(self.lex.word(gi), "and" | "then" | "if" | "when" | "only" | "at" | "is" | "are")
+        }) {
+            return None;
+        }
+        let text = self.text_range(t, j, at);
+        let i = match self.resolve_toks(&t[j..at]) {
+            Pick::One(i) => i,
+            Pick::Many(list) => {
+                self.ask(self.ambiguous_question(&text, &list));
+                return Some(t.len());
+            }
+            Pick::None => return None,
+        };
+        let thing = self.index.things[i].clone();
+        let counter = thing.reports_any(&["helper.counter@1"]).is_some();
+        let number = thing.reports_any(&["helper.number@1"]).is_some();
+        let label = thing.label.clone();
+        let whole = self.whole_number(t, at + len);
+        let change = match (said, whole) {
+            (Said::Finishes, _) => {
+                self.ask(format!(
+                    "I can't start a routine when {label} finishes yet. Start it at a time, or when a device turns on or off."
+                ));
+                return Some(t.len());
+            }
+            (Said::Changes, _) => {
+                let instead = if counter || number {
+                    format!("say \"when {label} goes above\" a number")
+                } else {
+                    format!("use \"only if {label} is ...\" with another trigger")
+                };
+                self.ask(format!("I can't start a routine when {label} changes yet: {instead}."));
+                return Some(t.len());
+            }
+            _ if !counter && !number => return None,
+            (_, None) => {
+                self.ask(format!("Which number should {label} reach? Say it in digits, like 5."));
+                return Some(t.len());
+            }
+            (Said::Reaches, Some((n, _))) if counter => DeviceChange::CountReaches(n),
+            (Said::Reaches | Said::Above, Some((n, _))) => DeviceChange::ValueAbove { counter, threshold: n },
+            (Said::Below, Some((n, _))) => DeviceChange::ValueBelow { counter, threshold: n },
+        };
+        let end = whole.map_or(at + len, |(_, end)| end);
+        let trigger = ParsedTrigger::DeviceChange { target: thing.path.clone(), label, change };
+        let source = self.text_range(t, j, end);
+        self.record_trigger(trigger, None, &source);
         Some(end)
     }
 
@@ -3499,6 +3911,49 @@ impl Parser<'_> {
             return None;
         }
         let word = self.w(t, s).to_owned();
+        // A number, counter or choice that lives in the hub: `Volume is above 40`, `House mode
+        // is away`.
+        if let Pick::One(i) = self.resolve_toks(&t[k..m]) {
+            let thing = &self.index.things[i];
+            let value_schema = thing.reports_any(&["helper.number@1", "helper.counter@1"]);
+            let above = matches!(word.as_str(), "above" | "over" | "more");
+            let below = matches!(word.as_str(), "below" | "under" | "less");
+            if let Some(schema) = value_schema.filter(|_| above || below) {
+                let mut p = s + 1;
+                if self.w(t, p) == "than" {
+                    p += 1;
+                }
+                if let Some((threshold, end)) = self.whole_number(t, p) {
+                    let op = if above { "gt" } else { "lt" };
+                    let condition = ParsedCondition::DeviceState {
+                        target: thing.path.clone(),
+                        schema,
+                        field: "value".to_owned(),
+                        value: json!({ "op": op, "threshold": threshold }),
+                    };
+                    return Some(DeviceTry { end, outcome: Ok((condition, None)), negations });
+                }
+            }
+            if let Some(schema) = thing.reports_any(&["helper.select@1"]) {
+                let mut end = s;
+                while end < n
+                    && self.lex.kind(t[end]) != TokKind::Punct
+                    && !matches!(self.w(t, end), "and" | "then" | "but" | "or")
+                {
+                    end += 1;
+                }
+                if end > s {
+                    let option = self.lex.raw(self.lex.tok_start(t[s]), self.lex.tok_end(t[end - 1]));
+                    let condition = ParsedCondition::DeviceState {
+                        target: thing.path.clone(),
+                        schema,
+                        field: "option".to_owned(),
+                        value: json!(option),
+                    };
+                    return Some(DeviceTry { end, outcome: Ok((condition, None)), negations });
+                }
+            }
+        }
         let (field, value, end): (&str, Value, usize) = match word.as_str() {
             "on" => ("on", json!(true), s + 1),
             "off" => ("on", json!(false), s + 1),
@@ -3556,7 +4011,7 @@ impl Parser<'_> {
             _ => &["brightness@1"],
         };
 
-        let outcome = match self.index.resolve(&target_text) {
+        let outcome = match self.resolve_toks(&t[k..m]) {
             Pick::One(i) => {
                 let thing = &self.index.things[i];
                 match thing.reports_any(candidates) {
@@ -3767,11 +4222,57 @@ impl Parser<'_> {
 
     // -- action parsing ---------------------------------------------------
 
+    /// The one name read whole among `toks`, once quotes, leading determiners and trailing
+    /// fillers are set aside.
+    fn name_tok(&self, toks: &[usize]) -> Option<&MarkedName> {
+        let rest: Vec<usize> = toks.iter().copied().filter(|gi| !self.lex.is_quote_tok(*gi)).collect();
+        let plain = |gi: usize| !self.lex.quoted(gi) && self.lex.kind(gi) != TokKind::Name;
+        let mut a = 0;
+        while a < rest.len() && plain(rest[a]) && DETERMINERS.contains(&self.lex.word(rest[a])) {
+            a += 1;
+        }
+        let mut b = rest.len();
+        while b > a && plain(rest[b - 1]) && TRAILERS.contains(&self.lex.word(rest[b - 1])) {
+            b -= 1;
+        }
+        if b != a + 1 {
+            return None;
+        }
+        self.lex.name_at(rest[a])
+    }
+
+    /// The device `toks` names: a name read whole is the devices with that name; other words
+    /// are matched the way [`Index::resolve`] matches them.
+    fn resolve_toks(&self, toks: &[usize]) -> Pick {
+        if let Some(name) = self.name_tok(toks)
+            && !name.devices.is_empty()
+        {
+            return collapse(name.devices.clone());
+        }
+        self.index.resolve(&self.lex.text(toks))
+    }
+
+    /// The question for a phrase that names no device: the words that were not understood,
+    /// and the names closest to them.
     fn unknown_question(&self, phrase: &str) -> String {
-        format!(
-            "Which device is \"{}\"? I couldn't find it.",
-            clip(&display_phrase(phrase), 32)
-        )
+        let shown = display_phrase(phrase);
+        let mut question = format!("Which device is \"{}\"? I couldn't find it.", clip(&shown, 32));
+        let names = crate::same_name::closest(&shown, self.index.things.iter().map(|t| t.name.as_str()), 3);
+        let mut listed: Vec<&str> = Vec::new();
+        for name in names {
+            let mut trial = listed.clone();
+            trial.push(name);
+            let lead = if trial.len() == 1 { " The closest name is " } else { " The closest names are " };
+            if question.chars().count() + lead.chars().count() + trial.join(", ").chars().count() + 1 > MAX_PHRASE_CHARS {
+                break;
+            }
+            listed = trial;
+        }
+        if !listed.is_empty() {
+            let lead = if listed.len() == 1 { " The closest name is " } else { " The closest names are " };
+            question.push_str(&format!("{lead}{}.", listed.join(", ")));
+        }
+        question
     }
 
     fn ambiguous_question(&self, phrase: &str, list: &[usize]) -> String {
@@ -3822,6 +4323,7 @@ impl Parser<'_> {
                     message: None,
                     colour: None,
                     wait_seconds: None,
+                    request: None,
                 };
                 let detail = self.action_detail(verb, thing, &schema);
                 ChunkOut {
@@ -3904,10 +4406,14 @@ impl Parser<'_> {
     }
 
     /// `activate movie night`, `set the movie night scene`, `run scene good night`.
+    ///
+    /// The verb decides between a scene and a device with the same name: "turn on" is the
+    /// device, "activate" or "set the scene" the scene, and "set" or "start" alone asks which.
     fn try_scene(&self, toks: &[usize]) -> Option<ChunkOut> {
-        if self.scenes.is_empty() || toks.iter().any(|gi| self.lex.quoted(*gi)) {
+        if self.scenes.is_empty() {
             return None;
         }
+        let plain = |gi: usize| !self.lex.quoted(gi) && !self.lex.is_quote_tok(gi) && self.lex.kind(gi) != TokKind::Name;
         let words: Vec<&str> = toks.iter().map(|gi| self.lex.word(*gi)).collect();
         let mut start = 0;
         for lead in [
@@ -3920,40 +4426,189 @@ impl Parser<'_> {
             &["apply"],
             &["recall"],
         ] {
-            if words.len() > lead.len() && words[..lead.len()] == *lead {
+            if words.len() > lead.len() && words[..lead.len()] == *lead && toks[..lead.len()].iter().all(|gi| plain(*gi)) {
                 start = lead.len();
                 break;
             }
         }
-        let rest: Vec<&str> = words[start..]
+        let lead = words[..start].join(" ");
+        let rest: Vec<usize> = toks[start..]
             .iter()
             .copied()
-            .filter(|w| !matches!(*w, "the" | "my" | "our" | "scene"))
+            .filter(|gi| !self.lex.is_quote_tok(*gi))
+            .filter(|gi| !(plain(*gi) && matches!(self.lex.word(*gi), "the" | "my" | "our" | "scene")))
             .collect();
-        let said_scene = words[start..].contains(&"scene");
+        let said_scene = toks[start..].iter().any(|gi| plain(*gi) && self.lex.word(*gi) == "scene");
         if rest.is_empty() || (start == 0 && !said_scene) {
             return None;
         }
-        let wanted = rest.join(" ");
-        let norm = |name: &str| {
-            name.to_lowercase()
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| !w.is_empty() && *w != "scene" && *w != "the")
-                .collect::<Vec<_>>()
-                .join(" ")
+        let (scenes, devices): (Vec<usize>, Vec<usize>) = match rest.as_slice() {
+            [only] if self.lex.name_at(*only).is_some() => {
+                let name = self.lex.name_at(*only)?;
+                (name.scenes.clone(), name.devices.clone())
+            }
+            _ => {
+                if rest.iter().any(|gi| !plain(*gi)) {
+                    return None;
+                }
+                let wanted: Vec<&str> = rest.iter().map(|gi| self.lex.word(*gi)).collect();
+                let wanted = wanted.join(" ");
+                let norm = |name: &str| {
+                    norm(name)
+                        .split(' ')
+                        .filter(|w| !w.is_empty() && *w != "scene" && *w != "the")
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let scenes = (0..self.scenes.len()).filter(|i| norm(&self.scenes[*i].1) == wanted).collect();
+                let devices = (0..self.index.things.len())
+                    .filter(|i| {
+                        let thing = &self.index.things[*i];
+                        thing.name_norm == norm(&wanted) || thing.label_norm == norm(&wanted)
+                    })
+                    .collect();
+                (scenes, devices)
+            }
         };
-        let (id, name) = self.scenes.iter().find(|(_, name)| norm(name) == wanted)?;
+        let scene = *scenes.first()?;
+        let (id, name) = &self.scenes[scene];
+        let action = ParsedAction {
+            verb: ParsedVerb::Scene,
+            target_path: Some(id.clone()),
+            target_label: name.clone(),
+            level_pct: None,
+            message: None,
+            colour: None,
+            wait_seconds: None,
+            request: None,
+        };
+        let scene_out = ChunkOut {
+            action: Some(action.clone()),
+            verb: Some(ParsedVerb::Scene),
+            ..ChunkOut::default()
+        };
+        if said_scene || devices.is_empty() {
+            return Some(scene_out);
+        }
+        match lead.as_str() {
+            // "turn on" is said of a device.
+            "turn on" | "switch on" => None,
+            "activate" | "apply" | "recall" => Some(scene_out),
+            // "set Name" or "start Name": the scene, or the device of that name? Asked.
+            _ => {
+                let mut choices = vec![ParsedChoice::action(format!("Set the scene {name}"), action)];
+                for device in devices.iter().take(4) {
+                    if let Some(turn_on) = self.finish_action(*device, ParsedVerb::TurnOn, None).action {
+                        choices.push(ParsedChoice::action(format!("Turn on the device {}", turn_on.target_label), turn_on));
+                    }
+                }
+                Some(ChunkOut {
+                    questions: vec![format!(
+                        "\"{}\" is a scene and a device. Say \"set the scene {name}\" or \"turn on {name}\".",
+                        clip(name, 32)
+                    )],
+                    choices,
+                    ..ChunkOut::default()
+                })
+            }
+        }
+    }
+
+    /// A whole number said at `toks[k]`, with an optional `%` or `percent` after it: the
+    /// number and where it ends.
+    fn whole_number(&self, toks: &[usize], k: usize) -> Option<(i32, usize)> {
+        let gi = *toks.get(k)?;
+        if self.lex.quoted(gi) || self.lex.kind(gi) != TokKind::Num {
+            return None;
+        }
+        let value: i32 = self.lex.word(gi).parse().ok()?;
+        let mut end = k + 1;
+        if matches!(self.w(toks, end), "%" | "percent") {
+            end += 1;
+        }
+        Some((value, end))
+    }
+
+    /// A number said at `toks[k..]` (`21`, `21.5`, `30%`) that runs to the end of `toks`.
+    fn number_to_end(&self, toks: &[usize], k: usize) -> Option<f64> {
+        let first = *toks.get(k)?;
+        if self.lex.quoted(first) || self.lex.kind(first) != TokKind::Num {
+            return None;
+        }
+        let mut text = self.lex.word(first).to_owned();
+        let mut end = k + 1;
+        if self.lex.is_punct(*toks.get(end).unwrap_or(&usize::MAX), '.')
+            && toks.get(end + 1).is_some_and(|gi| self.lex.kind(*gi) == TokKind::Num)
+        {
+            text.push('.');
+            text.push_str(self.lex.word(toks[end + 1]));
+            end += 2;
+        }
+        if matches!(self.w(toks, end), "%" | "percent") {
+            end += 1;
+        }
+        (end == toks.len()).then(|| text.parse().ok()).flatten()
+    }
+
+    /// `set Volume to 30`, `set the House mode to away`, `start the Tea timer`, `count Visits
+    /// up`, `reset Visits`: a number, choice, counter or timer that lives in the hub. `None`
+    /// when the device named is not one of those, so the words are read another way.
+    fn try_helper(&self, toks: &[usize]) -> Option<ChunkOut> {
+        let plain = |gi: usize| !self.lex.quoted(gi) && !self.lex.is_quote_tok(gi) && self.lex.kind(gi) != TokKind::Name;
+        let word = |k: usize| toks.get(k).filter(|gi| plain(**gi)).map_or("", |gi| self.lex.word(*gi));
+        let n = toks.len();
+        if n < 2 {
+            return None;
+        }
+        let request = |schema: &str, payload: Value| crate::model::ActionRequest { schema: schema.to_owned(), payload };
+        const TIMER: &str = "helper.timer.request@1";
+        const COUNTER: &str = "helper.counter.request@1";
+        const NUMBER: &str = "helper.number.request@1";
+        const SELECT: &str = "helper.select.request@1";
+        let (target, wanted): (&[usize], Vec<crate::model::ActionRequest>) = match word(0) {
+            verb @ ("start" | "pause" | "resume" | "cancel" | "finish" | "stop") => {
+                let action = if verb == "stop" { "cancel" } else { verb };
+                (&toks[1..], vec![request(TIMER, json!({ "action": action }))])
+            }
+            "increment" => (&toks[1..], vec![request(COUNTER, json!({ "action": "increment" }))]),
+            "decrement" => (&toks[1..], vec![request(COUNTER, json!({ "action": "decrement" }))]),
+            "reset" => (&toks[1..], vec![request(COUNTER, json!({ "action": "reset" }))]),
+            "count" if matches!(word(n - 1), "up" | "down") && n > 2 => {
+                let action = if word(n - 1) == "up" { "increment" } else { "decrement" };
+                (&toks[1..n - 1], vec![request(COUNTER, json!({ "action": action }))])
+            }
+            "set" | "change" => {
+                let to = (2..n.saturating_sub(1)).rev().find(|p| word(*p) == "to")?;
+                let mut wanted = Vec::new();
+                if let Some(value) = self.number_to_end(toks, to + 1) {
+                    wanted.push(request(NUMBER, json!({ "action": "set", "value": value })));
+                }
+                let option = self.lex.raw(self.lex.tok_start(toks[to + 1]), self.lex.tok_end(toks[n - 1]));
+                let option = option.trim().trim_matches(|c: char| is_quote_char(c)).trim();
+                if !option.is_empty() {
+                    wanted.push(request(SELECT, json!({ "action": "select", "option": option })));
+                }
+                (&toks[1..to], wanted)
+            }
+            _ => return None,
+        };
+        let Pick::One(i) = self.resolve_toks(target) else {
+            return None;
+        };
+        let thing = &self.index.things[i];
+        let request = wanted.into_iter().find(|r| thing.accepts_any(&[r.schema.as_str()]).is_some())?;
         Some(ChunkOut {
             action: Some(ParsedAction {
-                verb: ParsedVerb::Scene,
-                target_path: Some(id.clone()),
-                target_label: name.clone(),
+                verb: ParsedVerb::Request,
+                target_path: Some(thing.path.clone()),
+                target_label: thing.label.clone(),
                 level_pct: None,
                 message: None,
                 colour: None,
                 wait_seconds: None,
+                request: Some(request),
             }),
-            verb: Some(ParsedVerb::Scene),
+            verb: Some(ParsedVerb::Request),
             ..ChunkOut::default()
         })
     }
@@ -3986,13 +4641,14 @@ impl Parser<'_> {
             return None;
         }
         let target = self.lex.text(&toks[lead..end]);
+        let target_toks = &toks[lead..end];
         let white = crate::model::NAMED_WHITES.iter().any(|(name, _)| *name == colour);
         let schemas: &[&str] = if white {
             &["color_temp@1", "color_temp.request@1"]
         } else {
             &["color@1", "color.request@1"]
         };
-        let out = match self.index.resolve(&target) {
+        let out = match self.resolve_toks(target_toks) {
             Pick::One(i) => {
                 let thing = &self.index.things[i];
                 match thing.accepts_any(schemas) {
@@ -4005,6 +4661,7 @@ impl Parser<'_> {
                             message: None,
                             colour: Some(colour.clone()),
                             wait_seconds: None,
+                            request: None,
                         }),
                         verb: Some(ParsedVerb::Colour),
                         ..ChunkOut::default()
@@ -4108,6 +4765,7 @@ impl Parser<'_> {
                     message: Some(message),
                     colour: None,
                     wait_seconds: None,
+                    request: None,
                 };
                 let detail = None;
                 Some(ChunkOut {
@@ -4232,6 +4890,9 @@ impl Parser<'_> {
             return out;
         }
         if let Some(out) = self.try_scene(toks) {
+            return out;
+        }
+        if let Some(out) = self.try_helper(toks) {
             return out;
         }
         if let Some(out) = self.try_colour(toks) {
@@ -4364,7 +5025,7 @@ impl Parser<'_> {
                 },
             };
         }
-        let idx = match self.index.resolve(&text) {
+        let idx = match self.resolve_toks(&target) {
             Pick::One(i) => i,
             Pick::Many(list) => {
                 // Each candidate that can take the verb becomes an answer.
@@ -4474,6 +5135,11 @@ impl Parser<'_> {
         }
         if start < run.len() {
             out.push(run[start..].to_vec());
+        }
+        // Nothing in it was understood either way: ask about the words together, so the
+        // question names them as typed ("Bedd and Brekfast", not "Bedd").
+        if out.len() > 1 && out.iter().all(|piece| !self.chunk_parses(piece)) && !self.chunk_parses(run) {
+            return vec![run.to_vec()];
         }
         out
     }
@@ -5210,6 +5876,7 @@ mod tests {
                 message: message.map(str::to_owned),
                 colour: None,
                 wait_seconds: None,
+                request: None,
             }
         };
         assert_eq!(

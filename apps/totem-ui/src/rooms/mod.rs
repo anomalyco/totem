@@ -540,7 +540,7 @@ impl State {
             value.to_owned()
         };
         list.iter()
-            .find(|r| r.name.eq_ignore_ascii_case(&name) || r.id == rooms::room_slug(&name))
+            .find(|r| totem_routines::same_name::same(&r.name, &name) || r.id == rooms::room_slug(&name))
             .map(|r| r.id.clone())
     }
 

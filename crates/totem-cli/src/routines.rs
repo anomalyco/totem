@@ -116,13 +116,49 @@ pub fn new_routine_id(name: &str, taken: &[&str]) -> String {
     totem_routines::routine_name::routine_id(name, taken)
 }
 
+/// The name a new routine called `typed` (saved under `id`) is stored under: as typed, with
+/// a number when another routine already has that name, the same name typed in another
+/// Unicode form or letter case included.
+pub fn unique_routine_name(flows: &[Value], typed: &str, id: &str) -> String {
+    let taken: Vec<String> = flows.iter().map(display_name).collect();
+    let free = |name: &str| !taken.iter().any(|other| totem_routines::same_name::same(other, name));
+    let stored = totem_routines::routine_name::stored_name(typed, id);
+    if free(&stored) {
+        return stored;
+    }
+    let base = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|name| free(name))
+        .expect("some number is free")
+}
+
 /// The name a person gave with `--name`, or the problem that says why it can't be used.
 pub fn chosen_name(name: &str) -> Result<String, Problem> {
-    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !name.chars().any(|c| c.is_ascii_alphanumeric()) {
+    routine_name_problem(name, "--name", "Nothing was saved.")
+}
+
+/// The one rule for a routine's name, the same as a device's or a room's: one line, something
+/// a person can see, at most [`MAX_ROUTINE_NAME_CHARS`] characters as a person counts them.
+/// Runs of spaces are read as one. `option` and `nothing` say how to fix it and what happened.
+fn routine_name_problem(name: &str, option: &str, nothing: &str) -> Result<String, Problem> {
+    if name.chars().any(char::is_control) {
         return Err(Problem::usage(
             "routine_name",
-            "Give the routine a name with letters or numbers, like --name \"Porch light\". Nothing was saved.",
+            format!("Use a routine name on one line, without tabs or line breaks. {nothing}"),
+        ));
+    }
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.chars().all(totem_routines::rooms::is_invisible) {
+        return Err(Problem::usage(
+            "routine_name",
+            format!("Give the routine a name, like {option} \"Porch light\". {nothing}"),
+        ));
+    }
+    if totem_routines::same_name::visible_len(&name) > MAX_ROUTINE_NAME_CHARS {
+        return Err(Problem::usage(
+            "name_too_long",
+            format!("That name is too long. Use {MAX_ROUTINE_NAME_CHARS} characters or fewer. {nothing}"),
         ));
     }
     Ok(name)
@@ -256,7 +292,7 @@ async fn add<R: BufRead, W: Write, E: Write>(
     let typed = chosen.as_deref().unwrap_or(&reading.name);
     let id = new_routine_id(typed, &taken);
     // Stored as typed ("Anna's lamp"), not read back from the id ("Anna s lamp").
-    let name = totem_routines::routine_name::stored_name(typed, &id);
+    let name = unique_routine_name(flows, typed, &id);
     let summary = json!({
         "routine": { "id": id, "name": name },
         "when": reading.when(),
@@ -288,9 +324,10 @@ async fn add<R: BufRead, W: Write, E: Write>(
     if hub.json {
         return json_out(out, &json!({ "ok": true, "saved": true, "reading": summary }));
     }
+    let note = asked.name.as_deref().map_or("", |typed| crate::rooms::spaces_note(typed, &name));
     print(
         out,
-        &format!("Saved the routine {name}. It is on. See it with: totem routines\n"),
+        &format!("Saved the routine {name}.{note} It is on. See it with: totem routines\n"),
     )
 }
 
@@ -341,19 +378,7 @@ const MAX_ROUTINE_NAME_CHARS: usize = 80;
 /// The new name for `totem routines rename`, or why it can't be used: blank, too long, or one
 /// another routine already has (`except_id` is the routine being renamed).
 pub fn new_routine_name(flows: &[Value], to: &str, except_id: &str) -> Result<String, Problem> {
-    let name = to.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !name.chars().any(char::is_alphanumeric) {
-        return Err(Problem::usage(
-            "routine_name",
-            "Give the routine a name with letters or numbers, like --to \"Evening porch\". Nothing was changed.",
-        ));
-    }
-    if name.chars().count() > MAX_ROUTINE_NAME_CHARS {
-        return Err(Problem::usage(
-            "name_too_long",
-            format!("That name is too long. Use {MAX_ROUTINE_NAME_CHARS} characters or fewer. Nothing was changed."),
-        ));
-    }
+    let name = routine_name_problem(to, "--to", "Nothing was changed.")?;
     let wanted = crate::home::find::normalize(&name);
     if let Some(other) = flows.iter().find(|flow| {
         flow.get("id").and_then(Value::as_str) != Some(except_id)
@@ -535,6 +560,11 @@ mod tests {
         );
         assert_eq!(display_name(&json!({ "id": "flow-porch-light-at-sunset-2" })), "Porch light at sunset 2");
         assert_eq!(new_routine_id("!!!", &[]), "flow-routine");
+        // The same name typed in another Unicode form or case is numbered like an exact one.
+        let flows = vec![json!({ "id": "flow-caf", "name": "Caf\u{e9}" })];
+        assert_eq!(unique_routine_name(&flows, "Cafe\u{301}", "flow-cafe"), "Cafe\u{301} 2");
+        assert_eq!(unique_routine_name(&flows, "CAF\u{c9}", "flow-caf-2"), "CAF\u{c9} 2");
+        assert_eq!(unique_routine_name(&flows, "Cafe", "flow-cafe"), "Cafe");
     }
 
     #[test]
@@ -543,7 +573,16 @@ mod tests {
         assert_eq!(name, "Evening porch");
         assert_eq!(display_name(&json!({ "id": new_routine_id(&name, &[]) })), "Evening porch");
         assert!(chosen_name("   ").is_err());
-        assert!(chosen_name("!!").is_err());
+        // Any name a device or a room may have, a routine may have too: one rule everywhere.
+        assert_eq!(chosen_name("!!").expect("punctuation"), "!!");
+        let fire = "\u{1f525}".repeat(40);
+        assert_eq!(chosen_name(&fire).expect("forty emoji"), fire);
+        assert_eq!(chosen_name("\u{5ba2}\u{5385}").expect("no Latin letters"), "\u{5ba2}\u{5385}");
+        for typed in ["Tab\there", "Line\nBreak"] {
+            let refused = chosen_name(typed).expect_err("one line");
+            assert!(refused.message.contains("without tabs or line breaks"), "{}", refused.message);
+        }
+        assert!(chosen_name(&"a".repeat(MAX_ROUTINE_NAME_CHARS + 1)).is_err());
     }
 
     #[test]

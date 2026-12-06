@@ -12,6 +12,7 @@ host = ["totem-adapter-sdk/interpreter"]
 
 [dependencies]
 chrono.workspace = true
+chrono-tz.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }

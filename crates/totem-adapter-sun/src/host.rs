@@ -175,6 +175,9 @@ pub struct SunConfig {
     /// Kept for daemon configuration compatibility; the pure reducer publishes on its first
     /// tick and a crossing is only reported once two observations exist.
     pub emit_on_start: bool,
+    /// The home's time zone, which says where its day starts and ends ("no sunrise today");
+    /// the computer's own zone when `None`.
+    pub zone: Option<chrono_tz::Tz>,
 }
 
 impl SunConfig {
@@ -187,7 +190,14 @@ impl SunConfig {
             clock_glob: DEFAULT_CLOCK_GLOB.to_string(),
             coordinates,
             emit_on_start: false,
+            zone: None,
         }
+    }
+
+    /// Reads "today" as the home's day in `zone`.
+    pub fn with_zone(mut self, zone: Option<chrono_tz::Tz>) -> Self {
+        self.zone = zone;
+        self
     }
 
     /// Sets the `clock.tick@1` glob that drives the reducer.
@@ -212,7 +222,10 @@ pub fn build_sun_adapter(
     config: SunConfig,
 ) -> Result<ReducerInterpreter<SunReducer>, RuntimeError> {
     let key = relative_thing_key(&config.thing_path, &config.owned_prefix)?;
-    let reducer = SunReducer::new(config.coordinates).with_thing_key(key);
+    let mut reducer = SunReducer::new(config.coordinates).with_thing_key(key);
+    if let Some(zone) = config.zone {
+        reducer = reducer.with_zone(zone);
+    }
     let bindings = sun_reducer_bindings(&config.name, &config.owned_prefix, &config.clock_glob)?;
     build_sun_interpreter(reducer, bindings)
 }
