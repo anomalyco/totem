@@ -69,7 +69,7 @@ pub use scene::{
     scene_remove_request_schema_name, scene_remove_response_schema_name,
     scene_rename_request_schema_name, scene_rename_response_schema_name, SceneActivateRequest,
     SceneActivateResponse, SceneActivationPlan, SceneCaptureRequest, SceneCaptureResponse,
-    SceneEntry, SceneListRequest, SceneListResponse, SceneRemoveRequest, SceneRemoveResponse,
+    SceneEntry, SceneListRequest, SceneListResponse, SceneRefused, SceneRemoveRequest, SceneRemoveResponse,
     SceneRenameRequest, SceneRenameResponse, SceneSpec, SceneStateCache, SceneStore,
     SCENE_RENAME_REQUEST_SCHEMA, SCENE_RENAME_RESPONSE_SCHEMA,
     DEFAULT_SCENE_ACTIVATE_CONCURRENCY, MAX_SCENE_ACTIVATE_CONCURRENCY, MAX_SCENE_ENTRIES,
@@ -1102,10 +1102,31 @@ impl FlowEngineAdapter {
         entries.retain(|entry| self.path_allowed_for_scene(req, &entry.target_path));
         let not_allowed = before_policy - entries.len();
         // Each device once, and no group put back over its own devices: see `settle_capture`.
-        let (mut entries, left_out) = {
+        let (entries, mut left_out) = {
             let cache = self.scene_cache.lock();
             scene::settle_capture(&cache, entries)
         };
+        // Only what a device takes back is kept: a reading it reports (a room's temperature,
+        // a blind's current tilt) would be refused on every activation.
+        let mut entries: Vec<SceneEntry> = entries
+            .into_iter()
+            .filter_map(|mut entry| match scene::settable_part(&entry.schema, &entry.payload) {
+                Some(payload) => {
+                    entry.payload = payload;
+                    Some(entry)
+                }
+                None => {
+                    let path = entry.target_path.as_str().to_owned();
+                    if !left_out.iter().any(|out| out.path == path) {
+                        left_out.push(scene::SceneLeftOut {
+                            path,
+                            reason: scene::LEFT_OUT_ONLY_READINGS.to_owned(),
+                        });
+                    }
+                    None
+                }
+            })
+            .collect();
         for entry in entries.iter_mut() {
             // The capturing request's provenance travels with every captured entry.
             entry.provenance = entry.provenance.merge_parent(&req.provenance);
@@ -3339,6 +3360,7 @@ impl Adapter for FlowEngineAdapter {
                 device_toggle_response_schema_name(),
                 timing::routine_run_schema_name(),
                 protected::routine_asks_schema_name(),
+                scene::scene_run_schema_name(),
             ],
             vec![
                 flow_upsert_request_schema_name(),
@@ -4167,6 +4189,23 @@ fn spawn_scene_activation(
             &mut shutdown,
         )
         .await;
+        if !outcome.refused_reasons.is_empty() {
+            // The home's activity says which device refused what, and why.
+            let own = ctx.manifest().owned_prefix.clone();
+            if let Some(thing) = session.as_ref().and_then(|s| s.resolve_path(&own)) {
+                let fact = Event::fact(
+                    thing,
+                    own,
+                    scene::scene_run_schema_name(),
+                    scene::scene_run_payload(&scene_id, &scene_display_name(&scene), &outcome.refused_reasons),
+                    ctx.principal().clone(),
+                    Origin::Adapter,
+                );
+                if let Err(err) = ctx.emit(fact) {
+                    tracing::debug!(scene = %scene_id, error = %err, "a scene's refusals could not be told");
+                }
+            }
+        }
         let resp_ev = Event::response_to(
             &req,
             scene_activate_response_schema_name(),
@@ -4185,6 +4224,7 @@ fn spawn_scene_activation(
                 unresolved_paths: plan.unresolved_paths,
                 waiting_approval: outcome.waiting_approval,
                 waiting_approval_paths: outcome.waiting_approval_paths,
+                refused: outcome.refused_reasons,
                 error: None,
             })
             .unwrap_or_default(),
@@ -4322,6 +4362,47 @@ struct SceneOutcome {
     not_sent_paths: Vec<String>,
     waiting_approval: usize,
     waiting_approval_paths: Vec<String>,
+    /// Each refused setting, by device path, with why in words.
+    refused_reasons: Vec<SceneRefused>,
+}
+
+/// Why a device refused a setting, in words, from its answer: the integration's own message
+/// when it gave one, else what the hub knows. `None` when it was not refused.
+fn refusal_reason(answer: &Result<Event, CoreError>) -> Option<String> {
+    let words = |text: &str| {
+        let text = text.trim().trim_end_matches('.');
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    match answer {
+        Ok(resp) => match &resp.kind {
+            EventKind::Response { .. } => {
+                Refusal::of(&resp.payload)?;
+                resp.payload
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .and_then(words)
+                    .or_else(|| Some("the device said it could not do it".to_owned()))
+            }
+            EventKind::Rejection { reason, .. } => Some(match reason {
+                RejectionReason::NoRoute => "nothing in the hub answers for this device".to_owned(),
+                RejectionReason::Denied { detail } => words(detail)
+                    .map(|detail| format!("not allowed: {detail}"))
+                    .unwrap_or_else(|| "not allowed for the one who activated the scene".to_owned()),
+                RejectionReason::Timeout => "the device did not answer in time".to_owned(),
+                RejectionReason::LoopDetected { .. } => {
+                    "it would set off the same change again and again".to_owned()
+                }
+                RejectionReason::RateLimited { retry_after_ms } => format!(
+                    "too many changes at once; try again in {} s",
+                    retry_after_ms.div_ceil(1000)
+                ),
+            }),
+            EventKind::Fact | EventKind::Request { .. } => {
+                Some("the device answered with something that is not an answer".to_owned())
+            }
+        },
+        Err(err) => Some(format!("the hub could not send it: {err}")),
+    }
 }
 
 /// A scene's name as people know it: the name it was saved with, else its id.
@@ -4390,6 +4471,9 @@ async fn dispatch_scene_activation(
     }
     let events = events_now;
     let states = Arc::new(parking_lot::Mutex::new(vec![SettingState::Waiting; events.len()]));
+    // Why each refused setting was refused, in words, beside its state.
+    let reasons: Arc<parking_lot::Mutex<Vec<Option<String>>>> =
+        Arc::new(parking_lot::Mutex::new(vec![None; events.len()]));
     let paths: Vec<String> = events.iter().map(|event| event.path.as_str().to_owned()).collect();
     let mut set = JoinSet::new();
     for (index, event) in events.into_iter().enumerate() {
@@ -4397,16 +4481,22 @@ async fn dispatch_scene_activation(
         let semaphore = Arc::clone(&semaphore);
         let stats = Arc::clone(&stats);
         let states = Arc::clone(&states);
+        let reasons = Arc::clone(&reasons);
         set.spawn(async move {
             let Ok(permit) = semaphore.acquire_owned().await else {
                 states.lock()[index] = SettingState::Refused;
+                reasons.lock()[index] = Some("the hub is stopping".to_owned());
                 return;
             };
             let _permit = permit;
             states.lock()[index] = SettingState::Sent;
             stats.requests_sent.fetch_add(1, Ordering::Relaxed);
             // A scene is activated for the one who asked: each change is theirs.
-            let outcome = match ctx.request_for_caller(event).await {
+            let answer = ctx.request_for_caller(event).await;
+            if let Some(reason) = refusal_reason(&answer) {
+                reasons.lock()[index] = Some(reason);
+            }
+            let outcome = match answer {
                 Ok(resp) => match resp.kind {
                     // An answer that says the device did not do it is no confirmation: its
                     // integration could not reach it, or it would not take the setting.
@@ -4481,12 +4571,15 @@ async fn dispatch_scene_activation(
             }
         }
     }
-    for (state, path) in states.lock().iter().zip(&paths) {
+    let reasons = reasons.lock().clone();
+    for ((state, path), reason) in states.lock().iter().zip(&paths).zip(reasons) {
         match state {
             SettingState::Confirmed => outcome.confirmed += 1,
             SettingState::Refused => {
                 outcome.refused += 1;
                 note_path(&mut outcome.refused_paths, path);
+                let reason = reason.unwrap_or_else(|| "the device did not say why".to_owned());
+                outcome.refused_reasons.push(SceneRefused { path: path.clone(), reason });
             }
             SettingState::NoAnswer | SettingState::Sent => {
                 outcome.no_answer += 1;

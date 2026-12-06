@@ -171,6 +171,17 @@ async fn activate_answering(
     deadline_ms: u64,
     slow_answer: serde_json::Value,
 ) -> (SceneActivateResponse, Vec<String>) {
+    let (response, received, _) = activate_told(config, slow, deadline_ms, slow_answer).await;
+    (response, received)
+}
+
+/// Activates the scene and also returns what the engine told the home's activity.
+async fn activate_told(
+    config: FlowEngineConfig,
+    slow: Duration,
+    deadline_ms: u64,
+    slow_answer: serde_json::Value,
+) -> (SceneActivateResponse, Vec<String>, Vec<serde_json::Value>) {
     let bus = EventBus::new("bus-scene-answers");
     let supervisor = Supervisor::new(Arc::clone(&bus));
     let admin = PrincipalId::new("/principals/admin").unwrap();
@@ -208,6 +219,15 @@ async fn activate_answering(
     engine.wait_ready().await.unwrap();
     let path = p("/adapters/flow");
     let thing = bus.paths().resolve(&path).unwrap();
+    let told = bus.subscribe(totem_core::Route::new(
+        admin.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(path.clone()),
+            SchemaPattern::Exact(SchemaName::parse("scene.run@1").unwrap()),
+        ),
+        DeliveryClass::Reliable { capacity: 8 },
+    ));
     let request = Event::request(
         thing,
         path,
@@ -220,8 +240,18 @@ async fn activate_answering(
     let answer = bus.request(request).await.unwrap();
     let response: SceneActivateResponse = serde_json::from_value(answer.payload).unwrap();
     let received = lights.received.lock().clone();
+    let mut activity = Vec::new();
+    if !response.refused.is_empty() {
+        // Told before the answer; bounded so a broken build fails instead of hanging.
+        if let Ok(Some(delivery)) = tokio::time::timeout(Duration::from_secs(5), told.recv()).await {
+            activity.push(delivery.event.payload.clone());
+            if let Some(ack) = delivery.ack {
+                ack.ack();
+            }
+        }
+    }
     supervisor.shutdown_all();
-    (response, received)
+    (response, received, activity)
 }
 
 #[tokio::test]
@@ -343,4 +373,30 @@ async fn one_change_of_a_device_sets_a_routine_off_once() {
     let asked = lights.received.lock().iter().filter(|path| path.as_str() == SLOW).count();
     supervisor.shutdown_all();
     assert_eq!(asked, 1, "the routine ran once for one change");
+}
+
+#[tokio::test]
+async fn a_refused_setting_says_why_in_the_scenes_answer() {
+    let refused = json!({ "ok": false, "code": "out_of_range", "message": "Slow light did not take its swing: the device does not take that value." });
+    let (response, _, activity) = activate_told(FlowEngineConfig::new(), Duration::ZERO, 5_000, refused).await;
+    assert_eq!(response.refused_paths, vec![SLOW.to_owned()], "{response:?}");
+    assert_eq!(
+        activity,
+        vec![json!({
+            "scene_id": "scene-evening",
+            "scene_name": "Evening",
+            "refused": [{ "path": SLOW, "reason": "Slow light did not take its swing: the device does not take that value" }],
+        })],
+        "the home's activity says which device refused and why"
+    );
+    assert_eq!(
+        response.refused,
+        vec![totem_adapter_flow::SceneRefused {
+            path: SLOW.to_owned(),
+            reason: "Slow light did not take its swing: the device does not take that value".to_owned(),
+        }],
+        "{response:?}"
+    );
+    let encoded = serde_json::to_value(&response).expect("json");
+    assert_eq!(encoded["refused"][0]["path"], json!(SLOW), "{encoded}");
 }
