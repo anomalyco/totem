@@ -457,6 +457,10 @@ pub struct SceneListRequest {}
 pub struct SceneListResponse {
     pub ok: bool,
     pub scenes: Vec<SceneSpec>,
+    /// For each scene (by id) that sets a device no longer in the hub, those devices' paths.
+    /// Activating it sets the rest and names these as gone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gone: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

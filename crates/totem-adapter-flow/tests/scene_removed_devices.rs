@@ -109,7 +109,24 @@ async fn a_scene_never_keeps_a_device_removed_before_it_was_saved_and_names_one_
     assert_eq!(kept, [KEPT], "a scene saved after the switch was removed still holds it: {after:?}");
     assert_eq!(after.devices, 1, "{after:?}");
 
-    // The scene saved before the removal names the removed switch and sets the rest.
+    // The scene saved before the removal says, when listed, that the switch is gone.
+    let listed = bus
+        .request(Event::request(
+            flow,
+            p("/adapters/flow"),
+            totem_adapter_flow::scene_list_request_schema_name(),
+            json!({}),
+            3_000,
+            owner.clone(),
+            Origin::Human,
+        ))
+        .await
+        .unwrap();
+    let listed: totem_adapter_flow::SceneListResponse = serde_json::from_value(listed.payload).unwrap();
+    assert_eq!(listed.gone.get("before").map(Vec::as_slice), Some(&[REMOVED.to_string()][..]), "{listed:?}");
+    assert!(!listed.gone.contains_key("after"), "{listed:?}");
+
+    // Activated, it names the removed switch and sets the rest.
     let answer = bus
         .request(Event::request(
             flow,

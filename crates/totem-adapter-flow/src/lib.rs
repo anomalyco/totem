@@ -3727,15 +3727,18 @@ impl Adapter for FlowEngineAdapter {
                                     .into_iter()
                                     .filter(|scene| self.scene_visible_to(&req, scene))
                                     .collect();
+                                let gone = scenes_gone(&ctx, &scenes);
                                 SceneListResponse {
                                     ok: true,
                                     scenes,
+                                    gone,
                                     error: None,
                                 }
                             }
                             Err(msg) => SceneListResponse {
                                 ok: false,
                                 scenes: Vec::new(),
+                                gone: BTreeMap::new(),
                                 error: Some(msg),
                             },
                         };
@@ -4390,9 +4393,11 @@ fn refusal_reason(answer: &Result<Event, CoreError>) -> Option<String> {
             }
             EventKind::Rejection { reason, .. } => Some(match reason {
                 RejectionReason::NoRoute => "nothing in the hub answers for this device".to_owned(),
-                RejectionReason::Denied { detail } => words(detail)
-                    .map(|detail| format!("not allowed: {detail}"))
-                    .unwrap_or_else(|| "not allowed for the one who activated the scene".to_owned()),
+                // The hub's own reasoning stays in the hub: the one who activated the scene
+                // may not make this change directly either.
+                RejectionReason::Denied { .. } => {
+                    "not allowed for the one who activated the scene".to_owned()
+                }
                 RejectionReason::Timeout => "the device did not answer in time".to_owned(),
                 RejectionReason::LoopDetected { .. } => {
                     "it would set off the same change again and again".to_owned()
@@ -4408,6 +4413,31 @@ fn refusal_reason(answer: &Result<Event, CoreError>) -> Option<String> {
         },
         Err(err) => Some(format!("the hub could not send it: {err}")),
     }
+}
+
+/// For each of `scenes` that sets a device no longer in the hub, those devices' paths, once
+/// each, in order.
+fn scenes_gone(ctx: &AdapterContext, scenes: &[SceneSpec]) -> BTreeMap<String, Vec<String>> {
+    let Some(session) = ctx
+        .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
+        .ok()
+        .and_then(|token| ctx.open_session(&token).ok())
+    else {
+        return BTreeMap::new();
+    };
+    let mut gone = BTreeMap::new();
+    for scene in scenes {
+        let mut paths: Vec<String> = Vec::new();
+        for entry in &scene.entries {
+            if session.resolve_path(&entry.target_path).is_none() {
+                note_path(&mut paths, entry.target_path.as_str());
+            }
+        }
+        if !paths.is_empty() {
+            gone.insert(scene.id.clone(), paths);
+        }
+    }
+    gone
 }
 
 /// A scene's name as people know it: the name it was saved with, else its id.

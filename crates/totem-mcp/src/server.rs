@@ -1157,28 +1157,56 @@ impl McpServer {
         JsonRpcResponse::ok(id, tool_ok(&json!({ "routines": list })))
     }
 
-    async fn scenes(&self) -> Result<Vec<Value>, Value> {
+    /// The scenes this assistant may see, and for each that sets a device no longer in the
+    /// hub, those devices' paths (by scene id).
+    async fn scenes(&self) -> Result<(Vec<Value>, Value), Value> {
         let payload = self.manage(SCENE_LIST, json!({}), "Scenes").await?;
-        Ok(payload
+        let scenes = payload
             .get("scenes")
             .and_then(Value::as_array)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok((scenes, payload.get("gone").cloned().unwrap_or(Value::Null)))
+    }
+
+    /// Names devices by path: the name the hub has for it now, else words from its path (a
+    /// device no longer in the hub has no name there).
+    async fn device_namer(&self) -> impl Fn(&str) -> String {
+        let devices = self.client.list_devices().await.map(|list| list.devices).unwrap_or_default();
+        move |path: &str| {
+            devices
+                .iter()
+                .find(|device| device.path.as_str() == path)
+                .map(|device| device.name.clone())
+                .unwrap_or_else(|| name_from_path(path))
+        }
     }
 
     async fn exec_list_scenes(&self, id: Value) -> JsonRpcResponse {
-        let scenes = match self.scenes().await {
-            Ok(scenes) => scenes,
+        let (scenes, gone) = match self.scenes().await {
+            Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
         };
         let list: Vec<Value> = scenes
             .iter()
             .map(|s| {
-                json!({
+                let mut item = json!({
                     "id": s.get("id"),
                     "name": display_name(s),
                     "devices": scene_devices(s),
-                })
+                });
+                let missing = gone_paths(&gone, s);
+                if !missing.is_empty() {
+                    let names: Vec<String> = missing.iter().map(|path| name_from_path(path)).collect();
+                    item["devices_no_longer_in_the_hub"] = json!(names);
+                    item["note"] = json!(format!(
+                        "{} of its devices {} no longer in the hub: {}. Activating it sets the rest.",
+                        names.len(),
+                        if names.len() == 1 { "is" } else { "are" },
+                        names.join(", ")
+                    ));
+                }
+                item
             })
             .collect();
         JsonRpcResponse::ok(id, tool_ok(&json!({ "scenes": list })))
@@ -1189,12 +1217,12 @@ impl McpServer {
             return JsonRpcResponse::err(
                 id,
                 ERR_INVALID_PARAMS,
-                "activate_scene needs 'scene'",
+                "The scene must be a scene's name or id from list_scenes, as text.",
                 None,
             );
         };
-        let scenes = match self.scenes().await {
-            Ok(scenes) => scenes,
+        let (scenes, _) = match self.scenes().await {
+            Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
         };
         let found: Vec<&Value> = scenes
@@ -1222,7 +1250,10 @@ impl McpServer {
             .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what)
             .await
         {
-            Ok(result) => JsonRpcResponse::ok(id, scene_result(scene, &result)),
+            Ok(result) => {
+                let name_of = self.device_namer().await;
+                JsonRpcResponse::ok(id, scene_result(scene, &result, &name_of))
+            }
             Err(result) => JsonRpcResponse::ok(id, result),
         }
     }
@@ -1705,43 +1736,144 @@ fn scene_devices(scene: &Value) -> usize {
         })
 }
 
-/// What activating `scene` did, in devices, from the routines engine's counts of settings.
-fn scene_result(scene: &Value, result: &Value) -> Value {
+/// The paths `gone` (the routines engine's list, by scene id) names for `scene`.
+fn gone_paths(gone: &Value, scene: &Value) -> Vec<String> {
+    scene
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| gone.get(id))
+        .and_then(Value::as_array)
+        .map(|paths| paths.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// A device's name from its path, for a device the hub no longer has:
+/// `/helpers/old-switch` -> `Old switch`.
+fn name_from_path(path: &str) -> String {
+    let words = path.rsplit('/').next().unwrap_or(path).replace(['-', '_', '.'], " ");
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// Why a scene left a device out, in words for an assistant.
+fn left_out_reason(reason: &str) -> String {
+    match reason.trim() {
+        "not allowed for the one who activated the scene" => {
+            "this assistant may not change it directly either".to_owned()
+        }
+        "" => "it did not take the setting".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// What activating `scene` did, device by device: which it set, which it left out and why,
+/// and which wait for a person's approval. `name_of` names a device by its path.
+fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str) -> String) -> Value {
     let name = display_name(scene);
     let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let paths = |key: &str| -> Vec<String> {
+        result
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
     let (requested, confirmed) = (count("requested"), count("confirmed"));
     let devices = scene_devices(scene).max(usize::from(requested > 0));
-    // A device that refused, did not answer or was never sent one of its settings.
-    let not_confirmed: HashSet<&str> = ["refused_paths", "no_answer_paths", "not_sent_paths", "unresolved_paths"]
+
+    // Each device left out once, with every reason it gave.
+    fn leave_out(left_out: &mut Vec<(String, Vec<String>)>, path: &str, reason: String) {
+        match left_out.iter_mut().find(|(p, _)| p == path) {
+            Some((_, reasons)) => {
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
+            }
+            None => left_out.push((path.to_owned(), vec![reason])),
+        }
+    }
+    let mut left_out: Vec<(String, Vec<String>)> = Vec::new();
+    for path in paths("unresolved_paths") {
+        leave_out(&mut left_out, &path, "it is no longer in the hub".to_owned());
+    }
+    for refused in result.get("refused").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(path) = refused.get("path").and_then(Value::as_str) {
+            let reason = left_out_reason(refused.get("reason").and_then(Value::as_str).unwrap_or(""));
+            leave_out(&mut left_out, path, reason);
+        }
+    }
+    for path in paths("refused_paths") {
+        if !left_out.iter().any(|(p, _)| *p == path) {
+            leave_out(&mut left_out, &path, "it did not take the setting".to_owned());
+        }
+    }
+    for path in paths("no_answer_paths") {
+        let reason = "it did not answer in time, so it may or may not have changed".to_owned();
+        leave_out(&mut left_out, &path, reason);
+    }
+    for path in paths("not_sent_paths") {
+        leave_out(&mut left_out, &path, "the scene ran out of time before reaching it".to_owned());
+    }
+    let waiting: Vec<String> = paths("waiting_approval_paths")
         .iter()
-        .filter_map(|key| result.get(*key).and_then(Value::as_array))
-        .flatten()
-        .filter_map(Value::as_str)
+        .filter(|path| !left_out.iter().any(|(p, _)| p == *path))
+        .map(|path| name_of(path))
         .collect();
-    let not_confirmed = not_confirmed.len().min(devices);
+    let named: Vec<Value> = left_out
+        .iter()
+        .map(|(path, reasons)| json!({ "device": name_of(path), "reason": reasons.join("; ") }))
+        .collect();
+    let left_out_words = left_out
+        .iter()
+        .map(|(path, reasons)| format!("{} ({})", name_of(path), reasons.join("; ")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let waiting_words = if waiting.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Waiting for a person's approval: {}. Do not ask again; only a person can allow it.",
+            waiting.join(", ")
+        )
+    };
+    // Settings were left out even when no device is named for them.
+    let unnamed = left_out.is_empty() && confirmed + waiting.len() as u64 > 0 && confirmed + (waiting.len() as u64) < requested;
+    let not_confirmed = if unnamed { 1 } else { left_out.len() }.min(devices);
     let plural = |n: usize| if n == 1 { "device" } else { "devices" };
-    let (status, message) = if requested == 0 {
+    let (status, message) = if requested == 0 && left_out.is_empty() {
         (
             "nothing_changed",
             format!("Nothing was changed: none of the devices in {name} could be reached."),
         )
-    } else if confirmed == requested {
-        ("ok", format!("Activated {name}: {devices} {} set.", plural(devices)))
-    } else if confirmed == 0 {
-        (
-            "nothing_changed",
-            format!("Nothing was changed: no device in {name} confirmed the change."),
-        )
+    } else if confirmed == 0 && waiting.is_empty() {
+        let why = if left_out_words.is_empty() {
+            "no device in it confirmed the change".to_owned()
+        } else {
+            format!("every device was left out: {left_out_words}")
+        };
+        ("nothing_changed", format!("Nothing was changed by {name}: {why}."))
+    } else if left_out.is_empty() && !unnamed {
+        let status = if waiting.is_empty() { "ok" } else { "pending_approval" };
+        (status, format!("Activated {name}: {devices} {} set.{waiting_words}", plural(devices)))
     } else {
+        let which = if left_out_words.is_empty() {
+            "did not confirm every setting".to_owned()
+        } else {
+            format!("did not change: {left_out_words}")
+        };
         (
             "partly_done",
             format!(
-                "{name} was only partly activated: {not_confirmed} of its {devices} {} did not confirm every setting.",
+                "{name} was only partly activated: {not_confirmed} of its {devices} {} {which}.{waiting_words}",
                 plural(devices)
             ),
         )
     };
-    let body = json!({
+    let mut body = json!({
         "status": status,
         "message": message,
         "devices": devices,
@@ -1754,7 +1886,13 @@ fn scene_result(scene: &Value, result: &Value) -> Value {
             "not_sent": count("not_sent"),
         },
     });
-    if confirmed == 0 {
+    if !named.is_empty() {
+        body["left_out"] = json!(named);
+    }
+    if !waiting.is_empty() {
+        body["waiting_for_approval"] = json!(waiting);
+    }
+    if confirmed == 0 && waiting.is_empty() {
         tool_error(&body)
     } else {
         tool_ok(&body)
@@ -1976,7 +2114,7 @@ mod tests {
         let text = |value: Value| -> Value {
             serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap()
         };
-        let body = text(scene_result(&scene, &json!({"requested": 3, "confirmed": 3})));
+        let body = text(scene_result(&scene, &json!({"requested": 3, "confirmed": 3}), &name_from_path));
         assert_eq!(body["devices"], 2);
         assert_eq!(body["message"], "Activated Evening: 2 devices set.");
     }
@@ -1990,17 +2128,17 @@ mod tests {
             )
         };
         let porch = json!({"name": "Porch scene", "entries": []});
-        let (failed, body) = text(scene_result(&porch, &json!({"requested": 0, "confirmed": 0})));
+        let (failed, body) = text(scene_result(&porch, &json!({"requested": 0, "confirmed": 0}), &name_from_path));
         assert!(failed);
         assert_eq!(body["status"], "nothing_changed");
         assert!(!body["message"].as_str().unwrap().contains("Activated"));
         let evening = json!({"name": "Evening", "entries": [
             {"target_path": "/a"}, {"target_path": "/b"}, {"target_path": "/c"}
         ]});
-        let (failed, body) = text(scene_result(&evening, &json!({"requested": 3, "confirmed": 1, "rejected": 2})));
+        let (failed, body) = text(scene_result(&evening, &json!({"requested": 3, "confirmed": 1, "rejected": 2}), &name_from_path));
         assert!(!failed);
         assert_eq!(body["status"], "partly_done");
-        let (failed, body) = text(scene_result(&evening, &json!({"requested": 3, "confirmed": 3})));
+        let (failed, body) = text(scene_result(&evening, &json!({"requested": 3, "confirmed": 3}), &name_from_path));
         assert!(!failed);
         assert_eq!(body["message"], "Activated Evening: 3 devices set.");
     }
@@ -2023,17 +2161,72 @@ mod tests {
         let result = |value: Value| -> Value {
             serde_json::from_str(value["content"][0]["text"].as_str().unwrap()).unwrap()
         };
-        let done = result(scene_result(&scene, &json!({"requested": 4, "confirmed": 4})));
+        let done = result(scene_result(&scene, &json!({"requested": 4, "confirmed": 4}), &name_from_path));
         assert_eq!(done["devices"], 2, "{done}");
         assert_eq!(done["message"], "Activated Evening: 2 devices set.");
         let partly = result(scene_result(
             &scene,
             &json!({"requested": 4, "confirmed": 3, "rejected": 1, "refused_paths": ["/helpers/desk-fan"]}),
+            &name_from_path,
         ));
         assert_eq!(partly["status"], "partly_done");
         assert_eq!(partly["devices"], 2);
         assert_eq!(partly["devices_not_confirmed"], 1);
         assert!(partly["message"].as_str().unwrap().contains("1 of its 2 devices"), "{partly}");
+    }
+
+    #[test]
+    fn a_scene_names_each_device_it_left_out_with_why_and_sets_the_rest() {
+        let scene = json!({"id": "scene-1", "name": "Evening", "entries": [
+            {"target_path": "/helpers/porch-light", "schema": "switch@1"},
+            {"target_path": "/helpers/old-switch", "schema": "switch@1"},
+            {"target_path": "/home/front-door", "schema": "lock@1"},
+        ]});
+        let name_of = |path: &str| match path {
+            "/home/front-door" => "Front door".to_owned(),
+            other => name_from_path(other),
+        };
+        let answer = scene_result(
+            &scene,
+            &json!({
+                "requested": 2, "confirmed": 1, "rejected": 1,
+                "unresolved_paths": ["/helpers/old-switch"],
+                "refused_paths": ["/home/front-door"],
+                "refused": [{"path": "/home/front-door", "reason": "not allowed for the one who activated the scene"}],
+            }),
+            &name_of,
+        );
+        let body: Value = serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["status"], "partly_done", "{body}");
+        assert_eq!(
+            body["left_out"],
+            json!([
+                {"device": "Old switch", "reason": "it is no longer in the hub"},
+                {"device": "Front door", "reason": "this assistant may not change it directly either"},
+            ]),
+            "{body}"
+        );
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("2 of its 3 devices did not change"), "{message}");
+        assert!(message.contains("Old switch (it is no longer in the hub)"), "{message}");
+
+        // Every other device set: still not "Activated" while one is gone.
+        let only_gone = scene_result(
+            &scene,
+            &json!({"requested": 2, "confirmed": 2, "unresolved_paths": ["/helpers/old-switch"]}),
+            &name_of,
+        );
+        let body: Value = serde_json::from_str(only_gone["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["status"], "partly_done", "{body}");
+        assert!(body["message"].as_str().unwrap().contains("Old switch"), "{body}");
+    }
+
+    #[test]
+    fn a_listed_scene_says_which_of_its_devices_are_no_longer_in_the_hub() {
+        let gone = json!({"scene-1": ["/helpers/old-switch"]});
+        assert_eq!(gone_paths(&gone, &json!({"id": "scene-1"})), ["/helpers/old-switch"]);
+        assert!(gone_paths(&gone, &json!({"id": "scene-2"})).is_empty());
+        assert_eq!(name_from_path("/helpers/old-switch"), "Old switch");
     }
 
     #[test]
