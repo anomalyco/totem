@@ -306,7 +306,14 @@ try {
   await owner.click('Routines', { role: 'tab' });
   await owner.click('Scenes', { role: 'tab' });
   await owner.click('Activate Evening');
-  await owner.waitText("Scene set, but Kitchen Lamp didn't answer in time, so it may not have changed. Check it on Home.", 30000);
+  // The relay's request times out, or, when the hub has already found it silent, the hub
+  // refuses it at once: either way the scene says which device, by name.
+  {
+    const said = /^Scene set, but Kitchen Lamp didn't (answer in time, so it may not have changed|change)\. Check it on Home\.$/;
+    const end = Date.now() + 30000;
+    while (Date.now() < end && !(await owner.text()).split('\n').some((l) => said.test(l))) await owner.frame();
+    expect((await owner.text()).split('\n').some((l) => said.test(l)), `the scene's answer does not name Kitchen Lamp:\n${await owner.text()}`);
+  }
   await snap(owner, 'scene-not-answered');
   {
     let last = null;
