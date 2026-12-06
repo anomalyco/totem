@@ -6,8 +6,9 @@
 //! moved. A change is never skipped on stale state, so the bus keeps, per Thing, the changes
 //! sent to it that the Thing has not yet confirmed by a report.
 //!
-//! A Thing is *settled* when no change to it is in flight and every change delivered to it has
-//! been seen in a report it made since. A change whose fields its reports never carry (an
+//! A Thing is *settled* when every change delivered to it has been seen in a report it made
+//! since. A change is delivered when it is handed to the Thing's handler; one still waiting for
+//! approval has not reached the Thing, so it leaves the Thing's state its own word. A change whose fields its reports never carry (an
 //! `{"action": "close"}`) is never seen, so a Thing it was sent to stays unsettled: the safe
 //! answer is always to send or ask again, never to skip. Pure: no I/O, no clock.
 
@@ -110,9 +111,11 @@ impl ChangeLedger {
         }
     }
 
-    /// Whether no change to `thing` is in flight and its reports confirm every change sent to it.
+    /// Whether the reports of `thing` confirm every change handed to it. A change still waiting
+    /// for approval, or not yet handed over, has not reached the Thing, so it leaves its state
+    /// its own word.
     pub fn settled(&self, thing: ThingId) -> bool {
-        !self.marks.contains_key(&thing)
+        self.marks.get(&thing).is_none_or(|mark| mark.unconfirmed.is_empty())
     }
 
     /// Whether nothing is in flight or unconfirmed anywhere.
@@ -160,8 +163,10 @@ mod tests {
         let gate = thing();
         let mut ledger = ChangeLedger::default();
         ledger.started(gate);
-        assert!(!ledger.settled(gate), "in flight");
-        ledger.finished(gate, Some(json!({ "locked": false })));
+        assert!(ledger.settled(gate), "waiting for approval, it has not reached the Thing");
+        ledger.delivered(gate, json!({ "locked": false }));
+        assert!(!ledger.settled(gate), "handed to the Thing");
+        ledger.finished(gate, None);
         assert!(!ledger.settled(gate), "answered, but the Thing has not moved yet");
         ledger.reported(gate, &json!({ "locked": true, "state": 1 }));
         assert!(!ledger.settled(gate), "a report from before it moved confirms nothing");
@@ -186,8 +191,11 @@ mod tests {
         ledger.started(gate);
         ledger.finished(gate, Some(json!({ "locked": false })));
         ledger.started(gate);
+        // Waiting for approval, it has not reached the Thing: the report is its own word.
         ledger.reported(gate, &json!({ "locked": false }));
-        assert!(!ledger.settled(gate), "the second change is still on its way");
+        assert!(ledger.settled(gate), "a change not yet handed over makes nothing stale");
+        ledger.delivered(gate, json!({ "locked": true }));
+        assert!(!ledger.settled(gate), "the second change is on its way");
         ledger.finished(gate, Some(json!({ "locked": true })));
         ledger.reported(gate, &json!({ "locked": true }));
         assert!(ledger.settled(gate));

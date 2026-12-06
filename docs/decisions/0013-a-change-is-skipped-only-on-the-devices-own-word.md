@@ -27,11 +27,12 @@ the device has answered the change.
 
 - A command from `totem` (and the app) to a lock, garage door, cover, valve or the alarm is
   always sent. The hub's state is never a reason not to send it; the device has the last word.
-- The bus keeps, per Thing, the changes to it in flight (from the moment a request is accepted
-  for it, also while it waits for approval) and the changes delivered to it that no report of the
-  Thing has shown since. A report shows a change when every field the change sets is in it with
-  the same value. A Thing with neither is *settled* (`EventBus::change_settled`,
-  `AdapterContext::change_settled`).
+- The bus keeps, per Thing, the changes delivered to it that no report of the Thing has shown
+  since. A report shows a change when every field the change sets is in it with the same value.
+  A Thing with none is *settled* (`EventBus::change_settled`, `AdapterContext::change_settled`).
+  A change still waiting for approval has not reached the device, so it makes nothing stale: a
+  routine that locks and then unlocks the door is not asked to lock a locked door while its
+  unlock waits.
 - A change counts as delivered from the moment it is handed to the Thing's integration, so a
   report it makes while still answering (HomeKit accessories are read again before the answer)
   shows it. When a report shows a change, it also settles every earlier change that set only

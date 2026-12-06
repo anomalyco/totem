@@ -310,9 +310,10 @@ impl EventBus {
         self.pending_asks.read().len()
     }
 
-    /// Whether the state the hub holds for `thing_id` is the Thing's own word: no change to it
-    /// is in flight, and every change delivered to it has been shown by a report it made since
-    /// (decision 0013). Only then may a change that would change nothing be skipped.
+    /// Whether the state the hub holds for `thing_id` is the Thing's own word: every change
+    /// handed to it has been shown by a report it made since (decision 0013). A change still
+    /// waiting for approval has not reached it. Only then may a change that would change
+    /// nothing be skipped.
     pub fn change_settled(&self, thing_id: ThingId) -> bool {
         self.changes.read().settled(thing_id)
     }
