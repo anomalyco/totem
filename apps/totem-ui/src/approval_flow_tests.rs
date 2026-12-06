@@ -209,3 +209,24 @@ fn someone_elses_refused_change_never_raises_this_apps_banner() {
     let _ = update(&mut s, refused);
     assert_eq!(s.last_error, None);
 }
+
+#[test]
+fn a_device_failing_someone_elses_change_never_raises_this_apps_banner() {
+    // A scene's change to a relay that stopped answering fails; every app hears the failure.
+    let mut s = signed_in("/principals/check-guest");
+    let failed = Msg::EventReceived(Box::new(Event {
+        id: "ev-failed".to_owned(),
+        thing_id: ThingId { id: "0196a100-0000-7000-8000-0000000000a1".to_owned(), generation: 1 },
+        path: PANEL.to_owned(),
+        schema: "adapter.error@1".to_owned(),
+        timestamp: "2026-12-06T02:19:10Z".to_owned(),
+        payload: json!({ "ok": false, "code": "confirmation_timeout", "message": "no answer" }),
+        kind: EventKind::Response { correlation_id: "corr-scene".to_owned() },
+        causality: Causality { trace_id: "t".to_owned(), caused_by: None, hop_count: 1, visited_buses: Vec::new() },
+        provenance: Provenance::default(),
+        emitter: "/adapters/alarm".to_owned(),
+        idempotency_key: None,
+    }));
+    let _ = update(&mut s, failed);
+    assert_eq!(s.last_error, None);
+}

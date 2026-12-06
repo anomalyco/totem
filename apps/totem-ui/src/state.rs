@@ -3811,11 +3811,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
         } else if let EventKind::Rejection { ref reason, .. } = event.kind {
             // Only a change this app asked for raises its banner: another app's or token's
             // refused change is theirs to hear about.
-            let asked_here = state.devices.pending.contains_key(&event.path)
-                || state.inflight_rollbacks.contains_key(&event.path)
-                || state.device_sends.contains_key(&event.path)
-                || state.pending_sets.keys().any(|(path, _)| *path == event.path);
-            if asked_here {
+            if asked_here(state, &event.path) {
                 state.last_error = Some(crate::hub_error::rejection_sentence(
                     &state.device_name(&event.path),
                     reason,
@@ -3841,11 +3837,14 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("the adapter could not carry out that request");
-            state.last_error = Some(crate::hub_error::device_failure_sentence(
-                &state.device_name(&event.path),
-                code,
-                message,
-            ));
+            // A scene's or another app's change that failed is not this app's to report.
+            if asked_here(state, &event.path) {
+                state.last_error = Some(crate::hub_error::device_failure_sentence(
+                    &state.device_name(&event.path),
+                    code,
+                    message,
+                ));
+            }
             clear_pending_for_path(state, &event.path);
             rollback_inflight(state, &event.path);
         } else if matches!(event.kind, EventKind::Fact)
@@ -3965,6 +3964,14 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
         }
     }
     effects
+}
+
+/// `true` while this app has a change to the device at `path` on its way or settling.
+fn asked_here(state: &State, path: &str) -> bool {
+    state.devices.pending.contains_key(path)
+        || state.inflight_rollbacks.contains_key(path)
+        || state.device_sends.contains_key(path)
+        || state.pending_sets.keys().any(|(p, _)| p == path)
 }
 
 /// How long a protected change from a token that cannot answer approvals waits for someone to
