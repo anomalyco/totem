@@ -147,6 +147,11 @@ pub struct ScheduleMarks {
     /// Each time routine's last handled due time (the start of its minute).
     #[serde(default)]
     pub handled: BTreeMap<String, DateTime<Utc>>,
+    /// Runs the hub stopped while they ran (a routine waiting between its steps when the hub
+    /// was stopped), by routine, with when: told as each one's last run when the hub starts
+    /// again, then forgotten.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cut_short: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl ScheduleMarks {

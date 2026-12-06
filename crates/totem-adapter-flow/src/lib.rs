@@ -524,9 +524,47 @@ struct RunningFlow {
     spec: FlowSpec,
     installed_by: PrincipalId,
     install_provenance: Provenance,
+    /// Why the routine's task is told to stop, read by its runs in progress.
+    stop_why: StopWhy,
     cancel_tx: watch::Sender<bool>,
     run_tx: mpsc::Sender<ManualRun>,
     task: JoinHandle<()>,
+}
+
+/// Why a routine's task stops, for the runs it has in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    /// The hub stops: a run in progress is told as cut short when the hub starts again.
+    Shutdown,
+    /// The routine was changed: a run in progress stops, and its last run says so.
+    Changed,
+    /// Only the routine's name changed: a run in progress is the same routine's and finishes.
+    Renamed,
+    /// The routine was removed.
+    Removed,
+}
+
+/// Where a routine's task finds why it was told to stop.
+type StopWhy = Arc<parking_lot::Mutex<Option<StopReason>>>;
+
+/// Whether `next` is `prev` with only another name.
+fn only_renamed(prev: &FlowSpec, next: &FlowSpec) -> bool {
+    let mut renamed = prev.clone();
+    renamed.name = next.name.clone();
+    renamed == *next
+}
+
+/// A run's last words when the routine was changed while it ran.
+const CHANGED_WHILE_RUNNING: &str =
+    "Didn't finish: the routine was changed while it ran, so its steps after that were not done.";
+
+/// A run's last words when the hub stopped while it ran.
+const STOPPED_WHILE_RUNNING: &str =
+    "Didn't finish: the hub stopped while it ran, so its steps after that were not done.";
+
+/// Why a routine's change to `name` was not made when routines set each other off.
+fn chain_words(name: &str) -> String {
+    format!("routines set each other off, so the hub stopped the chain here and did not change {name}")
 }
 
 /// A `flow.run.request@1` handed to the flow's own task, so a run by hand goes through
@@ -1680,6 +1718,8 @@ impl FlowEngineAdapter {
         install_provenance: Provenance,
     ) -> RunningFlow {
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let stop_why: StopWhy = Arc::default();
+        let task_stop_why = Arc::clone(&stop_why);
         let (run_tx, run_rx) = mpsc::channel::<ManualRun>(MAX_PENDING_MANUAL_RUNS);
         // Attach trigger subscription synchronously as a passive Observer (M4) BEFORE spawning
         // so newly upserted flows are immediately live when the upsert response is emitted
@@ -1711,6 +1751,7 @@ impl FlowEngineAdapter {
                 sub,
                 run_rx,
                 cancel_rx,
+                task_stop_why,
             )
             .await;
         });
@@ -1718,6 +1759,7 @@ impl FlowEngineAdapter {
             spec,
             installed_by,
             install_provenance,
+            stop_why,
             cancel_tx,
             run_tx,
             task,
@@ -1821,7 +1863,8 @@ impl FlowEngineAdapter {
         }
     }
 
-    async fn stop_running_flow(running: RunningFlow) {
+    async fn stop_running_flow(running: RunningFlow, why: StopReason) {
+        *running.stop_why.lock() = Some(why);
         let _ = running.cancel_tx.send(true);
         let _ = running.task.await;
     }
@@ -1903,9 +1946,18 @@ struct FlowScriptHost {
     session: Option<PrincipalSession>,
     flow_id: String,
     scenes: Arc<parking_lot::Mutex<SceneStore>>,
+    /// Why each of the run's refused steps was not done, in words, first first.
+    refusals: parking_lot::Mutex<Vec<String>>,
 }
 
 impl FlowScriptHost {
+    /// Keeps why a step's change to the device at `target` was not done.
+    fn refused(&self, words: String) {
+        let mut refusals = self.refusals.lock();
+        if refusals.len() < MAX_SCRIPT_ERRORS {
+            refusals.push(words);
+        }
+    }
     fn new(
         ctx: AdapterContext,
         stats: Arc<FlowEngineStats>,
@@ -1931,6 +1983,7 @@ impl FlowScriptHost {
             session,
             flow_id,
             scenes,
+            refusals: parking_lot::Mutex::default(),
         }
     }
 }
@@ -1980,13 +2033,19 @@ impl ScriptHost for FlowScriptHost {
         };
         let _permit = permit;
         self.stats.requests_sent.fetch_add(1, Ordering::Relaxed);
+        let target = event.path.clone();
         match send_request(&self.ctx, event, self.for_caller).await {
             Ok(resp) => {
-                match resp.kind {
+                match &resp.kind {
                     EventKind::Response { .. } => {
-                        self.stats
-                            .requests_confirmed
-                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(refusal) = Refusal::of(&resp.payload) {
+                            self.stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
+                            self.refused(answer_words(&device_name(&self.ctx, &target), refusal));
+                        } else {
+                            self.stats
+                                .requests_confirmed
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     EventKind::Rejection {
                         reason: RejectionReason::LoopDetected { .. },
@@ -1995,11 +2054,13 @@ impl ScriptHost for FlowScriptHost {
                         self.stats
                             .loop_terminations
                             .fetch_add(1, Ordering::Relaxed);
+                        self.refused(chain_words(&device_name(&self.ctx, &target)));
                     }
-                    EventKind::Rejection { .. } => {
+                    EventKind::Rejection { reason, .. } => {
                         self.stats
                             .requests_rejected
                             .fetch_add(1, Ordering::Relaxed);
+                        self.refused(refusal_words(&device_name(&self.ctx, &target), reason));
                     }
                     EventKind::Fact | EventKind::Request { .. } => {}
                 }
@@ -2007,6 +2068,7 @@ impl ScriptHost for FlowScriptHost {
             }
             Err(CoreError::LoopDetected(detail)) => {
                 self.stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
+                self.refused(chain_words(&device_name(&self.ctx, &target)));
                 Err(format!("loop detected: {detail}"))
             }
             Err(err) => {
@@ -2125,6 +2187,11 @@ struct ScriptRunRequest {
     trigger: Event,
     /// Run by hand: its changes are sent for the one who asked (see [`send_request`]).
     for_caller: bool,
+    /// Kept as the routine's last run once it is done: a run its trigger (or a time it was
+    /// due) started, never one by hand.
+    record: bool,
+    /// The time it was due, for a time routine run late.
+    due: Option<DueRun>,
     payload: Value,
     provenance: Provenance,
     remaining_steps: Vec<TransformSpec>,
@@ -2175,7 +2242,8 @@ fn spawn_script_run(
     stats: Arc<FlowEngineStats>,
     request_semaphore: Arc<Semaphore>,
     clock: Arc<dyn FlowClock>,
-    scenes: Arc<parking_lot::Mutex<SceneStore>>,
+    shared: FlowShared,
+    stop_why: StopWhy,
     spec: FlowSpec,
     install_provenance: Provenance,
     request: ScriptRunRequest,
@@ -2197,7 +2265,7 @@ fn spawn_script_run(
             Arc::clone(&clock),
             Arc::clone(&request_semaphore),
             spec.id.clone(),
-            scenes,
+            Arc::clone(&shared.scenes),
         );
         host.for_caller = request.for_caller;
         let emitter = ctx.principal().clone();
@@ -2224,6 +2292,37 @@ fn spawn_script_run(
             task_stats
                 .script_runs_cancelled
                 .fetch_add(1, Ordering::Relaxed);
+            // A run another run of the same routine replaced says nothing; one the routine's
+            // change, its removal or the hub stopping cut short says what was not done.
+            let why = *stop_why.lock();
+            match why {
+                Some(StopReason::Changed) if request.record => {
+                    tracing::warn!(flow_id = %spec.id, "{}", CHANGED_WHILE_RUNNING);
+                    shared.record(
+                        &ctx,
+                        &spec,
+                        RoutineRun {
+                            outcome: RunOutcome::Failed,
+                            summary: CHANGED_WHILE_RUNNING.to_owned(),
+                            at: chrono::Utc::now(),
+                            due_at: request.due.map(|due| due.at),
+                        },
+                    );
+                }
+                Some(StopReason::Shutdown) if request.record => {
+                    tracing::warn!(flow_id = %spec.id, "{}", STOPPED_WHILE_RUNNING);
+                    shared.marks.lock().cut_short.insert(spec.id.clone(), chrono::Utc::now());
+                    shared.keep_marks().await;
+                }
+                Some(StopReason::Removed) => {
+                    tracing::warn!(
+                        flow_id = %spec.id,
+                        "The routine {} was removed while it ran, so its steps after that were not done.",
+                        timing::routine_display_name(&spec)
+                    );
+                }
+                _ => {}
+            }
         } else {
             task_stats
                 .script_runs_completed
@@ -2258,8 +2357,9 @@ fn spawn_script_run(
                     }
                 }
             };
+            let mut unresolved = Vec::new();
             if let Some((payload, transform_prov)) = resolved {
-                dispatch_outputs(
+                unresolved = dispatch_outputs(
                     &ctx,
                     &task_stats,
                     &request_semaphore,
@@ -2271,6 +2371,23 @@ fn spawn_script_run(
                     transform_prov,
                     None,
                 );
+            }
+            // Kept once it is done, never before: a run that waits is not "Ran." until its
+            // last step, and a step refused on the way makes it a run that did not finish.
+            if request.record {
+                let run = run_record(&shared.zone, &spec, &request.trigger, &unresolved, None, request.due);
+                let refused = host.refusals.lock().first().cloned();
+                let run = match refused {
+                    Some(words) if run.outcome != RunOutcome::Failed => refused_run(run, &words),
+                    None if !outcome.errors.is_empty() && run.outcome != RunOutcome::Failed => RoutineRun {
+                        outcome: RunOutcome::Failed,
+                        summary: "Didn't finish: one of its steps could not be done. The hub's log says which."
+                            .to_owned(),
+                        ..run
+                    },
+                    _ => run,
+                };
+                shared.record(&ctx, &spec, run);
             }
         }
         emit_script_run_fact(&ctx, &spec, &request.trigger, &outcome);
@@ -2296,7 +2413,8 @@ fn admit_or_queue_script_run(
     stats: &Arc<FlowEngineStats>,
     request_semaphore: &Arc<Semaphore>,
     clock: &Arc<dyn FlowClock>,
-    scenes: &Arc<parking_lot::Mutex<SceneStore>>,
+    shared: &FlowShared,
+    stop_why: &StopWhy,
     spec: &FlowSpec,
     install_provenance: Provenance,
     mode: ExecutionMode,
@@ -2336,7 +2454,8 @@ fn admit_or_queue_script_run(
                 Arc::clone(stats),
                 Arc::clone(request_semaphore),
                 Arc::clone(clock),
-                Arc::clone(scenes),
+                shared.clone(),
+                Arc::clone(stop_why),
                 spec.clone(),
                 install_provenance,
                 request,
@@ -2414,6 +2533,7 @@ async fn run_flow_loop(
     mut sub: Option<Subscription>,
     mut run_rx: mpsc::Receiver<ManualRun>,
     mut cancel_rx: watch::Receiver<bool>,
+    stop_why: StopWhy,
 ) {
     if spec.enabled && sub.is_none() {
         // Wait for the hub to finish starting, then listen.
@@ -2491,7 +2611,8 @@ async fn run_flow_loop(
                         Arc::clone(&stats),
                         Arc::clone(&request_semaphore),
                         Arc::clone(&clock),
-                        Arc::clone(&shared.scenes),
+                        shared.clone(),
+                        Arc::clone(&stop_why),
                         spec.clone(),
                         install_provenance,
                         next,
@@ -2622,7 +2743,8 @@ async fn run_flow_loop(
                                         &stats,
                                         &request_semaphore,
                                         &clock,
-                                        &shared.scenes,
+                                        &shared,
+                                        &stop_why,
                                         &spec,
                                         install_provenance,
                                         mode,
@@ -2636,6 +2758,8 @@ async fn run_flow_loop(
                                             steps,
                                             trigger: entry.trigger.clone(),
                                             for_caller: false,
+                                            record: true,
+                                            due: None,
                                             payload,
                                             provenance,
                                             remaining_steps,
@@ -2690,7 +2814,8 @@ async fn run_flow_loop(
                                 &stats,
                                 &request_semaphore,
                                 &clock,
-                                &shared.scenes,
+                                &shared,
+                                &stop_why,
                                 &spec,
                                 install_provenance,
                                 mode,
@@ -2704,14 +2829,13 @@ async fn run_flow_loop(
                                     steps: steps.to_vec(),
                                     trigger: run.request.clone(),
                                     for_caller: by_hand,
+                                    record: !by_hand,
+                                    due: run.due,
                                     payload: Value::Object(serde_json::Map::new()),
                                     provenance: run.request.provenance,
                                     remaining_steps: Vec::new(),
                                 },
                             );
-                            if started && !by_hand {
-                                shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &[], None, run.due));
-                            }
                             if started {
                                 Ok(())
                             } else {
@@ -2898,13 +3022,13 @@ async fn run_flow_loop(
                             }
                             continue;
                         }
-                        shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &incoming, &[], None, None));
                         let _ = admit_or_queue_script_run(
                             &ctx,
                             &stats,
                             &request_semaphore,
                             &clock,
-                            &shared.scenes,
+                            &shared,
+                            &stop_why,
                             &spec,
                             install_provenance,
                             mode,
@@ -2918,6 +3042,8 @@ async fn run_flow_loop(
                                 steps,
                                 trigger: incoming,
                                 for_caller: false,
+                                record: true,
+                                due: None,
                                 payload,
                                 provenance,
                                 remaining_steps,
@@ -2935,6 +3061,16 @@ async fn run_flow_loop(
 
     if sub.is_some() {
         stats.flows_listening.fetch_sub(1, Ordering::Relaxed);
+    }
+    // Only the routine's name changed: the runs in progress are the same routine's and finish
+    // as they would have (their cancel senders go with them, so nothing cancels them).
+    if *stop_why.lock() == Some(StopReason::Renamed) && !active_runs.is_empty() {
+        queued_runs.clear();
+        tokio::spawn(async move {
+            let _keep_running = active_runs;
+            while run_tasks.join_next().await.is_some() {}
+        });
+        return;
     }
     // Flow removal or shutdown cancels every in-flight Script run, drops queued ones, and
     // waits briefly for the tasks so no run outlives the flow that started it.
@@ -3084,11 +3220,11 @@ fn dispatch_outputs(
                                 ..
                             } => {
                                 req_stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
-                                tracing::debug!(
-                                    flow_id = %flow_id,
-                                    detail = %detail,
-                                    "flow request cleanly terminated by core loop guard"
-                                );
+                                let words = chain_words(&device_name(&req_ctx, &target));
+                                tracing::info!(flow_id = %flow_id, detail = %detail, "A routine's step was not done: {words}.");
+                                if let Some(sink) = &refusals {
+                                    sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
+                                }
                             }
                             EventKind::Rejection { reason, .. } => {
                                 req_stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
@@ -3120,11 +3256,11 @@ fn dispatch_outputs(
                         },
                         Err(CoreError::LoopDetected(detail)) => {
                             req_stats.loop_terminations.fetch_add(1, Ordering::Relaxed);
-                            tracing::debug!(
-                                flow_id = %flow_id,
-                                detail = %detail,
-                                "flow request stopped by core loop guard"
-                            );
+                            let words = chain_words(&device_name(&req_ctx, &target));
+                            tracing::info!(flow_id = %flow_id, detail = %detail, "A routine's step was not done: {words}.");
+                            if let Some(sink) = &refusals {
+                                sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
+                            }
                         }
                         Err(err) => {
                             req_stats.emit_errors.fetch_add(1, Ordering::Relaxed);
@@ -3510,6 +3646,25 @@ impl Adapter for FlowEngineAdapter {
             );
             active.insert(spec.id.clone(), running);
         }
+        // Runs the hub stopped while they ran, told once as each routine's last run.
+        let cut_short = std::mem::take(&mut shared.marks.lock().cut_short);
+        if !cut_short.is_empty() {
+            for (id, at) in cut_short {
+                if let Some(running) = active.get(&id) {
+                    shared.record(
+                        &ctx,
+                        &running.spec,
+                        RoutineRun {
+                            outcome: RunOutcome::Failed,
+                            summary: STOPPED_WHILE_RUNNING.to_owned(),
+                            at,
+                            due_at: None,
+                        },
+                    );
+                }
+            }
+            shared.keep_marks().await;
+        }
 
         let _ = self.ready_tx.send(true);
 
@@ -3570,7 +3725,12 @@ impl Adapter for FlowEngineAdapter {
                                         Ok(()) => {
                                             let id = parsed.spec.id.clone();
                                             let replaced = if let Some(prev) = active.remove(&id) {
-                                                Self::stop_running_flow(prev).await;
+                                                let why = if only_renamed(&prev.spec, &parsed.spec) {
+                                                    StopReason::Renamed
+                                                } else {
+                                                    StopReason::Changed
+                                                };
+                                                Self::stop_running_flow(prev, why).await;
                                                 true
                                             } else {
                                                 false
@@ -3650,7 +3810,7 @@ impl Adapter for FlowEngineAdapter {
                                 match written {
                                     Ok(()) => {
                                         let removed = if let Some(prev) = active.remove(&parsed.id) {
-                                            Self::stop_running_flow(prev).await;
+                                            Self::stop_running_flow(prev, StopReason::Removed).await;
                                             true
                                         } else {
                                             false
@@ -4132,7 +4292,7 @@ impl Adapter for FlowEngineAdapter {
         }
 
         for (_, running) in active {
-            Self::stop_running_flow(running).await;
+            Self::stop_running_flow(running, StopReason::Shutdown).await;
         }
         let _ = self.ready_tx.send(false);
 

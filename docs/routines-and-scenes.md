@@ -102,9 +102,11 @@ would have done, without touching a device.
 
 ### Locks, garage doors and the alarm
 
-A routine that unlocks a door, moves a garage door or changes the alarm waits for your approval
-every time, however it was started: by its trigger, by **Run now** or through a scene. The app
-shows the request at the top of Home. See [Security in plain words](security.md#approvals).
+A routine that unlocks a door, moves a garage door, a cover or a blind, opens a valve or changes
+the alarm on its own trigger waits for your approval every time. Run by hand with **Run now**,
+or through a scene, it acts for whoever started it: a family member's change waits for your
+approval, and yours goes straight to the device. The app shows the request at the top of Home.
+See [Security in plain words](security.md#approvals).
 
 ## Scenes
 
@@ -165,6 +167,22 @@ Didn't finish: Desk strip did not answer.
 ```
 
 A scene with a device that does not answer sets the others and says which did not answer.
+
+A routine that waits between its actions has its last run once its last action is done.
+Renaming it while it waits changes nothing about that run. Changing what it does, removing it,
+or stopping the hub while it waits stops the run there, so the actions after the wait are not
+done, and its last run says so (after a stop, as soon as the hub starts again):
+
+```text
+Didn't finish: the hub stopped while it ran, so its steps after that were not done.
+```
+
+Routines that set each other off, one turning a switch on and another turning it off again, are
+stopped by the hub after a few rounds. The routine whose change was not made says so:
+
+```text
+Didn't finish: routines set each other off, so the hub stopped the chain here and did not change Guest mode.
+```
 
 ### A time that came while the hub was down
 
