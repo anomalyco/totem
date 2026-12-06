@@ -827,6 +827,23 @@ async fn handle_request(
     // Grant) must never turn a physically successful actuation into a reported
     // failure: reporting it would invite the caller to retry and double-actuate.
     if !emits_write_fact(&schema, plan.complete) {
+        // The accessory took a partial write (a fan's `on` without its speed). It never
+        // pushes that back to this controller, so the state is what it had plus what it took,
+        // composed like a push. Nothing is composed for a protected kind.
+        let updates = active.projection.confirmed_write_updates(&schema, &plan);
+        if !updates.is_empty() {
+            let _ = active.words.confirm_in_order(path.as_str(), command, position, || {
+                for update in updates.into_iter().filter(|update| update.path == path) {
+                    if let Err(error) = request.emit_fact_caused_by(update.schema, update.payload) {
+                        tracing::warn!(
+                            path = %path,
+                            error = %error,
+                            "A HomeKit accessory did what was asked, but the hub refused to record it"
+                        );
+                    }
+                }
+            });
+        }
         return Ok(HandlerResponse::json(plan.normalized));
     }
     // Published only when nothing the reader read after this write's response was published
