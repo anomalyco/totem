@@ -196,6 +196,14 @@ pub fn routine_action_from_parsed(action: &crate::reader::ParsedAction) -> Routi
         },
         ParsedVerb::Scene => RoutineAction::scene(target_path.unwrap_or_default(), target),
         ParsedVerb::Wait => RoutineAction::wait(action.wait_seconds.unwrap_or(0)),
+        ParsedVerb::Request => RoutineAction::device_request(
+            target,
+            target_path.unwrap_or_default(),
+            action.request.clone().unwrap_or_else(|| crate::model::ActionRequest {
+                schema: String::new(),
+                payload: Value::Null,
+            }),
+        ),
         // The device's exact colour request is filled in from the home by
         // [`resolve_parsed_colours`]; until then it is a placeholder that can't be saved.
         ParsedVerb::Colour => RoutineAction::device_request(

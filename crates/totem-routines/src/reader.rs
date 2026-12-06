@@ -144,6 +144,9 @@ pub enum ParsedVerb {
     Colour,
     /// Wait before the next action (`wait_seconds`).
     Wait,
+    /// Send a device an exact request (`request`): set a number or a choice, count a counter
+    /// up, start a timer.
+    Request,
 }
 
 /// One `THEN` action in the cascade.
@@ -164,6 +167,8 @@ pub struct ParsedAction {
     pub colour: Option<String>,
     /// How long `Wait` waits, in seconds; `None` otherwise.
     pub wait_seconds: Option<u32>,
+    /// The exact request for `Request`; `None` otherwise.
+    pub request: Option<crate::model::ActionRequest>,
 }
 
 /// Which clause a description line belongs to.
@@ -580,6 +585,14 @@ pub fn describe_action(action: &ParsedAction) -> String {
             "Wait {}",
             crate::model::wait_label(action.wait_seconds.unwrap_or(0))
         ),
+        ParsedVerb::Request => match &action.request {
+            Some(request) => crate::model::request_summary(
+                &action.target_label,
+                request,
+                crate::format::TempUnit::Celsius,
+            ),
+            None => format!("Change {}", action.target_label),
+        },
         ParsedVerb::Notify => {
             if action.target_label.is_empty() {
                 return "Send a notification".to_owned();
@@ -984,6 +997,16 @@ fn describe_state(field: &str, value: &Value) -> String {
                 format!("above {threshold:.0}°C")
             }
         }
+        ("value", v) => {
+            let op = v.get("op").and_then(Value::as_str).unwrap_or("");
+            let threshold = v.get("threshold").and_then(Value::as_f64).unwrap_or(0.0);
+            if op == "lt" {
+                format!("below {threshold}")
+            } else {
+                format!("above {threshold}")
+            }
+        }
+        ("option", Value::String(option)) => option.clone(),
         ("level", v) => {
             let op = v.get("op").and_then(Value::as_str).unwrap_or("");
             let threshold = v.get("threshold").and_then(Value::as_u64);
@@ -1006,7 +1029,7 @@ fn verb_schemas(verb: ParsedVerb) -> &'static [&'static str] {
         ParsedVerb::Notify => &["notify.send.request@1"],
         ParsedVerb::Scene => &[],
         ParsedVerb::Colour => &["color@1", "color.request@1", "color_temp@1", "color_temp.request@1"],
-        ParsedVerb::Wait => &[],
+        ParsedVerb::Wait | ParsedVerb::Request => &[],
     }
 }
 
@@ -1023,6 +1046,7 @@ fn verb_imperative(verb: ParsedVerb) -> &'static str {
         ParsedVerb::Scene => "set",
         ParsedVerb::Colour => "set the colour of",
         ParsedVerb::Wait => "wait for",
+        ParsedVerb::Request => "change",
     }
 }
 
@@ -1039,6 +1063,7 @@ fn verb_past(verb: ParsedVerb) -> &'static str {
         ParsedVerb::Scene => "set",
         ParsedVerb::Colour => "set to a colour",
         ParsedVerb::Wait => "waited for",
+        ParsedVerb::Request => "changed",
     }
 }
 
@@ -1048,6 +1073,8 @@ fn state_word(field: &str) -> &'static str {
         "locked" => "whether it's locked",
         "open" => "whether it's open",
         "celsius" => "its temperature",
+        "value" => "its number",
+        "option" => "which choice is set",
         _ => "its brightness",
     }
 }
@@ -2136,6 +2163,7 @@ fn wait_action(seconds: u32) -> ParsedAction {
         message: None,
         colour: None,
         wait_seconds: Some(seconds),
+        request: None,
     }
 }
 
@@ -3034,6 +3062,9 @@ impl Parser<'_> {
                 return Some(at + words);
             }
         }
+        if let Some(end) = self.try_value_change(t, j, limit) {
+            return Some(end);
+        }
         let (verb_at, words, change) = (j + 1..limit).find_map(|v| {
             CHANGES
                 .iter()
@@ -3072,6 +3103,102 @@ impl Parser<'_> {
             Pick::Many(list) => self.ask(self.ambiguous_question(&text, &list)),
             Pick::None => self.ask(self.unknown_question(&text)),
         }
+        Some(end)
+    }
+
+    /// `Visits reaches 5`, `Volume goes above 50`: a counter or number in the hub starts the
+    /// routine. `Tea timer finishes` and `House mode changes` can't start one yet, and say so.
+    fn try_value_change(&mut self, t: &[usize], j: usize, limit: usize) -> Option<usize> {
+        use crate::model::DeviceChange;
+        enum Said {
+            Reaches,
+            Above,
+            Below,
+            Finishes,
+            Changes,
+        }
+        const PHRASES: &[(&[&str], u8)] = &[
+            (&["reaches"], 0),
+            (&["gets", "to"], 0),
+            (&["goes", "above"], 1),
+            (&["goes", "over"], 1),
+            (&["rises", "above"], 1),
+            (&["gets", "above"], 1),
+            (&["goes", "below"], 2),
+            (&["goes", "under"], 2),
+            (&["drops", "below"], 2),
+            (&["falls", "below"], 2),
+            (&["gets", "below"], 2),
+            (&["finishes"], 3),
+            (&["ends"], 3),
+            (&["is", "done"], 3),
+            (&["is", "finished"], 3),
+            (&["runs", "out"], 3),
+            (&["changes"], 4),
+        ];
+        let (at, len, said) = (j + 1..limit).find_map(|v| {
+            PHRASES.iter().find(|(words, _)| self.lex.seq(t, v, words)).map(|(words, kind)| {
+                let said = match kind {
+                    0 => Said::Reaches,
+                    1 => Said::Above,
+                    2 => Said::Below,
+                    3 => Said::Finishes,
+                    _ => Said::Changes,
+                };
+                (v, words.len(), said)
+            })
+        })?;
+        // Only a device's name comes before the words.
+        if (j..at).any(|k| {
+            let gi = t[k];
+            (self.lex.kind(gi) == TokKind::Punct && !self.lex.quoted(gi))
+                || matches!(self.lex.word(gi), "and" | "then" | "if" | "when" | "only" | "at" | "is" | "are")
+        }) {
+            return None;
+        }
+        let text = self.text_range(t, j, at);
+        let i = match self.resolve_toks(&t[j..at]) {
+            Pick::One(i) => i,
+            Pick::Many(list) => {
+                self.ask(self.ambiguous_question(&text, &list));
+                return Some(t.len());
+            }
+            Pick::None => return None,
+        };
+        let thing = self.index.things[i].clone();
+        let counter = thing.reports_any(&["helper.counter@1"]).is_some();
+        let number = thing.reports_any(&["helper.number@1"]).is_some();
+        let label = thing.label.clone();
+        let whole = self.whole_number(t, at + len);
+        let change = match (said, whole) {
+            (Said::Finishes, _) => {
+                self.ask(format!(
+                    "I can't start a routine when {label} finishes yet. Start it at a time, or when a device turns on or off."
+                ));
+                return Some(t.len());
+            }
+            (Said::Changes, _) => {
+                let instead = if counter || number {
+                    format!("say \"when {label} goes above\" a number")
+                } else {
+                    format!("use \"only if {label} is ...\" with another trigger")
+                };
+                self.ask(format!("I can't start a routine when {label} changes yet: {instead}."));
+                return Some(t.len());
+            }
+            _ if !counter && !number => return None,
+            (_, None) => {
+                self.ask(format!("Which number should {label} reach? Say it in digits, like 5."));
+                return Some(t.len());
+            }
+            (Said::Reaches, Some((n, _))) if counter => DeviceChange::CountReaches(n),
+            (Said::Reaches | Said::Above, Some((n, _))) => DeviceChange::ValueAbove { counter, threshold: n },
+            (Said::Below, Some((n, _))) => DeviceChange::ValueBelow { counter, threshold: n },
+        };
+        let end = whole.map_or(at + len, |(_, end)| end);
+        let trigger = ParsedTrigger::DeviceChange { target: thing.path.clone(), label, change };
+        let source = self.text_range(t, j, end);
+        self.record_trigger(trigger, None, &source);
         Some(end)
     }
 
@@ -3784,6 +3911,49 @@ impl Parser<'_> {
             return None;
         }
         let word = self.w(t, s).to_owned();
+        // A number, counter or choice that lives in the hub: `Volume is above 40`, `House mode
+        // is away`.
+        if let Pick::One(i) = self.resolve_toks(&t[k..m]) {
+            let thing = &self.index.things[i];
+            let value_schema = thing.reports_any(&["helper.number@1", "helper.counter@1"]);
+            let above = matches!(word.as_str(), "above" | "over" | "more");
+            let below = matches!(word.as_str(), "below" | "under" | "less");
+            if let Some(schema) = value_schema.filter(|_| above || below) {
+                let mut p = s + 1;
+                if self.w(t, p) == "than" {
+                    p += 1;
+                }
+                if let Some((threshold, end)) = self.whole_number(t, p) {
+                    let op = if above { "gt" } else { "lt" };
+                    let condition = ParsedCondition::DeviceState {
+                        target: thing.path.clone(),
+                        schema,
+                        field: "value".to_owned(),
+                        value: json!({ "op": op, "threshold": threshold }),
+                    };
+                    return Some(DeviceTry { end, outcome: Ok((condition, None)), negations });
+                }
+            }
+            if let Some(schema) = thing.reports_any(&["helper.select@1"]) {
+                let mut end = s;
+                while end < n
+                    && self.lex.kind(t[end]) != TokKind::Punct
+                    && !matches!(self.w(t, end), "and" | "then" | "but" | "or")
+                {
+                    end += 1;
+                }
+                if end > s {
+                    let option = self.lex.raw(self.lex.tok_start(t[s]), self.lex.tok_end(t[end - 1]));
+                    let condition = ParsedCondition::DeviceState {
+                        target: thing.path.clone(),
+                        schema,
+                        field: "option".to_owned(),
+                        value: json!(option),
+                    };
+                    return Some(DeviceTry { end, outcome: Ok((condition, None)), negations });
+                }
+            }
+        }
         let (field, value, end): (&str, Value, usize) = match word.as_str() {
             "on" => ("on", json!(true), s + 1),
             "off" => ("on", json!(false), s + 1),
@@ -4153,6 +4323,7 @@ impl Parser<'_> {
                     message: None,
                     colour: None,
                     wait_seconds: None,
+                    request: None,
                 };
                 let detail = self.action_detail(verb, thing, &schema);
                 ChunkOut {
@@ -4309,6 +4480,7 @@ impl Parser<'_> {
             message: None,
             colour: None,
             wait_seconds: None,
+            request: None,
         };
         let scene_out = ChunkOut {
             action: Some(action.clone()),
@@ -4340,6 +4512,105 @@ impl Parser<'_> {
                 })
             }
         }
+    }
+
+    /// A whole number said at `toks[k]`, with an optional `%` or `percent` after it: the
+    /// number and where it ends.
+    fn whole_number(&self, toks: &[usize], k: usize) -> Option<(i32, usize)> {
+        let gi = *toks.get(k)?;
+        if self.lex.quoted(gi) || self.lex.kind(gi) != TokKind::Num {
+            return None;
+        }
+        let value: i32 = self.lex.word(gi).parse().ok()?;
+        let mut end = k + 1;
+        if matches!(self.w(toks, end), "%" | "percent") {
+            end += 1;
+        }
+        Some((value, end))
+    }
+
+    /// A number said at `toks[k..]` (`21`, `21.5`, `30%`) that runs to the end of `toks`.
+    fn number_to_end(&self, toks: &[usize], k: usize) -> Option<f64> {
+        let first = *toks.get(k)?;
+        if self.lex.quoted(first) || self.lex.kind(first) != TokKind::Num {
+            return None;
+        }
+        let mut text = self.lex.word(first).to_owned();
+        let mut end = k + 1;
+        if self.lex.is_punct(*toks.get(end).unwrap_or(&usize::MAX), '.')
+            && toks.get(end + 1).is_some_and(|gi| self.lex.kind(*gi) == TokKind::Num)
+        {
+            text.push('.');
+            text.push_str(self.lex.word(toks[end + 1]));
+            end += 2;
+        }
+        if matches!(self.w(toks, end), "%" | "percent") {
+            end += 1;
+        }
+        (end == toks.len()).then(|| text.parse().ok()).flatten()
+    }
+
+    /// `set Volume to 30`, `set the House mode to away`, `start the Tea timer`, `count Visits
+    /// up`, `reset Visits`: a number, choice, counter or timer that lives in the hub. `None`
+    /// when the device named is not one of those, so the words are read another way.
+    fn try_helper(&self, toks: &[usize]) -> Option<ChunkOut> {
+        let plain = |gi: usize| !self.lex.quoted(gi) && !self.lex.is_quote_tok(gi) && self.lex.kind(gi) != TokKind::Name;
+        let word = |k: usize| toks.get(k).filter(|gi| plain(**gi)).map_or("", |gi| self.lex.word(*gi));
+        let n = toks.len();
+        if n < 2 {
+            return None;
+        }
+        let request = |schema: &str, payload: Value| crate::model::ActionRequest { schema: schema.to_owned(), payload };
+        const TIMER: &str = "helper.timer.request@1";
+        const COUNTER: &str = "helper.counter.request@1";
+        const NUMBER: &str = "helper.number.request@1";
+        const SELECT: &str = "helper.select.request@1";
+        let (target, wanted): (&[usize], Vec<crate::model::ActionRequest>) = match word(0) {
+            verb @ ("start" | "pause" | "resume" | "cancel" | "finish" | "stop") => {
+                let action = if verb == "stop" { "cancel" } else { verb };
+                (&toks[1..], vec![request(TIMER, json!({ "action": action }))])
+            }
+            "increment" => (&toks[1..], vec![request(COUNTER, json!({ "action": "increment" }))]),
+            "decrement" => (&toks[1..], vec![request(COUNTER, json!({ "action": "decrement" }))]),
+            "reset" => (&toks[1..], vec![request(COUNTER, json!({ "action": "reset" }))]),
+            "count" if matches!(word(n - 1), "up" | "down") && n > 2 => {
+                let action = if word(n - 1) == "up" { "increment" } else { "decrement" };
+                (&toks[1..n - 1], vec![request(COUNTER, json!({ "action": action }))])
+            }
+            "set" | "change" => {
+                let to = (2..n.saturating_sub(1)).rev().find(|p| word(*p) == "to")?;
+                let mut wanted = Vec::new();
+                if let Some(value) = self.number_to_end(toks, to + 1) {
+                    wanted.push(request(NUMBER, json!({ "action": "set", "value": value })));
+                }
+                let option = self.lex.raw(self.lex.tok_start(toks[to + 1]), self.lex.tok_end(toks[n - 1]));
+                let option = option.trim().trim_matches(|c: char| is_quote_char(c)).trim();
+                if !option.is_empty() {
+                    wanted.push(request(SELECT, json!({ "action": "select", "option": option })));
+                }
+                (&toks[1..to], wanted)
+            }
+            _ => return None,
+        };
+        let Pick::One(i) = self.resolve_toks(target) else {
+            return None;
+        };
+        let thing = &self.index.things[i];
+        let request = wanted.into_iter().find(|r| thing.accepts_any(&[r.schema.as_str()]).is_some())?;
+        Some(ChunkOut {
+            action: Some(ParsedAction {
+                verb: ParsedVerb::Request,
+                target_path: Some(thing.path.clone()),
+                target_label: thing.label.clone(),
+                level_pct: None,
+                message: None,
+                colour: None,
+                wait_seconds: None,
+                request: Some(request),
+            }),
+            verb: Some(ParsedVerb::Request),
+            ..ChunkOut::default()
+        })
     }
 
     /// `set the living lamp to blue`, `turn the hall light warm white`.
@@ -4390,6 +4661,7 @@ impl Parser<'_> {
                             message: None,
                             colour: Some(colour.clone()),
                             wait_seconds: None,
+                            request: None,
                         }),
                         verb: Some(ParsedVerb::Colour),
                         ..ChunkOut::default()
@@ -4493,6 +4765,7 @@ impl Parser<'_> {
                     message: Some(message),
                     colour: None,
                     wait_seconds: None,
+                    request: None,
                 };
                 let detail = None;
                 Some(ChunkOut {
@@ -4617,6 +4890,9 @@ impl Parser<'_> {
             return out;
         }
         if let Some(out) = self.try_scene(toks) {
+            return out;
+        }
+        if let Some(out) = self.try_helper(toks) {
             return out;
         }
         if let Some(out) = self.try_colour(toks) {
@@ -5600,6 +5876,7 @@ mod tests {
                 message: message.map(str::to_owned),
                 colour: None,
                 wait_seconds: None,
+                request: None,
             }
         };
         assert_eq!(

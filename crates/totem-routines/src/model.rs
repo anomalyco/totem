@@ -178,6 +178,17 @@ pub enum DeviceChange {
     SomeoneHome,
     /// The last person leaves.
     EveryoneAway,
+    /// A counter (`counter`) or a number in the hub rises above this whole number.
+    ValueAbove { counter: bool, threshold: i32 },
+    /// A counter (`counter`) or a number in the hub falls below this whole number.
+    ValueBelow { counter: bool, threshold: i32 },
+    /// A counter in the hub reaches this count (or passes it).
+    CountReaches(i32),
+}
+
+/// The schema a counter (`true`) or a number (`false`) in the hub reports.
+fn value_schema(counter: bool) -> &'static str {
+    if counter { "helper.counter@1" } else { "helper.number@1" }
 }
 
 impl DeviceChange {
@@ -193,6 +204,8 @@ impl DeviceChange {
             Self::TempAbove(_) | Self::TempBelow(_) => "temperature@1",
             Self::Arrives | Self::Leaves => "presence@1",
             Self::SomeoneHome | Self::EveryoneAway => "presence.house@1",
+            Self::ValueAbove { counter, .. } | Self::ValueBelow { counter, .. } => value_schema(counter),
+            Self::CountReaches(_) => "helper.counter@1",
         }
     }
 
@@ -228,6 +241,16 @@ impl DeviceChange {
             Self::Leaves => json!({ "op": "not", "predicate": equals("state", json!("home")) }),
             Self::SomeoneHome => equals("occupied", json!(true)),
             Self::EveryoneAway => equals("occupied", json!(false)),
+            Self::ValueAbove { threshold, .. } => {
+                json!({ "op": "greater_than", "pointer": "value", "threshold": f64::from(threshold) })
+            }
+            Self::ValueBelow { threshold, .. } => {
+                json!({ "op": "less_than", "pointer": "value", "threshold": f64::from(threshold) })
+            }
+            // A count goes up a whole step at a time, which may jump over the count itself.
+            Self::CountReaches(count) => {
+                json!({ "op": "greater_than", "pointer": "value", "threshold": f64::from(count) - 0.5 })
+            }
         }
     }
 
@@ -242,6 +265,23 @@ impl DeviceChange {
             "smoke@1" => &[Self::Smoke],
             "presence@1" => &[Self::Arrives, Self::Leaves],
             "presence.house@1" => &[Self::SomeoneHome, Self::EveryoneAway],
+            "helper.counter@1" | "helper.number@1" => {
+                let counter = schema == "helper.counter@1";
+                let threshold = predicate.get("threshold").and_then(Value::as_f64)?;
+                if predicate.get("pointer") != Some(&json!("value")) {
+                    return None;
+                }
+                let whole = |value: f64| (value.fract() == 0.0 && value.abs() < 1e9).then_some(value as i32);
+                let change = match predicate.get("op").and_then(Value::as_str) {
+                    Some("greater_than") if counter && threshold.fract().abs() == 0.5 => {
+                        Self::CountReaches(whole(threshold + 0.5)?)
+                    }
+                    Some("greater_than") => Self::ValueAbove { counter, threshold: whole(threshold)? },
+                    Some("less_than") => Self::ValueBelow { counter, threshold: whole(threshold)? },
+                    _ => return None,
+                };
+                return (&change.predicate() == predicate).then_some(change);
+            }
             "temperature@1" => {
                 let threshold = predicate.get("threshold").and_then(Value::as_f64)?;
                 if threshold.fract() != 0.0 || predicate.get("pointer") != Some(&json!("celsius")) {
@@ -285,6 +325,9 @@ impl DeviceChange {
             Self::Leaves => "Leaves",
             Self::SomeoneHome => "Someone arrives",
             Self::EveryoneAway => "Everyone leaves",
+            Self::ValueAbove { .. } => "Above",
+            Self::ValueBelow { .. } => "Below",
+            Self::CountReaches(_) => "Reaches",
         }
     }
 
@@ -306,6 +349,9 @@ impl DeviceChange {
             Self::Leaves => format!("{device} leaves home"),
             Self::SomeoneHome => "Someone arrives home".to_owned(),
             Self::EveryoneAway => "Everyone has left".to_owned(),
+            Self::ValueAbove { threshold, .. } => format!("{device} goes above {threshold}"),
+            Self::ValueBelow { threshold, .. } => format!("{device} goes below {threshold}"),
+            Self::CountReaches(count) => format!("{device} reaches {count}"),
         }
     }
 
@@ -399,6 +445,20 @@ pub fn request_summary(target: &str, request: &ActionRequest, unit: TempUnit) ->
             "next" => format!("Skip forward on {target}"),
             "previous" => format!("Go back on {target}"),
             "start" => format!("Start {target}"),
+            "set" if request.schema.starts_with("helper.") => match payload.get("value").and_then(Value::as_f64) {
+                Some(value) => format!("Set {target} to {}", number_words(value)),
+                None => format!("Change {target}"),
+            },
+            "select" => match word("option") {
+                Some(option) => format!("Set {target} to {option}"),
+                None => format!("Change {target}"),
+            },
+            "increment" => format!("Count {target} up"),
+            "decrement" => format!("Count {target} down"),
+            "reset" => format!("Reset {target}"),
+            "cancel" => format!("Cancel {target}"),
+            "finish" => format!("Finish {target}"),
+            "resume" if request.schema.starts_with("helper.") => format!("Resume {target}"),
             "dock" => format!("Send {target} to its dock"),
             "resume" => format!("Resume the print on {target}"),
             "stop_all" => format!("Stop every zone on {target}"),
@@ -479,6 +539,15 @@ pub fn request_summary(target: &str, request: &ActionRequest, unit: TempUnit) ->
                 format!("Set {target} to {state}")
             }
         }
+    }
+}
+
+/// A number as people write it: `21`, `21.5`.
+fn number_words(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
     }
 }
 
@@ -792,6 +861,9 @@ mod tests {
             DeviceChange::Leaves,
             DeviceChange::SomeoneHome,
             DeviceChange::EveryoneAway,
+            DeviceChange::ValueAbove { counter: false, threshold: 50 },
+            DeviceChange::ValueBelow { counter: true, threshold: -2 },
+            DeviceChange::CountReaches(5),
         ];
         for change in all {
             assert_eq!(

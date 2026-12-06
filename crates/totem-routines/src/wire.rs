@@ -178,6 +178,8 @@ fn reported_state(field: &str) -> &'static str {
         "open" => "whether it's open or closed",
         "celsius" => "its temperature",
         "level" => "its brightness",
+        "value" => "its number",
+        "option" => "which choice is set",
         "occupied" => "whether anyone is home",
         "home" => "whether they are home",
         _ => "that state",
@@ -238,6 +240,12 @@ fn state_predicate(schema: &str, field: &str, value: &Value) -> Option<Value> {
             let threshold = obj.get("threshold")?.as_f64()? / 100.0;
             Some(compare("level", obj.get("op")?.as_str()?, threshold))
         }
+        // A number or a count that lives in the hub, and a choice.
+        ("value", Value::Object(obj)) => {
+            let threshold = obj.get("threshold")?.as_f64()?;
+            Some(compare("value", obj.get("op")?.as_str()?, threshold))
+        }
+        ("option", Value::String(option)) => Some(equals("option", json!(option))),
         _ => None,
     }
 }
@@ -314,11 +322,18 @@ fn condition_from_value(value: &Value) -> Option<RoutineCondition> {
                     let (field, shown) = match pointer {
                         "celsius" => ("celsius", threshold),
                         "level" => ("level", (threshold * 100.0).round()),
+                        "value" => ("value", threshold),
                         _ => return None,
                     };
                     let value = json!({ "op": op, "threshold": shown });
                     (state_predicate(schema, field, &value).as_ref() == Some(predicate))
                         .then_some((field, value))
+                })
+                .or_else(|| {
+                    // A choice: `option` equal to one of the choices.
+                    let option = predicate.get("value").filter(|v| v.is_string())?.clone();
+                    (state_predicate(schema, "option", &option).as_ref() == Some(predicate))
+                        .then_some(("option", option))
                 })?;
             Some(RoutineCondition::DeviceState {
                 target: path.to_owned(),
