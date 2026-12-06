@@ -351,9 +351,15 @@ pub fn apply_settings(entry: &CatalogEntry, values: &mut Values, sets: &[String]
 }
 
 /// Where `--remove LIST.DEVICE` points in the saved list `saved`: the list, and the device's
-/// place counted from 0. The device is named by its number as `settings` shows it, or by its
-/// name.
-pub fn removal(entry: &CatalogEntry, saved: &Values, raw: &str) -> Result<(String, usize), Problem> {
+/// place counted from 0. The device is named by its number as `settings` shows it, by its name
+/// in the list, or by the name the device list shows for it: `given` pairs each name a person
+/// gave a device of this integration with the device's own name, the one its list keeps.
+pub fn removal(
+    entry: &CatalogEntry,
+    saved: &Values,
+    raw: &str,
+    given: &[(String, String)],
+) -> Result<(String, usize), Problem> {
     let Some((list, device)) = raw.split_once('.').filter(|(list, device)| !list.is_empty() && !device.is_empty()) else {
         return Err(Problem::usage(
             "invalid_argument",
@@ -369,7 +375,22 @@ pub fn removal(entry: &CatalogEntry, saved: &Values, raw: &str) -> Result<(Strin
     let items = saved.get(list).and_then(Value::as_array).cloned().unwrap_or_default();
     let index = match device.parse::<usize>() {
         Ok(n) => (1..=items.len()).contains(&n).then(|| n - 1),
-        Err(_) => named_item(&items, list, device)?,
+        Err(_) => match named_item(&items, list, device)? {
+            Some(index) => Some(index),
+            // The name the device list shows: the device's own name is its entry.
+            None => {
+                let wanted = find::normalize(device);
+                let own: Vec<&str> = given
+                    .iter()
+                    .filter(|(shown, _)| find::normalize(shown) == wanted)
+                    .map(|(_, own)| own.as_str())
+                    .collect();
+                match own.as_slice() {
+                    [one] => named_item(&items, list, one)?,
+                    _ => None,
+                }
+            }
+        },
     };
     index.map(|index| (list.to_owned(), index)).ok_or_else(|| {
         Problem::usage(
@@ -1102,6 +1123,26 @@ mod tests {
         assert_eq!(saved_secret_key(&shelly, &values, "devices.2.password").unwrap(), "devices.bob-s-lamp.password");
     }
     #[test]
+    fn a_device_removed_by_the_name_it_was_given_is_its_own_entry() {
+        let shelly = shelly();
+        let saved: Values = serde_json::from_value(json!({
+            "devices": [
+                { "id": "porch", "name": "Porch light", "host": "192.168.1.20" },
+                { "id": "counter", "name": "Counter", "host": "192.168.1.21" }
+            ]
+        }))
+        .unwrap();
+        // The counter was renamed Second: the device list shows Second.
+        let given = vec![("Second".to_owned(), "Counter".to_owned())];
+        let at = |raw: &str| removal(&shelly, &saved, raw, &given).map(|(_, index)| index);
+        assert_eq!(at("devices.Second").unwrap(), 1);
+        assert_eq!(at("devices.second").unwrap(), 1);
+        // Its integration's own name still finds it.
+        assert_eq!(at("devices.Counter").unwrap(), 1);
+        assert_eq!(at("devices.Garden").unwrap_err().code, "unknown_device");
+    }
+
+    #[test]
     fn a_device_removed_by_name_is_found_by_the_one_name_rule_and_never_guessed() {
         let shelly = shelly();
         let saved: Values = serde_json::from_value(json!({
@@ -1115,7 +1156,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let at = |raw: &str| removal(&shelly, &saved, raw).map(|(_, index)| index);
+        let at = |raw: &str| removal(&shelly, &saved, raw, &[]).map(|(_, index)| index);
         // A name a person gave wins over another device's id.
         assert_eq!(at("devices.Kitchen").unwrap(), 1);
         // Either Unicode form of a name is the same name.
@@ -1127,7 +1168,7 @@ mod tests {
         // A number still counts from 1, as settings shows it.
         assert_eq!(at("devices.1").unwrap(), 0);
         // Several that fit without accents are never guessed at.
-        let nothing = removal(&shelly, &saved, "devices.Garden");
+        let nothing = removal(&shelly, &saved, "devices.Garden", &[]);
         assert_eq!(nothing.unwrap_err().code, "unknown_device");
         let saved_two: Values = serde_json::from_value(json!({
             "devices": [
@@ -1136,7 +1177,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let several = removal(&shelly, &saved_two, "devices.creme").unwrap_err();
+        let several = removal(&shelly, &saved_two, "devices.creme", &[]).unwrap_err();
         assert_eq!(several.code, "ambiguous_device", "{}", several.message);
         assert!(several.message.contains("Cr\u{e8}me") && several.message.contains("Cr\u{e9}me"), "{}", several.message);
     }
