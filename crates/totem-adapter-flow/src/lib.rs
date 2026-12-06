@@ -1062,16 +1062,16 @@ impl FlowEngineAdapter {
         // Ephemerality is decided against the LIVE schema registry, not a startup
         // snapshot: adapters that register ephemeral schemas later must still be
         // excluded, and a failed lookup fails closed.
-        let known_schemas = ctx
+        let session = ctx
             .mint_stream_token(
                 GrantTarget::PathGlob(PathGlob::any()),
                 SchemaPattern::Any,
                 60,
             )
             .ok()
-            .and_then(|token| ctx.open_session(&token).ok())
-            .and_then(|session| session.list_schemas().ok());
-        let Some(known_schemas) = known_schemas else {
+            .and_then(|token| ctx.open_session(&token).ok());
+        let known_schemas = session.as_ref().and_then(|session| session.list_schemas().ok());
+        let (Some(session), Some(known_schemas)) = (session, known_schemas) else {
             return fail(
                 parsed.id,
                 "scene capture refused: the schema registry could not be read".to_string(),
@@ -1098,6 +1098,9 @@ impl FlowEngineAdapter {
         // Fail closed: an entry whose schema is unknown or ephemeral never becomes part
         // of a Scene, so a Scene can never republish live-only data.
         entries.retain(|entry| allowed.contains(entry.schema.as_str()));
+        // A scene is saved from the devices in the hub now: a device removed since it last
+        // reported is not one of them, however recent its last report.
+        entries.retain(|entry| session.resolve_path(&entry.target_path).is_some());
         // Drop anything outside the caller's policy instead of failing on the first
         // uncovered path (which would echo that path back to the caller).
         let before_policy = entries.len();
