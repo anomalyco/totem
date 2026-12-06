@@ -396,7 +396,7 @@ Exit codes:
 | --- | --- |
 | 0 | Done. |
 | 1 | Failed, or the device can't do what was asked. |
-| 2 | Usage: a mistyped command, or a name that fits more than one device. |
+| 2 | Usage: a mistyped command, a name that fits more than one device, or a change that is confirmed first (a lock, garage door, alarm or routine) with nobody at the terminal and no `--yes`. Nothing was sent or saved. |
 | 3 | Can't reach the hub. |
 | 4 | Not signed in, or not allowed. |
 | 5 | Not found: no such device, routine, scene, approval or integration. |

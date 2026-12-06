@@ -369,14 +369,7 @@ pub fn removal(entry: &CatalogEntry, saved: &Values, raw: &str) -> Result<(Strin
     let items = saved.get(list).and_then(Value::as_array).cloned().unwrap_or_default();
     let index = match device.parse::<usize>() {
         Ok(n) => (1..=items.len()).contains(&n).then(|| n - 1),
-        Err(_) => {
-            let wanted = find::normalize(device);
-            items.iter().position(|item| {
-                ["name", ITEM_ID]
-                    .iter()
-                    .any(|key| item.get(*key).and_then(Value::as_str).is_some_and(|value| find::normalize(value) == wanted))
-            })
-        }
+        Err(_) => named_item(&items, list, device)?,
     };
     index.map(|index| (list.to_owned(), index)).ok_or_else(|| {
         Problem::usage(
@@ -387,6 +380,43 @@ pub fn removal(entry: &CatalogEntry, saved: &Values, raw: &str) -> Result<(Strin
             ),
         )
     })
+}
+
+/// The place of the device of `items` called `device`, by the rule every lookup follows: a name
+/// in either Unicode form and any case, then an id, and only then the name without accents
+/// while one device fits. Several that fit are never guessed at.
+fn named_item(items: &[Value], list: &str, device: &str) -> Result<Option<usize>, Problem> {
+    let text = |item: &Value, key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
+    let fits = |key: &str, form: fn(&str) -> String| -> Vec<usize> {
+        let wanted = form(device);
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| text(item, key).is_some_and(|value| form(&value) == wanted))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    for found in [fits("name", find::normalize), fits(ITEM_ID, find::normalize), fits("name", find::loose)] {
+        match found.as_slice() {
+            [] => continue,
+            [one] => return Ok(Some(*one)),
+            several => {
+                let names: Vec<String> = several
+                    .iter()
+                    .map(|index| format!("{} ({})", text(&items[*index], "name").unwrap_or_default(), index + 1))
+                    .collect();
+                return Err(Problem::usage(
+                    "ambiguous_device",
+                    format!(
+                        "\"{device}\" could be {}. Say which one by its number, for example --remove {list}.{}.",
+                        names.join(", "),
+                        several[0] + 1
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Takes the devices `removals` names out of their lists.
@@ -1060,5 +1090,44 @@ mod tests {
         );
         let shelly = shelly();
         assert_eq!(saved_secret_key(&shelly, &values, "devices.2.password").unwrap(), "devices.bob-s-lamp.password");
+    }
+    #[test]
+    fn a_device_removed_by_name_is_found_by_the_one_name_rule_and_never_guessed() {
+        let shelly = shelly();
+        let saved: Values = serde_json::from_value(json!({
+            "devices": [
+                { "id": "kitchen", "name": "Lamp", "host": "192.168.1.20" },
+                { "id": "porch", "name": "Kitchen", "host": "192.168.1.21" },
+                { "id": "cafe-1", "name": "Caf\u{e9}", "host": "192.168.1.22" },
+                { "id": "cafe-2", "name": "Caf\u{e9} Bar", "host": "192.168.1.23" },
+                { "id": "snug", "name": "Cr\u{e8}me", "host": "192.168.1.24" },
+                { "id": "snug-2", "name": "Creme", "host": "192.168.1.25" }
+            ]
+        }))
+        .unwrap();
+        let at = |raw: &str| removal(&shelly, &saved, raw).map(|(_, index)| index);
+        // A name a person gave wins over another device's id.
+        assert_eq!(at("devices.Kitchen").unwrap(), 1);
+        // Either Unicode form of a name is the same name.
+        assert_eq!(at("devices.Cafe\u{301}").unwrap(), 2);
+        // No accent finds the one name it fits.
+        assert_eq!(at("devices.cafe bar").unwrap(), 3);
+        // A name typed exactly is that device, even when another differs only by an accent.
+        assert_eq!(at("devices.Creme").unwrap(), 5);
+        // A number still counts from 1, as settings shows it.
+        assert_eq!(at("devices.1").unwrap(), 0);
+        // Several that fit without accents are never guessed at.
+        let nothing = removal(&shelly, &saved, "devices.Garden");
+        assert_eq!(nothing.unwrap_err().code, "unknown_device");
+        let saved_two: Values = serde_json::from_value(json!({
+            "devices": [
+                { "id": "a", "name": "Cr\u{e8}me", "host": "192.168.1.24" },
+                { "id": "b", "name": "Cr\u{e9}me", "host": "192.168.1.25" }
+            ]
+        }))
+        .unwrap();
+        let several = removal(&shelly, &saved_two, "devices.creme").unwrap_err();
+        assert_eq!(several.code, "ambiguous_device", "{}", several.message);
+        assert!(several.message.contains("Cr\u{e8}me") && several.message.contains("Cr\u{e9}me"), "{}", several.message);
     }
 }
