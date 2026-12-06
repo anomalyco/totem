@@ -342,11 +342,18 @@ impl PrincipalRole {
             "media",
             "scene",
             // Numbers, choices, counters and timers that live in the hub: the assistant is told
-            // it may set them, and a scene it activates puts them back as the assistant.
+            // it may set them.
             "helper.number.request",
             "helper.select.request",
             "helper.counter.request",
             "helper.timer.request",
+            // A scene keeps a number, a choice or a counter as the state it reported, and puts it
+            // back by sending that state, which the device takes as setting the same value (within
+            // its own range) it would set when asked directly. So a scene the assistant activates
+            // sets them as the assistant may directly, never less.
+            "helper.number",
+            "helper.select",
+            "helper.counter",
         ] {
             grants.push(
                 rule(

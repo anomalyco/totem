@@ -1062,16 +1062,16 @@ impl FlowEngineAdapter {
         // Ephemerality is decided against the LIVE schema registry, not a startup
         // snapshot: adapters that register ephemeral schemas later must still be
         // excluded, and a failed lookup fails closed.
-        let known_schemas = ctx
+        let session = ctx
             .mint_stream_token(
                 GrantTarget::PathGlob(PathGlob::any()),
                 SchemaPattern::Any,
                 60,
             )
             .ok()
-            .and_then(|token| ctx.open_session(&token).ok())
-            .and_then(|session| session.list_schemas().ok());
-        let Some(known_schemas) = known_schemas else {
+            .and_then(|token| ctx.open_session(&token).ok());
+        let known_schemas = session.as_ref().and_then(|session| session.list_schemas().ok());
+        let (Some(session), Some(known_schemas)) = (session, known_schemas) else {
             return fail(
                 parsed.id,
                 "scene capture refused: the schema registry could not be read".to_string(),
@@ -1098,6 +1098,9 @@ impl FlowEngineAdapter {
         // Fail closed: an entry whose schema is unknown or ephemeral never becomes part
         // of a Scene, so a Scene can never republish live-only data.
         entries.retain(|entry| allowed.contains(entry.schema.as_str()));
+        // A scene is saved from the devices in the hub now: a device removed since it last
+        // reported is not one of them, however recent its last report.
+        entries.retain(|entry| session.resolve_path(&entry.target_path).is_some());
         // Drop anything outside the caller's policy instead of failing on the first
         // uncovered path (which would echo that path back to the caller).
         let before_policy = entries.len();
@@ -1616,10 +1619,15 @@ impl FlowEngineAdapter {
             return answer(refused("not_allowed", message));
         }
         let Ok(permit) = Arc::clone(&self.toggle_permits).try_acquire_owned() else {
-            return answer(refused(
-                "busy",
-                "The hub is handling too many toggles. Try again in a moment.".to_string(),
-            ));
+            // A toggle in flight holds its place no longer than the longest a device is given.
+            let secs = toggle::MAX_DEVICE_DEADLINE_SECS;
+            return answer(DeviceToggleResponse {
+                retry_after_secs: Some(secs),
+                ..refused(
+                    "busy",
+                    format!("The hub is handling too many toggles. Try again in {secs} seconds."),
+                )
+            });
         };
         let ctx = ctx.clone();
         let locks = Arc::clone(&self.toggle_locks);
@@ -3724,15 +3732,18 @@ impl Adapter for FlowEngineAdapter {
                                     .into_iter()
                                     .filter(|scene| self.scene_visible_to(&req, scene))
                                     .collect();
+                                let gone = scenes_gone(&ctx, &scenes);
                                 SceneListResponse {
                                     ok: true,
                                     scenes,
+                                    gone,
                                     error: None,
                                 }
                             }
                             Err(msg) => SceneListResponse {
                                 ok: false,
                                 scenes: Vec::new(),
+                                gone: BTreeMap::new(),
                                 error: Some(msg),
                             },
                         };
@@ -4387,9 +4398,11 @@ fn refusal_reason(answer: &Result<Event, CoreError>) -> Option<String> {
             }
             EventKind::Rejection { reason, .. } => Some(match reason {
                 RejectionReason::NoRoute => "nothing in the hub answers for this device".to_owned(),
-                RejectionReason::Denied { detail } => words(detail)
-                    .map(|detail| format!("not allowed: {detail}"))
-                    .unwrap_or_else(|| "not allowed for the one who activated the scene".to_owned()),
+                // The hub's own reasoning stays in the hub: the one who activated the scene
+                // may not make this change directly either.
+                RejectionReason::Denied { .. } => {
+                    "not allowed for the one who activated the scene".to_owned()
+                }
                 RejectionReason::Timeout => "the device did not answer in time".to_owned(),
                 RejectionReason::LoopDetected { .. } => {
                     "it would set off the same change again and again".to_owned()
@@ -4405,6 +4418,31 @@ fn refusal_reason(answer: &Result<Event, CoreError>) -> Option<String> {
         },
         Err(err) => Some(format!("the hub could not send it: {err}")),
     }
+}
+
+/// For each of `scenes` that sets a device no longer in the hub, those devices' paths, once
+/// each, in order.
+fn scenes_gone(ctx: &AdapterContext, scenes: &[SceneSpec]) -> BTreeMap<String, Vec<String>> {
+    let Some(session) = ctx
+        .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
+        .ok()
+        .and_then(|token| ctx.open_session(&token).ok())
+    else {
+        return BTreeMap::new();
+    };
+    let mut gone = BTreeMap::new();
+    for scene in scenes {
+        let mut paths: Vec<String> = Vec::new();
+        for entry in &scene.entries {
+            if session.resolve_path(&entry.target_path).is_none() {
+                note_path(&mut paths, entry.target_path.as_str());
+            }
+        }
+        if !paths.is_empty() {
+            gone.insert(scene.id.clone(), paths);
+        }
+    }
+    gone
 }
 
 /// A scene's name as people know it: the name it was saved with, else its id.

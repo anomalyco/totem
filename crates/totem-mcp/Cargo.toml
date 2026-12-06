@@ -25,6 +25,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 totem-adapter-flow = { path = "../totem-adapter-flow" }
 totem-adapter-state = { path = "../totem-adapter-state" }
 totem-server = { path = "../totem-server" }
