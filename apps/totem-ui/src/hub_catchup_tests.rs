@@ -155,3 +155,21 @@ fn activity_says_a_number_choice_counter_timer_or_group_the_way_home_does() {
         "1 of 2 on"
     );
 }
+
+#[test]
+fn a_screen_reader_hears_a_routines_last_run_with_what_it_does() {
+    let mut s = State::default();
+    s.section = Section::Routines;
+    let id = s.flows[0].id.clone();
+    let name = s.flows[0].name.clone();
+    s.flows[0].last_run = Some("Didn't finish: no one allowed the change to Front Lock in time.".to_owned());
+    let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 800.0), rune::Env::new(true, 2.0));
+    rt.frame(0.0);
+    let nodes: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("a11y tree");
+    let edit = nodes
+        .iter()
+        .find(|n| n["k"] == "button" && n["t"] == format!("Edit {name}").as_str())
+        .unwrap_or_else(|| panic!("no Edit button for {id}"));
+    let described = edit["d"].as_str().unwrap_or_default();
+    assert!(described.ends_with(". Didn't finish: no one allowed the change to Front Lock in time."), "{described}");
+}

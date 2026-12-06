@@ -362,6 +362,11 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
     // buttons of their own, and a button inside a button is left out of the accessibility tree.
     let edit_from_text = edit_id.clone();
     let described = if flow.active { summary.clone() } else { format!("Off. {summary}") };
+    // How its last run went is read with it: the line drawn under it is inside the button.
+    let described = match &ran {
+        Some(ran) => format!("{described}. {ran}"),
+        None => described,
+    };
     // A family member or an assistant reads the routine; only those who may change it edit it.
     let manage = s.may_manage_routines();
     let mut text_col = col().key(format!("routine-edit-{}", flow.id));

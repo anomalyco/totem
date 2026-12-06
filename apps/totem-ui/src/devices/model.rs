@@ -781,8 +781,9 @@ fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail) -> Presence 
             last_seen: f.last_seen.map(|ts| at_home(f, ts)),
         };
     }
+    // Its name is what the hub was told, not something the device said.
     let reported = f.own.iter().any(|(schema, _)| {
-        !matches!(*schema, "availability@1" | "battery@1" | "adapter.error@1")
+        !matches!(*schema, "availability@1" | "battery@1" | "adapter.error@1" | "name@1")
     });
     // A camera that only ever told us it exists has still reported; anything else needs state.
     if !reported && kind != DeviceKind::Other {
@@ -1763,6 +1764,16 @@ mod tests {
         let mut never = Fixture::new(&["switch@1"], &["switch@1"]);
         never.not_answering = Some(None);
         assert_eq!(never.view("Porch").subtitle.as_deref(), Some("Not answering"));
+    }
+
+    #[test]
+    fn a_device_that_has_only_said_its_name_has_no_data_yet() {
+        // A TP-Link plug entered in the form is listed at once, with its name, before it answers.
+        let listed = Fixture::new(&["switch@1"], &["switch@1"])
+            .with("name@1", json!({ "name": "Café Strip" }))
+            .view("Café Strip");
+        assert_eq!(listed.presence, Presence::NoData);
+        assert_eq!(listed.subtitle.as_deref(), Some("No data"));
     }
 
     #[test]
