@@ -22,8 +22,11 @@
 //! - no file larger than 256 KiB is ever written, so a single mutation cannot make the tree
 //!   unreadable
 //! - every mutation is published as a numbered revision BEFORE the live tree is touched, and
-//!   [`store::ConfigStore::rollback`] restores an earlier revision exactly; `open` rolls a
-//!   half-applied tree forward to the published head
+//!   [`store::ConfigStore::rollback`] restores an earlier revision exactly
+//! - the files on disk are the truth at start: `open` takes in every file it can use as it
+//!   is (an edit made while the hub was stopped) and leaves a file it cannot use untouched
+//! - before a write over a file changed by hand since the hub last read or wrote it, the
+//!   person's version is kept beside it ([`kept`])
 //! - one store per root: a second store or process on the same root fails fast on the lock
 //!
 //! The secret validator is a **paste guard**, not a proof. It rejects raw tokens (including
@@ -60,8 +63,8 @@
 //!   `a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers` pins it.
 //! - the symlink/TOCTOU defence is path-based and does not close a race against a same-UID local
 //!   process that can already write inside the `0700` tree
-//! - `home.toml`, `rooms.toml` and `flows/*.toml` are machine-owned, so a rewrite drops
-//!   hand-written comments and unknown keys are a validation error
+//! - a rewrite of `home.toml`, `rooms.toml` or `flows/*.toml` drops hand-written comments (the
+//!   hand-written version is kept beside it first) and unknown keys are a validation error
 //! - `totem-core`'s `SandboxCapability` has no filesystem variant, so the manifest cannot declare
 //!   its configuration-root access as a sandbox capability
 //! - history retention is count-based (`MAX_REVISIONS`), so enough authorised writes evict the
@@ -71,6 +74,7 @@
 #![deny(missing_docs)]
 
 pub mod adapter;
+pub mod kept;
 pub mod model;
 pub mod schemas;
 pub mod store;
@@ -81,4 +85,7 @@ pub use model::{
     RoomsConfig, TemperatureUnit, ZoneConfig, MAX_ROOMS_PER_ZONE, MAX_ZONES,
 };
 pub use schemas::{config_management_schemas, ConfigChanged};
-pub use store::{Actor, AppliedChange, ConfigChange, ConfigSnapshot, ConfigStore, RevisionMeta};
+pub use store::{
+    Actor, AppliedChange, ConfigChange, ConfigSnapshot, ConfigStore, FileProblem, RevisionMeta,
+    TreeCheck,
+};

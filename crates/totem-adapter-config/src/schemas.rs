@@ -475,7 +475,8 @@ pub fn config_management_schemas() -> Vec<Schema> {
                 json!({
                     "dry_run": { "type": "boolean" },
                     "revision": { "type": "integer", "minimum": 0, "description": "Revision after the change, unchanged when the change was a no-op; absent for a dry run or a failure" },
-                    "changed_paths": { "type": "array", "items": { "type": "string" } }
+                    "changed_paths": { "type": "array", "items": { "type": "string" } },
+                    "kept": { "type": "array", "items": { "type": "string" }, "description": "Copies kept of files changed by hand before the hub wrote over them" }
                 }),
             ),
             SafetyClass::Standard,
@@ -495,6 +496,7 @@ pub fn config_management_schemas() -> Vec<Schema> {
                     "dry_run": { "type": "boolean" },
                     "revision": { "type": "integer", "minimum": 0, "description": "Revision after the change, unchanged when the change was a no-op" },
                     "changed_paths": { "type": "array", "items": { "type": "string" } },
+                    "kept": { "type": "array", "items": { "type": "string" }, "description": "Copies kept of files changed by hand before the hub wrote over them" },
                     "room_id": { "type": "string" }
                 }),
             ),
@@ -533,6 +535,7 @@ pub fn config_management_schemas() -> Vec<Schema> {
                     "dry_run": { "type": "boolean" },
                     "revision": { "type": "integer", "minimum": 0, "description": "Revision after the change, unchanged when the change was a no-op" },
                     "changed_paths": { "type": "array", "items": { "type": "string" } },
+                    "kept": { "type": "array", "items": { "type": "string" }, "description": "Copies kept of files changed by hand before the hub wrote over them" },
                     "flow_id": { "type": "string" }
                 }),
             ),
@@ -556,6 +559,7 @@ pub fn config_management_schemas() -> Vec<Schema> {
                     "dry_run": { "type": "boolean" },
                     "revision": { "type": "integer", "minimum": 0, "description": "Revision after the change, unchanged when the change was a no-op" },
                     "changed_paths": { "type": "array", "items": { "type": "string" } },
+                    "kept": { "type": "array", "items": { "type": "string" }, "description": "Copies kept of files changed by hand before the hub wrote over them" },
                     "id": { "type": "string" },
                     "removed": { "type": "boolean", "description": "True only when a Flow file was actually deleted" }
                 }),
@@ -598,7 +602,8 @@ pub fn config_management_schemas() -> Vec<Schema> {
                     "dry_run": { "type": "boolean" },
                     "revision": { "type": "integer", "minimum": 0, "description": "Revision after the change, unchanged when the change was a no-op" },
                     "rolled_back_to": { "type": "integer", "minimum": 0 },
-                    "changed_paths": { "type": "array", "items": { "type": "string" } }
+                    "changed_paths": { "type": "array", "items": { "type": "string" } },
+                    "kept": { "type": "array", "items": { "type": "string" }, "description": "Copies kept of files changed by hand before the hub wrote over them" }
                 }),
             ),
             SafetyClass::Standard,
@@ -781,6 +786,10 @@ pub struct HomeSetResponse {
     pub revision: Option<u64>,
     /// Root-relative paths the change touched; empty for a dry run.
     pub changed_paths: Vec<String>,
+    /// Copies the hub kept of files a person had changed by hand before it wrote over them,
+    /// root-relative (`home.toml.kept-<date>`); empty when nothing was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
     /// Redaction-safe failure reason; `None` when `ok` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -812,6 +821,10 @@ pub struct RoomUpsertResponse {
     pub revision: Option<u64>,
     /// Root-relative paths the change touched; empty for a dry run.
     pub changed_paths: Vec<String>,
+    /// Copies the hub kept of files a person had changed by hand before it wrote over them,
+    /// root-relative (`home.toml.kept-<date>`); empty when nothing was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
     /// Id of the room the request named; empty when the payload could not be parsed.
     pub room_id: String,
     /// Redaction-safe failure reason; `None` when `ok` is `true`.
@@ -864,6 +877,10 @@ pub struct FlowUpsertResponse {
     pub revision: Option<u64>,
     /// Root-relative paths the change touched; empty for a dry run.
     pub changed_paths: Vec<String>,
+    /// Copies the hub kept of files a person had changed by hand before it wrote over them,
+    /// root-relative (`home.toml.kept-<date>`); empty when nothing was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
     /// Id of the Flow the request named; empty when the payload could not be parsed.
     pub flow_id: String,
     /// Redaction-safe failure reason; `None` when `ok` is `true`.
@@ -897,6 +914,10 @@ pub struct FlowRemoveResponse {
     pub revision: Option<u64>,
     /// Root-relative paths the change touched; empty for a dry run.
     pub changed_paths: Vec<String>,
+    /// Copies the hub kept of files a person had changed by hand before it wrote over them,
+    /// root-relative (`home.toml.kept-<date>`); empty when nothing was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
     /// Id of the Flow the request named; empty when the payload could not be parsed.
     pub id: String,
     /// `true` only when a Flow file was actually deleted.
@@ -955,6 +976,10 @@ pub struct RollbackResponse {
     pub rolled_back_to: Option<u64>,
     /// Root-relative paths the rollback touched; empty for a dry run.
     pub changed_paths: Vec<String>,
+    /// Copies the hub kept of files a person had changed by hand before it wrote over them,
+    /// root-relative (`home.toml.kept-<date>`); empty when nothing was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
     /// Redaction-safe failure reason; `None` when `ok` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -1373,6 +1398,7 @@ mod tests {
         assert_eq!(set, back);
 
         let set_response = HomeSetResponse {
+            kept: Vec::new(),
             ok: true,
             dry_run: false,
             revision: Some(7),
@@ -1403,6 +1429,7 @@ mod tests {
         assert_eq!(room, back);
 
         let room_response = RoomUpsertResponse {
+            kept: Vec::new(),
             ok: false,
             dry_run: true,
             revision: None,
@@ -1434,6 +1461,7 @@ mod tests {
         assert_eq!(flow, back);
 
         let flow_response = FlowUpsertResponse {
+            kept: Vec::new(),
             ok: true,
             dry_run: false,
             revision: Some(9),
@@ -1455,6 +1483,7 @@ mod tests {
         assert_eq!(remove, back);
 
         let remove_response = FlowRemoveResponse {
+            kept: Vec::new(),
             ok: true,
             dry_run: false,
             revision: Some(10),
@@ -1487,6 +1516,7 @@ mod tests {
         assert_eq!(rollback, back);
 
         let rollback_response = RollbackResponse {
+            kept: Vec::new(),
             ok: true,
             dry_run: false,
             revision: Some(11),
@@ -1502,6 +1532,7 @@ mod tests {
     #[test]
     fn absent_optional_fields_are_omitted_when_serialising() {
         let value = serde_json::to_value(HomeSetResponse {
+            kept: Vec::new(),
             ok: false,
             dry_run: false,
             revision: None,

@@ -821,6 +821,7 @@ impl ConfigAdapter {
                         dry_run: true,
                         revision: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         error: None,
                     },
                 ),
@@ -843,6 +844,7 @@ impl ConfigAdapter {
                         dry_run: false,
                         revision: Some(applied.revision),
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         error: None,
                     },
                 );
@@ -915,6 +917,7 @@ impl ConfigAdapter {
                         dry_run: true,
                         revision: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         room_id,
                         error: None,
                     },
@@ -943,6 +946,7 @@ impl ConfigAdapter {
                         dry_run: false,
                         revision: Some(applied.revision),
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         room_id: room_id.clone(),
                         error: None,
                     },
@@ -1021,6 +1025,7 @@ impl ConfigAdapter {
                         dry_run: true,
                         revision: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         flow_id,
                         error: None,
                     },
@@ -1049,6 +1054,7 @@ impl ConfigAdapter {
                         dry_run: false,
                         revision: Some(applied.revision),
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         flow_id: flow_id.clone(),
                         error: None,
                     },
@@ -1127,6 +1133,7 @@ impl ConfigAdapter {
                         dry_run: true,
                         revision: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         id,
                         removed: false,
                         error: None,
@@ -1153,6 +1160,7 @@ impl ConfigAdapter {
                         dry_run: false,
                         revision: Some(applied.revision),
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         id: id.clone(),
                         // A no-op publishes nothing, so nothing was deleted.
                         removed: !applied.changed_paths.is_empty(),
@@ -1227,6 +1235,7 @@ impl ConfigAdapter {
                         revision: None,
                         rolled_back_to: None,
                         changed_paths: Vec::new(),
+                        kept: Vec::new(),
                         error: None,
                     },
                 ),
@@ -1250,6 +1259,7 @@ impl ConfigAdapter {
                         revision: Some(applied.revision),
                         rolled_back_to: applied.rolled_back_to,
                         changed_paths: applied.changed_paths.clone(),
+                        kept: applied.kept.clone(),
                         error: None,
                     },
                 );
@@ -1545,6 +1555,7 @@ fn home_set_failed(dry_run: bool, error: String) -> HomeSetResponse {
         dry_run,
         revision: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         error: Some(error),
     }
 }
@@ -1555,6 +1566,7 @@ fn room_upsert_failed(room_id: &str, dry_run: bool, error: String) -> RoomUpsert
         dry_run,
         revision: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         room_id: room_id.to_string(),
         error: Some(error),
     }
@@ -1566,6 +1578,7 @@ fn flow_upsert_failed(flow_id: &str, dry_run: bool, error: String) -> FlowUpsert
         dry_run,
         revision: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         flow_id: flow_id.to_string(),
         error: Some(error),
     }
@@ -1577,6 +1590,7 @@ fn flow_remove_failed(id: &str, dry_run: bool, error: String) -> FlowRemoveRespo
         dry_run,
         revision: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         id: id.to_string(),
         removed: false,
         error: Some(error),
@@ -1590,6 +1604,7 @@ fn rollback_failed(dry_run: bool, error: String) -> RollbackResponse {
         revision: None,
         rolled_back_to: None,
         changed_paths: Vec::new(),
+        kept: Vec::new(),
         error: Some(error),
     }
 }
