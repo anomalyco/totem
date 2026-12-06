@@ -392,7 +392,7 @@ pub fn removal(entry: &CatalogEntry, saved: &Values, raw: &str) -> Result<(Strin
 /// Takes the devices `removals` names out of their lists.
 pub fn remove_items(values: &mut Values, removals: &[(String, usize)]) {
     let mut sorted = removals.to_vec();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+    sorted.sort_by_key(|(list, index)| (std::cmp::Reverse(*index), list.clone()));
     sorted.dedup();
     for (list, index) in sorted {
         if let Some(Value::Array(items)) = values.get_mut(&list) {
