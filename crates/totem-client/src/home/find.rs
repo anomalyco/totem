@@ -484,14 +484,13 @@ pub(crate) mod tests {
         assert_eq!(name(find_device(&devices, "Lamp")), "Reading light", "its own name");
 
         // Renamed again: the name it was given before finds nothing.
-        let mut again = lamp.clone();
+        let mut again = lamp;
         again.name = "Desk".to_owned();
         let devices = vec![again.clone(), device("", "Counter", DeviceKind::Switch)];
         assert!(matches!(find_device(&devices, "Reading light"), Found::None(_)));
         assert_eq!(name(find_device(&devices, "Lamp")), "Desk");
 
         // Another device shown as Lamp takes the name; the own name no longer finds the first.
-        let mut again = again;
         again.room_id = Some("study".to_owned());
         again.room = Some("Study".to_owned());
         let mut counter = device("Kitchen", "Counter", DeviceKind::Switch);
