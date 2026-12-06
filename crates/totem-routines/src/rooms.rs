@@ -524,7 +524,9 @@ pub fn check_name(name: &str) -> Result<String, NameProblem> {
     if trimmed.chars().all(|c| c.is_whitespace() || is_invisible(c)) {
         return Err(NameProblem::Empty);
     }
-    if trimmed.chars().count() > MAX_NAME_CHARS {
+    // Counted the way a person sees it: an accent typed after its letter, or an emoji made
+    // of several code points, is one character.
+    if crate::same_name::visible_len(trimmed) > MAX_NAME_CHARS {
         return Err(NameProblem::TooLong);
     }
     Ok(trimmed.to_owned())
@@ -1100,6 +1102,12 @@ mod tests {
             Ok(40)
         );
         assert_eq!(check_name("Hall\nway"), Err(NameProblem::ControlCharacters));
+        // Forty characters a person sees, however many code points they take.
+        let accented = "e\u{301}".repeat(40);
+        assert_eq!(check_name(&accented), Ok(accented.clone()));
+        assert_eq!(check_name(&format!("{accented}e\u{301}")), Err(NameProblem::TooLong));
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}".repeat(40);
+        assert_eq!(check_name(&family), Ok(family.clone()));
         for problem in [
             NameProblem::Empty,
             NameProblem::TooLong,

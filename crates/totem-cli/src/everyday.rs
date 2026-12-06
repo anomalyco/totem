@@ -1231,7 +1231,7 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
             .iter()
             .map(|s| {
                 vec![
-                    s["name"].as_str().unwrap_or_default().to_owned(),
+                    shown_exactly(s["name"].as_str().unwrap_or_default()),
                     s["devices"].as_u64().unwrap_or(0).to_string(),
                 ]
             })
@@ -1741,7 +1741,10 @@ async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, to: &s
     if hub.json {
         return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": new, "previous_name": old } }));
     }
-    print(out, &format!("Renamed {old} to {new}. Its settings are unchanged.\n"))
+    print(
+        out,
+        &format!("Renamed {old} to {new}. Its settings are unchanged.{}\n", crate::rooms::spaces_note(to, new)),
+    )
 }
 
 /// The first `scene-<n>` id no scene has, the way the app picks one.
@@ -1753,12 +1756,34 @@ fn free_scene_id(scenes: &[Value]) -> String {
         .expect("an unused number exists")
 }
 
+/// A name as it is stored, on one line: a tab, a line break or another control character
+/// kept in an older name is shown escaped (`\t`, `\n`), never folded into a space.
+fn shown_exactly(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Checks a scene name: not empty, not too long, not taken by another scene.
 fn check_scene_name(scenes: &[Value], name: &str, except_id: Option<&str>) -> Result<(), Problem> {
-    if name.is_empty() {
+    if name.chars().any(char::is_control) {
+        return Err(Problem::usage(
+            "invalid_name",
+            "Use a scene name on one line, without tabs or line breaks.",
+        ));
+    }
+    if name.chars().all(totem_routines::rooms::is_invisible) {
         return Err(Problem::usage("empty_name", "Give the scene a name, for example: \"Film night\"."));
     }
-    if name.chars().count() > 96 {
+    if totem_routines::same_name::visible_len(name) > 96 {
         return Err(Problem::usage("name_too_long", "That name is too long. Use 96 characters or fewer."));
     }
     let taken = scenes.iter().any(|s| {
@@ -1903,8 +1928,8 @@ fn left_out_lines(plan: &ScenePlan, kept: &[&str], capture: &Value, devices: &[D
 /// The most kinds of setting one scene capture may name.
 const MAX_SCENE_KINDS: usize = 8;
 
-async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut W) -> Done {
-    let name = name.trim();
+async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], typed: &str, out: &mut W) -> Done {
+    let name = typed.trim();
     check_scene_name(scenes, name, None)?;
     let devices = hub.devices().await?;
     let paths = hub.client.list_paths().await.map_err(|e| hub.problem(&e))?.paths;
@@ -1968,6 +1993,11 @@ async fn save_scene<W: Write>(hub: &Hub, scenes: &[Value], name: &str, out: &mut
         );
     }
     let mut text = saved_line(name, device_count);
+    let note = crate::rooms::spaces_note(typed, name);
+    if !note.is_empty() {
+        text.push_str(note.trim_start());
+        text.push('\n');
+    }
     if !left_out.is_empty() {
         text.push_str("Left out:\n");
         for line in &left_out {
@@ -2282,6 +2312,19 @@ mod tests {
         assert_eq!(two.exit, Exit::Usage);
         let none = pick_named(&flows, "garage", "routine").unwrap_err();
         assert_eq!(none.exit, Exit::NotFound);
+    }
+
+    #[test]
+    fn a_scene_name_is_one_line_and_shown_as_stored() {
+        let scenes = vec![json!({"id": "scene-1", "name": "Evening"})];
+        for typed in ["STab\there", "SLine\nBreak"] {
+            let refused = check_scene_name(&scenes, typed, None).expect_err("one line");
+            assert!(refused.message.contains("without tabs or line breaks"), "{}", refused.message);
+        }
+        assert!(check_scene_name(&scenes, &"\u{1f525}".repeat(40), None).is_ok());
+        assert!(check_scene_name(&scenes, "\u{200b}", None).is_err());
+        assert_eq!(shown_exactly("STab\there"), "STab\\there");
+        assert_eq!(shown_exactly("SLine\nBreak"), "SLine\\nBreak");
     }
 
     #[test]
