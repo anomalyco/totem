@@ -482,7 +482,9 @@ pub fn observe_request_failed(state: &mut State, rollback: Option<&OptimisticRol
 /// Handles the hub refusing a device command (`403`): the row says the hub's sentence.
 /// Returns `true` when a command was waiting on that row.
 pub fn observe_refusal(state: &mut State, path: &str, message: &str) -> bool {
-    if state.devices.pending.remove(path).is_none() {
+    // The live stream may have told the refusal first, in fewer words: the hub's sentence
+    // replaces it on the row.
+    if state.devices.pending.remove(path).is_none() && !state.devices.failures.contains_key(path) {
         return false;
     }
     state.devices.failures.insert(path.to_owned(), message.to_owned());

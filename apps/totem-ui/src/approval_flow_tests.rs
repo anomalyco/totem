@@ -230,3 +230,32 @@ fn a_device_failing_someone_elses_change_never_raises_this_apps_banner() {
     let _ = update(&mut s, failed);
     assert_eq!(s.last_error, None);
 }
+
+#[test]
+fn a_refused_change_says_the_hubs_sentence_once_on_its_row() {
+    // An assistant arms the alarm: the hub tells the refusal on the live stream first, then
+    // answers the request with 403 and its sentence.
+    let mut s = family();
+    s.grants.push(grant("request", "/**", GrantEffect::Deny));
+    let _ = update(&mut s, Msg::Device(DeviceMsg::Run { path: PANEL.to_owned(), action: DeviceAction::AlarmArm(ArmMode::Away) }));
+    let _ = update(
+        &mut s,
+        Msg::EventReceived(Box::new(Event {
+            id: "ev-denied".to_owned(),
+            thing_id: ThingId { id: "0196a100-0000-7000-8000-0000000000a1".to_owned(), generation: 1 },
+            path: PANEL.to_owned(),
+            schema: "alarm.control@1".to_owned(),
+            timestamp: "2026-12-06T02:19:10Z".to_owned(),
+            payload: json!({}),
+            kind: EventKind::Rejection { correlation_id: "corr-mine".to_owned(), reason: json!({ "kind": "denied" }) },
+            causality: Causality { trace_id: "t".to_owned(), caused_by: None, hop_count: 1, visited_buses: Vec::new() },
+            provenance: Provenance::default(),
+            emitter: "/system/bus".to_owned(),
+            idempotency_key: None,
+        })),
+    );
+    let hub_said = "Your access does not allow that change, or no one approved it. Ask someone in the household with full access.";
+    let _ = update(&mut s, Msg::RequestRefused { path: PANEL.to_owned(), message: hub_said.to_owned() });
+    assert_eq!(s.devices.failures.get(PANEL).map(String::as_str), Some(hub_said), "the hub's words on the row");
+    assert_eq!(s.last_error, None, "said once, on the row");
+}
