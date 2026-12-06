@@ -54,7 +54,11 @@ pub const MAX_DRY_RUN_EVENTS: usize = 32;
 /// management Thing, which must never surface as thing state or in the Timeline.
 pub fn is_management_traffic(path: &str, schema: &str) -> bool {
     let on_management_thing = path == FLOW_MANAGEMENT_PATH || path.starts_with("/adapters/flow/");
-    on_management_thing && (schema.starts_with("flow.") || schema.starts_with("scene."))
+    // `scene.run@1` is no answer to this app: it is the hub's record of what a scene did, and
+    // belongs in Activity.
+    on_management_thing
+        && schema != "scene.run@1"
+        && (schema.starts_with("flow.") || schema.starts_with("scene."))
 }
 
 /// Plain-English label for a versioned schema name (`thermostat@1` -> `"Thermostat"`,

@@ -771,3 +771,33 @@ fn activity_reads_days_in_the_homes_time_zone_and_tells_a_routine_that_did_not_r
         "Didn't run at 7:00 AM: the hub was not running then. It runs at its next time."
     );
 }
+
+#[test]
+fn activity_tells_why_a_scene_setting_was_refused_under_the_scenes_name() {
+    let mut s = State::default();
+    let lamp = s.device_name("/home/living/lamp");
+    let mut refused = s.events.back().expect("demo activity").clone();
+    refused.id = "0196a1ee-0000-7000-8000-0000000000c1".to_owned();
+    refused.path = "/adapters/flow".to_owned();
+    refused.schema = "scene.run@1".to_owned();
+    refused.kind = EventKind::Fact;
+    refused.payload = json!({
+        "scene_id": "scene-evening",
+        "scene_name": "Evening",
+        "refused": [
+            { "path": "/home/living/lamp", "reason": "not allowed for the one who activated the scene" }
+        ]
+    });
+    let _ = update(&mut s, Msg::EventReceived(Box::new(refused)));
+    let shown = s.filtered_events().into_iter().find(|ev| ev.schema == "scene.run@1").expect("in Activity");
+    assert_eq!(crate::state::scene_run_subject(shown).as_deref(), Some("Evening"));
+    assert_eq!(
+        crate::state::scene_run_words(&s, shown).as_deref(),
+        Some(format!("{lamp} didn't change: not allowed for the one who activated the scene").as_str())
+    );
+    // Without the home's names, the hub's reasons alone.
+    assert_eq!(
+        crate::state::human_event_headline(shown),
+        "Not every setting changed: not allowed for the one who activated the scene"
+    );
+}

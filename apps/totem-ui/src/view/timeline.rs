@@ -310,11 +310,12 @@ fn timeline_node_row(
         None => human_time_12h(&ev.timestamp),
     };
     // A routine that did not run as planned is told under its own name.
+    // A scene a device refused part of is told under the scene's name, each device by its own.
     let subject = match ev.payload.get("routine_name").and_then(serde_json::Value::as_str) {
         Some(name) if ev.schema == ROUTINE_RUN_SCHEMA => name.to_owned(),
-        _ => s.device_name(&ev.path),
+        _ => crate::state::scene_run_subject(ev).unwrap_or_else(|| s.device_name(&ev.path)),
     };
-    let action = human_event_headline(ev);
+    let action = crate::state::scene_run_words(s, ev).unwrap_or_else(|| human_event_headline(ev));
     let context = human_event_context(s, ev);
 
     // Continuous hairline spine with subtle horizontal tick (no generic colored dots).

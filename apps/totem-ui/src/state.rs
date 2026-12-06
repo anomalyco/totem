@@ -4689,6 +4689,50 @@ fn bool_field(value: &Value, key: &str) -> Option<bool> {
     value.get(key).and_then(Value::as_bool)
 }
 
+/// Each refused setting of a scene in the hub's own words, from the `refused` list of its
+/// answer or of its `scene.run@1` record: "Blinds did not take its tilt: ...", or "Ceiling Fan
+/// didn't change: not allowed ..." when the reason does not name the device.
+fn refusal_sentences(state: &State, payload: &Value) -> Vec<String> {
+    let mut said = Vec::<String>::new();
+    for refused in array_field(payload, "refused") {
+        let (Some(path), Some(reason)) = (
+            refused.get("path").and_then(Value::as_str),
+            refused.get("reason").and_then(Value::as_str).map(str::trim).filter(|r| !r.is_empty()),
+        ) else {
+            continue;
+        };
+        let name = state.device_name(path);
+        let sentence = if reason.starts_with(&name) {
+            reason.to_owned()
+        } else {
+            format!("{name} didn't change: {reason}")
+        };
+        if !said.contains(&sentence) {
+            said.push(sentence);
+        }
+    }
+    said
+}
+
+/// The hub's record of a scene a device refused part of (`scene.run@1`).
+pub const SCENE_RUN_SCHEMA: &str = "scene.run@1";
+
+/// The scene a `scene.run@1` record is about, by the name it was saved with.
+pub fn scene_run_subject(ev: &Event) -> Option<String> {
+    (ev.schema == SCENE_RUN_SCHEMA)
+        .then(|| ev.payload.get("scene_name").and_then(Value::as_str).map(str::to_owned))
+        .flatten()
+}
+
+/// What a `scene.run@1` record says, with each device by the name the home shows.
+pub fn scene_run_words(state: &State, ev: &Event) -> Option<String> {
+    if ev.schema != SCENE_RUN_SCHEMA {
+        return None;
+    }
+    let said = refusal_sentences(state, &ev.payload);
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
 /// What the hub's answer to setting a scene means, in one or two sentences: every device
 /// changed, or which devices didn't change, didn't answer in time (they may still have changed)
 /// or weren't reached before the scene's time ran out, by name when the hub said which; then
@@ -4727,8 +4771,15 @@ fn scene_set_message(state: &State, payload: &Value) -> String {
             if confirmed == 1 { "device" } else { "devices" }
         ));
     }
+    let said = refusal_sentences(state, payload);
+    let refused_count = count_field(payload, "rejected");
+    let explained = !said.is_empty() && array_field(payload, "refused").len() == refused_count;
     let mut parts = Vec::new();
     let mut first = true;
+    if explained {
+        first = false;
+        parts.push(said.join("; "));
+    }
     let mut clause = |n: usize, named: Vec<String>, one: &str, many: &str| {
         if n == 0 {
             return;
@@ -4745,7 +4796,11 @@ fn scene_set_message(state: &State, payload: &Value) -> String {
         first = false;
         parts.push(format!("{subject} {}", if n == 1 { one } else { many }));
     };
-    clause(missed, names(&["refused_paths", "unresolved_paths"]), "didn't change", "didn't change");
+    if explained {
+        clause(missed - refused_count, names(&["unresolved_paths"]), "didn't change", "didn't change");
+    } else {
+        clause(missed, names(&["refused_paths", "unresolved_paths"]), "didn't change", "didn't change");
+    }
     let only_no_answer = missed == 0 && not_sent == 0;
     clause(
         no_answer,
@@ -6195,6 +6250,18 @@ pub fn human_event_headline(ev: &Event) -> String {
             .get("summary")
             .and_then(Value::as_str)
             .map_or_else(|| "Routine".to_owned(), str::to_owned),
+        // A scene a device refused part of: the hub's reasons (the timeline adds the names).
+        SCENE_RUN_SCHEMA => {
+            let reasons: Vec<&str> = array_field(&ev.payload, "refused")
+                .iter()
+                .filter_map(|refused| refused.get("reason").and_then(Value::as_str))
+                .collect();
+            if reasons.is_empty() {
+                "Not every setting changed".to_owned()
+            } else {
+                format!("Not every setting changed: {}", reasons.join("; "))
+            }
+        }
         "grant.ask@1" => "Paused for your approval".to_owned(),
         "grant.approved@1" => "Allowed by you".to_owned(),
         "grant.denied@1" => "Denied by you".to_owned(),
@@ -8215,6 +8282,55 @@ mod tests {
             })),
             "Scene set, but 1 device didn't change, 2 didn't answer in time and 1 wasn't reached in \
              time. Check them on Home."
+        );
+    }
+
+    #[test]
+    fn a_scene_says_why_each_setting_was_refused_in_the_hubs_words() {
+        let mut s = connected_state();
+        let answer = |s: &mut State, n: &str, payload: Value| {
+            let _ = update(
+                s,
+                Msg::EventReceived(Box::new(management_event(n, SCENE_ACTIVATE_RESPONSE_SCHEMA, payload))),
+            );
+            s.routines_status.clone().unwrap_or_default()
+        };
+        let lamp = s.device_name("/home/living/lamp");
+        let lock = s.device_name("/home/entry/front-door");
+        // A reason that names the device is said as the hub says it.
+        assert_eq!(
+            answer(&mut s, "ev-scene-refused-named", json!({
+                "ok": true, "id": "scene-movie-night", "requested": 3, "confirmed": 2,
+                "rejected": 1, "unresolved": 0, "refused_paths": ["/home/living/lamp"],
+                "refused": [{ "path": "/home/living/lamp",
+                              "reason": format!("{lamp} did not take its colour: the device does not take that value") }]
+            })),
+            format!("Scene set, but {lamp} did not take its colour: the device does not take that value. Check it on Home.")
+        );
+        // A reason without the device's name follows it.
+        assert_eq!(
+            answer(&mut s, "ev-scene-refused-two", json!({
+                "ok": true, "id": "scene-movie-night", "requested": 4, "confirmed": 1,
+                "rejected": 2, "unresolved": 0, "no_answer": 1,
+                "refused_paths": ["/home/living/lamp", "/home/entry/front-door"],
+                "no_answer_paths": [],
+                "refused": [
+                    { "path": "/home/living/lamp", "reason": "the device did not answer in time" },
+                    { "path": "/home/entry/front-door", "reason": "not allowed for the one who activated the scene" }
+                ]
+            })),
+            format!(
+                "Scene set, but {lamp} didn't change: the device did not answer in time; {lock} didn't change: \
+                 not allowed for the one who activated the scene and 1 didn't answer in time. Check them on Home."
+            )
+        );
+        // An answer without reasons, from an older hub, still names the devices.
+        assert_eq!(
+            answer(&mut s, "ev-scene-refused-old", json!({
+                "ok": true, "id": "scene-movie-night", "requested": 2, "confirmed": 1,
+                "rejected": 1, "unresolved": 0, "refused_paths": ["/home/living/lamp"]
+            })),
+            format!("Scene set, but {lamp} didn't change. Check it on Home.")
         );
     }
 
