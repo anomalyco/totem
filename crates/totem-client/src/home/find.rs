@@ -9,6 +9,8 @@
 //! so it can ask which one. Pure: no I/O.
 
 use totem_protocol::{Device, Room};
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 /// Whether `c` takes no space on screen (a zero-width space or joiner, a direction mark, a
 /// soft hyphen): such characters never tell two names apart.
@@ -35,8 +37,10 @@ pub fn is_invisible(c: char) -> bool {
 
 /// Lowercases and collapses separators so `Living-Room/ceiling_lamp` reads as words.
 /// Characters that take no space on screen are dropped, so a name made only of them is empty.
+/// Letters are read in one Unicode form, so "Café" typed with an accented letter or with an
+/// accent after the `e` is the same name.
 pub fn normalize(raw: &str) -> String {
-    raw.chars()
+    raw.nfc()
         .filter(|c| !is_invisible(*c))
         .map(|c| match c {
             '/' | '-' | '_' | '.' | ',' => ' ',
@@ -47,6 +51,12 @@ pub fn normalize(raw: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// [`normalize`] without accents or other marks on letters: "Cafe" for "Café". A lookup uses
+/// it only when nothing is called exactly what was asked, and only takes it when one name fits.
+pub fn loose(raw: &str) -> String {
+    normalize(raw).nfd().filter(|c| !is_combining_mark(*c)).nfc().collect()
 }
 
 /// How a device is written so it is unique: `Room/Name`, or the name when it is in no room.
@@ -178,6 +188,15 @@ pub fn find_device<'a>(devices: &'a [Device], query: &str) -> Found<'a, Device> 
     if !exact_own.is_empty() {
         return one_or_many(exact_own);
     }
+    // Spelled without its accents: found only while one device fits, else every one is offered.
+    let lq = loose(trimmed);
+    let loosely: Vec<&Device> = devices
+        .iter()
+        .filter(|d| loose(&room_and_name(d)) == lq || loose(&d.name) == lq)
+        .collect();
+    if !loosely.is_empty() {
+        return one_or_many(loosely);
+    }
     let q_words = words(trimmed);
     let partial: Vec<&Device> = devices
         .iter()
@@ -207,6 +226,11 @@ pub fn find_room<'a>(rooms: &'a [Room], query: &str) -> Found<'a, Room> {
         .collect();
     if !exact.is_empty() {
         return one_or_many(exact);
+    }
+    let lq = loose(query);
+    let loosely: Vec<&Room> = rooms.iter().filter(|r| loose(&r.name) == lq).collect();
+    if !loosely.is_empty() {
+        return one_or_many(loosely);
     }
     let q_words = words(query);
     let partial: Vec<&Room> = rooms
@@ -372,6 +396,48 @@ pub(crate) mod tests {
         assert!(matches!(find_device(&devices, "/helpers/lamp-b"), Found::One(d) if d.path.as_str() == "/helpers/lamp-b"));
         let all: Vec<&Device> = devices.iter().collect();
         assert_eq!(telling_labels(&all)[2], "Fan");
+    }
+
+    const COMPOSED: &str = "Caf\u{e9}";
+    const DECOMPOSED: &str = "Cafe\u{301}";
+
+    /// "Café" typed with one accented letter or with an accent after the `e` is one name, and
+    /// a looser spelling finds a device only while one could be meant.
+    #[test]
+    fn a_name_in_two_unicode_forms_is_one_name_and_no_accent_finds_only_one() {
+        let switch = |name: &str| {
+            let mut found = device("", "Lamp", DeviceKind::Switch);
+            found.name = name.to_owned();
+            found.own_name = name.to_owned();
+            found.path = totem_protocol::Path::new(format!("/helpers/s{}", name.len())).unwrap();
+            found
+        };
+        let one = vec![switch(COMPOSED), device("", "Lamp", DeviceKind::Light)];
+        assert_eq!(name(find_device(&one, DECOMPOSED)), COMPOSED);
+        assert_eq!(name(find_device(&one, "Cafe")), COMPOSED);
+        assert_eq!(name(find_device(&one, "CAFE")), COMPOSED);
+
+        let twins = vec![switch(COMPOSED), switch(DECOMPOSED)];
+        for query in ["Cafe", "CAF\u{c9}", COMPOSED, DECOMPOSED] {
+            assert!(matches!(find_device(&twins, query), Found::Many(ref both) if both.len() == 2), "{query:?}");
+        }
+
+        let accents = vec![switch(COMPOSED), switch("Caf\u{e8}")];
+        assert!(matches!(find_device(&accents, "Cafe"), Found::Many(ref both) if both.len() == 2));
+        assert_eq!(name(find_device(&accents, COMPOSED)), COMPOSED);
+
+        let plain_too = vec![switch(COMPOSED), switch("Cafe")];
+        assert_eq!(name(find_device(&plain_too, "cafe")), "Cafe");
+        assert_eq!(name(find_device(&plain_too, DECOMPOSED)), COMPOSED);
+
+        let rooms = vec![
+            Room { id: "caf".into(), name: COMPOSED.into(), device_count: 0 },
+            Room { id: "cafe-2".into(), name: DECOMPOSED.into(), device_count: 0 },
+            Room { id: "cafe-3".into(), name: "Cafe".into(), device_count: 0 },
+        ];
+        assert!(matches!(find_room(&rooms, "CAF\u{c9}"), Found::Many(ref both) if both.len() == 2));
+        assert!(matches!(find_room(&rooms, "cafe"), Found::One(r) if r.name == "Cafe"));
+        assert!(matches!(find_room(&rooms[..1], "cafe"), Found::One(r) if r.id == "caf"));
     }
 
     #[test]

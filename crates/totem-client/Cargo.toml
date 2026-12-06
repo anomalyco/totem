@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Library for talking to a Totem hub's HTTP API."
 
 [dependencies]
+unicode-normalization.workspace = true
 totem-protocol = { path = "../totem-protocol" }
 bytes.workspace = true
 futures-util.workspace = true

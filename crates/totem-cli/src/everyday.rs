@@ -885,7 +885,7 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
                 || item.get("id").and_then(Value::as_str).is_some_and(|id| find::normalize(id) == wanted)
         })
         .collect();
-    let matches = if exact.is_empty() {
+    let mut matches: Vec<&Value> = if exact.is_empty() {
         items
             .iter()
             .filter(|item| {
@@ -897,6 +897,11 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
     } else {
         exact
     };
+    // Spelled without its accents ("Cafe" for "Café"): found only while one fits.
+    if matches.is_empty() {
+        let loose = find::loose(query);
+        matches = items.iter().filter(|item| find::loose(&display_name(item)) == loose).collect();
+    }
     match matches.as_slice() {
         [one] => Ok(*one),
         [] => {
@@ -911,10 +916,17 @@ pub(crate) fn pick_named<'a>(items: &'a [Value], query: &str, what: &str) -> Res
                 format!("No {what} is called \"{query}\".{hint}"),
             ))
         }
-        _ => Err(Problem::usage(
-            &format!("ambiguous_{what}"),
-            format!("More than one {what} is called \"{query}\". Rename one so each has its own name."),
-        )),
+        many => {
+            let names: Vec<String> = many.iter().map(|item| display_name(item)).collect();
+            Err(Problem::usage(
+                &format!("ambiguous_{what}"),
+                format!(
+                    "\"{query}\" could be {} {what}s: {}. Say which one, or rename one so each has its own name.",
+                    many.len(),
+                    names.join(", ")
+                ),
+            ))
+        }
     }
 }
 
@@ -2253,6 +2265,17 @@ mod tests {
         assert_eq!(two.exit, Exit::Usage);
         let none = pick_named(&flows, "garage", "routine").unwrap_err();
         assert_eq!(none.exit, Exit::NotFound);
+    }
+
+    #[test]
+    fn a_scene_or_routine_name_in_two_unicode_forms_or_without_accents() {
+        let scenes = vec![json!({"id": "scene-1", "name": "Caf\u{e9}"}), json!({"id": "scene-2", "name": "Lamp"})];
+        assert_eq!(pick_named(&scenes, "Cafe\u{301}", "scene").unwrap()["id"], "scene-1");
+        assert_eq!(pick_named(&scenes, "cafe", "scene").unwrap()["id"], "scene-1");
+        let both = vec![json!({"id": "scene-1", "name": "Caf\u{e9}"}), json!({"id": "scene-2", "name": "Caf\u{e8}"})];
+        let asked = pick_named(&both, "Cafe", "scene").unwrap_err();
+        assert_eq!(asked.exit, Exit::Usage);
+        assert!(asked.message.contains("Caf\u{e9}") && asked.message.contains("Caf\u{e8}"), "{}", asked.message);
     }
 
     #[test]
