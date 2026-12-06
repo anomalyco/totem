@@ -5,12 +5,16 @@
 //! a room. After it stops, every file in the data folder must be either taken by the backup
 //! (`hub_backup_sources`) or named in `LEFT_OUT_OF_BACKUPS` with a reason. A new kind of file
 //! the hub starts writing fails this test until the backup takes it or says why it does not.
+//!
+//! The same holds when the configuration puts the state database, the vault, the activity
+//! history and the configuration tree somewhere else: every file the hub writes, wherever it is,
+//! is taken or left out with a reason, and the backup names nothing missing.
 
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use totem_daemon::backup::{hub_backup_sources, LEFT_OUT_OF_BACKUPS};
+use totem_daemon::backup::{hub_backup_sources, hub_left_out, LEFT_OUT_OF_BACKUPS};
 use totem_daemon::config::DaemonConfig;
 use totem_daemon::runtime::DaemonRuntime;
 
@@ -182,6 +186,91 @@ async fn every_file_the_hub_writes_is_backed_up_or_left_out_with_a_reason() {
         uncovered.is_empty(),
         "the hub wrote files a backup neither takes nor names as left out: {uncovered:?}. \
          Add each to hub_backup_sources, or to LEFT_OUT_OF_BACKUPS with the reason"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A configuration that puts every file it can name outside the data folder.
+fn config_elsewhere(dir: &FsPath) -> DaemonConfig {
+    let file = dir.join("config").join("totem.toml");
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("config folder");
+    for folder in ["state", "secrets", "history", "tree"] {
+        std::fs::create_dir_all(dir.join(folder)).expect("folder");
+    }
+    std::fs::write(
+        &file,
+        format!(
+            "[daemon]\nbus_id = \"backup-coverage-elsewhere\"\nbind_addr = \"127.0.0.1:0\"\n\
+             data_dir = \"{data}\"\nstate_db = \"{state}\"\nlog_level = \"warn\"\n\n\
+             [vault]\nenabled = true\npath = \"{vault}\"\n\n\
+             [recorder]\nenabled = true\ndb_path = \"{recorder}\"\n\n\
+             [config]\nroot = \"{tree}\"\n\n[flows]\nenabled = true\n",
+            data = dir.join("data").display(),
+            state = dir.join("state").join("hub-state.db").display(),
+            vault = dir.join("secrets").join("hub-vault.bin").display(),
+            recorder = dir.join("history").join("activity.db").display(),
+            tree = dir.join("tree").display(),
+        ),
+    )
+    .expect("write config");
+    DaemonConfig::load_with_env(&file, |_| None).expect("fixture configuration")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_file_the_hub_writes_where_its_configuration_puts_it_is_backed_up_or_left_out() {
+    let dir = std::env::temp_dir().join(format!("totem-backup-coverage-elsewhere-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let config = config_elsewhere(&dir);
+
+    let daemon = DaemonRuntime::start(config.clone()).await.expect("the hub starts");
+    let base = format!("http://{}", daemon.http_addr());
+    let token = daemon.root_token().to_string();
+    let client = reqwest::Client::new();
+    for (path, body) in [
+        ("/v1/integrations/helpers", json!({ "values": { "switches": [{ "name": "Porch light" }] } })),
+        ("/v1/rooms", json!({ "name": "Porch" })),
+    ] {
+        let answer = client
+            .post(format!("{base}{path}"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        assert!(answer.status().is_success(), "{path}: {:?}", answer.text().await);
+    }
+    daemon.shutdown().await.expect("the hub stops");
+
+    let sources = hub_backup_sources(&config);
+    assert_eq!(sources.require_complete(), Ok(()), "nothing the hub needs is missing");
+    let covered = sources.files();
+    for wanted in [&config.daemon.state_db, &config.vault.as_ref().expect("vault").path] {
+        assert!(covered.contains(wanted), "{} is taken by the backup", wanted.display());
+    }
+    let left_out = hub_left_out(&config);
+    let config_file = dir.join("config").join("totem.toml");
+    let mut uncovered = Vec::new();
+    for file in files_under(&dir) {
+        let base = without_sqlite_side_suffix(&file);
+        if base == config_file || covered.contains(&base) {
+            continue;
+        }
+        let reasoned = left_out.iter().any(|(path, reason)| {
+            assert!(!reason.trim().is_empty(), "{} needs a reason", path.display());
+            if path.as_os_str().to_string_lossy().ends_with('/') {
+                base.starts_with(path)
+            } else {
+                base == *path
+            }
+        });
+        if !reasoned {
+            uncovered.push(file.display().to_string());
+        }
+    }
+    assert!(
+        uncovered.is_empty(),
+        "the hub wrote files a backup neither takes nor names as left out: {uncovered:?}. \
+         Add each to hub_backup_sources, or to hub_left_out with the reason"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

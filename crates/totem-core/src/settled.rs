@@ -1,0 +1,184 @@
+//! Whether the state the hub holds for a Thing is the Thing's own word (decision 0013).
+//!
+//! The retained state of a Thing is what it last reported. While a change to it is on its way,
+//! and after the change was answered but before the Thing has reported the state it asked for,
+//! that state is stale: a Thing that takes time to move still reads as it was until it has
+//! moved. A change is never skipped on stale state, so the bus keeps, per Thing, the changes
+//! sent to it that the Thing has not yet confirmed by a report.
+//!
+//! A Thing is *settled* when no change to it is in flight and every change delivered to it has
+//! been seen in a report it made since. A change whose fields its reports never carry (an
+//! `{"action": "close"}`) is never seen, so a Thing it was sent to stays unsettled: the safe
+//! answer is always to send or ask again, never to skip. Pure: no I/O, no clock.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::path::ThingId;
+
+/// Most unconfirmed changes kept per Thing. Older ones are dropped, but a Thing with any left
+/// is still unsettled, so dropping one never makes a Thing look settled sooner.
+pub const MAX_UNCONFIRMED_PER_THING: usize = 16;
+
+#[derive(Debug, Default)]
+struct Mark {
+    /// Changes to the Thing that have not finished yet (held for approval or awaiting an answer).
+    in_flight: usize,
+    /// Changes delivered to the Thing that no report of it has shown since.
+    unconfirmed: Vec<Value>,
+}
+
+/// The changes in flight to each Thing, and those it has not yet confirmed.
+#[derive(Debug, Default)]
+pub struct ChangeLedger {
+    marks: HashMap<ThingId, Mark>,
+}
+
+impl ChangeLedger {
+    /// A change to `thing` started (it may still wait for approval).
+    pub fn started(&mut self, thing: ThingId) {
+        self.marks.entry(thing).or_default().in_flight += 1;
+    }
+
+    /// A change to `thing` finished. `delivered` is its payload when it reached the Thing's
+    /// handler: the Thing may be moving now, until a report shows it.
+    pub fn finished(&mut self, thing: ThingId, delivered: Option<Value>) {
+        let Some(mark) = self.marks.get_mut(&thing) else {
+            return;
+        };
+        mark.in_flight = mark.in_flight.saturating_sub(1);
+        if let Some(change) = delivered {
+            if mark.unconfirmed.len() >= MAX_UNCONFIRMED_PER_THING {
+                mark.unconfirmed.remove(0);
+            }
+            mark.unconfirmed.push(change);
+        }
+        if mark.in_flight == 0 && mark.unconfirmed.is_empty() {
+            self.marks.remove(&thing);
+        }
+    }
+
+    /// `thing` reported `state`: every delivered change it shows is confirmed.
+    pub fn reported(&mut self, thing: ThingId, state: &Value) {
+        let Some(mark) = self.marks.get_mut(&thing) else {
+            return;
+        };
+        mark.unconfirmed.retain(|change| !holds(change, state));
+        if mark.in_flight == 0 && mark.unconfirmed.is_empty() {
+            self.marks.remove(&thing);
+        }
+    }
+
+    /// Whether no change to `thing` is in flight and its reports confirm every change sent to it.
+    pub fn settled(&self, thing: ThingId) -> bool {
+        !self.marks.contains_key(&thing)
+    }
+
+    /// Whether nothing is in flight or unconfirmed anywhere.
+    pub fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+}
+
+/// Whether `state` shows the change `change` asked for: every field the change sets is in the
+/// state with the same value (numbers by value). An empty change, or one whose fields the state
+/// does not carry, is never shown.
+pub fn holds(change: &Value, state: &Value) -> bool {
+    let Some(wanted) = change.as_object().filter(|wanted| !wanted.is_empty()) else {
+        return false;
+    };
+    wanted
+        .iter()
+        .all(|(field, value)| state.get(field).is_some_and(|now| same_value(now, value)))
+}
+
+fn same_value(left: &Value, right: &Value) -> bool {
+    match (left.as_f64(), right.as_f64()) {
+        (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+        _ => left == right,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn thing() -> ThingId {
+        ThingId::mint()
+    }
+
+    #[test]
+    fn a_thing_nothing_was_sent_to_is_settled() {
+        let ledger = ChangeLedger::default();
+        assert!(ledger.settled(thing()));
+    }
+
+    #[test]
+    fn an_answered_change_is_unsettled_until_the_thing_reports_it_moved() {
+        let gate = thing();
+        let mut ledger = ChangeLedger::default();
+        ledger.started(gate);
+        assert!(!ledger.settled(gate), "in flight");
+        ledger.finished(gate, Some(json!({ "locked": false })));
+        assert!(!ledger.settled(gate), "answered, but the Thing has not moved yet");
+        ledger.reported(gate, &json!({ "locked": true, "state": 1 }));
+        assert!(!ledger.settled(gate), "a report from before it moved confirms nothing");
+        ledger.reported(gate, &json!({ "locked": false, "state": 0 }));
+        assert!(ledger.settled(gate));
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn a_change_never_delivered_leaves_nothing_to_confirm() {
+        let gate = thing();
+        let mut ledger = ChangeLedger::default();
+        ledger.started(gate);
+        ledger.finished(gate, None);
+        assert!(ledger.settled(gate));
+    }
+
+    #[test]
+    fn a_report_while_another_change_is_in_flight_does_not_settle() {
+        let gate = thing();
+        let mut ledger = ChangeLedger::default();
+        ledger.started(gate);
+        ledger.finished(gate, Some(json!({ "locked": false })));
+        ledger.started(gate);
+        ledger.reported(gate, &json!({ "locked": false }));
+        assert!(!ledger.settled(gate), "the second change is still on its way");
+        ledger.finished(gate, Some(json!({ "locked": true })));
+        ledger.reported(gate, &json!({ "locked": true }));
+        assert!(ledger.settled(gate));
+    }
+
+    #[test]
+    fn a_change_its_reports_never_carry_keeps_the_thing_unsettled() {
+        let shutter = thing();
+        let mut ledger = ChangeLedger::default();
+        ledger.started(shutter);
+        ledger.finished(shutter, Some(json!({ "action": "close" })));
+        ledger.reported(shutter, &json!({ "position": 0.0, "state": "closed" }));
+        assert!(!ledger.settled(shutter));
+    }
+
+    #[test]
+    fn numbers_compare_by_value_and_an_empty_change_is_never_shown() {
+        assert!(holds(&json!({ "position": 0 }), &json!({ "position": 0.0 })));
+        assert!(!holds(&json!({}), &json!({ "on": true })));
+        assert!(!holds(&json!({ "on": true }), &json!({})));
+    }
+
+    #[test]
+    fn dropping_old_unconfirmed_changes_never_settles_a_thing_early() {
+        let dimmer = thing();
+        let mut ledger = ChangeLedger::default();
+        for level in 0..(MAX_UNCONFIRMED_PER_THING + 4) {
+            ledger.started(dimmer);
+            ledger.finished(dimmer, Some(json!({ "level": level })));
+        }
+        ledger.reported(dimmer, &json!({ "level": 0 }));
+        assert!(!ledger.settled(dimmer));
+    }
+}

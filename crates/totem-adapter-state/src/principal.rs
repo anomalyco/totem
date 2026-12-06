@@ -202,12 +202,12 @@ impl PrincipalRole {
         // Locks, garage doors, covers, valves, the alarm and printers are never shown to a guest,
         // whenever they were added. A rule by kind, so what a guest sees never depends on
         // whether a device was added before or after the guest's token was made.
-        for family in GUEST_UNSEEN_FAMILIES {
+        for family in guest_unseen_families() {
             grants.push(rule(
                 principal,
                 BusAction::Receive,
                 any_target(),
-                SchemaPattern::Family(family.to_string()),
+                SchemaPattern::Family(family),
                 GrantEffect::Deny,
                 false,
             ));
@@ -478,21 +478,50 @@ const GUEST_FAMILIES: [&str; 10] = [
     "state",
 ];
 
-/// The kinds of device a guest never sees: every family of the hub's protected devices (locks,
-/// garage doors and covers, valves, the alarm, 3D printers), the states they report and the
+/// The kinds of device a guest never sees: every family the hub reads a lock, garage door,
+/// cover, valve, the alarm or a 3D printer from, whichever integration reports it (the hub's
+/// own `cover@1`, HomeKit accessories' `blind@1`, `door@1` and `window@1`, MQTT's
+/// `lock.state@1` and `cover.command.request@1`, and so on), the states they report and the
 /// requests they take.
-const GUEST_UNSEEN_FAMILIES: [&str; 10] = [
+const GUEST_UNSEEN_BASES: [&str; 15] = [
     "lock",
     "cover",
+    "blind",
+    "door",
+    "window",
     "valve",
+    "irrigation",
+    "irrigation.status",
+    "irrigation.control",
     "alarm",
     "alarm.control",
     "alarm.event",
     "security",
     "security_system",
-    "security_system.request",
     "printer3d",
 ];
+
+/// Each of [`GUEST_UNSEEN_BASES`] with the endings integrations give their states, commands,
+/// requests and answers (`lock.state`, `cover.command.request`, `valve.request`).
+fn guest_unseen_families() -> Vec<String> {
+    const ENDINGS: [&str; 8] = [
+        "",
+        ".state",
+        ".request",
+        ".response",
+        ".set",
+        ".command",
+        ".command.request",
+        ".command.response",
+    ];
+    let mut families: Vec<String> = GUEST_UNSEEN_BASES
+        .iter()
+        .flat_map(|base| ENDINGS.iter().map(move |ending| format!("{base}{ending}")))
+        .collect();
+    families.sort();
+    families.dedup();
+    families
+}
 
 /// The routines engine's message families a guest never hears: every one but the toggle's.
 fn guest_hidden_routine_families() -> Vec<String> {

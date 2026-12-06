@@ -157,8 +157,10 @@ routine or scene asked, its name. `totem approvals` and the app show when it exp
   allowed: after a restart the change must be asked for again.
 - Asking again for a change that is already waiting (a routine that runs twice, a scene activated
   twice) does not make a second request: the first one is the one to answer.
-- A routine or scene never asks for a change that would change nothing, such as locking a door
-  that is already locked.
+- A routine or scene does not ask for a change that would change nothing, such as locking a door
+  that is already locked, but only when the device itself last reported that state and no other
+  change to it is still on its way. Right after a door was unlocked, the hub may still hold
+  "locked" until the lock has moved, so a lock asked for then is always asked.
 
 A scene, a toggle or a routine run by hand that changes one of these devices is decided for the
 person who asked: a family member's waits for your approval in the same way, a guest's or an
@@ -167,8 +169,9 @@ assistant's is refused, and yours and an admin's go straight to the device.
 Your own actions, and an admin's, go straight to the device. In the app and with `totem`, your
 own actions on locks, garage doors and the alarm ask you to confirm before they are sent: `totem`
 asks at the terminal, and a script that sends them adds `--yes` (without it, nothing is sent). A
-change that would change nothing, such as locking a door that is already locked, is not sent and
-asks no one.
+change to a lock, garage door, cover, valve or the alarm is always sent, also when the hub shows
+it as done already: what the hub shows can be a moment old while the device is still moving, and
+the device has the last word.
 
 The home's activity, and `totem watch`, say who asked for each held change, who allowed or denied
 it and when, or that no one answered in time.

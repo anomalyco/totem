@@ -264,6 +264,48 @@ fn all_schemas(record: &ThingRecord) -> impl Iterator<Item = &str> {
         .map(SchemaName::as_str)
 }
 
+/// The schema families (without `.request` and like suffixes) that make a device a lock, garage
+/// door, cover, valve, the alarm or a 3D printer: what [`derive_kind`] reads them from.
+pub const PROTECTED_KIND_FAMILIES: &[&str] = &[
+    "security_system",
+    "alarm.control",
+    "printer3d",
+    "lock",
+    "lock.state",
+    "lock.command",
+    "valve",
+    "irrigation.status",
+    "irrigation.control",
+    "cover",
+    "door",
+    "window",
+    "blind",
+    "cover.state",
+    "cover.command",
+];
+
+/// Whether `kind` is one of the protected kinds `docs/security.md` names.
+pub fn is_protected_kind(kind: DeviceKind) -> bool {
+    matches!(
+        kind,
+        DeviceKind::Lock
+            | DeviceKind::GarageDoor
+            | DeviceKind::Cover
+            | DeviceKind::Valve
+            | DeviceKind::Alarm
+            | DeviceKind::Printer
+    )
+}
+
+/// The schemas of `record` that make it a protected kind of device.
+pub fn protected_kind_schemas(record: &ThingRecord) -> impl Iterator<Item = &SchemaName> {
+    record
+        .schemas_emitted
+        .iter()
+        .chain(record.schemas_accepted.iter())
+        .filter(|schema| PROTECTED_KIND_FAMILIES.contains(&device_family(schema.as_str())))
+}
+
 /// Derives the kind of a device from its schemas (and, for covers, its name and integration).
 pub fn derive_kind(record: &ThingRecord) -> DeviceKind {
     let families: Vec<&str> = all_schemas(record).map(device_family).collect();
@@ -282,13 +324,14 @@ pub fn derive_kind(record: &ThingRecord) -> DeviceKind {
     if has(&["printer3d"]) {
         return DeviceKind::Printer;
     }
-    if has(&["lock"]) {
+    // MQTT reports `lock.state@1` and takes `lock.command.request@1`: a lock all the same.
+    if has(&["lock", "lock.state", "lock.command"]) {
         return DeviceKind::Lock;
     }
     if has(&["valve", "irrigation.status", "irrigation.control"]) {
         return DeviceKind::Valve;
     }
-    if has(&["cover", "door", "window", "blind"]) {
+    if has(&["cover", "door", "window", "blind", "cover.state", "cover.command"]) {
         let path = record.primary_path.as_str().to_ascii_lowercase();
         let owner = integration_for_owner(record.owner.as_ref().map(|o| o.as_str()));
         if leaf_segment(&path).contains("garage") || owner == "aladdin" {
@@ -1396,6 +1439,19 @@ pub fn derive_rooms(devices: &[Device], layout: &HomeLayout) -> Vec<Room> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_family_that_makes_a_protected_kind_is_listed() {
+        for family in PROTECTED_KIND_FAMILIES {
+            let schema = format!("{family}@1");
+            let thing = record("/home/hall/thing", &[schema.as_str()], &[], None);
+            assert!(is_protected_kind(derive_kind(&thing)), "{family}");
+            assert_eq!(protected_kind_schemas(&thing).count(), 1, "{family}");
+        }
+        let lamp = record("/home/hall/lamp", &["switch@1", "battery@1"], &[], None);
+        assert!(!is_protected_kind(derive_kind(&lamp)));
+        assert_eq!(protected_kind_schemas(&lamp).count(), 0);
+    }
+
     use super::*;
     use chrono::{TimeZone, Utc};
     use serde_json::json;

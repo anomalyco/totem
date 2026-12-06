@@ -3003,7 +3003,7 @@ fn dispatch_outputs(
                 // routine's name so they know why it is asked.
                 let asks = protected::would_ask(ctx, &out, &requester);
                 if asks {
-                    if protected::already_holds(&out.payload, &protected::device_states(ctx, &out.path)) {
+                    if protected::already_done(ctx, &out) {
                         stats.requests_confirmed.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -4363,7 +4363,7 @@ async fn dispatch_scene_activation(
             events_now.push(event);
             continue;
         }
-        if protected::already_holds(&event.payload, &protected::device_states(ctx, &event.path)) {
+        if protected::already_done(ctx, &event) {
             outcome.confirmed += 1;
             continue;
         }

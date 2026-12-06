@@ -1240,7 +1240,20 @@ fn session_devices(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(devices::derive_devices(&records, &retained, &not_answering, &integration_ids, layout))
+    let mut listed = devices::derive_devices(&records, &retained, &not_answering, &integration_ids, layout);
+    // A lock, garage door, cover, valve, alarm or printer is shown only to someone who may read
+    // what makes it one: a guest never sees one by its battery or by another everyday reading
+    // it also reports (`docs/security.md`).
+    listed.retain(|device| {
+        !devices::is_protected_kind(device.kind)
+            || records
+                .iter()
+                .find(|record| record.thing_id.id == device.id)
+                .is_some_and(|record| {
+                    devices::protected_kind_schemas(record).all(|schema| session.may_receive(record, schema))
+                })
+    });
+    Ok(listed)
 }
 
 async fn handle_list_devices(

@@ -962,6 +962,7 @@ async fn run_backup_create(flag: Option<&Path>, args: BackupCreateArgs) -> CliRe
     }
     // Everything the hub keeps in its data folder that a restore needs (one checked list).
     let sources = totem_daemon::backup::hub_backup_sources(&config);
+    sources.require_complete().map_err(CliError::Runtime)?;
     for (name, file) in sources.extra_files {
         if !extra_key_files.iter().any(|(existing, _)| *existing == name) {
             extra_key_files.push((name, file));

@@ -504,7 +504,7 @@ async fn completions_are_printed_for_each_shell() {
 }
 
 #[tokio::test]
-async fn a_lock_change_is_confirmed_first_a_script_says_yes_and_one_already_made_is_not_sent() {
+async fn a_lock_change_is_confirmed_first_a_script_says_yes_and_one_the_hub_thinks_made_is_still_sent() {
     let home = start_home().await;
 
     // Nobody at a terminal, no --yes: nothing is sent, and the message says how to send it.
@@ -518,8 +518,12 @@ async fn a_lock_change_is_confirmed_first_a_script_says_yes_and_one_already_made
     assert!(sent.status.success(), "{}", text(&sent.stderr));
     assert_eq!(text(&sent.stdout), "Front Door is unlocked\n");
 
-    // Unlocking an unlocked door changes nothing: it is said, and nothing is sent or asked.
+    // Unlocking a door the hub holds as unlocked is still confirmed first and sent: the hub's
+    // state may be stale, and the device has the last word.
     let again = run(home.totem(), &["unlock", "front door"]).await;
-    assert!(again.status.success(), "{}", text(&again.stderr));
-    assert_eq!(text(&again.stdout), "Front Door is already unlocked\n");
+    assert_eq!(again.status.code(), Some(2), "{}", text(&again.stderr));
+    assert!(text(&again.stderr).contains("--yes"), "{}", text(&again.stderr));
+    let sent_again = run(home.totem(), &["unlock", "front door", "--yes"]).await;
+    assert!(sent_again.status.success(), "{}", text(&sent_again.stderr));
+    assert_eq!(text(&sent_again.stdout), "Front Door is unlocked\n");
 }

@@ -614,38 +614,6 @@ fn needs_confirmation(device: &Device) -> bool {
     matches!(device.kind, DeviceKind::Lock | DeviceKind::GarageDoor | DeviceKind::Alarm)
 }
 
-/// What `action` would leave on `device` when the hub says it is already so, in words (`Front
-/// Door Lock is already locked`); `None` when it would change something or the hub does not
-/// know. Such a change is never sent, so it never asks anyone to approve it.
-fn already_so(device: &Device, action: &Action) -> Option<String> {
-    let name = &device.name;
-    let state = &device.state;
-    let word = |key: &str| state.get(key).and_then(Value::as_str).map(str::to_ascii_lowercase);
-    match (device.kind, action) {
-        (DeviceKind::Lock, Action::Lock) if state.get("locked") == Some(&Value::Bool(true)) => {
-            Some(format!("{name} is already locked"))
-        }
-        (DeviceKind::Lock, Action::Unlock) if state.get("locked") == Some(&Value::Bool(false)) => {
-            Some(format!("{name} is already unlocked"))
-        }
-        (DeviceKind::GarageDoor, Action::Open) if word("state").as_deref() == Some("open") => {
-            Some(format!("{name} is already open"))
-        }
-        (DeviceKind::GarageDoor, Action::Close) if word("state").as_deref() == Some("closed") => {
-            Some(format!("{name} is already closed"))
-        }
-        (DeviceKind::Alarm, Action::Disarm) if word("state").as_deref() == Some("disarmed") => {
-            Some(format!("{name} is already disarmed"))
-        }
-        (DeviceKind::Alarm, Action::Arm(mode)) => {
-            let now = word("state")?;
-            let armed = now.starts_with("armed") || now.ends_with("armed");
-            (armed && now.contains(mode.word())).then(|| format!("{name} is already armed {}", mode.word()))
-        }
-        _ => None,
-    }
-}
-
 async fn run_action<W: Write, E: Write>(
     hub: &Hub,
     device: &Device,
@@ -656,20 +624,9 @@ async fn run_action<W: Write, E: Write>(
     err: &mut E,
 ) -> Done {
     let wait_secs = wait.wait;
-    if let Some(words) = already_so(device, &action) {
-        if hub.json {
-            return json_out(
-                out,
-                &json!({
-                    "ok": true,
-                    "device": { "id": device.id, "name": device.name, "room": device.room },
-                    "done": words,
-                    "unchanged": true,
-                }),
-            );
-        }
-        return print(out, &format!("{words}\n"));
-    }
+    // A change to a lock, garage door, cover, valve or the alarm is always sent, never
+    // skipped on the state the hub holds: that state is stale while an earlier change is still
+    // on its way, and the device has the last word (`docs/security.md`).
     let accepted = hub.accepted(device).await?;
     let done_words = control::done_words(&action);
     let plan = control::plan(device, &accepted, action)
@@ -1704,6 +1661,15 @@ fn who(principal: &str) -> String {
     }
 }
 
+/// The change a routine says it asks for (`routine.asks@1`): its correlation id, and who asked
+/// in the words `totem approvals` uses (`Routine Lock at night`). `None` for a scene, which a
+/// person activated and so asked for, or for anything else.
+fn routine_that_asked(payload: &Value) -> Option<(String, String)> {
+    let correlation = payload.get("correlation_id")?.as_str()?.to_owned();
+    let name = payload.get("routine_name")?.as_str()?.trim();
+    (!name.is_empty()).then(|| (correlation, format!("Routine {name}")))
+}
+
 /// The room `totem watch --room` follows: a room by name, or "No room" for the devices in no
 /// room, as `totem devices --room` reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1755,6 +1721,26 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     let mut lines = 0usize;
     // Changes waiting for approval, by correlation id: their approval, device and who asked.
     let mut waiting: BTreeMap<String, (uuid::Uuid, String, String)> = BTreeMap::new();
+    // Those already waiting when the watch started, by approval id, so their answer still says
+    // which device and who asked. A token that may not read approvals has none.
+    let mut earlier: BTreeMap<uuid::Uuid, (String, String)> = hub
+        .client
+        .list_approvals()
+        .await
+        .map(|list| {
+            list.approvals
+                .into_iter()
+                .map(|approval| {
+                    let device = known
+                        .get(approval.device_path.as_str())
+                        .map_or(approval.device_name, |d| d.name.clone());
+                    (approval.id, (device, approval.requested_by))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Which routine asked for a change, by correlation id, said just before it is asked.
+    let mut routine_asks: BTreeMap<String, String> = BTreeMap::new();
     while let Some(message) = stream.next_message().await {
         let frame = match message.map_err(|e| hub.problem(&e))? {
             SseMessage::Control(StreamControl::Connected { .. }) => {
@@ -1780,14 +1766,24 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
         let path = event.path.as_str().to_owned();
         let schema = event.schema.as_str().to_owned();
 
-        let line: Option<(Value, String)> = if schema == "grant.ask@1" {
+        let line: Option<(Value, String)> = if schema == "routine.asks@1" {
+            if let Some((correlation, words)) = routine_that_asked(&event.payload) {
+                if routine_asks.len() >= 1_024 {
+                    routine_asks.pop_first();
+                }
+                routine_asks.insert(correlation, words);
+            }
+            None
+        } else if schema == "grant.ask@1" {
             serde_json::from_value::<GrantAskPayload>(event.payload.clone()).ok().map(|ask| {
                 let device = known
                     .get(ask.path.as_str())
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| ask.path.as_str().rsplit('/').next().unwrap_or("").replace('-', " "));
                 let short = text::short_approval_id(&ask.approval_id);
-                let asked_by = who(ask.principal.as_str());
+                let asked_by = routine_asks
+                    .remove(&ask.correlation_id.to_string())
+                    .unwrap_or_else(|| who(ask.principal.as_str()));
                 if waiting.len() >= 1_024 {
                     waiting.pop_first();
                 }
@@ -1811,7 +1807,10 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                     .and_then(|raw| raw.parse().ok())
                     .unwrap_or_default();
                 let asked = payload.get("requested_by").and_then(Value::as_str).map_or_else(|| "someone".to_owned(), who);
-                (id, "a device".to_owned(), asked)
+                match earlier.remove(&id) {
+                    Some((device, asked_by)) => (id, device, asked_by),
+                    None => (id, "a device".to_owned(), asked),
+                }
             });
             let answered_by = payload.get("approved_by").and_then(Value::as_str).map_or_else(|| "someone".to_owned(), who);
             let allowed = schema == "grant.approved@1";
@@ -2430,22 +2429,6 @@ mod tests {
     }
 
     #[test]
-    fn a_change_that_is_already_so_is_said_and_never_sent() {
-        let locked = protected("lock", "Front Door", json!({ "locked": true }));
-        assert_eq!(already_so(&locked, &Action::Lock).as_deref(), Some("Front Door is already locked"));
-        assert_eq!(already_so(&locked, &Action::Unlock), None);
-        let closed = protected("garage_door", "Garage", json!({ "state": "closed", "position": 0.0 }));
-        assert_eq!(already_so(&closed, &Action::Close).as_deref(), Some("Garage is already closed"));
-        assert_eq!(already_so(&closed, &Action::Open), None);
-        let away = protected("alarm", "Alarm", json!({ "state": "armed_away" }));
-        assert_eq!(already_so(&away, &Action::Arm(ArmMode::Away)).as_deref(), Some("Alarm is already armed away"));
-        assert_eq!(already_so(&away, &Action::Arm(ArmMode::Night)), None);
-        assert_eq!(already_so(&away, &Action::Disarm), None);
-        // Unknown state is never taken as already so.
-        assert_eq!(already_so(&protected("lock", "Back Door", json!({})), &Action::Lock), None);
-    }
-
-    #[test]
     fn a_scene_says_which_settings_wait_for_approval() {
         let outcome = SceneOutcome {
             requested: 3,
@@ -2469,6 +2452,19 @@ mod tests {
         assert_eq!(who("/principals/root"), "Hub owner");
         assert_eq!(who("/principals/alex"), "Alex");
         assert_eq!(who("/adapters/flow"), "a routine");
+    }
+
+    #[test]
+    fn a_change_a_routine_asks_for_is_said_to_be_asked_by_that_routine() {
+        let asked = json!({ "correlation_id": "01a24845-e881-770c-9f75-6732e2846493", "routine_name": "Lock at night" });
+        assert_eq!(
+            routine_that_asked(&asked),
+            Some(("01a24845-e881-770c-9f75-6732e2846493".to_owned(), "Routine Lock at night".to_owned()))
+        );
+        // A scene is activated by a person, who is the one that asked.
+        let scene = json!({ "correlation_id": "01a24845-e881-770c-9f75-6732e2846493", "scene_name": "Night" });
+        assert_eq!(routine_that_asked(&scene), None);
+        assert_eq!(routine_that_asked(&json!({ "routine_name": "No id" })), None);
     }
 
     #[test]

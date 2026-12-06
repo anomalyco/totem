@@ -40,6 +40,7 @@ use crate::kernel::{
 use crate::path::{monotonic_utc_now, Path, PathTree, ThingId};
 use crate::route::{Delivery, PushOutcome, Route, RouteId, RouteQueue};
 use crate::schema::{Schema, SchemaName, SchemaRegistry, SubscriberClass};
+use crate::settled::ChangeLedger;
 
 /// Number of independent serialization stripes for retained emits.
 ///
@@ -94,6 +95,28 @@ impl Drop for PendingAskGuard<'_> {
 struct PendingRequestGuard<'a> {
     bus: &'a EventBus,
     correlation_id: CorrelationId,
+}
+
+/// Keeps the change ledger (decision 0013) told of one change to a Thing: it starts when the
+/// request is accepted for the Thing, and finishes however the request ends, with its payload
+/// when it reached the Thing's handler.
+struct ChangeGuard<'a> {
+    bus: &'a EventBus,
+    thing_id: ThingId,
+    delivered: Option<serde_json::Value>,
+}
+
+impl<'a> ChangeGuard<'a> {
+    fn start(bus: &'a EventBus, thing_id: ThingId) -> Self {
+        bus.changes.write().started(thing_id);
+        Self { bus, thing_id, delivered: None }
+    }
+}
+
+impl Drop for ChangeGuard<'_> {
+    fn drop(&mut self) {
+        self.bus.changes.write().finished(self.thing_id, self.delivered.take());
+    }
 }
 
 impl Drop for PendingRequestGuard<'_> {
@@ -201,6 +224,8 @@ pub struct EventBus {
     seen_correlations: RwLock<KernelCorrelationRing>,
     pending_requests: RwLock<HashMap<CorrelationId, PendingRequestEntry>>,
     pending_asks: RwLock<HashMap<Uuid, PendingAskEntry>>,
+    /// Changes in flight to each Thing, and those its reports have not yet shown (decision 0013).
+    changes: RwLock<ChangeLedger>,
 }
 
 impl EventBus {
@@ -247,6 +272,7 @@ impl EventBus {
             seen_correlations: RwLock::new(KernelCorrelationRing::default()),
             pending_requests: RwLock::new(HashMap::new()),
             pending_asks: RwLock::new(HashMap::new()),
+            changes: RwLock::new(ChangeLedger::default()),
         })
     }
 
@@ -283,6 +309,13 @@ impl EventBus {
     /// Returns the number of currently pending `Ask` approvals.
     pub fn pending_ask_count(&self) -> usize {
         self.pending_asks.read().len()
+    }
+
+    /// Whether the state the hub holds for `thing_id` is the Thing's own word: no change to it
+    /// is in flight, and every change delivered to it has been shown by a report it made since
+    /// (decision 0013). Only then may a change that would change nothing be skipped.
+    pub fn change_settled(&self, thing_id: ThingId) -> bool {
+        self.changes.read().settled(thing_id)
     }
 
     /// Returns a snapshot of the in-memory retained event for `(thing_id, schema)`, if any.
@@ -691,6 +724,11 @@ impl EventBus {
             );
         }
 
+        // A Thing's own report confirms the changes it shows (decision 0013).
+        if matches!(original.kind, EventKind::Fact) && !self.changes.read().is_empty() {
+            self.changes.write().reported(original.thing_id, &original.payload);
+        }
+
         // H2, C4, & C5: Resolve awaiting request waiter ONLY if authorized AND requester can receive it.
         if let EventKind::Response { correlation_id } = original.kind {
             let waiter = {
@@ -786,6 +824,8 @@ impl EventBus {
         if !self.seen_correlations.write().insert_unique(correlation_id) {
             return Err(kernel::duplicate_correlation_error(correlation_id));
         }
+        // From here until it ends, this is a change in flight to the Thing (decision 0013).
+        let mut change = ChangeGuard::start(self, event.thing_id);
 
         let charged_to = event.emitter.clone();
         if let Some(caller) = caller {
@@ -1084,6 +1124,8 @@ impl EventBus {
                 RejectionReason::NoRoute,
             ));
         }
+        // The Thing has the change: until it reports it, the state the hub holds may be stale.
+        change.delivered = Some(event.payload.clone());
 
         let remaining = total_deadline.saturating_sub(start.elapsed());
         match tokio::time::timeout(remaining, resp_rx).await {

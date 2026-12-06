@@ -394,21 +394,30 @@ async fn handle_rename_device(
         Ok(path) => path,
         Err(response) => return response,
     };
-    if let Some(other) = name.as_deref().and_then(|name| name_taken_in_room(&devices, &path, name)) {
+    if let Some(other) = name_taken_in_room(&devices, &path, name.as_deref()) {
         let place = match other.room.as_deref() {
             Some(room) => format!("in {room}"),
             None => "in no room".to_owned(),
         };
-        return AdminError::new(
-            StatusCode::CONFLICT,
-            "device_name_taken",
+        let wanted = name
+            .clone()
+            .or_else(|| devices.iter().find(|d| d.path.as_str() == path).map(|d| d.own_name.clone()))
+            .unwrap_or_default();
+        let message = if totem_routines::same_name::same(&other.name, &wanted) {
             format!(
                 "There is already a device called {} {place}. Choose another name, or move one of them to another room first.",
                 other.name
-            ),
-        )
-        .with_field("name")
-        .into_response();
+            )
+        } else {
+            format!(
+                "{wanted} is the own name of {} {place} ({}), which its integration keeps for it, so this device can't be given it. Choose another name.",
+                other.name,
+                other.path.as_str()
+            )
+        };
+        return AdminError::new(StatusCode::CONFLICT, "device_name_taken", message)
+            .with_field("name")
+            .into_response();
     }
     if let Err(err) = rooms::set_device_name(&mut layout, &path, name.as_deref()) {
         return layout_error(err, "device").into_response();
@@ -419,16 +428,19 @@ async fn handle_rename_device(
     device_answer(&session, &layout, &path)
 }
 
-/// The other device in the same room as the device at `path` (or in no room with it) that is
-/// already called `name`: the same name typed in another Unicode form or letter case is the
-/// same name (see [`totem_routines::same_name`]).
-fn name_taken_in_room<'a>(devices: &'a [Device], path: &str, name: &str) -> Option<&'a Device> {
+/// The other device a name for the device at `path` would clash with: one in the same room (or
+/// in no room with it) already called `name`, or whose own name there is `name`, since a lookup
+/// could then mean either. `None` for `name` means the
+/// device's own name. The same name typed in another Unicode form or letter case is the same
+/// name (see [`totem_routines::same_name`]).
+fn name_taken_in_room<'a>(devices: &'a [Device], path: &str, name: Option<&str>) -> Option<&'a Device> {
     let me = devices.iter().find(|device| device.path.as_str() == path)?;
-    devices.iter().find(|other| {
-        other.path.as_str() != path
-            && other.room_id == me.room_id
-            && totem_routines::same_name::same(&other.name, name)
-    })
+    let name = name.unwrap_or(&me.own_name);
+    let same = totem_routines::same_name::same;
+    let others = || devices.iter().filter(|other| other.path.as_str() != path);
+    others()
+        .find(|other| other.room_id == me.room_id && same(&other.name, name))
+        .or_else(|| others().find(|other| other.room_id == me.room_id && same(&other.own_name, name)))
 }
 
 #[cfg(test)]
@@ -460,11 +472,32 @@ mod tests {
             device("/helpers/b", "Lamp", None),
             device("/helpers/c", "Lamp", Some("Kitchen")),
         ];
-        assert!(name_taken_in_room(&devices, "/helpers/b", "Cafe\u{301}").is_some());
-        assert!(name_taken_in_room(&devices, "/helpers/b", "CAF\u{c9}").is_some());
-        assert!(name_taken_in_room(&devices, "/helpers/b", "Cafe").is_none(), "an accent makes another name");
-        assert!(name_taken_in_room(&devices, "/helpers/c", "Caf\u{e9}").is_none(), "another room");
-        assert!(name_taken_in_room(&devices, "/helpers/a", "caf\u{e9}").is_none(), "its own name");
+        assert!(name_taken_in_room(&devices, "/helpers/b", Some("Cafe\u{301}")).is_some());
+        assert!(name_taken_in_room(&devices, "/helpers/b", Some("CAF\u{c9}")).is_some());
+        assert!(name_taken_in_room(&devices, "/helpers/b", Some("Cafe")).is_none(), "an accent makes another name");
+        assert!(name_taken_in_room(&devices, "/helpers/c", Some("Caf\u{e9}")).is_none(), "another room");
+        assert!(name_taken_in_room(&devices, "/helpers/a", Some("caf\u{e9}")).is_none(), "its own name");
+    }
+
+    #[test]
+    fn a_name_that_is_another_devices_own_name_in_its_room_is_taken() {
+        let mut porch = device("/helpers/porch-light", "Counter", None);
+        porch.own_name = "Porch light".to_owned();
+        let mut counter = device("/helpers/counter", "Second", None);
+        counter.own_name = "Counter".to_owned();
+        let devices = vec![porch, counter];
+        let taken = name_taken_in_room(&devices, "/helpers/counter", Some("Porch light"));
+        assert_eq!(taken.map(|d| d.path.as_str()), Some("/helpers/porch-light"));
+        // In another room an own name is no clash.
+        let mut kitchen = device("/helpers/kettle", "Tea", Some("Kitchen"));
+        kitchen.own_name = "Kettle".to_owned();
+        let devices = vec![kitchen, device("/helpers/fan", "Fan", Some("Study"))];
+        assert!(name_taken_in_room(&devices, "/helpers/fan", Some("kettle")).is_none());
+        // Back to its own name: refused while another device in its room is called that.
+        let mut renamed = device("/helpers/a", "Desk", None);
+        renamed.own_name = "Lamp".to_owned();
+        let devices = vec![renamed, device("/helpers/b", "Lamp", None)];
+        assert!(name_taken_in_room(&devices, "/helpers/a", None).is_some());
     }
 
     #[test]
