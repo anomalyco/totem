@@ -185,6 +185,10 @@ pub struct MergeReport {
     pub managed: BTreeMap<String, ManagedEntry>,
     /// Saved files ignored because totem.toml sets the same integration.
     pub shadowed: Vec<String>,
+    /// Saved files used beside totem.toml's section for the same integration, with how many
+    /// devices they added: the switches added from the app or the totem command to a hub whose
+    /// totem.toml has a `[helpers]` section of its own ([`join_helper_switches`]).
+    pub joined: Vec<(String, usize)>,
 }
 
 /// Parses one saved file for `id`.
@@ -255,10 +259,17 @@ where
         config: base.clone(),
         managed: BTreeMap::new(),
         shadowed: Vec::new(),
+        joined: Vec::new(),
     };
     for (id, raw) in files {
         if has_section(base, &id) {
-            report.shadowed.push(id);
+            match (id == "helpers").then(|| join_helper_switches(&report.config, &raw, lookup)).flatten() {
+                Some((config, added)) if added > 0 => {
+                    report.config = config;
+                    report.joined.push((id, added));
+                }
+                _ => report.shadowed.push(id),
+            }
             continue;
         }
         let merged = parse_managed(&id, &raw, lookup).and_then(|fragment| {
@@ -284,6 +295,39 @@ where
         report.managed.insert(id, entry);
     }
     report
+}
+
+/// `config` with the switches saved from the app or the totem command (the saved helpers file
+/// `raw`) beside the ones its `[helpers]` section in totem.toml has, and how many joined.
+///
+/// The form makes only switches; numbers, choices, counters, timers and groups are written in
+/// totem.toml, so a person uses both. A switch totem.toml has itself (the same path) is
+/// totem.toml's. `None` when the saved file cannot be used or the switches do not fit the
+/// section (another `owned_prefix`, a clash with another helper): the file is then shadowed.
+fn join_helper_switches<F>(config: &DaemonConfig, raw: &str, lookup: F) -> Option<(DaemonConfig, usize)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let fragment = parse_managed("helpers", raw, lookup).ok()?;
+    let saved = fragment.helpers?;
+    let mut merged = config.clone();
+    let section = merged.helpers.as_mut()?;
+    let mut added = 0;
+    for switch in saved.input_booleans {
+        if section.input_booleans.iter().any(|own| own.path == switch.path) {
+            continue;
+        }
+        section.input_booleans.push(switch);
+        added += 1;
+    }
+    if let Some(typed) = fragment.typed_names.get("helpers") {
+        let names = merged.typed_names.entry("helpers".to_string()).or_default();
+        for (id, name) in typed {
+            names.entry(id.clone()).or_insert_with(|| name.clone());
+        }
+    }
+    merged.validate().ok()?;
+    Some((merged, added))
 }
 
 /// One plain sentence for a saved file that could not be used.
@@ -462,7 +506,23 @@ pub fn merge_managed(base: &DaemonConfig) -> MergeReport {
             crate::integrations::display_name(id)
         );
     }
+    for (id, added) in &report.joined {
+        tracing::info!("{}", joined_note(id, *added));
+    }
     report
+}
+
+/// What happens to the switches added from the app or the totem command when totem.toml has a
+/// section of its own for `id` (see [`MergeReport::joined`]).
+pub fn joined_note(id: &str, added: usize) -> String {
+    let switches = match added {
+        1 => "the switch".to_string(),
+        n => format!("the {n} switches"),
+    };
+    format!(
+        "{} is set in totem.toml; {switches} added from the app or the totem command are used beside it. To change or remove them, write them in totem.toml.",
+        crate::integrations::display_name(id)
+    )
 }
 
 /// Writes `contents` as `id`'s saved file: temp file (0600), fsync, rename.
@@ -557,6 +617,26 @@ mod tests {
         assert_eq!(report.managed["lifx"], ManagedEntry { enabled: false, problem: None, names: BTreeMap::new() });
         assert!(has_section(&report.config, "lifx"));
         assert!(!section_enabled(&report.config, "lifx"));
+    }
+
+    /// A newcomer adds switches with `totem integrations add helpers`, then writes numbers,
+    /// timers and a group in totem.toml as the docs say: the switches stay, beside them.
+    #[test]
+    fn switches_added_from_the_app_join_a_helpers_section_in_totem_toml() {
+        let base = base(
+            "[helpers]\nenabled = true\n\n[[helpers.input_numbers]]\npath = \"/helpers/volume\"\nname = \"Volume\"\nmin = 0.0\nmax = 100.0\nstep = 1.0\ninitial = 42.0\n\n[[helpers.input_booleans]]\npath = \"/helpers/guest-mode\"\nname = \"Guest mode (file)\"\ninitial = false\n",
+        );
+        let saved = "[helpers]\nenabled = true\n\n[[helpers.input_booleans]]\npath = \"/helpers/porch-light\"\nname = \"Porch light\"\n\n[[helpers.input_booleans]]\npath = \"/helpers/guest-mode\"\nname = \"Guest mode\"\n";
+        let report = merge_files(&base, vec![("helpers".to_string(), saved.to_string())], no_env);
+        assert!(report.shadowed.is_empty(), "{:?}", report.shadowed);
+        assert_eq!(report.joined, vec![("helpers".to_string(), 1)]);
+        let helpers = report.config.helpers.as_ref().expect("helpers");
+        let switches: Vec<(&str, &str)> =
+            helpers.input_booleans.iter().map(|switch| (switch.path.as_str(), switch.name.as_str())).collect();
+        // totem.toml's own switch wins where both name the same one; the other joins it.
+        assert_eq!(switches, [("/helpers/guest-mode", "Guest mode (file)"), ("/helpers/porch-light", "Porch light")]);
+        assert_eq!(helpers.input_numbers.len(), 1);
+        assert!(!report.managed.contains_key("helpers"), "the section is totem.toml's");
     }
 
     #[test]

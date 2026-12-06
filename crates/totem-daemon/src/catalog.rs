@@ -846,7 +846,7 @@ const HELPER_SWITCH_ITEMS: &[FieldSpec] = &[text(
 const HELPERS_FIELDS: &[FieldSpec] = &[group(
     "switches",
     "Switches",
-    "One entry per switch. Routines and scenes can turn it on and off, like any switch. Numbers, choices, counters, timers, groups and meters are not part of this form: they are written in the hub's totem.toml file, and its settings list them.",
+    "One entry per switch. Routines and scenes can turn it on and off, like any switch. Numbers, choices, counters, timers, groups and meters are not part of this form: they are written in the hub's totem.toml file (the Helpers section of the integrations guide shows each one), and the settings list them once they are there.",
     HELPER_SWITCH_ITEMS,
     MAX_DEVICES,
 )];

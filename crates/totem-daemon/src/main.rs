@@ -862,6 +862,9 @@ fn run_check(flag: Option<&Path>) -> CliResult {
             display_name(id)
         );
     }
+    for (id, added) in &report.joined {
+        println!("  Note      {}", totem_daemon::managed::joined_note(id, *added));
+    }
     for file in &unusable {
         println!("{}", file.render());
     }

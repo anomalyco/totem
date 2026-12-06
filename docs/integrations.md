@@ -1652,7 +1652,10 @@ totem integrations add helpers --set switches.1.name="Guest mode" --set switches
 ```
 
 Each switch is kept at `/helpers/<name>`, like `/helpers/guest-mode`. Numbers, choice lists,
-counters, timers, groups and meters go in the configuration file, as below.
+counters, timers, groups and meters go in the configuration file, as below. Switches added with
+the form stay when you then write a `[helpers]` section: the hub uses them beside it, and a
+group may name them as members. From then on, change or remove those switches by writing them in
+the configuration file; `totemd check` says how many there are.
 
 **You need:** nothing.
 
@@ -1666,13 +1669,50 @@ enabled = true
 path = "/helpers/guest-mode"
 name = "Guest mode"
 initial = false
+
+[[helpers.input_numbers]]
+path = "/helpers/volume"
+name = "Volume"
+min = 0.0
+max = 100.0
+step = 1.0
+initial = 40.0
+
+[[helpers.input_selects]]
+path = "/helpers/house-mode"
+name = "House mode"
+options = ["home", "away", "night"]
+
+[[helpers.counters]]
+path = "/helpers/visits"
+name = "Visits"
+initial = 0
+step = 1
+
+[[helpers.timers]]
+path = "/helpers/tea-timer"
+name = "Tea timer"
+duration_secs = 300
+
+[[helpers.groups]]
+path = "/helpers/porch-group"
+name = "Porch group"
+kind = "switch"
+
+[[helpers.groups.members]]
+path = "/helpers/guest-mode"
+state_schema = "switch@1"
+
+[[helpers.groups.members]]
+path = "/helpers/porch-light"
+state_schema = "switch@1"
 ```
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `input_booleans`, `input_numbers`, `input_selects` | none | Switches, numbers with `min`, `max` and `step`, and choice lists with `options`. |
 | `counters`, `timers` | none | Counters with `step`, and timers with `duration_secs`. |
-| `groups` | none | A `kind` (`light`, `switch` or `binary_sensor`) and its `members`. |
+| `groups` | none | A `kind` (`light`, `switch` or `binary_sensor`) and its `members`, each a `path` and the `state_schema` it reports (`switch@1` for a switch). |
 | `utility_meters`, `aggregates` | none | Daily, weekly or monthly totals, and sums or averages of other readings. |
 
 Each helper's `path` must start with `/helpers/`.
