@@ -203,6 +203,10 @@ pub struct IntegrationChangeResponse {
     /// Status after the first start attempt, or after 10 seconds at most.
     pub integration: IntegrationStatus,
     pub source: SettingsSource,
+    /// Set when the saved file had been changed by hand since the hub last read it: one
+    /// sentence naming the copy of that version the hub kept before writing over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 /// Body of `PATCH /v1/integrations/{id}`: new values, or turning it off or on.

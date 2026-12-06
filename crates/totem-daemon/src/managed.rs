@@ -9,12 +9,22 @@
 //!
 //! Loading parses totem.toml first, then merges each saved file whose integration has no
 //! section there. totem.toml wins: a shadowed file is ignored and logged once. A file that
-//! does not parse, or that makes the merged configuration invalid, marks only its own
-//! integration failed; totem.toml errors stay fatal as before.
+//! does not parse, that makes the merged configuration invalid, or that cannot be read at all
+//! (a folder, a file the hub may not read) marks only its own integration failed, with the
+//! file named; totem.toml errors stay fatal as before.
+//!
+//! A person may edit these files. The hub reads them when it starts; an edit made while it
+//! runs is used at the next start, and `totem status` says which files changed since the hub
+//! read them. Before the hub writes or deletes a file whose bytes are not what it last read
+//! or wrote, or that it could not read, it keeps the person's version beside it as
+//! `<id>.toml.kept-<date>` ([`totem_adapter_config::kept`]) and says so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+use totem_adapter_config::kept;
 
 use crate::catalog::section_key;
 use crate::config::{ConfigError, DaemonConfig};
@@ -185,6 +195,12 @@ pub fn parse_managed<F>(id: &str, raw: &str, lookup: F) -> Result<DaemonConfig, 
 where
     F: Fn(&str) -> Option<String>,
 {
+    if let Some((version, line)) = kept::newer_version(raw) {
+        return Err(ConfigError::Validation(format!(
+            "line {line}: {}",
+            kept::newer_version_sentence(version)
+        )));
+    }
     let (raw, names) = split_names(raw)?;
     let raw = raw.as_str();
     let table: toml::Table = toml::from_str(raw)?;
@@ -261,7 +277,7 @@ where
             }
             Err(err) => ManagedEntry {
                 enabled: false,
-                problem: Some(problem_text(&err)),
+                problem: Some(problem_text_in(&err, &raw)),
                 names,
             },
         };
@@ -272,19 +288,88 @@ where
 
 /// One plain sentence for a saved file that could not be used.
 pub fn problem_text(err: &ConfigError) -> String {
-    let explanation = crate::config_report::explain(err);
+    problem_text_in(err, "")
+}
+
+/// [`problem_text`] for a file whose text is `raw`, naming the line where the file gives one.
+pub fn problem_text_in(err: &ConfigError, raw: &str) -> String {
+    let explanation = crate::config_report::explain_in(err, raw);
     format!(
         "The settings saved from the app or the totem command could not be used: {}",
         explanation.problem
     )
 }
 
+/// The bytes of each saved file as this process last read or wrote it, by path. A file whose
+/// bytes on disk differ was changed by hand since.
+static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Vec<u8>>>> = LazyLock::new(Default::default);
+
+fn remember(path: &Path, bytes: Option<&[u8]>) {
+    let mut known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match bytes {
+        Some(bytes) => known.insert(path.to_path_buf(), bytes.to_vec()),
+        None => known.remove(path),
+    };
+}
+
+/// Whether the file at `path` exists and is not what this process last read or wrote (or
+/// cannot be read at all).
+fn changed_by_hand(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => false,
+        Ok(_) => {
+            let known = KNOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::fs::read(path) {
+                Ok(bytes) => known.get(path) != Some(&bytes),
+                Err(_) => true,
+            }
+        }
+    }
+}
+
+/// Keeps `path` beside it when a person changed it since the hub last read or wrote it.
+/// Returns the kept copy; an error means the copy could not be made and nothing may be
+/// written.
+fn keep_if_changed(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !changed_by_hand(path) {
+        return Ok(None);
+    }
+    let copy = kept::keep_beside(path, &kept::stamp_now()).map_err(|err| {
+        std::io::Error::other(format!(
+            "{} was changed by hand and the hub could not keep a copy of it ({err}), so nothing was changed; move it away or fix it, then try again",
+            path.display()
+        ))
+    })?;
+    tracing::warn!(
+        "{}",
+        kept::kept_sentence(&path.display().to_string(), &copy.display().to_string())
+    );
+    Ok(Some(copy))
+}
+
+/// Every saved file in `<data_dir>/integrations/`: those read, and those that are there but
+/// could not be read, with why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedFiles {
+    /// `(id, contents)` of every file read, sorted.
+    pub files: Vec<(String, String)>,
+    /// `(id, why)` of every file that is there but could not be read, sorted.
+    pub unreadable: Vec<(String, String)>,
+}
+
 /// Reads every saved file in `<data_dir>/integrations/`, for integrations the app manages.
 pub fn read_files(data_dir: &Path) -> Vec<(String, String)> {
+    read_saved(data_dir).files
+}
+
+/// Reads every saved file in `<data_dir>/integrations/`, keeping the ones that could not be
+/// read (a folder, a file the hub may not read, text that is not UTF-8) so they are reported
+/// rather than silently left out.
+pub fn read_saved(data_dir: &Path) -> SavedFiles {
+    let mut saved = SavedFiles::default();
     let Ok(entries) = std::fs::read_dir(managed_dir(data_dir)) else {
-        return Vec::new();
+        return saved;
     };
-    let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -296,28 +381,81 @@ pub fn read_files(data_dir: &Path) -> Vec<(String, String)> {
         if name.starts_with('.') || !crate::catalog::addable_ids().any(|known| known == id) {
             continue;
         }
-        match std::fs::read_to_string(&path) {
-            Ok(raw) => files.push((id.to_string(), raw)),
-            Err(err) => {
+        let read = if path.is_dir() {
+            Err("it is a folder, not a file".to_string())
+        } else {
+            std::fs::read(&path)
+                .map_err(|err| crate::access::plain_io(&err))
+                .and_then(|bytes| {
+                    remember(&path, Some(&bytes));
+                    String::from_utf8(bytes).map_err(|_| "it is not plain UTF-8 text".to_string())
+                })
+        };
+        match read {
+            Ok(raw) => saved.files.push((id.to_string(), raw)),
+            Err(why) => {
                 tracing::warn!(
-                    "Could not read the settings saved from the app or the totem command for {}: {}",
+                    "Could not read the settings saved from the app or the totem command for {} in {}: {why}",
                     crate::integrations::display_name(id),
-                    crate::access::plain_io(&err)
+                    path.display()
                 );
+                saved.unreadable.push((id.to_string(), why));
             }
         }
     }
-    files.sort();
-    files
+    saved.files.sort();
+    saved.unreadable.sort();
+    saved
+}
+
+/// The ids of saved files whose bytes changed since this process read or wrote them: a hand
+/// edit the running hub does not use until it starts again.
+pub fn changed_since_read(data_dir: &Path) -> Vec<String> {
+    let known: Vec<PathBuf> = KNOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .filter(|path| path.parent() == Some(managed_dir(data_dir).as_path()))
+        .cloned()
+        .collect();
+    let mut ids: Vec<String> = known
+        .into_iter()
+        .filter(|path| path.exists() && changed_by_hand(path))
+        .filter_map(|path| {
+            path.file_name()?
+                .to_str()?
+                .strip_suffix(".toml")
+                .map(str::to_string)
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The copies kept of saved files changed by hand, until a person removes them.
+pub fn kept_copies(data_dir: &Path) -> Vec<PathBuf> {
+    kept::kept_copies(&managed_dir(data_dir))
 }
 
 /// Reads and merges the saved files for `base`, logging each shadowed file once.
 pub fn merge_managed(base: &DaemonConfig) -> MergeReport {
-    let report = merge_files(
-        base,
-        read_files(&base.daemon.data_dir),
-        |name| std::env::var(name).ok(),
-    );
+    let saved = read_saved(&base.daemon.data_dir);
+    let mut report = merge_files(base, saved.files, |name| std::env::var(name).ok());
+    for (id, why) in saved.unreadable {
+        if has_section(base, &id) {
+            continue;
+        }
+        report.managed.insert(
+            id.clone(),
+            ManagedEntry {
+                enabled: false,
+                problem: Some(format!(
+                    "The settings saved from the app or the totem command could not be read: {why}"
+                )),
+                names: BTreeMap::new(),
+            },
+        );
+    }
     for id in &report.shadowed {
         tracing::info!(
             "{} is set in totem.toml, so the settings saved from the app or the totem command are not used.",
@@ -328,7 +466,10 @@ pub fn merge_managed(base: &DaemonConfig) -> MergeReport {
 }
 
 /// Writes `contents` as `id`'s saved file: temp file (0600), fsync, rename.
-pub fn write_file(data_dir: &Path, id: &str, contents: &str) -> std::io::Result<()> {
+///
+/// When the file on disk was changed by hand since the hub last read or wrote it, or cannot
+/// be read, the person's version is kept beside it first and the kept copy is returned.
+pub fn write_file(data_dir: &Path, id: &str, contents: &str) -> std::io::Result<Option<PathBuf>> {
     let dir = managed_dir(data_dir);
     std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
@@ -337,6 +478,7 @@ pub fn write_file(data_dir: &Path, id: &str, contents: &str) -> std::io::Result<
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let target = managed_file(data_dir, id);
+    let kept = keep_if_changed(&target)?;
     let temporary = dir.join(format!(".{id}.toml.tmp.{}", uuid::Uuid::now_v7()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -356,17 +498,29 @@ pub fn write_file(data_dir: &Path, id: &str, contents: &str) -> std::io::Result<
         }
         Ok(())
     })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    match written {
+        Ok(()) => {
+            remember(&target, Some(contents.as_bytes()));
+            Ok(kept)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&temporary);
+            Err(err)
+        }
     }
-    written
 }
 
-/// Deletes `id`'s saved file, if there is one.
-pub fn remove_file(data_dir: &Path, id: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(managed_file(data_dir, id)) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+/// Deletes `id`'s saved file, if there is one, keeping it first when a person changed it
+/// since the hub last read or wrote it. Returns the kept copy.
+pub fn remove_file(data_dir: &Path, id: &str) -> std::io::Result<Option<PathBuf>> {
+    let target = managed_file(data_dir, id);
+    let kept = keep_if_changed(&target)?;
+    match std::fs::remove_file(&target) {
+        Ok(()) => {
+            remember(&target, None);
+            Ok(kept)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(kept),
         Err(err) => Err(err),
     }
 }
@@ -427,6 +581,137 @@ mod tests {
         assert!(report.config.mqtt.is_none());
         assert!(report.config.hue.is_none());
         assert_eq!(report.config.daemon.bind_addr, base.daemon.bind_addr);
+    }
+
+    fn kept_beside(dir: &Path, id: &str) -> Vec<Vec<u8>> {
+        let prefix = format!("{id}.toml.kept-");
+        let mut found: Vec<(String, Vec<u8>)> = std::fs::read_dir(managed_dir(dir))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+                    .map(|entry| {
+                        (
+                            entry.file_name().to_string_lossy().into_owned(),
+                            std::fs::read(entry.path()).unwrap_or_default(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        found.into_iter().map(|(_, bytes)| bytes).collect()
+    }
+
+    fn data_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("totem-managed-{}", uuid::Uuid::now_v7()))
+    }
+
+    #[test]
+    fn a_hand_edit_is_kept_before_the_hub_writes_over_it() {
+        let dir = data_dir();
+        write_file(&dir, "helpers", "[helpers]\nenabled = true\n").expect("first");
+        let hand = "[helpers]\nenabled = true\n\n[[helpers.input_booleans]]\nname = \"Hand switch\"\npath = \"/helpers/hand-switch\"\n";
+        std::fs::write(managed_file(&dir, "helpers"), hand).expect("hand edit");
+
+        write_file(&dir, "helpers", "[helpers]\nenabled = false\n").expect("change");
+
+        assert_eq!(
+            std::fs::read_to_string(managed_file(&dir, "helpers")).expect("file"),
+            "[helpers]\nenabled = false\n"
+        );
+        assert_eq!(kept_beside(&dir, "helpers"), vec![hand.as_bytes().to_vec()]);
+        // A kept copy is never read as an integration's settings.
+        assert_eq!(read_files(&dir).len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_the_hub_read_and_writes_again_keeps_nothing() {
+        let dir = data_dir();
+        std::fs::create_dir_all(managed_dir(&dir)).expect("dir");
+        std::fs::write(managed_file(&dir, "weather"), "[weather]\nenabled = true\n").expect("file");
+        assert_eq!(read_files(&dir).len(), 1);
+        write_file(&dir, "weather", "[weather]\nenabled = false\n").expect("change");
+        write_file(&dir, "weather", "[weather]\nenabled = true\n").expect("again");
+        assert!(kept_beside(&dir, "weather").is_empty());
+        assert!(kept_copies(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removing_a_hand_edited_file_keeps_it() {
+        let dir = data_dir();
+        write_file(&dir, "sun", "[sun]\nenabled = true\nlatitude = 1.0\nlongitude = 2.0\n").expect("first");
+        std::fs::write(managed_file(&dir, "sun"), "[sun]\nenabled = true\nlatitude = 52.0\nlongitude = 4.0\n").expect("hand");
+        remove_file(&dir, "sun").expect("remove");
+        assert!(!managed_file(&dir, "sun").exists());
+        assert_eq!(kept_beside(&dir, "sun").len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_is_kept_before_it_is_written_over() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = data_dir();
+        write_file(&dir, "helpers", "[helpers]\nenabled = true\n").expect("first");
+        let path = managed_file(&dir, "helpers");
+        std::fs::write(&path, "[helpers]\nenabled = true\n# SENTINEL SWITCH\n").expect("hand");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::read(&path).is_ok() {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        write_file(&dir, "helpers", "[helpers]\nenabled = false\n").expect("change");
+        let kept: Vec<PathBuf> = std::fs::read_dir(managed_dir(&dir))
+            .expect("dir")
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.to_string_lossy().contains(".kept-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        std::fs::set_permissions(&kept[0], std::fs::Permissions::from_mode(0o600)).expect("chmod back");
+        assert!(std::fs::read_to_string(&kept[0]).expect("kept").contains("SENTINEL SWITCH"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_or_unreadable_file_marks_its_integration_and_names_why() {
+        let dir = data_dir();
+        std::fs::create_dir_all(managed_dir(&dir).join("helpers.toml")).expect("folder");
+        let mut config = base("");
+        config.daemon.data_dir = dir.clone();
+        let report = merge_managed(&config);
+        let entry = report.managed.get("helpers").expect("helpers is reported, not dropped");
+        assert!(!entry.enabled);
+        assert!(entry.problem.as_deref().unwrap_or_default().contains("folder"), "{entry:?}");
+        assert!(managed_dir(&dir).join("helpers.toml").is_dir());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_problem_in_a_saved_file_names_its_line() {
+        let files = vec![(
+            "helpers".to_string(),
+            "[helpers]\nenabld = true\n".to_string(),
+        )];
+        let report = merge_files(&base(""), files, no_env);
+        let problem = report.managed["helpers"].problem.clone().unwrap_or_default();
+        assert!(problem.contains("line 2"), "{problem}");
+        assert!(problem.contains("enabld"), "{problem}");
+    }
+
+    #[test]
+    fn a_saved_file_from_a_newer_hub_is_refused() {
+        let files = vec![(
+            "weather".to_string(),
+            "version = 3\n[weather]\nenabled = true\nlatitude = 3.0\nlongitude = 4.0\n".to_string(),
+        )];
+        let report = merge_files(&base(""), files, no_env);
+        let problem = report.managed["weather"].problem.clone().unwrap_or_default();
+        assert!(problem.contains("newer"), "{problem}");
+        assert!(report.config.weather.is_none());
     }
 
     #[test]

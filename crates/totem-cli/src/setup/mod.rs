@@ -374,9 +374,17 @@ fn status_words(verb: &str, status: &IntegrationStatus) -> String {
 
 fn changed<W: Write>(hub: &Hub, out: &mut W, verb: &str, response: &IntegrationChangeResponse, after: &str) -> Done {
     if hub.json {
-        return json_out(out, &json!({ "ok": true, "integration": response.integration, "source": response.source }));
+        return json_out(
+            out,
+            &json!({ "ok": true, "integration": response.integration, "source": response.source, "kept": response.kept }),
+        );
     }
-    print(out, &format!("{}{after}\n", status_words(verb, &response.integration)))
+    let kept = response
+        .kept
+        .as_deref()
+        .map(|sentence| format!("Note: {}.\n", capitalise(sentence)))
+        .unwrap_or_default();
+    print(out, &format!("{}{after}\n{kept}", status_words(verb, &response.integration)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1103,5 +1111,14 @@ mod tests {
     fn the_apple_home_link_draws_as_a_qr_code() {
         let qr = qr_text("X-HM://0023ISYWYTOTM").expect("renders");
         assert!(qr.contains('#') && qr.lines().count() > 20);
+    }
+}
+
+/// `text` with its first letter in capitals.
+fn capitalise(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
