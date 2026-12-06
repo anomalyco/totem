@@ -76,6 +76,7 @@ members = [
     "crates/totem-adapter-sonoff",
     "crates/totem-adapter-meross",
     "crates/totem-adapter-govee",
+    "crates/totem-adapter-wiz",
     "crates/totem-adapter-bambu",
     "crates/totem-adapter-hvac",
     "examples/simulated-home",
