@@ -1196,14 +1196,39 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
             other => other,
         }
     })?;
+    let config_path = args.config_out.clone().unwrap_or_else(|| args.target_dir.join("totem.toml"));
+    let config_data_dir = restored_data_dir(&config_path);
+    let next = restore_next_words(config_data_dir.as_deref());
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&restore_json(&report))?);
+        let mut answer = restore_json(&report);
+        answer["config_data_dir"] = json!(config_data_dir);
+        answer["next"] = json!(next);
+        println!("{}", serde_json::to_string_pretty(&answer)?);
     } else {
         println!("Restored {} into {}", args.archive.display(), args.target_dir.display());
         println!("  Contains: {}", totem_daemon::backup::describe_contents(&report.manifest));
         println!("  Files written: {}", report.restored_files.len());
+        println!("Next: {next}");
     }
     Ok(())
+}
+
+/// The data folder the restored configuration at `config_path` names, as written there.
+fn restored_data_dir(config_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(config_path).ok()?;
+    let config: toml::Table = toml::from_str(&text).ok()?;
+    config.get("daemon")?.get("data_dir")?.as_str().map(str::to_owned)
+}
+
+/// What to do with a restored folder: it holds the backup's files, and its configuration still
+/// names the data folder of the hub the backup was made on.
+fn restore_next_words(config_data_dir: Option<&str>) -> String {
+    let names = config_data_dir
+        .map(|dir| format!(" Its totem.toml still names {dir} as its data folder, so a hub started with it as it is reads that folder, not this one."))
+        .unwrap_or_default();
+    format!(
+        "this folder holds the backup's files; it is not a hub's data folder yet.{names} Put the files in place as the Restore steps of the Backup and restore guide say, then run totemd check and start the hub."
+    )
 }
 
 fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
