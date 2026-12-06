@@ -28,10 +28,15 @@ fn schema(raw: &str) -> SchemaName {
 }
 
 async fn boot() -> RunningSimulatedHome {
+    boot_ticking(20).await
+}
+
+/// The demo hub with its simulation ticking every `tick_ms`.
+async fn boot_ticking(tick_ms: u64) -> RunningSimulatedHome {
     start_simulated_home(SimulatedHomeConfig {
         bind: "127.0.0.1:0".parse().expect("loopback"),
         homekit_port: 0,
-        tick_ms: 20,
+        tick_ms,
         ..SimulatedHomeConfig::default()
     })
     .await
@@ -175,5 +180,47 @@ async fn a_routine_unlock_on_the_demo_hub_happens_once_the_owner_allows_it() {
     assert!(!lock_target(&home));
     // An approval answers one request, once.
     assert!(home.bus.submit_approval(&PrincipalId::root(), answer(&ask, true)).is_err());
+    home.shutdown().await;
+}
+
+/// Whether the demo's ceiling lamp is on.
+fn lamp_on(home: &RunningSimulatedHome) -> bool {
+    let house = home.house.lock();
+    house
+        .devices()
+        .iter()
+        .find(|device| device.path.as_str() == "/simulated/rooms/living-room/ceiling-lamp")
+        .expect("the demo has a ceiling lamp")
+        .state
+        .on
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn running_a_demo_routine_by_hand_does_what_it_says() {
+    // No simulated motion while the test runs: only the run by hand can turn the lamp on.
+    let home = boot_ticking(3_600_000).await;
+    owner_request(
+        &home,
+        "/simulated/rooms/living-room/ceiling-lamp",
+        "switch.request@1",
+        json!({ "on": false }),
+    )
+    .await;
+    assert!(!lamp_on(&home));
+    let ran = owner_request(
+        &home,
+        "/adapters/flow",
+        "flow.run.request@1",
+        json!({ "id": "living-room-motion-light" }),
+    )
+    .await;
+    assert_eq!(ran.payload["ran"], json!(true), "{ran:?}");
+    tokio::time::timeout(WAIT, async {
+        while !lamp_on(&home) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the routine run by hand turns the lamp on");
     home.shutdown().await;
 }
