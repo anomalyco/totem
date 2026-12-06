@@ -45,6 +45,18 @@ fn backup_create_refuses_an_existing_file_unless_told_to_replace_it() {
         .output()
         .expect("run totemd init");
     assert!(init.status.success(), "{}", said(&init));
+    // The hub's own files, as a first start leaves them: a backup needs them all.
+    for files in [["vault", "list"], ["access", "list"]] {
+        let made = Command::new(env!("CARGO_BIN_EXE_totemd"))
+            .arg("--config")
+            .arg(&config)
+            .args(files)
+            .env("HOME", &home)
+            .env_remove("TOTEM_CONFIG")
+            .output()
+            .expect("run totemd");
+        assert!(made.status.success(), "{}", said(&made));
+    }
     let archive = home.join("home.totembak");
 
     let first = totemd(&home, &config, FIRST, &["backup", "create", "--output"], &archive);

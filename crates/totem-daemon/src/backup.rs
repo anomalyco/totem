@@ -245,9 +245,32 @@ pub struct HubBackupSources {
     pub homekit_pairing_path: Option<PathBuf>,
     /// Other files, each with the name it is restored under in `keys/`.
     pub extra_files: Vec<(String, PathBuf)>,
+    /// What the hub needs to come back that is not where the configuration puts it, in words,
+    /// with where it should be. A backup without it could not bring the hub back, so
+    /// [`HubBackupSources::require_complete`] refuses to make one.
+    pub missing: Vec<(String, PathBuf)>,
 }
 
 impl HubBackupSources {
+    /// `Ok` when nothing the hub needs is missing; otherwise the words that say what is
+    /// missing, where it should be, and what to do. Nothing is written then.
+    pub fn require_complete(&self) -> Result<(), String> {
+        if self.missing.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = self
+            .missing
+            .iter()
+            .map(|(what, path)| format!("{what} at {}", path.display()))
+            .collect();
+        Err(format!(
+            "no backup was made: the configuration names {}, and it is not there, so a backup \
+             could not bring the hub back. Fix: start the hub once with this configuration, or \
+             correct the path in totem.toml",
+            list.join(", and ")
+        ))
+    }
+
     /// Every file this backup reads, for checking coverage.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut files: Vec<PathBuf> = [
@@ -349,6 +372,36 @@ pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSour
         flows.sort();
         extra_files.extend(flows);
     }
+    // Pairings with Apple Home accessories kept where the configuration puts them.
+    let controller_stores = config
+        .homekit_controller
+        .iter()
+        .chain(config.homekit_controllers.iter())
+        .map(|section| section.pairing_store_path.clone());
+    for (index, file) in controller_stores.enumerate() {
+        let already = extra_files.iter().any(|(_, taken)| *taken == file);
+        if !already && file.exists() {
+            extra_files.push((format!("homekit-controller-pairings-{}.json", index + 1), file));
+        }
+    }
+    // What the hub cannot come back without, wherever the configuration puts it.
+    let mut missing = Vec::new();
+    if !config.daemon.state_db.exists() {
+        missing.push((
+            "the state database (devices, routines, scenes and access tokens)".to_string(),
+            config.daemon.state_db.clone(),
+        ));
+    }
+    if let Some(vault) = config.vault.as_ref().filter(|section| section.enabled) {
+        if !vault.path.exists() {
+            missing.push(("the vault".to_string(), vault.path.clone()));
+        }
+        let key = crate::access::vault_key_file(config);
+        let keyed_by_file = vault.passphrase.as_deref().is_none_or(|passphrase| passphrase.trim().is_empty());
+        if keyed_by_file && vault.path.exists() && !key.exists() {
+            missing.push(("the vault key".to_string(), key));
+        }
+    }
     let pairing_store = config.homekit_pairing_store();
     let rooms_file = config_root.join("rooms.toml");
     HubBackupSources {
@@ -365,7 +418,33 @@ pub fn hub_backup_sources(config: &crate::config::DaemonConfig) -> HubBackupSour
             .map(|section| section.path.clone()),
         homekit_pairing_path: pairing_store.exists().then_some(pairing_store),
         extra_files,
+        missing,
     }
+}
+
+/// Files the hub described by `config` writes that a backup leaves out on purpose, each with
+/// the reason: [`LEFT_OUT_OF_BACKUPS`] in the data folder, and the activity history and backup
+/// folder wherever the configuration puts them.
+pub fn hub_left_out(config: &crate::config::DaemonConfig) -> Vec<(PathBuf, &'static str)> {
+    let data_dir = &config.daemon.data_dir;
+    let mut left_out: Vec<(PathBuf, &'static str)> =
+        LEFT_OUT_OF_BACKUPS.iter().map(|(name, reason)| (data_dir.join(name), *reason)).collect();
+    let reason_of = |name: &str| {
+        LEFT_OUT_OF_BACKUPS
+            .iter()
+            .find(|(left, _)| *left == name)
+            .map_or("", |(_, reason)| *reason)
+    };
+    if let Some(path) = config.recorder.as_ref().and_then(|section| section.db_path.clone()) {
+        left_out.push((path, reason_of("recorder.db")));
+    }
+    if let Some(dir) = config.backup.as_ref().and_then(|section| section.archive_dir.clone()) {
+        left_out.push((dir.join(""), reason_of("backups/")));
+    }
+    let config_root = crate::runtime::configuration_root(config);
+    left_out.push((config_root.join("history").join(""), reason_of("config/history/")));
+    left_out.push((config_root.join(".lock"), reason_of("config/.lock")));
+    left_out
 }
 
 /// Names of what is already in `dir`, sorted; empty when `dir` is empty or does not exist.
@@ -495,9 +574,8 @@ pub fn describe_contents(manifest: &BackupManifest) -> String {
     if manifest.has_homekit_pairings {
         parts.push("Apple Home pairing".to_string());
     }
-    if !manifest.extra_key_files.is_empty() {
-        parts.push(count(manifest.extra_key_files.len(), "key file", "key files"));
-    }
+    // Each other file by the name it is restored under, so the list says exactly what is kept.
+    parts.extend(manifest.extra_key_files.iter().cloned());
     parts.join(", ")
 }
 

@@ -40,6 +40,18 @@ fn home_with_backup(label: &str) -> (PathBuf, PathBuf) {
         .output()
         .expect("run totemd init");
     assert!(init.status.success(), "{}", said(&init));
+    // The hub's own files, as a first start leaves them: a backup needs them all.
+    for files in [["vault", "list"], ["access", "list"]] {
+        let made = Command::new(env!("CARGO_BIN_EXE_totemd"))
+            .arg("--config")
+            .arg(home.join("totem.toml"))
+            .args(files)
+            .env("HOME", &home)
+            .env_remove("TOTEM_CONFIG")
+            .output()
+            .expect("run totemd");
+        assert!(made.status.success(), "{}", said(&made));
+    }
     // The hub's access token is one of the key files a backup carries.
     let config = std::fs::read_to_string(home.join("totem.toml")).expect("config");
     let data_dir = config
