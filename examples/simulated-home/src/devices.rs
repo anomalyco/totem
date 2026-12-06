@@ -186,6 +186,28 @@ pub struct DeviceState {
     pub energy_kwh: f64,
     /// Ticks a transient detection stays asserted before clearing itself.
     pub hold_ticks: u32,
+    /// Blind slat tilt in degrees, -90 to 90 (`blind@1`).
+    pub tilt: i16,
+    /// Blind slat tilt asked for, in degrees (`blind@1`).
+    pub tilt_target: i16,
+    /// Vertical slat tilt in degrees, -90 to 90 (`blind@1`).
+    pub vertical_tilt: i16,
+    /// Vertical slat tilt asked for, in degrees (`blind@1`).
+    pub vertical_tilt_target: i16,
+    /// Whether the fan swings (`fan@1`).
+    pub swing: bool,
+    /// Fan rotation: 0 clockwise, 1 counterclockwise (`fan@1`).
+    pub direction: u8,
+    /// Fan mode: 0 manual, 1 auto (`fan@1`).
+    pub fan_auto: u8,
+    /// Whether the fan's own buttons are locked (`fan@1`).
+    pub child_lock: u8,
+    /// Thermostat: cool above this, in Celsius, when set to auto (`thermostat@1`).
+    pub cooling_threshold: f64,
+    /// Thermostat: heat below this, in Celsius, when set to auto (`thermostat@1`).
+    pub heating_threshold: f64,
+    /// Thermostat humidity setpoint in percent (`thermostat@1`).
+    pub target_humidity: f64,
 }
 
 impl Default for DeviceState {
@@ -225,6 +247,17 @@ impl Default for DeviceState {
             power_watts: 320.0,
             energy_kwh: 0.0,
             hold_ticks: 0,
+            tilt: 0,
+            tilt_target: 0,
+            vertical_tilt: 0,
+            vertical_tilt_target: 0,
+            swing: false,
+            direction: 0,
+            fan_auto: 0,
+            child_lock: 0,
+            cooling_threshold: 24.0,
+            heating_threshold: 20.0,
+            target_humidity: 45.0,
         }
     }
 }

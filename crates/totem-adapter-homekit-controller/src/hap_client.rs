@@ -735,6 +735,27 @@ impl HapClient {
         Ok(serde_json::from_slice(&message.body)?)
     }
 
+    /// [`HapClient::get_characteristics`], returning the place the reader read the answer at,
+    /// in the same order as the positions [`HapClient::take_event_rx`] delivers.
+    pub async fn get_characteristics_positioned(
+        &self,
+        ids: &[(u64, u64)],
+    ) -> Result<(u64, Value), ControllerError> {
+        if ids.is_empty() || ids.len() > MAX_IDS_PER_REQUEST {
+            return Err(ControllerError::Protocol(format!(
+                "characteristic read requires 1..={MAX_IDS_PER_REQUEST} ids"
+            )));
+        }
+        let target = format!("/characteristics?id={}", join_ids(ids));
+        let (position, message) = self.request_positioned("GET", &target, None, &[]).await?;
+        if message.status != 200 && message.status != 207 {
+            return Err(ControllerError::HttpStatus {
+                status: message.status,
+            });
+        }
+        Ok((position, serde_json::from_slice(&message.body)?))
+    }
+
     /// Subscribes to `EVENT/1.0` pushes for every `(aid, iid)` in bounded batches.
     pub async fn subscribe_characteristics(
         &self,

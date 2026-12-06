@@ -186,15 +186,7 @@ pub fn evaluate_condition_in(
             is_time_only(predicate, 0)
                 && crate::eval::evaluate_predicate_on_payload_in(predicate, trigger, &clock, zone)
         }
-        StateCondition::Sun { daytime } => {
-            let Ok(schema) = SchemaName::parse(SUN_STATE_SCHEMA) else {
-                return false;
-            };
-            lookup
-                .latest_of_schema(&schema)
-                .and_then(|payload| payload.get("above_horizon").and_then(Value::as_bool))
-                .is_some_and(|up| up == *daytime)
-        }
+        StateCondition::Sun { daytime } => sun_is_up(lookup, now).is_some_and(|up| up == *daytime),
         StateCondition::State {
             path,
             schema,
@@ -202,6 +194,24 @@ pub fn evaluate_condition_in(
         } => lookup.latest(path, schema).is_some_and(|payload| {
             crate::eval::evaluate_predicate_on_payload_in(predicate, trigger, &payload, zone)
         }),
+    }
+}
+
+/// Whether the sun is up at `now`, by the last sun report: `None` when there is none, or when
+/// the report is past the change it said comes next (it set, or rose, since). That report is
+/// the last one kept from a Sun integration that was removed or stopped, and says nothing about
+/// now.
+fn sun_is_up(lookup: &dyn StateLookup, now: DateTime<Utc>) -> Option<bool> {
+    let schema = SchemaName::parse(SUN_STATE_SCHEMA).ok()?;
+    let payload = lookup.latest_of_schema(&schema)?;
+    let up = payload.get("above_horizon").and_then(Value::as_bool)?;
+    let next_change = payload
+        .get(if up { "next_setting" } else { "next_rising" })
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok());
+    match next_change {
+        Some(change) if now >= change.with_timezone(&Utc) => None,
+        _ => Some(up),
     }
 }
 
@@ -217,6 +227,15 @@ pub fn reading_missing(condition: &StateCondition, lookup: &dyn StateLookup) -> 
                 .is_none()
         }),
         StateCondition::State { path, schema, .. } => lookup.latest(path, schema).is_none(),
+    }
+}
+
+/// [`reading_missing`] at `now`: a sun report past the change it said comes next is no
+/// reading either.
+pub fn reading_missing_at(condition: &StateCondition, lookup: &dyn StateLookup, now: DateTime<Utc>) -> bool {
+    match condition {
+        StateCondition::Sun { .. } => sun_is_up(lookup, now).is_none(),
+        other => reading_missing(other, lookup),
     }
 }
 
@@ -282,6 +301,26 @@ mod tests {
         states.set(&path("/hall/thermo"), &schema("temperature@1"), json!({ "celsius": 21.5 }));
         states.set(&path("/people/house"), &schema("presence.house@1"), json!({ "occupied": false }));
         states
+    }
+
+    #[test]
+    fn a_sun_reading_past_its_own_next_change_is_no_reading() {
+        // The last report, kept after the Sun integration was removed: up, setting at 16:50.
+        let mut stale = ObservedStates::new();
+        stale.set(
+            &path("/astronomy/sun"),
+            &schema("sun@1"),
+            json!({ "above_horizon": true, "next_setting": "2026-12-07T16:50:00Z", "next_rising": "2026-12-08T07:40:00Z" }),
+        );
+        let night = StateCondition::Sun { daytime: false };
+        let day = StateCondition::Sun { daytime: true };
+        // Before it sets, the report still holds.
+        assert!(!reading_missing_at(&night, &stale, at(15, 0)));
+        assert!(evaluate_condition(&day, &trigger(), at(15, 0), &stale));
+        // After, nothing tells whether it is dark: neither "it isn't dark" nor "it is day".
+        assert!(reading_missing_at(&night, &stale, at(17, 55)));
+        assert!(!evaluate_condition(&day, &trigger(), at(17, 55), &stale));
+        assert!(!evaluate_condition(&night, &trigger(), at(17, 55), &stale));
     }
 
     #[test]

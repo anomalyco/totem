@@ -627,7 +627,6 @@ const NOISE_NAMESPACES: &[&str] = &[
     "astronomy",
     "energy",
     "weather",
-    "simulated",
     "unassigned",
     "hassio",
     "backup",
@@ -1707,6 +1706,67 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
         }
     }
     Some(days)
+}
+
+/// Lowest and highest temperature a thermostat is set to, in Celsius.
+const THERMOSTAT_CELSIUS: (f64, f64) = (5.0, 35.0);
+
+/// What a thermostat is set to, read from what follows "to": a mode (`heat`, `cool`, `auto`,
+/// `off`) or a temperature, in Celsius or Fahrenheit, with or without a degree sign or unit.
+/// A number with no unit is Celsius, unless only Fahrenheit makes it a room's temperature
+/// (`72`). The answer is the payload; a temperature no thermostat takes is a question.
+fn read_thermostat_setting(raw: &str) -> Result<Value, String> {
+    let text: String = raw
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '°' | 'º' | '˚'))
+        .collect();
+    let mode = match text.as_str() {
+        "heat" | "heating" => Some("heat"),
+        "cool" | "cooling" => Some("cool"),
+        "auto" | "automatic" => Some("auto"),
+        "off" => Some("off"),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        return Ok(json!({ "mode": mode }));
+    }
+    let split = text.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let shown = raw.trim();
+    let Ok(value) = number.parse::<f64>() else {
+        return Err(format!(
+            "What should the thermostat be set to? Say a temperature, like 21 or 70°F, or heat, cool, auto or off, not \"{}\".",
+            clip(shown, 24)
+        ));
+    };
+    let unit = unit.strip_prefix("degrees").or_else(|| unit.strip_prefix("degree")).or_else(|| unit.strip_prefix("deg")).unwrap_or(unit);
+    let fahrenheit = match unit {
+        "c" | "celsius" | "centigrade" => false,
+        "f" | "fahrenheit" => true,
+        "" => {
+            let (low, high) = THERMOSTAT_CELSIUS;
+            !(low..=high).contains(&value) && (41.0..=95.0).contains(&value)
+        }
+        _ => {
+            return Err(format!(
+                "What unit is \"{}\"? Say it in °C or °F, like 21°C or 70°F.",
+                clip(shown, 24)
+            ))
+        }
+    };
+    let celsius = if fahrenheit { (value - 32.0) * 5.0 / 9.0 } else { value };
+    let celsius = (celsius * 10.0).round() / 10.0;
+    let (low, high) = THERMOSTAT_CELSIUS;
+    if !(low..=high).contains(&celsius) {
+        return Err(format!(
+            "A thermostat is set between {low:.0} and {high:.0} °C (41 and 95 °F), not \"{}\". What temperature should it be?",
+            clip(shown, 24)
+        ));
+    }
+    Ok(json!({ "target_celsius": celsius }))
 }
 
 // ---------------------------------------------------------------------------
@@ -4613,6 +4673,90 @@ impl Parser<'_> {
         })
     }
 
+    /// The thermostat `toks` names: a device that takes a thermostat's settings, or, for
+    /// "the heating" or "the air conditioning", the home's one thermostat.
+    fn thermostat_named(&self, toks: &[usize]) -> Option<(usize, &'static str)> {
+        const SCHEMAS: &[&str] = &["thermostat@1", "thermostat.request@1"];
+        let schema_of = |i: usize| {
+            let thing = &self.index.things[i];
+            SCHEMAS.iter().copied().find(|schema| thing.accepted.iter().any(|s| s == schema))
+        };
+        if let Pick::One(i) = self.resolve_toks(toks) {
+            return schema_of(i).map(|schema| (i, schema));
+        }
+        let words: Vec<&str> = toks
+            .iter()
+            .filter(|gi| !self.lex.quoted(**gi))
+            .map(|gi| self.lex.word(*gi))
+            .filter(|w| !DETERMINERS.contains(w))
+            .collect();
+        let general = matches!(
+            words.join(" ").as_str(),
+            "heating" | "heat" | "heater" | "cooling" | "air conditioning" | "ac" | "a c" | "aircon"
+        );
+        if !general {
+            return None;
+        }
+        let mut all = (0..self.index.things.len()).filter_map(|i| schema_of(i).map(|schema| (i, schema)));
+        let first = all.next()?;
+        all.next().is_none().then_some(first)
+    }
+
+    /// `set the thermostat to 22`, `to 72°F`, `to heat`, `turn off the thermostat`, `turn the
+    /// heating off`: a thermostat's temperature or mode. `None` when the device named is not a
+    /// thermostat, so the words are read another way.
+    fn try_thermostat(&self, toks: &[usize]) -> Option<ChunkOut> {
+        let word = |k: usize| toks.get(k).filter(|gi| !self.lex.quoted(**gi)).map_or("", |gi| self.lex.word(*gi));
+        let n = toks.len();
+        if n < 2 {
+            return None;
+        }
+        // (the thermostat's words, what it is set to)
+        let (target, value): (&[usize], String) = match word(0) {
+            "set" | "change" | "turn" | "put" => {
+                if word(0) == "turn" && word(1) == "off" {
+                    (&toks[2..], "off".to_owned())
+                } else if word(0) == "turn" && word(n - 1) == "off" {
+                    (&toks[1..n - 1], "off".to_owned())
+                } else {
+                    let to = (2..n).rev().find(|p| word(*p) == "to")?;
+                    if to + 1 >= n {
+                        return None;
+                    }
+                    let raw = self.lex.raw(self.lex.tok_start(toks[to + 1]), self.lex.tok_end(toks[n - 1]));
+                    (&toks[1..to], raw)
+                }
+            }
+            "switch" if word(1) == "off" => (&toks[2..], "off".to_owned()),
+            _ => return None,
+        };
+        let (i, schema) = self.thermostat_named(target)?;
+        let thing = &self.index.things[i];
+        let payload = match read_thermostat_setting(&value) {
+            Ok(payload) => payload,
+            Err(question) => {
+                return Some(ChunkOut {
+                    questions: vec![question],
+                    ..ChunkOut::default()
+                })
+            }
+        };
+        Some(ChunkOut {
+            action: Some(ParsedAction {
+                verb: ParsedVerb::Request,
+                target_path: Some(thing.path.clone()),
+                target_label: thing.label.clone(),
+                level_pct: None,
+                message: None,
+                colour: None,
+                wait_seconds: None,
+                request: Some(crate::model::ActionRequest { schema: schema.to_owned(), payload }),
+            }),
+            verb: Some(ParsedVerb::Request),
+            ..ChunkOut::default()
+        })
+    }
+
     /// `set the living lamp to blue`, `turn the hall light warm white`.
     fn try_colour(&self, toks: &[usize]) -> Option<ChunkOut> {
         if toks.iter().any(|gi| self.lex.quoted(*gi)) {
@@ -4893,6 +5037,9 @@ impl Parser<'_> {
             return out;
         }
         if let Some(out) = self.try_helper(toks) {
+            return out;
+        }
+        if let Some(out) = self.try_thermostat(toks) {
             return out;
         }
         if let Some(out) = self.try_colour(toks) {

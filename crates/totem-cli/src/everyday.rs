@@ -1322,7 +1322,11 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
         unresolved: count("unresolved"),
         no_answer,
         not_sent,
-        refused_names: names("refused_paths"),
+        refused_names: refused_with_reasons(
+            &devices,
+            result.get("refused").unwrap_or(&Value::Null),
+            result.get("refused_paths").unwrap_or(&Value::Null),
+        ),
         no_answer_names: names("no_answer_paths"),
         not_sent_names: names("not_sent_paths"),
         gone_names: names("unresolved_paths"),
@@ -1342,7 +1346,18 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
                 "unresolved": count("unresolved"),
                 "no_answer": no_answer,
                 "not_sent": not_sent,
-                "refused_devices": outcome.refused_names,
+                "refused_devices": names("refused_paths"),
+                "refused": result.get("refused").and_then(Value::as_array).map(|all| {
+                    all.iter()
+                        .map(|item| {
+                            let path = item.get("path").cloned().unwrap_or(Value::Null);
+                            json!({
+                                "device": names_for_paths(&devices, &json!([path])).pop(),
+                                "reason": item.get("reason").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                }).unwrap_or_default(),
                 "no_answer_devices": outcome.no_answer_names,
                 "not_sent_devices": outcome.not_sent_names,
                 "gone_devices": outcome.gone_names,
@@ -1415,6 +1430,34 @@ fn names_for_paths(devices: &[Device], paths: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Each device that refused a setting, by name, with why when the hub said: "Blinds: it does
+/// not take that value", or the reason alone when it already names the device.
+fn refused_with_reasons(devices: &[Device], refused: &Value, paths: &Value) -> Vec<String> {
+    let names = names_for_paths(devices, paths);
+    let path_list: Vec<&str> = paths.as_array().map(|p| p.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    names
+        .into_iter()
+        .zip(path_list)
+        .map(|(name, path)| {
+            let reasons: Vec<String> = refused
+                .as_array()
+                .map(|all| {
+                    all.iter()
+                        .filter(|item| item.get("path").and_then(Value::as_str) == Some(path))
+                        .filter_map(|item| item.get("reason").and_then(Value::as_str))
+                        .map(sanitize_terminal)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match reasons.first() {
+                None => name,
+                Some(reason) if reason.starts_with(&name) => reason.clone(),
+                Some(reason) => format!("{name}: {reason}"),
+            }
+        })
+        .collect()
+}
+
 /// What activating a scene did, setting by setting, as the routines engine answers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SceneOutcome {
@@ -1480,7 +1523,12 @@ fn activated_line(name: &str, devices: usize, outcome: &SceneOutcome) -> String 
     let total = requested.saturating_add(unresolved);
     let mut line = format!("Activated {name}: {confirmed} of {total} settings applied");
     if rejected > 0 {
-        line.push_str(&format!(", {rejected} refused{}", named(refused_names)));
+        let refused = if refused_names.iter().any(|name| name.contains(':')) {
+            format!(" ({})", refused_names.join("; "))
+        } else {
+            named(refused_names)
+        };
+        line.push_str(&format!(", {rejected} refused{refused}"));
     }
     if no_answer > 0 {
         line.push_str(&format!(", {no_answer} sent with no answer in time{}", named(no_answer_names)));
@@ -1845,6 +1893,21 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                 )),
                 _ => None,
             }
+        } else if schema == "scene.run@1" {
+            // A scene whose device refused a setting: which, and why.
+            let payload = &event.payload;
+            let name = payload.get("scene_name").and_then(Value::as_str).unwrap_or("A scene").to_owned();
+            let devices: Vec<Device> = known.values().cloned().collect();
+            let paths: Vec<Value> = payload
+                .get("refused")
+                .and_then(Value::as_array)
+                .map(|all| all.iter().filter_map(|item| item.get("path").cloned()).collect())
+                .unwrap_or_default();
+            let refused = refused_with_reasons(&devices, payload.get("refused").unwrap_or(&Value::Null), &Value::Array(paths));
+            Some((
+                json!({ "type": "scene", "time": time, "scene": { "id": payload.get("scene_id"), "name": name }, "refused": refused }),
+                format!("{}  Scene  {name}: refused {}", clock(time, home.as_ref()), refused.join("; ")),
+            ))
         } else if schema == "routine.run@1" {
             // A routine that did not run as planned: missed, late, or a step not done.
             let payload = &event.payload;
@@ -2465,6 +2528,31 @@ mod tests {
         let scene = json!({ "correlation_id": "01a24845-e881-770c-9f75-6732e2846493", "scene_name": "Night" });
         assert_eq!(routine_that_asked(&scene), None);
         assert_eq!(routine_that_asked(&json!({ "routine_name": "No id" })), None);
+    }
+
+    #[test]
+    fn a_refused_setting_is_told_with_its_reason() {
+        let devices = vec![device_named("/homekit/blinds", "Blinds"), device_named("/homekit/fan", "Ceiling Fan")];
+        let refused = json!([
+            { "path": "/homekit/blinds", "reason": "Blinds did not take its tilt: the device does not take that value" },
+            { "path": "/homekit/fan", "reason": "not allowed for the one who activated the scene" }
+        ]);
+        let outcome = SceneOutcome {
+            requested: 3,
+            confirmed: 1,
+            rejected: 2,
+            refused_names: refused_with_reasons(&devices, &refused, &json!(["/homekit/blinds", "/homekit/fan"])),
+            ..SceneOutcome::default()
+        };
+        assert_eq!(
+            activated_line("Evening", 3, &outcome),
+            "Activated Evening: 1 of 3 settings applied, 2 refused (Blinds did not take its tilt: the device does not take that value; Ceiling Fan: not allowed for the one who activated the scene)\n"
+        );
+        // An answer from an older hub, without reasons, still names the devices.
+        assert_eq!(
+            refused_with_reasons(&devices, &Value::Null, &json!(["/homekit/fan"])),
+            vec!["Ceiling Fan".to_owned()]
+        );
     }
 
     #[test]

@@ -105,8 +105,43 @@ pub fn scene_rename_response_schema_name() -> SchemaName {
 }
 
 /// Returns all Scene schema descriptors registered by the Flow Engine Adapter.
+/// Schema of the fact the engine publishes when a scene's device refused a setting, so the
+/// home's activity says which and why.
+pub const SCENE_RUN_SCHEMA: &str = "scene.run@1";
+
+/// The `scene.run@1` schema name.
+pub fn scene_run_schema_name() -> SchemaName {
+    SchemaName::parse(SCENE_RUN_SCHEMA).expect("static schema valid")
+}
+
+/// The `scene.run@1` payload: the scene, and each refused setting with why.
+pub fn scene_run_payload(id: &str, name: &str, refused: &[SceneRefused]) -> Value {
+    json!({ "scene_id": id, "scene_name": name, "refused": refused })
+}
+
 pub fn scene_management_schemas() -> Vec<Schema> {
     vec![
+        Schema::new(
+            scene_run_schema_name(),
+            json!({
+                "type": "object",
+                "required": ["scene_id", "scene_name", "refused"],
+                "properties": {
+                    "scene_id": { "type": "string" },
+                    "scene_name": { "type": "string" },
+                    "refused": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["path", "reason"],
+                            "properties": { "path": { "type": "string" }, "reason": { "type": "string" } }
+                        }
+                    }
+                }
+            }),
+        )
+        .with_retained(false)
+        .with_description("A scene was activated and a device refused a setting: which, and why"),
         Schema::new(
             scene_capture_request_schema_name(),
             json!({ "type": "object", "required": ["id", "name"] }),
@@ -399,8 +434,18 @@ pub struct SceneActivateResponse {
     /// The devices, by path, whose setting waits for a person to allow it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_approval_paths: Vec<String>,
+    /// Each refused setting, by device path, with why in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<SceneRefused>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// A setting a device refused when a scene was activated, and why, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SceneRefused {
+    pub path: String,
+    pub reason: String,
 }
 
 /// Payload of `scene.list.request@1`.
@@ -717,6 +762,61 @@ pub struct SceneLeftOut {
     pub reason: String,
 }
 
+/// Fields of a state that are only ever readings: what a device says about itself, never
+/// something it takes back. `(family, field)`.
+const READINGS: &[(&str, &str)] = &[
+    ("thermostat", "current_celsius"),
+    ("thermostat", "current_temp"),
+    ("thermostat", "current_mode"),
+    ("thermostat", "hvac_action"),
+    ("thermostat", "humidity_percent"),
+    ("thermostat", "current_humidity"),
+    ("blind", "state"),
+    ("blind", "obstructed"),
+    ("cover", "obstructed"),
+    ("fan", "state"),
+    ("outlet", "in_use"),
+    ("security_system", "alarm_type"),
+];
+
+/// Fields that are where a device is now, read back as its target when the state carries
+/// the target too: `(family, reading, target)`. Putting back the target is what sets it.
+const READ_WITH_TARGET: &[(&str, &str, &str)] = &[
+    ("blind", "position", "target_position"),
+    ("blind", "tilt", "target_tilt"),
+    ("blind", "vertical_tilt", "target_vertical_tilt"),
+    ("security_system", "state", "target_state"),
+];
+
+/// What of a device's reported `payload` a scene can set back: its readings (a room's
+/// temperature, whether a fan is blowing right now, a blind's current tilt when its target
+/// tilt is there too) are left out, because a device refuses them. `None` when nothing is
+/// left to set.
+pub fn settable_part(schema: &SchemaName, payload: &Value) -> Option<Value> {
+    let Value::Object(fields) = payload else {
+        return Some(payload.clone());
+    };
+    let family = schema.family();
+    let kept: serde_json::Map<String, Value> = fields
+        .iter()
+        .filter(|(key, _)| {
+            !READINGS.iter().any(|(f, field)| *f == family && field == key)
+                && !READ_WITH_TARGET.iter().any(|(f, reading, target)| {
+                    *f == family && reading == key && fields.contains_key(*target)
+                })
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(Value::Object(kept))
+    }
+}
+
+/// Why a device was left out of a scene when it has nothing that can be set back.
+pub const LEFT_OUT_ONLY_READINGS: &str = "it only reports readings, nothing a scene can set back";
+
 /// Whether `entry` repeats another state the same device is kept under in `entries`.
 fn is_repeat(entry: &SceneEntry, entries: &[SceneEntry]) -> bool {
     REPEATED_STATES.iter().any(|(repeat, original)| {
@@ -874,6 +974,65 @@ pub fn build_scene_activation_events(
 
     unresolved_paths.sort();
     SceneActivationPlan { events, unresolved, unresolved_paths }
+}
+
+#[cfg(test)]
+mod settable_tests {
+    use super::*;
+
+    fn schema(raw: &str) -> SchemaName {
+        SchemaName::parse(raw).expect("schema")
+    }
+
+    #[test]
+    fn a_scene_keeps_only_what_can_be_set_back() {
+        // What a HomeKit blind reports: its current tilt and position are readings, its
+        // targets are what is set.
+        let blind = json!({
+            "position": 0.5, "state": "stopped", "obstructed": false,
+            "target_position": 0.5, "tilt": 0.5, "target_tilt": 0.5,
+            "vertical_tilt": 0.5, "target_vertical_tilt": 0.5
+        });
+        assert_eq!(
+            settable_part(&schema("blind@1"), &blind),
+            Some(json!({ "target_position": 0.5, "target_tilt": 0.5, "target_vertical_tilt": 0.5 }))
+        );
+        let fan = json!({
+            "direction": "clockwise", "mode": "manual", "on": true, "speed": 40.0,
+            "state": "inactive", "swing": false
+        });
+        assert_eq!(
+            settable_part(&schema("fan@1"), &fan),
+            Some(json!({ "direction": "clockwise", "mode": "manual", "on": true, "speed": 40.0, "swing": false }))
+        );
+        let thermostat = json!({
+            "mode": "heat", "target_celsius": 21.0, "current_celsius": 20.4,
+            "hvac_action": "heating", "humidity_percent": 44.0, "display_units": "celsius"
+        });
+        assert_eq!(
+            settable_part(&schema("thermostat@1"), &thermostat),
+            Some(json!({ "mode": "heat", "target_celsius": 21.0, "display_units": "celsius" }))
+        );
+        assert_eq!(
+            settable_part(&schema("outlet@1"), &json!({ "on": true, "in_use": true })),
+            Some(json!({ "on": true }))
+        );
+        // A blind that reports only where it is, with no target, is put back by position.
+        assert_eq!(
+            settable_part(&schema("blind@1"), &json!({ "position": 0.3, "state": "stopped" })),
+            Some(json!({ "position": 0.3 }))
+        );
+        // Nothing but readings: nothing to put back.
+        assert_eq!(
+            settable_part(&schema("thermostat@1"), &json!({ "current_celsius": 20.0, "hvac_action": "idle" })),
+            None
+        );
+        // Other states are kept whole.
+        assert_eq!(
+            settable_part(&schema("switch@1"), &json!({ "on": true })),
+            Some(json!({ "on": true }))
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1306,12 +1465,13 @@ mod tests {
     #[test]
     fn scene_management_schemas_cover_every_scene_name() {
         let schemas = scene_management_schemas();
-        assert_eq!(schemas.len(), 10);
+        assert_eq!(schemas.len(), 11);
         let names: Vec<String> = schemas
             .iter()
             .map(|s| s.name.as_str().to_string())
             .collect();
         for expected in [
+            SCENE_RUN_SCHEMA,
             SCENE_CAPTURE_REQUEST_SCHEMA,
             SCENE_CAPTURE_RESPONSE_SCHEMA,
             SCENE_ACTIVATE_REQUEST_SCHEMA,

@@ -137,7 +137,6 @@ pub fn render(input: &BannerInput<'_>) -> String {
         1 => "1 integration".to_string(),
         n => format!("{n} integrations"),
     };
-    out.push_str(&format!("  {:<10}{running_text}\n", "Running"));
     // The hub is up before its integrations know whether their devices answer.
     let starting: Vec<&str> = input
         .integrations
@@ -145,6 +144,11 @@ pub fn render(input: &BannerInput<'_>) -> String {
         .filter(|status| status.state == IntegrationState::Starting)
         .map(|status| status.name.as_str())
         .collect();
+    // While every integration is still starting, the Starting line says it: "0 running" would
+    // read as if none worked.
+    if running > 0 || starting.is_empty() {
+        out.push_str(&format!("  {:<10}{running_text}\n", "Running"));
+    }
     if !starting.is_empty() {
         out.push_str(&format!(
             "  {:<10}{} (each says here when it works, or what is wrong)\n",
@@ -197,6 +201,20 @@ mod tests {
              \x20 Running   1 integration\n\
              \x20 Problem   hue: could not reach the bridge at 192.0.2.5 (retrying in 30s)\n"
         );
+    }
+
+    #[test]
+    fn the_first_start_says_what_is_starting_never_zero_running() {
+        let discovery = IntegrationStatus::starting("discovery", 0);
+        let text = render(&BannerInput {
+            version: "0.1.0",
+            http_addr: "127.0.0.1:8787".parse().expect("addr"),
+            integrations: vec![&discovery],
+            homekit: false,
+            now_ms: 0,
+        });
+        assert!(!text.contains("0 integrations"), "{text}");
+        assert!(text.contains("  Starting  Device discovery (each says here when it works, or what is wrong)\n"), "{text}");
     }
 
     #[test]

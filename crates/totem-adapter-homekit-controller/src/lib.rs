@@ -797,8 +797,11 @@ async fn handle_request(
         .write_plan(&path, &schema, &payload)
         .ok_or_else(|| {
             SdkError::handler(
-                "unsupported_write",
-                format!("schema '{schema}' is not writable at '{path}'"),
+                "not_supported",
+                format!(
+                    "{} can't set any of that: it only reports it, or takes other settings",
+                    active.projection.thing_name(&path)
+                ),
             )
         })?;
 
@@ -807,8 +810,13 @@ async fn handle_request(
         .client
         .put_characteristics_positioned(&plan.body)
         .await
-        .map_err(|error| {
-            SdkError::handler(format!("homekit_{}", error.code()), error.to_string())
+        .map_err(|error| match error {
+            // The accessory refused one setting: say which, and why, in words.
+            ControllerError::CharacteristicStatus { aid, iid, status } => {
+                let (code, words) = active.projection.refusal_words(&path, aid, iid, status);
+                SdkError::handler(code, words)
+            }
+            error => SdkError::handler(format!("homekit_{}", error.code()), error.to_string()),
         })?;
 
     // Only non-Critical, fully-specified schemas may echo the requested state as a
@@ -826,14 +834,55 @@ async fn handle_request(
     // A Fact that the bus refuses (for example an unpinned `SafetyClass::Critical`
     // Grant) must never turn a physically successful actuation into a reported
     // failure: reporting it would invite the caller to retry and double-actuate.
-    if !emits_write_fact(&schema, plan.complete) {
+    // An accessory never pushes the effects of a write back to the controller that made it
+    // (HAP R2 Section 6.8), so a thermostat that stops heating once set to its room's
+    // temperature would never be seen to. What the device reports is read again, after the
+    // write, and taken like a push. A protected kind is left to its own report.
+    let read_back = !matches!(
+        schema.family(),
+        "lock" | "cover" | "door" | "valve" | "security_system"
+    );
+    let response = write_answer(&active, &request, &schema, &path, &plan, command, position);
+    if read_back {
+        let ids = active.projection.readable_ids(&path);
+        if !ids.is_empty() {
+            match active.client.get_characteristics_positioned(&ids).await {
+                Ok((read_at, value)) => emit_read_back(
+                    &request,
+                    &active.words,
+                    read_at,
+                    &path,
+                    active.projection.event_updates(&value),
+                ),
+                Err(error) => tracing::debug!(
+                    path = %path,
+                    error = %error,
+                    "A HomeKit accessory took a change, but reading it again failed"
+                ),
+            }
+        }
+    }
+    Ok(response)
+}
+
+/// Records what a write did as the device's state, and answers with what was applied.
+fn write_answer(
+    active: &ActiveSession,
+    request: &RequestContext,
+    schema: &SchemaName,
+    path: &Path,
+    plan: &WritePlan,
+    command: totem_adapter_sdk::WordStamp,
+    position: u64,
+) -> HandlerResponse {
+    if !emits_write_fact(schema, plan.complete) {
         // The accessory took a partial write (a fan's `on` without its speed). It never
         // pushes that back to this controller, so the state is what it had plus what it took,
         // composed like a push. Nothing is composed for a protected kind.
-        let updates = active.projection.confirmed_write_updates(&schema, &plan);
+        let updates = active.projection.confirmed_write_updates(schema, plan);
         if !updates.is_empty() {
             let _ = active.words.confirm_in_order(path.as_str(), command, position, || {
-                for update in updates.into_iter().filter(|update| update.path == path) {
+                for update in updates.into_iter().filter(|update| &update.path == path) {
                     if let Err(error) = request.emit_fact_caused_by(update.schema, update.payload) {
                         tracing::warn!(
                             path = %path,
@@ -844,14 +893,14 @@ async fn handle_request(
                 }
             });
         }
-        return Ok(HandlerResponse::json(plan.normalized));
+        return HandlerResponse::json(plan.normalized.clone());
     }
     // Published only when nothing the reader read after this write's response was published
     // already for the Thing.
     let emitted = active
         .words
         .confirm_in_order(path.as_str(), command, position, || {
-            request.emit_fact_caused_by(schema, plan.normalized.clone())
+            request.emit_fact_caused_by(schema.clone(), plan.normalized.clone())
         });
     if let Some(Err(error)) = emitted {
         tracing::warn!(
@@ -860,7 +909,30 @@ async fn handle_request(
             "A HomeKit accessory did what was asked, but the hub refused to record it"
         );
     }
-    Ok(HandlerResponse::json(plan.normalized))
+    HandlerResponse::json(plan.normalized.clone())
+}
+
+/// Emits what was read again after a write, for the written Thing only, in the reader's
+/// order: a push read after it wins over it.
+fn emit_read_back(
+    request: &RequestContext,
+    words: &LastWord,
+    read_at: u64,
+    path: &Path,
+    updates: Vec<FactUpdate>,
+) {
+    for update in updates.into_iter().filter(|update| &update.path == path) {
+        let emitted = words.device_said_in_order(
+            update.path.as_str(),
+            update.schema.as_str(),
+            &update.payload,
+            read_at,
+            || request.emit_fact_caused_by(update.schema.clone(), update.payload.clone()),
+        );
+        if let Some((Err(error), _)) = emitted {
+            tracing::debug!(path = %path, error = %error, "A HomeKit reading was not recorded");
+        }
+    }
 }
 
 /// Returns `true` when a successful write may safely echo its payload as a Fact.

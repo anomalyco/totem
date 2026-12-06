@@ -1997,10 +1997,24 @@ pub fn vault_key_problem(path: &std::path::Path, key: &str) -> Option<String> {
              Put back the key that sealed it (restore it from a backup)",
             path.display()
         )),
-        Err(_) => Some(format!(
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(format!(
             "The vault key {} is missing. The hub keeps working for now, but will not start \
              again without it. Put it back (restore it from a backup)",
             path.display()
+        )),
+        // There, but not a key the hub can read: never told as missing, so no one restores an
+        // old key over it.
+        Err(err) => Some(format!(
+            "The vault key {} is there but can't be read ({}). The hub keeps working for now, \
+             but will not start again until it can read it. Make it a readable file holding the \
+             key that sealed the vault",
+            path.display(),
+            match err.kind() {
+                std::io::ErrorKind::PermissionDenied => "the hub is not allowed to read it",
+                std::io::ErrorKind::IsADirectory => "it is a folder",
+                std::io::ErrorKind::InvalidData => "it is not text",
+                _ => "reading it failed",
+            }
         )),
     }
 }
@@ -7006,6 +7020,33 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vault_key_is_called_missing_only_when_it_is_gone() {
+        let dir = std::env::temp_dir().join(format!("totem-vault-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let path = dir.join("vault.key");
+        std::fs::write(&path, "the-key-that-sealed-it\n").expect("write");
+        assert_eq!(vault_key_problem(&path, "the-key-that-sealed-it"), None);
+
+        // Present, readable and well formed, but another key: not "missing".
+        std::fs::write(&path, "another-key\n").expect("write");
+        let wrong = vault_key_problem(&path, "the-key-that-sealed-it").expect("a problem");
+        assert!(!wrong.contains("missing"), "{wrong}");
+        assert!(wrong.contains("not the key that sealed the vault"), "{wrong}");
+
+        // A folder where the key file should be: it can't be read, it is not missing.
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("folder in its place");
+        let unreadable = vault_key_problem(&path, "the-key-that-sealed-it").expect("a problem");
+        assert!(!unreadable.contains("missing"), "{unreadable}");
+        assert!(unreadable.contains("can't be read"), "{unreadable}");
+
+        std::fs::remove_dir(&path).expect("remove");
+        let gone = vault_key_problem(&path, "the-key-that-sealed-it").expect("a problem");
+        assert!(gone.contains("is missing"), "{gone}");
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
 
     #[test]
     fn the_sun_is_ticked_on_the_first_schedule_it_listens_to() {

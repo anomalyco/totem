@@ -373,6 +373,10 @@ fn payload_changed_meaningfully(schema: &SchemaName, prev: &Value, next: &Value)
                 || prev.get("target_mode") != next.get("target_mode")
                 || prev.get("target_temp") != next.get("target_temp")
                 || prev.get("display_units") != next.get("display_units")
+                || prev.get("cooling_threshold") != next.get("cooling_threshold")
+                || prev.get("heating_threshold") != next.get("heating_threshold")
+                || prev.get("target_humidity") != next.get("target_humidity")
+                || delta_exceeds("humidity", 2.0)
                 || delta_exceeds("current_temp", 0.3)
         }
         "weather@1" => {
@@ -429,7 +433,8 @@ pub fn payload_for(schema: &SchemaName, s: &DeviceState) -> Option<Value> {
     let value = match schema.as_str() {
         "switch@1" => json!({ "on": s.on }),
         "brightness@1" => json!({ "level": s.level }),
-        "color@1" => json!({ "hue": round2(s.hue), "saturation": round2(s.saturation) }),
+        // The `color@1` contract counts saturation from 0.0 to 1.0.
+        "color@1" => json!({ "hue": round2(s.hue), "saturation": round2(s.saturation / 100.0) }),
         "color_temp@1" => json!({
             "kelvin": s.kelvin,
             "mireds": mireds_from_kelvin(s.kelvin),
@@ -452,6 +457,10 @@ pub fn payload_for(schema: &SchemaName, s: &DeviceState) -> Option<Value> {
             "current_celsius": round2(s.celsius),
             "target_celsius": round2(s.target_temp),
             "display_units": s.display_units,
+            "humidity": round2(s.humidity),
+            "cooling_threshold": round2(s.cooling_threshold),
+            "heating_threshold": round2(s.heating_threshold),
+            "target_humidity": round2(s.target_humidity),
         }),
         "cover@1" => json!({
             "position": round2(s.position),
@@ -464,8 +473,20 @@ pub fn payload_for(schema: &SchemaName, s: &DeviceState) -> Option<Value> {
             "position": f64::from(s.blind_position) / 100.0,
             "target_position": f64::from(s.blind_target) / 100.0,
             "state": s.blind_state.as_str(),
+            "horizontal_tilt": s.tilt,
+            "target_horizontal_tilt": s.tilt_target,
+            "vertical_tilt": s.vertical_tilt,
+            "target_vertical_tilt": s.vertical_tilt_target,
         }),
-        "fan@1" => json!({ "on": s.on, "speed": s.speed }),
+        "fan@1" => json!({
+            "on": s.on,
+            "speed": s.speed,
+            "current_state": if s.on { "blowing" } else { "inactive" },
+            "target_state": s.fan_auto,
+            "rotation_direction": s.direction,
+            "swing_mode": u8::from(s.swing),
+            "lock_physical_controls": s.child_lock,
+        }),
         "outlet@1" => json!({ "on": s.on, "in_use": s.in_use }),
         "security_system@1" => json!({
             "state": s.security_state.as_str(),
@@ -789,7 +810,7 @@ fn apply_to_device(
                 .map(|v| require_range(v, "hue", 0.0, 360.0))
                 .transpose()?;
             let saturation = optional_number(payload, "saturation")?
-                .map(|v| require_range(v, "saturation", 0.0, 100.0))
+                .map(|v| require_range(v, "saturation", 0.0, 1.0).map(|v| v * 100.0))
                 .transpose()?;
             if hue.is_none() && saturation.is_none() {
                 return Err(RequestError::InvalidPayload(
@@ -847,17 +868,66 @@ fn apply_to_device(
             }
         }
         "thermostat.request@1" => {
-            let mode = optional_integer(payload, "target_mode")?;
+            // The `thermostat@1` contract says the mode and units in words; the HomeKit
+            // bridge sends HAP's numbers.
+            let mode = match field(payload, "mode").and_then(Value::as_str) {
+                Some(word) => Some(match word {
+                    "off" => 0,
+                    "heat" => 1,
+                    "cool" => 2,
+                    "auto" => 3,
+                    other => {
+                        return Err(RequestError::InvalidPayload(format!(
+                            "'mode' must be off, heat, cool or auto (got \"{other}\")"
+                        )))
+                    }
+                }),
+                None => optional_integer(payload, "target_mode")?,
+            };
             let temp = match optional_number(payload, "target_temp")? {
                 Some(t) => Some(t),
                 None => optional_number(payload, "target_celsius")?,
             };
-            let units = optional_integer(payload, "display_units")?;
-            if mode.is_none() && temp.is_none() && units.is_none() {
+            let units = match field(payload, "display_units").and_then(Value::as_str) {
+                Some("celsius") => Some(0),
+                Some("fahrenheit") => Some(1),
+                Some(other) => {
+                    return Err(RequestError::InvalidPayload(format!(
+                        "'display_units' must be celsius or fahrenheit (got \"{other}\")"
+                    )))
+                }
+                None => optional_integer(payload, "display_units")?,
+            };
+            let cooling = optional_number(payload, "cooling_threshold")?
+                .map(|v| require_range(v, "cooling_threshold", 10.0, 38.0))
+                .transpose()?;
+            let heating = optional_number(payload, "heating_threshold")?
+                .map(|v| require_range(v, "heating_threshold", 10.0, 38.0))
+                .transpose()?;
+            let humidity = optional_number(payload, "target_humidity")?
+                .map(|v| require_range(v, "target_humidity", 0.0, 100.0))
+                .transpose()?;
+            if mode.is_none()
+                && temp.is_none()
+                && units.is_none()
+                && cooling.is_none()
+                && heating.is_none()
+                && humidity.is_none()
+            {
                 return Err(RequestError::InvalidPayload(
-                    "thermostat.request@1 requires 'target_mode', 'target_temp' and/or 'display_units'"
+                    "thermostat.request@1 requires 'target_mode', 'target_temp', 'display_units', \
+                     'cooling_threshold', 'heating_threshold' and/or 'target_humidity'"
                         .to_string(),
                 ));
+            }
+            if let Some(cooling) = cooling {
+                state.cooling_threshold = cooling;
+            }
+            if let Some(heating) = heating {
+                state.heating_threshold = heating;
+            }
+            if let Some(humidity) = humidity {
+                state.target_humidity = humidity;
             }
             if let Some(mode) = mode {
                 state.target_mode = require_range(mode as f64, "target_mode", 0.0, 3.0)? as u8;
@@ -912,6 +982,37 @@ fn apply_to_device(
             };
         }
         "blind.request@1" => {
+            // Slat tilt, in degrees from -90 to 90, moves at once and may come alone.
+            let tilt = optional_number(payload, "target_horizontal_tilt")?
+                .map(|v| require_range(v, "target_horizontal_tilt", -90.0, 90.0))
+                .transpose()?;
+            let vertical = optional_number(payload, "target_vertical_tilt")?
+                .map(|v| require_range(v, "target_vertical_tilt", -90.0, 90.0))
+                .transpose()?;
+            let hold = optional_bool(payload, "hold_position")?;
+            if let Some(tilt) = tilt {
+                state.tilt_target = tilt.round() as i16;
+                state.tilt = state.tilt_target;
+            }
+            if let Some(vertical) = vertical {
+                state.vertical_tilt_target = vertical.round() as i16;
+                state.vertical_tilt = state.vertical_tilt_target;
+            }
+            if hold == Some(true) {
+                state.blind_target = state.blind_position;
+            }
+            let moves = field(payload, "action").is_some()
+                || field(payload, "position").is_some()
+                || field(payload, "target_position").is_some();
+            if !moves {
+                if tilt.is_none() && vertical.is_none() && hold.is_none() {
+                    return Err(RequestError::InvalidPayload(
+                        "blind.request@1 requires 'action', 'position', 'target_position', a tilt or 'hold_position'"
+                            .to_string(),
+                    ));
+                }
+                return Ok(());
+            }
             // The `blind@1` contract: `action` (`open`, `close`, `stop`) or a `position` /
             // `target_position` from 0.0 fully closed to 1.0 fully open.
             state.blind_target = match field(payload, "action").and_then(Value::as_str) {
@@ -937,10 +1038,42 @@ fn apply_to_device(
             let speed = optional_number(payload, "speed")?
                 .map(|v| require_range(v, "speed", 0.0, 100.0))
                 .transpose()?;
-            if on.is_none() && speed.is_none() {
+            let fan_auto = optional_integer(payload, "target_state")?
+                .map(|v| require_range(v as f64, "target_state", 0.0, 1.0))
+                .transpose()?;
+            let direction = optional_integer(payload, "rotation_direction")?
+                .map(|v| require_range(v as f64, "rotation_direction", 0.0, 1.0))
+                .transpose()?;
+            let swing = optional_integer(payload, "swing_mode")?
+                .map(|v| require_range(v as f64, "swing_mode", 0.0, 1.0))
+                .transpose()?;
+            let child_lock = optional_integer(payload, "lock_physical_controls")?
+                .map(|v| require_range(v as f64, "lock_physical_controls", 0.0, 1.0))
+                .transpose()?;
+            if on.is_none()
+                && speed.is_none()
+                && fan_auto.is_none()
+                && direction.is_none()
+                && swing.is_none()
+                && child_lock.is_none()
+            {
                 return Err(RequestError::InvalidPayload(
-                    "fan.request@1 requires 'on' and/or 'speed'".to_string(),
+                    "fan.request@1 requires 'on', 'speed', 'target_state', 'rotation_direction', \
+                     'swing_mode' and/or 'lock_physical_controls'"
+                        .to_string(),
                 ));
+            }
+            if let Some(value) = fan_auto {
+                state.fan_auto = value as u8;
+            }
+            if let Some(value) = direction {
+                state.direction = value as u8;
+            }
+            if let Some(value) = swing {
+                state.swing = value >= 1.0;
+            }
+            if let Some(value) = child_lock {
+                state.child_lock = value as u8;
             }
             if let Some(on) = on {
                 state.on = on;

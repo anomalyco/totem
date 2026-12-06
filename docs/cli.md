@@ -58,7 +58,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `totem integrations add <integration> --set <key>=<value>` | Add an integration. See [Integrations](#integrations). |
 | `totem integrations settings`, `change`, `off`, `on`, `remove <integration>` | See, change, turn off, turn on or remove one. |
 | `totem integrations apple-home` | The code that adds the hub to the Apple Home app. |
-| `totem watch [--room <room>]` | What happens in your home, as it happens. Ctrl-C stops it. |
+| `totem watch [--room <room>] [--limit <N>]` | What happens in your home, as it happens. Ctrl-C stops it, or `--limit` after that many lines. |
 | `totem completions <shell>` | Tab completion for bash, zsh, fish, elvish or PowerShell. |
 
 `totem --help` lists them all, and `totem <command> --help` explains one.
@@ -126,10 +126,13 @@ Renamed Office to Study.
 Removed the room Study. 1 device is now in no room.
 ```
 
-A device you renamed is still found by its own name, the one its integration gives it
-(`own_name` in `totem --json devices`), while no other device is called that. Its integration
-keeps that name for it, so another device of the same integration can't be given it; the
-message names the one that has it.
+A device you renamed is found by the name you gave it. A name you gave it before is forgotten
+as soon as you give it another. Its own name, the one its integration gives it (`own_name` in
+`totem --json devices`), still finds it, unless another device is shown with that name: the
+name a device is shown with wins. A device can't be given the own name of another device in
+its room; if two devices there still share a name that way, both are offered and neither is
+guessed. In an integration's own settings, two devices of the
+same list can't have one name; the message names the one that has it.
 
 `totem rooms remove` asks before it removes a room that has devices in it; `--yes` skips the
 question, and without a terminal to ask in it stops with exit code 2 and says how to confirm.
@@ -422,6 +425,59 @@ The hub at http://127.0.0.1:8787 did not accept this access token. On the hub's 
 ```
 
 The token is wrong or was revoked.
+
+## Every option
+
+Each option of `totem` and `totemd`, command by command. `totem <command> --help` and
+`totemd <command> --help` say the same.
+
+**Every `totem` command** takes these:
+
+- `totem --url <URL>`: the hub's address; `TOTEM_URL` sets it once. Without it, the hub on this computer.
+- `totem --token <TOKEN>`: an access token; `TOTEM_TOKEN` sets it once. Without it, the hub's own token when the hub runs on this computer.
+- `totem --config <PATH>`: the hub's configuration file to find its address and token in, when it is not in one of the places `totemd` looks.
+- `totem --json`: JSON instead of text, errors too (see [For scripts](#for-scripts)).
+
+**Devices**
+
+- `totem on`, `totem off`, `totem toggle`, `totem set`, `totem lock`, `totem unlock`, `totem open`, `totem close`, `totem arm`, `totem disarm` take `--wait <seconds>`: how long to wait for the device to answer, or for someone to approve the change (60 unless you say).
+- `totem on`, `totem off`, `totem toggle`, `totem set`, `totem lock`, `totem unlock`, `totem open`, `totem close`, `totem arm`, `totem disarm` take `--yes`: send a change to a lock, garage door or the alarm without asking to confirm it first, for scripts.
+- `totem devices --room <room>`: only the devices in that room.
+- `totem devices move <device> --to <room>`, or `--no-room`: where the device is.
+- `totem devices rename <device> --to <name>`, or `--own-name` for its own name back.
+
+**Rooms, approvals, routines and scenes**
+
+- `totem rooms rename <room> --to <name>`; `totem rooms remove <room> --yes` removes a room with devices without asking.
+- `totem approvals deny <id> --reason <reason>`: why, kept with the decision.
+- `totem routines add <sentence> --name <name>` gives it your name; `totem routines add <sentence> --yes` saves it without asking.
+- `totem routines rename <routine> --to <name>`; `totem routines remove <routine> --yes` removes it without asking.
+- `totem routines run <routine> --check-conditions`: run it only if its "only if" parts hold.
+- `totem scenes rename <scene> --to <name>`.
+- `totem watch --room <room>`: only activity in that room; `totem watch --limit <N>` stops after that many lines.
+
+**Integrations**
+
+- `totem integrations add <name> --set <key>=<value>`, `--found <id>`, `--secret-env <key>=<variable>`, `--secret-stdin <key>`: its settings, a device the hub found, and passwords or keys from an environment variable or standard input.
+- `totem integrations change <name> --set <key>=<value>`, `--clear <key>`, `--add <list>.<setting>=<value>`, `--remove <list>.<device>`, `--secret-env <key>=<variable>`, `--secret-stdin <key>`: change, clear, add or remove settings, devices and passwords.
+- `totem integrations remove <name> --yes` removes it without asking.
+
+**`totemd`**
+
+- `totemd --config <PATH>`: the configuration file to use instead of the places `totemd` looks (every `totemd` command takes it).
+- `totemd init --output <PATH>`: the configuration file to write (`totem.toml` unless you say); `totemd init --data-dir <DIR>`: the folder for the hub's data (`~/.local/share/totem` unless you say); `totemd init --force`: replace a configuration file that is already there.
+- `totemd token --raw`: print only the token, for scripts.
+- `totemd backup create --output <PATH>` writes the backup there; `totemd backup create --replace` replaces a backup already there, once the new one is complete.
+- `totemd backup create --passphrase-env <NAME>` reads the passphrase from that environment variable (`TOTEM_BACKUP_PASSPHRASE` unless you say); `totemd backup create --passphrase-stdin` reads it from standard input.
+- `totemd backup create --extra-key <NAME>=<PATH>`: another key file to keep in the backup (give it again for more); `totemd backup create --json`: the result as JSON.
+- `totemd backup list --dir <DIR>`: the folder to look in.
+- `totemd backup verify --archive <PATH>`: the backup to check; `totemd backup verify --passphrase-env <NAME>`, `totemd backup verify --passphrase-stdin` and `totemd backup verify --json` work as for `create`.
+- `totemd backup restore --archive <PATH>`: the backup; `totemd backup restore --target-dir <DIR>`: the folder it goes into; `totemd backup restore --config-out <PATH>`: where the configuration file goes; `totemd backup restore --replace`: write over files already there.
+- `totemd backup restore --passphrase-env <NAME>`, `totemd backup restore --passphrase-stdin` and `totemd backup restore --json` work as for `create`.
+- `totemd vault seal-secret --name <NAME>` (the configuration reads it as `secret://<NAME>`), `totemd vault seal-secret --kind <KIND>` (`api-key`, `bearer-token` or `password`), `totemd vault seal-secret --adapter <ID>` (the integration that reads it), `totemd vault seal-secret --allowed-host <HOST>` (where it may be sent, again for more) and `totemd vault seal-secret --value-env <ENV>` (the variable holding it; standard input otherwise).
+- `totemd vault seal-oauth --name <NAME>`, `totemd vault seal-oauth --adapter <ID>`, `totemd vault seal-oauth --token-url <URL>`, `totemd vault seal-oauth --allowed-host <HOST>`, `totemd vault seal-oauth --client-id <ID>`, `totemd vault seal-oauth --client-secret-env <ENV>` and `totemd vault seal-oauth --refresh-token-env <ENV>`: an OAuth 2.0 sign-in, the same way.
+- `totemd access mint --id <ID>`, `totemd access mint --role <ROLE>` (`admin`, `family`, `guest` or `agent`), `totemd access mint --name <NAME>` and `totemd access mint --json`: a token for a person or app (see [Security in plain words](security.md)).
+- `totemd access list --json`: the tokens as JSON; `totemd access revoke --id <ID>`: take one back.
 
 ## Developer tools
 

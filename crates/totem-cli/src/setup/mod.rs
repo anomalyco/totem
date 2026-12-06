@@ -720,27 +720,16 @@ async fn change<R: BufRead, W: Write>(
         .map_err(|e| admin_problem(hub, Some(entry), e))?;
     // A list of devices is sent whole: start each touched list from what is saved.
     let mut values = Values::new();
-    // The names people gave this integration's devices, so --remove takes the name the
-    // device list shows as well as the one the integration's list keeps.
-    let given: Vec<(String, String)> = if lists.remove.is_empty() {
+    // A device renamed on the hub is removed by the name the device list shows, too.
+    let shown = if lists.remove.is_empty() {
         Vec::new()
     } else {
-        hub.client
-            .list_devices()
-            .await
-            .map(|list| {
-                list.devices
-                    .into_iter()
-                    .filter(|device| device.integration == entry.id && device.name != device.own_name)
-                    .map(|device| (device.name, device.own_name))
-                    .collect()
-            })
-            .unwrap_or_default()
+        hub.client.list_devices().await.map(|listed| listed.devices).unwrap_or_default()
     };
     let removals = lists
         .remove
         .iter()
-        .map(|raw| form::removal(entry, &saved.values, raw, &given))
+        .map(|raw| form::removal_shown(entry, &saved.values, raw, &shown))
         .collect::<Result<Vec<_>, _>>()?;
     let touched: Vec<String> = args
         .set
