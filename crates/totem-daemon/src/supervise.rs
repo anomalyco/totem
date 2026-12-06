@@ -164,8 +164,11 @@ fn log_health(
 ) {
     match (state, message) {
         (IntegrationState::Running, None) => {
+            // The hub said it was running before its integrations knew: each says when it does.
             if last_logged.take().is_some() {
                 tracing::info!("{name} is working again");
+            } else {
+                tracing::info!("{name} is working");
             }
         }
         (_, Some(message)) if last_logged.as_deref() != Some(message) => {

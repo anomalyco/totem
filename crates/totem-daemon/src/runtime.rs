@@ -789,6 +789,11 @@ pub struct DaemonOptions {
     pub lutron_pairer: Option<Arc<dyn totem_adapter_setup::LutronPairer>>,
     /// Replaces how the hub learns a printer's certificate on first use (tests use a fixed one).
     pub certificate_learner: Option<Arc<dyn crate::cert_pin::CertificateLearner>>,
+    /// Starts without waiting for any integration's first attempt, which may wait on a device
+    /// that does not answer: each one reports on the status board when it knows. `totemd` sets
+    /// it; left off, [`DaemonRuntime::start_with_options`] returns once every integration has
+    /// tried once, so a caller reads settled states from [`RunningDaemon::enabled_adapters`].
+    pub answer_at_once: bool,
 }
 
 /// Builds a hub-part failure that names the part, the config key and the fix.
@@ -1767,18 +1772,20 @@ impl DaemonRuntime {
             integration_runtime.spawn(id);
         }
 
-        // Give every integration one attempt before reporting, so the banner says what
-        // actually happened instead of "starting" for everything.
-        let mut first_attempts = board_rx.clone();
-        let _ = tokio::time::timeout(
-            FIRST_ATTEMPT_WAIT,
-            first_attempts.wait_for(|board| {
-                board
-                    .values()
-                    .all(|status| status.state != IntegrationState::Starting)
-            }),
-        )
-        .await;
+        // Unless the hub is to be up at once, give every integration one attempt before
+        // returning, so a caller reads what actually happened instead of "starting".
+        if !options.answer_at_once {
+            let mut first_attempts = board_rx.clone();
+            let _ = tokio::time::timeout(
+                FIRST_ATTEMPT_WAIT,
+                first_attempts.wait_for(|board| {
+                    board
+                        .values()
+                        .all(|status| status.state != IntegrationState::Starting)
+                }),
+            )
+            .await;
+        }
         for (id, status) in board_rx.borrow().iter() {
             // Started: its parts run, whether or not what it reaches has answered yet.
             let parts_run = || {
