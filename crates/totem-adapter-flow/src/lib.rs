@@ -3239,8 +3239,13 @@ fn run_record(
     skipped: Option<Option<&conditions::StateCondition>>,
     due: Option<DueRun>,
 ) -> RoutineRun {
-    let now = due.map_or_else(|| timing::time_of(trigger), |due| due.now);
     let time_routine = timing::is_time_routine(spec);
+    // A routine at a time of day is told by one clock reading, the one its due minute is
+    // read from, so its words never compare two readings across midnight.
+    let now = due.map_or_else(
+        || if time_routine { timing::tick_time(trigger) } else { timing::time_of(trigger) },
+        |due| due.now,
+    );
     let due_at = match due {
         Some(due) => Some(due.at),
         None if time_routine => Some(zone::floor_minute(timing::tick_time(trigger))),
