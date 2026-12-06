@@ -106,7 +106,7 @@ fn has_line(page: &str, command: &str, option: &str) -> bool {
 
 #[test]
 fn every_totemd_option_has_its_line_in_the_command_line_page() {
-    let page = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md"))
+    let page = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("docs").join("cli.md"))
         .expect("docs/cli.md");
     let global = long_options(&help(&[]));
     let mut found = Vec::new();
