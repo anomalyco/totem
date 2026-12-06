@@ -36,6 +36,7 @@ pub(crate) const ROUTINE_LIST: &str = "flow.list.request@1";
 pub(crate) const SCENE_LIST: &str = "scene.list.request@1";
 const SCENE_ACTIVATE: &str = "scene.activate.request@1";
 const SCENE_RENAME: &str = "scene.rename.request@1";
+const SCENE_REMOVE: &str = "scene.remove.request@1";
 const SCENE_CAPTURE: &str = "scene.capture.request@1";
 const ROUTINE_RUN: &str = "flow.run.request@1";
 
@@ -1206,6 +1207,9 @@ pub async fn scenes<W: Write>(hub: &Hub, command: Option<&ScenesCommand>, out: &
     if let Some(ScenesCommand::Save { name }) = command {
         return save_scene(hub, &scenes, &name.join(" "), out).await;
     }
+    if let Some(ScenesCommand::Remove { scene }) = command {
+        return remove_scene(hub, &scenes, &scene.join(" "), out).await;
+    }
     let Some(ScenesCommand::Activate { scene }) = command else {
         let list: Vec<Value> = scenes
             .iter()
@@ -1713,6 +1717,18 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
         }
     }
     Ok(())
+}
+
+/// `totem scenes remove`: deletes the scene, so its name can be used again.
+async fn remove_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, out: &mut W) -> Done {
+    let chosen = pick_named(scenes, query, "scene")?;
+    let id = chosen.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let name = display_name(chosen);
+    manage(hub, SCENE_REMOVE, json!({ "id": id }), "Scenes").await?;
+    if hub.json {
+        return json_out(out, &json!({ "ok": true, "scene": { "id": id, "name": name } }));
+    }
+    print(out, &format!("Removed the scene {}.\n", sanitize_terminal(&name)))
 }
 
 async fn rename_scene<W: Write>(hub: &Hub, scenes: &[Value], query: &str, to: &str, out: &mut W) -> Done {

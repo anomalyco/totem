@@ -372,6 +372,12 @@ pub enum ScenesCommand {
         #[arg(long, value_name = "NAME")]
         to: String,
     },
+    /// Delete a scene. Routines that set it stop setting anything until they are changed
+    Remove {
+        /// The scene's name
+        #[arg(required = true, num_args = 1.., value_name = "SCENE")]
+        scene: Vec<String>,
+    },
 }
 
 /// Arguments for `totem integrations`.

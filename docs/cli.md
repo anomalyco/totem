@@ -51,7 +51,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `totem arm home\|away\|night`, `totem disarm` | The alarm. Name the alarm when you have more than one. |
 | `totem routines`, `totem routines run <routine>` | List routines, or run one now. |
 | `totem routines add "<sentence>"`, `totem routines on`, `off`, `remove <routine>` | Make a routine from a sentence; turn one on or off, or delete it. |
-| `totem scenes`, `totem scenes save <name>`, `totem scenes activate <scene>`, `totem scenes rename <scene> --to <name>` | List, save, activate or rename scenes. |
+| `totem scenes`, `totem scenes save <name>`, `totem scenes activate <scene>`, `totem scenes rename <scene> --to <name>`, `totem scenes remove <scene>` | List, save, activate, rename or remove scenes. |
 | `totem approvals`, `totem approvals allow <id>`, `totem approvals deny <id>` | Changes waiting for your approval. |
 | `totem integrations` | Each integration and whether it is working. |
 | `totem integrations available [<words>]`, `totem integrations found` | What the hub can add, and supported devices it found on your network. |
@@ -160,6 +160,7 @@ totem routines run "porch light for guests" --check-conditions
 totem scenes save "Movie night"
 totem scenes activate "movie night"
 totem scenes rename "movie night" --to "Film night"
+totem scenes remove "film night"
 ```
 
 `totem scenes save` keeps how your devices are set right now, like **New scene** in the app. It
