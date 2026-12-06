@@ -91,6 +91,11 @@ must be stopped: `restore` refuses while a hub is running with the same data fol
    target is left exactly as it was, and a target that did not exist is not created. A new
    folder is readable by you only.
 
+   A restore that is stopped part way (killed, or the machine lost power) can leave its
+   half-built folder beside the target, named `.<target>.restoring.<numbers>`. The next restore
+   into the same folder removes those, and `totemd check` lists any it finds beside the hub's
+   data folder with how much they hold.
+
 3. The restored folder is not a hub's data folder yet: its `totem.toml` still names the data
    folder of the hub the backup was made on, and `restore` ends by saying so. Move your current
    data folder aside and put the restored files in a fresh one. With the default locations:

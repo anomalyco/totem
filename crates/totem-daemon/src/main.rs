@@ -777,6 +777,35 @@ fn run_check(flag: Option<&Path>) -> CliResult {
             }
         }
     }
+    // What restores of the hub's folders that were stopped part way left beside them.
+    let mut restore_targets = vec![config.daemon.data_dir.clone()];
+    if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+        if !restore_targets.iter().any(|known| known == folder) {
+            restore_targets.push(folder.to_path_buf());
+        }
+    }
+    for target in &restore_targets {
+        for leftover in totem_daemon::backup::restore_leftovers(target) {
+            let what = if leftover.removable {
+                format!(
+                    "{} ({}) was left by an interrupted restore of {}; the next restore into it removes it, or delete it",
+                    leftover.path.display(),
+                    human_size(leftover.bytes),
+                    target.display()
+                )
+            } else {
+                format!(
+                    "{} ({}) holds what {} held before an interrupted restore, and {} is missing; move it back to {}",
+                    leftover.path.display(),
+                    human_size(leftover.bytes),
+                    target.display(),
+                    target.display(),
+                    target.display()
+                )
+            };
+            println!("  {:<11}{what}", "Note");
+        }
+    }
     if hub_is_running(&config.daemon.data_dir) {
         println!("  {:<11}a hub is running with this data folder", "Status");
     }
@@ -1209,6 +1238,15 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
         println!("Restored {} into {}", args.archive.display(), args.target_dir.display());
         println!("  Contains: {}", totem_daemon::backup::describe_contents(&report.manifest));
         println!("  Files written: {}", report.restored_files.len());
+        if !report.removed_leftovers.is_empty() {
+            println!(
+                "  Removed {} left beside it by earlier interrupted restores",
+                match report.removed_leftovers.len() {
+                    1 => "a folder".to_owned(),
+                    n => format!("{n} folders"),
+                }
+            );
+        }
         println!("Next: {next}");
     }
     Ok(())
@@ -1444,5 +1482,6 @@ fn restore_json(report: &BackupRestoreReport) -> serde_json::Value {
         "manifest": manifest_json(&report.manifest),
         "restored_files": &report.restored_files,
         "restored_flows": &report.restored_flows,
+        "removed_leftovers": &report.removed_leftovers,
     })
 }

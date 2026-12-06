@@ -625,6 +625,8 @@ pub struct BackupRestoreReport {
     pub restored_files: Vec<PathBuf>,
     /// Flow definitions contained in the archive.
     pub restored_flows: Vec<FlowSpec>,
+    /// What earlier interrupted restores of the same folder had left beside it, removed.
+    pub removed_leftovers: Vec<PathBuf>,
 }
 
 /// Authenticated archive header. Serialized once and bound into the AEAD AAD.
@@ -1222,6 +1224,7 @@ fn write_restored(
             manifest: bundle.manifest,
             restored_files,
             restored_flows: bundle.active_flows,
+            removed_leftovers: Vec::new(),
         },
         written,
     ))
@@ -1269,7 +1272,11 @@ pub fn restore_encrypted_backup_into_folder(
         _ => PathBuf::from("."),
     };
     std::fs::create_dir_all(&parent).map_err(|e| io_error(&parent, e))?;
+    // What earlier restores of this folder left when they were stopped part way.
+    let removed_leftovers = remove_restore_leftovers(target_dir);
     let suffix = unique_suffix();
+    // Held until this restore ends, so another restore never takes its folder for a leftover.
+    let _lock = RestoreLock::take(target_dir, &suffix)?;
     let staging = SetAside::new(parent.join(format!(".{name}.restoring.{suffix}")));
     let before = parent.join(format!(".{name}.before-restore.{suffix}"));
     create_private_dir(staging.path())?;
@@ -1357,6 +1364,7 @@ pub fn restore_encrypted_backup_into_folder(
         }
     }
 
+    report.removed_leftovers = removed_leftovers;
     for path in &mut report.restored_files {
         if let Ok(inside) = path.strip_prefix(&staging_path) {
             *path = target_dir.join(inside);
@@ -1367,6 +1375,167 @@ pub fn restore_encrypted_backup_into_folder(
         }
     }
     Ok(report)
+}
+
+/// What an interrupted restore of a folder left beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreLeftover {
+    /// The folder it left.
+    pub path: PathBuf,
+    /// How much it holds.
+    pub bytes: u64,
+    /// Whether the next restore removes it: a half-built new home always, an old home set
+    /// aside only while the folder it came from is there (otherwise it is the only copy).
+    pub removable: bool,
+}
+
+/// Which of the folders a restore makes beside its target a leftover is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftoverKind {
+    /// `.<name>.restoring.<suffix>`: the new home being built.
+    Building,
+    /// `.<name>.before-restore.<suffix>`: the old home, set aside for the swap.
+    SetAside,
+}
+
+/// Whether `suffix` is one [`unique_suffix`] makes: three numbers joined by `-`.
+fn is_restore_suffix(suffix: &str) -> bool {
+    let parts: Vec<&str> = suffix.split('-').collect();
+    parts.len() == 3 && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where a restore of `target_dir` with `suffix` holds its lock.
+fn restore_lock_path(target_dir: &Path, suffix: &str) -> Option<PathBuf> {
+    let name = target_dir.file_name()?.to_string_lossy().into_owned();
+    Some(restore_parent(target_dir).join(format!(".{name}.restoring.{suffix}.lock")))
+}
+
+fn restore_parent(target_dir: &Path) -> PathBuf {
+    match target_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// A lock a running restore holds beside its target, so no other restore and no check takes
+/// its folders for leftovers. Removed when the restore ends.
+struct RestoreLock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl RestoreLock {
+    fn take(target_dir: &Path, suffix: &str) -> Result<Self, BackupError> {
+        let path = restore_lock_path(target_dir, suffix)
+            .ok_or_else(|| BackupError::NotAFolder(target_dir.to_path_buf()))?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| io_error(&path, e))?;
+        file.lock().map_err(|e| io_error(&path, e))?;
+        Ok(Self { path, _file: file })
+    }
+}
+
+impl Drop for RestoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whether a restore that is still running holds the lock for `suffix`.
+fn restore_running(target_dir: &Path, suffix: &str) -> bool {
+    let Some(lock) = restore_lock_path(target_dir, suffix) else {
+        return false;
+    };
+    match File::open(&lock) {
+        Ok(file) => matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        Err(_) => false,
+    }
+}
+
+fn folder_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folder_bytes(&entry.path()),
+            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |meta| meta.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// What earlier restores of `target_dir` left beside it when they were stopped part way.
+///
+/// Only folders that are its own count: in the target's parent folder, named exactly as a
+/// restore of this target names them (`.<name>.restoring.<n>-<n>-<n>` or
+/// `.<name>.before-restore.<n>-<n>-<n>`), real folders rather than links, and not held by a
+/// restore that is still running.
+pub fn restore_leftovers(target_dir: &Path) -> Vec<RestoreLeftover> {
+    let Some(name) = target_dir.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+        return Vec::new();
+    };
+    let parent = restore_parent(target_dir);
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return Vec::new();
+    };
+    let building = format!(".{name}.restoring.");
+    let set_aside = format!(".{name}.before-restore.");
+    let target_there = std::fs::symlink_metadata(target_dir).is_ok_and(|meta| meta.is_dir());
+    let mut found: Vec<RestoreLeftover> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let (kind, suffix) = if let Some(suffix) = file_name.strip_prefix(&building) {
+                (LeftoverKind::Building, suffix.to_owned())
+            } else if let Some(suffix) = file_name.strip_prefix(&set_aside) {
+                (LeftoverKind::SetAside, suffix.to_owned())
+            } else {
+                return None;
+            };
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            if !is_restore_suffix(&suffix) || meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            if restore_running(target_dir, &suffix) {
+                return None;
+            }
+            let path = entry.path();
+            Some(RestoreLeftover {
+                bytes: folder_bytes(&path),
+                removable: kind == LeftoverKind::Building || target_there,
+                path,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    found
+}
+
+/// Removes what [`restore_leftovers`] finds that may be removed, returning what was removed.
+pub fn remove_restore_leftovers(target_dir: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for leftover in restore_leftovers(target_dir).into_iter().filter(|leftover| leftover.removable) {
+        remove_old_folder(&leftover.path);
+        if !leftover.path.exists() {
+            if let Some(suffix) = leftover
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.rsplit('.').next())
+            {
+                if let Some(lock) = restore_lock_path(target_dir, suffix) {
+                    let _ = std::fs::remove_file(lock);
+                }
+            }
+            removed.push(leftover.path);
+        }
+    }
+    removed
 }
 
 /// A file or folder a restore made beside its target: removed when dropped unless kept.
@@ -2053,6 +2222,81 @@ mod tests {
         };
         let archive = dir.join("backup.totembk");
         (request, archive)
+    }
+
+    /// A folder of its own for a restore test, named without reading the clock.
+    fn restore_scratch(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("totem-restore-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    #[test]
+    fn a_restore_removes_what_earlier_interrupted_restores_of_its_target_left_and_nothing_else() {
+        let scratch = restore_scratch("leftovers");
+        let (request, archive) = create_fixture(&scratch);
+        create_encrypted_backup(&request, PASSPHRASE, &archive).expect("create backup");
+        let home = scratch.join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::write(home.join("sentinel"), b"old").expect("sentinel");
+
+        // What killed restores of `home` left: a staging folder and an old home set aside after
+        // the new one was in place.
+        let staging = scratch.join(".home.restoring.40306-1796533052263855000-0");
+        std::fs::create_dir_all(staging.join("keys")).expect("staging");
+        std::fs::write(staging.join("state.db"), vec![0_u8; 4096]).expect("staging file");
+        let set_aside = scratch.join(".home.before-restore.40306-1796533052263855000-1");
+        std::fs::create_dir_all(&set_aside).expect("set aside");
+        // Not its own: another folder's, a name it never makes, and a link.
+        let other = scratch.join(".garden.restoring.1-2-0");
+        let unlike = scratch.join(".home.restoring.mine");
+        let linked_to = scratch.join("precious");
+        std::fs::create_dir_all(&other).expect("other");
+        std::fs::create_dir_all(&unlike).expect("unlike");
+        std::fs::create_dir_all(&linked_to).expect("precious");
+        std::fs::write(linked_to.join("keep"), b"keep").expect("precious file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&linked_to, scratch.join(".home.restoring.7-7-7")).expect("link");
+
+        let found = restore_leftovers(&home);
+        assert_eq!(found.len(), 2, "{found:?}");
+
+        let report = restore_encrypted_backup_into_folder(&archive, PASSPHRASE, &home, None).expect("restore");
+        assert_eq!(report.removed_leftovers.len(), 2, "{:?}", report.removed_leftovers);
+        assert!(!staging.exists() && !set_aside.exists());
+        assert!(other.exists() && unlike.exists() && linked_to.join("keep").exists());
+        assert!(restore_leftovers(&home).is_empty());
+        assert_eq!(std::fs::read(home.join("sentinel")).expect("kept"), b"old");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_restore_in_progress_is_not_a_leftover() {
+        let scratch = restore_scratch("in-progress");
+        let home = scratch.join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let staging = scratch.join(".home.restoring.11-22-0");
+        std::fs::create_dir_all(&staging).expect("staging");
+        let lock = RestoreLock::take(&home, "11-22-0").expect("lock");
+        assert!(restore_leftovers(&home).is_empty(), "held by a restore still running");
+        drop(lock);
+        assert_eq!(restore_leftovers(&home).len(), 1);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn an_old_home_set_aside_while_its_folder_is_missing_is_never_removed() {
+        let scratch = restore_scratch("set-aside-only");
+        let home = scratch.join("home");
+        let set_aside = scratch.join(".home.before-restore.5-6-0");
+        std::fs::create_dir_all(&set_aside).expect("set aside");
+        let found = restore_leftovers(&home);
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].removable, "it is the only copy of the old home");
+        assert!(remove_restore_leftovers(&home).is_empty());
+        assert!(set_aside.exists());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
