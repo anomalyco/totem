@@ -29,6 +29,7 @@ totem-server = { path = "../../crates/totem-server" }
 tracing.workspace = true
 
 [dev-dependencies]
+totem-adapter-homekit-controller = { path = "../../crates/totem-adapter-homekit-controller" }
 reqwest = { workspace = true, features = ["json"] }
 
 [lints]

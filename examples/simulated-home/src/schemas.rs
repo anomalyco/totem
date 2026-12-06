@@ -236,10 +236,10 @@ pub fn state_schemas() -> Vec<Schema> {
                 "required": ["hue", "saturation"],
                 "properties": {
                     "hue": { "type": "number", "minimum": 0, "maximum": 360 },
-                    "saturation": { "type": "number", "minimum": 0, "maximum": 100 }
+                    "saturation": { "type": "number", "minimum": 0, "maximum": 1 }
                 }
             }),
-            "Hue in arcdegrees and saturation in percent",
+            "Hue in arcdegrees and saturation from 0.0 to 1.0",
         ),
         state(
             color_temp(),
@@ -414,7 +414,7 @@ pub fn request_schemas() -> Vec<Schema> {
                 "type": "object",
                 "properties": {
                     "hue": { "type": "number", "minimum": 0, "maximum": 360 },
-                    "saturation": { "type": "number", "minimum": 0, "maximum": 100 }
+                    "saturation": { "type": "number", "minimum": 0, "maximum": 1 }
                 }
             }),
             "Set hue and/or saturation",
@@ -448,10 +448,13 @@ pub fn request_schemas() -> Vec<Schema> {
                 "properties": {
                     "target_mode": { "type": "integer", "minimum": 0, "maximum": 3 },
                     "target_temp": { "type": "number", "minimum": 10, "maximum": 38 },
-                    "display_units": { "type": "integer", "minimum": 0, "maximum": 1 }
+                    "display_units": { "type": "integer", "minimum": 0, "maximum": 1 },
+                    "cooling_threshold": { "type": "number", "minimum": 10, "maximum": 38 },
+                    "heating_threshold": { "type": "number", "minimum": 10, "maximum": 38 },
+                    "target_humidity": { "type": "number", "minimum": 0, "maximum": 100 }
                 }
             }),
-            "Set thermostat mode, setpoint and/or display units",
+            "Set thermostat mode, setpoint, display units, auto thresholds and/or humidity setpoint",
         ),
         critical_request(
             name("cover.request@1"),
@@ -472,7 +475,10 @@ pub fn request_schemas() -> Vec<Schema> {
                 "properties": {
                     "position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                     "target_position": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                    "action": { "type": "string", "enum": ["open", "close", "stop"] }
+                    "action": { "type": "string", "enum": ["open", "close", "stop"] },
+                    "target_horizontal_tilt": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "target_vertical_tilt": { "type": "number", "minimum": -90, "maximum": 90 },
+                    "hold_position": { "type": "boolean" }
                 }
             }),
             "Move a blind: a position from 0.0 fully closed to 1.0 fully open, or open, close or stop",
@@ -483,10 +489,14 @@ pub fn request_schemas() -> Vec<Schema> {
                 "type": "object",
                 "properties": {
                     "on": { "type": "boolean" },
-                    "speed": { "type": "number", "minimum": 0, "maximum": 100 }
+                    "speed": { "type": "number", "minimum": 0, "maximum": 100 },
+                    "target_state": { "type": "integer", "minimum": 0, "maximum": 1 },
+                    "rotation_direction": { "type": "integer", "minimum": 0, "maximum": 1 },
+                    "swing_mode": { "type": "integer", "minimum": 0, "maximum": 1 },
+                    "lock_physical_controls": { "type": "integer", "minimum": 0, "maximum": 1 }
                 }
             }),
-            "Set fan active state and/or rotation speed",
+            "Set fan active state, rotation speed, mode, direction, swing and/or child lock",
         ),
         request(
             name("outlet.request@1"),

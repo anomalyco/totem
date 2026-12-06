@@ -44,6 +44,9 @@ pub const MAX_UPDATES_PER_EVENT: usize = 512;
 /// Maximum characters kept in a generated Totem path segment.
 pub const MAX_SLUG_CHARS: usize = 48;
 
+/// Most characteristics read back after one write (one HAP service never has more).
+pub const MAX_READ_BACK_IDS: usize = MAX_CHARACTERISTICS_PER_SERVICE;
+
 // HAP service and characteristic short UUIDs are *not* duplicated here: this
 // projector reads every one of them from [`hap_uuid`], the single audited table in
 // `totem-adapter-homekit`. Two historical mistakes are worth naming, because both
@@ -1482,6 +1485,8 @@ struct CharRef {
     iid: u64,
     value: Value,
     ev: bool,
+    /// Whether the accessory takes writes to it (HAP `pw`).
+    pw: bool,
 }
 
 /// `FieldRole -> (aid, iid)` map for one projected Totem schema.
@@ -1528,6 +1533,44 @@ impl Projection {
     /// `(aid, iid)` pairs that support `ev` push notifications.
     pub fn subscription_ids(&self) -> &[(u64, u64)] {
         &self.subscribe_ids
+    }
+
+    /// Every `(aid, iid)` the Thing at `path` is read from, in order, at most
+    /// [`MAX_READ_BACK_IDS`]: what to read again after a write, because an accessory never
+    /// pushes the effects of a write back to the controller that made it (a thermostat set
+    /// to its room's temperature stops heating).
+    pub fn readable_ids(&self, path: &Path) -> Vec<(u64, u64)> {
+        let mut ids: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for binding in &self.bindings {
+            if self
+                .things
+                .get(binding.thing)
+                .is_some_and(|thing| &thing.path == path)
+            {
+                ids.extend(binding.fields.values().copied());
+            }
+        }
+        ids.into_iter().take(MAX_READ_BACK_IDS).collect()
+    }
+
+    /// The accessory's own name for the Thing at `path`, or "The device".
+    pub fn thing_name(&self, path: &Path) -> String {
+        self.things
+            .iter()
+            .find(|thing| &thing.path == path)
+            .map_or_else(|| "The device".to_string(), |thing| thing.name.clone())
+    }
+
+    /// Why the accessory refused a write, in words: which of the Thing's settings at
+    /// `(aid, iid)` it refused, and what HAP `status` says. The answer the hub shows.
+    pub fn refusal_words(&self, path: &Path, aid: u64, iid: u64, status: i64) -> (&'static str, String) {
+        let name = self.thing_name(path);
+        let setting = self
+            .roles
+            .get(&(aid, iid))
+            .map_or("one of its settings", |role| role.setting_words());
+        let (code, why) = hap_status_words(status);
+        (code, format!("{name} did not take its {setting}: {why}"))
     }
 
     /// Composes initial Facts from the values advertised in `GET /accessories`.
@@ -1862,8 +1905,19 @@ impl Projection {
             }
             "thermostat" => {
                 let mut object = Map::new();
-                if let Some(mode) = get(FieldRole::ThermoCurrentMode).and_then(Value::as_u64) {
+                // The mode is what the thermostat is set to (HAP `TargetHeatingCoolingState`):
+                // a thermostat set to heat that has reached its target is idle, not off. What
+                // it is doing right now (HAP `CurrentHeatingCoolingState`) is `hvac_action`.
+                let target_mode = get(FieldRole::ThermoTargetMode).and_then(Value::as_u64);
+                let current_mode = get(FieldRole::ThermoCurrentMode).and_then(Value::as_u64);
+                if let Some(mode) = target_mode.or(current_mode) {
                     object.insert("mode".to_string(), json!(hvac_mode_label(mode)));
+                }
+                if let Some(current) = current_mode {
+                    object.insert(
+                        "hvac_action".to_string(),
+                        json!(hvac_action_label(current, target_mode)),
+                    );
                 }
                 if let Some(target) = get(FieldRole::ThermoTargetTemp).and_then(as_number) {
                     object.insert("target_celsius".to_string(), json!(target));
@@ -2316,16 +2370,21 @@ impl<'a> ProjectionBuilder<'a> {
                 if !seen_iids.insert(iid) {
                     continue;
                 };
-                let ev = characteristic
-                    .get("perms")
-                    .and_then(Value::as_array)
-                    .is_some_and(|perms| perms.iter().any(|p| p.as_str() == Some("ev")));
+                let perms = characteristic.get("perms").and_then(Value::as_array);
+                let has = |perm: &str| {
+                    perms.is_some_and(|perms| perms.iter().any(|p| p.as_str() == Some(perm)))
+                };
+                let ev = has("ev");
+                // An accessory that lists its permissions says which characteristics it
+                // takes: one without `pw` is only reported, never written.
+                let pw = perms.is_none() || has("pw");
                 chars.insert(
                     kind,
                     CharRef {
                         iid,
                         value: characteristic.get("value").cloned().unwrap_or(Value::Null),
                         ev,
+                        pw,
                     },
                 );
             }
@@ -2365,6 +2424,10 @@ impl<'a> ProjectionBuilder<'a> {
         // A multi-service accessory (two garage doors, two locks, a light plus a
         // switch, ...) must never collapse into a single Thing: one Totem Request
         // — and one Critical `Ask` approval — would then actuate every service.
+        // Services that only report (a sensor's temperature and humidity, a motion
+        // sensor's battery) are one device as the accessory is: they are kept together
+        // when at most one of them can be controlled and no reading repeats.
+        let service_plans = merge_reporting_services(service_plans);
         let multi_service = service_plans.len() > 1;
         let base = self.base_slug(name.as_deref(), aid);
 
@@ -2476,6 +2539,52 @@ struct ServicePlan {
     service_iid: u64,
     groups: FieldGroups,
     write_ops: BTreeMap<SchemaName, Vec<WriteOp>>,
+}
+
+/// One plan for all of an accessory's services when they are one device: what it is (one
+/// kind of device, or a temperature and humidity sensor) plus its battery, at most one of
+/// them controlled and no reading repeated. Otherwise each service is its own device.
+fn merge_reporting_services(plans: Vec<ServicePlan>) -> Vec<ServicePlan> {
+    if plans.len() < 2 {
+        return plans;
+    }
+    let controllable = plans
+        .iter()
+        .filter(|plan| plan.write_ops.values().any(|ops| !ops.is_empty()))
+        .count();
+    let mut seen: BTreeSet<&SchemaName> = BTreeSet::new();
+    let repeats = plans
+        .iter()
+        .flat_map(|plan| plan.groups.keys())
+        .any(|schema| !seen.insert(schema));
+    // What the accessory is: its readings without its battery. A temperature and humidity
+    // sensor is one climate sensor; any other pair (motion and occupancy) is kept apart.
+    let mut kinds: BTreeSet<&str> = plans
+        .iter()
+        .flat_map(|plan| plan.groups.keys().map(SchemaName::family))
+        .filter(|family| *family != "battery")
+        .collect();
+    if kinds == BTreeSet::from(["temperature", "humidity"]) {
+        kinds = BTreeSet::from(["temperature"]);
+    }
+    if controllable > 1 || repeats || kinds.len() > 1 {
+        return plans;
+    }
+    let lead = plans
+        .iter()
+        .position(|plan| plan.write_ops.values().any(|ops| !ops.is_empty()))
+        .unwrap_or(0);
+    let service_iid = plans[lead].service_iid;
+    let mut merged = ServicePlan {
+        service_iid,
+        groups: FieldGroups::default(),
+        write_ops: BTreeMap::new(),
+    };
+    for plan in plans {
+        merged.groups.extend(plan.groups);
+        merged.write_ops.extend(plan.write_ops);
+    }
+    vec![merged]
 }
 
 /// Plans the Totem schemas of exactly one HAP service.
@@ -3560,6 +3669,7 @@ fn add_field(
             iid: reference.iid,
             value: reference.value.clone(),
             ev: reference.ev,
+            pw: reference.pw,
         },
     );
 }
@@ -3572,7 +3682,7 @@ fn add_write(
     characteristic: Option<&CharRef>,
     encoder: WriteEncoder,
 ) {
-    let Some(reference) = characteristic else {
+    let Some(reference) = characteristic.filter(|reference| reference.pw) else {
         return;
     };
     writes.entry(schema).or_default().push(WriteOp {
@@ -3810,6 +3920,61 @@ fn hvac_mode_code(mode: &str) -> Option<u64> {
     }
 }
 
+/// HAP R2 Table 6-11 status codes as a refusal code the hub sorts by, and words.
+fn hap_status_words(status: i64) -> (&'static str, &'static str) {
+    match status {
+        -70401 | -70411 => ("not_allowed", "the device does not let this hub change it"),
+        -70402 => ("unreachable", "the device could not be reached"),
+        -70403 => ("busy", "the device is busy, try again in a moment"),
+        -70404 => ("not_supported", "the device only reports it, it can't be set"),
+        -70405 => ("not_supported", "the device only takes it, it can't be read"),
+        -70407 => ("busy", "the device has no room for more right now"),
+        -70408 => ("device_timeout", "the device did not answer in time"),
+        -70409 => ("not_supported", "the device no longer has it"),
+        -70410 => ("out_of_range", "the device does not take that value"),
+        _ => ("failed", "the device said it could not do it"),
+    }
+}
+
+impl FieldRole {
+    /// The setting this field is, in words, for a refusal.
+    fn setting_words(self) -> &'static str {
+        match self {
+            Self::SwitchOn | Self::OutletOn | Self::FanActive | Self::FanLegacyOn => "on or off",
+            Self::Brightness => "brightness",
+            Self::Hue | Self::Saturation => "colour",
+            Self::ColorTemperature => "colour temperature",
+            Self::FanSpeed => "speed",
+            Self::FanSwing => "swing",
+            Self::FanDirection => "direction",
+            Self::FanTargetState => "fan mode",
+            Self::BlindTarget | Self::BlindCurrent => "position",
+            Self::BlindTiltCurrent
+            | Self::BlindTiltTarget
+            | Self::BlindVerticalTiltCurrent
+            | Self::BlindVerticalTiltTarget => "tilt",
+            Self::ThermoTargetMode | Self::ThermoCurrentMode => "heating or cooling mode",
+            Self::ThermoTargetTemp => "target temperature",
+            Self::ThermoDisplayUnits => "temperature unit",
+            Self::ThermoCoolingThreshold | Self::ThermoHeatingThreshold => "auto range",
+            Self::ThermoTargetHumidity => "target humidity",
+            _ => "setting",
+        }
+    }
+}
+
+/// What a thermostat is doing right now, from HAP `CurrentHeatingCoolingState` (0 not
+/// heating or cooling, 1 heating, 2 cooling): a thermostat that is on but doing neither is
+/// idle; one that is set to off is off.
+fn hvac_action_label(current: u64, target_mode: Option<u64>) -> &'static str {
+    match current {
+        1 => "heating",
+        2 => "cooling",
+        _ if target_mode.is_some_and(|mode| mode != 0) => "idle",
+        _ => "off",
+    }
+}
+
 fn hvac_mode_label(code: u64) -> &'static str {
     match code {
         1 => "heat",
@@ -3921,7 +4086,7 @@ fn fan_direction_label(code: u64) -> &'static str {
 fn fan_direction_code(label: &str) -> Option<u64> {
     match label {
         "clockwise" => Some(0),
-        "counter_clockwise" => Some(1),
+        "counter_clockwise" | "counterclockwise" => Some(1),
         _ => None,
     }
 }
@@ -4741,6 +4906,66 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_the_accessory_only_reports_is_never_written() {
+        // These blinds report their slat tilt but do not take one: their target tilt is
+        // read-only. Writing it would fail on every scene that puts the blinds back.
+        let accessories = json!({
+            "accessories": [{
+                "aid": 2,
+                "services": [
+                    { "iid": 1, "type": "3E", "characteristics": [
+                        { "iid": 5, "type": "23", "value": "Blinds", "perms": ["pr"] }]},
+                    { "iid": 8, "type": "8C", "characteristics": [
+                        { "iid": 9, "type": "6D", "value": 40, "perms": ["pr", "ev"] },
+                        { "iid": 10, "type": "7C", "value": 40, "perms": ["pr", "pw", "ev"] },
+                        { "iid": 11, "type": "72", "value": 2, "perms": ["pr", "ev"] },
+                        { "iid": 12, "type": "6C", "value": 0, "perms": ["pr", "ev"] },
+                        { "iid": 13, "type": "7B", "value": 0, "perms": ["pr", "ev"] }]}
+                ]
+            }]
+        });
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let path = Path::new("/homekit/blinds").expect("path");
+        assert!(
+            projection.write_body(&path, &blind(), &json!({ "tilt": 1.0 })).is_none(),
+            "a tilt the blinds only report is not written"
+        );
+        let (body, _) = projection
+            .write_body(&path, &blind(), &json!({ "target_position": 0.5, "tilt": 1.0 }))
+            .expect("the position is written");
+        let iids: Vec<&Value> = body["characteristics"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|item| &item["iid"])
+            .collect();
+        assert_eq!(iids, vec![&json!(10)], "{body}");
+    }
+
+    #[test]
+    fn a_refused_write_says_which_setting_and_why_in_words() {
+        let accessories = json!({
+            "accessories": [{
+                "aid": 3,
+                "services": [
+                    { "iid": 1, "type": "3E", "characteristics": [
+                        { "iid": 5, "type": "23", "value": "Ceiling Fan", "perms": ["pr"] }]},
+                    { "iid": 8, "type": "B7", "characteristics": [
+                        { "iid": 9, "type": "B0", "value": 1, "perms": ["pr", "pw", "ev"] },
+                        { "iid": 14, "type": "B6", "value": 0, "perms": ["pr", "pw", "ev"] }]}
+                ]
+            }]
+        });
+        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let path = Path::new("/homekit/ceiling-fan").expect("path");
+        assert_eq!(
+            projection.refusal_words(&path, 3, 14, -70410),
+            ("out_of_range", "Ceiling Fan did not take its swing: the device does not take that value".to_string())
+        );
+        assert_eq!(projection.refusal_words(&path, 3, 9, -70402).0, "unreachable");
+    }
+
+    #[test]
     fn lock_write_rejects_jammed_and_unknown_target_states() {
         let accessories = json!({
             "accessories": [{
@@ -4796,7 +5021,7 @@ mod tests {
                         { "iid": 5, "type": "23", "value": "Hall Thermostat", "perms": ["pr"] }]},
                     { "iid": 8, "type": "4A", "characteristics": [
                         { "iid": 9, "type": "F", "value": 1, "perms": ["pr", "ev"] },
-                        { "iid": 10, "type": "33", "value": 1, "perms": ["pr", "ev"] },
+                        { "iid": 10, "type": "33", "value": 1, "perms": ["pr", "pw", "ev"] },
                         { "iid": 11, "type": "11", "value": 20.5, "perms": ["pr", "ev"] },
                         { "iid": 12, "type": "35", "value": 21.0, "perms": ["pr", "pw", "ev"] }]}
                 ]
