@@ -573,6 +573,7 @@ pub fn display_name(id: &str) -> &str {
         "recorder" => "Activity history",
         "flows" => "Routines",
         "clock" => "Clock",
+        "vault" => "Vault",
         other => other,
     }
 }
@@ -583,6 +584,7 @@ pub const SOFT_HUB_PARTS: &[(&str, &str, &str)] = &[
     ("recorder", "Activity is not being recorded", "[recorder] db_path"),
     ("flows", "Routines are not running", "the [flows] section"),
     ("clock", "Timed routines are not running", "the [clock] schedules"),
+    ("vault", "The vault will not open at the next start", "the hub's vault.key file"),
 ];
 
 /// One sentence for a soft hub part that could not start or stopped: what no longer
