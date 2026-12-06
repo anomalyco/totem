@@ -372,6 +372,15 @@ fn status_words(verb: &str, status: &IntegrationStatus) -> String {
     }
 }
 
+/// `text` with its first letter in capitals.
+fn capitalise(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn changed<W: Write>(hub: &Hub, out: &mut W, verb: &str, response: &IntegrationChangeResponse, after: &str) -> Done {
     if hub.json {
         return json_out(
@@ -1111,14 +1120,5 @@ mod tests {
     fn the_apple_home_link_draws_as_a_qr_code() {
         let qr = qr_text("X-HM://0023ISYWYTOTM").expect("renders");
         assert!(qr.contains('#') && qr.lines().count() > 20);
-    }
-}
-
-/// `text` with its first letter in capitals.
-fn capitalise(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
     }
 }
