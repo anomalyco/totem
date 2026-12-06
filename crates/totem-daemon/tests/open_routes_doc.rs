@@ -39,7 +39,7 @@ log_level = "warn"
 }
 
 fn api_doc() -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api.md")).expect("docs/api.md")
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs").join("api.md")).expect("the API page")
 }
 
 #[tokio::test]
