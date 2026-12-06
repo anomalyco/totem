@@ -868,12 +868,36 @@ fn apply_to_device(
             }
         }
         "thermostat.request@1" => {
-            let mode = optional_integer(payload, "target_mode")?;
+            // The `thermostat@1` contract says the mode and units in words; the HomeKit
+            // bridge sends HAP's numbers.
+            let mode = match field(payload, "mode").and_then(Value::as_str) {
+                Some(word) => Some(match word {
+                    "off" => 0,
+                    "heat" => 1,
+                    "cool" => 2,
+                    "auto" => 3,
+                    other => {
+                        return Err(RequestError::InvalidPayload(format!(
+                            "'mode' must be off, heat, cool or auto (got \"{other}\")"
+                        )))
+                    }
+                }),
+                None => optional_integer(payload, "target_mode")?,
+            };
             let temp = match optional_number(payload, "target_temp")? {
                 Some(t) => Some(t),
                 None => optional_number(payload, "target_celsius")?,
             };
-            let units = optional_integer(payload, "display_units")?;
+            let units = match field(payload, "display_units").and_then(Value::as_str) {
+                Some("celsius") => Some(0),
+                Some("fahrenheit") => Some(1),
+                Some(other) => {
+                    return Err(RequestError::InvalidPayload(format!(
+                        "'display_units' must be celsius or fahrenheit (got \"{other}\")"
+                    )))
+                }
+                None => optional_integer(payload, "display_units")?,
+            };
             let cooling = optional_number(payload, "cooling_threshold")?
                 .map(|v| require_range(v, "cooling_threshold", 10.0, 38.0))
                 .transpose()?;
