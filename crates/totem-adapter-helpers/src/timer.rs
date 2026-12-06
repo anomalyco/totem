@@ -61,7 +61,7 @@ use crate::config::{
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, TimerAction, TimerFinished, TimerPhase, TimerRequest, TimerState};
 use crate::names;
-use crate::store::HelperStore;
+use crate::store::{HelperStore, KeptHelper};
 
 /// Configuration for one timer helper.
 #[derive(Debug, Clone)]
@@ -142,6 +142,7 @@ fn sanitize_duration(duration_secs: f64) -> f64 {
 /// millisecond difference between two `DateTime<Utc>` values always fits in an `i64`, and every
 /// result is clamped before it is stored or emitted. No method can panic, and no method can
 /// produce a non-finite number: a non-finite intermediate is treated as "the run is over".
+#[derive(Clone)]
 struct TimerMachine {
     /// Current lifecycle phase.
     phase: TimerPhase,
@@ -723,37 +724,46 @@ pub fn install_with_store(
     // Told whenever a Request changes the run, so the countdown waits for the new deadline.
     let changed = Arc::new(tokio::sync::Notify::new());
     let request_changed = Arc::clone(&changed);
+    let kept_helper = KeptHelper::new(store, path.clone());
     let request_machine = Arc::clone(&machine);
-    let request_store = Arc::clone(&store);
-    let request_path = path.clone();
+    let request_kept = kept_helper.clone();
     let builder = builder.on_request::<TimerRequest, _, _>(
         &cfg.path,
         schemas::helper_timer_request(),
         move |req: RequestContext<()>, payload: TimerRequest| {
             let machine = Arc::clone(&request_machine);
-            let store = Arc::clone(&request_store);
-            let path = request_path.clone();
+            let kept_helper = request_kept.clone();
             let changed = Arc::clone(&request_changed);
             async move {
                 let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
-                // One critical section covers validate → compute → store → emit; see
-                // `apply_request_locked`. A rejected transition returns before anything is
-                // emitted, and a lifecycle change always changes the retained state Fact.
-                let state = apply_request_locked(
-                    &machine,
-                    &payload,
-                    now,
-                    |state: &TimerState, finished: Option<&TimerFinished>| -> SdkResult<()> {
-                        // The machine already holds the new run, so it is kept whether or not
-                        // the bus accepts the Facts; still inside the guard, so in order.
-                        store.save(&path, kept_timer(state, now));
-                        req.emit_typed_fact_caused_by(state)?;
-                        if let Some(finished) = finished {
-                            req.emit_typed_fact_caused_by(finished)?;
-                        }
-                        Ok(())
-                    },
-                )?;
+                // Kept on disk first, worked out on a copy of the run: a change that could not
+                // be kept is refused and the timer carries on as it was. Then one critical
+                // section covers validate → compute → store → emit; see `apply_request_locked`.
+                // A rejected transition returns before anything is emitted, and a lifecycle
+                // change always changes the retained state Fact.
+                let state = kept_helper
+                    .change(
+                        || {
+                            let mut trial = machine.lock().clone();
+                            let (state, _finished) = apply_request(&mut trial, &payload, now)?;
+                            Ok(Some(kept_timer(&state, now)))
+                        },
+                        || {
+                            apply_request_locked(
+                                &machine,
+                                &payload,
+                                now,
+                                |state: &TimerState, finished: Option<&TimerFinished>| -> SdkResult<()> {
+                                    req.emit_typed_fact_caused_by(state)?;
+                                    if let Some(finished) = finished {
+                                        req.emit_typed_fact_caused_by(finished)?;
+                                    }
+                                    Ok(())
+                                },
+                            )
+                        },
+                    )
+                    .await?;
                 // A start, pause, resume, cancel or finish moves the deadline.
                 changed.notify_one();
                 HandlerResponse::typed(&state)
@@ -769,7 +779,7 @@ pub fn install_with_store(
         let machine = Arc::clone(&run_machine);
         let path = run_path.clone();
         let warned = Arc::clone(&run_warned);
-        let store = Arc::clone(&store);
+        let kept_helper = kept_helper.clone();
         let changed = Arc::clone(&run_changed);
         async move {
             let Some(thing) = rt.thing(&path) else {
@@ -788,7 +798,7 @@ pub fn install_with_store(
             // Publishes a change of phase the countdown or a tick made, in order: see
             // `tick_locked`.
             let publish = |state: &TimerState, finished: Option<&TimerFinished>, now: DateTime<Utc>| {
-                store.save(&path, kept_timer(state, now));
+                kept_helper.save(kept_timer(state, now));
                 if let Err(err) = thing.emit_typed(state) {
                     tracing::error!(error = %err, "Could not publish a timer's state");
                 }
@@ -817,6 +827,8 @@ pub fn install_with_store(
                     }
                     () = changed.notified() => {}
                     () = countdown => {
+                        // A change asked for meanwhile is kept and made first.
+                        let _turn = kept_helper.turn().await;
                         let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
                         tick_locked(&machine, now, |state: &TimerState, finished: Option<&TimerFinished>| {
                             publish(state, finished, now);
@@ -859,6 +871,7 @@ pub fn install_with_store(
                             continue;
                         };
                         // Applied and emitted inside one critical section; see `tick_locked`.
+                        let _turn = kept_helper.turn().await;
                         tick_locked(&machine, now, |state: &TimerState, finished: Option<&TimerFinished>| {
                             // Only a change of phase reaches here; keep it, still in order.
                             publish(state, finished, now);

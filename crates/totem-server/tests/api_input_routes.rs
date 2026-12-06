@@ -168,10 +168,16 @@ async fn start() -> Hub {
             if !matches!(event.kind, EventKind::Request { .. }) {
                 continue;
             }
+            // Switching off is a change the integration could not keep on disk.
+            let answer = if event.payload["on"] == json!(false) {
+                json!({"ok": false, "code": "not_kept", "message": NOT_KEPT})
+            } else {
+                json!({"ok": false, "code": "invalid_payload", "message": "json serialization/deserialization error: invalid type: string \"yes\", expected a boolean"})
+            };
             let _ = integration_bus.emit(Event::response_to(
                 &event,
                 error.clone(),
-                json!({"ok": false, "code": "invalid_payload", "message": "json serialization/deserialization error: invalid type: string \"yes\", expected a boolean"}),
+                answer,
                 owner.clone(),
                 Origin::Adapter,
             ));
@@ -240,6 +246,24 @@ async fn a_payload_the_device_cannot_read_is_a_422_in_plain_words() {
     let message = reply.body["error"]["message"].as_str().unwrap();
     assert!(!message.contains("serialization"), "{message}");
     assert!(!message.contains("expected a boolean"), "{message}");
+}
+
+const NOT_KEPT: &str = "The hub could not keep that change: it may not write to its data folder /srv/totem. Nothing was changed. Let the hub's user write to that folder, then make the change again.";
+
+#[tokio::test]
+async fn a_change_the_hub_could_not_keep_is_refused_in_the_integrations_own_sentence() {
+    let hub = start().await;
+    let reply = send(
+        hub.addr,
+        "POST",
+        "/v1/requests",
+        Some(&hub.root),
+        Some(r#"{"path":"/helpers/only","schema":"switch@1","payload":{"on":false}}"#),
+    )
+    .await;
+    assert_eq!(reply.status, 503, "{}", reply.body);
+    assert_eq!(reply.body["error"]["code"], "not_kept", "{}", reply.body);
+    assert_eq!(reply.body["error"]["message"], NOT_KEPT, "{}", reply.body);
 }
 
 #[tokio::test]
