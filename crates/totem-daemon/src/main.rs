@@ -523,6 +523,16 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
             now_ms: supervise::now_ms(),
         })
     );
+    // The hub's own files, read as `totemd check` reads them: totem.toml with no settings, a
+    // file under config/ it left as it is because it cannot use it, and kept copies.
+    if let Some(notice) = totem_daemon::hand_files::defaults_notice(&config_path, &config) {
+        for line in notice.lines() {
+            eprintln!("  {:<10}{line}", "Note");
+        }
+    }
+    for note in totem_daemon::hand_files::start_notes(&config) {
+        eprintln!("  {:<10}{note}", "Files");
+    }
     if args.print_root_token {
         // stderr only: the token never travels through the log or stdout.
         eprintln!("  Token     {}", daemon.root_token());
@@ -717,10 +727,21 @@ fn run_check(flag: Option<&Path>) -> CliResult {
             wont_start.push(clash);
         }
     }
-    if wont_start.is_empty() {
+    // Every file the hub reads besides totem.toml, checked by the same code the hub runs at
+    // start: the saved integration files and the configuration tree (home, rooms, routines).
+    let unusable = totem_daemon::hand_files::unusable_files(&config, &report.managed);
+    let kept = totem_daemon::hand_files::kept_copies(&config);
+    if wont_start.is_empty() && unusable.is_empty() {
         println!("Configuration OK: {}", path.display());
+    } else if wont_start.is_empty() {
+        println!("Configuration read, but some files cannot be used: {}", path.display());
     } else {
         println!("Configuration read, but not everything will start: {}", path.display());
+    }
+    if let Some(notice) = totem_daemon::hand_files::defaults_notice(&path, &config) {
+        for line in notice.lines() {
+            println!("  {:<11}{line}", "Note");
+        }
     }
     println!(
         "  {:<11}{}",
@@ -806,20 +827,23 @@ fn run_check(flag: Option<&Path>) -> CliResult {
     if !turned_off.is_empty() {
         println!("Added from the app or the totem command, but turned off: {}", turned_off.join(", "));
     }
-    for (id, entry) in &report.managed {
-        if let Some(problem) = &entry.problem {
-            println!("  Problem   {}: {problem}", display_name(id));
-            println!(
-                "            Fix: change or remove it in the app or with totem integrations, or delete {}",
-                totem_daemon::managed::managed_file(&config.daemon.data_dir, id).display()
-            );
-        }
-    }
     for id in &report.shadowed {
         println!(
             "  Note      {} is set in totem.toml, so the settings saved from the app or the totem command are not used.",
             display_name(id)
         );
+    }
+    for file in &unusable {
+        println!("{}", file.render());
+    }
+    if !kept.is_empty() {
+        println!(
+            "Copies the hub kept of files changed by hand before it wrote over them ({}); remove each once you no longer need it:",
+            kept.len()
+        );
+        for copy in &kept {
+            println!("  {}", copy.display());
+        }
     }
     if !wont_start.is_empty() {
         println!("Integrations that will not start ({}):", wont_start.len());
@@ -832,6 +856,15 @@ fn run_check(flag: Option<&Path>) -> CliResult {
             match wont_start.len() {
                 1 => "1 integration".to_string(),
                 n => format!("{n} integrations"),
+            }
+        )));
+    }
+    if !unusable.is_empty() {
+        return Err(CliError::Usage(format!(
+            "the hub cannot use {}; the problems and fixes are listed above",
+            match unusable.len() {
+                1 => "1 file".to_string(),
+                n => format!("{n} files"),
             }
         )));
     }
