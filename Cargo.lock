@@ -3107,6 +3107,7 @@ dependencies = [
  "tokio",
  "totem-adapter-flow",
  "totem-adapter-homekit",
+ "totem-adapter-sdk",
  "totem-core",
  "totem-server",
  "tracing",

@@ -173,10 +173,21 @@ impl SimulatedHouse {
     /// `owner` as the authoritative owner so the house adapter may answer requests.
     pub fn mount(&mut self, bus: &EventBus, owner: &PrincipalId) -> Result<(), CoreError> {
         for device in &mut self.devices {
+            // Like every integration on the hub, a device takes requests on the schema it
+            // reports (`switch@1`, `lock@1`, `cover@1`), so scenes can keep it and routines
+            // can set it. The `*.request@1` forms stay for clients that send them.
+            let mut accepted = device.accepted.clone();
+            for request in &device.accepted {
+                if let Ok(state) = state_schema_for_request(request) {
+                    if device.emitted.contains(&state) && !accepted.contains(&state) {
+                        accepted.push(state);
+                    }
+                }
+            }
             let thing_id = bus.paths().register_owned(
                 device.path.clone(),
                 device.emitted.clone(),
-                device.accepted.clone(),
+                accepted,
                 owner.clone(),
             )?;
             device.thing_id = Some(thing_id);
@@ -448,9 +459,10 @@ pub fn payload_for(schema: &SchemaName, s: &DeviceState) -> Option<Value> {
             "obstructed": s.obstructed,
             "target_state": s.cover_target.as_str(),
         }),
+        // The `blind@1` contract: fractions from 0.0 fully closed to 1.0 fully open.
         "blind@1" => json!({
-            "position": s.blind_position,
-            "target_position": s.blind_target,
+            "position": f64::from(s.blind_position) / 100.0,
+            "target_position": f64::from(s.blind_target) / 100.0,
             "state": s.blind_state.as_str(),
         }),
         "fan@1" => json!({ "on": s.on, "speed": s.speed }),
@@ -858,7 +870,19 @@ fn apply_to_device(
             }
         }
         "cover.request@1" => {
-            if let Some(target) = field(payload, "target_state").and_then(Value::as_str) {
+            // The `cover@1` contract is an `action` (`open`, `close`) or a `position`; a
+            // `target_state` is still taken from older clients.
+            if let Some(action) = field(payload, "action").and_then(Value::as_str) {
+                state.cover_target = match action {
+                    "open" => CoverTarget::Open,
+                    "close" => CoverTarget::Closed,
+                    other => {
+                        return Err(RequestError::InvalidPayload(format!(
+                            "a garage door opens or closes; it cannot \"{other}\""
+                        )))
+                    }
+                };
+            } else if let Some(target) = field(payload, "target_state").and_then(Value::as_str) {
                 state.cover_target = match target {
                     "open" => CoverTarget::Open,
                     "closed" => CoverTarget::Closed,
@@ -888,13 +912,25 @@ fn apply_to_device(
             };
         }
         "blind.request@1" => {
-            let target = require_range(
-                number(payload, "target_position")?,
-                "target_position",
-                0.0,
-                100.0,
-            )?;
-            state.blind_target = target.round() as u8;
+            // The `blind@1` contract: `action` (`open`, `close`, `stop`) or a `position` /
+            // `target_position` from 0.0 fully closed to 1.0 fully open.
+            state.blind_target = match field(payload, "action").and_then(Value::as_str) {
+                Some("open") => 100,
+                Some("close") => 0,
+                Some("stop") => state.blind_position,
+                Some(other) => {
+                    return Err(RequestError::InvalidPayload(format!(
+                        "'action' must be open, close or stop (got \"{other}\")"
+                    )))
+                }
+                None => {
+                    let (key, raw) = match optional_number(payload, "position")? {
+                        Some(position) => ("position", position),
+                        None => ("target_position", number(payload, "target_position")?),
+                    };
+                    (require_range(raw, key, 0.0, 1.0)? * 100.0).round() as u8
+                }
+            };
         }
         "fan.request@1" => {
             let on = optional_bool(payload, "on")?;
@@ -1017,6 +1053,80 @@ mod tests {
         }
         assert!(states.contains(&"opening".to_string()));
         assert_eq!(states.last().map(String::as_str), Some("open"));
+    }
+
+    #[test]
+    fn a_garage_door_opens_and_closes_on_the_cover_contracts_action() {
+        let mut house = house();
+        let path = path_of(&house, "garage-door");
+        let applied = house
+            .apply_request(&path, &schemas::cover(), &json!({ "action": "open" }))
+            .expect("open is the cover contract");
+        assert_eq!(applied.payload["state"], "opening");
+        let applied = house
+            .apply_request(&path, &schemas::cover(), &json!({ "action": "close" }))
+            .expect("close is the cover contract");
+        assert_eq!(applied.payload["state"], "closed");
+    }
+
+    #[test]
+    fn a_blind_moves_to_a_fraction_of_open_and_reports_fractions() {
+        let mut house = house();
+        let path = path_of(&house, "blinds");
+        let applied = house
+            .apply_request(&path, &schemas::blind(), &json!({ "position": 0.5 }))
+            .expect("a position from 0.0 to 1.0");
+        assert_eq!(applied.payload["target_position"], json!(0.5));
+        assert_eq!(applied.payload["position"], json!(0.4), "it starts at 40% open");
+        let mut settled = None;
+        for _ in 0..10 {
+            for emission in house.tick() {
+                if emission.path == path && emission.schema == schemas::blind() {
+                    settled = Some(emission.payload.clone());
+                }
+            }
+        }
+        assert_eq!(settled.expect("the blind reports")["position"], json!(0.5));
+        let applied = house
+            .apply_request(&path, &schemas::blind(), &json!({ "action": "close" }))
+            .expect("close");
+        assert_eq!(applied.payload["target_position"], json!(0.0));
+        let err = house
+            .apply_request(&path, &schemas::blind(), &json!({ "position": 50 }))
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_payload");
+    }
+
+    #[test]
+    fn every_device_takes_requests_on_the_schema_it_reports() {
+        let bus = totem_core::EventBus::new("simulated-home-accepts");
+        let mut house = SimulatedHouse::new(0x5EED);
+        house.mount(&bus, &crate::adapter::principal()).expect("mounted");
+        for device in house.devices() {
+            let record = bus.paths().get(device.thing_id.expect("mounted")).expect("record");
+            for accepted in &device.accepted {
+                let Some(state) = accepted.family().strip_suffix(".request") else {
+                    continue;
+                };
+                let state = schemas::name(&format!("{state}@{}", accepted.major()));
+                assert!(
+                    record.schemas_accepted.contains(&state),
+                    "{} reports {state} but does not take it",
+                    device.path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_alarm_is_a_protected_device_like_on_the_hub() {
+        let critical = schemas::critical_schema_names();
+        assert!(critical.contains(&schemas::security_system()));
+        let registered = schemas::all_schemas()
+            .into_iter()
+            .find(|schema| schema.name == schemas::security_system())
+            .expect("registered");
+        assert_eq!(registered.safety, totem_core::SafetyClass::Critical);
     }
 
     #[test]
