@@ -95,6 +95,7 @@ single_sections! {
     "zigbee" => zigbee,
     "lifx" => lifx,
     "govee" => govee,
+    "wiz" => wiz,
     "ble" => ble,
     "insteon" => insteon,
     "ha_bridge" => ha_bridge,

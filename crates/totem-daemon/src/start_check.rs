@@ -199,6 +199,7 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "vacuum" => totem_adapter_vacuum::schemas::vacuum_schemas(),
         "voice" => totem_adapter_voice::schemas::voice_schemas(),
         "weather" => vec![totem_adapter_weather::host::weather_schema()],
+        "wiz" => totem_adapter_wiz::schemas::wiz_schemas(),
         "wled" => totem_adapter_wled::schemas::wled_schemas(),
         "zigbee" => totem_adapter_zigbee::schemas::zigbee_schemas(),
         "zwave" => totem_adapter_zwave::schemas::zwave_schemas(),

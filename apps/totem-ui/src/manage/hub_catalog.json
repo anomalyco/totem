@@ -1899,6 +1899,47 @@
    "steps": []
   },
   {
+   "id": "wiz",
+   "name": "WiZ",
+   "category": "lights",
+   "summary": "WiZ lights on your network. They are found on their own.",
+   "connection": "local",
+   "add": "form",
+   "state": "not_added",
+   "allowed": true,
+   "fields": [
+    {
+     "key": "lights",
+     "label": "Lights to ask directly",
+     "kind": "group",
+     "required": false,
+     "help": "Lights and plugs are found on their own. Add one here only if it is not.",
+     "default": null,
+     "fields": [
+      {
+       "key": "name",
+       "label": "Name",
+       "kind": "text",
+       "required": true,
+       "help": "A short name, like Kitchen. Each device needs its own.",
+       "default": null
+      },
+      {
+       "key": "host",
+       "label": "Address",
+       "kind": "host",
+       "required": true,
+       "help": "A light's address, for example 192.168.1.60. Only needed when a light is not found on its own.",
+       "default": null
+      }
+     ],
+     "max_items": 32,
+     "add_label": "Add another device"
+    }
+   ],
+   "steps": []
+  },
+  {
    "id": "bambu",
    "name": "Bambu Lab printers",
    "category": "other",

@@ -52,6 +52,7 @@ fn owned_prefixes() -> Vec<(String, String)> {
         ("health", config::HealthSection::default().owned_prefix),
         ("nest", config::NestSection::default().owned_prefix),
         ("govee", config::GoveeSection::default().owned_prefix),
+        ("wiz", config::WizSection::default().owned_prefix),
         ("adaptive_lighting", totem_adapter_adaptive_lighting::config::DEFAULT_OWNED_PREFIX.to_string()),
         ("appletv", totem_adapter_appletv::DEFAULT_OWNED_PREFIX.to_string()),
         ("ble", totem_adapter_ble::adapter::DEFAULT_OWNED_PREFIX.to_string()),
@@ -129,6 +130,7 @@ fn listening_ports() -> Vec<(&'static str, &'static str, u16)> {
         ("federation", "tcp", config::FederationHubSection::default().bind_addr.port()),
         ("govee", "udp", addr(totem_adapter_govee::adapter::DEFAULT_BIND_ADDR)),
         ("lifx", "udp", addr(totem_adapter_lifx::adapter::DEFAULT_BIND_ADDR)),
+        ("wiz", "udp", addr(totem_adapter_wiz::adapter::DEFAULT_BIND_ADDR)),
         ("sonos", "tcp", addr(&config::SonosSection::default().callback_bind)),
     ]
 }

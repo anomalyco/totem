@@ -5,7 +5,7 @@ what you need, a working configuration example and the settings you are most lik
 
 **Three ways to add one.** Most integrations are added from the app, under **Settings >
 Integrations > Add an integration**, or from the command line with
-`totem integrations add <id>`. 37 are added with a short form, and Philips Hue and Lutron Caseta
+`totem integrations add <id>`. 38 are added with a short form, and Philips Hue and Lutron Caseta
 pair with a button press on the bridge. The other 13 need choices a form cannot hold, such as
 rules, people or a cloud sign-in, so you set them up in the configuration file. The table below
 and each entry's **Add it** line say which. Any integration can also be written in the
@@ -55,6 +55,7 @@ checks this table against the hub's own list.
 | [Sonoff](#sonoff) | `sonoff` | Lights | Form | Simulated devices |
 | [TP-Link Kasa and Tapo](#tp-link-kasa-and-tapo) | `tplink` | Lights | Form | Simulated devices |
 | [Tuya](#tuya) | `tuya` | Lights | Form | Simulated devices |
+| [WiZ](#wiz) | `wiz` | Lights | Form | Simulated devices |
 | [WLED](#wled) | `wled` | Lights | Form | Simulated devices |
 | [Apple Home](#apple-home) | `homekit` | Bridges and hubs | Form | Simulated devices |
 | [Home Assistant](#home-assistant) | `ha_bridge` | Bridges and hubs | Form | Real equipment |
@@ -407,6 +408,36 @@ enabled = true
 | `static_targets` | none | Light addresses to ask directly if they are not found on their own. |
 | `discovery_interval_secs` | built in | How often to look for new lights. |
 | `poll_interval_secs` | built in | How often to read each light. |
+
+### WiZ
+
+`[wiz]`. Finds and controls WiZ lights and plugs on your home network, with no cloud account.
+
+**Add it:** in the app: **Settings > Integrations > Add an integration**, then **WiZ**. It asks
+for nothing; lights and plugs are found on their own. You can list lights to ask directly, each
+with a name and its address. The configuration file below is the alternative.
+
+**You need:** the lights and plugs set up in the WiZ app and on the same network as the hub.
+
+**Devices that appear:** every WiZ device, with what it can do: a plug turns on and off, a
+dimmable white light also has brightness, a tunable white light also has color temperature, and
+a color light has color too. A light you list is there from the moment it is added, under the
+name you gave it, before it answers, so it can be put in a room and used in a routine while it
+is switched off.
+
+```toml
+[wiz]
+enabled = true
+lights = [{ id = "porch", target = "192.168.1.60:38899" }]
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `static_targets` | none | Addresses to ask directly, like `"192.168.1.60:38899"`, if a device is not found on its own. |
+| `lights` | none | Lights listed from the start, each `{ id = "porch", target = "192.168.1.60:38899" }`: shown at `/wiz/<id>` before it answers, and asked directly. |
+| `broadcast_addr` | `255.255.255.255:38899` | Where the hub asks who is on the network. |
+| `discovery_interval_secs` | `30` | How often to look for new devices. |
+| `poll_interval_secs` | `15` | How often to read each device. |
 
 ### Sonoff
 

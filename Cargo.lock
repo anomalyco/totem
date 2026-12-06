@@ -4823,6 +4823,7 @@ dependencies = [
  "totem-adapter-vault",
  "totem-adapter-voice",
  "totem-adapter-weather",
+ "totem-adapter-wiz",
  "totem-adapter-wled",
  "totem-adapter-zigbee",
  "totem-adapter-zwave",
