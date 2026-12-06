@@ -607,7 +607,7 @@ impl McpServer {
             }),
             json!({
                 "name": "list_devices",
-                "description": "List the devices in the home: lights, switches, plugs, locks, doors, shades, thermostats, fans, speakers, alarms and sensors. Each has a name, a room (null when it is in no room), its current state in words (for example \"On, 80%\" or \"Locked\") and what it can do. Use this to find a device before changing it, or to answer questions such as whether the front door is locked.",
+                "description": "List the devices in the home: lights, switches, plugs, locks, doors, shades, thermostats, fans, speakers, alarms and sensors. Each has a name, a room (null when it is in no room), its current state in words (for example \"On, 80%\" or \"Locked\") and, under \"can\", the control_device actions it takes. Use this to find a device before changing it, or to answer questions such as whether the front door is locked.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -626,7 +626,7 @@ impl McpServer {
             }),
             json!({
                 "name": "control_device",
-                "description": "Change a device: turn it on or off, set brightness, temperature, position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Numbers, choices, counters and timers that live in the hub can be set (set_value), chosen (choose_option), counted (count_up, count_down, reset_count) and run (start_timer, pause_timer, resume_timer, cancel_timer, finish_timer); list_devices says which a device can do. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
+                "description": "Change a device: turn it on or off, set brightness, temperature, position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Numbers, choices, counters and timers that live in the hub can be set (set_value), chosen (choose_option), counted (count_up, count_down, reset_count) and run (start_timer, pause_timer, resume_timer, cancel_timer, finish_timer). Each device in list_devices lists under \"can\" exactly the actions it takes. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1116,7 +1116,7 @@ impl McpServer {
                     "kind": d.kind,
                     "state": d.summary,
                     "available": d.available,
-                    "can": control::abilities(d, accepted),
+                    "can": can_do(d, accepted),
                     "details": d.state,
                 })
             })
@@ -1208,7 +1208,10 @@ impl McpServer {
             Err(cannot) => {
                 return JsonRpcResponse::ok(
                     id,
-                    tool_error(&json!({ "status": "not_supported", "message": cannot.0 })),
+                    tool_error(&json!({
+                        "status": "not_supported",
+                        "message": cannot_words(&cannot.0, &can_do(&device, &accepted)),
+                    })),
                 );
             }
         };
@@ -1856,6 +1859,43 @@ const CONTROL_ACTIONS: [&str; 27] = [
     "finish_timer",
 ];
 
+/// What `device` (which takes `accepted`) can do, as the `control_device` actions it takes:
+/// exactly those the tool would send, so what a device says it can do and what it accepts
+/// are one list.
+fn can_do(device: &Device, accepted: &[String]) -> Vec<&'static str> {
+    CONTROL_ACTIONS
+        .into_iter()
+        .filter(|word| {
+            let (value, option) = sample_for(word, device);
+            control_action(word, value, option)
+                .is_ok_and(|action| control::plan(device, accepted, action).is_ok())
+        })
+        .collect()
+}
+
+/// A value and option `word` can be asked with on `device`, to learn whether it takes it.
+fn sample_for(word: &str, device: &Device) -> (Option<f64>, Option<&'static str>) {
+    match word {
+        "set_temperature" => (Some(20.0), None),
+        "set_color_temperature" => (Some(3000.0), None),
+        // A number in the hub takes a value within its own range.
+        "set_value" => (Some(device.state.get("min").and_then(Value::as_f64).unwrap_or(0.0)), None),
+        "choose_option" => (None, Some("next")),
+        _ => (Some(50.0), None),
+    }
+}
+
+/// Why a device can't do something, ending with what it can do, as `control_device` names it.
+fn cannot_words(why: &str, can: &[&str]) -> String {
+    let why = why.split(" It can: ").next().unwrap_or(why).trim_end();
+    let why = why.split(" It only reports its state.").next().unwrap_or(why).trim_end();
+    if can.is_empty() {
+        format!("{why} It only reports its state.")
+    } else {
+        format!("{why} It can: {}.", can.join(", "))
+    }
+}
+
 /// Turns a `control_device` action word (and its value or option) into an [`Action`].
 fn control_action(word: &str, value: Option<f64>, option: Option<&str>) -> Result<Action, String> {
     let value = value.filter(|v| v.is_finite());
@@ -2432,6 +2472,72 @@ mod tests {
         assert_eq!(partly["devices"], 2);
         assert_eq!(partly["devices_not_confirmed"], 1);
         assert!(partly["message"].as_str().unwrap().contains("1 of its 2 devices"), "{partly}");
+    }
+
+    /// For every kind of device: each action it says it can do is one `control_device` plans,
+    /// each other action is refused with a message listing the same actions.
+    #[test]
+    fn what_every_kind_of_device_says_it_can_do_is_what_it_takes() {
+        use totem_protocol::DeviceKind;
+        let kinds: [(DeviceKind, &[&str], &[&str]); 19] = [
+            (DeviceKind::Light, &["switch@1", "brightness@1", "color_temp@1"], &["turn_on", "set_brightness", "set_color_temperature"]),
+            (DeviceKind::Switch, &["switch@1", "helper.boolean@1", "switch.toggle.request@1"], &["turn_on", "turn_off", "toggle"]),
+            (DeviceKind::Outlet, &["outlet@1"], &["turn_on", "toggle"]),
+            (DeviceKind::Lock, &["lock@1"], &["lock", "unlock"]),
+            (DeviceKind::Cover, &["cover@1"], &["open", "close", "set_position"]),
+            (DeviceKind::Cover, &["blind@1"], &["open", "set_position"]),
+            (DeviceKind::GarageDoor, &["garage_door@1"], &["open", "close"]),
+            (DeviceKind::Thermostat, &["thermostat@1"], &["set_temperature"]),
+            (DeviceKind::Fan, &["fan@1"], &["turn_on", "set_speed"]),
+            (DeviceKind::MediaPlayer, &["media_player@1"], &["set_volume"]),
+            (DeviceKind::Valve, &["valve@1"], &["turn_on", "open", "close"]),
+            (DeviceKind::Alarm, &["alarm.control@1"], &["arm_away", "disarm"]),
+            (DeviceKind::Alarm, &["security_system@1"], &["arm_home", "disarm"]),
+            (DeviceKind::Sensor, &["temperature@1"], &[]),
+            (DeviceKind::Other, &["helper.number@1", "helper.number.request@1"], &["set_value"]),
+            (DeviceKind::Other, &["helper.select@1", "helper.select.request@1"], &["choose_option"]),
+            (DeviceKind::Other, &["helper.counter@1", "helper.counter.request@1"], &["count_up", "count_down", "reset_count"]),
+            (DeviceKind::Other, &["helper.timer@1", "helper.timer.request@1"], &["start_timer", "pause_timer", "resume_timer", "cancel_timer", "finish_timer"]),
+            (DeviceKind::Switch, &["group.switch@1", "switch@1"], &["turn_on", "turn_off", "toggle"]),
+        ];
+        for (kind, accepted, some) in kinds {
+            let accepted: Vec<String> = accepted.iter().map(|s| (*s).to_owned()).collect();
+            let device = Device {
+                id: Uuid::nil(),
+                path: Path::new("/home/thing").unwrap(),
+                name: "Thing".to_owned(),
+                own_name: String::new(),
+                room: None,
+                room_id: None,
+                room_source: None,
+                integration: String::new(),
+                kind,
+                available: true,
+                summary: String::new(),
+                not_answering_since_ms: None,
+                state: serde_json::Map::new(),
+                capabilities: Vec::new(),
+            };
+            let can = can_do(&device, &accepted);
+            for word in some {
+                assert!(can.contains(word), "{accepted:?} says it cannot {word}: {can:?}");
+            }
+            for word in CONTROL_ACTIONS {
+                let (value, option) = sample_for(word, &device);
+                let action = control_action(word, value, option).unwrap();
+                match control::plan(&device, &accepted, action) {
+                    Ok(_) => assert!(can.contains(&word), "{accepted:?} takes {word} but does not say so: {can:?}"),
+                    Err(cannot) => {
+                        assert!(!can.contains(&word), "{accepted:?} says it can {word} but refuses it");
+                        let words = cannot_words(&cannot.0, &can);
+                        assert!(words.ends_with('.'), "{words}");
+                        for listed in &can {
+                            assert!(words.contains(listed), "{accepted:?} {word}: {words}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
