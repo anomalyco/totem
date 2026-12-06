@@ -449,7 +449,17 @@ pub fn additions(values: &Values, adds: &[String]) -> Result<(Vec<String>, BTree
         let number = *numbers
             .entry(list.to_owned())
             .or_insert_with(|| values.get(list).and_then(Value::as_array).map_or(0, Vec::len) + 1);
-        sets.push(format!("{list}.{number}.{sub}={value}"));
+        let set = format!("{list}.{number}.{sub}=");
+        if sets.iter().any(|earlier: &String| earlier.starts_with(&set)) {
+            return Err(Problem::usage(
+                "invalid_argument",
+                format!(
+                    "--add {list}.{sub} is given twice. Every --add for {list} is a setting of one new device: \
+                     add one device at a time."
+                ),
+            ));
+        }
+        sets.push(format!("{set}{value}"));
     }
     Ok((sets, numbers))
 }
@@ -1129,5 +1139,14 @@ mod tests {
         let several = removal(&shelly, &saved_two, "devices.creme").unwrap_err();
         assert_eq!(several.code, "ambiguous_device", "{}", several.message);
         assert!(several.message.contains("Cr\u{e8}me") && several.message.contains("Cr\u{e9}me"), "{}", several.message);
+    }
+    #[test]
+    fn one_setting_given_twice_for_the_new_device_is_refused_never_overwritten() {
+        let saved: Values = serde_json::from_value(json!({ "switches": [{ "id": "a", "name": "A" }] })).unwrap();
+        let (sets, numbers) = additions(&saved, &["switches.name=B".to_owned()]).unwrap();
+        assert_eq!((sets, numbers.get("switches").copied()), (vec!["switches.2.name=B".to_owned()], Some(2)));
+        let twice = additions(&saved, &["switches.name=B".to_owned(), "switches.name=C".to_owned()]).unwrap_err();
+        assert_eq!(twice.code, "invalid_argument");
+        assert!(twice.message.contains("one device at a time"), "{}", twice.message);
     }
 }
