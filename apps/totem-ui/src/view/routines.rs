@@ -85,7 +85,7 @@ fn header_controls(s: &State, k: &Kit, dark: bool) -> El {
         .center_y()
         .gap(8.0);
 
-    if s.routines_tab == RoutinesTab::Routines && !s.routines_not_allowed() {
+    if s.routines_tab == RoutinesTab::Routines && !s.routines_not_allowed() && s.may_manage_routines() {
         controls = controls.child(pill_action_button_compact(
             k,
             dark,
@@ -124,7 +124,8 @@ fn routines_tabs(s: &State, k: &Kit) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_muted);
 
-    for tab in RoutinesTab::ALL {
+    // Testing a routine is changing one: offered to those who may.
+    for tab in RoutinesTab::ALL.into_iter().filter(|tab| *tab != RoutinesTab::DryRun || s.may_manage_routines()) {
         let active = s.routines_tab == tab;
         tabs = tabs.child(
             el().key(tab.key())
@@ -272,6 +273,21 @@ fn routines_card(s: &State, k: &Kit, dark: bool, beside_builder: bool) -> El {
         return card.child(empty_state(k));
     }
 
+    // A family member or an assistant sees what each routine does, and why it can't change it.
+    if !s.may_manage_routines() {
+        card = card.child(
+            text(crate::state::OWNER_ONLY_ROUTINES)
+                .key("routines-owner-only")
+                .px(18.0)
+                .pt(12.0)
+                .pb(4.0)
+                .font(k.ty.text_xsmall)
+                .color(k.c.text_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+
     for (index, flow) in s.flows.iter().enumerate() {
         card = card.child(routine_row(s, k, dark, flow));
         if index + 1 < s.flows.len() {
@@ -338,21 +354,35 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         .last_run
         .as_ref()
         .filter(|(id, _)| id == &flow.id)
-        .map(|(_, message)| message.clone());
+        .map(|(_, message)| message.clone())
+        // How its last run went, as the hub tells it.
+        .or_else(|| flow.last_run.clone());
 
     // The name and summary are the row's Edit button: Run now and the switch beside them are
     // buttons of their own, and a button inside a button is left out of the accessibility tree.
     let edit_from_text = edit_id.clone();
     let described = if flow.active { summary.clone() } else { format!("Off. {summary}") };
-    let mut text_col = col()
-        .key(format!("routine-edit-{}", flow.id))
-        .role("button")
-        .label(format!("Edit {}", flow.name))
-        // What it does, read after its name: the summary drawn under it is part of the button.
-        .description(described)
-        .checked(selected)
-        .focusable(true)
-        .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_from_text.clone()), tx))
+    // How its last run went is read with it: the line drawn under it is inside the button.
+    let described = match &ran {
+        Some(ran) => format!("{described}. {ran}"),
+        None => described,
+    };
+    // A family member or an assistant reads the routine; only those who may change it edit it.
+    let manage = s.may_manage_routines();
+    let mut text_col = col().key(format!("routine-edit-{}", flow.id));
+    text_col = if manage {
+        text_col
+            .role("button")
+            .label(format!("Edit {}", flow.name))
+            // What it does, read after its name: the summary drawn under it is part of the button.
+            .description(described)
+            .checked(selected)
+            .focusable(true)
+            .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_from_text.clone()), tx))
+    } else {
+        text_col.label(flow.name.clone()).description(described)
+    };
+    let mut text_col = text_col
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
@@ -407,7 +437,9 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
     }
     // A phone-width row keeps its summary readable: Run now sits under it instead of beside it.
     let narrow = super::is_narrow();
-    let (inline_run, stacked_run) = if narrow {
+    let (inline_run, stacked_run) = if !manage {
+        (None, None)
+    } else if narrow {
         (None, Some(run_button))
     } else {
         (Some(run_button), None)
@@ -424,7 +456,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         );
     }
 
-    row()
+    let row_el = row()
         .key(format!("routine-row-{}", flow.id))
         .w_full()
         .min_h(60.0)
@@ -437,7 +469,11 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
             k.c.layer_02
         } else {
             Color::TRANSPARENT
-        })
+        });
+    if !manage {
+        return row_el.child(text_col);
+    }
+    row_el
         .hover(k.c.hover)
         .press(k.c.pressed)
         .on_press_tx(move |s: &mut State, tx| dispatch(s, Msg::EditRoutine(edit_id.clone()), tx))

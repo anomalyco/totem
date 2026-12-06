@@ -15,6 +15,9 @@ use crate::state::{
     RoutineCondition, RoutineSpec, TriggerKind,
 };
 
+/// The demo home's "now": a few minutes before its two approvals expire.
+pub const DEMO_NOW: &str = "2026-12-01T18:45:00Z";
+
 /// Structured bundle returned by [`build_preview_bundle`].
 pub struct FixtureBundle {
     pub schemas: BTreeMap<String, SchemaDescriptor>,
@@ -624,6 +627,8 @@ pub fn build_preview_bundle() -> FixtureBundle {
             change: Some("Unlock".to_owned()),
             headline: "Assistant wants to unlock Front Lock".to_owned(),
             submitting: false,
+            expires_ms: crate::approval_words::timestamp_ms("2026-12-01T18:49:20Z"),
+            asked_by_me: false,
         },
         PendingApproval {
             ask: garage_ask_payload,
@@ -636,6 +641,8 @@ pub fn build_preview_bundle() -> FixtureBundle {
             change: Some("Open".to_owned()),
             headline: "Arrival routine wants to open Main Door".to_owned(),
             submitting: false,
+            expires_ms: crate::approval_words::timestamp_ms("2026-12-01T18:54:44Z"),
+            asked_by_me: false,
         },
     ];
 
@@ -764,6 +771,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
         active,
         raw_spec: None,
         spec: Some(spec),
+        last_run: None,
     };
     let flows = vec![
         sample("flow-patio-sunset", "Patio lights at sunset", true, sunset_spec),

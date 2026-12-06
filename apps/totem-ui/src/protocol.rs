@@ -583,6 +583,21 @@ pub fn human_time_12h_from_ms(ms: u64) -> String {
     human_time_12h(&format!("1970-01-01T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60))
 }
 
+/// 12-hour time with seconds of an RFC 3339 timestamp in a zone `offset_min` minutes east of UTC.
+pub fn human_time_12h_secs_at(ts: &str, offset_min: i32) -> String {
+    let (Some(minute), Some(sec)) = (crate::activity::utc_minutes(ts), ts.get(17..19).and_then(|s| s.parse::<u32>().ok())) else {
+        return short_timestamp(ts);
+    };
+    let local = (minute + i64::from(offset_min)).rem_euclid(1_440);
+    let (hour24, min) = (local / 60, local % 60);
+    let suffix = if hour24 >= 12 { "PM" } else { "AM" };
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{min:02}:{sec:02} {suffix}")
+}
+
 /// Formats an RFC 3339 timestamp into 12-hour local human time with seconds (e.g. `"8:36:14 AM"`).
 pub fn human_time_12h_secs(ts: &str) -> String {
     let Some((hour24, min, sec)) = parse_local_hms(ts) else {

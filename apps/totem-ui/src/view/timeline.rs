@@ -10,7 +10,7 @@ use rune_theme_opencode::icons;
 const ROUTINE_RUN_SCHEMA: &str = "routine.run@1";
 
 use crate::protocol::{
-    Event, EventKind, format_wrapped_json, human_schema_label, human_time_12h, human_time_12h_secs,
+    Event, EventKind, format_wrapped_json, human_schema_label, human_time_12h,
 };
 use crate::state::{
     EventFilter, Msg, State, dispatch, human_actor_name, human_event_context, human_event_headline,
@@ -467,7 +467,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
     let room = s.room_label_of(&ev.path);
     let headline = human_event_headline(ev);
     let actor = human_actor_name(&ev.emitter);
-    let time = human_time_12h_secs(&ev.timestamp);
+    let time = s.clock_secs_at_home(&ev.timestamp);
 
     let hdr = row()
         .key("why-hdr")
@@ -587,7 +587,7 @@ fn why_inspector(s: &State, k: &Kit, dark: bool, ev: &Event) -> El {
             human_thing_name(&hop.path),
             human_actor_name(&hop.emitter)
         );
-        let hop_time = human_time_12h(&hop.timestamp);
+        let hop_time = s.clock_at_home(&hop.timestamp);
         let is_first = idx == 0;
         let is_last = idx + 1 == chain_len;
 

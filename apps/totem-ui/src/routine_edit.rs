@@ -117,6 +117,10 @@ pub fn update(state: &mut State, msg: RoutineMsg) -> Vec<Effect> {
             state.routine_ui.delete_armed = false;
             Vec::new()
         }
+        RoutineMsg::RunNow(_) | RoutineMsg::RunNowIfConditions(_) if !state.may_manage_routines() => {
+            state.routines_status = Some(crate::state::OWNER_ONLY_ROUTINES.to_owned());
+            Vec::new()
+        }
         RoutineMsg::RunNow(flow_id) => run_now(state, &flow_id, false),
         RoutineMsg::RunNowIfConditions(flow_id) => run_now(state, &flow_id, true),
         RoutineMsg::ToggleDay(day) => {

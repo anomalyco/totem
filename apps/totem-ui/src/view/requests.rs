@@ -8,7 +8,7 @@ use rune::{El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
 
-use crate::protocol::{human_time_12h, short_digest};
+use crate::protocol::short_digest;
 use crate::state::{
     Msg, PendingApproval, ResolvedApproval, Section, State, dispatch,
 };
@@ -29,6 +29,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .child(
             text(match pending.len() {
                 0 => "Nothing waiting".to_owned(),
+                1 if !s.may_answer_approvals() => "1 waiting for approval".to_owned(),
+                n if !s.may_answer_approvals() => format!("{n} waiting for approval"),
                 1 => "1 needs your approval".to_owned(),
                 n => format!("{n} need your approval"),
             })
@@ -111,7 +113,12 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
     let trace_open = s.expanded_request_traces.contains(&id);
 
     let room = s.room_label_of(&item.ask.path);
-    let expires = format!("expires at {}", human_time_12h(&item.ask.expires_at));
+    // Counted from the hub's own expiry, so the home's time zone never changes it.
+    let expires = item.expires_ms.map_or_else(
+        || format!("expires at {}", s.clock_at_home(&item.ask.expires_at)),
+        |at| crate::approval_words::expires_in(at, s.clock_ms.unwrap_or_else(crate::store::now_ms)),
+    );
+    let answers = s.may_answer_approvals() && !item.asked_by_me;
     let is_tainted = item.provenance.is_tainted_llm();
     let missing_payload = item.payload.is_none();
 
@@ -172,7 +179,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 .wrap()
         }))
         .child(
-            text(&item.ask.reason)
+            text(item.reason_line())
                 .pl(22.0)
                 .font(k.ty.ui)
                 .color(if is_tainted {
@@ -183,7 +190,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                 .w_full()
                 .wrap(),
         )
-        .children(missing_payload.then(|| {
+        .children((missing_payload && answers).then(|| {
             text("This app didn't receive the exact change, so it can't be allowed from here. Deny it, or ask for it again.")
                 .pl(22.0)
                 .font(k.ty.text_xsmall)
@@ -306,7 +313,14 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                         .a11y_hidden(),
                 ),
         )
-        .child(
+        .child(if !answers {
+            // Family, a guest or an assistant: the hub never lets them answer, so they see
+            // that it waits.
+            text("Waiting for approval")
+                .key(format!("approval-waiting-{id}"))
+                .font(k.ty.text_xsmall_medium)
+                .color(k.c.text_muted)
+        } else {
             row()
                 .center_y()
                 .gap(10.0)
@@ -347,8 +361,8 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
                             tx,
                         );
                     },
-                )),
-        );
+                ))
+        });
 
     let mut card = col()
         .key(format!("request-card-{id}"))

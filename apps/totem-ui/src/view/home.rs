@@ -128,7 +128,9 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
 
     // Calm inline pending request banner at the top of Home.
     if let Some(first) = pending.first() {
-        body = body.child(inline_request_banner(k, dark, first, pending.len(), narrow));
+        let now = s.clock_ms.unwrap_or_else(crate::store::now_ms);
+        let answers = s.may_answer_approvals() && !first.asked_by_me;
+        body = body.child(inline_request_banner(k, dark, first, pending.len(), narrow, answers, now));
     }
 
     // One quiet line when an integration behind devices shown here is not working.
@@ -286,6 +288,8 @@ fn inline_request_banner(
     item: &PendingApproval,
     total_pending: usize,
     narrow: bool,
+    answers: bool,
+    now_ms: u64,
 ) -> El {
     let id = item.ask.approval_id.clone();
     let id_deny = id.clone();
@@ -341,8 +345,15 @@ fn inline_request_banner(
                         }),
                 )
                 .child({
-                    // What Allow changes, when the headline doesn't say it; else why it asks.
-                    let t = text(item.change_line().unwrap_or(&item.ask.reason))
+                    // What Allow changes, when the headline doesn't say it; else why it asks;
+                    // then how long it still waits.
+                    let what = item.change_line().unwrap_or(item.reason_line());
+                    let line = match item.expires_ms.map(|at| crate::approval_words::expires_in(at, now_ms)) {
+                        Some(expires) if what.is_empty() => crate::approval_words::capitalised(&expires),
+                        Some(expires) => format!("{}, {expires}", what.trim_end_matches('.')),
+                        None => what.to_owned(),
+                    };
+                    let t = text(line)
                         .pl(22.0)
                         .font(k.ty.text_xsmall)
                         .color(k.c.text_muted);
@@ -364,7 +375,14 @@ fn inline_request_banner(
                         .build(k)
                         .key("home-req-review-all"),
                 )
-                .child(pill_action_button(
+                // Family, a guest or an assistant never answers: they see that it waits.
+                .children((!answers).then(|| {
+                    text("Waiting for approval")
+                        .key(format!("home-req-waiting-{id}"))
+                        .font(k.ty.text_xsmall_medium)
+                        .color(k.c.text_muted)
+                }))
+                .children(answers.then(|| pill_action_button(
                     k,
                     dark,
                     format!("home-req-deny-{id}"),
@@ -382,8 +400,8 @@ fn inline_request_banner(
                             tx,
                         );
                     },
-                ))
-                .child(pill_action_button(
+                )))
+                .children(answers.then(|| pill_action_button(
                     k,
                     dark,
                     format!("home-req-allow-{id}"),
@@ -401,7 +419,7 @@ fn inline_request_banner(
                             tx,
                         );
                     },
-                )),
+                ))),
         )
 }
 

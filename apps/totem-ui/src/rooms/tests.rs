@@ -715,6 +715,8 @@ fn a_refusal_names_the_device_as_it_is_named() {
         "path":"/helpers/device-3eb05537","name":"客厅灯","own_name":"客厅灯",
         "room":null,"room_id":null,"room_source":null}));
     hub(&mut s, RoomOp::Devices, devices);
+    // This app asked for the change the hub refuses.
+    app_update(&mut s, Msg::ToggleSwitch { path: "/helpers/device-3eb05537".to_owned(), on: true });
     let Msg::EventReceived(mut refused) = fact_event("/helpers/device-3eb05537", "switch@1", json!({"on":true})) else {
         unreachable!()
     };

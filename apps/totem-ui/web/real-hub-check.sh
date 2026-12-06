@@ -21,8 +21,9 @@
 # rooms steps), signs in with the hub's own access token (family and guest tokens are minted
 # with totemd access mint), and removes everything again when it ends. Needs Node 22 or later.
 # check/real-hub.mjs, check/sign-in-link.mjs, check/rooms.mjs, check/routines.mjs,
-# check/names.mjs (with ink.mjs), check/keyboard.mjs and check/approvals.mjs hold the steps and
-# what each one checks.
+# check/names.mjs (with ink.mjs), check/keyboard.mjs, check/hub-features.mjs (with
+# fake-shelly.mjs and hub-features.toml) and check/approvals.mjs hold the steps and what each one
+# checks.
 set -euo pipefail
 
 ui_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -72,8 +73,10 @@ cleanup() {
 trap cleanup EXIT
 
 # Starts a new totemd in a fresh temporary HOME on a free port, serving this build of the web
-# app. Sets home, config and base.
+# app, with the settings in the file $1 (if given) added to its totem.toml and its home time zone
+# set to $2 (if given). Sets home, config and base.
 start_hub() {
+    local extra=${1:-} zone=${2:-}
     home=$(mktemp -d "${TMPDIR:-/tmp}/totem-real-hub.XXXXXX")
     homes+=("$home")
     local port
@@ -88,6 +91,15 @@ text = text.replace('bind_addr = "127.0.0.1:8787"', f'bind_addr = "127.0.0.1:{po
 text = text.replace('# ui_dir = ', f'ui_dir = "{web}"\n# ui_dir = ', 1)
 open(path, "w").write(text)
 EOF
+    if [[ -n $extra ]]; then cat "$extra" >>"$config"; fi
+    if [[ -n $zone ]]; then
+        python3 - "$config" "$zone" <<'EOF'
+import sys
+path, zone = sys.argv[1:]
+text = open(path).read().replace("[daemon]\n", f'[daemon]\ntime_zone = "{zone}"\n', 1)
+open(path, "w").write(text)
+EOF
+    fi
     HOME=$home "$totemd" --config "$config" >"$home/hub.log" 2>&1 &
     local pid=$!
     hub_pids+=("$pid")
@@ -142,6 +154,26 @@ CHROME=$chrome TOTEM_CLI=$totem GUEST_TOKEN_FILE=$home/guest-token CHECK_HOME=$h
     node "$ui_dir/web/check/names.mjs" "$base" "$home/data/access-token" "$out" || status=$?
 [[ $status -eq 0 ]] || hub_failed $status
 CHROME=$chrome node "$ui_dir/web/check/keyboard.mjs" "$base" "$home/data/access-token" "$out" || status=$?
+[[ $status -eq 0 ]] || hub_failed $status
+
+# What the hub gained, on a hub of its own: numbers, a choice, a counter, a timer and a group in
+# Helpers, the hub's alarm, a Shelly relay played by check/fake-shelly.mjs, and a home time zone
+# far from this computer's; with family, guest and assistant tokens.
+shelly_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+node "$ui_dir/web/check/fake-shelly.mjs" "$shelly_port" &
+hub_pids+=("$!")
+features=$(mktemp "${TMPDIR:-/tmp}/totem-features.XXXXXX")
+homes+=("$features")
+sed "s/@SHELLY_PORT@/$shelly_port/g" "$ui_dir/web/check/hub-features.toml" >"$features"
+start_hub "$features" Pacific/Kiritimati
+for role in family guest agent; do
+    HOME=$home "$totemd" access mint --config "$config" --id "/principals/check-$role" --role "$role" \
+        --name "Check $role" --json 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["bearer_token"])' >"$home/$role-token"
+done
+CHROME=$chrome TOTEM_CLI=$totem CHECK_HOME=$home SHELLY_PORT=$shelly_port HOME_ZONE=Pacific/Kiritimati \
+    FAMILY_TOKEN_FILE=$home/family-token GUEST_TOKEN_FILE=$home/guest-token AGENT_TOKEN_FILE=$home/agent-token \
+    node "$ui_dir/web/check/hub-features.mjs" "$base" "$home/data/access-token" "$out" || status=$?
 [[ $status -eq 0 ]] || hub_failed $status
 
 # A fresh hub has no device a member's request would need approval for, so the approval

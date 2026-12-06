@@ -94,10 +94,11 @@ impl IntegrationStatus {
             .to_owned();
         obj.entry("name").or_insert_with(|| Value::from(id));
         let mut status: Self = serde_json::from_value(payload).ok()?;
+        // The hub's own sentence, as it says it: who does not answer and what to check, or
+        // what a device answered as. Only a dump is dropped.
         status.message = status
             .message
-            .and_then(|m| crate::hub_error::plain_server_message(&m))
-            .map(|m| split_reason(&m));
+            .and_then(|m| crate::hub_error::plain_server_message(&m));
         Some(status)
     }
 
@@ -140,23 +141,6 @@ impl IntegrationStatus {
             (None, Some(retry)) => Some(retry),
             _ => None,
         }
-    }
-}
-
-/// "1 of 2 devices is not answering: could not connect: ..." as two sentences: how many are
-/// not answering, then why.
-fn split_reason(message: &str) -> String {
-    const LEAD: &str = " not answering: ";
-    match message.split_once(LEAD) {
-        Some((count, reason)) if !reason.trim().is_empty() => {
-            let mut chars = reason.trim().chars();
-            let reason: String = chars
-                .next()
-                .map(|first| first.to_uppercase().chain(chars).collect())
-                .unwrap_or_default();
-            format!("{count} not answering. {reason}")
-        }
-        _ => message.to_owned(),
     }
 }
 
@@ -207,11 +191,12 @@ pub fn home_notice<'a>(statuses: &[IntegrationStatus], owners: impl IntoIterator
         .collect();
     match hit.as_slice() {
         [] => None,
-        [one] if one.health() == Health::PartlyWorking => Some(match not_answering(one) {
-            // The hub's count: "1 of 2 devices is not answering".
-            // Short enough for a phone's width: the row of the device says which one.
-            Some(count) => format!("{}: {count} not answering.", one.name),
-            None => format!("Some {} devices are not answering. They may not update.", one.name),
+        // Short enough for a phone's width: the first half of the hub's sentence ("Kitchen is
+        // not answering", "1 of 2 devices is not answering"); the integration's row says the rest.
+        [one] if one.health() == Health::PartlyWorking => Some(match (first_half(one), not_answering(one)) {
+            (Some(half), _) => format!("{}: {half}.", one.name),
+            (None, Some(count)) => format!("{}: {count} not answering.", one.name),
+            (None, None) => format!("Some {} devices are not answering. They may not update.", one.name),
         }),
         [one] => Some(format!("{} is not working. Its devices may not update.", one.name)),
         many => Some(format!(
@@ -219,6 +204,13 @@ pub fn home_notice<'a>(statuses: &[IntegrationStatus], owners: impl IntoIterator
             many.len()
         )),
     }
+}
+
+/// What comes before the colon of the hub's sentence ("Kitchen is not answering: check that
+/// ..."), or `None` when it has no colon.
+fn first_half(status: &IntegrationStatus) -> Option<&str> {
+    let (half, rest) = status.message.as_deref()?.split_once(": ")?;
+    (!half.trim().is_empty() && !rest.trim().is_empty()).then_some(half.trim())
 }
 
 /// "1 of 2 devices is" from the hub's "1 of 2 devices is not answering..."; `None` when the
@@ -378,13 +370,13 @@ mod tests {
             "message": "1 of 2 devices is not answering: Could not connect" }));
         assert_eq!(partly.health(), Health::PartlyWorking);
         assert_eq!(partly.health().label(), "Partly working");
-        assert_eq!(partly.detail(0).as_deref(), Some("1 of 2 devices is not answering. Could not connect."));
-        // The hub's own words (integrations-health-dark): one sentence per thought.
+        assert_eq!(partly.detail(0).as_deref(), Some("1 of 2 devices is not answering: Could not connect."));
+        // The hub's own words (integrations-health-dark), as it says them.
         let hub = read(json!({ "name": "Shelly", "state": "running",
             "message": "1 of 2 devices is not answering: could not connect: the device did not answer in time" }));
         assert_eq!(
             hub.detail(0).as_deref(),
-            Some("1 of 2 devices is not answering. Could not connect: the device did not answer in time.")
+            Some("1 of 2 devices is not answering: could not connect: the device did not answer in time.")
         );
         let fine = read(json!({ "state": "running", "retry_at_ms": 30_000 }));
         assert_eq!(fine.detail(0), None, "working says nothing more");
@@ -392,6 +384,40 @@ mod tests {
             ("retrying", "Not working"), ("stopped", "Turned off"), ("degraded", "No data")] {
             assert_eq!(read(json!({ "state": state })).health().label(), word);
         }
+    }
+
+    #[test]
+    fn the_hubs_reason_is_shown_in_its_own_words_however_long() {
+        let read = |payload: Value| IntegrationStatus::from_fact("/system/integrations/shelly", &payload).unwrap();
+        // The hub names the devices that do not answer and what to check, in one sentence
+        // longer than a banner's.
+        let said = "Kitchen and Porch light are not answering: check that they are switched on and \
+            connected to the network, and that their addresses in the integration's settings are right";
+        let down = read(json!({ "name": "Shelly", "state": "retrying", "message": said }));
+        assert_eq!(down.detail(0), Some(format!("{said}. {KEEPS_TRYING}")));
+        // A device that answered as another kind, while the rest works.
+        let other = "Café Strip answered as a bulb, not a plug or switch: change its type to Bulb in the integration's settings";
+        let partly = IntegrationStatus::from_fact(
+            "/system/integrations/tplink",
+            &json!({ "name": "TP-Link", "state": "running", "message": other }),
+        )
+        .unwrap();
+        assert_eq!(partly.health(), Health::PartlyWorking);
+        assert_eq!(partly.detail(0), Some(format!("{other}.")));
+        // Home says the first half: who, and what is wrong.
+        assert_eq!(
+            home_notice(&[partly], ["/adapters/tplink-cafe-strip"]).as_deref(),
+            Some("TP-Link: Café Strip answered as a bulb, not a plug or switch.")
+        );
+        let one = read(json!({ "name": "Shelly", "state": "running",
+            "message": "Kitchen is not answering: check that it is switched on and connected to the network, and that its address in the integration's settings is right" }));
+        assert_eq!(
+            home_notice(&[one], ["/adapters/shelly-kitchen"]).as_deref(),
+            Some("Shelly: Kitchen is not answering.")
+        );
+        // Still waiting for its first answer: the hub's count.
+        let waiting = read(json!({ "name": "Shelly", "state": "running", "message": "1 of 2 devices has not answered yet" }));
+        assert_eq!(waiting.detail(0).as_deref(), Some("1 of 2 devices has not answered yet."));
     }
 
     #[test]

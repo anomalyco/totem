@@ -10,7 +10,6 @@ use rune::{Align, Color, El, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 use rune_theme_opencode::icons;
 
-use crate::protocol::human_time_12h;
 use crate::routine_edit::RoutineMsg;
 use crate::state::{Msg, SceneEntryView, SceneInspector, SceneSummary, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
@@ -33,7 +32,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 
 /// Title, one-line explainer and the primary capture button.
 fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
-    let allowed = !s.routines_not_allowed();
+    // Saving a scene is for the hub's owner or an admin; anyone who sees scenes activates them.
+    let allowed = !s.routines_not_allowed() && s.may_manage_routines();
     col()
         .key("scenes-header")
         .w_full()
@@ -105,6 +105,7 @@ fn scenes_card(s: &State, k: &Kit, dark: bool) -> El {
 
     for (index, scene) in s.scenes.iter().enumerate() {
         card = card.child(scene_row(
+            s,
             k,
             dark,
             scene,
@@ -157,7 +158,7 @@ fn empty_state(k: &Kit) -> El {
 }
 
 /// One scene row: the row opens the Scene Inspector, the trailing pill activates the scene.
-fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool) -> El {
+fn scene_row(s: &State, k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool) -> El {
     let inspect_id = scene.id.clone();
     let activate_id = scene.id.clone();
     let things = if scene.entries == 1 {
@@ -165,7 +166,7 @@ fn scene_row(k: &Kit, dark: bool, scene: &SceneSummary, open: bool, armed: bool)
     } else {
         format!("{} devices", scene.entries)
     };
-    let meta = match scene.captured_at.as_deref().map(human_time_12h) {
+    let meta = match scene.captured_at.as_deref().map(|ts| s.clock_at_home(ts)) {
         Some(captured) => format!("{things}, saved at {captured}"),
         None => things,
     };
@@ -282,7 +283,7 @@ fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspect
         .child(inspector_entries(s, k, dark, inspector, updating));
     if updating {
         card = card.child(update_block(s, k, dark));
-    } else {
+    } else if s.may_manage_routines() {
         card = card.child(rename_block(s, k, &name)).child(inspector_actions(
             k,
             dark,
