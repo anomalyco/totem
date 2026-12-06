@@ -1192,6 +1192,21 @@ impl GrantTable {
         self.state.read().kernel.critical_rule(principal)
     }
 
+    /// Names the kinds of Thing every [`CriticalRule`] covers whatever their schema's safety
+    /// class (see [`crate::kernel::KernelGrantState::set_protected_kinds`]). Only the host calls
+    /// this.
+    pub fn set_protected_kinds<K: Into<String>>(&self, kinds: impl IntoIterator<Item = K>) {
+        self.state
+            .write()
+            .kernel
+            .set_protected_kinds(kinds.into_iter().map(Into::into));
+    }
+
+    /// Whether `schema` is one of the kinds the host protects whatever its safety class.
+    pub fn is_protected_kind(&self, schema: &SchemaName) -> bool {
+        self.state.read().kernel.is_protected_kind(schema)
+    }
+
     /// Whether `principal` acts with the owner's authority: the hub's own principal, or one the
     /// host gave [`CriticalRule::Owner`].
     pub fn acts_as_owner(&self, principal: &PrincipalId) -> bool {

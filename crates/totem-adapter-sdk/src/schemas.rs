@@ -158,6 +158,30 @@ pub fn power_watts() -> SchemaName {
     SchemaName::parse("power.watts@1").expect("static schema valid")
 }
 
+/// The kinds of device whose changes a person decides about (`docs/security.md`): a lock,
+/// garage door, gate, cover, blind, door, window, valve, the alarm or a 3D printer. A family
+/// member's change to one waits for an approval, a routine's own change does too, and a guest's
+/// or an assistant's is refused, whichever integration reports it and whatever its schema's
+/// safety class (a blind's `blind@1` is Standard, MQTT's lock takes `lock.command.request@1`).
+/// Each is the first word of a schema family; a hub gives the list to its bus with
+/// `GrantTable::set_protected_kinds`.
+pub const PROTECTED_DEVICE_KINDS: [&str; 14] = [
+    "lock",
+    "cover",
+    "blind",
+    "door",
+    "window",
+    "garage",
+    "garage_door",
+    "gate",
+    "valve",
+    "irrigation",
+    "alarm",
+    "security",
+    "security_system",
+    "printer3d",
+];
+
 /// Canonical schema name for `blind@1` (a window blind, shade or curtain).
 pub fn blind() -> SchemaName {
     SchemaName::parse("blind@1").expect("static schema valid")
@@ -179,7 +203,9 @@ pub fn blind() -> SchemaName {
 /// do (garage doors, gates, barriers) are `cover@1`, which stays [`SafetyClass::Critical`].
 /// Making a blind critical would put every newly added blind behind an approval for no safety
 /// gain, and made the same blind behave differently depending on which integration it came
-/// from.
+/// from. Who may move it is another matter: a blind is a cover, one of
+/// [`PROTECTED_DEVICE_KINDS`], so a family member's change to it waits for an approval and a
+/// guest's or an assistant's is refused, as `docs/security.md` says.
 pub fn blind_schema() -> Schema {
     let fraction = json!({ "type": "number", "minimum": 0.0, "maximum": 1.0 });
     Schema::new(

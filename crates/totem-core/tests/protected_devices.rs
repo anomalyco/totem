@@ -62,6 +62,11 @@ fn home() -> Home {
         .register(p("/security/panel"), vec![], vec![control.clone()])
         .unwrap();
     bus.grants().set_policy_active(true);
+    // What a hub names as protected whatever the schema's safety class.
+    bus.grants().set_protected_kinds([
+        "lock", "cover", "blind", "door", "window", "garage_door", "valve", "irrigation", "alarm",
+        "security_system",
+    ]);
     Home { bus, alarm, control }
 }
 
@@ -216,12 +221,71 @@ fn a_standard_device_is_untouched_by_the_rules() {
     let home = home();
     let member = person(&home, "/principals/member", Some(CriticalRule::AskFirst));
     let guest = person(&home, "/principals/guest", Some(CriticalRule::Never));
+    // An everyday device: its schema is Standard and names no protected kind.
+    let switch = schema("switch@1");
     for who in [&member, &guest] {
         let mut req = check(&home, who, BusAction::Request, mounted(&home));
+        req.schema = &switch;
         req.schema_safety = SafetyClass::Standard;
         assert!(matches!(
             home.bus.grants().evaluate(&req),
             GrantDecision::Allow { .. }
         ));
+    }
+}
+
+/// A blind, a HomeKit door or an MQTT lock reports an everyday schema (`blind@1` is not
+/// Critical), yet it is a cover, a door or a lock: the rules hold for every protected kind,
+/// however an integration spells it, and leave everyday devices alone.
+#[test]
+fn the_rules_hold_for_every_protected_kind_whatever_its_safety_class() {
+    let home = home();
+    let member = person(&home, "/principals/member", Some(CriticalRule::AskFirst));
+    let guest = person(&home, "/principals/guest", Some(CriticalRule::Never));
+    let plain = person(&home, "/principals/plain", None);
+    for raw in [
+        "blind@1",
+        "blind.request@1",
+        "door@1",
+        "window@1",
+        "garage_door@1",
+        "cover.command.request@1",
+        "lock.command.request@1",
+        "valve.request@1",
+        "irrigation.control@1",
+        "security_system@1",
+        "alarm@1",
+    ] {
+        let name = schema(raw);
+        let mut req = check(&home, &member, BusAction::Request, mounted(&home));
+        req.schema = Box::leak(Box::new(name.clone()));
+        req.schema_safety = SafetyClass::Standard;
+        let decision = home.bus.grants().evaluate(&req);
+        assert!(
+            matches!(decision, GrantDecision::Ask { reason: AskReason::CriticalAskFirst, .. }),
+            "a member's {raw} request must wait for a person, got {decision:?}"
+        );
+        req.principal = &guest;
+        assert_eq!(
+            home.bus.grants().evaluate(&req),
+            GrantDecision::Deny(DenyReason::CriticalRefused),
+            "a guest's {raw} request"
+        );
+        req.principal = &plain;
+        assert!(
+            matches!(home.bus.grants().evaluate(&req), GrantDecision::Allow { .. }),
+            "a principal with no rule keeps its grants on {raw}"
+        );
+    }
+    // Everyday devices, and names that merely start alike, are not protected.
+    for raw in ["switch@1", "brightness@1", "doorbell.ring@1", "locksmith@1", "windows_update@1"] {
+        let name = schema(raw);
+        let mut req = check(&home, &member, BusAction::Request, mounted(&home));
+        req.schema = Box::leak(Box::new(name.clone()));
+        req.schema_safety = SafetyClass::Standard;
+        assert!(
+            matches!(home.bus.grants().evaluate(&req), GrantDecision::Allow { .. }),
+            "{raw} is an everyday request"
+        );
     }
 }

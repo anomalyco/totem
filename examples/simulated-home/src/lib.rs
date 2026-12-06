@@ -438,6 +438,8 @@ pub async fn start_simulated_home(
     // 1. The owner's access, the same function the hub calls, then every schema the house
     //    emits or accepts.
     totem_core::household::grant_owner_access(bus.grants())?;
+    bus.grants()
+        .set_protected_kinds(totem_adapter_sdk::schemas::PROTECTED_DEVICE_KINDS);
     for schema in schemas::all_schemas() {
         bus.register_schema_as(&PrincipalId::root(), schema)?;
     }

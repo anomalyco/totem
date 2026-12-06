@@ -207,12 +207,16 @@ impl AdapterContext {
             .is_some_and(|thing_id| self.bus.change_settled(thing_id))
     }
 
-    /// Whether `schema` is registered as `SafetyClass::Critical`. Read-only.
+    /// Whether a request on `schema` meets the host's rules for Critical Things: the schema is
+    /// registered as `SafetyClass::Critical`, or it is one of the kinds the host protects
+    /// whatever their safety class ([`crate::GrantTable::set_protected_kinds`]). Read-only.
     pub fn is_protected_schema(&self, schema: &SchemaName) -> bool {
-        self.bus
-            .schemas()
-            .get_arc(schema)
-            .is_some_and(|desc| desc.safety == crate::schema::SafetyClass::Critical)
+        self.bus.grants().is_protected_kind(schema)
+            || self
+                .bus
+                .schemas()
+                .get_arc(schema)
+                .is_some_and(|desc| desc.safety == crate::schema::SafetyClass::Critical)
     }
 
     pub fn manifest(&self) -> &AdapterManifest {

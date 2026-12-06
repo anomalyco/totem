@@ -490,12 +490,15 @@ const GUEST_FAMILIES: [&str; 10] = [
 /// own `cover@1`, HomeKit accessories' `blind@1`, `door@1` and `window@1`, MQTT's
 /// `lock.state@1` and `cover.command.request@1`, and so on), the states they report and the
 /// requests they take.
-const GUEST_UNSEEN_BASES: [&str; 15] = [
+const GUEST_UNSEEN_BASES: [&str; 18] = [
     "lock",
     "cover",
     "blind",
     "door",
     "window",
+    "garage",
+    "garage_door",
+    "gate",
     "valve",
     "irrigation",
     "irrigation.status",

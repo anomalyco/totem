@@ -41,13 +41,26 @@ const CONFIRMED: &str = "home.confirmed@1";
 const LIGHT: &str = "/home/hall/light";
 
 /// The protected kinds, each with the schema its real integration accepts.
-const PROTECTED: [(&str, &str, &str); 5] = [
+const PROTECTED: [(&str, &str, &str); 14] = [
     ("lock", "/home/entry/front-door", "lock@1"),
     ("garage door", "/home/garage/garage-door", "cover@1"),
-    ("cover", "/home/living/blind", "cover@1"),
+    ("cover", "/home/living/shutter", "cover@1"),
     ("valve", "/home/yard/valve", "valve@1"),
     // The alarm's own request schema, whose family is `alarm.control`, not `alarm`.
     ("alarm", "/home/security/panel", "alarm.control@1"),
+    // The kinds other integrations report them as, each a schema no role's rule named by its
+    // family alone: a HomeKit or Tuya blind is `blind@1` (an everyday schema, not Critical),
+    // HomeKit doors, windows and garage doors, MQTT's commands, and so on. Each is still a lock,
+    // garage door, cover, valve or the alarm (`docs/security.md`).
+    ("blind", "/home/bedroom/blinds", "blind@1"),
+    ("door", "/home/hall/door", "door@1"),
+    ("window", "/home/hall/window", "window@1"),
+    ("garage door (HomeKit)", "/home/garage/homekit-door", "garage_door@1"),
+    ("lock (MQTT)", "/home/entry/mqtt-lock", "lock.command.request@1"),
+    ("cover (MQTT)", "/home/living/mqtt-cover", "cover.command.request@1"),
+    ("valve (request)", "/home/yard/valve-2", "valve.request@1"),
+    ("irrigation", "/home/yard/sprinkler", "irrigation.control@1"),
+    ("alarm (HomeKit)", "/home/security/homekit", "security_system@1"),
 ];
 
 struct TempDir(PathBuf);
@@ -236,11 +249,16 @@ async fn start_home(daemon: &RunningDaemon) -> Arc<SimHome> {
         totem_adapter_sdk::schemas::cover_schema(),
         totem_adapter_sdk::schemas::valve_schema(),
         totem_adapter_alarm::schemas::alarm_control_schema(),
+        totem_adapter_sdk::schemas::blind_schema(),
         totem_adapter_sdk::schemas::switch_schema(),
         Schema::new(schema(CONFIRMED), json!({ "type": "object" })),
     ] {
         // Some are already known to the hub; the hub's own descriptor is the real one.
         let _ = bus.schemas().register(descriptor);
+    }
+    // The rest as everyday schemas: nothing about them is Critical, only the kind of device.
+    for (_, _, name) in PROTECTED {
+        let _ = bus.schemas().register(Schema::new(schema(name), json!({ "type": "object" })));
     }
     let (home, mut ready) = SimHome::new();
     daemon
@@ -309,6 +327,7 @@ fn payload_for(name: &str) -> Value {
     match name {
         "lock@1" => json!({ "locked": false }),
         "cover@1" => json!({ "position": 1.0 }),
+        "blind@1" => json!({ "position": 0.3 }),
         "valve@1" => json!({ "on": true }),
         "alarm.control@1" => json!({ "action": "disarm" }),
         _ => json!({ "on": true }),

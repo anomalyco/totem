@@ -975,6 +975,9 @@ pub struct KernelGrantState {
     /// Principals the host lets send a request as the one who asked them (see
     /// [`caller_to_act_for`]). Only the host adds to it; no grant or manifest can.
     caller_deputies: std::collections::BTreeSet<PrincipalId>,
+    /// First words of schema families the host treats as Critical for every [`CriticalRule`],
+    /// whatever their schema's [`SafetyClass`] (see [`KernelGrantState::set_protected_kinds`]).
+    protected_kinds: std::collections::BTreeSet<String>,
 }
 
 impl Default for KernelGrantState {
@@ -1009,6 +1012,7 @@ impl KernelGrantState {
             new_critical_readers: std::collections::BTreeSet::new(),
             caller_deputies: std::collections::BTreeSet::new(),
             protected_rules: BTreeMap::new(),
+            protected_kinds: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1184,6 +1188,21 @@ impl KernelGrantState {
     /// The rule the host set for `principal`, if any.
     pub fn critical_rule(&self, principal: &PrincipalId) -> Option<CriticalRule> {
         self.protected_rules.get(principal).copied()
+    }
+
+    /// Names the kinds of Thing every [`CriticalRule`] covers, whatever the safety class of the
+    /// schema a request uses: each kind is the first word of a schema family (`kind`,
+    /// `kind.request`, `kind.command.request`, ...). A host whose Things report one kind under
+    /// several schemas, some Standard, names the kind here so no spelling escapes the rule. It
+    /// governs who may act; the newly mounted protection still follows [`SafetyClass`] alone.
+    pub fn set_protected_kinds(&mut self, kinds: impl IntoIterator<Item = String>) {
+        self.protected_kinds = kinds.into_iter().collect();
+    }
+
+    /// Whether `schema` is one of the kinds named with [`Self::set_protected_kinds`].
+    pub fn is_protected_kind(&self, schema: &SchemaName) -> bool {
+        let kind = schema.family().split('.').next().unwrap_or_default();
+        self.protected_kinds.contains(kind)
     }
 
     /// Returns `true` if `principal` is a registered policy adapter.
@@ -1709,8 +1728,11 @@ impl KernelGrantState {
         {
             return (GrantDecision::Deny(DenyReason::NotAnApprover), Vec::new());
         }
-        let on_critical =
-            req.action == BusAction::Request && req.schema_safety == SafetyClass::Critical;
+        // A Critical Thing, or one of the kinds the host protects whatever their schema's
+        // safety class (a kind reported under a Standard schema by one source and a Critical
+        // one by another is decided the same way for both).
+        let on_critical = req.action == BusAction::Request
+            && (req.schema_safety == SafetyClass::Critical || self.is_protected_kind(req.schema));
         if on_critical && protected_rule == Some(CriticalRule::Never) {
             return (GrantDecision::Deny(DenyReason::CriticalRefused), Vec::new());
         }
