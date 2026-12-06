@@ -697,7 +697,7 @@ impl FlowShared {
     fn missing_reading(&self, spec: &FlowSpec, trigger: &Event) -> Option<conditions::StateCondition> {
         let condition = self.unmet_condition(spec, trigger)?;
         let unmet = spec.conditions.get(condition)?;
-        conditions::reading_missing(unmet, &*self.states.lock()).then(|| unmet.clone())
+        conditions::reading_missing_at(unmet, &*self.states.lock(), timing::time_of(trigger)).then(|| unmet.clone())
     }
 
     /// Why a run by hand does not go ahead: the first condition that does not hold, said as
@@ -706,7 +706,9 @@ impl FlowShared {
         let condition = self.unmet_condition(spec, trigger)?;
         let states = self.states.lock();
         Some(match spec.conditions.get(condition) {
-            Some(unmet) if conditions::reading_missing(unmet, &*states) => FlowNotRun::ReadingMissing { condition },
+            Some(unmet) if conditions::reading_missing_at(unmet, &*states, timing::time_of(trigger)) => {
+                FlowNotRun::ReadingMissing { condition }
+            }
             _ => FlowNotRun::ConditionNotMet { condition },
         })
     }
