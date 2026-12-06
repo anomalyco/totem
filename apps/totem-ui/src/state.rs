@@ -3809,10 +3809,18 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             // changed, so no banner; Routines says why it is empty.
             state.routines_status = Some(ROUTINES_NOT_ALLOWED.to_owned());
         } else if let EventKind::Rejection { ref reason, .. } = event.kind {
-            state.last_error = Some(crate::hub_error::rejection_sentence(
-                &state.device_name(&event.path),
-                reason,
-            ));
+            // Only a change this app asked for raises its banner: another app's or token's
+            // refused change is theirs to hear about.
+            let asked_here = state.devices.pending.contains_key(&event.path)
+                || state.inflight_rollbacks.contains_key(&event.path)
+                || state.device_sends.contains_key(&event.path)
+                || state.pending_sets.keys().any(|(path, _)| *path == event.path);
+            if asked_here {
+                state.last_error = Some(crate::hub_error::rejection_sentence(
+                    &state.device_name(&event.path),
+                    reason,
+                ));
+            }
             // A rejection ends any compare-and-set hold on this Thing so the real state wins.
             clear_pending_for_path(state, &event.path);
             // The bus answers a denied request with a synthetic rejection rather than an HTTP

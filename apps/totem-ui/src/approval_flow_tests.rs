@@ -188,3 +188,24 @@ fn a_token_that_cannot_answer_sees_its_change_waiting_never_allow() {
     assert_eq!(s.approvals[0].headline, "Your change to Panel is waiting for approval");
     assert_eq!(s.approvals[0].change_line(), Some("Arm away"));
 }
+
+#[test]
+fn someone_elses_refused_change_never_raises_this_apps_banner() {
+    // An assistant's change to the alarm is refused; the owner's app hears the refusal too.
+    let mut s = signed_in("/principals/root");
+    let refused = Msg::EventReceived(Box::new(Event {
+        id: "ev-refused".to_owned(),
+        thing_id: ThingId { id: "0196a100-0000-7000-8000-0000000000a1".to_owned(), generation: 1 },
+        path: PANEL.to_owned(),
+        schema: "security_system.request@1".to_owned(),
+        timestamp: "2026-12-06T02:19:10Z".to_owned(),
+        payload: json!({}),
+        kind: EventKind::Rejection { correlation_id: "corr-agent".to_owned(), reason: json!({ "kind": "denied" }) },
+        causality: Causality { trace_id: "t".to_owned(), caused_by: None, hop_count: 1, visited_buses: Vec::new() },
+        provenance: Provenance::default(),
+        emitter: "/system/bus".to_owned(),
+        idempotency_key: None,
+    }));
+    let _ = update(&mut s, refused);
+    assert_eq!(s.last_error, None);
+}
