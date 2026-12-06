@@ -16,15 +16,17 @@
    Problems come with the section, the setting and a fix. Exit code 0 means OK, 2 means the
    configuration needs fixing.
 
-2. **Read the startup summary.** When the hub starts it prints which integrations run and any
-   that have a problem:
+2. **Read the startup summary.** The hub is up at once and prints which integrations run, which
+   are still reaching their devices, and any that already have a problem. Each one still
+   starting says in the lines below when it works, or what is wrong:
 
    ```text
    Totem 0.1.0 is running
      Open      http://127.0.0.1:8787
      Sign in   run `totemd token` for a one-click link
      Running   1 integration
-     Problem   hue: could not connect: nothing is answering at that address (retrying in 5s)
+     Starting  Philips Hue (each says here when it works, or what is wrong)
+   12:00:05 WARN  Philips Hue is not working: Could not connect: nothing is answering at that address. It keeps trying on its own
    ```
 
 3. **Look at Settings > Integrations in the app**, or run `totem integrations`. Each
