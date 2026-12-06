@@ -8,7 +8,7 @@ use rune::{El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 use rune_theme_opencode::icons;
 
-use crate::protocol::{human_time_12h, short_digest};
+use crate::protocol::short_digest;
 use crate::state::{
     Msg, PendingApproval, ResolvedApproval, Section, State, dispatch,
 };
@@ -115,7 +115,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
     let room = s.room_label_of(&item.ask.path);
     // Counted from the hub's own expiry, so the home's time zone never changes it.
     let expires = item.expires_ms.map_or_else(
-        || format!("expires at {}", human_time_12h(&item.ask.expires_at)),
+        || format!("expires at {}", s.clock_at_home(&item.ask.expires_at)),
         |at| crate::approval_words::expires_in(at, s.clock_ms.unwrap_or_else(crate::store::now_ms)),
     );
     let answers = s.may_answer_approvals() && !item.asked_by_me;

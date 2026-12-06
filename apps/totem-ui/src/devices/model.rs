@@ -35,6 +35,8 @@ pub struct DeviceFacts<'a> {
     pub level_override: Option<f64>,
     /// Display unit for every temperature.
     pub unit: TempUnit,
+    /// The home's time zone, which every time of day on a row is read in.
+    pub zone: Option<&'a crate::activity::HomeZone>,
 }
 
 impl<'a> DeviceFacts<'a> {
@@ -733,9 +735,17 @@ fn battery_view(f: &DeviceFacts<'_>) -> Option<BatteryView> {
     })
 }
 
+/// The time of day of `ts` in the home's zone, or this computer's when the hub has not said.
+fn at_home(f: &DeviceFacts<'_>, ts: &str) -> String {
+    match f.zone {
+        Some(zone) => crate::protocol::human_time_12h_at(ts, zone.offset_for(ts)),
+        None => human_time_12h(ts),
+    }
+}
+
 fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail) -> Presence {
     if let Some(since) = f.not_answering {
-        return Presence::NotAnswering { since: since.map(human_time_12h) };
+        return Presence::NotAnswering { since: since.map(|ts| at_home(f, ts)) };
     }
     let availability = f
         .get("availability@1")
@@ -753,7 +763,7 @@ fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail) -> Presence 
     let camera_offline = matches!(detail, Detail::Camera(c) if c.online == Some(false));
     if down || offline_flag || camera_offline {
         return Presence::Unavailable {
-            last_seen: f.last_seen.map(human_time_12h),
+            last_seen: f.last_seen.map(|ts| at_home(f, ts)),
         };
     }
     let reported = f.own.iter().any(|(schema, _)| {
@@ -1056,11 +1066,11 @@ fn camera_view(f: &DeviceFacts<'_>) -> CameraView {
     CameraView {
         online: bool_at(status, "online"),
         motion_now: motion,
-        last_motion: str_at(status, "last_motion_at").map(human_time_12h),
+        last_motion: str_at(status, "last_motion_at").map(|ts| at_home(f, ts)),
         last_ring: str_at(status, "last_ring_at")
             .or_else(|| str_at(ring, "pressed_at"))
-            .map(human_time_12h),
-        last_snapshot: str_at(snapshot, "observed_at").map(human_time_12h),
+            .map(|ts| at_home(f, ts)),
+        last_snapshot: str_at(snapshot, "observed_at").map(|ts| at_home(f, ts)),
         doorbell: f.has("doorbell.ring@1") || status.and_then(|s| s.get("last_ring_at")).is_some(),
     }
 }
@@ -1512,6 +1522,7 @@ mod tests {
         last_seen: Option<String>,
         not_answering: Option<Option<String>>,
         unit: TempUnit,
+        zone: Option<crate::activity::HomeZone>,
     }
 
     impl Fixture {
@@ -1524,6 +1535,7 @@ mod tests {
                 last_seen: None,
                 not_answering: None,
                 unit: TempUnit::Celsius,
+                zone: None,
             }
         }
 
@@ -1544,6 +1556,7 @@ mod tests {
                 last_seen: self.last_seen.as_deref(),
                 not_answering: self.not_answering.as_ref().map(Option::as_deref),
                 unit: self.unit,
+                zone: self.zone.as_ref(),
                 ..DeviceFacts::default()
             };
             for (schema, payload) in &self.values {
@@ -1773,6 +1786,28 @@ mod tests {
             .view("Doors");
         assert_eq!(doors.subtitle.as_deref(), Some("1 of 3 on"));
         assert_eq!(doors.presence, Presence::Live);
+    }
+
+    #[test]
+    fn since_when_a_device_is_not_answering_is_read_in_the_homes_time_zone() {
+        // The hub's home is in Tokyo (UTC+9): 02:37 UTC is 11:37 AM there, whatever zone the
+        // app's own computer is in.
+        let tokyo = crate::activity::HomeZone { name: Some("Asia/Tokyo".to_owned()), offset_now: 540, offsets: Vec::new() };
+        let mut f = Fixture::new(&["switch@1"], &["switch@1"]).with("switch@1", json!({ "on": false }));
+        f.not_answering = Some(Some("2026-12-06T02:37:12Z".to_owned()));
+        f.zone = Some(tokyo.clone());
+        assert_eq!(f.view("Kitchen Lamp").subtitle.as_deref(), Some("Not answering since 11:37 AM"));
+        let mut down = Fixture::new(&["switch@1"], &["switch@1"])
+            .with("switch@1", json!({ "on": true }))
+            .sibling("availability", "availability@1", json!({ "status": "down" }));
+        down.last_seen = Some("2026-12-06T02:37:12Z".to_owned());
+        down.zone = Some(tokyo);
+        assert_eq!(down.view("Patio").subtitle.as_deref(), Some("Unavailable, last seen at 11:37 AM"));
+        let mut cam = Fixture::new(&["camera.status@1"], &[])
+            .with("camera.status@1", json!({ "online": true, "last_motion_at": "2026-12-06T02:37:12Z" }));
+        cam.zone = Some(crate::activity::HomeZone { name: None, offset_now: 540, offsets: Vec::new() });
+        let Detail::Camera(c) = cam.view("Driveway").detail else { panic!("a camera") };
+        assert_eq!(c.last_motion.as_deref(), Some("11:37 AM"));
     }
 
     #[test]

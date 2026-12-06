@@ -3626,7 +3626,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                         room: state.room_label_of(&item.ask.path),
                         approved,
                         // The Recent row reads "<room> at <time>".
-                        decided_at: crate::protocol::human_time_12h_from_ms(crate::store::now_ms()),
+                        decided_at: state.clock_at_home_ms(state.clock_ms.unwrap_or_else(crate::store::now_ms)),
                     },
                 );
             }
@@ -3920,7 +3920,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                     headline: item.headline,
                     room: state.room_label_of(&item.ask.path),
                     approved: decision.approved,
-                    decided_at: crate::protocol::human_time_12h(&event.timestamp),
+                    decided_at: state.clock_at_home(&event.timestamp),
                 },
             );
             // The hub's list, so anything else answered meanwhile leaves too.
@@ -3996,6 +3996,39 @@ fn owner_only(state: &mut State) -> Option<Vec<Effect>> {
 }
 
 impl State {
+    /// The time of day of `ts` in the home's zone ("11:37 AM"), or this computer's when the
+    /// hub has not said its zone.
+    pub fn clock_at_home(&self, ts: &str) -> String {
+        match self.home_zone.as_ref() {
+            Some(zone) => crate::protocol::human_time_12h_at(ts, zone.offset_for(ts)),
+            None => crate::protocol::human_time_12h(ts),
+        }
+    }
+
+    /// [`State::clock_at_home`] for a Unix millisecond instant.
+    pub fn clock_at_home_ms(&self, ms: u64) -> String {
+        let minute = i64::try_from(ms / 60_000).unwrap_or(0);
+        let offset = self.home_zone.as_ref().map_or_else(
+            crate::protocol::local_utc_offset_minutes,
+            |zone| zone.offset_at_minute(minute),
+        );
+        let local = (minute + i64::from(offset)).rem_euclid(1_440);
+        let (hour24, min) = (local / 60, local % 60);
+        let hour12 = match hour24 % 12 {
+            0 => 12,
+            h => h,
+        };
+        format!("{hour12}:{min:02} {}", if hour24 >= 12 { "PM" } else { "AM" })
+    }
+
+    /// [`State::clock_at_home`] with seconds.
+    pub fn clock_secs_at_home(&self, ts: &str) -> String {
+        match self.home_zone.as_ref() {
+            Some(zone) => crate::protocol::human_time_12h_secs_at(ts, zone.offset_for(ts)),
+            None => crate::protocol::human_time_12h_secs(ts),
+        }
+    }
+
     /// `true` for the hub's owner and an admin: they add, change and run routines and save
     /// scenes. A family member or an assistant sees routines and activates scenes.
     pub fn may_manage_routines(&self) -> bool {

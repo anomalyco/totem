@@ -8,7 +8,7 @@ use rune::{El, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use rune_theme_opencode::icons;
 
-use crate::protocol::{human_time_12h, summarize_payload};
+use crate::protocol::summarize_payload;
 use crate::state::{
     DryRunAction, DryRunReport, DryRunSuppressed, DryRunTrace, Msg, State, dispatch,
 };
@@ -252,7 +252,7 @@ fn action_row(s: &State, k: &Kit, index: usize, action: &DryRunAction) -> El {
     let target = s.device_label(&action.target_path);
     let summary = summarize_payload(&action.schema, &action.payload);
     let when = match action.at_timestamp.as_deref() {
-        Some(timestamp) => human_time_12h(timestamp),
+        Some(timestamp) => s.clock_at_home(timestamp),
         None => String::new(),
     };
 
