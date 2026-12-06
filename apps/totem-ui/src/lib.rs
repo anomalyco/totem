@@ -26,6 +26,8 @@ pub mod routine_edit;
 #[cfg(test)]
 mod approval_flow_tests;
 #[cfg(test)]
+mod hub_catchup_tests;
+#[cfg(test)]
 mod hub_needs_tests;
 #[cfg(test)]
 mod routine_flow_tests;

@@ -338,7 +338,9 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         .last_run
         .as_ref()
         .filter(|(id, _)| id == &flow.id)
-        .map(|(_, message)| message.clone());
+        .map(|(_, message)| message.clone())
+        // How its last run went, as the hub tells it.
+        .or_else(|| flow.last_run.clone());
 
     // The name and summary are the row's Edit button: Run now and the switch beside them are
     // buttons of their own, and a button inside a button is left out of the accessibility tree.

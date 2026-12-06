@@ -1,0 +1,100 @@
+//! What the hub says that the app shows in the hub's words: a routine's last run in the
+//! routines list.
+
+use serde_json::{Value, json};
+
+use crate::protocol::{
+    Causality, Event, EventKind, FLOW_LIST_REQUEST_SCHEMA, FLOW_LIST_RESPONSE_SCHEMA,
+    FLOW_MANAGEMENT_PATH, Provenance, ThingId,
+};
+use crate::state::{ConnectionStatus, Effect, Msg, Section, State, update};
+
+fn connected() -> State {
+    State {
+        connection: ConnectionStatus::Connected {
+            bus_id: "home".to_owned(),
+            principal: "/principals/root".to_owned(),
+            grant_epoch: 1,
+        },
+        preview_mode: false,
+        ..State::default()
+    }
+}
+
+fn from_flow(id: &str, schema: &str, kind: EventKind, payload: Value) -> Msg {
+    Msg::EventReceived(Box::new(Event {
+        id: id.to_owned(),
+        thing_id: ThingId { id: "0196a100-0000-7000-8000-0000000000f1".to_owned(), generation: 1 },
+        path: FLOW_MANAGEMENT_PATH.to_owned(),
+        schema: schema.to_owned(),
+        timestamp: "2026-12-06T02:19:10Z".to_owned(),
+        payload,
+        kind,
+        causality: Causality { trace_id: "t".to_owned(), caused_by: None, hop_count: 1, visited_buses: Vec::new() },
+        provenance: Provenance::default(),
+        emitter: "/adapters/flow".to_owned(),
+        idempotency_key: None,
+    }))
+}
+
+fn flow(id: &str, name: &str) -> Value {
+    json!({
+        "id": id, "name": name, "enabled": true, "filter_predicates": [],
+        "emit_actions": [{ "kind": "emit_request", "target_path": "/helpers/porch", "schema": "switch@1",
+                           "deadline_ms": 5000, "payload_override": { "on": true } }],
+        "transform": { "kind": "hold", "duration_ms": 1, "retrigger": false,
+                       "predicate": { "op": "field_equals", "pointer": "on", "value": true } },
+        "trigger_route": { "delivery": { "capacity": 64, "class": "latest" }, "execution_mode": { "mode": "single" },
+            "filter": { "include_retained": false, "schema": { "kind": "exact", "value": "switch@1" },
+                        "target": { "kind": "exact_path", "value": "/helpers/hall" } } }
+    })
+}
+
+fn last_run<'a>(s: &'a State, id: &str) -> Option<&'a str> {
+    s.flows.iter().find(|f| f.id == id).and_then(|f| f.last_run.as_deref())
+}
+
+#[test]
+fn a_routines_last_run_is_listed_in_the_hubs_words() {
+    let mut s = connected();
+    let _ = update(
+        &mut s,
+        from_flow(
+            "list-1",
+            FLOW_LIST_RESPONSE_SCHEMA,
+            EventKind::Response { correlation_id: "c-1".to_owned() },
+            json!({
+                "ok": true,
+                "flows": [flow("flow-porch", "Porch when hall turns on"), flow("flow-arm", "Arm at night"), flow("flow-new", "New one")],
+                "runs": {
+                    "flow-porch": { "at": "2026-12-06T02:18:52Z", "outcome": "ran", "summary": "Ran." },
+                    "flow-arm": { "at": "2026-12-06T02:18:52Z", "outcome": "failed",
+                                  "summary": "Didn't finish: no one allowed the change to Panel in time." }
+                }
+            }),
+        ),
+    );
+    assert_eq!(last_run(&s, "flow-porch"), Some("Ran."));
+    assert_eq!(last_run(&s, "flow-arm"), Some("Didn't finish: no one allowed the change to Panel in time."));
+    assert_eq!(last_run(&s, "flow-new"), None, "a routine that never ran says nothing");
+
+    // The hub tells a run that did not go as planned as it happens.
+    let _ = update(
+        &mut s,
+        from_flow(
+            "run-1",
+            "routine.run@1",
+            EventKind::Fact,
+            json!({ "routine_id": "flow-porch", "routine_name": "Porch when hall turns on", "outcome": "missed",
+                    "summary": "Missed: the hub was not running at 7:00 AM.", "at": "2026-12-06T02:20:00Z" }),
+        ),
+    );
+    assert_eq!(last_run(&s, "flow-porch"), Some("Missed: the hub was not running at 7:00 AM."));
+
+    // Opening Routines asks the hub again, so a run since then is there.
+    let effects = update(&mut s, Msg::SelectSection(Section::Routines));
+    assert!(
+        effects.iter().any(|e| matches!(e, Effect::SendManagementRequest { body } if body.schema == FLOW_LIST_REQUEST_SCHEMA)),
+        "{effects:?}"
+    );
+}

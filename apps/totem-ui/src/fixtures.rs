@@ -771,6 +771,7 @@ pub fn build_preview_bundle() -> FixtureBundle {
         active,
         raw_spec: None,
         spec: Some(spec),
+        last_run: None,
     };
     let flows = vec![
         sample("flow-patio-sunset", "Patio lights at sunset", true, sunset_spec),

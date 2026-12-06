@@ -503,6 +503,8 @@ pub struct FlowSummary {
     /// Server-provided flow specification JSON; `None` for offline preview fixtures and
     /// routines that only ever lived on this computer.
     pub raw_spec: Option<Value>,
+    /// How its last run went, in the hub's words ("Ran.", "Didn't finish: ..."), when it ran.
+    pub last_run: Option<String>,
 }
 
 /// A routine removed optimistically, retained so a failed removal can restore it in place.
@@ -1902,12 +1904,17 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::Routine(msg) => crate::routine_edit::update(state, msg),
         Msg::Rooms(msg) => crate::rooms::update(state, msg),
         Msg::SelectSection(sec) => {
+            let opened = state.section != sec;
             state.section = sec;
             if sec != Section::Timeline {
                 state.selected_event_id = None;
             }
             if crate::manage::is_shown(state) {
                 return crate::manage::on_shown(state);
+            }
+            // Each routine's last run as the hub has it now.
+            if opened && sec == Section::Routines && state.connection.is_connected() {
+                return routines_list_effects();
             }
             Vec::new()
         }
@@ -3162,6 +3169,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                     active: true,
                     spec: Some(spec.clone()),
                     raw_spec: None,
+                    last_run: None,
                 });
             }
             state.routine_builder.open = false;
@@ -3775,6 +3783,14 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
 
     let mut effects = Vec::new();
     let mut skip_timeline_dup = false;
+    // A routine's run told as it happens: its row in the list says so too.
+    if event.schema == "routine.run@1"
+        && matches!(event.kind, EventKind::Fact)
+        && let Some(id) = event.payload.get("routine_id").and_then(Value::as_str)
+        && let Some(flow) = state.flows.iter_mut().find(|f| f.id == id)
+    {
+        flow.last_run = run_summary(Some(&event.payload)).or(flow.last_run.take());
+    }
     if is_management_traffic(&event.path, &event.schema) {
         // Adapter management traffic never becomes thing state and never raises the banner.
         effects = apply_management_response(state, &event);
@@ -4577,6 +4593,16 @@ pub(crate) fn management_effect(schema: &str, payload: Value) -> Effect {    Eff
 }
 
 /// The two list requests that hydrate the Routines and Scenes sub-views.
+/// The hub's words for one routine's last run (`runs.<id>` of the routines list, or a
+/// `routine.run@1` fact).
+fn run_summary(run: Option<&Value>) -> Option<String> {
+    run?.get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+        .map(str::to_owned)
+}
+
 fn routines_list_effects() -> Vec<Effect> {
     vec![
         management_effect(FLOW_LIST_REQUEST_SCHEMA, json!({})),
@@ -4698,9 +4724,14 @@ fn apply_management_response(state: &mut State, event: &Event) -> Vec<Effect> {
     match event.schema.as_str() {
         FLOW_LIST_RESPONSE_SCHEMA => {
             if ok {
+                let runs = payload.get("runs");
                 let flows: Vec<FlowSummary> = array_field(payload, "flows")
                     .iter()
                     .filter_map(|spec| flow_summary_from_spec(state, spec))
+                    .map(|mut flow| {
+                        flow.last_run = run_summary(runs.and_then(|runs| runs.get(&flow.id)));
+                        flow
+                    })
                     .collect();
                 state.flows = flows;
                 state.routines_live = true;
@@ -4951,6 +4982,7 @@ fn flow_summary_from_spec(state: &State, spec: &Value) -> Option<FlowSummary> {
             .unwrap_or_else(|| describe_emit_actions(spec)),
         spec: Some(read.unwrap_or_else(|| routine_spec_from_raw(state, spec))),
         raw_spec: Some(spec.clone()),
+        last_run: None,
         id,
     })
 }
