@@ -30,6 +30,8 @@ mod hub_catchup_tests;
 #[cfg(test)]
 mod hub_needs_tests;
 #[cfg(test)]
+mod role_tests;
+#[cfg(test)]
 mod routine_flow_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod sequence_tests;

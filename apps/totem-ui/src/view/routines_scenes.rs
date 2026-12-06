@@ -33,7 +33,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 
 /// Title, one-line explainer and the primary capture button.
 fn scenes_header(s: &State, k: &Kit, dark: bool) -> El {
-    let allowed = !s.routines_not_allowed();
+    // Saving a scene is for the hub's owner or an admin; anyone who sees scenes activates them.
+    let allowed = !s.routines_not_allowed() && s.may_manage_routines();
     col()
         .key("scenes-header")
         .w_full()
@@ -282,7 +283,7 @@ fn scene_inspector_card(s: &State, k: &Kit, dark: bool, inspector: &SceneInspect
         .child(inspector_entries(s, k, dark, inspector, updating));
     if updating {
         card = card.child(update_block(s, k, dark));
-    } else {
+    } else if s.may_manage_routines() {
         card = card.child(rename_block(s, k, &name)).child(inspector_actions(
             k,
             dark,

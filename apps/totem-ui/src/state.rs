@@ -2522,6 +2522,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             Vec::new()
         }
         Msg::ToggleFlow { flow_id } => {
+            if let Some(refused) = owner_only(state) {
+                return refused;
+            }
             let Some(pos) = state.flows.iter().position(|f| f.id == flow_id) else {
                 return Vec::new();
             };
@@ -2564,6 +2567,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
         }
         Msg::CaptureScene { id, name } => {
+            if let Some(refused) = owner_only(state) {
+                return refused;
+            }
             if !state.connection.is_connected() {
                 state.routines_status = Some("Connect to a hub to capture a scene".to_owned());
                 return Vec::new();
@@ -2813,6 +2819,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::OpenNewRoutine if state.routines_not_allowed() => Vec::new(),
         Msg::OpenNewRoutine => {
+            if let Some(refused) = owner_only(state) {
+                return refused;
+            }
             let target = state
                 .routine_target_options(ActionKind::Light)
                 .into_iter()
@@ -3974,7 +3983,25 @@ fn keep_clock(state: &mut State) -> Vec<Effect> {
     vec![Effect::ScheduleClock { delay_ms }]
 }
 
+/// Said where a family member or an assistant would add, change or run a routine or a scene.
+pub const OWNER_ONLY_ROUTINES: &str = "Only the hub's owner or an admin can add, change or run routines and save scenes.";
+
+/// Nothing is sent for a routine or scene change this token may not make; Routines says why.
+fn owner_only(state: &mut State) -> Option<Vec<Effect>> {
+    if state.may_manage_routines() {
+        return None;
+    }
+    state.routines_status = Some(OWNER_ONLY_ROUTINES.to_owned());
+    Some(Vec::new())
+}
+
 impl State {
+    /// `true` for the hub's owner and an admin: they add, change and run routines and save
+    /// scenes. A family member or an assistant sees routines and activates scenes.
+    pub fn may_manage_routines(&self) -> bool {
+        self.may_answer_approvals()
+    }
+
     /// `false` for a token the hub never lets answer an approval (family, guest, assistant):
     /// it is shown what waits, never Allow or Deny.
     pub fn may_answer_approvals(&self) -> bool {
