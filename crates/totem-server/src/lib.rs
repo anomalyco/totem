@@ -1317,6 +1317,16 @@ async fn handle_list_approvals(
     Ok(Json(ApprovalsResponse { approvals }))
 }
 
+/// The reason an integration gave for refusing, without the wrapper it travels in
+/// (`handler error (out_of_range): `) and without a closing full stop.
+fn integration_reason(said: &str) -> &str {
+    let reason = match said.split_once("): ") {
+        Some((head, rest)) if head.starts_with("handler error (") => rest,
+        _ => said,
+    };
+    reason.trim().trim_end_matches('.')
+}
+
 /// Serialized OpenAPI 3.1 document, built once on first use.
 ///
 /// The document is immutable for the lifetime of the process, so it is serialized a
@@ -1630,7 +1640,7 @@ async fn handle_submit_request(
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_payload",
-                format!("The device does not take that value: {}.", said.trim_end_matches('.')),
+                format!("The device does not take that value: {}.", integration_reason(said)),
             ));
         }
         return Err(ApiError::new(
