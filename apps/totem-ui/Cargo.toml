@@ -36,6 +36,10 @@ ureq = { version = "2.12", features = ["json"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# WebGL2 when the browser has no WebGPU: a hub opened over plain http on the home network is not
+# a secure context, so the browser offers none, and without this the app draws every frame on the
+# CPU (#2). Same Rune as above; only the feature is added.
+rune = { git = "https://github.com/anomalyco/rune", rev = "bf7682489c4a43f17a3208f6a2523d1848565ab3", features = ["webgl"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
