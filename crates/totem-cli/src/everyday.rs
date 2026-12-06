@@ -198,14 +198,20 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
         .iter()
         .filter(|i| i.state == totem_protocol::IntegrationState::Running)
         .count();
-    let rooms = hub
+    let rooms_answer = hub
         .client
         .list_rooms()
         .await
-        .map_err(|e| hub.problem(&e))?
-        .rooms;
+        .map_err(|e| hub.problem(&e))?;
+    let rooms = rooms_answer.rooms;
+    // The hub's files: rooms not loaded, a file it cannot use, kept copies of hand edits.
+    let file_notes: Vec<String> = rooms_answer
+        .not_loaded
+        .into_iter()
+        .chain(rooms_answer.notes)
+        .collect();
     let problems: Vec<&IntegrationStatus> = integrations.iter().filter(|i| text::is_problem(i)).collect();
-    let degraded = !problems.is_empty();
+    let degraded = !problems.is_empty() || !file_notes.is_empty();
     let zone = crate::home_time::fetch(&hub.client).await;
 
     if hub.json {
@@ -226,6 +232,7 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
                 "devices_in_no_room": devices.iter().filter(|d| d.room.is_none()).count(),
                 "approvals": approvals.len(),
                 "time_zone": zone.as_ref().map(|zone| json!({ "name": zone.name, "offset_minutes": zone.offset_minutes })),
+                "files": file_notes,
                 "problems": problems.iter().map(|p| json!({
                     "integration": p.id,
                     "name": p.name,
@@ -279,6 +286,9 @@ pub async fn status<W: Write>(hub: &Hub, out: &mut W) -> Done {
             format!("{}: {detail}", p.name)
         };
         lines.push(("Problem", line));
+    }
+    for note in &file_notes {
+        lines.push(("Files", note.clone()));
     }
     print(out, &text::pairs(&lines))
 }
@@ -343,16 +353,20 @@ pub async fn devices<W: Write>(hub: &Hub, args: &DevicesArgs, out: &mut W) -> Do
 }
 
 pub async fn rooms<W: Write>(hub: &Hub, out: &mut W) -> Done {
-    let rooms = hub
+    let answer = hub
         .client
         .list_rooms()
         .await
-        .map_err(|e| hub.problem(&e))?
-        .rooms;
+        .map_err(|e| hub.problem(&e))?;
+    let rooms = answer.rooms;
     if hub.json {
-        return json_out(out, &json!({ "rooms": rooms }));
+        return json_out(out, &json!({ "rooms": rooms, "not_loaded": answer.not_loaded }));
     }
     let in_none = hub.devices().await?.iter().filter(|d| d.room.is_none()).count();
+    if let Some(why) = &answer.not_loaded {
+        let devices = text::count(in_none, "device is", "devices are");
+        return print(out, &format!("{why}\n{devices} in no room until then.\n"));
+    }
     if rooms.is_empty() {
         let line = if in_none == 0 {
             "No rooms yet. Add one with `totem rooms add Kitchen`.\n".to_owned()

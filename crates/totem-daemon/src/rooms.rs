@@ -97,27 +97,56 @@ pub(crate) struct HubRooms {
     store: Arc<ConfigStore>,
     members: Arc<StateStore>,
     published: watch::Sender<HomeLayout>,
+    /// The hub's settings, for the notes about its files.
+    config: crate::config::DaemonConfig,
+}
+
+/// Why the rooms are not loaded, in one sentence, when `rooms.toml` cannot be used.
+fn not_loaded_sentence(store: &ConfigStore) -> Option<String> {
+    let found = store.check_live().ok()?;
+    let problem = found.problems.into_iter().find(|problem| problem.file == "rooms.toml")?;
+    let line = problem.line.map(|line| format!(" (line {line})")).unwrap_or_default();
+    Some(format!(
+        "Rooms are not loaded, so every device shows in No room: {}{line} cannot be used. {} The hub left the file as it is; fix it or move it away, then restart the hub (`totemd check` says more).",
+        store.rooms_path().display(),
+        problem.problem
+    ))
 }
 
 impl HubRooms {
     /// Reads what the person set from `store`; the receiver follows every change.
+    ///
+    /// A `rooms.toml` the hub cannot use never stops the hub: the rooms read as not loaded
+    /// with the reason ([`RoomsStore::not_loaded`]), every device is in no room, and a change
+    /// to rooms is refused rather than written over the file.
     pub(crate) fn open(
         store: Arc<ConfigStore>,
         members: Arc<StateStore>,
-    ) -> Result<(Self, watch::Receiver<HomeLayout>), String> {
-        let layout = store
-            .load_rooms()
-            .map_err(|err| format!("could not read rooms.toml: {err}"))?;
-        let layout = layout_of(&layout);
+        config: crate::config::DaemonConfig,
+    ) -> (Self, watch::Receiver<HomeLayout>) {
+        let layout = match store.load_rooms() {
+            Ok(rooms) => layout_of(&rooms),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "{}",
+                    not_loaded_sentence(&store).unwrap_or_else(|| {
+                        "Rooms are not loaded, so every device shows in No room: rooms.toml cannot be used. Fix or remove it, then restart the hub.".to_string()
+                    })
+                );
+                HomeLayout::default()
+            }
+        };
         let (published, receiver) = watch::channel(layout);
-        Ok((
+        (
             Self {
                 store,
                 members,
                 published,
+                config,
             },
             receiver,
-        ))
+        )
     }
 }
 
@@ -149,6 +178,28 @@ impl RoomsStore for HubRooms {
         .map_err(|err| format!("could not keep rooms.toml: {err}"))?;
         self.published.send_replace(layout);
         Ok(())
+    }
+
+    async fn not_loaded(&self) -> Option<String> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || not_loaded_sentence(&store))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn notes(&self) -> Vec<String> {
+        let store = Arc::clone(&self.store);
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::hand_files::status_notes(&config, Some(&store))
+                .into_iter()
+                // Said once, by `not_loaded`.
+                .filter(|note| !note.starts_with("rooms.toml "))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     async fn may_change(&self, principal: &PrincipalId) -> bool {

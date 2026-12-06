@@ -38,6 +38,15 @@ pub trait RoomsStore: Send + Sync {
     async fn save(&self, layout: HomeLayout, by: &PrincipalId) -> Result<(), String>;
     /// Whether the member `principal` may change rooms. The hub's own token always may.
     async fn may_change(&self, principal: &PrincipalId) -> bool;
+    /// Why the rooms the person set are not loaded, when their file cannot be used.
+    async fn not_loaded(&self) -> Option<String> {
+        None
+    }
+    /// Sentences about the hub's files that need a person's attention (see
+    /// `RoomsResponse::notes`).
+    async fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The routes, mounted by every router.
