@@ -1661,6 +1661,15 @@ fn who(principal: &str) -> String {
     }
 }
 
+/// The change a routine says it asks for (`routine.asks@1`): its correlation id, and who asked
+/// in the words `totem approvals` uses (`Routine Lock at night`). `None` for a scene, which a
+/// person activated and so asked for, or for anything else.
+fn routine_that_asked(payload: &Value) -> Option<(String, String)> {
+    let correlation = payload.get("correlation_id")?.as_str()?.to_owned();
+    let name = payload.get("routine_name")?.as_str()?.trim();
+    (!name.is_empty()).then(|| (correlation, format!("Routine {name}")))
+}
+
 /// The room `totem watch --room` follows: a room by name, or "No room" for the devices in no
 /// room, as `totem devices --room` reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1712,6 +1721,26 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
     let mut lines = 0usize;
     // Changes waiting for approval, by correlation id: their approval, device and who asked.
     let mut waiting: BTreeMap<String, (uuid::Uuid, String, String)> = BTreeMap::new();
+    // Those already waiting when the watch started, by approval id, so their answer still says
+    // which device and who asked. A token that may not read approvals has none.
+    let mut earlier: BTreeMap<uuid::Uuid, (String, String)> = hub
+        .client
+        .list_approvals()
+        .await
+        .map(|list| {
+            list.approvals
+                .into_iter()
+                .map(|approval| {
+                    let device = known
+                        .get(approval.device_path.as_str())
+                        .map_or(approval.device_name, |d| d.name.clone());
+                    (approval.id, (device, approval.requested_by))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Which routine asked for a change, by correlation id, said just before it is asked.
+    let mut routine_asks: BTreeMap<String, String> = BTreeMap::new();
     while let Some(message) = stream.next_message().await {
         let frame = match message.map_err(|e| hub.problem(&e))? {
             SseMessage::Control(StreamControl::Connected { .. }) => {
@@ -1737,14 +1766,24 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
         let path = event.path.as_str().to_owned();
         let schema = event.schema.as_str().to_owned();
 
-        let line: Option<(Value, String)> = if schema == "grant.ask@1" {
+        let line: Option<(Value, String)> = if schema == "routine.asks@1" {
+            if let Some((correlation, words)) = routine_that_asked(&event.payload) {
+                if routine_asks.len() >= 1_024 {
+                    routine_asks.pop_first();
+                }
+                routine_asks.insert(correlation, words);
+            }
+            None
+        } else if schema == "grant.ask@1" {
             serde_json::from_value::<GrantAskPayload>(event.payload.clone()).ok().map(|ask| {
                 let device = known
                     .get(ask.path.as_str())
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| ask.path.as_str().rsplit('/').next().unwrap_or("").replace('-', " "));
                 let short = text::short_approval_id(&ask.approval_id);
-                let asked_by = who(ask.principal.as_str());
+                let asked_by = routine_asks
+                    .remove(&ask.correlation_id.to_string())
+                    .unwrap_or_else(|| who(ask.principal.as_str()));
                 if waiting.len() >= 1_024 {
                     waiting.pop_first();
                 }
@@ -1768,7 +1807,10 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                     .and_then(|raw| raw.parse().ok())
                     .unwrap_or_default();
                 let asked = payload.get("requested_by").and_then(Value::as_str).map_or_else(|| "someone".to_owned(), who);
-                (id, "a device".to_owned(), asked)
+                match earlier.remove(&id) {
+                    Some((device, asked_by)) => (id, device, asked_by),
+                    None => (id, "a device".to_owned(), asked),
+                }
             });
             let answered_by = payload.get("approved_by").and_then(Value::as_str).map_or_else(|| "someone".to_owned(), who);
             let allowed = schema == "grant.approved@1";
@@ -2410,6 +2452,19 @@ mod tests {
         assert_eq!(who("/principals/root"), "Hub owner");
         assert_eq!(who("/principals/alex"), "Alex");
         assert_eq!(who("/adapters/flow"), "a routine");
+    }
+
+    #[test]
+    fn a_change_a_routine_asks_for_is_said_to_be_asked_by_that_routine() {
+        let asked = json!({ "correlation_id": "01a24845-e881-770c-9f75-6732e2846493", "routine_name": "Lock at night" });
+        assert_eq!(
+            routine_that_asked(&asked),
+            Some(("01a24845-e881-770c-9f75-6732e2846493".to_owned(), "Routine Lock at night".to_owned()))
+        );
+        // A scene is activated by a person, who is the one that asked.
+        let scene = json!({ "correlation_id": "01a24845-e881-770c-9f75-6732e2846493", "scene_name": "Night" });
+        assert_eq!(routine_that_asked(&scene), None);
+        assert_eq!(routine_that_asked(&json!({ "routine_name": "No id" })), None);
     }
 
     #[test]
