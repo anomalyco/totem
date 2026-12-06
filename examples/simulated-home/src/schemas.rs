@@ -290,7 +290,8 @@ pub fn state_schemas() -> Vec<Schema> {
                 "properties": {
                     "locked": { "type": "boolean" },
                     "current_state": { "type": "integer", "minimum": 0, "maximum": 3 },
-                    "target_state": { "type": "integer", "minimum": 0, "maximum": 1 }
+                    "target_state": { "type": "integer", "minimum": 0, "maximum": 1 },
+                    "state": { "type": "string", "enum": ["locked", "unlocked", "locking", "unlocking"] }
                 }
             }),
             "Door lock state (SafetyClass::Critical)",

@@ -124,11 +124,7 @@ where
     let mut guard = state.lock();
     // A toggle is decided here, from the value held under the guard, never from a value a
     // caller read earlier: two toggles arriving together flip the switch twice.
-    let requested = match write {
-        Write::Set(on) => on,
-        Write::Toggle => !*guard,
-    };
-    let (next, changed) = apply_request(*guard, requested);
+    let (next, changed) = apply_request(*guard, requested(*guard, write));
     if changed {
         // Causal link back to the Request keeps the fact traceable in the provenance chain.
         emit(next)?;
@@ -139,24 +135,48 @@ where
     Ok(next)
 }
 
-/// Applies one validated Request to the shared state, emits the mirrored Facts and answers.
-///
-/// The whole update happens inside [`commit_write`]'s critical section, so the guard is never
-/// held across an `.await`.
-async fn handle_write(
-    req: RequestContext<()>,
+/// What a write leaves the switch holding, decided from the value it holds now.
+fn requested(current: bool, write: Write) -> bool {
+    match write {
+        Write::Set(on) => on,
+        Write::Toggle => !current,
+    }
+}
+
+/// The parts of one switch its handlers share.
+#[derive(Clone)]
+struct Shared {
     state: Arc<Mutex<bool>>,
-    write: Write,
+    /// Changes take turns, so the value kept on disk is the one the switch then takes.
+    turn: Arc<tokio::sync::Mutex<()>>,
     store: Arc<HelperStore>,
     path: String,
-) -> SdkResult<HandlerResponse> {
-    let on = commit_write(&state, write, |on| {
-        req.emit_fact_caused_by(schemas::helper_boolean(), state_payload(on))?;
-        req.emit_fact_caused_by(sdk_schemas::switch(), state_payload(on))?;
-        // Kept while the guard is still held, so two quick writes reach the store in order.
-        store.save(&path, state_payload(on));
-        Ok(())
-    })?;
+}
+
+/// Applies one validated Request to the shared state, emits the mirrored Facts and answers.
+///
+/// The new value is kept on disk first: a change that could not be kept is refused and the
+/// switch keeps its value (see [`crate::store::kept_change`]). The update itself happens inside
+/// [`commit_write`]'s critical section, so the guard is never held across an `.await`.
+async fn handle_write(req: RequestContext<()>, shared: Shared, write: Write) -> SdkResult<HandlerResponse> {
+    let on = crate::store::kept_change(
+        &shared.turn,
+        &shared.store,
+        &shared.path,
+        || {
+            let current = *shared.state.lock();
+            let next = requested(current, write);
+            Ok((next != current).then(|| state_payload(next)))
+        },
+        || {
+            commit_write(&shared.state, write, |on| {
+                req.emit_fact_caused_by(schemas::helper_boolean(), state_payload(on))?;
+                req.emit_fact_caused_by(sdk_schemas::switch(), state_payload(on))?;
+                Ok(())
+            })
+        },
+    )
+    .await?;
 
     Ok(HandlerResponse::json(state_payload(on)))
 }
@@ -235,45 +255,40 @@ pub fn install_with_store(
     // The `switch@1` handler deliberately parses into this crate's strict `InputBooleanState`
     // rather than the SDK's `SwitchState`: both are `{ "on": bool }`, but only ours rejects
     // unknown fields, so a typo in a `switch@1` Request can never be silently ignored.
-    let switch_state = Arc::clone(&state);
-    let switch_store = Arc::clone(&store);
-    let switch_path = cfg.path.clone();
+    let shared = Shared {
+        state,
+        turn: Arc::new(tokio::sync::Mutex::new(())),
+        store,
+        path: cfg.path.clone(),
+    };
+    let switch_shared = shared.clone();
     let builder = builder.on_request::<schemas::InputBooleanState, _, _>(
         &cfg.path,
         sdk_schemas::switch(),
         move |req: RequestContext<()>, payload: schemas::InputBooleanState| {
-            let state = Arc::clone(&switch_state);
-            let store = Arc::clone(&switch_store);
-            let path = switch_path.clone();
-            async move { handle_write(req, state, Write::Set(payload.on), store, path).await }
+            let shared = switch_shared.clone();
+            async move { handle_write(req, shared, Write::Set(payload.on)).await }
         },
     )?;
 
-    let helper_state = Arc::clone(&state);
-    let helper_store = Arc::clone(&store);
-    let helper_path = cfg.path.clone();
+    let helper_shared = shared.clone();
     let builder = builder.on_request::<schemas::InputBooleanState, _, _>(
         &cfg.path,
         schemas::helper_boolean(),
         move |req: RequestContext<()>, payload: schemas::InputBooleanState| {
-            let state = Arc::clone(&helper_state);
-            let store = Arc::clone(&helper_store);
-            let path = helper_path.clone();
-            async move { handle_write(req, state, Write::Set(payload.on), store, path).await }
+            let shared = helper_shared.clone();
+            async move { handle_write(req, shared, Write::Set(payload.on)).await }
         },
     )?;
 
     // `switch.toggle.request@1`: the flip is decided under the guard, so toggles arriving together
     // each flip the switch once.
-    let toggle_path = cfg.path.clone();
     builder.on_request::<schemas::SwitchToggleRequest, _, _>(
         &cfg.path,
         schemas::switch_toggle_request(),
         move |req: RequestContext<()>, _payload: schemas::SwitchToggleRequest| {
-            let state = Arc::clone(&state);
-            let store = Arc::clone(&store);
-            let path = toggle_path.clone();
-            async move { handle_write(req, state, Write::Toggle, store, path).await }
+            let shared = shared.clone();
+            async move { handle_write(req, shared, Write::Toggle).await }
         },
     )
 }

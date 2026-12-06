@@ -153,6 +153,30 @@ fn internal(detail: impl std::fmt::Display) -> AdminError {
     )
 }
 
+/// A change the hub could not write into its data folder `folder`: refused, saying where and
+/// why, and that nothing was changed.
+fn not_kept(folder: &std::path::Path, detail: impl std::fmt::Display) -> AdminError {
+    let detail = detail.to_string();
+    tracing::error!(error = %detail, folder = %folder.display(), "an integration change could not be written");
+    let lower = detail.to_ascii_lowercase();
+    let folder = folder.display();
+    let message = if ["permission denied", "read-only file system", "operation not permitted", "readonly database"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        format!(
+            "The hub could not keep that change: it may not write to its data folder {folder}. Nothing was changed. Let the hub's user write to that folder, then make the change again."
+        )
+    } else if ["no space left", "disk is full", "quota"].iter().any(|needle| lower.contains(needle)) {
+        format!(
+            "The hub could not keep that change: the disk its data folder {folder} is on is full. Nothing was changed. Free some space, then make the change again."
+        )
+    } else {
+        format!("The hub could not keep that change in its data folder {folder}, so nothing was changed. The hub's log says why.")
+    };
+    err(StatusCode::SERVICE_UNAVAILABLE, "not_kept", message)
+}
+
 fn field_error(error: FieldError) -> AdminError {
     err(StatusCode::UNPROCESSABLE_ENTITY, error.code, error.message).with_field(error.field)
 }
@@ -729,6 +753,17 @@ impl Inner {
         self.runtime.vault().cloned()
     }
 
+    /// The folder the vault's file is in.
+    fn vault_folder(&self) -> std::path::PathBuf {
+        let config = self.runtime.config();
+        config
+            .vault
+            .as_ref()
+            .and_then(|vault| vault.path.parent().map(std::path::Path::to_path_buf))
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .unwrap_or_else(|| config.daemon.data_dir.clone())
+    }
+
     fn section_context<'a>(config: &'a DaemonConfig, cidrs: &'a [String]) -> SectionContext<'a> {
         SectionContext {
             data_dir: &config.daemon.data_dir,
@@ -828,7 +863,7 @@ impl Inner {
                         value,
                         true,
                     )
-                    .map_err(internal)?;
+                    .map_err(|problem| not_kept(&self.vault_folder(), problem))?;
                     handles.insert(key.clone(), target.handle);
                 }
                 Ok(handles)
@@ -1049,7 +1084,8 @@ impl Inner {
         if enabled && Self::watch_only(&candidate) && crate::config::first_write_adapter_section(&candidate).is_some() {
             return Err(watch_only());
         }
-        managed::write_file(&current.daemon.data_dir, id, &contents).map_err(internal)?;
+        managed::write_file(&current.daemon.data_dir, id, &contents)
+            .map_err(|problem| not_kept(&current.daemon.data_dir, problem))?;
         self.runtime.stop(id).await;
         // Whatever it mounted goes with it: a device the new settings leave out is not left
         // listed, and a turned-off integration lists nothing. The devices that stay (renamed
@@ -1121,7 +1157,7 @@ impl Inner {
                 );
                 if let Err(problem) = vault.put(moved) {
                     self.restore_secrets(before);
-                    return Err(internal(problem));
+                    return Err(not_kept(&self.vault_folder(), problem));
                 }
                 before.push(entry);
             }
@@ -1339,7 +1375,7 @@ impl Inner {
         self.runtime.stop(id).await;
         let forgotten = self.runtime.unmount_things(id);
         self.forget_layout_of(id, &forgotten).await;
-        managed::remove_file(&config.daemon.data_dir, id).map_err(internal)?;
+        managed::remove_file(&config.daemon.data_dir, id).map_err(|problem| not_kept(&config.daemon.data_dir, problem))?;
         self.forget_secrets(id, &saved.handles, &BTreeMap::new());
         let pairing_files: Vec<std::path::PathBuf> = match id {
             "homekit" => vec![config.homekit_pairing_store()],

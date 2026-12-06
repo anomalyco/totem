@@ -18,19 +18,22 @@
 //! - **A write is atomic.** The file is written to a private temporary file next to it, synced
 //!   and renamed over the old one, so a crash leaves either the old or the new file, never half
 //!   of one.
-//! - **Writes happen in the order the values changed.** A helper saves while it still holds its
-//!   own state guard, and the store keeps values behind its own lock (always taken after a
-//!   helper's guard, never before), so two quick changes can never land on disk in the opposite
-//!   order: the file only ever moves forward to a newer set of values.
-//! - **Nobody waits for the disk.** A change is kept in memory at once and written by the
-//!   store's own writer thread, which writes the newest values each time and folds changes made
-//!   during a write into the next one. A helper answers without waiting for a sync, and a
-//!   thread of the hub's async runtime never blocks on one, so a slow disk can stall neither a
-//!   toggle nor the rest of the hub. Dropping the store, or opening the same file again, first
-//!   finishes every write already asked for; [`HelperStore::flush`] does the same on demand.
-//! - **A store that cannot be read or written never stops a helper.** An unreadable file is
-//!   reported and the helpers start from their configured values; a failed write is reported
-//!   and the helper keeps working with the value it already published.
+//! - **A change is answered as done only once it is on disk.** [`HelperStore::keep`] waits for
+//!   the write that carries the change and says whether it landed. A helper changes, publishes
+//!   and answers only after that; when the write failed the change is refused with a sentence
+//!   naming the data folder and why ([`NotKept`]), the helper keeps the value it had, and the
+//!   refused value is taken back out before any later write, so it can never come back after a
+//!   restart.
+//! - **A thread of the hub's async runtime never blocks on the disk.** Writes are made by the
+//!   store's own writer thread, which writes the newest values each time and folds changes
+//!   asked for during a write into the next one; a change waits for its write without blocking
+//!   a thread. Dropping the store, or opening the same file again, first finishes every write
+//!   already asked for; [`HelperStore::flush`] does the same on demand.
+//! - **Saving that fails is said, and recovers on its own.** While writes fail the store tells
+//!   its listener (the integration's status says saving is failing) and tries again every
+//!   [`SAVE_RETRY_EVERY`]; the first write that lands clears it.
+//! - **An unreadable file never stops a helper.** It is reported and the helpers start from
+//!   their configured values; it is replaced by the next change.
 //! - **Removed helpers are forgotten.** Values of helpers that are no longer configured are
 //!   dropped when the adapter is built, so a helper added again later starts fresh.
 
@@ -44,12 +47,19 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use totem_adapter_sdk::{SdkError, SdkResult};
 
 /// Version of the file format this build writes and reads.
 const FORMAT_VERSION: u32 = 1;
 
 /// Largest file this store reads back; anything bigger is not one this build wrote.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How often a store whose last write failed tries again on its own.
+pub const SAVE_RETRY_EVERY: Duration = Duration::from_secs(30);
+
+/// The code a change that could not be kept is refused with.
+pub const NOT_KEPT_CODE: &str = "not_kept";
 
 /// The file as it is kept on disk.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -59,31 +69,151 @@ struct StoreFile {
     helpers: BTreeMap<String, Value>,
 }
 
+/// Why a change could not be kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotKept {
+    folder: PathBuf,
+    why: Why,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Why {
+    NoPermission,
+    Full,
+    Stopping,
+    Other(String),
+}
+
+impl NotKept {
+    fn from_io(file: &Path, err: &std::io::Error) -> Self {
+        let lower = err.to_string().to_ascii_lowercase();
+        let why = if matches!(err.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem)
+            || lower.contains("permission denied")
+            || lower.contains("read-only file system")
+            || lower.contains("operation not permitted")
+        {
+            Why::NoPermission
+        } else if matches!(err.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded)
+            || lower.contains("no space left")
+            || lower.contains("quota")
+        {
+            Why::Full
+        } else {
+            Why::Other(err.to_string())
+        };
+        Self { folder: folder_of(file), why }
+    }
+
+    fn stopping(file: &Path) -> Self {
+        Self { folder: folder_of(file), why: Why::Stopping }
+    }
+
+    /// The data folder that could not be written.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// What went wrong, said of `who` (the hub, or "it").
+    fn cause(&self, who: &str) -> String {
+        let folder = self.folder.display();
+        match &self.why {
+            Why::NoPermission => format!("{who} may not write to its data folder {folder}"),
+            Why::Full => format!("the disk {who}'s data folder {folder} is on is full"),
+            Why::Stopping => format!("{who} is stopping, so nothing more is written to its data folder {folder}"),
+            Why::Other(err) => format!("writing to {who}'s data folder {folder} failed ({err})"),
+        }
+    }
+
+    /// The refusal a person reads: what happened, where, why, and what to do.
+    pub fn message(&self) -> String {
+        let fix = match &self.why {
+            Why::NoPermission => " Let the hub's user write to that folder, then make the change again.",
+            Why::Full => " Free some space, then make the change again.",
+            Why::Stopping => "",
+            Why::Other(_) => " Make the change again once the folder can be written.",
+        };
+        let cause = match &self.why {
+            Why::NoPermission | Why::Stopping => self.cause("it"),
+            Why::Full | Why::Other(_) => self.cause("the hub"),
+        };
+        format!("The hub could not keep that change: {cause}. Nothing was changed.{fix}")
+    }
+
+    /// The integration's status while saving fails.
+    pub fn status(&self) -> String {
+        format!(
+            "Saving is failing: {}. Changes to switches, numbers, choices, counters and timers are refused until it can, and it tries again on its own",
+            self.cause("the hub")
+        )
+    }
+}
+
+impl std::fmt::Display for NotKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl From<NotKept> for SdkError {
+    fn from(err: NotKept) -> Self {
+        SdkError::handler(NOT_KEPT_CODE, err.message())
+    }
+}
+
+fn folder_of(file: &Path) -> PathBuf {
+    file.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// Told whenever saving starts failing (`Some`) or works again (`None`).
+pub type SavingListener = Arc<dyn Fn(Option<&NotKept>) + Send + Sync>;
+
 /// Values helpers hold, kept across a restart.
 ///
 /// [`HelperStore::in_memory`] keeps nothing on disk, for a hub without a data folder and for
 /// tests; [`HelperStore::open`] keeps values in a file.
-#[derive(Debug)]
 pub struct HelperStore {
-    saved: Arc<Mutex<BTreeMap<String, Value>>>,
+    shared: Arc<Shared>,
     writer: Option<Writer>,
+}
+
+impl std::fmt::Debug for HelperStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HelperStore").field("file", &self.shared.file).finish_non_exhaustive()
+    }
 }
 
 /// Longest a flush waits for the writer before giving up (the value stays in memory).
 const FLUSH_WAIT: Duration = Duration::from_secs(10);
 
-/// The store's own writer thread and what it has been asked to do.
-#[derive(Debug)]
-struct Writer {
-    shared: Arc<WriterShared>,
-    thread: Option<std::thread::JoinHandle<()>>,
+/// One change waiting for the write that carries it.
+struct Waiting {
+    path: String,
+    /// What the helper held before; put back when the write fails.
+    before: Option<Value>,
+    /// What it asked for.
+    after: Option<Value>,
+    answer: tokio::sync::oneshot::Sender<Result<(), NotKept>>,
 }
 
-#[derive(Debug)]
-struct WriterShared {
-    file: PathBuf,
+#[derive(Default)]
+struct Values {
+    /// What should be on disk: everything kept, plus changes waiting for their write.
+    wanted: BTreeMap<String, Value>,
+    /// Changes asked for since the writer last took a batch.
+    waiting: Vec<Waiting>,
+}
+
+struct Shared {
+    file: Option<PathBuf>,
+    values: Mutex<Values>,
     progress: std::sync::Mutex<Progress>,
     changed: Condvar,
+    retry_every: Duration,
+    /// The last write's failure, if it failed.
+    failing: Mutex<Option<NotKept>>,
+    listener: Mutex<Option<SavingListener>>,
     /// Closed while a test holds the writer still.
     #[cfg(test)]
     gate: std::sync::Mutex<bool>,
@@ -100,14 +230,35 @@ struct Progress {
     stop: bool,
 }
 
+/// The store's own writer thread.
+struct Writer {
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
 /// Writers alive in this process, by file, so a store opening a file first lets the previous
 /// store of that file finish writing it.
-fn open_writers() -> &'static Mutex<HashMap<PathBuf, Weak<WriterShared>>> {
-    static OPEN: std::sync::OnceLock<Mutex<HashMap<PathBuf, Weak<WriterShared>>>> = std::sync::OnceLock::new();
+fn open_writers() -> &'static Mutex<HashMap<PathBuf, Weak<Shared>>> {
+    static OPEN: std::sync::OnceLock<Mutex<HashMap<PathBuf, Weak<Shared>>>> = std::sync::OnceLock::new();
     OPEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-impl WriterShared {
+impl Shared {
+    fn new(file: Option<PathBuf>, wanted: BTreeMap<String, Value>, retry_every: Duration) -> Self {
+        Self {
+            file,
+            values: Mutex::new(Values { wanted, waiting: Vec::new() }),
+            progress: std::sync::Mutex::new(Progress::default()),
+            changed: Condvar::new(),
+            retry_every,
+            failing: Mutex::new(None),
+            listener: Mutex::new(None),
+            #[cfg(test)]
+            gate: std::sync::Mutex::new(true),
+            #[cfg(test)]
+            gate_changed: Condvar::new(),
+        }
+    }
+
     fn ask(&self) {
         let mut progress = self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         progress.wanted += 1;
@@ -119,10 +270,10 @@ impl WriterShared {
         let until = Instant::now() + FLUSH_WAIT;
         let mut progress = self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let target = progress.wanted;
-        while progress.written < target {
+        while progress.written < target && !progress.stop {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                tracing::warn!(file = %self.file.display(), "the helpers' values are still being written");
+                tracing::warn!("the helpers' values are still being written");
                 return;
             }
             progress = self
@@ -133,13 +284,45 @@ impl WriterShared {
         }
     }
 
-    /// The writer thread: writes the newest values whenever a write was asked for.
-    fn run(&self, saved: &Mutex<BTreeMap<String, Value>>) {
+    /// Says whether saving works, when that changed.
+    fn report(&self, outcome: Option<NotKept>) {
+        let mut failing = self.failing.lock();
+        if *failing == outcome {
+            return;
+        }
+        match &outcome {
+            Some(err) => tracing::warn!(error = %err.status(), "could not keep the helpers' values"),
+            None if failing.is_some() => tracing::info!("the helpers' values are kept again"),
+            None => {}
+        }
+        failing.clone_from(&outcome);
+        let listener = self.listener.lock().clone();
+        drop(failing);
+        if let Some(listener) = listener {
+            listener(outcome.as_ref());
+        }
+    }
+
+    /// The writer thread: writes the newest values whenever a write was asked for, and again
+    /// every `retry_every` while the last write failed.
+    fn run(&self, file: &Path) {
         loop {
             let target = {
                 let mut progress = self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 while progress.written == progress.wanted && !progress.stop {
-                    progress = self.changed.wait(progress).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if self.failing.lock().is_some() {
+                        let (next, timeout) = self
+                            .changed
+                            .wait_timeout(progress, self.retry_every)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        progress = next;
+                        if timeout.timed_out() && progress.written == progress.wanted && !progress.stop {
+                            // Try again on its own: the same values, nobody waiting.
+                            progress.wanted += 1;
+                        }
+                    } else {
+                        progress = self.changed.wait(progress).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
                 }
                 if progress.written == progress.wanted {
                     return;
@@ -153,14 +336,38 @@ impl WriterShared {
                     open = self.gate_changed.wait(open).unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
             }
-            // Read after the asks it covers, so the file never misses a change it reports.
-            let snapshot = saved.lock().clone();
-            if let Err(err) = write_file(&self.file, &snapshot) {
-                tracing::warn!(
-                    file = %self.file.display(),
-                    error = %err,
-                    "could not keep the helpers' values; they are kept until the hub restarts"
-                );
+            // Taken after the asks it covers, so the file never misses a change it reports.
+            let (snapshot, batch) = {
+                let mut values = self.values.lock();
+                (values.wanted.clone(), std::mem::take(&mut values.waiting))
+            };
+            match write_file(file, &snapshot) {
+                Ok(()) => {
+                    self.report(None);
+                    for waiting in batch {
+                        let _ = waiting.answer.send(Ok(()));
+                    }
+                }
+                Err(err) => {
+                    let not_kept = NotKept::from_io(file, &err);
+                    {
+                        // Taken back out before any later write, newest first, so a refused
+                        // change can never reach the disk with someone else's.
+                        let mut values = self.values.lock();
+                        for waiting in batch.iter().rev() {
+                            if values.wanted.get(&waiting.path) == waiting.after.as_ref() {
+                                match &waiting.before {
+                                    Some(before) => values.wanted.insert(waiting.path.clone(), before.clone()),
+                                    None => values.wanted.remove(&waiting.path),
+                                };
+                            }
+                        }
+                    }
+                    self.report(Some(not_kept.clone()));
+                    for waiting in batch {
+                        let _ = waiting.answer.send(Err(not_kept.clone()));
+                    }
+                }
             }
             let mut progress = self.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             progress.written = target;
@@ -170,47 +377,40 @@ impl WriterShared {
 }
 
 impl Writer {
-    fn start(file: PathBuf, saved: &Arc<Mutex<BTreeMap<String, Value>>>) -> Self {
-        let shared = Arc::new(WriterShared {
-            file: file.clone(),
-            progress: std::sync::Mutex::new(Progress::default()),
-            changed: Condvar::new(),
-            #[cfg(test)]
-            gate: std::sync::Mutex::new(true),
-            #[cfg(test)]
-            gate_changed: Condvar::new(),
-        });
+    fn start(file: PathBuf, shared: &Arc<Shared>) -> Self {
         let thread = {
-            let shared = Arc::clone(&shared);
-            let saved = Arc::clone(saved);
+            let shared = Arc::clone(shared);
+            let file = file.clone();
             std::thread::Builder::new()
                 .name("helpers-store".to_owned())
-                .spawn(move || shared.run(&saved))
+                .spawn(move || shared.run(&file))
                 .map_err(|err| tracing::warn!(error = %err, "the helpers' writer could not start"))
                 .ok()
         };
-        open_writers().lock().insert(file, Arc::downgrade(&shared));
-        Self { shared, thread }
+        open_writers().lock().insert(file, Arc::downgrade(shared));
+        Self { thread }
     }
 }
 
-impl Drop for Writer {
+impl Drop for HelperStore {
     fn drop(&mut self) {
-        if self.thread.is_none() {
+        let Some(writer) = self.writer.as_mut() else {
             return;
-        }
+        };
         {
             let mut progress = self.shared.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             progress.stop = true;
             self.shared.changed.notify_all();
         }
         // Every write asked for is finished before the thread ends.
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = writer.thread.take() {
             let _ = thread.join();
         }
-        let mut open = open_writers().lock();
-        if open.get(&self.shared.file).is_some_and(|live| live.as_ptr() == Arc::as_ptr(&self.shared)) {
-            open.remove(&self.shared.file);
+        if let Some(file) = &self.shared.file {
+            let mut open = open_writers().lock();
+            if open.get(file).is_some_and(|live| live.as_ptr() == Arc::as_ptr(&self.shared)) {
+                open.remove(file);
+            }
         }
     }
 }
@@ -219,15 +419,15 @@ impl HelperStore {
     /// A store that keeps values only while the hub runs.
     pub fn in_memory() -> Self {
         Self {
-            saved: Arc::new(Mutex::new(BTreeMap::new())),
+            shared: Arc::new(Shared::new(None, BTreeMap::new(), SAVE_RETRY_EVERY)),
             writer: None,
         }
     }
 
     /// Waits until every change made so far is on disk (or a writer that cannot write gave up).
     pub fn flush(&self) {
-        if let Some(writer) = &self.writer {
-            writer.shared.flush();
+        if self.writer.is_some() {
+            self.shared.flush();
         }
     }
 
@@ -237,6 +437,11 @@ impl HelperStore {
     /// wrote is reported and treated as empty, so the helpers start from their configured
     /// values; it is replaced by the next change.
     pub fn open(file: impl Into<PathBuf>) -> Self {
+        Self::open_retrying(file, SAVE_RETRY_EVERY)
+    }
+
+    /// [`HelperStore::open`], trying a failed write again every `retry_every`.
+    pub fn open_retrying(file: impl Into<PathBuf>, retry_every: Duration) -> Self {
         let file = file.into();
         // A store of the same file still alive in this hub (the helpers before a restart of
         // the integration) finishes its writes first, so nothing it was asked to keep is lost.
@@ -255,36 +460,96 @@ impl HelperStore {
                 BTreeMap::new()
             }
         };
-        let saved = Arc::new(Mutex::new(saved));
-        let writer = Writer::start(file, &saved);
-        Self { saved, writer: Some(writer) }
+        let shared = Arc::new(Shared::new(Some(file.clone()), saved, retry_every.max(Duration::from_millis(1))));
+        let writer = Writer::start(file, &shared);
+        let writer = writer.thread.is_some().then_some(writer);
+        Self { shared, writer }
+    }
+
+    /// Tells `listener` whenever saving starts failing or works again, and at once when it is
+    /// failing now.
+    pub fn on_saving(&self, listener: SavingListener) {
+        *self.shared.listener.lock() = Some(Arc::clone(&listener));
+        let failing = self.shared.failing.lock().clone();
+        if let Some(failing) = failing {
+            listener(Some(&failing));
+        }
     }
 
     /// The value kept for the helper at `path`, if any.
     pub fn saved(&self, path: &str) -> Option<Value> {
-        self.saved.lock().get(path).cloned()
+        self.shared.values.lock().wanted.get(path).cloned()
     }
 
-    /// Keeps `value` for the helper at `path` and writes the store.
+    /// Keeps `value` for the helper at `path`, answering once it is on disk.
     ///
-    /// A failed write is reported, never returned: the helper has already published the value
-    /// and keeps working; only a restart before the next successful write would lose it.
+    /// # Errors
+    ///
+    /// [`NotKept`] when the write failed; the value is then taken back out, so the helper
+    /// must keep the value it had.
+    pub async fn keep(&self, path: &str, value: Value) -> Result<(), NotKept> {
+        self.keep_option(path, Some(value)).await
+    }
+
+    /// Puts back `before`, what [`HelperStore::saved`] said for `path` before a change that
+    /// was kept but could then not be made.
+    pub async fn put_back(&self, path: &str, before: Option<Value>) {
+        if let Err(err) = self.keep_option(path, before).await {
+            tracing::warn!(error = %err, "could not put back a helper's kept value");
+        }
+    }
+
+    async fn keep_option(&self, path: &str, value: Option<Value>) -> Result<(), NotKept> {
+        let receiver = {
+            let mut values = self.shared.values.lock();
+            let before = values.wanted.get(path).cloned();
+            if before == value && self.shared.failing.lock().is_none() {
+                return Ok(());
+            }
+            match &value {
+                Some(value) => values.wanted.insert(path.to_owned(), value.clone()),
+                None => values.wanted.remove(path),
+            };
+            if self.writer.is_none() {
+                return Ok(());
+            }
+            let (answer, receiver) = tokio::sync::oneshot::channel();
+            values.waiting.push(Waiting {
+                path: path.to_owned(),
+                before,
+                after: value,
+                answer,
+            });
+            // Asked for while the values are held, so the ask is ordered with the change.
+            self.shared.ask();
+            receiver
+        };
+        match receiver.await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(NotKept::stopping(self.shared.file.as_deref().unwrap_or(Path::new(".")))),
+        }
+    }
+
+    /// Keeps `value` for the helper at `path` without waiting for the disk.
+    ///
+    /// For changes nobody is waiting on an answer for (a timer that finished on its own): a
+    /// failed write is reported through the integration's status and tried again.
     pub fn save(&self, path: &str, value: Value) {
-        let mut saved = self.saved.lock();
-        if saved.get(path) == Some(&value) {
+        let mut values = self.shared.values.lock();
+        if values.wanted.get(path) == Some(&value) {
             return;
         }
-        saved.insert(path.to_owned(), value);
+        values.wanted.insert(path.to_owned(), value);
         self.write_locked();
     }
 
     /// Forgets every value whose helper is not in `paths`, writing the store when that changed
     /// anything.
     pub fn keep_only(&self, paths: &BTreeSet<String>) {
-        let mut saved = self.saved.lock();
-        let before = saved.len();
-        saved.retain(|path, _| paths.contains(path));
-        if saved.len() != before {
+        let mut values = self.shared.values.lock();
+        let before = values.wanted.len();
+        values.wanted.retain(|path, _| paths.contains(path));
+        if values.wanted.len() != before {
             self.write_locked();
         }
     }
@@ -293,14 +558,14 @@ impl HelperStore {
     /// writing the store when that changed anything. A helper renamed in its settings is the
     /// same helper: a switch that was on stays on. A value already kept at `to` is not replaced.
     pub fn carry(&self, renamed: &[(String, String)]) {
-        let mut saved = self.saved.lock();
+        let mut values = self.shared.values.lock();
         let mut moved = false;
         for (from, to) in renamed {
-            if from == to || saved.contains_key(to) {
+            if from == to || values.wanted.contains_key(to) {
                 continue;
             }
-            if let Some(value) = saved.remove(from) {
-                saved.insert(to.clone(), value);
+            if let Some(value) = values.wanted.remove(from) {
+                values.wanted.insert(to.clone(), value);
                 moved = true;
             }
         }
@@ -309,12 +574,85 @@ impl HelperStore {
         }
     }
 
-    /// Asks the writer to write the values, while the caller holds the store's lock, so the
-    /// ask is ordered with the change it covers. Never waits for the disk.
+    /// Asks the writer to write the values, while the caller holds the values, so the ask is
+    /// ordered with the change it covers. Never waits for the disk.
     fn write_locked(&self) {
-        if let Some(writer) = &self.writer {
-            writer.shared.ask();
+        if self.writer.is_some() {
+            self.shared.ask();
         }
+    }
+}
+
+/// One change to a helper at a time, kept on disk before it is made.
+///
+/// `trial` works out, without changing anything, what the helper would keep after the change
+/// (`None` when nothing changes); `commit` then makes the change and publishes it, exactly as
+/// before. Changes to one helper take turns, so the helper cannot move between the two.
+///
+/// # Errors
+///
+/// Whatever `trial` or `commit` refused, or [`NotKept`] (as `not_kept`) when the change could
+/// not be kept: the helper then has not changed.
+pub async fn kept_change<T>(
+    turn: &tokio::sync::Mutex<()>,
+    store: &HelperStore,
+    path: &str,
+    trial: impl FnOnce() -> SdkResult<Option<Value>>,
+    commit: impl FnOnce() -> SdkResult<T>,
+) -> SdkResult<T> {
+    let _turn = turn.lock().await;
+    let Some(kept) = trial()? else {
+        return commit();
+    };
+    let before = store.saved(path);
+    store.keep(path, kept).await?;
+    let made = commit();
+    if made.is_err() {
+        // Kept, but not made: what is on disk goes back to what the helper still holds.
+        store.put_back(path, before).await;
+    }
+    made
+}
+
+/// One helper's share of the store: where its value is kept, and the turn its changes take.
+#[derive(Clone)]
+pub struct KeptHelper {
+    store: Arc<HelperStore>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    path: String,
+}
+
+impl KeptHelper {
+    /// The helper at `path`, keeping its value in `store`.
+    pub fn new(store: Arc<HelperStore>, path: impl Into<String>) -> Self {
+        Self {
+            store,
+            turn: Arc::new(tokio::sync::Mutex::new(())),
+            path: path.into(),
+        }
+    }
+
+    /// See [`kept_change`].
+    ///
+    /// # Errors
+    ///
+    /// See [`kept_change`].
+    pub async fn change<T>(
+        &self,
+        trial: impl FnOnce() -> SdkResult<Option<Value>>,
+        commit: impl FnOnce() -> SdkResult<T>,
+    ) -> SdkResult<T> {
+        kept_change(&self.turn, &self.store, &self.path, trial, commit).await
+    }
+
+    /// Waits for this helper's turn, for a change it makes on its own (a timer finishing).
+    pub async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turn.lock().await
+    }
+
+    /// Keeps `value` without waiting for the disk; see [`HelperStore::save`].
+    pub fn save(&self, value: Value) {
+        self.store.save(&self.path, value);
     }
 }
 
@@ -522,7 +860,8 @@ mod tests {
     }
 
     fn set_gate(store: &HelperStore, open: bool) {
-        let shared = &store.writer.as_ref().expect("a file store has a writer").shared;
+        assert!(store.writer.is_some(), "a file store has a writer");
+        let shared = &store.shared;
         *shared.gate.lock().unwrap() = open;
         shared.gate_changed.notify_all();
     }
@@ -560,6 +899,24 @@ mod tests {
         let second = HelperStore::open(scratch.file());
         assert_eq!(second.saved("/helpers/porch-light"), Some(json!({ "on": true })));
         drop(first);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_change_never_reaches_the_disk_with_a_later_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("refused");
+        let store = HelperStore::open_retrying(scratch.file(), Duration::from_secs(3600));
+        store.keep("/helpers/porch-light", json!({ "on": false })).await.expect("kept");
+        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o500)).expect("read-only");
+        let refused = store.keep("/helpers/porch-light", json!({ "on": true })).await.expect_err("refused");
+        assert!(refused.message().contains(&scratch.0.display().to_string()), "{}", refused.message());
+        assert_eq!(store.saved("/helpers/porch-light"), Some(json!({ "on": false })), "taken back out");
+        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o700)).expect("writable");
+        store.keep("/helpers/visits", json!({ "value": 1 })).await.expect("kept");
+        let on_disk = read_file(&scratch.file()).expect("readable");
+        assert_eq!(on_disk["/helpers/porch-light"], json!({ "on": false }));
+        assert_eq!(on_disk["/helpers/visits"], json!({ "value": 1 }));
     }
 
     #[test]

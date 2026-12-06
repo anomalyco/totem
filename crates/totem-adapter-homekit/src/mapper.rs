@@ -2003,10 +2003,27 @@ fn extract_thermo_current_mode(v: &Value) -> Option<Value> {
         .map(|n| json!(n.min(2)))
 }
 
+/// `thermostat@1` -> HAP `TargetHeatingCoolingState` (0 off, 1 heat, 2 cool, 3 auto).
+///
+/// `target_mode` as HAP's number or a word, else the `mode` the thermostat says it is in: a
+/// thermostat set from the hub, or on the wall, reports its mode, and that is the target.
 fn extract_thermo_target_mode(v: &Value) -> Option<Value> {
+    fn mode_number(raw: &Value) -> Option<u64> {
+        if let Some(n) = raw.as_u64() {
+            return Some(n.min(3));
+        }
+        match raw.as_str()?.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(0),
+            "heat" | "heating" => Some(1),
+            "cool" | "cooling" => Some(2),
+            "auto" | "heat_cool" => Some(3),
+            _ => None,
+        }
+    }
     v.get("target_mode")
-        .and_then(Value::as_u64)
-        .map(|n| json!(n.min(3)))
+        .and_then(mode_number)
+        .or_else(|| v.get("mode").and_then(mode_number))
+        .map(|n| json!(n))
 }
 
 fn encode_thermo_target_mode(v: &Value) -> Option<Value> {
@@ -2075,6 +2092,11 @@ fn extract_current_door_state(v: &Value) -> Option<Value> {
 }
 
 /// `cover@1` -> HAP `TargetDoorState` (0 Open, 1 Closed; HAP R2 Section 9.32).
+///
+/// A door that reports no `target_state` is going where its `state` says: a door opened from
+/// the hub, or by its wall button, reports `opening` then `open`, and that is its target too,
+/// so Apple Home never waits for it to reach an older one. A stopped door says nothing about
+/// a target.
 fn extract_target_door_state(v: &Value) -> Option<Value> {
     if let Some(state) = as_text(v.get("target_state")) {
         return match state.trim().to_ascii_lowercase().as_str() {
@@ -2082,6 +2104,13 @@ fn extract_target_door_state(v: &Value) -> Option<Value> {
             "closed" => Some(json!(1u8)),
             _ => None,
         };
+    }
+    if v.get("target_state").is_none() {
+        return as_text(v.get("state")).and_then(|state| match state.trim().to_ascii_lowercase().as_str() {
+            "open" | "opening" => Some(json!(0u8)),
+            "closed" | "closing" => Some(json!(1u8)),
+            _ => None,
+        });
     }
     let numeric = as_number(v.get("target_state"))?;
     if !(0.0..=1.0).contains(&numeric) {
@@ -2116,8 +2145,22 @@ fn extract_current_position(v: &Value) -> Option<Value> {
 }
 
 /// `blind@1` `target_position` (a fraction) -> HAP `TargetPosition` (whole percent).
+///
+/// A blind that reports no `target_position` and is not moving is where it was sent: its
+/// `position` is its target, so a blind moved from the hub or by hand is not shown as still
+/// on its way to an older one.
 fn extract_target_position(v: &Value) -> Option<Value> {
-    let position = as_number(v.get("target_position"))?;
+    let position = match as_number(v.get("target_position")) {
+        Some(target) => target,
+        None => {
+            let moving = as_text(v.get("state"))
+                .is_some_and(|state| !matches!(state.trim().to_ascii_lowercase().as_str(), "stopped" | ""));
+            if moving {
+                return None;
+            }
+            as_number(v.get("position"))?
+        }
+    };
     Some(json!(round_clamp_u8(position * 100.0, 0.0, 100.0)))
 }
 
@@ -2208,9 +2251,19 @@ fn extract_security_current(v: &Value) -> Option<Value> {
 
 /// `TargetSecuritySystemState` has no alarm value (HAP R2 Section 9.34), so an
 /// `alarm` target is rejected rather than mapped.
+///
+/// A panel that reports no `target_state` was set to the mode its `state` says: armed or
+/// disarmed from the hub or its keypad, that mode is the target too. A triggered alarm says
+/// nothing about the target (it stays armed).
 fn extract_security_target(v: &Value) -> Option<Value> {
     if let Some(state) = as_text(v.get("target_state")) {
         return security_state_from_str(state)
+            .filter(|&n| n <= 3)
+            .map(|n| json!(n));
+    }
+    if v.get("target_state").is_none() {
+        return extract_security_current(v)
+            .and_then(|current| current.as_u64())
             .filter(|&n| n <= 3)
             .map(|n| json!(n));
     }
@@ -4619,9 +4672,9 @@ mod tests {
             &schema("cover@1"),
             &json!({ "state": "open", "target_state": "open", "obstructed": true }),
         );
-        assert!(updates
-            .iter()
-            .any(|(_, iid, value)| *iid == door_target_iid && *value == json!(0)));
+        // The first answer already said where the door is going (`state` open, no target),
+        // so the target reads open either way.
+        assert_eq!(mapper.read_characteristic(garage_aid, door_target_iid).unwrap(), json!(0));
         assert!(updates
             .iter()
             .any(|(_, iid, value)| *iid == door_obstruction_iid && *value == json!(true)));

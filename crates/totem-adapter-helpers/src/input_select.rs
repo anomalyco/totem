@@ -36,7 +36,7 @@ use crate::config::{parse_path, validate_name, MAX_SELECT_OPTIONS};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, InputSelectRequest, InputSelectState, SelectAction};
 use crate::names;
-use crate::store::HelperStore;
+use crate::store::{HelperStore, KeptHelper};
 
 /// Maximum length of a single option, in characters.
 ///
@@ -277,6 +277,28 @@ where
     Ok(state)
 }
 
+/// Applies one Request: kept on disk first (a change that could not be kept is refused and the
+/// choice keeps its option), then one critical section covers read → validate → emit → store;
+/// see `apply_locked`.
+async fn select(
+    req: RequestContext<()>,
+    kept: &KeptHelper,
+    current: &Mutex<String>,
+    options: &[String],
+    payload: &InputSelectRequest,
+) -> SdkResult<HandlerResponse> {
+    let state = kept
+        .change(
+            || {
+                let (target, changed) = apply(options, current.lock().as_str(), payload)?;
+                Ok(changed.then(|| json!({ "option": target })))
+            },
+            || apply_locked(current, options, payload, |state| req.emit_typed_fact_caused_by(state).map(|_id| ())),
+        )
+        .await?;
+    HandlerResponse::typed(&state)
+}
+
 /// Registers one input select helper on `builder`.
 ///
 /// The configuration is validated again here so `install` can never observe an allowlist it
@@ -367,32 +389,24 @@ pub fn install_with_store(
         }
     });
 
+    let kept_helper = KeptHelper::new(store, path.clone());
     let put_back_options = Arc::clone(&options);
     let put_back_current = Arc::clone(&current);
-    let put_back_store = Arc::clone(&store);
-    let put_back_path = path.clone();
+    let put_back_kept = kept_helper.clone();
     let builder = builder.on_request::<InputSelectState, _, _>(
         &cfg.path,
         schemas::helper_select(),
         move |req: RequestContext<()>, kept: InputSelectState| {
             let options = Arc::clone(&put_back_options);
             let current = Arc::clone(&put_back_current);
-            let store = Arc::clone(&put_back_store);
-            let path = put_back_path.clone();
+            let kept_helper = put_back_kept.clone();
             // The kept option is chosen as it would be asked for: only while it is still one of
             // this choice's own options, whatever list the scene saw.
             let request = InputSelectRequest {
                 action: SelectAction::Select,
                 option: Some(kept.option),
             };
-            async move {
-                let state = apply_locked(&current, options.as_ref(), &request, |state| {
-                    req.emit_typed_fact_caused_by(state).map(|_id| ())?;
-                    store.save(&path, json!({ "option": state.option }));
-                    Ok(())
-                })?;
-                HandlerResponse::typed(&state)
-            }
+            async move { select(req, &kept_helper, &current, options.as_ref(), &request).await }
         },
     )?;
 
@@ -404,19 +418,8 @@ pub fn install_with_store(
         move |req: RequestContext<()>, payload: InputSelectRequest| {
             let options = Arc::clone(&handler_options);
             let current = Arc::clone(&handler_current);
-            let store = Arc::clone(&store);
-            let path = path.clone();
-            async move {
-                // One critical section covers read → validate → store → emit; see `apply_locked`.
-                let state = apply_locked(&current, options.as_ref(), &payload, |state| {
-                    req.emit_typed_fact_caused_by(state).map(|_id| ())?;
-                    // Kept while the guard is still held, so two quick writes reach the store
-                    // in order.
-                    store.save(&path, json!({ "option": state.option }));
-                    Ok(())
-                })?;
-                HandlerResponse::typed(&state)
-            }
+            let kept_helper = kept_helper.clone();
+            async move { select(req, &kept_helper, &current, options.as_ref(), &payload).await }
         },
     )
 }

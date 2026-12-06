@@ -34,7 +34,7 @@ use crate::config::{parse_path, validate_name};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, CounterAction, CounterRequest, CounterState};
 use crate::names;
-use crate::store::HelperStore;
+use crate::store::{HelperStore, KeptHelper};
 
 /// Largest step a counter accepts, in configuration and in a Request.
 ///
@@ -295,6 +295,20 @@ where
     Ok(state)
 }
 
+/// Refuses a value a scene kept that is outside the counter's bounds as they are now.
+fn within_bounds(target: i64, cfg: &CounterConfig) -> SdkResult<()> {
+    if cfg.min.is_some_and(|min| target < min) || cfg.max.is_some_and(|max| target > max) {
+        return Err(HelpersError::OutOfRange {
+            field: "value",
+            value: target as f64,
+            min: cfg.min.map_or(f64::NEG_INFINITY, |min| min as f64),
+            max: cfg.max.map_or(f64::INFINITY, |max| max as f64),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Puts the counter back to `target`, the value a scene kept, inside the same kind of critical
 /// section as [`apply_locked`]: emit first, store only once the bus took the Fact.
 ///
@@ -311,15 +325,7 @@ fn put_back_locked<F>(
 where
     F: FnOnce(&CounterState) -> SdkResult<()>,
 {
-    if cfg.min.is_some_and(|min| target < min) || cfg.max.is_some_and(|max| target > max) {
-        return Err(HelpersError::OutOfRange {
-            field: "value",
-            value: target as f64,
-            min: cfg.min.map_or(f64::NEG_INFINITY, |min| min as f64),
-            max: cfg.max.map_or(f64::INFINITY, |max| max as f64),
-        }
-        .into());
-    }
+    within_bounds(target, cfg)?;
     let mut guard = value.lock();
     let state = CounterState {
         value: target,
@@ -415,22 +421,28 @@ pub fn install_with_store(
         }
     });
 
+    let kept_helper = KeptHelper::new(store, cfg.path.clone());
     let put_back_value = Arc::clone(&value);
     let put_back_rules = cfg.clone();
-    let put_back_store = Arc::clone(&store);
+    let put_back_kept = kept_helper.clone();
     let builder = builder.on_request::<CounterState, _, _>(
         &cfg.path,
         schemas::helper_counter(),
         move |req: RequestContext<()>, kept: CounterState| {
             let value = Arc::clone(&put_back_value);
             let rules = put_back_rules.clone();
-            let store = Arc::clone(&put_back_store);
+            let kept_helper = put_back_kept.clone();
             async move {
-                let state = put_back_locked(&value, kept.value, &rules, |state| {
-                    req.emit_typed_fact_caused_by(state).map(|_id| ())?;
-                    store.save(&rules.path, json!({ "value": state.value }));
-                    Ok(())
-                })?;
+                // Kept on disk first: a change that could not be kept is refused.
+                let state = kept_helper
+                    .change(
+                        || {
+                            within_bounds(kept.value, &rules)?;
+                            Ok((kept.value != *value.lock()).then(|| json!({ "value": kept.value })))
+                        },
+                        || put_back_locked(&value, kept.value, &rules, |state| req.emit_typed_fact_caused_by(state).map(|_id| ())),
+                    )
+                    .await?;
                 HandlerResponse::typed(&state)
             }
         },
@@ -443,16 +455,20 @@ pub fn install_with_store(
         move |req: RequestContext<()>, payload: CounterRequest| {
             let value = Arc::clone(&handler_value);
             let rules = handler_rules.clone();
-            let store = Arc::clone(&store);
+            let kept_helper = kept_helper.clone();
             async move {
-                // One critical section covers read → validate → store → emit; see `apply_locked`.
-                let state = apply_locked(&value, &payload, &rules, |state| {
-                    req.emit_typed_fact_caused_by(state).map(|_id| ())?;
-                    // Kept while the guard is still held, so two quick writes reach the store
-                    // in order.
-                    store.save(&rules.path, json!({ "value": state.value }));
-                    Ok(())
-                })?;
+                // Kept on disk first: a change that could not be kept is refused and the counter
+                // keeps its value. Then one critical section covers read → validate → emit →
+                // store; see `apply_locked`.
+                let state = kept_helper
+                    .change(
+                        || {
+                            let (target, changed) = apply(*value.lock(), &payload, &rules)?;
+                            Ok(changed.then(|| json!({ "value": target })))
+                        },
+                        || apply_locked(&value, &payload, &rules, |state| req.emit_typed_fact_caused_by(state).map(|_id| ())),
+                    )
+                    .await?;
                 HandlerResponse::typed(&state)
             }
         },

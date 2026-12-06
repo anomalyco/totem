@@ -441,6 +441,7 @@ Each option of `totem` and `totemd`, command by command. `totem <command> --help
 **Devices**
 
 - `totem on`, `totem off`, `totem toggle`, `totem set`, `totem lock`, `totem unlock`, `totem open`, `totem close`, `totem arm`, `totem disarm` take `--wait <seconds>`: how long to wait for the device to answer, or for someone to approve the change (60 unless you say).
+- A lock, garage door, cover, valve or the alarm takes a change at once and gets there later, so `totem` says what is true: `Garage Door is opening` until the device says it is open. At a terminal it then waits, up to `--wait` seconds and never more than 60, and says `Garage Door is open`, or `Garage Door is still opening` (exit 0) when it has not got there yet. A script is not kept waiting. With `--json` the answer carries `asked` (the state asked for) and `now` (the state the device reports now).
 - `totem on`, `totem off`, `totem toggle`, `totem set`, `totem lock`, `totem unlock`, `totem open`, `totem close`, `totem arm`, `totem disarm` take `--yes`: send a change to a lock, garage door or the alarm without asking to confirm it first, for scripts.
 - `totem devices --room <room>`: only the devices in that room.
 - `totem devices move <device> --to <room>`, or `--no-room`: where the device is.

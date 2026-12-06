@@ -777,6 +777,35 @@ fn run_check(flag: Option<&Path>) -> CliResult {
             }
         }
     }
+    // What restores of the hub's folders that were stopped part way left beside them.
+    let mut restore_targets = vec![config.daemon.data_dir.clone()];
+    if let Some(folder) = path.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+        if !restore_targets.iter().any(|known| known == folder) {
+            restore_targets.push(folder.to_path_buf());
+        }
+    }
+    for target in &restore_targets {
+        for leftover in totem_daemon::backup::restore_leftovers(target) {
+            let what = if leftover.removable {
+                format!(
+                    "{} ({}) was left by an interrupted restore of {}; the next restore into it removes it, or delete it",
+                    leftover.path.display(),
+                    human_size(leftover.bytes),
+                    target.display()
+                )
+            } else {
+                format!(
+                    "{} ({}) holds what {} held before an interrupted restore, and {} is missing; move it back to {}",
+                    leftover.path.display(),
+                    human_size(leftover.bytes),
+                    target.display(),
+                    target.display(),
+                    target.display()
+                )
+            };
+            println!("  {:<11}{what}", "Note");
+        }
+    }
     if hub_is_running(&config.daemon.data_dir) {
         println!("  {:<11}a hub is running with this data folder", "Status");
     }
@@ -1209,6 +1238,15 @@ async fn run_backup_restore(flag: Option<&Path>, args: BackupRestoreArgs) -> Cli
         println!("Restored {} into {}", args.archive.display(), args.target_dir.display());
         println!("  Contains: {}", totem_daemon::backup::describe_contents(&report.manifest));
         println!("  Files written: {}", report.restored_files.len());
+        if !report.removed_leftovers.is_empty() {
+            println!(
+                "  Removed {} left beside it by earlier interrupted restores",
+                match report.removed_leftovers.len() {
+                    1 => "a folder".to_owned(),
+                    n => format!("{n} folders"),
+                }
+            );
+        }
         println!("Next: {next}");
     }
     Ok(())
@@ -1259,7 +1297,7 @@ fn run_access_mint(flag: Option<&Path>, args: AccessMintArgs) -> CliResult {
                     args.id, args.id
                 ))
             } else {
-                CliError::Runtime(err.to_string())
+                state_problem(&config, &err)
             }
         })?;
 
@@ -1344,7 +1382,7 @@ fn run_access_revoke(flag: Option<&Path>, args: AccessRevokeArgs) -> CliResult {
         .list_principals()?
         .into_iter()
         .any(|record| record.principal == principal);
-    if store.revoke_principal(&principal)? {
+    if store.revoke_principal(&principal).map_err(|err| state_problem(&config, &err))? {
         println!("Access removed for {}", args.id);
         println!(
             "  Its tokens no longer work. To give it access again: totemd access mint --id {} --role <role>",
@@ -1370,9 +1408,37 @@ fn open_state_store(config: &DaemonConfig) -> CliResult<StateStore> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    Ok(StateStore::open(&StateStorage::SqliteFile(
-        config.daemon.state_db.clone(),
-    ))?)
+    StateStore::open(&StateStorage::SqliteFile(config.daemon.state_db.clone()))
+        .map_err(|err| state_problem(config, &err))
+}
+
+/// A failure of the hub's state database in plain words: a data folder the hub may not write
+/// to, or a full disk, is said as that, naming the folder; anything else as it is.
+fn state_problem(config: &DaemonConfig, err: &dyn std::fmt::Display) -> CliError {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let folder = config
+        .daemon
+        .state_db
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(&config.daemon.data_dir)
+        .display()
+        .to_string();
+    if ["readonly database", "read-only", "permission denied", "operation not permitted", "unable to open database file"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        CliError::Runtime(format!(
+            "The hub may not write to its data folder {folder}. Nothing was changed. Let the hub's user write to that folder, then try again"
+        ))
+    } else if ["disk is full", "no space left", "quota"].iter().any(|needle| lower.contains(needle)) {
+        CliError::Runtime(format!(
+            "The disk the hub's data folder {folder} is on is full. Nothing was changed. Free some space, then try again"
+        ))
+    } else {
+        CliError::Runtime(raw)
+    }
 }
 
 fn load_persisted_flows(config: &DaemonConfig) -> CliResult<Vec<FlowSpec>> {
@@ -1444,5 +1510,6 @@ fn restore_json(report: &BackupRestoreReport) -> serde_json::Value {
         "manifest": manifest_json(&report.manifest),
         "restored_files": &report.restored_files,
         "restored_flows": &report.restored_flows,
+        "removed_leftovers": &report.removed_leftovers,
     })
 }

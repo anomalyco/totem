@@ -161,6 +161,10 @@ impl RoomsStore for HubRooms {
             .flatten()
             .is_some_and(|record| !record.revoked && role_may_change_rooms(record.role))
     }
+
+    fn folder(&self) -> Option<std::path::PathBuf> {
+        Some(self.store.root().to_path_buf())
+    }
 }
 
 /// Publishes the person's layout as the retained `home.layout@1` fact at `/system/home/layout`.

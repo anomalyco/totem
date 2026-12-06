@@ -38,6 +38,10 @@ pub trait RoomsStore: Send + Sync {
     async fn save(&self, layout: HomeLayout, by: &PrincipalId) -> Result<(), String>;
     /// Whether the member `principal` may change rooms. The hub's own token always may.
     async fn may_change(&self, principal: &PrincipalId) -> bool;
+    /// The folder the rooms are kept in, named when a change cannot be kept there.
+    fn folder(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// The routes, mounted by every router.
@@ -109,22 +113,32 @@ fn unknown_device() -> AdminError {
     )
 }
 
-fn saving_failed(detail: &str) -> AdminError {
+fn saving_failed(detail: &str, store: &dyn RoomsStore) -> AdminError {
     tracing::error!(error = %detail, "could not keep the change to rooms");
-    AdminError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", not_kept_message(detail))
+    let message = not_kept_message(detail, store.folder().as_deref());
+    // A folder the hub may not write to, or a full disk: said in full, nothing more to look up.
+    if message.contains("Nothing was changed.") {
+        AdminError::new(StatusCode::SERVICE_UNAVAILABLE, "not_kept", message)
+    } else {
+        AdminError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
+    }
 }
 
-/// Why a change to the rooms could not be kept, in plain words, with what to do, once.
-fn not_kept_message(detail: &str) -> String {
+/// Why a change to the rooms could not be kept, in plain words, with what to do, once, naming
+/// the folder when it is known.
+fn not_kept_message(detail: &str, folder: Option<&std::path::Path>) -> String {
     let lower = detail.to_ascii_lowercase();
+    let named = folder.map(|folder| format!(" {}", folder.display())).unwrap_or_default();
     if lower.contains("permission denied") || lower.contains("read-only file system") || lower.contains("operation not permitted") {
-        "The hub could not keep that change: it may not write to its data folder. Nothing was \
-         changed. Let the hub's user write to its data folder, then make the change again."
-            .to_string()
+        format!(
+            "The hub could not keep that change: it may not write to its data folder{named}. Nothing was \
+             changed. Let the hub's user write to its data folder, then make the change again."
+        )
     } else if lower.contains("no space left") || lower.contains("disk full") || lower.contains("quota") {
-        "The hub could not keep that change: the disk its data folder is on is full. Nothing was \
-         changed. Free some space, then make the change again."
-            .to_string()
+        format!(
+            "The hub could not keep that change: the disk its data folder{named} is on is full. Nothing was \
+             changed. Free some space, then make the change again."
+        )
     } else {
         "The hub could not keep that change, so nothing was changed. The hub's log says why."
             .to_string()
@@ -203,7 +217,7 @@ async fn handle_create_room(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err).into_response(),
+        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
     };
     let listed = match view(&session, &layout) {
         Ok((_, listed)) => listed,
@@ -214,7 +228,7 @@ async fn handle_create_room(
         Err(err) => return layout_error(err, "room").into_response(),
     };
     if let Err(err) = store.save(layout, session.principal()).await {
-        return saving_failed(&err).into_response();
+        return saving_failed(&err, store.as_ref()).into_response();
     }
     (
         StatusCode::CREATED,
@@ -242,7 +256,7 @@ async fn handle_rename_room(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err).into_response(),
+        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
     };
     let listed = match view(&session, &layout) {
         Ok((_, listed)) => listed,
@@ -252,7 +266,7 @@ async fn handle_rename_room(
         return layout_error(err, "room").into_response();
     }
     if let Err(err) = store.save(layout.clone(), session.principal()).await {
-        return saving_failed(&err).into_response();
+        return saving_failed(&err, store.as_ref()).into_response();
     }
     match listed_room(&session, &layout, &id) {
         Ok(room) => (StatusCode::OK, Json(RoomResponse { room })).into_response(),
@@ -272,7 +286,7 @@ async fn handle_delete_room(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err).into_response(),
+        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
     };
     let (devices, listed) = match view(&session, &layout) {
         Ok(view) => view,
@@ -288,7 +302,7 @@ async fn handle_delete_room(
         Err(err) => return layout_error(err, "room").into_response(),
     };
     if let Err(err) = store.save(layout, session.principal()).await {
-        return saving_failed(&err).into_response();
+        return saving_failed(&err, store.as_ref()).into_response();
     }
     (
         StatusCode::OK,
@@ -343,7 +357,7 @@ async fn handle_set_device_room(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err).into_response(),
+        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
     };
     let (devices, listed) = match view(&session, &layout) {
         Ok(view) => view,
@@ -357,7 +371,7 @@ async fn handle_set_device_room(
         return layout_error(err, "room").into_response();
     }
     if let Err(err) = store.save(layout.clone(), session.principal()).await {
-        return saving_failed(&err).into_response();
+        return saving_failed(&err, store.as_ref()).into_response();
     }
     device_answer(&session, &layout, &path)
 }
@@ -384,7 +398,7 @@ async fn handle_rename_device(
     let _guard = state.rooms_lock.lock().await;
     let mut layout = match store.load().await {
         Ok(layout) => layout,
-        Err(err) => return saving_failed(&err).into_response(),
+        Err(err) => return saving_failed(&err, store.as_ref()).into_response(),
     };
     let devices = match crate::session_devices(&session, &layout) {
         Ok(devices) => devices,
@@ -423,7 +437,7 @@ async fn handle_rename_device(
         return layout_error(err, "device").into_response();
     }
     if let Err(err) = store.save(layout.clone(), session.principal()).await {
-        return saving_failed(&err).into_response();
+        return saving_failed(&err, store.as_ref()).into_response();
     }
     device_answer(&session, &layout, &path)
 }
@@ -502,13 +516,13 @@ mod tests {
 
     #[test]
     fn a_change_that_could_not_be_kept_says_why_and_says_it_once() {
-        let denied = not_kept_message("/data/history/.rev-01a2: Permission denied (os error 13)");
+        let denied = not_kept_message("/data/history/.rev-01a2: Permission denied (os error 13)", None);
         assert!(denied.contains("may not write to its data folder"), "{denied}");
         assert!(denied.contains("Nothing was changed"), "{denied}");
         assert!(!denied.contains("os error"), "{denied}");
-        let full = not_kept_message("/data/rooms.json: No space left on device (os error 28)");
+        let full = not_kept_message("/data/rooms.json: No space left on device (os error 28)", None);
         assert!(full.contains("full"), "{full}");
-        let other = not_kept_message("the disk went away");
+        let other = not_kept_message("the disk went away", None);
         for message in [&denied, &full, &other] {
             assert_eq!(message.matches("log").count(), usize::from(message == &other), "{message}");
             assert!(!message.contains("Try again;"), "{message}");

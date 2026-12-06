@@ -1655,6 +1655,25 @@ async fn handle_submit_request(
              household with full access.",
         ));
     }
+    // A change the hub could not keep on disk (its data folder cannot be written) was not made:
+    // a refusal at the HTTP level, in the sentence the hub's own integration wrote, which
+    // names the folder and why.
+    if matches!(outcome.kind, EventKind::Response { .. })
+        && outcome.payload.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+        && outcome.payload.get("code").and_then(serde_json::Value::as_str) == Some("not_kept")
+    {
+        let said = outcome
+            .payload
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(integration_reason)
+            .filter(|said| !said.is_empty())
+            .map_or_else(
+                || "The hub could not keep that change, so nothing was changed. The hub's log says why.".to_owned(),
+                |said| format!("{said}."),
+            );
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "not_kept", said));
+    }
     // A payload the device cannot read is the caller's mistake: say so in the envelope, in
     // plain words, never the integration's own parser message.
     if matches!(outcome.kind, EventKind::Response { .. })

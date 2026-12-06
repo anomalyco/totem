@@ -34,7 +34,7 @@ use totem_adapter_sdk::{
 
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{InputNumberRequest, InputNumberState, NumberAction};
-use crate::store::HelperStore;
+use crate::store::{HelperStore, KeptHelper};
 use crate::{config, names, schemas};
 
 /// Maximum length of a helper's unit label, in characters.
@@ -351,16 +351,25 @@ async fn handle_request(
     max: f64,
     step: f64,
     unit: Option<String>,
-    store: Arc<HelperStore>,
-    path: String,
+    kept: KeptHelper,
 ) -> SdkResult<HandlerResponse> {
-    // Causal link back to the Request keeps the fact traceable in the provenance chain.
-    let snapshot = commit_request(&state, &request, min, max, step, unit, |snapshot| {
-        req.emit_typed_fact_caused_by(snapshot).map(|_id| ())?;
-        // Kept while the guard is still held, so two quick writes reach the store in order.
-        store.save(&path, json!({ "value": snapshot.value }));
-        Ok(())
-    })?;
+    // Kept on disk first: a change that could not be kept is refused and the number keeps its
+    // value.
+    let snapshot = kept
+        .change(
+            || {
+                let current = *state.lock();
+                let next = next_value(current, &request, min, max, step)?;
+                Ok((next != current).then(|| json!({ "value": next })))
+            },
+            || {
+                // Causal link back to the Request keeps the fact traceable in the provenance chain.
+                commit_request(&state, &request, min, max, step, unit, |snapshot| {
+                    req.emit_typed_fact_caused_by(snapshot).map(|_id| ())
+                })
+            },
+        )
+        .await?;
     HandlerResponse::typed(&snapshot)
 }
 
@@ -444,23 +453,22 @@ pub fn install_with_store(
 
     let put_back_state = Arc::clone(&state);
     let put_back_unit = unit.clone();
-    let put_back_store = Arc::clone(&store);
-    let put_back_path = path.clone();
+    let kept_helper = KeptHelper::new(store, path);
+    let put_back_kept = kept_helper.clone();
     let builder = builder.on_request::<InputNumberState, _, _>(
         &cfg.path,
         schemas::helper_number(),
         move |req: RequestContext<()>, kept: InputNumberState| {
             let state = Arc::clone(&put_back_state);
             let unit = put_back_unit.clone();
-            let store = Arc::clone(&put_back_store);
-            let path = put_back_path.clone();
+            let kept_helper = put_back_kept.clone();
             // The kept value is set as it would be asked for: within this number's own range
             // and step, whatever range the scene saw.
             let request = InputNumberRequest {
                 action: NumberAction::Set,
                 value: Some(kept.value),
             };
-            async move { handle_request(req, state, request, min, max, step, unit, store, path).await }
+            async move { handle_request(req, state, request, min, max, step, unit, kept_helper).await }
         },
     )?;
 
@@ -470,11 +478,8 @@ pub fn install_with_store(
         move |req: RequestContext<()>, payload: InputNumberRequest| {
             let state = Arc::clone(&state);
             let unit = unit.clone();
-            let store = Arc::clone(&store);
-            let path = path.clone();
-            async move {
-                handle_request(req, state, payload, min, max, step, unit, store, path).await
-            }
+            let kept_helper = kept_helper.clone();
+            async move { handle_request(req, state, payload, min, max, step, unit, kept_helper).await }
         },
     )
 }

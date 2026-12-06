@@ -131,6 +131,10 @@ pub struct HelpersConfig {
     ///
     /// `None` keeps them only while the adapter runs.
     pub state_file: Option<std::path::PathBuf>,
+    /// How often a store that could not write its file tries again on its own, so the
+    /// integration recovers once the data folder can be written again. `None` is
+    /// [`crate::store::SAVE_RETRY_EVERY`].
+    pub save_retry_every: Option<std::time::Duration>,
 }
 
 impl HelpersConfig {
@@ -162,6 +166,13 @@ impl HelpersConfig {
     /// Keeps the values helpers hold in `file`, so they come back as they were after a restart.
     pub fn with_state_file(mut self, file: impl Into<std::path::PathBuf>) -> Self {
         self.state_file = Some(file.into());
+        self
+    }
+
+    /// Overrides how often a store that could not write tries again on its own (see
+    /// [`crate::store`]). Only a test shortens it.
+    pub fn with_save_retry_every(mut self, every: std::time::Duration) -> Self {
+        self.save_retry_every = Some(every);
         self
     }
 

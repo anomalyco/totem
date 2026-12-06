@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 use totem_adapter_sdk::schemas as sdk_schemas;
-use totem_adapter_sdk::{AdapterApp, SdkError, SdkResult};
+use totem_adapter_sdk::{AdapterApp, AdapterRuntime, HealthReport, SdkError, SdkResult};
 
 use crate::config::{HelpersConfig, MAX_FANOUT_CONCURRENCY};
-use crate::store::HelperStore;
+use crate::store::{HelperStore, SAVE_RETRY_EVERY};
 use crate::{
     aggregate_sensor, counter, groups, input_boolean, input_number, input_select, names, schemas,
     timer, utility_meter,
@@ -84,8 +84,26 @@ pub fn build_adapter(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
     // What the helpers held before a restart; values of helpers no longer configured are
     // forgotten, so a helper added again later starts from its settings.
     let store = Arc::new(match &config.state_file {
-        Some(file) => HelperStore::open(file),
+        Some(file) => HelperStore::open_retrying(file, config.save_retry_every.unwrap_or(SAVE_RETRY_EVERY)),
         None => HelperStore::in_memory(),
+    });
+    // The integration's status says when saving fails, and when it works again.
+    let saving_store = Arc::clone(&store);
+    builder = builder.on_init(move |rt: AdapterRuntime<()>| {
+        let store = Arc::clone(&saving_store);
+        async move {
+            let name = rt.ctx().manifest().name.clone();
+            store.on_saving(Arc::new(move |failing: Option<&crate::store::NotKept>| {
+                let report = match failing {
+                    Some(err) => HealthReport::degraded(name.clone(), err.status()),
+                    None => HealthReport::running(name.clone()),
+                };
+                if let Err(err) = rt.report_health(&report) {
+                    tracing::debug!(error = %err, "could not say whether the helpers' values are kept");
+                }
+            }));
+            Ok(())
+        }
     });
     let held: BTreeSet<String> = config
         .input_booleans

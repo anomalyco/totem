@@ -201,6 +201,11 @@ pub fn from_client(err: &ClientError, url: &str, token_note: Option<&str>) -> Pr
             code,
             message,
         } => Problem::not_found(code, sentence(message, "The hub doesn't know that.")),
+        // A change the hub could not keep: its own sentence already says where and what to do.
+        ClientError::Api { code, message, .. } if code == "not_kept" => Problem::failed(
+            code,
+            sentence(message, "The hub could not keep that change, so nothing was changed."),
+        ),
         ClientError::Api {
             status, code, message,
         } if *status >= 500 => {
@@ -325,6 +330,14 @@ mod tests {
         assert_eq!(said.message.matches("log").count(), 1, "{}", said.message);
         let bare = from_client(&api(500, "internal", "Something broke."), url, None);
         assert!(bare.message.contains("Check the hub's log"), "{}", bare.message);
+    }
+
+    #[test]
+    fn a_change_the_hub_could_not_keep_is_said_in_the_hubs_own_sentence() {
+        let said = "The hub could not keep that change: it may not write to its data folder /srv/totem. Nothing was changed. Let the hub's user write to that folder, then make the change again.";
+        let problem = from_client(&api(503, "not_kept", said), "http://127.0.0.1:8787", None);
+        assert_eq!(problem.message, said);
+        assert_ne!(problem.exit_code(), 0);
     }
 
     #[test]

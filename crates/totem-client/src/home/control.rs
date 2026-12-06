@@ -835,6 +835,113 @@ pub fn settled(name: &str, plan: &Planned, answer: &Value) -> String {
     .unwrap_or_else(|| plan.done.clone())
 }
 
+/// Where a device that takes time to get there (a lock, a garage door or other cover, the
+/// alarm, a valve) was asked to go, and where it says it is now.
+///
+/// Such a device takes a change at once and gets there later, so "is open" said when it
+/// accepted would be a guess. What is said is what is true: "is opening" until it reports the
+/// end state, then "is open".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// The end state asked for: `open`, `closed`, `locked`, `unlocked`, `armed_away`,
+    /// `armed_home`, `armed_night`, `disarmed`, `on` or `off`.
+    pub asked: &'static str,
+    /// What the device says now, in the same words, or a moving word (`opening`, `locking`,
+    /// `arming`), or `None` when it has not said.
+    pub now: Option<String>,
+}
+
+impl Progress {
+    /// Whether the device says it is where it was asked to go.
+    pub fn arrived(&self) -> bool {
+        self.now.as_deref() == Some(self.asked)
+    }
+
+    /// The end state in words: `open`, `armed away`.
+    pub fn asked_words(&self) -> String {
+        self.asked.replace('_', " ")
+    }
+
+    /// What it does on its way there: `opening`, `locking`, `arming`, `turning on`.
+    pub fn moving_words(&self) -> &'static str {
+        match self.asked {
+            "open" => "opening",
+            "closed" => "closing",
+            "locked" => "locking",
+            "unlocked" => "unlocking",
+            "disarmed" => "disarming",
+            "on" => "turning on",
+            "off" => "turning off",
+            _ => "arming",
+        }
+    }
+
+    /// What is true of `name` now: `Garage Door is open` once it says so, else `Garage Door
+    /// is opening`.
+    pub fn words(&self, name: &str) -> String {
+        if self.arrived() {
+            format!("{name} is {}", self.asked_words())
+        } else {
+            format!("{name} is {}", self.moving_words())
+        }
+    }
+
+    /// What is said when it has not got there in the time waited: `Garage Door is still
+    /// opening`.
+    pub fn still_words(&self, name: &str) -> String {
+        format!("{name} is still {}", self.moving_words())
+    }
+}
+
+/// Whether `device` takes time to reach what it is asked: a lock, a garage door or other
+/// cover, the alarm or a valve.
+pub fn takes_time(device: &Device) -> bool {
+    matches!(
+        device.kind,
+        DeviceKind::Lock | DeviceKind::Cover | DeviceKind::GarageDoor | DeviceKind::Alarm | DeviceKind::Valve
+    )
+}
+
+/// Where `device` was asked to go by `action` and where it says it is, from the state the hub
+/// lists for it; `None` for a device that gets there at once, or an action with no end state
+/// (a position, a toggle).
+pub fn progress(device: &Device, action: &Action) -> Option<Progress> {
+    if !takes_time(device) {
+        return None;
+    }
+    let word = |key: &str| device.state.get(key).and_then(Value::as_str).map(str::to_ascii_lowercase);
+    let flag = |key: &str| device.state.get(key).and_then(Value::as_bool);
+    let summary = device.summary.to_ascii_lowercase();
+    let (asked, now) = match (device.kind, action) {
+        (DeviceKind::Lock, Action::Lock | Action::Unlock) => {
+            let asked = if *action == Action::Lock { "locked" } else { "unlocked" };
+            let moving = ["locking", "unlocking", "jammed"].into_iter().find(|w| summary.starts_with(w));
+            let now = moving
+                .map(str::to_owned)
+                .or_else(|| flag("locked").map(|locked| if locked { "locked" } else { "unlocked" }.to_owned()));
+            (asked, now)
+        }
+        (DeviceKind::Cover | DeviceKind::GarageDoor, Action::Open | Action::Close) => {
+            let asked = if *action == Action::Open { "open" } else { "closed" };
+            (asked, word("state"))
+        }
+        (DeviceKind::Alarm, Action::Arm(mode)) => (mode.wire(), word("state")),
+        (DeviceKind::Alarm, Action::Disarm) => ("disarmed", word("state")),
+        (DeviceKind::Valve, Action::On | Action::Off | Action::Open | Action::Close) => {
+            let (asked, words) = match action {
+                Action::On => ("on", ("on", "off")),
+                Action::Off => ("off", ("on", "off")),
+                Action::Open => ("open", ("open", "closed")),
+                _ => ("closed", ("open", "closed")),
+            };
+            let now = flag("active").map(|active| if active { words.0 } else { words.1 }.to_owned());
+            (asked, now)
+        }
+        _ => return None,
+    };
+    Some(Progress { asked, now })
+}
+
 /// Whether `schema` moves a blind, shade, curtain or garage door.
 fn is_cover_family(schema: &str) -> bool {
     let family = schema.split_once('@').map_or(schema, |(family, _)| family);
@@ -982,6 +1089,43 @@ mod tests {
 
     fn accepts(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_slow_device_is_said_to_be_on_its_way_until_it_reports_the_end_state() {
+        let mut door = device("Garage", "Garage Door", DeviceKind::GarageDoor);
+        door.state.insert("state".into(), json!("closed"));
+        let asked = progress(&door, &Action::Open).expect("a garage door takes time");
+        assert!(!asked.arrived());
+        assert_eq!(asked.words("Garage Door"), "Garage Door is opening");
+        assert_eq!(asked.still_words("Garage Door"), "Garage Door is still opening");
+        door.state.insert("state".into(), json!("open"));
+        assert_eq!(progress(&door, &Action::Open).unwrap().words("Garage Door"), "Garage Door is open");
+
+        let mut lock = device("Hall", "Front Door", DeviceKind::Lock);
+        lock.state.insert("locked".into(), json!(false));
+        lock.summary = "Locking".into();
+        let locking = progress(&lock, &Action::Lock).unwrap();
+        assert_eq!(locking.now.as_deref(), Some("locking"));
+        assert_eq!(locking.words("Front Door"), "Front Door is locking");
+        lock.summary = "Locked".into();
+        lock.state.insert("locked".into(), json!(true));
+        assert_eq!(progress(&lock, &Action::Lock).unwrap().words("Front Door"), "Front Door is locked");
+
+        let mut alarm = device("Hall", "Alarm", DeviceKind::Alarm);
+        alarm.state.insert("state".into(), json!("disarmed"));
+        let arming = progress(&alarm, &Action::Arm(ArmMode::Away)).unwrap();
+        assert_eq!(arming.words("Alarm"), "Alarm is arming");
+        alarm.state.insert("state".into(), json!("armed_away"));
+        assert_eq!(progress(&alarm, &Action::Arm(ArmMode::Away)).unwrap().words("Alarm"), "Alarm is armed away");
+
+        let mut valve = device("Garden", "Sprinkler", DeviceKind::Valve);
+        valve.state.insert("active".into(), json!(false));
+        assert_eq!(progress(&valve, &Action::On).unwrap().words("Sprinkler"), "Sprinkler is turning on");
+
+        // A light gets there at once; a position has no end state to wait for.
+        assert_eq!(progress(&device("Hall", "Lamp", DeviceKind::Light), &Action::On), None);
+        assert_eq!(progress(&door, &Action::Set(Setting::Position, 40.0)), None);
     }
 
     #[test]
