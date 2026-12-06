@@ -629,6 +629,7 @@ async fn run_action<W: Write, E: Write>(
     // on its way, and the device has the last word (`docs/security.md`).
     let accepted = hub.accepted(device).await?;
     let done_words = control::done_words(&action);
+    let asked = action.clone();
     let plan = control::plan(device, &accepted, action)
         .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
     if needs_confirmation(device) && !wait.yes {
@@ -690,6 +691,15 @@ async fn run_action<W: Write, E: Write>(
     } else {
         control::settled(&device.name, &plan, &result)
     };
+    // A lock, garage door, cover, valve or the alarm takes the change at once and gets there
+    // later: say what is true, never "is open" before it says it is.
+    let progress = if control::takes_time(device) {
+        let now = hub.devices().await.ok().and_then(|all| all.into_iter().find(|d| d.id == device.id));
+        control::progress(now.as_ref().unwrap_or(device), &asked)
+    } else {
+        None
+    };
+    let done = progress.as_ref().map_or(done, |progress| progress.words(&device.name));
     if hub.json {
         return json_out(
             out,
@@ -697,12 +707,67 @@ async fn run_action<W: Write, E: Write>(
                 "ok": true,
                 "device": { "id": device.id, "name": device.name, "room": device.room },
                 "done": done,
+                "asked": progress.as_ref().map(|progress| progress.asked),
+                "now": progress.as_ref().map(|progress| progress.now.clone()),
                 "approval_id": sent.approval.as_ref().map(|a| a.approval_id),
                 "result": result,
             }),
         );
     }
-    print(out, &format!("{done}\n"))
+    print(out, &format!("{done}\n"))?;
+    // At a terminal a person is waiting to see it get there: wait, for a while, for the device
+    // to say it has; a script is not kept waiting.
+    if let Some(progress) = progress.filter(|progress| !progress.arrived()) {
+        if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            let ended = wait_to_get_there(hub, device, &asked, std::time::Duration::from_secs(wait_secs.min(MAX_WAIT_TO_GET_THERE_SECS))).await;
+            let words = match ended {
+                Some(there) => there.words(&device.name),
+                None => progress.still_words(&device.name),
+            };
+            print(out, &format!("{words}\n"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Longest a command at a terminal waits for a slow device to say it got there.
+const MAX_WAIT_TO_GET_THERE_SECS: u64 = 60;
+
+/// Waits up to `limit` for `device` to report that it got where `asked` sent it, reading its
+/// state again each time it reports anything. `None` when it has not in that time, or the
+/// hub's event feed is not there to say.
+async fn wait_to_get_there(
+    hub: &Hub,
+    device: &Device,
+    asked: &Action,
+    limit: std::time::Duration,
+) -> Option<control::Progress> {
+    let query = EventStreamQuery {
+        path_glob: Some(device.path.as_str().to_owned()),
+        schema: None,
+        delivery: Some("latest".to_owned()),
+        capacity: Some(16),
+        include_retained: Some(false),
+    };
+    let mut stream = hub.client.watch_events(&query).await.ok()?;
+    let watch = async {
+        // It may have got there before the feed opened.
+        loop {
+            let now = hub.devices().await.ok()?.into_iter().find(|d| d.id == device.id)?;
+            let progress = control::progress(&now, asked)?;
+            if progress.arrived() {
+                return Some(progress);
+            }
+            loop {
+                match stream.next_message().await {
+                    Some(Ok(SseMessage::Event(_))) => break,
+                    Some(Ok(SseMessage::Control(_))) => {}
+                    Some(Err(_)) | None => return None,
+                }
+            }
+        }
+    };
+    tokio::time::timeout(limit, watch).await.ok().flatten()
 }
 
 pub async fn control<W: Write, E: Write>(
