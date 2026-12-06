@@ -317,6 +317,15 @@ with `--clear`, by device number or as `settings` lists it:
 totem integrations change frigate --clear devices.1.token
 ```
 
+One device of a list is removed by its name or number, and one is added at the end, without
+typing the rest of the list again. Every `--add` for one list makes one device; its password is
+`devices.new.password`:
+
+```sh
+totem integrations change helpers --remove switches.Kettle
+totem integrations change tplink --add devices.name="Office plug" --add devices.host=192.168.1.30
+```
+
 **Remove one.** `totem` asks first. Without a person at the terminal, add `--yes`:
 
 ```sh
