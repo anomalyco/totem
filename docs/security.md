@@ -165,7 +165,13 @@ person who asked: a family member's waits for your approval in the same way, a g
 assistant's is refused, and yours and an admin's go straight to the device.
 
 Your own actions, and an admin's, go straight to the device. In the app and with `totem`, your
-own actions on locks, garage doors and the alarm ask you to confirm before they are sent.
+own actions on locks, garage doors and the alarm ask you to confirm before they are sent: `totem`
+asks at the terminal, and a script that sends them adds `--yes` (without it, nothing is sent). A
+change that would change nothing, such as locking a door that is already locked, is not sent and
+asks no one.
+
+The home's activity, and `totem watch`, say who asked for each held change, who allowed or denied
+it and when, or that no one answered in time.
 
 ## The vault
 
