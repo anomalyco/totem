@@ -253,9 +253,20 @@ pub struct RunningDaemon {
     _hub_parts_task: AbortOnDrop,
     /// Watches the hub's vault key file, when the vault uses one; ends with the hub.
     _vault_key_task: Option<AbortOnDrop>,
+    /// Whether routines have started: see [`RunningDaemon::routines_started`].
+    routines_started: watch::Receiver<bool>,
+    /// Starts the routines once every integration had its first attempt, for a hub that
+    /// answers at once; ends with the hub.
+    _routines_opener: Option<AbortOnDrop>,
 }
 
 impl RunningDaemon {
+    /// Whether the hub's routines have started: they do once every integration had its first
+    /// attempt, or the wait for them ran out, also when the hub answers at once.
+    pub fn routines_started(&self) -> watch::Receiver<bool> {
+        self.routines_started.clone()
+    }
+
     /// Returns the shared event bus.
     pub fn bus(&self) -> &Arc<EventBus> {
         &self.bus
@@ -1555,6 +1566,7 @@ impl DaemonRuntime {
         // or starting runs (or is recorded as missed), and none asks for a device that is not
         // there yet.
         let (hub_started, routines_wait) = watch::channel(false);
+        let routines_started = routines_wait.clone();
         if config.flows.enabled {
             let timing = RoutineTiming {
                 zone: home_zone,
@@ -1819,14 +1831,36 @@ impl DaemonRuntime {
             enabled_adapters.push("http");
         }
 
-        // The hub has started: routines listen from now on, and one clock tick lets them catch
-        // up on what came due while the hub was down or starting.
-        hub_started.send_replace(true);
-        if let Some(clock) = clock_driver.as_ref() {
-            if let Err(err) = clock.tick_all().await {
-                tracing::warn!(error = %err, "routines catch up on the clock's next tick instead");
+        // The hub has started once every integration had its first attempt, or the wait for
+        // them ran out: routines listen from then on, and one clock tick lets them catch up on
+        // what came due while the hub was down or starting. A hub that answers at once does not
+        // wait for that itself, but its routines still do, so none asks for a device that is
+        // not registered yet.
+        let open_routines = {
+            let mut first_attempts = board_rx.clone();
+            let clock = clock_driver.clone();
+            async move {
+                let _ = tokio::time::timeout(
+                    FIRST_ATTEMPT_WAIT,
+                    first_attempts.wait_for(|board| {
+                        board.values().all(|status| status.state != IntegrationState::Starting)
+                    }),
+                )
+                .await;
+                hub_started.send_replace(true);
+                if let Some(clock) = clock {
+                    if let Err(err) = clock.tick_all().await {
+                        tracing::warn!(error = %err, "routines catch up on the clock's next tick instead");
+                    }
+                }
             }
-        }
+        };
+        let routines_opener = if options.answer_at_once {
+            Some(AbortOnDrop(tokio::spawn(open_routines)))
+        } else {
+            open_routines.await;
+            None
+        };
 
         // Background watcher propagating CLI/DB principal revocations onto the live
         // GrantTable so GrantEpoch bumps immediately terminate active SSE streams (H1).
@@ -1860,6 +1894,8 @@ impl DaemonRuntime {
             revocation_task: Some(revocation_task),
             _hub_parts_task: hub_parts_task,
             _vault_key_task: vault_key_task,
+            routines_started,
+            _routines_opener: routines_opener,
             _hub_lock: hub_lock,
         })
     }
