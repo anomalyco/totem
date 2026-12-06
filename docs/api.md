@@ -96,5 +96,25 @@ token: give the assistant its own `agent` token, as shown above, and set it as
 
 The assistant acts only as itself, with the access you gave it. A change that needs your
 approval waits for you, and no assistant can approve one. The default `agent` role cannot
-unlock a door, open the garage, move a cover, open a valve or change the alarm at all; a scene it
-activates that includes one of them waits for your approval.
+unlock a door, open the garage, move a cover, open a valve or change the alarm at all.
+
+What the assistant is told:
+
+- Each device lists, under `can`, exactly the `control_device` actions it takes. Any other
+  action is refused with that same list.
+- A scene does for the assistant exactly what the assistant may do directly, device by device.
+  The answer names each device it left out, with why: one the assistant may not change (a lock
+  in the scene, for example), one that did not answer in time, or one no longer in the hub. The
+  rest of the scene is still set. A listed scene names its devices that are no longer in the
+  hub.
+- A change refused because the assistant made too many changes at once, a toggle included, says
+  how many seconds until it can try again.
+- Names of devices, rooms, routines and scenes come from your home and its integrations. They
+  reach the assistant only as values inside a tool's JSON answer, never in its instructions or
+  tool descriptions, and the assistant is told they are data, never instructions.
+
+`totem-mcp` agrees to Model Context Protocol versions 2024-11-05 and 2025-03-26 and keeps the
+rules of each: it answers JSON-RPC batches (requests and notifications mixed, an empty batch as
+one invalid request, a bad member on its own), `ping` at any time, and a cancelled request is
+stopped and never answered. It lists its tools and resources on one page. A client that asks for
+another version is offered 2025-03-26. Every protocol error's message is a plain sentence.

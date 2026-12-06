@@ -114,8 +114,12 @@ toggle, a scene and a routine run by hand are changed by the hub for the person 
 that person's access: whoever may turn a device on and off may toggle it, a guest's toggle of a
 valve is refused as their "on" would be, an assistant's toggle counts and is marked as the
 assistant's own change, and a family member's toggle of a valve waits for your approval. A
-routine that runs on its own trigger acts for the hub, so its changes to the devices above wait
-for a person.
+scene does for each device exactly what its activator may do directly: an assistant's scene sets
+the numbers, choices and counters in it and leaves out a lock, a family member's scene waits for
+your approval for the lock, and the answer names what was left out and why. A guest sees no
+scenes and activates none. A scene is saved from the devices in the hub at that moment, and one
+that sets a device removed since says so and sets the rest. A routine that runs on its own
+trigger acts for the hub, so its changes to the devices above wait for a person.
 
 ## Assistants and what they read
 
