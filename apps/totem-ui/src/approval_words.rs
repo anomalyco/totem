@@ -84,12 +84,41 @@ fn arm_words(word: &str) -> String {
     }
 }
 
-fn capitalised(text: &str) -> String {
+pub(crate) fn capitalised(text: &str) -> String {
     let mut chars = text.chars();
     chars
         .next()
         .map(|c| c.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
+}
+
+/// "expires in 5 min", "expires in 45 s": how long an approval still waits from `now_ms`, in the
+/// words `totem approvals` uses. Read from the hub's own expiry, never from a time of day.
+pub fn expires_in(expires_ms: u64, now_ms: u64) -> String {
+    let left_ms = expires_ms.saturating_sub(now_ms);
+    if left_ms == 0 {
+        return "expires now".to_owned();
+    }
+    let secs = left_ms.div_ceil(1_000);
+    if secs >= 60 {
+        format!("expires in {} min", secs.div_ceil(60))
+    } else {
+        format!("expires in {secs} s")
+    }
+}
+
+/// Unix milliseconds of an RFC 3339 timestamp such as `2026-12-06T02:24:10.697706Z`.
+pub fn timestamp_ms(ts: &str) -> Option<u64> {
+    let minutes = crate::activity::utc_minutes(ts)?;
+    let secs: u64 = ts.get(17..19)?.parse().ok()?;
+    let millis = match ts.get(19..20) {
+        Some(".") => {
+            let digits: String = ts[20..].chars().take_while(char::is_ascii_digit).take(3).collect();
+            format!("{digits:0<3}").parse::<u64>().ok()?
+        }
+        _ => 0,
+    };
+    u64::try_from(minutes).ok().map(|m| m * 60_000 + secs * 1_000 + millis)
 }
 
 #[cfg(test)]

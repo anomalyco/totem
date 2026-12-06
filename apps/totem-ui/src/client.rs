@@ -103,6 +103,8 @@ pub fn run_effects(
             } => {
                 schedule_reconnect(handle.clone(), delay_ms, generation);
             }
+            Effect::LoadApprovals => spawn_load_approvals(handle.clone(), config.clone()),
+            Effect::ScheduleClock { delay_ms } => schedule_clock(handle.clone(), delay_ms),
             Effect::SaveConnection(saved) => {
                 // A failed save only means the next launch asks again; nothing to show now.
                 let _ = crate::store::save(&saved);
@@ -438,6 +440,25 @@ mod native {
             // One malformed frame is skipped; the stream itself is still healthy.
             Err(_) => {}
         }
+    }
+
+    /// Reads the hub's list of waiting approvals once.
+    pub fn spawn_load_approvals(handle: AppHandle<State>, config: ConnectionConfig) {
+        let _ = rune::task::spawn("totem-approvals", move || {
+            let http = agent(Duration::from_secs(10));
+            let base = config.base_url.trim_end_matches('/');
+            if let Ok(body) = get_json::<Value>(&http, &format!("{base}/v1/approvals"), config.token.as_deref()) {
+                deliver_extras(&handle, None, None, Some(body));
+            }
+        });
+    }
+
+    /// Tells the app the time once `delay_ms` has passed.
+    pub fn schedule_clock(handle: AppHandle<State>, delay_ms: u64) {
+        let _ = rune::task::spawn("totem-clock", move || {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            deliver_msg(&handle, Msg::ClockTick(crate::store::now_ms()), false);
+        });
     }
 
     pub fn schedule_reconnect(handle: AppHandle<State>, delay_ms: u64, generation: u64) {
@@ -830,6 +851,27 @@ mod web {
         }
     }
 
+    /// Reads the hub's list of waiting approvals once.
+    pub fn spawn_load_approvals(handle: AppHandle<State>, config: ConnectionConfig) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let base = config.base_url.trim_end_matches('/').to_owned();
+            if let Ok(body) = fetch_json::<Value>("GET", &format!("{base}/v1/approvals"), config.token.as_deref(), None).await {
+                deliver_extras(&handle, None, None, Some(body));
+            }
+        });
+    }
+
+    /// Tells the app the time once `delay_ms` has passed.
+    pub fn schedule_clock(handle: AppHandle<State>, delay_ms: u64) {
+        let Some(window) = web_sys::window() else { return };
+        let fire = Closure::once_into_js(move || {
+            deliver_msg(&handle, Msg::ClockTick(crate::store::now_ms()), false);
+        });
+        let delay = i32::try_from(delay_ms).unwrap_or(i32::MAX);
+        let _ = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(fire.unchecked_ref(), delay);
+    }
+
     pub fn schedule_reconnect(handle: AppHandle<State>, delay_ms: u64, generation: u64) {
         let Some(window) = web_sys::window() else { return };
         let fire = Closure::once_into_js(move || {
@@ -955,13 +997,13 @@ mod web {
 
 #[cfg(not(target_arch = "wasm32"))]
 use native::{
-    schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap, spawn_management_request,
-    spawn_request, spawn_sse,
+    schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
+    spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
 };
 #[cfg(target_arch = "wasm32")]
 use web::{
-    schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap, spawn_management_request,
-    spawn_request, spawn_sse,
+    schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
+    spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
 };
 
 #[cfg(test)]

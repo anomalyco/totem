@@ -308,9 +308,19 @@ pub struct PendingApproval {
     pub change: Option<String>,
     pub headline: String,
     pub submitting: bool,
+    /// When it stops waiting, in Unix milliseconds, when the hub said.
+    pub expires_ms: Option<u64>,
+    /// Asked for by this app's own token: it waits for someone else to answer.
+    pub asked_by_me: bool,
 }
 
 impl PendingApproval {
+    /// Why it asks, in the hub's words; nothing from the hub's insides.
+    pub fn reason_line(&self) -> &str {
+        let reason = self.ask.reason.trim();
+        if crate::hub_error::plain_server_message(reason).is_some() { reason } else { "" }
+    }
+
     /// What Allow would change, in words, when the headline doesn't already say it
     /// ("wants to unlock Front Lock" needs no "Unlock" under it; "wants to update Lamp" does).
     pub fn change_line(&self) -> Option<&str> {
@@ -829,6 +839,13 @@ pub enum Effect {
         delay_ms: u64,
         generation: u64,
     },
+    /// Reads `GET /v1/approvals`: who asked for each waiting change, and what it changes, in
+    /// the hub's words. Delivers [`Msg::ApprovalsLoaded`].
+    LoadApprovals,
+    /// Delivers [`Msg::ClockTick`] with the time then, after `delay_ms`.
+    ScheduleClock {
+        delay_ms: u64,
+    },
     /// Keeps the working connection for the next launch.
     SaveConnection(SavedConnection),
     /// Removes the saved connection (sign out).
@@ -1011,6 +1028,9 @@ pub enum Msg {
     SignOut,
     /// A scheduled reconnect attempt is due.
     ReconnectDue(u64),
+    /// The time now, in Unix milliseconds, from a scheduled [`Effect::ScheduleClock`]: approvals
+    /// count down to it and leave once they have expired.
+    ClockTick(u64),
     /// `GET /v1/hub` answered.
     HubInfoLoaded(HubInfo),
     /// `GET /v1/integrations` answered with `integration.status@1` payloads.
@@ -1117,6 +1137,11 @@ pub struct State {
     pub events: VecDeque<Event>,
     pub approvals: Vec<PendingApproval>,
     pub resolved_approvals: Vec<ResolvedApproval>,
+    /// The time the app was last told ([`Msg::ClockTick`]), in Unix milliseconds: what "expires
+    /// in" counts from. `None` until the first tick.
+    pub clock_ms: Option<u64>,
+    /// A [`Msg::ClockTick`] is on its way.
+    pub clock_scheduled: bool,
     pub grants: Vec<Grant>,
     pub flows: Vec<FlowSummary>,
     pub adapters: Vec<AdapterSummary>,
@@ -1272,6 +1297,10 @@ impl State {
             events: bundle.events.into_iter().collect(),
             approvals: bundle.approvals,
             resolved_approvals: Vec::new(),
+            // The demo home's own moment, so its approvals count down from the same time
+            // every run; a hub's ticks replace it.
+            clock_ms: crate::approval_words::timestamp_ms(crate::fixtures::DEMO_NOW),
+            clock_scheduled: false,
             grants: bundle.grants,
             flows: bundle.flows,
             adapters: bundle.adapters,
@@ -3338,7 +3367,16 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         }
         Msg::ApprovalsLoaded(list) => {
             apply_hub_approvals(state, list);
-            Vec::new()
+            keep_clock(state)
+        }
+        Msg::ClockTick(now_ms) => {
+            state.clock_scheduled = false;
+            state.clock_ms = Some(now_ms);
+            // An approval no one answered in time never happens: it leaves the list.
+            state
+                .approvals
+                .retain(|a| a.expires_ms.is_none_or(|expires| expires > now_ms));
+            keep_clock(state)
         }
         Msg::HubInfoLoaded(info) => {
             state.hub_info = Some(info);
@@ -3471,6 +3509,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .map(|s| (s.name.clone(), s))
                 .collect();
             state.grants = snap.grants.grants;
+            state.clock_ms = None;
             state.values.clear();
             state.events.clear();
             state.approvals.clear();
@@ -3803,13 +3842,17 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
             let req_payload = state
                 .find_event(&ask.request_event_id)
                 .map(|e| e.payload.clone());
-            let headline = describe_approval_headline(
-                &ask.principal,
-                &ask.path,
-                &ask.schema,
-                req_payload.as_ref(),
-            )
-            .replace(&human_thing_name(&ask.path), &state.device_name(&ask.path));
+            let asked_by_me = state.my_principal() == Some(ask.principal.as_str());
+            let headline = if asked_by_me {
+                own_headline(&state.device_name(&ask.path))
+            } else {
+                describe_approval_headline(&ask.principal, &ask.path, &ask.schema, req_payload.as_ref())
+                    .replace(&human_thing_name(&ask.path), &state.device_name(&ask.path))
+            };
+            // This app's own change is held: its row says so until someone answers.
+            if asked_by_me && let Some(pending) = state.devices.pending.get_mut(&ask.path) {
+                pending.awaiting_approval = true;
+            }
             if !state
                 .approvals
                 .iter()
@@ -3818,15 +3861,24 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                 let change = req_payload
                     .as_ref()
                     .map(|p| crate::approval_words::change_words(&ask.schema, p));
+                let expires_ms = crate::approval_words::timestamp_ms(&ask.expires_at);
                 state.approvals.push(PendingApproval {
                     provenance: event.provenance,
                     payload: req_payload,
                     change,
                     headline,
                     submitting: false,
+                    expires_ms,
+                    asked_by_me,
                     ask,
                 });
             }
+            // Who asked (a routine or a scene by its name), and what would change, in the hub's
+            // words.
+            if state.connection.is_connected() {
+                effects.push(Effect::LoadApprovals);
+            }
+            effects.extend(keep_clock(state));
         } else if (event.schema == "grant.approved@1" || event.schema == "grant.denied@1")
             && let Ok(decision) =
                 serde_json::from_value::<GrantApprovalPayload>(event.payload.clone())
@@ -3846,6 +3898,10 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                     decided_at: crate::protocol::human_time_12h(&event.timestamp),
                 },
             );
+            // The hub's list, so anything else answered meanwhile leaves too.
+            if state.connection.is_connected() {
+                effects.push(Effect::LoadApprovals);
+            }
         }
     }
 
@@ -3878,13 +3934,67 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
     effects
 }
 
+/// How long a protected change from a token that cannot answer approvals waits for someone to
+/// allow it: as long as the hub lets a request wait, the same as a routine's.
+pub const APPROVAL_WAIT_MS: u64 = 300_000;
+
+/// Schedules the next [`Msg::ClockTick`] while an approval is counting down: every second in
+/// its last minute and a half, else at most every 15 seconds.
+fn keep_clock(state: &mut State) -> Vec<Effect> {
+    if state.clock_scheduled {
+        return Vec::new();
+    }
+    let Some(next) = state.approvals.iter().filter_map(|a| a.expires_ms).min() else {
+        return Vec::new();
+    };
+    let delay_ms = match state.clock_ms {
+        Some(now) => {
+            let left = next.saturating_sub(now);
+            if left <= 90_000 { left.clamp(1, 1_000) } else { (left - 90_000).clamp(1_000, 15_000) }
+        }
+        None => 1_000,
+    };
+    state.clock_scheduled = true;
+    vec![Effect::ScheduleClock { delay_ms }]
+}
+
+impl State {
+    /// `false` for a token the hub never lets answer an approval (family, guest, assistant):
+    /// it is shown what waits, never Allow or Deny.
+    pub fn may_answer_approvals(&self) -> bool {
+        !self.grants.iter().any(|g| g.action == "approve" && g.effect == crate::protocol::GrantEffect::Deny)
+    }
+
+    /// The principal this app is signed in as, when connected.
+    pub fn my_principal(&self) -> Option<&str> {
+        match &self.connection {
+            ConnectionStatus::Connected { principal, .. } => Some(principal.as_str()),
+            _ => None,
+        }
+    }
+
+    /// How long a request to `path` may wait: a protected change from a token that cannot
+    /// answer approvals waits as long as an approval lasts; any other `base`.
+    pub fn request_deadline(&self, protected: bool, base: u64) -> u64 {
+        if protected && !self.may_answer_approvals() { APPROVAL_WAIT_MS.max(base) } else { base }
+    }
+}
+
+/// "Your change to Panel is waiting for approval": what a token that asked sees.
+fn own_headline(device: &str) -> String {
+    format!("Your change to {device} is waiting for approval")
+}
+
 /// Replaces the pending approvals with the hub's list, which survives reconnects.
 ///
 /// An approval this app already saw live keeps what it learned then (the exact change, so it
 /// can be allowed); one only known from the list can still be denied.
 fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubApproval>) {
     let mut next = Vec::with_capacity(list.len());
+    let me = state.my_principal().map(str::to_owned);
     for item in list {
+        let asked_by_me = me.as_deref() == Some(item.principal.as_str());
+        let expires_ms = item.expires_ms.and_then(|ms| u64::try_from(ms).ok());
         if let Some(known) = state.approvals.iter().find(|a| a.ask.approval_id == item.id) {
             let mut known = known.clone();
             // The hub kept the exact request: an approval this app only half saw can now be
@@ -3895,6 +4005,24 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
             if let Some(change) = item.change.clone().filter(|c| !c.trim().is_empty()) {
                 known.change = Some(change);
             }
+            // Who asked and why, as the hub says it: a routine by its name, a person by theirs.
+            let name = if item.device_name.trim().is_empty() {
+                state.device_name(&item.device_path)
+            } else {
+                item.device_name.clone()
+            };
+            if asked_by_me {
+                known.headline = own_headline(&name);
+            } else if !item.requested_by.trim().is_empty() {
+                known.headline = describe_approval_headline(&item.principal, &item.device_path, &item.schema, known.payload.as_ref())
+                    .replacen(&human_actor_name(&item.principal), &item.requested_by, 1)
+                    .replace(&human_thing_name(&item.device_path), &name);
+            }
+            if !item.reason.trim().is_empty() {
+                known.ask.reason = item.reason.clone();
+            }
+            known.expires_ms = expires_ms.or(known.expires_ms);
+            known.asked_by_me = asked_by_me;
             next.push(known);
             continue;
         }
@@ -3925,9 +4053,13 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
             .clone()
             .filter(|c| !c.trim().is_empty())
             .or_else(|| payload.as_ref().map(|p| crate::approval_words::change_words(&item.schema, p)));
-        let headline = describe_approval_headline(&item.principal, &item.device_path, &item.schema, payload.as_ref())
-            .replacen(&human_actor_name(&item.principal), &actor, 1)
-            .replace(&human_thing_name(&item.device_path), &name);
+        let headline = if asked_by_me {
+            own_headline(&name)
+        } else {
+            describe_approval_headline(&item.principal, &item.device_path, &item.schema, payload.as_ref())
+                .replacen(&human_actor_name(&item.principal), &actor, 1)
+                .replace(&human_thing_name(&item.device_path), &name)
+        };
         next.push(PendingApproval {
             ask: GrantAskPayload {
                 approval_id: item.id,
@@ -3946,6 +4078,8 @@ fn apply_hub_approvals(state: &mut State, list: Vec<crate::integrations::HubAppr
             change,
             headline,
             submitting: false,
+            expires_ms,
+            asked_by_me,
         });
     }
     state.approvals = next;
@@ -4265,7 +4399,7 @@ fn send_lock_request(state: &mut State, path: String, locked: bool) -> Vec<Effec
                 path,
                 schema: "lock@1".to_owned(),
                 payload,
-                deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+                deadline_ms: state.request_deadline(true, DEFAULT_REQUEST_DEADLINE_MS),
                 caused_by: None,
             },
             rollback: Some(rollback),
@@ -5730,7 +5864,7 @@ fn send_cover_request(state: &mut State, path: String, position: f32) -> Vec<Eff
             path,
             schema: target_schema.to_owned(),
             payload: req_payload,
-            deadline_ms: COVER_REQUEST_DEADLINE_MS,
+            deadline_ms: state.request_deadline(true, COVER_REQUEST_DEADLINE_MS),
             caused_by: None,
         },
         rollback: Some(rollback),
@@ -5872,6 +6006,8 @@ pub fn human_actor_name(principal: &str) -> String {
         "/principals/root" => "You".to_owned(),
         "/principals/home-agent" => "Assistant".to_owned(),
         "/adapters/flow-engine" => "Routine".to_owned(),
+        // The hub's routines and scenes: the hub's list names which one.
+        "/adapters/flow" => "A routine".to_owned(),
         "/adapters/http-webhook" => "Outside message".to_owned(),
         "/adapters/homekit-controller" => "HomeKit".to_owned(),
         "/adapters/presence" => "Presence sensor".to_owned(),

@@ -33,6 +33,8 @@ pub const PENDING_TICKS: u32 = 600;
 pub struct PendingCommand {
     pub action: DeviceAction,
     pub ticks_left: u32,
+    /// The hub holds it until someone allows it: it waits as long as the approval does.
+    pub awaiting_approval: bool,
 }
 
 /// The armed second step of a critical action.
@@ -88,7 +90,9 @@ pub struct DeviceUi {
 
 impl DeviceUi {
     pub fn pending_label(&self, path: &str) -> Option<String> {
-        self.pending.get(path).map(|p| p.action.pending_label())
+        self.pending.get(path).map(|p| {
+            if p.awaiting_approval { "Waiting for approval".to_owned() } else { p.action.pending_label() }
+        })
     }
 
     pub fn valve_minutes(&self, path: &str) -> u32 {
@@ -106,6 +110,7 @@ impl DeviceUi {
             PendingCommand {
                 action,
                 ticks_left: PENDING_TICKS,
+                awaiting_approval: false,
             },
         );
     }
@@ -327,6 +332,7 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
         return Vec::new();
     };
     let expected: Vec<(String, Value)> = expected_facts(&target, &action);
+    let protected = action.needs_approval_for_family();
     state.devices.failures.remove(path);
 
     if !state.connection.is_connected() {
@@ -393,7 +399,7 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
             path: path.to_owned(),
             schema: request.schema,
             payload: request.payload,
-            deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+            deadline_ms: state.request_deadline(protected, DEFAULT_REQUEST_DEADLINE_MS),
             caused_by: None,
         },
         rollback: Some(rollback),
@@ -486,6 +492,10 @@ pub fn observe_refusal(state: &mut State, path: &str, message: &str) -> bool {
 /// Ages in-flight markers and the confirm strip by one state update.
 pub fn tick(state: &mut State) {
     state.devices.pending.retain(|_, p| {
+        // One held for approval waits for the hub's answer, however long the approval lasts.
+        if p.awaiting_approval {
+            return true;
+        }
         p.ticks_left = p.ticks_left.saturating_sub(1);
         p.ticks_left > 0
     });

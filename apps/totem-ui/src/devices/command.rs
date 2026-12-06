@@ -120,6 +120,22 @@ impl DeviceAction {
         matches!(self, Self::AlarmDisarm | Self::PrinterCancel)
     }
 
+    /// A change the hub holds for approval when a family member asks for it: a lock, a door or
+    /// cover, a valve, the alarm.
+    pub fn needs_approval_for_family(&self) -> bool {
+        matches!(
+            self,
+            Self::AlarmArm(_)
+                | Self::AlarmDisarm
+                | Self::Lock
+                | Self::Unlock
+                | Self::MoveCover(_)
+                | Self::ValveRun { .. }
+                | Self::ValveStop
+                | Self::IrrigationStopAll
+        )
+    }
+
     /// Actions an alarm panel may ask a code for.
     pub fn is_alarm(&self) -> bool {
         matches!(self, Self::AlarmArm(_) | Self::AlarmDisarm)
