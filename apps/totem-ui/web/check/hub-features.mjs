@@ -389,10 +389,9 @@ try {
   await agent.click('Away', { role: 'button' });
   await agent.waitText('Your access does not allow that change', 20000);
   await agent.settle();
-  {
-    const said = (await agent.text()).split('\n').filter((l) => l.startsWith('Your access does not allow that change'));
-    expect(said.length === 1, `the refusal is said ${said.length} times: ${JSON.stringify(said)}`);
-  }
+  // Said on the alarm's row (the row's own Dismiss message), not again in the page's banner.
+  expect(!(await agent.mirror()).some((i) => i.role === 'button' && i.name === 'Dismiss'), 'the refusal is said in the banner too');
+  await agent.find('Dismiss message', { role: 'button' });
   expect((await device('Panel')).state.state === 'disarmed', 'an assistant armed the alarm');
   await snap(agent, 'assistant-refused');
   await agent.click('Routines', { role: 'tab' });
