@@ -13,6 +13,7 @@ pub mod devices;
 pub mod first_frame;
 pub mod fixtures;
 pub mod hub_error;
+pub mod hub_snaps;
 pub mod integrations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local_hub;
@@ -490,6 +491,11 @@ pub fn snapshot_plan() -> Vec<Snapshot> {
                 .iter()
                 .map(|(name, dark, size, _)| (*name, *dark, *size)),
         )
+        .chain(
+            hub_snaps::SCENES
+                .iter()
+                .map(|(name, dark, size, _)| (*name, *dark, *size)),
+        )
         .collect()
 }
 
@@ -518,6 +524,11 @@ pub fn all_scenes() -> &'static [SceneEntry] {
             )
             .chain(
                 rooms::scenes::SCENES
+                    .iter()
+                    .map(|(name, _, _, setup)| (*name, *setup)),
+            )
+            .chain(
+                hub_snaps::SCENES
                     .iter()
                     .map(|(name, _, _, setup)| (*name, *setup)),
             )

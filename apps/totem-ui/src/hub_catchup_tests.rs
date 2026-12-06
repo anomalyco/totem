@@ -158,8 +158,7 @@ fn activity_says_a_number_choice_counter_timer_or_group_the_way_home_does() {
 
 #[test]
 fn a_screen_reader_hears_a_routines_last_run_with_what_it_does() {
-    let mut s = State::default();
-    s.section = Section::Routines;
+    let mut s = State { section: Section::Routines, ..State::default() };
     let id = s.flows[0].id.clone();
     let name = s.flows[0].name.clone();
     s.flows[0].last_run = Some("Didn't finish: no one allowed the change to Front Lock in time.".to_owned());
