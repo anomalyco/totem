@@ -2,8 +2,8 @@
 //!
 //! The bodies follow the vendor's documented partner shape and the mobile gateway shape this
 //! crate assumes, with the extra fields a real device list carries. None was recorded from a
-//! live account yet (see `tests/fixtures/genie/README.md`). Nothing here opens a socket,
-//! reads a clock or touches a credential: bytes in, deltas out.
+//! live account yet (see `crates/totem-adapter-aladdin/tests/fixtures/genie/README.md`).
+//! Nothing here opens a socket, reads a clock or touches a credential: bytes in, deltas out.
 //!
 //! What it pins:
 //!
