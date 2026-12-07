@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::accept_async;
@@ -247,14 +247,20 @@ impl MockZwaveServer {
         self.state.read().controller_commands.clone()
     }
 
-    /// Pushes a controller event (`source: "controller"`) with raw `args`.
-    pub fn push_controller_event(&self, event: &str, args: Value) {
+    /// Pushes a controller event (`source: "controller"`) the way a real server sends it:
+    /// the keys of `fields` (an object) sit at the event's top level, not inside `args`.
+    pub fn push_controller_event(&self, event: &str, fields: Value) {
+        let fields = match fields {
+            Value::Object(fields) => fields,
+            _ => Map::new(),
+        };
         let frame = ServerMessage::Event(EventMessage {
             event: ZwaveEvent {
                 source: Some("controller".to_string()),
                 event: event.to_string(),
                 node_id: None,
-                args: Some(args),
+                args: None,
+                fields,
             },
         });
         self.broadcast(frame);
@@ -280,7 +286,8 @@ impl MockZwaveServer {
                 source: Some("node".to_string()),
                 event: "ready".to_string(),
                 node_id: Some(node_id),
-                args: Some(json!({ "nodeState": raw })),
+                args: None,
+                fields: Map::from_iter([("nodeState".to_string(), raw)]),
             },
         });
         self.broadcast(frame);
@@ -352,6 +359,7 @@ impl MockZwaveServer {
                 source: Some("node".to_string()),
                 event: "value updated".to_string(),
                 node_id: Some(node_id),
+                fields: Map::new(),
                 args: Some(json!({
                     "commandClass": value_id.command_class,
                     "endpoint": value_id.endpoint,
@@ -375,6 +383,7 @@ impl MockZwaveServer {
                 source: Some("controller".to_string()),
                 event: "node removed".to_string(),
                 node_id: None,
+                fields: Map::new(),
                 args: Some(json!({ "nodeId": node_id, "reason": 1 })),
             },
         });
@@ -395,6 +404,7 @@ impl MockZwaveServer {
                 source: Some("node".to_string()),
                 event: "notification".to_string(),
                 node_id: Some(node_id),
+                fields: Map::new(),
                 args: Some(json!({
                     "commandClass": 113,
                     "endpoint": 0,
@@ -503,6 +513,7 @@ async fn handle_connection(
                                         source: Some("node".to_string()),
                                         event: "value updated".to_string(),
                                         node_id: Some(*node_id),
+                                        fields: Map::new(),
                                         args: Some(json!({
                                             "commandClass": value_id.command_class,
                                             "endpoint": value_id.endpoint,

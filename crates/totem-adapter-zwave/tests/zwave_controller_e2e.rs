@@ -7,7 +7,8 @@
 //!    refused without a frame), then `node added` mounts a lock that is `lock@1` only.
 //! 2. A device added before its interview mounts when its `ready` event arrives.
 //! 3. Exclusion: `node removed` retires the Thing's identity.
-//! 4. Cancelling an inclusion; illegal and weak requests never reach the server.
+//! 4. Cancelling an inclusion (at a prompt this cancels the S2 bootstrap); illegal and weak
+//!    requests never reach the server.
 //! 5. Route rebuild progress and completion, on current and older servers.
 //! 6. Malformed controller events and refused commands leave the session usable.
 
@@ -218,11 +219,6 @@ fn commands(mock: &MockZwaveServer) -> Vec<RecordedControllerCommand> {
 
 fn command_names(mock: &MockZwaveServer) -> Vec<String> {
     commands(mock).into_iter().map(|c| c.command).collect()
-}
-
-/// Yields so a pushed event reaches the adapter before the next request.
-async fn settle() {
-    tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -462,7 +458,6 @@ async fn exclusion_retires_the_removed_node() {
     assert!(mock.recorded_set_values().is_empty());
 
     // Stopping an exclusion that already ended is refused without a frame.
-    settle().await;
     let refused = ask_refused(&harness, json!({ "action": "stop_exclusion" })).await;
     assert_eq!(refused["code"], json!("illegal_transition"));
     assert_eq!(command_names(&mock), ["controller.begin_exclusion"]);
@@ -516,25 +511,51 @@ async fn cancelled_inclusion_returns_to_idle_and_refuses_late_steps() {
     )
     .await;
 
+    // At a prompt the controller has already left inclusion mode: cancelling means
+    // cancelling the S2 bootstrap (KEXFailType BootstrappingCanceled).
     let body = ask_ok(&harness, json!({ "action": "stop_inclusion" })).await;
     assert_eq!(
         body,
         json!({ "phase": "idle", "last": { "kind": "inclusion_stopped" } })
     );
-    assert_eq!(
-        command_names(&mock),
-        ["controller.begin_inclusion", "controller.stop_inclusion"]
-    );
+    let cancel = commands(&mock).pop().expect("the cancel was sent");
+    assert_eq!(cancel.command, "controller.cancel_secure_bootstrap_s2");
+    assert_eq!(cancel.frame["reason"], json!(6));
 
-    // A late PIN prompt after the cancel is not followed, and a late PIN is refused.
+    // A late PIN prompt after the cancel is not followed. The exclusion events after it are
+    // a marker: once their status arrives, the prompt before them was handled.
     mock.push_controller_event("validate dsk and enter pin", json!({ "dsk": PARTIAL_DSK }));
-    settle().await;
+    mock.push_controller_event("exclusion started", json!({}));
+    wait_for_status(
+        &harness,
+        json!({ "phase": "excluding", "last": { "kind": "inclusion_stopped" } }),
+    )
+    .await;
+    mock.push_controller_event("exclusion stopped", json!({}));
+    wait_for_status(
+        &harness,
+        json!({ "phase": "idle", "last": { "kind": "exclusion_stopped" } }),
+    )
+    .await;
     let refused = ask_refused(
         &harness,
         json!({ "action": "enter_dsk_pin", "pin": "11111" }),
     )
     .await;
     assert_eq!(refused["code"], json!("illegal_transition"));
+
+    // Before any device answers, stopping inclusion mode is the cancel.
+    ask_ok(&harness, json!({ "action": "begin_inclusion" })).await;
+    ask_ok(&harness, json!({ "action": "stop_inclusion" })).await;
+    assert_eq!(
+        command_names(&mock),
+        [
+            "controller.begin_inclusion",
+            "controller.cancel_secure_bootstrap_s2",
+            "controller.begin_inclusion",
+            "controller.stop_inclusion"
+        ]
+    );
 
     // An approved insecure inclusion is sent with its strategy code.
     ask_ok(
@@ -635,11 +656,31 @@ async fn older_servers_heal_the_network_instead() {
     )
     .await;
     ask_ok(&harness, json!({ "action": "stop_rebuilding_routes" })).await;
+    // Before schema 40 there is no bootstrap cancel; stopping inclusion is the best there is.
+    ask_ok(&harness, json!({ "action": "begin_inclusion" })).await;
+    old.push_controller_event(
+        "grant security classes",
+        json!({ "requested": { "securityClasses": [0], "clientSideAuth": false } }),
+    );
+    wait_for_status(
+        &harness,
+        json!({
+            "phase": "awaiting_grant",
+            "strategy": "default",
+            "requested_classes": ["s2_unauthenticated"],
+            "client_side_auth": false,
+            "last": { "kind": "route_rebuild_stopped" }
+        }),
+    )
+    .await;
+    ask_ok(&harness, json!({ "action": "stop_inclusion" })).await;
     assert_eq!(
         command_names(&old),
         [
             "controller.begin_healing_network",
-            "controller.stop_healing_network"
+            "controller.stop_healing_network",
+            "controller.begin_inclusion",
+            "controller.stop_inclusion"
         ]
     );
     old.shutdown();
@@ -699,8 +740,14 @@ async fn malformed_controller_events_and_refusals_leave_the_session_usable() {
     ] {
         mock.push_controller_event(name, args);
     }
-    // A malformed prompt is not followed: the PIN is still refused, the session still stops.
-    settle().await;
+    // A well-formed event after them is a marker: once its status arrives, every malformed
+    // event before it was handled, and none of them moved the session.
+    mock.push_controller_event("node found", json!({ "node": { "id": 9 } }));
+    wait_for_status(
+        &harness,
+        json!({ "phase": "bootstrapping", "strategy": "security_s2" }),
+    )
+    .await;
     let refused = ask_refused(
         &harness,
         json!({ "action": "enter_dsk_pin", "pin": "11111" }),
@@ -709,6 +756,10 @@ async fn malformed_controller_events_and_refusals_leave_the_session_usable() {
     assert_eq!(refused["code"], json!("illegal_transition"));
     let body = ask_ok(&harness, json!({ "action": "stop_inclusion" })).await;
     assert_eq!(body["phase"], json!("idle"));
+    assert_eq!(
+        command_names(&mock),
+        ["controller.begin_inclusion", "controller.stop_inclusion"]
+    );
 
     // A server that refuses a command leaves the session where it was.
     mock.set_controller_result(Some(json!({ "success": false })));

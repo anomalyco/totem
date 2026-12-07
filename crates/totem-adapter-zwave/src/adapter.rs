@@ -84,8 +84,7 @@ use totem_adapter_sdk::{
 
 use crate::controller::{
     controller_result_refused, ControllerAction, ControllerCommand, ControllerEvent,
-    InclusionSession, InclusionSessionState, REBUILD_ROUTES_MIN_SCHEMA_VERSION,
-    UNKNOWN_COMMAND_ERROR_CODE,
+    InclusionSession, InclusionSessionState, UNKNOWN_COMMAND_ERROR_CODE,
 };
 use crate::protocol::{
     negotiate_schema_version, parse_server_message, sanitize_path_segment, ClientCommand,
@@ -1259,10 +1258,11 @@ async fn run_session(
         };
 
     // A new connection starts with nothing in progress on this client's side.
+    let session = InclusionSession::for_schema_version(schema_version);
     let mut live = Live {
-        session: InclusionSession::new(),
+        legacy_routes: session.uses_legacy_route_names(),
+        session,
         pending: HashMap::new(),
-        legacy_routes: schema_version < REBUILD_ROUTES_MIN_SCHEMA_VERSION,
     };
     publish_status(deps.controller, &live.session);
 

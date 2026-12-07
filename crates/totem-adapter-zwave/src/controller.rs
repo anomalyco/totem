@@ -42,7 +42,7 @@ use thiserror::Error;
 
 use crate::protocol::{
     ClientCommand, InclusionGrantWire, InclusionOptionsWire, ProtocolError,
-    RebuildRoutesOptionsWire, ZwaveEvent, ZwaveNode,
+    RebuildRoutesOptionsWire, ZwaveEvent, ZwaveNode, MAX_SUPPORTED_SCHEMA_VERSION,
 };
 
 /// Number of digits in a DSK PIN.
@@ -52,6 +52,13 @@ pub const DSK_PIN_LEN: usize = 5;
 /// `controller.begin_rebuilding_routes`; older servers only know
 /// `controller.begin_healing_network`.
 pub const REBUILD_ROUTES_MIN_SCHEMA_VERSION: u32 = 32;
+
+/// First Z-Wave JS Server schema version with `controller.cancel_secure_bootstrap_s2`.
+pub const CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION: u32 = 40;
+
+/// Z-Wave `KEXFailType.BootstrappingCanceled`: the reason sent when a person cancels S2
+/// bootstrapping.
+pub const KEX_FAIL_BOOTSTRAPPING_CANCELED: u8 = 0x06;
 
 /// Error code a Z-Wave JS Server returns for a command it does not know.
 pub const UNKNOWN_COMMAND_ERROR_CODE: &str = "unknown_command";
@@ -573,6 +580,10 @@ pub enum ControllerCommand {
     GrantSecurityClasses(SecurityGrant),
     /// `controller.validate_dsk_and_enter_pin`.
     ValidateDskAndEnterPin(DskPin),
+    /// `controller.cancel_secure_bootstrap_s2`: abandons S2 bootstrapping while the server
+    /// waits for a grant or a PIN. `controller.stop_inclusion` only leaves inclusion mode,
+    /// which the controller has already left once a device is found.
+    CancelSecureBootstrap,
     /// `controller.begin_exclusion`.
     BeginExclusion,
     /// `controller.stop_exclusion`.
@@ -604,6 +615,10 @@ impl ControllerCommand {
             Self::ValidateDskAndEnterPin(pin) => ClientCommand::ValidateDskAndEnterPin {
                 message_id,
                 pin: pin.clone(),
+            },
+            Self::CancelSecureBootstrap => ClientCommand::CancelSecureBootstrapS2 {
+                message_id,
+                reason: KEX_FAIL_BOOTSTRAPPING_CANCELED,
             },
             Self::BeginExclusion => ClientCommand::BeginExclusion { message_id },
             Self::StopExclusion => ClientCommand::StopExclusion { message_id },
@@ -720,12 +735,15 @@ impl ControllerEvent {
     /// `value updated` push) and should go to value projection. A known event whose
     /// arguments are unusable is an error, so the caller can log it and keep the session as
     /// it was.
+    ///
+    /// Arguments are read from the event's top level, where real servers put them
+    /// (`requested`, `dsk`, `node`, `result`, `progress`, `nodeState`), or else from
+    /// `args`.
     pub fn parse(event: &ZwaveEvent) -> Result<Option<Self>, ProtocolError> {
-        let args = event.args.as_ref();
         if event.is_node_source() {
             return match event.event.as_str() {
                 "ready" => {
-                    let node = node_from(args, &["nodeState", "node"], event.node_id)?;
+                    let node = node_from(event, &["nodeState", "node"], event.node_id)?;
                     Ok(Some(Self::NodeReady {
                         node: Box::new(node),
                     }))
@@ -735,19 +753,20 @@ impl ControllerEvent {
         }
 
         let parsed = match event.event.as_str() {
+            // Schema 37 and later send `strategy`; older servers send only `secure`.
             "inclusion started" => Self::InclusionStarted {
-                strategy: args
-                    .and_then(|args| args.get("strategy"))
+                strategy: event
+                    .field("strategy")
                     .and_then(Value::as_i64)
                     .and_then(InclusionStrategy::from_wire_code),
             },
             "inclusion stopped" => Self::InclusionStopped,
             "inclusion failed" | "inclusion aborted" => Self::InclusionFailed,
             "node found" => Self::NodeFound,
-            "grant security classes" => parse_grant_request(args)?,
+            "grant security classes" => parse_grant_request(event)?,
             "validate dsk and enter pin" => {
-                let dsk = args
-                    .and_then(|args| args.get("dsk"))
+                let dsk = event
+                    .field("dsk")
                     .and_then(Value::as_str)
                     .ok_or_else(|| malformed("'validate dsk and enter pin' has no 'dsk'"))?;
                 Self::ValidateDskAndEnterPin {
@@ -755,9 +774,9 @@ impl ControllerEvent {
                 }
             }
             "node added" => {
-                let node = node_from(args, &["node"], None)?;
-                let low_security = args
-                    .and_then(|args| args.get("result"))
+                let node = node_from(event, &["node"], None)?;
+                let low_security = event
+                    .field("result")
                     .and_then(|result| result.get("lowSecurity"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
@@ -767,17 +786,17 @@ impl ControllerEvent {
                 }
             }
             "node removed" => Self::NodeRemoved {
-                node_id: removed_node_id(args, event.node_id)
+                node_id: removed_node_id(event)
                     .ok_or_else(|| malformed("'node removed' has no usable node id"))?,
             },
             "exclusion started" => Self::ExclusionStarted,
             "exclusion stopped" => Self::ExclusionStopped,
             "exclusion failed" => Self::ExclusionFailed,
             "rebuild routes progress" | "heal network progress" => Self::RebuildRoutesProgress {
-                progress: route_map(args, "progress")?,
+                progress: route_map(event, "progress")?,
             },
             "rebuild routes done" | "heal network done" => Self::RebuildRoutesDone {
-                result: route_map(args, "result")?,
+                result: route_map(event, "result")?,
             },
             _ => return Ok(None),
         };
@@ -789,9 +808,9 @@ fn malformed(detail: &str) -> ProtocolError {
     ProtocolError::Malformed(detail.to_string())
 }
 
-fn parse_grant_request(args: Option<&Value>) -> Result<ControllerEvent, ProtocolError> {
-    let requested = args
-        .and_then(|args| args.get("requested"))
+fn parse_grant_request(event: &ZwaveEvent) -> Result<ControllerEvent, ProtocolError> {
+    let requested = event
+        .field("requested")
         .and_then(Value::as_object)
         .ok_or_else(|| malformed("'grant security classes' has no 'requested' object"))?;
     let codes = requested
@@ -821,13 +840,13 @@ fn parse_grant_request(args: Option<&Value>) -> Result<ControllerEvent, Protocol
 }
 
 fn node_from(
-    args: Option<&Value>,
+    event: &ZwaveEvent,
     keys: &[&str],
     fallback_id: Option<u16>,
 ) -> Result<ZwaveNode, ProtocolError> {
     let raw = keys
         .iter()
-        .find_map(|key| args.and_then(|args| args.get(*key)))
+        .find_map(|key| event.field(key))
         .filter(|raw| raw.is_object())
         .ok_or_else(|| malformed("the event carries no node"))?;
     let mut raw = raw.clone();
@@ -837,29 +856,24 @@ fn node_from(
     ZwaveNode::from_json(raw)
 }
 
-fn removed_node_id(args: Option<&Value>, envelope: Option<u16>) -> Option<u16> {
+fn removed_node_id(event: &ZwaveEvent) -> Option<u16> {
     let read =
         |raw: Option<&Value>| raw.map(|raw| raw.as_u64().and_then(|id| u16::try_from(id).ok()));
-    let direct = read(args.and_then(|args| args.get("nodeId")));
-    let nested = read(
-        args.and_then(|args| args.get("node"))
-            .and_then(|node| node.get("nodeId")),
-    );
+    let direct = read(event.field("nodeId"));
+    let nested = read(event.field("node").and_then(|node| node.get("nodeId")));
     // A node id that is present but unusable is refused rather than replaced by another.
     match (direct, nested) {
         (Some(id), _) | (None, Some(id)) => id,
-        (None, None) => envelope,
+        (None, None) => event.node_id,
     }
 }
 
 fn route_map(
-    args: Option<&Value>,
+    event: &ZwaveEvent,
     key: &str,
 ) -> Result<BTreeMap<u16, RouteRebuildStatus>, ProtocolError> {
-    let entries: &Map<String, Value> = args
-        .and_then(|args| args.get(key))
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
+    let entries: &Map<String, Value> =
+        event.field(key).and_then(Value::as_object).ok_or_else(|| {
             ProtocolError::Malformed(format!("route rebuild event has no '{key}' map"))
         })?;
     let mut map = BTreeMap::new();
@@ -1023,16 +1037,38 @@ impl Transition {
 }
 
 /// The controller-management session for one server connection.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InclusionSession {
     state: InclusionSessionState,
     last: Option<ControllerOutcome>,
+    /// Negotiated server schema version; decides which commands exist.
+    schema_version: u32,
+}
+
+impl Default for InclusionSession {
+    fn default() -> Self {
+        Self::for_schema_version(MAX_SUPPORTED_SCHEMA_VERSION)
+    }
 }
 
 impl InclusionSession {
-    /// A session with nothing in progress.
+    /// A session with nothing in progress, for a server at the newest supported schema.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A session with nothing in progress, for a server at `schema_version`.
+    pub fn for_schema_version(schema_version: u32) -> Self {
+        Self {
+            state: InclusionSessionState::Idle,
+            last: None,
+            schema_version,
+        }
+    }
+
+    /// `true` when route rebuilding must use the pre-schema-32 command names.
+    pub fn uses_legacy_route_names(&self) -> bool {
+        self.schema_version < REBUILD_ROUTES_MIN_SCHEMA_VERSION
     }
 
     /// Current state.
@@ -1072,11 +1108,26 @@ impl InclusionSession {
                     outcome: None,
                 }
             }
-            (state, ControllerAction::StopInclusion) if state.is_including() => Transition {
-                next: InclusionSessionState::Idle,
-                command: ControllerCommand::StopInclusion,
-                outcome: Some(ControllerOutcome::InclusionStopped),
-            },
+            (state, ControllerAction::StopInclusion) if state.is_including() => {
+                // While the server waits for a grant or a PIN the controller has already left
+                // inclusion mode, so only cancelling the bootstrap abandons the device.
+                let prompting = matches!(
+                    state,
+                    InclusionSessionState::AwaitingGrant { .. }
+                        | InclusionSessionState::AwaitingDskPin { .. }
+                );
+                let command =
+                    if prompting && self.schema_version >= CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION {
+                        ControllerCommand::CancelSecureBootstrap
+                    } else {
+                        ControllerCommand::StopInclusion
+                    };
+                Transition {
+                    next: InclusionSessionState::Idle,
+                    command,
+                    outcome: Some(ControllerOutcome::InclusionStopped),
+                }
+            }
             (
                 InclusionSessionState::AwaitingGrant {
                     strategy,
@@ -1303,12 +1354,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn event(source: &str, name: &str, args: Value) -> ZwaveEvent {
+    /// An event in the real server's shape: arguments at the top level.
+    fn event(source: &str, name: &str, fields: Value) -> ZwaveEvent {
+        let Value::Object(fields) = fields else {
+            panic!("test fields must be an object");
+        };
         ZwaveEvent {
             source: Some(source.to_string()),
             event: name.to_string(),
             node_id: None,
-            args: Some(args),
+            args: None,
+            fields,
         }
     }
 
@@ -1704,10 +1760,91 @@ mod tests {
     }
 
     #[test]
+    fn real_server_frames_parse_with_flat_arguments() {
+        let frame = r#"{"type":"event","event":{"source":"controller","event":"grant security classes","requested":{"securityClasses":[0,2],"clientSideAuth":true}}}"#;
+        let Some(crate::protocol::ServerMessage::Event(message)) =
+            crate::protocol::parse_server_message(frame)
+        else {
+            panic!("the frame parses");
+        };
+        assert_eq!(
+            ControllerEvent::parse(&message.event).unwrap(),
+            Some(ControllerEvent::GrantSecurityClasses {
+                requested_classes: BTreeSet::from([
+                    SecurityClass::S2Unauthenticated,
+                    SecurityClass::S2AccessControl
+                ]),
+                client_side_auth: true
+            })
+        );
+        let ready = r#"{"type":"event","event":{"source":"node","event":"ready","nodeId":6,"nodeState":{"nodeId":6,"values":[]}}}"#;
+        let Some(crate::protocol::ServerMessage::Event(message)) =
+            crate::protocol::parse_server_message(ready)
+        else {
+            panic!("the frame parses");
+        };
+        match ControllerEvent::parse(&message.event).unwrap() {
+            Some(ControllerEvent::NodeReady { node }) => assert_eq!(node.node_id, 6),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Older test servers that wrap arguments in `args` are read too.
+        let wrapped = ZwaveEvent {
+            source: Some("controller".into()),
+            event: "validate dsk and enter pin".into(),
+            node_id: None,
+            args: Some(json!({ "dsk": "-12345-23456-34567-45678-56789-01234-65535" })),
+            fields: Map::new(),
+        };
+        assert_eq!(
+            ControllerEvent::parse(&wrapped).unwrap(),
+            Some(ControllerEvent::ValidateDskAndEnterPin {
+                partial_dsk: partial_dsk()
+            })
+        );
+    }
+
+    #[test]
+    fn cancelling_at_a_prompt_cancels_the_s2_bootstrap() {
+        let session = awaiting_grant();
+        let stop = session.plan(ControllerAction::StopInclusion).unwrap();
+        assert_eq!(stop.command(), &ControllerCommand::CancelSecureBootstrap);
+        assert_eq!(
+            serde_json::to_value(stop.command().to_client_command(5, false)).unwrap(),
+            json!({ "command": "controller.cancel_secure_bootstrap_s2", "messageId": 5, "reason": 6 })
+        );
+
+        // Before a device answers, stopping inclusion mode is enough.
+        let mut including = InclusionSession::new();
+        let started = including.plan(begin(InclusionStrategy::Default)).unwrap();
+        including.commit(started);
+        assert_eq!(
+            including
+                .plan(ControllerAction::StopInclusion)
+                .unwrap()
+                .command(),
+            &ControllerCommand::StopInclusion
+        );
+
+        // A server older than schema 40 has no cancel command; stop inclusion instead.
+        let mut old = InclusionSession::for_schema_version(39);
+        let started = old.plan(begin(InclusionStrategy::SecurityS2)).unwrap();
+        old.commit(started);
+        old.on_event(&ControllerEvent::ValidateDskAndEnterPin {
+            partial_dsk: partial_dsk(),
+        });
+        assert_eq!(
+            old.plan(ControllerAction::StopInclusion).unwrap().command(),
+            &ControllerCommand::StopInclusion
+        );
+        assert!(!old.uses_legacy_route_names());
+        assert!(InclusionSession::for_schema_version(31).uses_legacy_route_names());
+    }
+
+    #[test]
     fn stop_cancels_every_inclusion_phase() {
         let mut session = awaiting_grant();
         let stop = session.plan(ControllerAction::StopInclusion).unwrap();
-        assert_eq!(stop.command(), &ControllerCommand::StopInclusion);
+        assert_eq!(stop.command(), &ControllerCommand::CancelSecureBootstrap);
         session.commit(stop);
         assert_eq!(session.state(), &InclusionSessionState::Idle);
         assert_eq!(session.last(), Some(&ControllerOutcome::InclusionStopped));
@@ -1918,6 +2055,7 @@ mod tests {
             event: "grant security classes".into(),
             node_id: None,
             args: None,
+            fields: Map::new(),
         };
         assert!(ControllerEvent::parse(&no_args).is_err());
     }

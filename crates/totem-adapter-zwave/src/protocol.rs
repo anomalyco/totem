@@ -23,7 +23,7 @@ use std::fmt;
 use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::controller::DskPin;
@@ -671,9 +671,22 @@ pub struct ZwaveEvent {
     /// abort the connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
+    /// Every other top-level key, kept raw. Real servers send controller events flat
+    /// (`requested`, `dsk`, `node`, `progress`, ...) and a node's `ready` event carries
+    /// `nodeState` at the top level, not inside `args`.
+    #[serde(flatten, skip_serializing_if = "Map::is_empty")]
+    pub fields: Map<String, Value>,
 }
 
 impl ZwaveEvent {
+    /// Returns argument `key`: from the event's top level, as real servers send controller
+    /// events, or else from `args`.
+    pub fn field(&self, key: &str) -> Option<&Value> {
+        self.fields
+            .get(key)
+            .or_else(|| self.args.as_ref().and_then(|args| args.get(key)))
+    }
+
     /// Returns `true` when this event came from a node rather than the controller.
     pub fn is_node_source(&self) -> bool {
         self.source.as_deref() == Some("node")
@@ -687,14 +700,12 @@ impl ZwaveEvent {
     }
 
     /// Returns the node id from the envelope or, for controller events, from `args`
-    /// (`args.nodeId`, or `args.node.nodeId` as real servers send `node removed`).
+    /// (`args.nodeId`, or `node.nodeId` as real servers send `node removed`).
     pub fn node_id_or_args(&self) -> Option<u16> {
         self.node_id
             .or_else(|| self.parse_args().and_then(|args| args.node_id))
             .or_else(|| {
-                self.args
-                    .as_ref()
-                    .and_then(|args| args.get("node"))
+                self.field("node")
                     .and_then(|node| value_to_bounded_u16(node.get("nodeId")))
             })
     }
@@ -1415,6 +1426,16 @@ pub enum ClientCommand {
         /// The five-digit PIN.
         pin: DskPin,
     },
+    /// Cancels S2 bootstrapping while the server waits for a grant or a PIN (schema 40
+    /// and later).
+    #[serde(rename = "controller.cancel_secure_bootstrap_s2")]
+    CancelSecureBootstrapS2 {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+        /// Z-Wave `KEXFailType` reported to the device.
+        reason: u8,
+    },
     /// Puts the controller in exclusion mode.
     #[serde(rename = "controller.begin_exclusion")]
     BeginExclusion {
@@ -1520,6 +1541,7 @@ impl ClientCommand {
             | Self::StopInclusion { message_id }
             | Self::GrantSecurityClasses { message_id, .. }
             | Self::ValidateDskAndEnterPin { message_id, .. }
+            | Self::CancelSecureBootstrapS2 { message_id, .. }
             | Self::BeginExclusion { message_id }
             | Self::StopExclusion { message_id }
             | Self::BeginRebuildingRoutes { message_id, .. }
@@ -1673,6 +1695,7 @@ mod tests {
             event: "value updated".to_string(),
             node_id: Some(4),
             args: Some(json!({"commandClass": 37, "property": "currentValue", "newValue": true})),
+            fields: Map::new(),
         };
         assert!(event.is_node_source());
         assert_eq!(event.kind(), ZwaveEventKind::ValueUpdated);
@@ -1691,6 +1714,7 @@ mod tests {
             event: "dead".to_string(),
             node_id: Some(4),
             args: None,
+            fields: Map::new(),
         };
         assert_eq!(dead.kind(), ZwaveEventKind::Dead);
         assert!(dead.parse_args().is_none());
@@ -1700,6 +1724,7 @@ mod tests {
             event: "node removed".to_string(),
             node_id: None,
             args: Some(json!({ "nodeId": 9, "reason": 1 })),
+            fields: Map::new(),
         };
         assert_eq!(removed.kind(), ZwaveEventKind::NodeRemoved);
         assert_eq!(removed.node_id_or_args(), Some(9));
