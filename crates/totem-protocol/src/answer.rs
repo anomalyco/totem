@@ -70,14 +70,31 @@ impl SlowChange {
 #[must_use]
 pub fn kind_of_schema(schema: &str) -> DeviceKind {
     let family = schema.split_once('@').map_or(schema, |(family, _)| family);
-    let family = family.strip_suffix(".request").unwrap_or(family);
-    match family {
-        "garage_door" => DeviceKind::GarageDoor,
-        "cover" | "blind" => DeviceKind::Cover,
+    let root = family.split('.').next().unwrap_or_default();
+    match root {
+        "garage" | "garage_door" => DeviceKind::GarageDoor,
+        "cover" | "blind" | "door" | "window" | "gate" => DeviceKind::Cover,
         "lock" => DeviceKind::Lock,
-        "valve" => DeviceKind::Valve,
-        "alarm.control" | "security_system" => DeviceKind::Alarm,
+        "valve" | "irrigation" => DeviceKind::Valve,
+        "alarm" | "security" | "security_system" => DeviceKind::Alarm,
         _ => DeviceKind::Other,
+    }
+}
+
+/// The [`DeviceKind`] to use for safety wording on a request carrying `schema`.
+///
+/// If `kind` is not already a slow-changing kind (for example a multi-trait camera-doorbell
+/// that also accepts `lock@1`, or an unlisted device with `DeviceKind::Other`), falls back to
+/// [`kind_of_schema`].
+#[must_use]
+pub fn effective_kind(kind: DeviceKind, schema: &str) -> DeviceKind {
+    if SlowChange::of(kind).is_some() {
+        kind
+    } else {
+        match kind_of_schema(schema) {
+            DeviceKind::Other => kind,
+            schema_kind => schema_kind,
+        }
     }
 }
 
@@ -274,5 +291,45 @@ mod tests {
             assert!(message.starts_with("Strip "), "{message}");
             assert!(message.contains("nothing changed"), "{message}");
         }
+    }
+
+    #[test]
+    fn kind_of_schema_covers_all_protected_command_schemas_and_skips_unrelated_ones() {
+        for (schema, expected) in [
+            ("garage_door@1", DeviceKind::GarageDoor),
+            ("garage_door.request@1", DeviceKind::GarageDoor),
+            ("cover@1", DeviceKind::Cover),
+            ("cover.request@1", DeviceKind::Cover),
+            ("cover.command.request@1", DeviceKind::Cover),
+            ("blind@1", DeviceKind::Cover),
+            ("door@1", DeviceKind::Cover),
+            ("window@1", DeviceKind::Cover),
+            ("gate@1", DeviceKind::Cover),
+            ("lock@1", DeviceKind::Lock),
+            ("lock.request@1", DeviceKind::Lock),
+            ("lock.command.request@1", DeviceKind::Lock),
+            ("valve@1", DeviceKind::Valve),
+            ("valve.request@1", DeviceKind::Valve),
+            ("irrigation.control@1", DeviceKind::Valve),
+            ("alarm.control@1", DeviceKind::Alarm),
+            ("security_system@1", DeviceKind::Alarm),
+            ("security_system.request@1", DeviceKind::Alarm),
+            ("switch@1", DeviceKind::Other),
+            ("doorbell.ring@1", DeviceKind::Other),
+            ("locksmith@1", DeviceKind::Other),
+            ("windows_update@1", DeviceKind::Other),
+        ] {
+            assert_eq!(kind_of_schema(schema), expected, "{schema}");
+        }
+    }
+
+    #[test]
+    fn effective_kind_falls_back_to_protected_schema_on_multi_trait_devices() {
+        assert_eq!(effective_kind(DeviceKind::Camera, "lock@1"), DeviceKind::Lock);
+        assert_eq!(effective_kind(DeviceKind::Camera, "cover.command.request@1"), DeviceKind::Cover);
+        assert_eq!(effective_kind(DeviceKind::Camera, "switch@1"), DeviceKind::Camera);
+        assert_eq!(effective_kind(DeviceKind::Other, "irrigation.control@1"), DeviceKind::Valve);
+        assert_eq!(effective_kind(DeviceKind::GarageDoor, "cover@1"), DeviceKind::GarageDoor);
+        assert_eq!(effective_kind(DeviceKind::Light, "switch@1"), DeviceKind::Light);
     }
 }

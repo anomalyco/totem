@@ -34,7 +34,7 @@ use totem_client::home::control::{self, Action, ArmMode, Count, Setting, Thermos
 use totem_client::home::find::{self, Found};
 use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
 use totem_core::{compute_request_payload_hash, BusAction, GrantEffect, ThingId};
-use totem_protocol::answer::{device_answer_words, kind_of_schema, SlowChange};
+use totem_protocol::answer::{device_answer_words, effective_kind, kind_of_schema, SlowChange};
 use totem_protocol::{
     Device, DeviceKind, Event, EventId, EventKind, EventStreamQuery, GrantAskPayload,
     GrantsResponse, IntegrationState, Path, PrincipalId, RejectionReason, RequestResponse,
@@ -1070,12 +1070,7 @@ impl McpServer {
     async fn target_name_and_kind(&self, path: &Path, schema: &SchemaName) -> (String, DeviceKind) {
         if let Ok(list) = self.client.list_devices().await {
             if let Some(device) = list.devices.into_iter().find(|d| d.path == *path) {
-                let kind = if device.kind == DeviceKind::Other {
-                    kind_of_schema(schema.as_str())
-                } else {
-                    device.kind
-                };
-                return (device.name, kind);
+                return (device.name, effective_kind(device.kind, schema.as_str()));
             }
         }
         (device_words(path), kind_of_schema(schema.as_str()))
@@ -1296,7 +1291,8 @@ impl McpServer {
         ) else {
             return JsonRpcResponse::ok(id, worker_stopped());
         };
-        let deadline_ms = totem_protocol::deadlines::default_deadline_ms(device.kind, CONTROL_DEADLINE_MS);
+        let kind = effective_kind(device.kind, &plan.schema);
+        let deadline_ms = totem_protocol::deadlines::default_deadline_ms(kind, CONTROL_DEADLINE_MS);
         let sent = self
             .send_watching(path, schema, plan.payload.clone(), deadline_ms, None)
             .await;
@@ -1314,7 +1310,7 @@ impl McpServer {
         };
         // A door's or lock's own answer: one it sent and did not see finish may still be moving.
         let door_words = match &sent {
-            Sent::Reply(reply) => device_answer_words(&reply.outcome.payload, &device.name, device.kind),
+            Sent::Reply(reply) => device_answer_words(&reply.outcome.payload, &device.name, kind),
             _ => None,
         };
         let result = match sent {
@@ -1340,7 +1336,7 @@ impl McpServer {
             }
             Sent::Reply(reply) => match &reply.outcome.kind {
                 EventKind::Rejection { reason, .. } => {
-                    let (status, message) = control_rejection(reason, &plan.doing, &device.name, device.kind);
+                    let (status, message) = control_rejection(reason, &plan.doing, &device.name, kind);
                     tool_error(&json!({ "status": status, "message": message, "device": device_json }))
                 }
                 EventKind::Response { .. } if plan.is_toggle() => {

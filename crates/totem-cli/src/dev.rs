@@ -8,7 +8,7 @@ use totem_protocol::{
     SchemaName, StreamControl, SubmitRequestBody,
 };
 
-use totem_protocol::answer::{Refusal, RefusalWords};
+use totem_protocol::answer::{device_answer_words, kind_of_schema, Refusal, RefusalWords, SlowChange};
 use totem_protocol::{EventKind, RejectionReason, RequestResponse};
 
 use crate::adapter::{self, AdapterOutcome};
@@ -126,7 +126,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             };
             let resp = client.send_request(&body).await?;
             format::write_request_response(out, &resp, json)?;
-            if let Some(problem) = refusal(&resp) {
+            if let Some(problem) = refusal(&resp, body.schema.as_str()) {
                 return Err(CliError::Refused(problem));
             }
         }
@@ -181,7 +181,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
 }
 
 /// The problem a request's answer stands for, when the hub or the device did not do it.
-fn refusal(resp: &RequestResponse) -> Option<Problem> {
+fn refusal(resp: &RequestResponse, requested_schema: &str) -> Option<Problem> {
     let path = resp.outcome.path.as_str();
     match &resp.outcome.kind {
         EventKind::Rejection { reason, .. } => Some(match reason {
@@ -191,10 +191,13 @@ fn refusal(resp: &RequestResponse) -> Option<Problem> {
                 "This access token is not allowed to make that request, or no one approved it. \
                  Ask the hub's owner for access.",
             ),
-            RejectionReason::Timeout => Problem::failed(
-                "device_timeout",
-                format!("{path} didn't answer in time, so nothing changed."),
-            ),
+            RejectionReason::Timeout => match SlowChange::of_schema(requested_schema) {
+                Some(slow) => Problem::failed("not_confirmed", slow.may_still_be_going(path)),
+                None => Problem::failed(
+                    "device_timeout",
+                    format!("{path} didn't answer in time, so nothing changed."),
+                ),
+            },
             RejectionReason::NoRoute => Problem::failed(
                 "not_connected",
                 format!("Nothing is handling {path} right now; its integration may have stopped. Run `totem status`."),
@@ -208,14 +211,25 @@ fn refusal(resp: &RequestResponse) -> Option<Problem> {
                 format!("The hub stopped this request to {path} because it would repeat itself."),
             ),
         }),
-        EventKind::Response { .. } => Refusal::of(&resp.outcome.payload).map(|r| {
-            // A developer sees the integration's own reason too: it is what to fix.
-            let message = match integration_reason(&resp.outcome.payload) {
-                Some(reason) => format!("{} The integration said: {reason}.", r.message(path)),
-                None => r.message(path),
-            };
-            Problem::failed(r.code(), message)
-        }),
+        EventKind::Response { .. } => {
+            if let Some((code, base)) =
+                device_answer_words(&resp.outcome.payload, path, kind_of_schema(requested_schema))
+            {
+                let message = match integration_reason(&resp.outcome.payload) {
+                    Some(reason) => format!("{base} The integration said: {reason}."),
+                    None => base,
+                };
+                return Some(Problem::failed(code, message));
+            }
+            Refusal::of(&resp.outcome.payload).map(|r| {
+                // A developer sees the integration's own reason too: it is what to fix.
+                let message = match integration_reason(&resp.outcome.payload) {
+                    Some(reason) => format!("{} The integration said: {reason}.", r.message(path)),
+                    None => r.message(path),
+                };
+                Problem::failed(r.code(), message)
+            })
+        }
         _ => None,
     }
 }
@@ -265,13 +279,60 @@ mod tests {
         RequestResponse { correlation_id: CorrelationId::mint(), outcome }
     }
 
+    fn timed_out(path: &str, schema: &str) -> RequestResponse {
+        let request = Event::request(
+            ThingId::mint(),
+            Path::new(path).unwrap(),
+            SchemaName::parse(schema).unwrap(),
+            json!({}),
+            1_000,
+            PrincipalId::root(),
+            Origin::Human,
+        );
+        let correlation_id = request.correlation_id().unwrap_or_else(CorrelationId::mint);
+        let outcome = Event::derived_from(
+            &request,
+            request.thing_id,
+            request.path.clone(),
+            request.schema.clone(),
+            json!({}),
+            EventKind::Rejection { correlation_id, reason: RejectionReason::Timeout },
+            PrincipalId::root(),
+            Origin::Adapter,
+        );
+        RequestResponse { correlation_id, outcome }
+    }
+
+    fn answered_for(path: &str, schema: &str, payload: serde_json::Value) -> RequestResponse {
+        let request = Event::request(
+            ThingId::mint(),
+            Path::new(path).unwrap(),
+            SchemaName::parse(schema).unwrap(),
+            json!({}),
+            1_000,
+            PrincipalId::root(),
+            Origin::Human,
+        );
+        let outcome = Event::response_to(
+            &request,
+            SchemaName::parse("adapter.error@1").unwrap(),
+            payload,
+            PrincipalId::root(),
+            Origin::Adapter,
+        );
+        RequestResponse { correlation_id: CorrelationId::mint(), outcome }
+    }
+
     #[test]
     fn a_refused_developer_request_says_the_integrations_own_reason() {
-        let problem = refusal(&answered(json!({
-            "ok": false,
-            "code": "unknown_option",
-            "message": "handler error (unknown_option): option 'holiday' is not one of the allowed options"
-        })))
+        let problem = refusal(
+            &answered(json!({
+                "ok": false,
+                "code": "unknown_option",
+                "message": "handler error (unknown_option): option 'holiday' is not one of the allowed options"
+            })),
+            "helper.select.request@1",
+        )
         .expect("a refusal");
         assert!(
             problem.message.ends_with("The integration said: option 'holiday' is not one of the allowed options."),
@@ -279,5 +340,54 @@ mod tests {
             problem.message
         );
         assert!(!problem.message.contains("handler error"), "{}", problem.message);
+    }
+
+    #[test]
+    fn timed_out_or_unconfirmed_protected_dev_request_never_says_nothing_changed() {
+        let cases = [
+            ("/home/hall/front-door", "lock@1", "may still be changing"),
+            ("/home/hall/mqtt-lock", "lock.command.request@1", "may still be changing"),
+            ("/home/garage/door", "cover@1", "may still be moving"),
+            ("/home/garage/mqtt-cover", "cover.command.request@1", "may still be moving"),
+            ("/home/garage/homekit-door", "garage_door@1", "may still be moving"),
+            ("/home/bedroom/blind", "blind@1", "may still be moving"),
+            ("/home/hall/door", "door@1", "may still be moving"),
+            ("/home/hall/window", "window@1", "may still be moving"),
+            ("/home/yard/valve", "valve@1", "may still be changing"),
+            ("/home/yard/sprinkler", "irrigation.control@1", "may still be changing"),
+            ("/home/security/panel", "security_system@1", "may still be changing"),
+            ("/home/security/alarm", "alarm.control@1", "may still be changing"),
+        ];
+        for (path, schema, phrase) in cases {
+            let timeout = refusal(&timed_out(path, schema), schema).expect("timeout refusal");
+            assert_eq!(timeout.code, "not_confirmed", "{schema}");
+            assert!(timeout.message.contains(phrase), "{schema}: {}", timeout.message);
+            assert!(!timeout.message.contains("nothing changed"), "{schema}: {}", timeout.message);
+
+            for code in ["not_confirmed", "device_unreachable", "timeout", "device_timeout"] {
+                let resp = answered_for(path, schema, json!({ "ok": false, "code": code }));
+                let problem = refusal(&resp, schema).expect("error refusal");
+                assert_eq!(problem.code, "not_confirmed", "{schema} {code}");
+                assert!(problem.message.contains(phrase), "{schema} {code}: {}", problem.message);
+                assert!(
+                    !problem.message.contains("nothing changed"),
+                    "{schema} {code}: {}",
+                    problem.message
+                );
+            }
+        }
+
+        // Ordinary non-protected schemas keep the standard timeout / unreachable wording.
+        let lamp_timeout = refusal(&timed_out("/home/hall/lamp", "switch@1"), "switch@1").unwrap();
+        assert_eq!(lamp_timeout.code, "device_timeout");
+        assert!(lamp_timeout.message.contains("nothing changed"), "{}", lamp_timeout.message);
+
+        let lamp_unreachable = refusal(
+            &answered_for("/home/hall/lamp", "switch@1", json!({ "ok": false, "code": "device_unreachable" })),
+            "switch@1",
+        )
+        .unwrap();
+        assert_eq!(lamp_unreachable.code, "device_unreachable");
+        assert!(lamp_unreachable.message.contains("nothing changed"), "{}", lamp_unreachable.message);
     }
 }

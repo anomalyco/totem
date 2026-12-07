@@ -57,7 +57,7 @@ async fn start_home() -> Home {
     for action in [BusAction::Emit, BusAction::Receive] {
         allow(&owner, action);
     }
-    for family in ["cover@1", "blind@1", "lock@1", "valve@1", "security_system@1", "switch@1"] {
+    for family in ["cover@1", "blind@1", "lock@1", "valve@1", "security_system@1", "switch@1", "doorbell.ring@1"] {
         bus.schemas().register(Schema::new(schema(family), json!({})).with_retained(true)).unwrap();
     }
     bus.schemas().register(Schema::new(schema("adapter.error@1"), json!({}))).unwrap();
@@ -78,6 +78,25 @@ async fn start_home() -> Home {
         let thing = bus.paths().resolve(&p(path)).unwrap();
         bus.emit(Event::fact(thing, p(path), schema(family), state, owner.clone(), Origin::Adapter)).unwrap();
     }
+    // Multi-trait camera-doorbell with lock@1: derived DeviceKind is Camera, not Lock.
+    bus.paths()
+        .register_owned(
+            p("/home/entry/doorbell-lock"),
+            vec![schema("doorbell.ring@1"), schema("lock@1")],
+            vec![schema("lock@1")],
+            owner.clone(),
+        )
+        .unwrap();
+    let doorbell = bus.paths().resolve(&p("/home/entry/doorbell-lock")).unwrap();
+    bus.emit(Event::fact(
+        doorbell,
+        p("/home/entry/doorbell-lock"),
+        schema("lock@1"),
+        json!({"locked": true}),
+        owner.clone(),
+        Origin::Adapter,
+    ))
+    .unwrap();
     let deadlines = Arc::new(Mutex::new(BTreeMap::new()));
     let seen = Arc::clone(&deadlines);
     let requests = bus.subscribe(Route::new(
@@ -105,6 +124,7 @@ async fn start_home() -> Home {
                 "/home/hall/hall-blind" => Some("not_confirmed"),
                 "/home/hall/front-door" => Some("device_timeout"),
                 "/home/hall/back-door" => Some("not_confirmed"),
+                "/home/entry/doorbell-lock" => Some("not_confirmed"),
                 "/home/garden/garden-valve" => Some("device_unreachable"),
                 "/home/hall/alarm" => Some("device_unreachable"),
                 _ => None,
@@ -277,4 +297,34 @@ async fn a_protected_change_waits_long_enough_for_approval_and_the_door_to_confi
         Some(&totem_protocol::deadlines::approval_and_confirm_ms())
     );
     assert_eq!(deadlines.get("/home/hall/lamp"), Some(&60_000));
+}
+
+#[tokio::test]
+async fn multi_trait_camera_with_lock_schema_uses_lock_safety_wording_in_control_and_raw_request() {
+    let home = start_home().await;
+    let (is_error, answer) = control(&home, "doorbell lock", "unlock").await;
+    assert!(is_error, "{answer}");
+    assert_eq!(answer["status"], json!("not_confirmed"), "{answer}");
+    assert_eq!(
+        answer["message"],
+        json!("Doorbell Lock may still be changing. Check it before trying again."),
+        "{answer}"
+    );
+
+    let (is_error, answer) = send_raw(
+        &home,
+        json!({
+            "path": "/home/entry/doorbell-lock",
+            "schema": "lock@1",
+            "payload": { "locked": false }
+        }),
+    )
+    .await;
+    assert!(is_error, "{answer}");
+    assert_eq!(answer["status"], json!("not_confirmed"), "{answer}");
+    assert_eq!(
+        answer["message"],
+        json!("Doorbell Lock may still be changing. Check it before trying again."),
+        "{answer}"
+    );
 }

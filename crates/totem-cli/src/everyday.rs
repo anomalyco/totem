@@ -12,7 +12,7 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use totem_client::{ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
-use totem_protocol::answer::{device_answer_words, Refusal, RefusalWords, SlowChange};
+use totem_protocol::answer::{device_answer_words, effective_kind, Refusal, RefusalWords, SlowChange};
 use totem_protocol::deadlines;
 use totem_protocol::{
     Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
@@ -572,14 +572,15 @@ fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Va
     if let Some(message) = control::helper_refusal(name, plan, &reply.outcome.payload) {
         return Err(Problem::failed("not_accepted", message));
     }
+    let kind = effective_kind(device.kind, &plan.schema);
     // A door's or lock's own answer: one it sent and did not see finish may still be moving.
-    if let Some((code, message)) = device_answer_words(&reply.outcome.payload, name, device.kind) {
+    if let Some((code, message)) = device_answer_words(&reply.outcome.payload, name, kind) {
         return Err(Problem::failed(code, message));
     }
     if let Some(refusal) = Refusal::of(&reply.outcome.payload) {
         return Err(Problem::failed(refusal.code(), refusal.message(name)));
     }
-    let slow = SlowChange::of(device.kind);
+    let slow = SlowChange::of(kind);
     match &reply.outcome.kind {
         EventKind::Response { .. } => Ok(reply.outcome.payload.clone()),
         EventKind::Rejection { reason, .. } => Err(match reason {
@@ -2917,5 +2918,94 @@ mod tests {
         let warm = json!({"kind": "state", "path": "/home/hall/thermo", "schema": "temperature@1",
             "predicate": {"op": "greater_than", "pointer": "celsius", "threshold": 25.0}});
         assert_eq!(condition_words(&warm, &none), "Thermo is above 25°C");
+    }
+
+    #[test]
+    fn multi_trait_camera_with_lock_schema_uses_lock_safety_wording() {
+        let doorbell: Device = serde_json::from_value(json!({
+            "id": uuid::Uuid::now_v7(),
+            "path": "/home/entry/doorbell",
+            "name": "Front Doorbell",
+            "own_name": "Front Doorbell",
+            "room": "Entry",
+            "integration": "demo",
+            "kind": "camera",
+            "available": true,
+            "summary": "Locked",
+            "state": {},
+            "capabilities": [],
+        }))
+        .expect("a camera device");
+        let plan = Planned {
+            schema: "lock@1".to_owned(),
+            payload: json!({ "locked": false }),
+            doing: "Unlocking Front Doorbell".to_owned(),
+            done: "Front Doorbell is unlocked".to_owned(),
+            via: None,
+        };
+        let hub = Hub {
+            client: TotemClient::new("http://127.0.0.1:1", None).expect("client"),
+            conn: Connection {
+                url: "http://127.0.0.1:1".to_owned(),
+                token: None,
+                source: None,
+                problem: None,
+                config_problem: None,
+            },
+            json: false,
+        };
+        let req = totem_protocol::Event::request(
+            totem_protocol::ThingId::mint(),
+            Path::new("/home/entry/doorbell").unwrap(),
+            SchemaName::parse("lock@1").unwrap(),
+            json!({ "locked": false }),
+            1_000,
+            PrincipalId::root(),
+            totem_protocol::Origin::Human,
+        );
+
+        for code in ["not_confirmed", "device_unreachable"] {
+            let reply = RequestResponse {
+                correlation_id: totem_protocol::CorrelationId::mint(),
+                outcome: totem_protocol::Event::response_to(
+                    &req,
+                    SchemaName::parse("adapter.error@1").unwrap(),
+                    json!({ "ok": false, "code": code }),
+                    PrincipalId::root(),
+                    totem_protocol::Origin::Adapter,
+                ),
+            };
+            let problem = outcome(&Sent { reply: Ok(reply), approval: None }, &hub, &doorbell, &plan)
+                .expect_err("unconfirmed lock must fail");
+            assert_eq!(problem.code, "not_confirmed", "{code}");
+            assert_eq!(
+                problem.message,
+                "Front Doorbell may still be changing. Check it before trying again.",
+                "{code}"
+            );
+            assert!(!problem.message.contains("nothing changed"), "{code}: {}", problem.message);
+        }
+
+        let correlation_id = req.correlation_id().unwrap_or_else(totem_protocol::CorrelationId::mint);
+        let timeout = RequestResponse {
+            correlation_id,
+            outcome: totem_protocol::Event::derived_from(
+                &req,
+                req.thing_id,
+                req.path.clone(),
+                req.schema.clone(),
+                json!({}),
+                EventKind::Rejection { correlation_id, reason: RejectionReason::Timeout },
+                PrincipalId::root(),
+                totem_protocol::Origin::Adapter,
+            ),
+        };
+        let problem = outcome(&Sent { reply: Ok(timeout), approval: None }, &hub, &doorbell, &plan)
+            .expect_err("timed out lock must fail");
+        assert_eq!(problem.code, "not_confirmed");
+        assert_eq!(
+            problem.message,
+            "Front Doorbell may still be changing. Check it before trying again."
+        );
     }
 }
