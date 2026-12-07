@@ -9,6 +9,7 @@ description = "Runs Totem plugins: one host engine owns every socket, loop and s
 [dependencies]
 totem-core = { path = "../totem-core" }
 totem-adapter-vault = { path = "../totem-adapter-vault" }
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 async-trait.workspace = true
 parking_lot.workspace = true
 psychoscript.workspace = true
@@ -23,7 +24,6 @@ url.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 axum.workspace = true
-totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 
 [lints]
 workspace = true

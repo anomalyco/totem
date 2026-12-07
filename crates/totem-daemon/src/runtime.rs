@@ -526,6 +526,8 @@ struct IntegrationContext {
     /// Every principal each integration has started (the same map as
     /// [`IntegrationRuntime::principals`]).
     started: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
+    /// The plugins installed in the data folder.
+    plugins: Arc<crate::plugins::Plugins>,
 }
 
 impl IntegrationContext {
@@ -640,6 +642,11 @@ impl IntegrationRuntime {
     /// The vault, when it is turned on.
     pub(crate) fn vault(&self) -> Option<&Arc<VaultStore>> {
         self.context.vault_store.as_ref()
+    }
+
+    /// The plugins installed in the data folder.
+    pub(crate) fn plugins(&self) -> &Arc<crate::plugins::Plugins> {
+        &self.context.plugins
     }
 
     /// Sets one integration's status without a task (turned off, or unusable settings).
@@ -805,6 +812,8 @@ pub struct DaemonOptions {
     /// it; left off, [`DaemonRuntime::start_with_options`] returns once every integration has
     /// tried once, so a caller reads settled states from [`RunningDaemon::enabled_adapters`].
     pub answer_at_once: bool,
+    /// Lets plugins reach a test rig's fake devices on loopback ([`crate::plugins::PluginNetwork`]).
+    pub plugin_network: Option<crate::plugins::PluginNetwork>,
 }
 
 /// Builds a hub-part failure that names the part, the config key and the fix.
@@ -1035,6 +1044,16 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                 .filter(|section| section.enabled)
                 .ok_or_else(not_enabled)?
         };
+    }
+
+    // A plugin may carry the id of a built-in device integration only while that one is not set
+    // up, so it is looked up first.
+    if let Some(installed) = ctx.plugins.get(id) {
+        let adapter = crate::plugins::build(&installed, &ctx.plugins, &ctx.grants, vault)
+            .await
+            .map_err(DaemonError::Startup)?;
+        start_guarded_root_adapter(supervisor, grants, adapter)?;
+        return Ok(());
     }
 
     match id {
@@ -1406,6 +1425,8 @@ impl DaemonRuntime {
             Arc::clone(&state_store) as Arc<dyn totem_core::IdentityJournal>
         );
         bootstrap_root_grants(&bus)?;
+        // The hub's own definition of every trait a plugin may name, before any plugin mounts.
+        crate::plugins::schemas::register(&bus)?;
         // The owner sees every device the moment it appears, locks and alarms included: asking
         // the owner to approve their own look would only ever hide it. Acting on a new lock
         // still asks; members and agents keep needing an approval even to read one.
@@ -1688,7 +1709,15 @@ impl DaemonRuntime {
         let started_principals: Arc<
             StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
         > = Arc::default();
+        let plugins = Arc::new(crate::plugins::Plugins::new(
+            &config.daemon.data_dir,
+            options.plugin_network.clone(),
+        ));
+        plugins.scan(&|id| {
+            crate::managed::has_section(&base_config, id) || merge.managed.contains_key(id)
+        });
         let context = Arc::new(IntegrationContext {
+            plugins,
             supervisor: Arc::clone(&supervisor),
             bus: Arc::clone(&bus),
             grants: Arc::clone(&grants),
@@ -1793,6 +1822,10 @@ impl DaemonRuntime {
         for id in &integration_ids {
             integration_runtime.spawn(id);
         }
+        crate::plugins::manage::start_saved(
+            &integration_runtime,
+            config.daemon.safety_profile == SafetyProfile::SideBySideReadonly,
+        );
 
         // Unless the hub is to be up at once, give every integration one attempt before
         // returning, so a caller reads what actually happened instead of "starting".

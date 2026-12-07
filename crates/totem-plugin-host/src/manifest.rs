@@ -416,6 +416,20 @@ impl Derived {
                 ));
             }
         }
+        // The engine says how the plugin's connection is, at `/<id>/connection`.
+        let health = SchemaName::adapter_health();
+        bus_grants.push(Grant::new(
+            principal.clone(),
+            BusAction::Emit,
+            GrantTarget::ExactPath(
+                Path::new(format!("{}/connection", owned.as_str())).expect("a valid path"),
+            ),
+            SchemaPattern::Exact(health.clone()),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ));
+        let mut emitted = emitted;
+        emitted.push(health);
         AdapterManifest {
             name: self.id.clone(),
             version: version.to_string(),

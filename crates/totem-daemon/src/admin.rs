@@ -430,7 +430,7 @@ impl PairingSession {
     }
 }
 
-fn to_wire(status: &IntegrationStatus) -> totem_protocol::IntegrationStatus {
+pub(crate) fn to_wire(status: &IntegrationStatus) -> totem_protocol::IntegrationStatus {
     totem_protocol::IntegrationStatus {
         id: status.id.clone(),
         name: status.name.clone(),
@@ -747,6 +747,14 @@ fn root() -> PrincipalId {
 impl Inner {
     fn watch_only(config: &DaemonConfig) -> bool {
         config.daemon.safety_profile == SafetyProfile::SideBySideReadonly
+    }
+
+    /// The installed plugin `id`, after looking for any installed since the last look. A plugin
+    /// whose id a set-up built-in integration has is never loaded.
+    fn plugin(&self, books: &Books, id: &str) -> Option<Arc<crate::plugins::Installed>> {
+        let plugins = self.runtime.plugins();
+        plugins.scan(&|id| managed::has_section(&books.base, id) || books.managed.contains_key(id));
+        plugins.get(id)
     }
 
     fn vault(&self) -> Option<Arc<VaultStore>> {
@@ -1249,6 +1257,13 @@ impl Inner {
     }
 
     async fn form_add(&self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        {
+            let books = self.books.lock().await;
+            if let Some(plugin) = self.plugin(&books, id) {
+                let watch = Self::watch_only(&self.runtime.config());
+                return crate::plugins::manage::add(&self.runtime, &plugin, request, watch).await;
+            }
+        }
         let (spec, _) = spec_or_404(id)?;
         let mut books = self.books.lock().await;
         let config = self.runtime.config();
@@ -1284,6 +1299,13 @@ impl Inner {
     }
 
     async fn change(&self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        {
+            let books = self.books.lock().await;
+            if let Some(plugin) = self.plugin(&books, id) {
+                let watch = Self::watch_only(&self.runtime.config());
+                return crate::plugins::manage::change(&self.runtime, &plugin, request, watch).await;
+            }
+        }
         let (spec, id) = settings_spec(id)?;
         let mut books = self.books.lock().await;
         if managed::has_section(&books.base, id) {
@@ -1367,6 +1389,12 @@ impl Inner {
     }
 
     async fn remove(&self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
+        {
+            let books = self.books.lock().await;
+            if let Some(plugin) = self.plugin(&books, id) {
+                return crate::plugins::manage::remove(&self.runtime, &plugin).await;
+            }
+        }
         let (_, id) = spec_or_404(id)?;
         let mut books = self.books.lock().await;
         if managed::has_section(&books.base, id) {
@@ -1894,7 +1922,24 @@ impl IntegrationAdmin for HubIntegrationAdmin {
                     steps: spec.steps.iter().map(catalog::StepSpec::catalog_step).collect(),
                 }
             })
+            .collect::<Vec<CatalogEntry>>();
+        // Installed plugins, each with the form its manifest derives. A plugin with the id of a
+        // built-in device integration that is not set up takes its place.
+        let plugins = self.inner.runtime.plugins();
+        plugins.scan(&|id| managed::has_section(&books.base, id) || books.managed.contains_key(id));
+        let installed = plugins.all();
+        let mut integrations: Vec<CatalogEntry> = integrations
+            .into_iter()
+            .filter(|entry| !installed.iter().any(|plugin| plugin.id == entry.id))
             .collect();
+        for plugin in installed {
+            let state = if plugins.settings(plugin.id).is_some() {
+                CatalogState::Added
+            } else {
+                CatalogState::NotAdded
+            };
+            integrations.push(crate::plugins::catalog_entry(&plugin, state, watch));
+        }
         Ok(CatalogResponse { integrations })
     }
 
@@ -1932,6 +1977,12 @@ impl IntegrationAdmin for HubIntegrationAdmin {
     }
 
     async fn settings(&self, id: &str) -> AdminResult<IntegrationSettings> {
+        {
+            let books = self.inner.books.lock().await;
+            if let Some(plugin) = self.inner.plugin(&books, id) {
+                return crate::plugins::manage::settings(&self.inner.runtime, &plugin);
+            }
+        }
         let config = self.inner.runtime.config();
         // A part of the hub has no form: its settings are what totem.toml says, none here.
         if let Some(part) = hub_part(id) {
