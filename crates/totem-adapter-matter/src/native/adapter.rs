@@ -1556,7 +1556,7 @@ fn flush_report_batches(
         let delta = projector.apply_reports(reports);
         for mount in delta.mounts {
             if let Err(err) = ensure_mounted(rt, shared, node, mount) {
-                warn!(node = %node, error = %err, "failed to mount Matter endpoint Thing");
+                warn!(node = %node, error = %err, "could not add Matter device");
             }
         }
         for (ep_id, schema, payload) in delta.facts {
@@ -1644,7 +1644,7 @@ fn emit_endpoint_fact(
                 endpoint = ep_id.get(),
                 schema = %schema,
                 error = %err,
-                "failed to emit Matter Fact"
+                "could not report Matter state"
             );
         }
     }
