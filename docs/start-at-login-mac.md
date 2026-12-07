@@ -6,7 +6,7 @@ when you run `totemd` yourself, and needs no `sudo`.
 
 ## Set it up
 
-Install `totemd` first ([Install from source](install.md)). If a hub is running in a terminal,
+Install `totemd` first ([Install](install.md)). If a hub is running in a terminal,
 stop it, then run the script from the top of the repository:
 
 ```sh

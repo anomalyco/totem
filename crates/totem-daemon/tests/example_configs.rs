@@ -315,13 +315,13 @@ fn readme_popular_integrations_are_in_the_catalog_and_added_as_it_says() {
     );
     let mut seen = std::collections::BTreeSet::new();
     for row in &rows {
-        let [name, connects, added, needs] = row.as_slice() else {
-            panic!("README popular row should have four cells: {row:?}");
+        let [name, connects, needs] = row.as_slice() else {
+            panic!("README popular row should have three cells: {row:?}");
         };
-        let entry = catalog
-            .get(name.as_str())
-            .unwrap_or_else(|| panic!("README names {name:?}, which is not an integration the hub has"));
-        assert_eq!(added, how_added(entry.add_method()), "README says {name} is added by {added:?}");
+        assert!(
+            catalog.contains_key(name.as_str()),
+            "README names {name:?}, which is not an integration the hub has"
+        );
         assert!(!connects.is_empty() && !needs.is_empty(), "README row for {name} is missing a cell");
         assert!(seen.insert(name.clone()), "README lists {name} twice");
         assert!(
@@ -373,11 +373,13 @@ fn integrations_index_lists_exactly_the_catalog() {
         .collect();
     assert_eq!(listed, catalog, "docs/integrations.md's index should list exactly the catalog");
 
-    // The README's status names the same integrations as run on real equipment.
+    // The README's top experimental note names the same integrations as run on real equipment.
     let readme = read(&workspace_root().join("README.md"));
-    let status = section(&readme, "Status").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let intro = readme.split("
+## ").next().unwrap_or(&readme);
+    let intro = intro.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     for name in &real {
-        assert!(status.contains(&name.to_lowercase()), "the README's Status should name {name} as run on real equipment");
+        assert!(intro.contains(&name.to_lowercase()), "the README intro should name {name} as run on real equipment");
     }
 
     let count = |method: AddMethod| {

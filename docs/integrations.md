@@ -1,37 +1,18 @@
 # Integrations reference
 
-Every built-in integration, in one place. Each entry says what it connects to, how you add it,
-what you need, a working configuration example and the settings you are most likely to change.
+Every built-in integration, with what it connects, how to add it, and a working `totem.toml`
+example. Addresses like `192.168.1.11` are placeholders for your own network.
 
-**Three ways to add one.** Most integrations are added from the app, under **Settings >
-Integrations > Add an integration**, or from the command line with
-`totem integrations add <id>`. 38 are added with a short form, and Philips Hue and Lutron Caseta
-pair with a button press on the bridge. The other 13 need choices a form cannot hold, such as
-rules, people or a cloud sign-in, so you set them up in the configuration file. The table below
-and each entry's **Add it** line say which. Any integration can also be written in the
-configuration file; the steps are in
-[Add your first devices](adding-devices.md#add-one-in-the-configuration-file).
-`totem integrations available <id>` lists the settings an integration's form takes.
+Most integrations can be added from **Settings > Integrations** in the app or with
+`totem integrations add <id>` (run `totem integrations available <id>` to list fields): 38 are
+added with a short form, and Philips Hue and Lutron Caseta pair with the bridge. The other 13
+need settings better kept in `totem.toml`, such as rules, people, or a cloud sign-in. Any
+integration can also be configured in `totem.toml` (see
+[Add your first devices](adding-devices.md#add-one-in-the-configuration-file)).
 
-**Changing devices later.** The integration's **Change** button in the app, or
-`totem integrations change <id> --set devices.2.name="Front Porch"`, changes only what you
-change:
-
-- A device's name is kept exactly as you type it, in any language, and the device list, the
-  app and Apple Home show it that way, with a channel's number or a part's name after it
-  ("Café Strip 2", "Café Strip Battery"). Renaming a device keeps it
-  the same device: its room, routines, scenes, history and saved password stay with it. A device
-  you take off the list and a different one you add is a new device.
-- A password or key saved for a device follows it through any change of its other settings: a
-  new name, a new address on your home network, or a type it still belongs to. The settings say
-  a password is saved only while the hub can use it; when it cannot, they say it is not saved,
-  so you can enter it again.
-- Some settings belong to one type of device, like the password of a Reolink camera in Frigate
-  or the account of a Tapo plug in TP-Link. The form and `totem integrations available <id>`
-  show them only for that type, and they are required only for it.
-
-Every example on this page is loaded by the hub's own configuration loader in an automated test,
-so it is valid for this version. Addresses like `192.168.1.11` are placeholders for your own.
+Editing an integration (**Change settings** or `totem integrations change <id>`) updates only
+the fields you pass; renaming a device or changing its IP keeps its room, routines, scenes,
+history, and saved credentials.
 
 ## All integrations
 

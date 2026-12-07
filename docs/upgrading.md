@@ -1,19 +1,43 @@
 # Upgrading
 
-Totem is at version 0.1.0 and has no release packages. You upgrade by building a newer version
-from the repository. What changed is in [CHANGELOG.md](../CHANGELOG.md).
+What changed in each version is listed in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Before you upgrade
 
-Make a backup and check it opens:
+Create and verify an encrypted backup first:
 
 ```sh
 totemd backup create --passphrase-stdin --output ~/totem-backups/before-upgrade.totembak
 totemd backup verify --passphrase-stdin --archive ~/totem-backups/before-upgrade.totembak
 ```
 
-The hub's data files carry no version marker, so a newer hub cannot tell you whether it
-understands an older data folder. The backup is how you go back.
+The hub's data files carry no schema version marker, so a backup is how you roll back cleanly.
+
+## From a release archive
+
+Download and extract the new archive from
+[GitHub Releases](https://github.com/anomalyco/totem/releases/latest) over your install prefix:
+
+```sh
+curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
+```
+
+Restart `totemd` and reload the app in your browser.
+
+## Docker
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+The `totem-data` volume is kept.
+
+## Service install
+
+Update the binaries and web app (from a release archive or source build) and re-run
+`sudo deploy/install.sh`. The script replaces the binaries and web app, keeps
+`/etc/totem/totem.toml` and `/var/lib/totem`, validates the configuration, and restarts the hub.
 
 ## From source
 
@@ -22,43 +46,18 @@ cd totem
 git pull
 cargo install --locked --path crates/totem-daemon
 cargo install --locked --path crates/totem-cli
+cargo install --locked --path crates/totem-mcp
 apps/totem-ui/web/build.sh "${CARGO_HOME:-$HOME/.cargo}/share/totem/ui"
 ```
 
-Then stop the hub and start it again. Reload the app in your browser so it picks up the new web
-app.
-
-If `build.sh` says it needs a different `wasm-bindgen` version, install the version it names.
-
-## Service install
-
-```sh
-cd totem
-git pull
-cargo build --release --locked -p totem-daemon -p totem-cli
-apps/totem-ui/web/build.sh
-sudo deploy/install.sh
-```
-
-The script replaces the programs and the web app, keeps `/etc/totem/totem.toml` and
-`/var/lib/totem`, checks the configuration and restarts the hub.
-
-## Docker
-
-```sh
-cd totem
-git pull
-docker compose up -d --build
-```
-
-The `totem-data` volume is kept.
+Stop and restart `totemd`, then reload the app in your browser.
 
 ## After upgrading
 
-Run `totemd check`. A new version may refuse a setting it no longer knows; the message names
-the section, the setting and the fix.
+Run `totemd check`. If a new version changed or removed a setting, `totemd check` names the
+section, key, and fix.
 
 ## Going back
 
-Build the previous version (`git checkout <previous commit>`), install it as above, and restore
-the backup you made before upgrading ([Backup and restore](backup-and-restore.md#restore)).
+Reinstall the previous release (or `git checkout <previous commit>` and rebuild), then restore
+your backup ([Backup and restore](backup-and-restore.md#restore)).

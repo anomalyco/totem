@@ -1,7 +1,7 @@
 # The command line
 
 `totem` controls your home from a terminal. It uses the same API as the app, with the same
-access rules. It is installed with the hub; see [Install from source](install.md).
+access rules. It is installed with the hub; see [Install](install.md).
 
 ## Signing in
 

@@ -2,40 +2,26 @@
 
 ## First steps
 
-1. **Check the configuration.**
+1. **Validate the configuration:**
 
    ```sh
    totemd check
    ```
 
-   It names the configuration file, the data folder, the state and vault files, the web app
-   folder, whether a hub is running, and the integrations that will start. It applies the same
-   rules the hub applies when it starts each integration, so it also lists the ones that will
-   not start: a saved password that is not in the vault where the integration reads it, an
-   address outside your home network, or two integrations this version cannot run together.
-   Problems come with the section, the setting and a fix. Exit code 0 means OK, 2 means the
-   configuration needs fixing.
+   Prints the active configuration file, data folder, state and vault files, web app folder,
+   whether a hub is running, and which integrations will start. Any missing vault secret, invalid
+   address, or unknown setting is reported with its section, key, and fix. Exit code `0` means OK;
+   exit code `2` means the configuration needs fixing.
 
-2. **Read the startup summary.** The hub is up at once and prints which integrations run, which
-   are still reaching their devices, and any that already have a problem. Each one still
-   starting says in the lines below when it works, or what is wrong:
-
-   ```text
-   Totem 0.1.0 is running
-     Open      http://127.0.0.1:8787
-     Sign in   run `totemd token` for a one-click link
-     Running   1 integration
-     Starting  Philips Hue (each says here when it works, or what is wrong)
-   12:00:05 WARN  Philips Hue is not working: Could not connect: nothing is answering at that address. It keeps trying on its own
-   ```
-
-3. **Look at Settings > Integrations in the app**, or run `totem integrations`. Each
-   integration says how it is doing, with the reason when something is wrong. The words are
-   explained [below](#what-the-integration-states-mean).
+2. **Check live status and integrations:**
 
    ```sh
+   totem status
    totem integrations
    ```
+
+   `totem status` summarizes the hub and lists any `Problem` line. `totem integrations` shows each
+   integration's state and error detail:
 
    ```text
    Integration       State     Detail
@@ -43,72 +29,54 @@
    MQTT              Retrying  Could not connect: the device did not answer in time
    ```
 
+   You can also query `curl -s http://127.0.0.1:8787/v1/health` (returns `ok` when every
+   integration is healthy, or `degraded` when at least one is failing or retrying; sends `401` if
+   you pass an invalid token).
+
 ## What the integration states mean
 
 | In the app | In `totem` | What it means |
 | --- | --- | --- |
-| Starting | Starting | The integration was added a moment ago, or the hub is starting. |
-| Working | Running | Connected, and its devices report. |
-| Reconnecting | Retrying | It cannot reach its device or service. The reason is shown beside it. The hub tries again after 5 seconds, then 10, 20 and so on, up to every 5 minutes. |
-| Not working | Not working | It could not start, or stopped with an error. The reason is shown beside it, and the hub tries again. |
-| Turned off | Stopped | You turned it off. Its settings are kept. |
+| Starting | Starting | The hub is starting or the integration was just added. |
+| Working | Running | Connected, and all devices are answering. |
+| Partly working | Running (with detail) | Running, but one or more devices in this integration are not answering. |
+| Not working | Retrying / Not working | Cannot start or reach its device. The reason is shown beside it. The hub retries with exponential backoff from 5 seconds up to every 5 minutes. |
+| Turned off | Stopped | Turned off by you; settings are kept. |
 
-An integration that is not working never stops the hub or the other integrations. `totem status`
-and the app's Home screen tell you when one needs attention:
-
-```text
-Hub           Totem 0.1.0 at http://127.0.0.1:8787
-Status        Running, something needs attention
-Integrations  2 integrations, 1 needs attention
-Devices       0 devices in 0 rooms
-Approvals     Nothing waiting
-Problem       MQTT: Could not connect: the device did not answer in time
-```
+A failing integration never stops the hub or other integrations.
 
 ## Logs
 
-- Run from a terminal: the hub writes to the terminal, one line per message:
-  `15:18:40 WARN  MQTT is not working: Could not connect: the device did not answer in time. It keeps trying on its own`
-- Service install: `journalctl -u totem -f`
-- Docker: `docker compose logs -f totem`
+- **Foreground terminal:** written straight to stdout/stderr.
+- **macOS login agent:** `tail -f ~/Library/Logs/totem/totemd.log`
+- **Linux systemd service:** `journalctl -u totem -f`
+- **Docker:** `docker compose logs -f totem`
 
-More detail: set `log_level = "debug"` under `[daemon]` and restart; debug lines also carry the
-details behind each message (attempts, the raw error) as `key=value`. For a log collector, set
-`log_format = "json"`, which keeps every detail on every line. The same message is not repeated more than once a minute.
-
-## Health
-
-```sh
-curl -s http://127.0.0.1:8787/v1/health
-```
-
-```text
-{"status":"degraded","version":"0.1.0","integrations":{"running":1,"failed":1},...}
-```
-
-`ok` means every integration is working. `degraded` means at least one is retrying; the hub
-itself works. This address needs no access token; one that is sent must be valid, or the answer
-is `401`.
+Set `log_level = "debug"` under `[daemon]` and restart for raw errors and attempt counts, or
+`log_format = "json"` for structured logs. Identical log lines are rate-limited to once per
+minute.
 
 ## Common problems
 
 ### The hub will not start
 
-The message names the part that failed, the setting and the fix. Exit code 1.
+Startup failures print the failing part, the setting, and the fix, and exit with code `1`:
 
 ```text
-Totem could not start its HTTP listener: Port 8787 is already in use by another program
+Totem could not start its HTTP listener: port 8787 is already in use by another program
   Setting: [daemon] bind_addr
   Fix: stop the other program (or another hub) using port 8787, or set a different port in [daemon] bind_addr
 ```
 
 ```text
-Totem could not start its data folder: Another hub is already running with the data folder ~/.local/share/totem
+Totem could not start its data folder: another hub is already running with the data folder ~/.local/share/totem
   Setting: [daemon] data_dir
   Fix: stop the other hub first, or give this one its own data_dir
 ```
 
 ### A setting is refused
+
+Configuration problems exit with code `2` and name the exact section, key, and fix:
 
 ```text
 Problem in totem.toml
@@ -130,32 +98,39 @@ Problem in totem.toml
 
 ### An integration is not working
 
-The hub keeps running and tries again after 5 seconds, then 10, 20 and so on, up to every 5
-minutes. Fix the cause, and it recovers on its own. For an integration added from the app,
-select it in **Settings > Integrations** and choose **Change settings** to correct its address.
-Common reasons:
+The hub keeps running and retries from 5 seconds up to every 5 minutes. Fix the underlying cause
+and it recovers on its own. For integrations added in the app, open **Settings > Integrations**
+and choose **Change settings** to update an address or credential.
 
-- **Could not connect: nothing is answering at that address.** The device is off, or the address
-  you gave is wrong. Give the device a fixed address in your router.
-- **Could not connect: the device did not answer in time.** Wrong address, or a firewall between
-  the hub and the device.
-- **A saved sign-in it needs is missing from the vault.** Run `totemd check`: it names the value
-  and gives the `totemd vault seal-secret` command that saves it where the hub reads it (for a
-  device's key, `/adapters/<the device's name>`). Then restart.
-- **The device refused the saved sign-in.** The key or password is wrong or was reset. Save it
-  again.
-- **Its address is not on your home network, so the hub will not send its saved key there.**
-  Device integrations accept only home network addresses (such as `192.168.x.x`, `10.x.x.x` or
-  `172.16.x.x` to `172.31.x.x`). Fix the device address, and `allowed_cidrs` if you set it in the
-  configuration file.
-- **The bridge did not see the button press.** While pairing Philips Hue or Lutron Caseta, press
-  the button on the bridge, then select **Continue** within the time the app gives.
+- **`Could not connect: nothing is answering at that address.`** The device is off or the address
+  is wrong. Assign the device a fixed IP in your router.
+- **`Could not connect: the device did not answer in time.`** Wrong address, device unreachable,
+  or a firewall between the hub and the device.
+- **`A saved sign-in it needs is missing from the vault.`** Run `totemd check`; it names the
+  missing secret and prints the exact `totemd vault seal-secret` command (for per-device secrets,
+  the owner is `/adapters/<device name>`). Restart after saving it.
+- **`The device refused the saved sign-in.`** The key or password is wrong or was reset on the
+  device. Save it again.
+- **`Its address is not on your home network, so the hub will not send its saved key there.`**
+  Device integrations accept only private LAN addresses (`192.168.x.x`, `10.x.x.x`, or
+  `172.16.x.x` to `172.31.x.x`). Update the device address (and `allowed_cidrs` if configured in
+  `totem.toml`).
+- **`The bridge did not see the button press.`** During Philips Hue or Lutron Caseta pairing, press
+  the physical button on the bridge and select **Continue** (or run `totem integrations continue`)
+  within the pairing window.
 
-### The browser shows "Totem is running" and "The web app is not installed"
+### Some devices of an integration do not answer
 
-The hub did not find the web app's files. Build them as described in
-[Install from source](install.md#add-the-web-app), or set `ui_dir` under `[daemon]`. The `Web app`
-line of `totemd check` says which folder the hub uses.
+When one device of a multi-device integration stops answering, the app shows **Partly working**
+with a message such as `1 of 2 devices is not answering`, while the remaining devices keep
+working. Check that device's power and IP address.
+
+### The browser shows "The web app is not installed on this hub"
+
+The hub could not find `index.html` in its web app folder. Run `totemd check` to see the path it
+checked (`Web app`). Ensure `share/totem/ui` from the release archive is installed next to the
+`bin/` folder holding `totemd`, set `ui_dir` under `[daemon]`, or build the web app as described
+in [Install](install.md#add-the-web-app).
 
 ### The app says the access token is not valid
 
@@ -163,40 +138,86 @@ line of `totemd check` says which folder the hub uses.
 That access token is not valid. Check it, or sign in again.
 ```
 
-Run `totemd token` on the hub's computer and sign in again with the new link. This happens after
-the hub made a new access token (the file was deleted and the hub restarted) or you restored a
-different data folder.
+Run `totemd token` on the hub machine and open the new sign-in link. This happens after
+`access-token` was regenerated or a different data folder was restored.
 
-If the `access-token` file was deleted or replaced while the hub is running, the running hub
-still uses the token it started with, so `totemd token` does not make a new one; it says:
+If `access-token` was deleted while the hub is still running, `totemd token` refuses to create a
+mismatched file and tells you to restart the hub:
 
 ```text
 The hub's access token file ~/.local/share/totem/access-token is missing, but the running hub still uses the token it started with, so a new file would not let anyone in. Restart the hub: ...
 ```
 
-Restart the hub. It then makes a new access token, and every app, phone and browser signs in
-again with the link from `totemd token`. To keep the old sign-ins instead, put the
-`access-token` file back from a backup before you restart.
+Restart the hub to generate a fresh token (all clients sign in again), or restore the previous
+`access-token` file from backup before restarting.
 
-### The app cannot reach the hub from my phone
+### Vault key missing, changed, or unreadable
 
-The hub listens on `127.0.0.1` by default, which only the hub's own computer can reach. Set
-`bind_addr = "0.0.0.0:8787"` under `[daemon]`, restart, and open `http://<hub's address>:8787`. With
-Docker, also publish the port on all interfaces (see [Install with Docker](install-docker.md)).
+If `<data_dir>/vault.key` is deleted, replaced, or unreadable:
 
-### The service keeps stopping
+- While the hub is running, it flags the vault on the status board (`totem status`) so you can fix
+  it before restarting.
+- On start (or `totemd check`), the hub refuses to open `vault.bin` with
+  `the vault at ... exists but its key file ... is missing` or
+  `the vault key in ... is not the key that sealed this vault`.
 
-`systemctl status totem` shows the exit code. Code 2 is a configuration problem and systemd does
-not retry it: run `sudo -u totem totemd check --config /etc/totem/totem.toml`.
+Restore the original `vault.key` from backup, or set `passphrase` under `[vault]` to the
+passphrase that sealed the vault.
 
-### Some devices of an integration do not answer
+### Permission denied on `data_dir` or `access-token`
 
-When one device of several stops answering, the integration stays **Working** in the app and
-says how many are not answering, such as "1 of 2 devices is not answering". Check that device's
-power and address.
+- **CLI or app cannot read `access-token`:** On a Linux systemd install, `access-token` is owned
+  by user `totem` (`0600`). Run `sudo -u totem totemd token --config /etc/totem/totem.toml` to get
+  the sign-in link, or mint a dedicated token with `totemd access mint` and pass `--token` /
+  `TOTEM_TOKEN`.
+- **Hub cannot lock or write `data_dir`:** Ensure the user running `totemd` owns and can write to
+  the configured `[daemon] data_dir` and database files.
+
+### The app cannot reach the hub from another device
+
+The hub listens on `127.0.0.1:8787` by default. Set `bind_addr = "0.0.0.0:8787"` under `[daemon]`,
+restart, and open `http://<hub address>:8787`. In Docker, publish `"8787:8787"` (or use
+`network_mode: host` on Linux; see [Install with Docker](install-docker.md)).
+
+### The hub refuses a hostname or reverse proxy (`421` / `403`)
+
+```text
+This hub does not answer to the name totem.home.arpa. If you reach the hub by that name, add "totem.home.arpa" to allowed_hosts under [daemon] in totem.toml and restart the hub.
+```
+
+By default, the hub answers only to `localhost`, `.localhost`, and numeric IP addresses. If you
+open it by a LAN hostname or behind a reverse proxy, add that host under `[daemon]`:
+
+```toml
+[daemon]
+allowed_hosts = ["totem.home.arpa"]
+```
+
+Restart the hub. Changes from an unlisted origin are also rejected with `403`; see
+[Remote access](remote-access.md#behind-a-reverse-proxy).
+
+### The web app is slow or will not start over plain HTTP (Safari and LAN browsers)
+
+Opening `http://<hub address>:8787` over plain HTTP on your LAN is not a browser secure context,
+so WebGPU is unavailable. Totem falls back to WebGL2 on the GPU, which works over plain HTTP.
+
+- **Sluggish rendering or high CPU (especially in Safari):** if hardware WebGL2 is disabled or
+  unavailable, the app falls back to CPU drawing. Enable hardware acceleration / WebGL2 in browser
+  settings, or put the hub behind HTTPS (which enables WebGPU).
+- **`Totem couldn't start in this browser`:** use a current version of Chrome, Edge, Firefox, or
+  Safari with JavaScript and WebAssembly enabled.
+
+### The systemd service stops or keeps restarting
+
+Check `systemctl status totem` and `journalctl -u totem -n 50`:
+
+- **Exit code `2` (stopped immediately):** configuration error. systemd does not restart on exit
+  code `2` (`RestartPreventExitStatus=2`). Run
+  `sudo -u totem totemd check --config /etc/totem/totem.toml` to see the exact fix.
+- **Exit code `1` (restarts every 5 seconds):** runtime startup error such as a port conflict,
+  unreadable `vault.key`, or data-folder permission error. Check `journalctl -u totem -f`.
 
 ## Still stuck
 
-Open an issue at <https://github.com/anomalyco/totem/issues> with the output of `totemd check`
-and the log lines around the problem. Remove access tokens, passwords and addresses you do not
-want to share first.
+Open an issue at <https://github.com/anomalyco/totem/issues> with the output of `totemd check` and
+the log lines around the problem. Remove access tokens, passwords, and private addresses first.

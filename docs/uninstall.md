@@ -5,24 +5,33 @@ apps and switches.
 
 Make a backup first if you might come back ([Backup and restore](backup-and-restore.md)).
 
-## Installed from source
+## Release archive
 
 Stop the hub (Ctrl+C). If it starts at login on a Mac, run `deploy/macos/start-at-login.sh --remove`
-instead. Then:
+instead. Then remove the binaries and web app from your install prefix:
 
 ```sh
-cargo uninstall totem-daemon
-cargo uninstall totem-cli
-rm -rf "${CARGO_HOME:-$HOME/.cargo}/share/totem"
+rm -f ~/.local/bin/totemd ~/.local/bin/totem ~/.local/bin/totem-mcp
+rm -rf ~/.local/share/totem/ui
 ```
 
-That removes the programs and the web app. Your configuration and data stay. To delete them too:
+Your configuration (`~/.config/totem`) and data (`~/.local/share/totem`) stay until you delete
+them:
 
 ```sh
 rm -rf ~/.config/totem ~/.local/share/totem
 ```
 
-This deletes your devices, routines, vault and access token for good.
+This deletes your devices, routines, vault and access token permanently.
+
+## Installed from source
+
+```sh
+cargo uninstall totem-daemon
+cargo uninstall totem-cli
+cargo uninstall totem-mcp
+rm -rf "${CARGO_HOME:-$HOME/.cargo}/share/totem"
+```
 
 ## Service install
 
@@ -41,7 +50,7 @@ sudo deploy/uninstall.sh --purge
 
 ```sh
 docker compose down
-docker image rm totem
+docker image rm ghcr.io/anomalyco/totem
 ```
 
 Your data stays in the `totem-data` volume. To delete it:

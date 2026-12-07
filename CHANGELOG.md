@@ -5,7 +5,7 @@ All notable changes to Totem are listed here, newest first. Versions follow
 
 ## 0.1.0 (not yet released)
 
-The first version. Totem is built from source; there are no packaged releases.
+The first version.
 
 ### The hub
 

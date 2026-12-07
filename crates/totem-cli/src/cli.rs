@@ -436,9 +436,9 @@ pub enum IntegrationsCommand {
     Found,
 
     /// Add an integration, for example: totem integrations add sun --set latitude=52.37 --set longitude=4.90
-    #[command(after_help = "Passwords and keys are never given with --set. Give them with \
---secret-env KEY=VARIABLE or --secret-stdin KEY, or leave them out and totem asks for them. \
-Run totem integrations available <name> to see an integration's settings.")]
+    #[command(after_help = "Pass secrets with --secret-env KEY=VARIABLE or --secret-stdin KEY, \
+or omit them to be prompted. Run totem integrations available <name> to see an integration's \
+settings.")]
     Add {
         /// The integration: its name or id. Leave it out with --found.
         #[arg(value_name = "INTEGRATION")]
@@ -452,7 +452,7 @@ Run totem integrations available <name> to see an integration's settings.")]
         settings: SettingArgs,
     },
 
-    /// Go on with a pairing after doing what it asked, such as pressing a button on the bridge
+    /// Finish a pending pairing after completing the device prompt
     Continue {
         /// The pairing id that `totem integrations add` printed
         #[arg(value_name = "PAIRING")]

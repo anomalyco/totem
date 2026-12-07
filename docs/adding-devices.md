@@ -184,9 +184,9 @@ The devices appear on the app's Home screen, and in the terminal:
 totem devices
 ```
 
-If the integration cannot reach the device, the hub keeps running. **Settings > Integrations**
-shows **Reconnecting** with the reason, and the hub tries again after 5 seconds, then less often,
-up to every 5 minutes. See [Troubleshooting](troubleshooting.md#an-integration-is-not-working).
+If an integration cannot reach its device, the hub keeps running. **Settings > Integrations**
+shows **Not working** with the reason, and the hub retries from 5 seconds up to every 5 minutes.
+See [Troubleshooting](troubleshooting.md#an-integration-is-not-working).
 
 ## Next
 

@@ -4,8 +4,8 @@ One topic per page. Start at the top if this is your first time.
 
 ## Get started
 
-- [Install from source](install.md): build the hub and the web app on macOS or Linux.
-- [Install with Docker](install-docker.md): run the hub in a container.
+- [Install](install.md): install the hub, CLI, MCP server, and web app on macOS or Linux.
+- [Install with Docker](install-docker.md): run the hub in a container (`ghcr.io/anomalyco/totem`).
 - [Install as a service](install-systemd.md): run the hub at boot on a Linux machine.
 - [Start the hub at login](start-at-login-mac.md): run the hub whenever you are logged in to a Mac.
 - [First run and signing in](first-run.md): what the hub creates, and how you sign in.

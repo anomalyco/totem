@@ -53,8 +53,8 @@ Routines and scenes on your hub. See [Routines and scenes](routines-and-scenes.m
 
 ## Settings
 
-- **Integrations** lists every integration with its state, such as **Working** or
-  **Reconnecting** with the reason. **Add an integration** and **Found on your network** add new
+- **Integrations** lists every integration with its state (**Working**, **Partly working**, or
+  **Not working** with the reason). **Add an integration** and **Found on your network** add new
   ones; select one to change its settings, turn it off or remove it. See
   [Add your first devices](adding-devices.md#add-one-from-the-app) and
   [Troubleshooting](troubleshooting.md#what-the-integration-states-mean).

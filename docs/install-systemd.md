@@ -1,13 +1,13 @@
 # Install as a service (Linux with systemd)
 
-`deploy/install.sh` installs the hub as a service that starts at boot. It needs a Linux machine
-with systemd and the standard `useradd` and `runuser` tools, which Debian, Ubuntu, Fedora and
-Raspberry Pi OS all have.
+`deploy/install.sh` installs `totemd` as a systemd service that starts at boot. It requires a
+Linux machine with systemd, `useradd`, and `runuser` (Debian, Ubuntu, Fedora, Raspberry Pi OS).
 
-## Build
+## Prepare binaries and web app
 
-As your normal user, from the top of the repository (see [Install from source](install.md) for
-what you need):
+Either extract a Linux release archive from
+[GitHub Releases](https://github.com/anomalyco/totem/releases/latest), or build from source at
+the top of the repository (see [Install](install.md)):
 
 ```sh
 cargo build --release --locked -p totem-daemon -p totem-cli
@@ -24,14 +24,12 @@ sudo deploy/install.sh
 
 The script:
 
-- creates a system user and group called `totem`,
-- installs `totemd` and `totem` in `/usr/local/bin` and the web app in
-  `/usr/local/share/totem/ui`,
-- writes `/etc/totem/totem.toml` from `deploy/systemd/totem.toml`, unless you already have one,
-- installs `/etc/systemd/system/totem.service`, checks the configuration, and starts the hub.
+- creates a system user and group `totem`,
+- installs `totemd` and `totem` to `/usr/local/bin` and the web app to `/usr/local/share/totem/ui`,
+- writes `/etc/totem/totem.toml` from `deploy/systemd/totem.toml` if none exists,
+- installs `/etc/systemd/system/totem.service`, runs `totemd check`, and starts the service.
 
-The hub keeps its data in `/var/lib/totem`, listens on `127.0.0.1:8787` and needs no
-environment variables.
+Data lives in `/var/lib/totem`, and the hub binds `127.0.0.1:8787` with no environment variables.
 
 ## Sign in
 
@@ -39,36 +37,29 @@ environment variables.
 sudo -u totem totemd token --config /etc/totem/totem.toml
 ```
 
-Open the link on the same machine. To use the app from other devices, change `bind_addr` to
-`"0.0.0.0:8787"` in `/etc/totem/totem.toml`, then:
+Open the link on the same machine. To reach the app from other LAN devices, set
+`bind_addr = "0.0.0.0:8787"` in `/etc/totem/totem.toml`, validate, and restart:
 
 ```sh
 sudo -u totem totemd check --config /etc/totem/totem.toml
 sudo systemctl restart totem
 ```
 
-The sign-in link always names `127.0.0.1`. On another device, replace it with the hub's address
-on your network.
+Replace `127.0.0.1` in the sign-in link with the hub's LAN address when signing in from another
+device.
 
 ## Day to day
 
 - Status: `systemctl status totem`
 - Logs: `journalctl -u totem -f`
-- After you edit `/etc/totem/totem.toml`: `sudo systemctl restart totem`
+- After editing `/etc/totem/totem.toml`: `sudo systemctl restart totem`
 
 ## The service is locked down
 
-The unit runs the hub as `totem` with a read-only system, no access to home folders, no
-devices and no extra privileges. It may write only `/var/lib/totem`. Two integrations need
-more:
+The unit runs as user `totem` with a read-only filesystem, no home-directory access, no device
+nodes, and write access limited to `/var/lib/totem`. Two integrations need extra device access:
 
-- **Insteon** talks to a USB modem. Allow it with a drop-in:
-
-  ```sh
-  sudo systemctl edit totem
-  ```
-
-  and add:
+- **Insteon** (USB modem): add a drop-in with `sudo systemctl edit totem`:
 
   ```ini
   [Service]
@@ -78,17 +69,17 @@ more:
   SupplementaryGroups=dialout
   ```
 
-- **Bluetooth sensors** that use a radio on this machine need similar device access.
+- **Bluetooth sensors** (local radio): grant equivalent device access in a drop-in.
 
-Settings you add with `systemctl edit` survive upgrades.
+Drop-ins created with `systemctl edit` survive upgrades.
 
-If a configuration error stops the hub (exit code 2), systemd does not keep restarting it. Run
+On a configuration error (exit code `2`), systemd does not restart the unit. Run
 `sudo -u totem totemd check --config /etc/totem/totem.toml` to see the problem.
 
 ## Upgrade
 
-Pull, build again as above, and run `sudo deploy/install.sh` again. It replaces the programs and
-the web app and keeps your configuration and data.
+Update the binaries and web app, then re-run `sudo deploy/install.sh`. Your configuration and
+`/var/lib/totem` data are preserved.
 
 ## Remove
 
