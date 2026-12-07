@@ -348,6 +348,10 @@ async fn s2_inclusion_with_grant_and_pin_mounts_the_lock_as_critical() {
     let pin = commands(&mock).pop().expect("the PIN was sent");
     assert_eq!(pin.command, "controller.validate_dsk_and_enter_pin");
     assert_eq!(pin.frame["pin"], json!("01234"), "leading zeros are kept");
+    assert!(
+        !format!("{pin:?}").contains("01234"),
+        "a recorded command never prints the PIN"
+    );
 
     mock.push_node_added(door_lock_node(9), false);
     wait_for_status(
@@ -658,7 +662,8 @@ async fn older_servers_heal_the_network_instead() {
     )
     .await;
     ask_ok(&harness, json!({ "action": "stop_rebuilding_routes" })).await;
-    // Before schema 40 there is no bootstrap cancel; stopping inclusion is the best there is.
+    // Before schema 40 there is no bootstrap cancel: stopping at a prompt is refused without
+    // a frame, and the prompt stays answerable.
     ask_ok(&harness, json!({ "action": "begin_inclusion" })).await;
     old.push_controller_event(
         "grant security classes",
@@ -675,14 +680,21 @@ async fn older_servers_heal_the_network_instead() {
         }),
     )
     .await;
-    ask_ok(&harness, json!({ "action": "stop_inclusion" })).await;
+    let refused = ask_refused(&harness, json!({ "action": "stop_inclusion" })).await;
+    assert_eq!(refused["code"], json!("server_too_old"));
+    let body = ask_ok(
+        &harness,
+        json!({ "action": "grant_security_classes", "classes": ["s2_unauthenticated"] }),
+    )
+    .await;
+    assert_eq!(body["phase"], json!("bootstrapping"));
     assert_eq!(
         command_names(&old),
         [
             "controller.begin_healing_network",
             "controller.stop_healing_network",
             "controller.begin_inclusion",
-            "controller.stop_inclusion"
+            "controller.grant_security_classes"
         ]
     );
     old.shutdown();
@@ -762,6 +774,60 @@ async fn malformed_controller_events_and_refusals_leave_the_session_usable() {
         command_names(&mock),
         ["controller.begin_inclusion", "controller.stop_inclusion"]
     );
+
+    // The device was already found, so its security prompt still arrives. It is shown, and
+    // it can be cancelled, instead of leaving the device waiting until it joins unprotected.
+    mock.push_controller_event(
+        "grant security classes",
+        json!({ "requested": { "securityClasses": [2], "clientSideAuth": false } }),
+    );
+    wait_for_status(
+        &harness,
+        json!({
+            "phase": "awaiting_grant",
+            "strategy": "default",
+            "requested_classes": ["s2_access_control"],
+            "client_side_auth": false,
+            "last": { "kind": "inclusion_stopped" }
+        }),
+    )
+    .await;
+    // A refused cancel leaves the prompt in place.
+    mock.set_controller_result(Some(json!({ "success": false })));
+    let refused = ask_refused(&harness, json!({ "action": "stop_inclusion" })).await;
+    assert_eq!(refused["code"], json!("controller_command_failed"));
+    mock.set_controller_result(None);
+    let body = ask_ok(&harness, json!({ "action": "stop_inclusion" })).await;
+    assert_eq!(body["phase"], json!("idle"));
+    assert_eq!(
+        command_names(&mock)[2..],
+        [
+            "controller.cancel_secure_bootstrap_s2",
+            "controller.cancel_secure_bootstrap_s2"
+        ]
+    );
+
+    // A refused stop does not claim anything stopped.
+    ask_ok(&harness, json!({ "action": "begin_exclusion" })).await;
+    mock.push_controller_event("node removed", json!({ "node": { "nodeId": 40 } }));
+    wait_for_status(
+        &harness,
+        json!({ "phase": "idle", "last": { "kind": "node_removed", "node_id": 40 } }),
+    )
+    .await;
+    ask_ok(&harness, json!({ "action": "begin_exclusion" })).await;
+    mock.set_controller_result(Some(json!({ "success": false })));
+    let refused = ask_refused(&harness, json!({ "action": "stop_exclusion" })).await;
+    assert_eq!(refused["code"], json!("controller_command_failed"));
+    mock.set_controller_result(None);
+    wait_for_status(
+        &harness,
+        json!({ "phase": "excluding", "last": { "kind": "node_removed", "node_id": 40 } }),
+    )
+    .await;
+    ask_ok(&harness, json!({ "action": "stop_exclusion" })).await;
+    ask_ok(&harness, json!({ "action": "begin_inclusion" })).await;
+    ask_ok(&harness, json!({ "action": "stop_inclusion" })).await;
 
     // A server that refuses a command leaves the session where it was.
     mock.set_controller_result(Some(json!({ "success": false })));

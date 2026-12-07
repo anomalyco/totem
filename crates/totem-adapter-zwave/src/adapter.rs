@@ -84,7 +84,7 @@ use totem_adapter_sdk::{
 
 use crate::controller::{
     controller_result_refused, ControllerAction, ControllerCommand, ControllerEvent,
-    ControllerSnapshot, InclusionSession, InclusionSessionState, UNKNOWN_COMMAND_ERROR_CODE,
+    ControllerSnapshot, InclusionSession, Undo, UNKNOWN_COMMAND_ERROR_CODE,
 };
 use crate::protocol::{
     negotiate_schema_version, parse_server_message, sanitize_path_segment, ClientCommand,
@@ -978,10 +978,13 @@ struct PendingController {
     /// under their older name. Every other command (a PIN above all) is dropped, and its
     /// memory overwritten, as soon as it is on the wire.
     legacy_form: Option<ControllerCommand>,
-    previous: InclusionSessionState,
-    committed: InclusionSessionState,
+    /// What the commit changed, to put back if the server refuses.
+    undo: Undo,
     /// `true` when it went out under the pre-schema-32 route-rebuild name.
     legacy: bool,
+    /// `true` when the command carried a PIN: the server's free-text reason for refusing
+    /// it is then never logged or returned, in case it quotes what it was sent.
+    carried_pin: bool,
 }
 
 /// A route-rebuild command to send again under its older name.
@@ -1369,13 +1372,15 @@ async fn run_session(
                 let kind = match transition {
                     None => PendingKind::SetValue,
                     Some(transition) => {
-                        let (previous, sent) = live.session.commit(transition);
-                        let committed = live.session.state().clone();
+                        let (undo, sent) = live.session.commit(transition);
                         publish_status(deps.controller, &live.session);
                         PendingKind::Controller(PendingController {
+                            carried_pin: matches!(
+                                sent,
+                                ControllerCommand::ValidateDskAndEnterPin(_)
+                            ),
                             legacy_form: sent.has_legacy_form().then_some(sent),
-                            previous,
-                            committed,
+                            undo,
                             legacy: live.legacy_routes,
                         })
                     }
@@ -1715,6 +1720,11 @@ fn finish_controller_command(
 
     let detail = if result.success {
         "the controller refused".to_string()
+    } else if pending.carried_pin {
+        format!(
+            "error code '{}'",
+            result.error_code.as_deref().unwrap_or("unknown")
+        )
     } else {
         format!(
             "error code '{}': {}",
@@ -1722,7 +1732,7 @@ fn finish_controller_command(
             result.message.as_deref().unwrap_or("no detail provided")
         )
     };
-    if live.session.rollback(pending.previous, &pending.committed) {
+    if live.session.rollback(pending.undo) {
         publish_status(deps.controller, &live.session);
     }
     tracing::warn!(

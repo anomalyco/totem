@@ -1128,6 +1128,26 @@ pub struct InclusionSession {
     last: Option<ControllerOutcome>,
     /// Negotiated server schema version; decides which commands exist.
     schema_version: u32,
+    /// `true` after this session cancelled an S2 bootstrap, until the server reports how
+    /// that inclusion ended. A prompt that arrives in between is stale and is not followed.
+    bootstrap_cancelled: bool,
+}
+
+/// What one commit changed, kept so a refused command can be undone with
+/// [`InclusionSession::rollback`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undo {
+    previous: InclusionSessionState,
+    previous_last: Option<ControllerOutcome>,
+    committed: InclusionSessionState,
+    committed_last: Option<ControllerOutcome>,
+}
+
+impl Undo {
+    /// State the commit moved to.
+    pub fn committed(&self) -> &InclusionSessionState {
+        &self.committed
+    }
 }
 
 impl Default for InclusionSession {
@@ -1148,6 +1168,7 @@ impl InclusionSession {
             state: InclusionSessionState::Idle,
             last: None,
             schema_version,
+            bootstrap_cancelled: false,
         }
     }
 
@@ -1156,7 +1177,8 @@ impl InclusionSession {
     /// Inclusion mode resumes as `including` with the `default` strategy (the snapshot does
     /// not say which), exclusion mode as `excluding`, and a route rebuild as
     /// `rebuilding_routes`. `Busy` and `SmartStart` do not say what this client could stop,
-    /// so they resume as idle; the server refuses anything that does not fit.
+    /// so they resume as idle; the server refuses anything that does not fit, and a grant
+    /// or PIN prompt that arrives later is still followed (see [`InclusionSession::on_event`]).
     pub fn resume(schema_version: u32, snapshot: ControllerSnapshot) -> Self {
         let mut session = Self::for_schema_version(schema_version);
         session.state = match snapshot.inclusion {
@@ -1229,12 +1251,20 @@ impl InclusionSession {
                     InclusionSessionState::AwaitingGrant { .. }
                         | InclusionSessionState::AwaitingDskPin { .. }
                 );
-                let command =
-                    if prompting && self.schema_version >= CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION {
-                        ControllerCommand::CancelSecureBootstrap
-                    } else {
-                        ControllerCommand::StopInclusion
-                    };
+                let command = if !prompting {
+                    ControllerCommand::StopInclusion
+                } else if self.schema_version >= CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION {
+                    ControllerCommand::CancelSecureBootstrap
+                } else {
+                    // An older server has no way to abandon the device here. Saying "stopped"
+                    // would hide a prompt that still needs an answer, so the session stays
+                    // at the prompt.
+                    return Err(ControllerError::ServerTooOld {
+                        action: "stop_inclusion",
+                        schema_version: self.schema_version,
+                        needed: CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION,
+                    });
+                };
                 Transition {
                     next: InclusionSessionState::Idle,
                     command,
@@ -1315,25 +1345,33 @@ impl InclusionSession {
 
     /// Moves to the planned state once its command is on the wire.
     ///
-    /// Returns the previous state and the command, so a refused command can be undone with
+    /// Returns what changed and the command, so a refused command can be undone with
     /// [`InclusionSession::rollback`].
-    pub fn commit(&mut self, transition: Transition) -> (InclusionSessionState, ControllerCommand) {
+    pub fn commit(&mut self, transition: Transition) -> (Undo, ControllerCommand) {
+        let previous_last = self.last.clone();
         let previous = std::mem::replace(&mut self.state, transition.next);
         if let Some(outcome) = transition.outcome {
             self.last = Some(outcome);
         }
-        (previous, transition.command)
+        self.bootstrap_cancelled =
+            matches!(transition.command, ControllerCommand::CancelSecureBootstrap);
+        let undo = Undo {
+            previous,
+            previous_last,
+            committed: self.state.clone(),
+            committed_last: self.last.clone(),
+        };
+        (undo, transition.command)
     }
 
-    /// Undoes a commit whose command the server refused, unless an event has moved the
+    /// Undoes a commit whose command the server refused: the phase and the last outcome
+    /// both go back to what they were. Nothing is undone when an event has moved the
     /// session on since (the server's word wins). Returns `true` when it rolled back.
-    pub fn rollback(
-        &mut self,
-        previous: InclusionSessionState,
-        committed: &InclusionSessionState,
-    ) -> bool {
-        if &self.state == committed {
-            self.state = previous;
+    pub fn rollback(&mut self, undo: Undo) -> bool {
+        if self.state == undo.committed && self.last == undo.committed_last {
+            self.state = undo.previous;
+            self.last = undo.previous_last;
+            self.bootstrap_cancelled = false;
             true
         } else {
             false
@@ -1343,17 +1381,27 @@ impl InclusionSession {
     /// Forgets any operation in progress (the connection ended).
     pub fn reset(&mut self) {
         self.state = InclusionSessionState::Idle;
+        self.bootstrap_cancelled = false;
     }
 
     /// Applies a server event. Returns `true` when the published status changed.
     ///
     /// The server is authoritative about which mode the controller is in, so an
-    /// `inclusion started` while idle (another tool started it) is followed. Prompts that
-    /// need an answer from *this* client (`grant security classes`, `validate dsk and enter
-    /// pin`) are followed only while this session is including.
+    /// `inclusion started` while idle (another tool started it) is followed.
+    ///
+    /// A prompt (`grant security classes`, `validate dsk and enter pin`) means the server
+    /// is waiting for an answer, and an unanswered prompt lets the device join with less
+    /// security. So a prompt is followed while including and also while idle: that covers a
+    /// reconnect in the middle of a bootstrap and a stop sent after the device was found.
+    /// The one exception is a prompt that arrives after this session cancelled the
+    /// bootstrap; that one is stale. Prompts never interrupt an exclusion or a route
+    /// rebuild.
     pub fn on_event(&mut self, event: &ControllerEvent) -> bool {
         let before = (self.state.clone(), self.last.clone());
-        let strategy = self.state.inclusion_strategy();
+        let strategy = self.state.inclusion_strategy().or_else(|| {
+            (self.state == InclusionSessionState::Idle && !self.bootstrap_cancelled)
+                .then_some(InclusionStrategy::Default)
+        });
         match event {
             ControllerEvent::InclusionStarted { strategy: started } => {
                 if self.state == InclusionSessionState::Idle {
@@ -1458,6 +1506,16 @@ impl InclusionSession {
                     });
                 }
             }
+        }
+        // The cancelled bootstrap is over once the server says how the inclusion ended, or
+        // once anything else is in progress.
+        if self.state != InclusionSessionState::Idle
+            || matches!(
+                event,
+                ControllerEvent::NodeAdded { .. } | ControllerEvent::InclusionFailed
+            )
+        {
+            self.bootstrap_cancelled = false;
         }
         before != (self.state.clone(), self.last.clone())
     }
@@ -1938,17 +1996,31 @@ mod tests {
             &ControllerCommand::StopInclusion
         );
 
-        // A server older than schema 40 has no cancel command; stop inclusion instead.
+        // A server older than schema 40 has no cancel command. Stopping at a prompt is
+        // refused, so the prompt stays answerable instead of being reported as stopped.
         let mut old = InclusionSession::for_schema_version(39);
         let started = old.plan(begin(InclusionStrategy::SecurityS2)).unwrap();
         old.commit(started);
+        assert_eq!(
+            old.plan(ControllerAction::StopInclusion).unwrap().command(),
+            &ControllerCommand::StopInclusion,
+            "before a device answers, an older server can still stop"
+        );
         old.on_event(&ControllerEvent::ValidateDskAndEnterPin {
             partial_dsk: partial_dsk(),
         });
         assert_eq!(
-            old.plan(ControllerAction::StopInclusion).unwrap().command(),
-            &ControllerCommand::StopInclusion
+            old.plan(ControllerAction::StopInclusion),
+            Err(ControllerError::ServerTooOld {
+                action: "stop_inclusion",
+                schema_version: 39,
+                needed: CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION,
+            })
         );
+        assert_eq!(old.state().phase(), "awaiting_dsk_pin");
+        assert!(old
+            .plan(ControllerAction::EnterDskPin { pin: pin("11111") })
+            .is_ok());
         assert!(!old.uses_legacy_route_names());
         assert!(InclusionSession::for_schema_version(31).uses_legacy_route_names());
     }
@@ -2053,25 +2125,126 @@ mod tests {
             partial_dsk: partial_dsk()
         }));
         assert_eq!(session.state(), &InclusionSessionState::Idle);
+        // Once the server says how that inclusion ended, the next prompt is a new one.
+        session.on_event(&ControllerEvent::InclusionFailed);
+        assert!(session.on_event(&ControllerEvent::ValidateDskAndEnterPin {
+            partial_dsk: partial_dsk()
+        }));
+        assert_eq!(session.state().phase(), "awaiting_dsk_pin");
+    }
+
+    #[test]
+    fn prompts_are_followed_from_idle_so_a_device_never_waits_unanswered() {
+        let grant_prompt = ControllerEvent::GrantSecurityClasses {
+            requested_classes: all_s2(),
+            client_side_auth: false,
+        };
+
+        // A reconnect in the middle of a bootstrap resumes as idle (the server only says
+        // "busy"); the prompt that follows must still reach a person.
+        let mut resumed = InclusionSession::resume(
+            MAX_SUPPORTED_SCHEMA_VERSION,
+            ControllerSnapshot::parse(Some(&json!({ "inclusionState": 3 }))),
+        );
+        assert_eq!(resumed.state(), &InclusionSessionState::Idle);
+        assert!(resumed.on_event(&grant_prompt));
+        assert_eq!(resumed.state().phase(), "awaiting_grant");
+        assert_eq!(
+            resumed
+                .plan(ControllerAction::StopInclusion)
+                .unwrap()
+                .command(),
+            &ControllerCommand::CancelSecureBootstrap
+        );
+
+        // Stopping after the device was found only leaves inclusion mode; the device's
+        // prompt still arrives and can be answered or cancelled.
+        let mut session = InclusionSession::new();
+        let started = session.plan(begin(InclusionStrategy::SecurityS2)).unwrap();
+        session.commit(started);
+        session.on_event(&ControllerEvent::NodeFound);
+        let stop = session.plan(ControllerAction::StopInclusion).unwrap();
+        assert_eq!(stop.command(), &ControllerCommand::StopInclusion);
+        session.commit(stop);
+        assert_eq!(session.state(), &InclusionSessionState::Idle);
+        assert!(session.on_event(&grant_prompt));
+        assert_eq!(session.state().phase(), "awaiting_grant");
+        // A lock's Access Control class is still protected on this path.
+        assert_eq!(
+            session
+                .plan(ControllerAction::GrantSecurityClasses {
+                    classes: vec![SecurityClass::S2Authenticated],
+                    allow_downgrade: false,
+                })
+                .unwrap_err()
+                .code(),
+            "downgrade_not_approved"
+        );
+
+        // Prompts never interrupt an exclusion or a route rebuild.
+        let mut excluding = InclusionSession::new();
+        let exclude = excluding.plan(ControllerAction::BeginExclusion).unwrap();
+        excluding.commit(exclude);
+        assert!(!excluding.on_event(&grant_prompt));
+        assert_eq!(excluding.state(), &InclusionSessionState::Excluding);
     }
 
     #[test]
     fn rollback_undoes_a_refused_command_unless_the_server_moved_on() {
         let mut session = InclusionSession::new();
         let exclude = session.plan(ControllerAction::BeginExclusion).unwrap();
-        let (previous, _) = session.commit(exclude);
-        let committed = session.state().clone();
-        assert!(session.rollback(previous, &committed));
+        let (undo, _) = session.commit(exclude);
+        assert_eq!(undo.committed(), session.state());
+        assert!(session.rollback(undo));
         assert_eq!(session.state(), &InclusionSessionState::Idle);
 
         let exclude = session.plan(ControllerAction::BeginExclusion).unwrap();
-        let (previous, _) = session.commit(exclude);
-        let committed = session.state().clone();
+        let (undo, _) = session.commit(exclude);
         session.on_event(&ControllerEvent::NodeRemoved { node_id: 4 });
-        assert!(!session.rollback(previous, &committed));
+        assert!(!session.rollback(undo));
         assert_eq!(
             session.last(),
             Some(&ControllerOutcome::NodeRemoved { node_id: 4 })
+        );
+    }
+
+    #[test]
+    fn a_refused_stop_does_not_claim_anything_stopped() {
+        // The stop is refused: the phase and the last outcome both go back.
+        let mut session = InclusionSession::new();
+        let exclude = session.plan(ControllerAction::BeginExclusion).unwrap();
+        session.commit(exclude);
+        let stop = session.plan(ControllerAction::StopExclusion).unwrap();
+        let (undo, _) = session.commit(stop);
+        assert_eq!(session.last(), Some(&ControllerOutcome::ExclusionStopped));
+        assert!(session.rollback(undo));
+        assert_eq!(session.state(), &InclusionSessionState::Excluding);
+        assert_eq!(session.last(), None);
+
+        // A refused cancel leaves the prompt in place and later prompts still followed.
+        let mut session = awaiting_grant();
+        let cancel = session.plan(ControllerAction::StopInclusion).unwrap();
+        let (undo, _) = session.commit(cancel);
+        assert!(session.rollback(undo));
+        assert_eq!(session.state().phase(), "awaiting_grant");
+        assert_eq!(session.last(), None);
+
+        // The server reported an outcome that left the phase unchanged before the refusal
+        // arrived: its word wins and nothing is undone.
+        let mut session = InclusionSession::new();
+        let started = session.plan(begin(InclusionStrategy::Default)).unwrap();
+        session.commit(started);
+        session.on_event(&ControllerEvent::NodeFound);
+        let stop = session.plan(ControllerAction::StopInclusion).unwrap();
+        let (undo, _) = session.commit(stop);
+        session.on_event(&ControllerEvent::InclusionFailed);
+        assert_eq!(session.last(), Some(&ControllerOutcome::InclusionStopped));
+        session.on_event(&ControllerEvent::NodeRemoved { node_id: 7 });
+        assert!(!session.rollback(undo));
+        assert_eq!(session.state(), &InclusionSessionState::Idle);
+        assert_eq!(
+            session.last(),
+            Some(&ControllerOutcome::NodeRemoved { node_id: 7 })
         );
     }
 

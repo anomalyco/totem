@@ -48,14 +48,29 @@ pub struct RecordedSetValue {
 /// One controller-management command observed by [`MockZwaveServer`], as received.
 ///
 /// This is test tooling: `frame` holds the raw frame, including a DSK PIN when the command
-/// carries one, so a test can check exactly what reached the server.
-#[derive(Debug, Clone, PartialEq)]
+/// carries one, so a test can check exactly what reached the server. `Debug` leaves the
+/// PIN out, so a failed assertion or a log line never prints it.
+#[derive(Clone, PartialEq)]
 pub struct RecordedControllerCommand {
     pub message_id: u64,
     /// Command name, e.g. `controller.begin_inclusion`.
     pub command: String,
     /// The whole frame.
     pub frame: Value,
+}
+
+impl std::fmt::Debug for RecordedControllerCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut frame = self.frame.clone();
+        if let Some(pin) = frame.get_mut("pin") {
+            *pin = Value::from("<redacted>");
+        }
+        f.debug_struct("RecordedControllerCommand")
+            .field("message_id", &self.message_id)
+            .field("command", &self.command)
+            .field("frame", &frame)
+            .finish()
+    }
 }
 
 #[derive(Debug)]

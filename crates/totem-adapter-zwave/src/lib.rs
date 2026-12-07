@@ -71,7 +71,7 @@ pub use controller::{
     ControllerAction, ControllerCommand, ControllerError, ControllerEvent, ControllerOutcome,
     ControllerSnapshot, ControllerStatus, DskPin, DskPinError, InclusionSession,
     InclusionSessionState, InclusionStrategy, PartialDsk, RouteRebuildStatus, SecurityClass,
-    SecurityGrant, ServerInclusionState, CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION,
+    SecurityGrant, ServerInclusionState, Undo, CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION,
     REBUILD_ROUTES_MIN_SCHEMA_VERSION, S2_INCLUSION_MIN_SCHEMA_VERSION,
 };
 pub use protocol::{
