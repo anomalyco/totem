@@ -916,7 +916,7 @@ fn drain_stack(
             match AshPayload::new(ezsp_bytes) {
                 Ok(payload) => state.ezsp_pending.push_back(payload),
                 Err(err) => {
-                    tracing::warn!(error = %err, "outgoing EZSP frame exceeded ASH payload limits");
+                    tracing::warn!(error = %err, "outgoing EZSP frame exceeded ASH size limits");
                 }
             }
         }
@@ -1138,7 +1138,7 @@ fn ensure_mounted<'a>(
                     );
                 }
                 Err(err) => {
-                    tracing::warn!(key = %key, error = %err, "could not mount native Zigbee thing");
+                    tracing::warn!(key = %key, error = %err, "could not add native Zigbee device");
                     return None;
                 }
             }
