@@ -1,5 +1,6 @@
 # Totem hub with Docker Compose.
 #
+#   docker compose pull
 #   docker compose up -d
 #   docker compose exec totem totemd token
 #
@@ -10,7 +11,7 @@
 services:
   totem:
     build: .
-    image: totem
+    image: ghcr.io/anomalyco/totem
     container_name: totem
     restart: unless-stopped
     # This computer only. To use the app from other devices on your network, change it to

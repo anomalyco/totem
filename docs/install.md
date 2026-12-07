@@ -9,7 +9,7 @@ Download the latest archive for your platform from
 [GitHub Releases](https://github.com/anomalyco/totem/releases/latest) and extract it to `~/.local`:
 
 ```sh
-curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
+mkdir -p ~/.local && curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
 ```
 
 Ensure `~/.local/bin` is on your `PATH`. The archive includes `totemd`, `totem`, `totem-mcp`, and

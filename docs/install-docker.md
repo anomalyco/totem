@@ -21,6 +21,7 @@ Open the sign-in link printed by the second command.
 Using the repository's `compose.yaml`:
 
 ```sh
+docker compose pull
 docker compose up -d
 docker compose exec totem totemd token
 ```

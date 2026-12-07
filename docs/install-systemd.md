@@ -6,8 +6,8 @@ Linux machine with systemd, `useradd`, and `runuser` (Debian, Ubuntu, Fedora, Ra
 ## Prepare binaries and web app
 
 Either extract a Linux release archive from
-[GitHub Releases](https://github.com/anomalyco/totem/releases/latest), or build from source at
-the top of the repository (see [Install](install.md)):
+[GitHub Releases](https://github.com/anomalyco/totem/releases/latest) into a folder (for example
+`<extracted>`), or build from source at the top of the repository (see [Install](install.md)):
 
 ```sh
 cargo build --release --locked -p totem-daemon -p totem-cli
@@ -18,8 +18,16 @@ apps/totem-ui/web/build.sh
 
 ## Install
 
+From a source build:
+
 ```sh
 sudo deploy/install.sh
+```
+
+From an extracted release archive (point the script at its `bin` and `share/totem/ui` folders):
+
+```sh
+sudo TOTEM_BIN_DIR=<extracted>/bin TOTEM_UI_DIR=<extracted>/share/totem/ui deploy/install.sh
 ```
 
 The script:
@@ -78,7 +86,8 @@ On a configuration error (exit code `2`), systemd does not restart the unit. Run
 
 ## Upgrade
 
-Update the binaries and web app, then re-run `sudo deploy/install.sh`. Your configuration and
+Update the binaries and web app, then re-run `sudo deploy/install.sh` (passing `TOTEM_BIN_DIR`
+and `TOTEM_UI_DIR` as above when installing from a release archive). Your configuration and
 `/var/lib/totem` data are preserved.
 
 ## Remove

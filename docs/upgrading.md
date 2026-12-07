@@ -19,7 +19,7 @@ Download and extract the new archive from
 [GitHub Releases](https://github.com/anomalyco/totem/releases/latest) over your install prefix:
 
 ```sh
-curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
+mkdir -p ~/.local && curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
 ```
 
 Restart `totemd` and reload the app in your browser.
@@ -35,9 +35,15 @@ The `totem-data` volume is kept.
 
 ## Service install
 
-Update the binaries and web app (from a release archive or source build) and re-run
-`sudo deploy/install.sh`. The script replaces the binaries and web app, keeps
-`/etc/totem/totem.toml` and `/var/lib/totem`, validates the configuration, and restarts the hub.
+From a source build, rebuild the binaries and web app and re-run `sudo deploy/install.sh`. From a
+Linux release archive, extract it and pass its `bin` and `share/totem/ui` folders:
+
+```sh
+sudo TOTEM_BIN_DIR=<extracted>/bin TOTEM_UI_DIR=<extracted>/share/totem/ui deploy/install.sh
+```
+
+The script replaces the binaries and web app, keeps `/etc/totem/totem.toml` and `/var/lib/totem`,
+validates the configuration, and restarts the hub.
 
 ## From source
 

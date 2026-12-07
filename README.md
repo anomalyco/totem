@@ -18,7 +18,7 @@ One place to run and automate your smart home. A single local Rust hub (`totemd`
 Download the latest release archive for macOS or Linux from [GitHub Releases](https://github.com/anomalyco/totem/releases/latest) and extract it to `~/.local`:
 
 ```sh
-curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
+mkdir -p ~/.local && curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
 totemd
 ```
 
