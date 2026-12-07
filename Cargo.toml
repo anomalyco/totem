@@ -30,8 +30,6 @@ members = [
     "crates/totem-adapter-flow",
     "crates/totem-adapter-clock",
     "crates/totem-adapter-config",
-    "crates/totem-wasm-host",
-    "crates/totem-wasm-guest-sdk",
     "crates/totem-adapter-vault",
     "crates/totem-plugin-host",
     "crates/totem-adapter-backup",
