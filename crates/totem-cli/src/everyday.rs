@@ -1905,6 +1905,22 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
         let path = event.path.as_str().to_owned();
         let schema = event.schema.as_str().to_owned();
 
+        // Who asked for a change a person (not a routine) asked for, by the name their access was
+        // given: the hub's approvals list says it, where the event only has the id.
+        let asker_name: Option<String> = match (schema == "grant.ask@1")
+            .then(|| serde_json::from_value::<GrantAskPayload>(event.payload.clone()).ok())
+            .flatten()
+        {
+            Some(ask)
+                if !routine_asks.contains_key(&ask.correlation_id.to_string())
+                    && ask.principal.as_str() != "/principals/root" =>
+            {
+                hub.client.list_approvals().await.ok().and_then(|list| {
+                    list.approvals.into_iter().find(|approval| approval.id == ask.approval_id).map(|approval| approval.requested_by)
+                })
+            }
+            _ => None,
+        };
         let line: Option<(Value, String)> = if schema == "routine.asks@1" {
             if let Some((correlation, words)) = routine_that_asked(&event.payload) {
                 if routine_asks.len() >= 1_024 {
@@ -1922,6 +1938,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
                 let short = text::short_approval_id(&ask.approval_id);
                 let asked_by = routine_asks
                     .remove(&ask.correlation_id.to_string())
+                    .or_else(|| asker_name.clone())
                     .unwrap_or_else(|| who(ask.principal.as_str()));
                 if waiting.len() >= 1_024 {
                     waiting.pop_first();

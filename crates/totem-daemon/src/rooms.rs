@@ -216,6 +216,18 @@ impl RoomsStore for HubRooms {
     fn folder(&self) -> Option<std::path::PathBuf> {
         Some(self.store.root().to_path_buf())
     }
+
+    async fn person_name(&self, principal: &PrincipalId) -> Option<String> {
+        let members = Arc::clone(&self.members);
+        let principal = principal.clone();
+        tokio::task::spawn_blocking(move || members.get_principal(&principal))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .map(|record| record.display_name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+    }
 }
 
 /// Publishes the person's layout as the retained `home.layout@1` fact at `/system/home/layout`.

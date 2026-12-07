@@ -1321,6 +1321,20 @@ async fn handle_list_approvals(
                             approvals::verified_payload(&entry.ask, &in_flight).cloned()
                         });
                     let mut pending = approvals::to_pending_approval(&entry, payload.as_ref());
+                    // Who asked, by the name their access was given rather than one made from
+                    // its id.
+                    if let Some(name) = match state.rooms.as_ref() {
+                        Some(store) if !pending.principal.is_root() => store.person_name(&pending.principal).await,
+                        _ => None,
+                    } {
+                        let generic = approvals::requester_text(&pending.principal);
+                        if pending.requested_by == generic {
+                            pending.requested_by.clone_from(&name);
+                        }
+                        pending.reason = pending
+                            .reason
+                            .replace(&format!("activated by {generic}."), &format!("activated by {name}."));
+                    }
                     pending.device_name = totem_routines::rooms::device_name(
                         pending.device_path.as_str(),
                         &pending.device_name,

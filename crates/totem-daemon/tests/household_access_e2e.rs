@@ -755,3 +755,31 @@ async fn an_admin_does_what_the_owner_does_and_others_see_routines_and_scenes() 
     daemon.shutdown().await.expect("the hub stops");
 }
 
+
+/// An approval says who asked by the name their access was given (`--name "Fam"`), never one
+/// made from its id (`Family1`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_names_who_asked_by_the_name_they_were_given() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    let client = reqwest::Client::new();
+    let addr = daemon.http_addr();
+    let home = start_home(&daemon).await;
+    let family = daemon
+        .state_store()
+        .mint_principal(PrincipalId::new("/principals/family1").unwrap(), PrincipalRole::Family, "Fam")
+        .expect("token minted")
+        .bearer_token;
+    let (_, lock, lock_schema) = PROTECTED[0];
+    let held = {
+        let client = client.clone();
+        let family = family.clone();
+        tokio::spawn(async move { request(&client, addr, &family, lock, lock_schema, payload_for(lock_schema)).await })
+    };
+    let approval = waiting_approval(&client, addr, ROOT_TOKEN, lock).await;
+    assert_eq!(approval["requested_by"], json!("Fam"), "{approval}");
+    assert!(answer(&client, addr, ROOT_TOKEN, &approval, false).await.is_success());
+    let _ = held.await;
+    assert_eq!(home.received_at(lock), 0);
+    daemon.shutdown().await.expect("the hub stops");
+}

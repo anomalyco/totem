@@ -51,6 +51,12 @@ pub trait RoomsStore: Send + Sync {
     async fn notes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The name the household member `principal` was given when their access was made
+    /// (`totemd access mint --name`), to say who asked for a change. `None` when the host
+    /// keeps no names or does not know them.
+    async fn person_name(&self, _principal: &PrincipalId) -> Option<String> {
+        None
+    }
 }
 
 /// The routes, mounted by every router.
