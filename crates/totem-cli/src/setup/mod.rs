@@ -381,6 +381,17 @@ fn capitalise(text: &str) -> String {
     }
 }
 
+/// What to say when a device's name in `sets` (`key=value`) was typed with spaces around it or
+/// a run of spaces inside: the hub keeps it tidied, and a name is never changed without a word.
+fn names_note(sets: &[String]) -> &'static str {
+    let tidied_one = sets.iter().filter_map(|raw| raw.split_once('=')).any(|(key, value)| {
+        let key = key.trim();
+        let tidied = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        (key == "name" || key.ends_with(".name")) && !tidied.is_empty() && tidied != value
+    });
+    if tidied_one { " The name was kept without the extra spaces you typed." } else { "" }
+}
+
 fn changed<W: Write>(hub: &Hub, out: &mut W, verb: &str, response: &IntegrationChangeResponse, after: &str) -> Done {
     if hub.json {
         return json_out(
@@ -492,7 +503,8 @@ async fn add<R: BufRead, W: Write, E: Write>(
         .await
         .map_err(|e| admin_problem(hub, Some(entry), e))?;
     let after = if entry.id == "homekit" { apple_home_after_add(&response.integration) } else { "" };
-    changed(hub, out, "Added", &response, after)
+    let after = format!("{}{after}", names_note(&args.set));
+    changed(hub, out, "Added", &response, &after)
 }
 
 /// What to do next once Apple Home is added: scan the code while it runs, or move it to a
@@ -798,7 +810,8 @@ async fn change<R: BufRead, W: Write>(
         )
         .await
         .map_err(|e| admin_problem(hub, Some(entry), e))?;
-    changed(hub, out, "Changed", &response, "")
+    let typed: Vec<String> = args.set.iter().chain(lists.add.iter()).cloned().collect();
+    changed(hub, out, "Changed", &response, names_note(&typed))
 }
 
 async fn turn<W: Write>(hub: &Hub, name: &IntegrationName, on: bool, out: &mut W) -> Done {
@@ -1018,6 +1031,20 @@ fn guide_link(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_device_name_kept_without_spaces_typed_around_it_says_so() {
+        let sets = |raw: &[&str]| raw.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+        assert_eq!(
+            super::names_note(&sets(&["switches.1.name=  Lead"])),
+            " The name was kept without the extra spaces you typed."
+        );
+        assert_eq!(
+            super::names_note(&sets(&["switches.2.name=Porch   light"])),
+            " The name was kept without the extra spaces you typed."
+        );
+        assert_eq!(super::names_note(&sets(&["switches.1.name=Lead", "latitude= 48.85"])), "");
+    }
+
     #[test]
     fn a_guide_is_a_link_to_the_integrations_own_section() {
         assert_eq!(
