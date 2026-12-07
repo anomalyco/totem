@@ -2167,16 +2167,19 @@ fn check_scene_name(scenes: &[Value], name: &str, except_id: Option<&str>) -> Re
     if name.chars().all(totem_routines::rooms::is_invisible) {
         return Err(Problem::usage("empty_name", "Give the scene a name, for example: \"Film night\"."));
     }
-    if totem_routines::same_name::visible_len(name) > 96 {
-        return Err(Problem::usage("name_too_long", "That name is too long. Use 96 characters or fewer."));
+    if totem_routines::same_name::visible_len(name) > totem_routines::rooms::MAX_NAME_CHARS {
+        return Err(Problem::usage(
+            "name_too_long",
+            format!("Use a scene name of {} characters or fewer.", totem_routines::rooms::MAX_NAME_CHARS),
+        ));
     }
-    let taken = scenes.iter().any(|s| {
+    let taken = scenes.iter().find(|s| {
         s.get("id").and_then(Value::as_str) != except_id && find::normalize(&display_name(s)) == find::normalize(name)
     });
-    if taken {
+    if let Some(other) = taken {
         return Err(Problem::usage(
             "name_taken",
-            format!("Another scene is already called \"{name}\". Choose a different name."),
+            format!("There is already a scene called {}. Choose another name.", display_name(other)),
         ));
     }
     Ok(())
@@ -2757,6 +2760,13 @@ mod tests {
         assert_eq!(check_scene_name(&scenes, "evening", None).unwrap_err().code, "name_taken");
         assert!(check_scene_name(&scenes, "Evening", Some("scene-1")).is_ok());
         assert_eq!(check_scene_name(&scenes, "", None).unwrap_err().code, "empty_name");
+        // Taken: the answer names the scene that has it, as it is shown, as rooms do.
+        let taken = check_scene_name(&scenes, "evening", None).unwrap_err();
+        assert_eq!(taken.message, "There is already a scene called Evening. Choose another name.");
+        // One rule for every name a person gives: 40 characters, said the same way.
+        let long = check_scene_name(&scenes, &"S".repeat(41), None).unwrap_err();
+        assert_eq!(long.message, "Use a scene name of 40 characters or fewer.");
+        assert!(check_scene_name(&scenes, &"S".repeat(40), None).is_ok());
     }
 
     #[test]

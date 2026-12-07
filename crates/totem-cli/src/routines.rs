@@ -228,7 +228,7 @@ fn routine_name_problem(name: &str, option: &str, nothing: &str) -> Result<Strin
     if totem_routines::same_name::visible_len(&name) > MAX_ROUTINE_NAME_CHARS {
         return Err(Problem::usage(
             "name_too_long",
-            format!("That name is too long. Use {MAX_ROUTINE_NAME_CHARS} characters or fewer. {nothing}"),
+            format!("Use a routine name of {MAX_ROUTINE_NAME_CHARS} characters or fewer. {nothing}"),
         ));
     }
     Ok(name)
@@ -458,8 +458,9 @@ async fn remove<R: BufRead, W: Write, E: Write>(
     print(out, &format!("Removed the routine {name}.\n"))
 }
 
-/// Longest routine name the hub keeps, in characters (the routines engine's limit).
-const MAX_ROUTINE_NAME_CHARS: usize = 80;
+/// Longest routine name a person may give, in characters: the one limit for every name a
+/// person gives (a room's, a device's, a scene's). The engine keeps longer names saved before.
+const MAX_ROUTINE_NAME_CHARS: usize = totem_routines::rooms::MAX_NAME_CHARS;
 
 /// The new name for `totem routines rename`, or why it can't be used: blank, too long, or one
 /// another routine already has (`except_id` is the routine being renamed).
@@ -553,6 +554,15 @@ mod tests {
             ],
             scene_ids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_routine_name_follows_the_one_rule_for_names() {
+        let long = chosen_name(&"R".repeat(41)).unwrap_err();
+        assert_eq!(long.message, "Use a routine name of 40 characters or fewer. Nothing was saved.");
+        assert_eq!(chosen_name(&"R".repeat(40)).unwrap(), "R".repeat(40));
+        let renamed = new_routine_name(&[], &"R".repeat(41), "flow-x").unwrap_err();
+        assert!(renamed.message.starts_with("Use a routine name of 40 characters or fewer."), "{}", renamed.message);
     }
 
     #[test]
