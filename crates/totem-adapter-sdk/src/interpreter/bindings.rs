@@ -113,14 +113,28 @@ pub struct HostBindings {
     pub poll_on_start: bool,
     /// Provenance origin attached to facts produced by this adapter.
     pub origin: Origin,
+    /// Successful polls in a row a Thing may be missing from before it is reported stale, or
+    /// `None` to never judge it.
+    ///
+    /// A Thing is judged only once a successful poll has observed it (an `Upsert` at its key).
+    /// When it then misses this many successful polls in a row, the interpreter publishes
+    /// `availability@1` `{"status": "stale", "last_seen_ms": ...}` on it and reports the adapter
+    /// `degraded`, naming it; when a later poll observes it again, `{"status": "up"}` and
+    /// `running`. A failed poll never counts as a miss (the adapter is `disconnected` then),
+    /// and a Thing the adapter removes is gone rather than stale.
+    pub stale_after_polls: Option<u32>,
 }
 
 impl HostBindings {
+    /// Successful polls a mounted Thing may be missing from, by default, before it is stale.
+    pub const DEFAULT_STALE_AFTER_POLLS: u32 = 3;
+
     /// Creates bindings with conservative defaults.
     ///
     /// Defaults: version = this crate's version, no auth, `ClockBus` on `/adapters/clock/**`,
     /// no schemas, no commands, no initial things, a 10 second timeout, no heartbeat, poll on
-    /// start, and `Origin::ExternalUntrusted` (polled data is untrusted until classified).
+    /// start, `Origin::ExternalUntrusted` (polled data is untrusted until classified), and a
+    /// Thing missing from [`Self::DEFAULT_STALE_AFTER_POLLS`] successful polls reported stale.
     pub fn new(
         name: impl Into<String>,
         owned_prefix: impl AsRef<str>,
@@ -149,6 +163,7 @@ impl HostBindings {
             heartbeat_interval: None,
             poll_on_start: true,
             origin: Origin::ExternalUntrusted,
+            stale_after_polls: Some(Self::DEFAULT_STALE_AFTER_POLLS),
         })
     }
 
@@ -223,6 +238,19 @@ impl HostBindings {
     /// Sets the provenance origin for produced facts.
     pub fn with_origin(mut self, origin: Origin) -> Self {
         self.origin = origin;
+        self
+    }
+
+    /// Reports a Thing stale once it has been missing from `polls` successful polls in a row;
+    /// `0` turns stale detection off. See [`Self::stale_after_polls`].
+    pub fn with_stale_after_polls(mut self, polls: u32) -> Self {
+        self.stale_after_polls = (polls > 0).then_some(polls);
+        self
+    }
+
+    /// Never reports a Thing stale, whatever the polls say.
+    pub fn without_stale_detection(mut self) -> Self {
+        self.stale_after_polls = None;
         self
     }
 
