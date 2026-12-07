@@ -75,6 +75,8 @@ pub mod codes {
 pub const CONFIRM_READS: usize = 2;
 /// Reads a moving device gets at the front of later ticks until it settles.
 pub const SETTLE_READS: u32 = 10;
+/// Successful polls an unconfirmed write's causal link waits for before expiring.
+const UNCONFIRMED_CAUSE_READS: u32 = 3;
 /// The longest a missing device is skipped.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How long a broadcast collects replies.
@@ -409,6 +411,27 @@ impl EngineCore {
     /// Plain-language reason while the plugin is degraded due to repeated script failures.
     pub fn codec_degraded_reason(&self) -> Option<&str> {
         self.codec_degraded_reason.as_deref()
+    }
+
+    pub(crate) fn is_settling(&self, slug: &str, trait_name: &str) -> bool {
+        self.devices
+            .get(slug)
+            .and_then(|entry| entry.settle.as_ref())
+            .is_some_and(|settle| settle.trait_name == trait_name)
+    }
+
+    pub(crate) fn last_trait_value(&self, slug: &str, trait_name: &str) -> Option<&Value> {
+        self.devices
+            .get(slug)
+            .and_then(|entry| entry.last.get(trait_name))
+    }
+
+    pub(crate) fn device_misses(&self, slug: &str) -> u32 {
+        self.devices.get(slug).map_or(0, |entry| entry.misses)
+    }
+
+    pub(crate) fn is_deferred(&self, slug: &str) -> bool {
+        self.front.iter().any(|s| s == slug)
     }
 
     fn record_codec_success(&mut self) {
@@ -1828,6 +1851,220 @@ impl DiscoveryHandle {
     }
 }
 
+#[derive(Clone)]
+enum PendingCauseKind {
+    /// An unconfirmed write (`confirm = false`, or a dispatched write that timed out before
+    /// confirming) waiting for a subsequent poll or push observation to report the new state.
+    Unconfirmed {
+        target: Value,
+        observations_left: u32,
+    },
+    /// A confirmed moving actuating trait being followed until `EngineCore` finishes settling.
+    Settling,
+}
+
+#[derive(Clone)]
+struct PendingCause {
+    request: Event,
+    seq: u64,
+    kind: PendingCauseKind,
+}
+
+/// Tracks originating `Request` events whose resulting `Fact`s arrive on a later poll or push
+/// frame (such as `confirm = false` plugins and settling actuating traits), so provenance and
+/// causality propagate via `Event::derived_from` instead of being laundered into fresh facts.
+#[derive(Default)]
+struct PendingCauses {
+    next_seq: u64,
+    by_trait: HashMap<(String, String), PendingCause>,
+}
+
+impl PendingCauses {
+    #[allow(clippy::too_many_arguments)]
+    fn record_after_command(
+        &mut self,
+        core: &EngineCore,
+        confirm: bool,
+        slug: &str,
+        trait_name: &str,
+        target: Value,
+        answer: &Answer,
+        request: &Event,
+    ) {
+        let key = (slug.to_string(), trait_name.to_string());
+        if core.is_settling(slug, trait_name) {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.by_trait.insert(
+                key,
+                PendingCause {
+                    request: request.clone(),
+                    seq: self.next_seq,
+                    kind: PendingCauseKind::Settling,
+                },
+            );
+            return;
+        }
+        match answer {
+            Answer::State(reported) if !confirm => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.by_trait.insert(
+                    key,
+                    PendingCause {
+                        request: request.clone(),
+                        seq: self.next_seq,
+                        kind: PendingCauseKind::Unconfirmed {
+                            target: reported.clone(),
+                            observations_left: UNCONFIRMED_CAUSE_READS,
+                        },
+                    },
+                );
+            }
+            Answer::State(reported) if !matches_request(&target, reported) => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.by_trait.insert(
+                    key,
+                    PendingCause {
+                        request: request.clone(),
+                        seq: self.next_seq,
+                        kind: PendingCauseKind::Unconfirmed {
+                            target,
+                            observations_left: UNCONFIRMED_CAUSE_READS,
+                        },
+                    },
+                );
+            }
+            Answer::State(_) => {
+                self.by_trait.remove(&key);
+            }
+            Answer::Refused {
+                code: codes::DEVICE_TIMEOUT | codes::NOT_CONFIRMED,
+                ..
+            } => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.by_trait.insert(
+                    key,
+                    PendingCause {
+                        request: request.clone(),
+                        seq: self.next_seq,
+                        kind: PendingCauseKind::Unconfirmed {
+                            target,
+                            observations_left: UNCONFIRMED_CAUSE_READS,
+                        },
+                    },
+                );
+            }
+            Answer::Refused { .. } => {}
+        }
+    }
+
+    fn cause_for(&self, slug: &str, trait_name: &str) -> Option<&Event> {
+        if matches!(trait_name, "availability" | "name") {
+            return None;
+        }
+        if let Some(entry) = self
+            .by_trait
+            .get(&(slug.to_string(), trait_name.to_string()))
+        {
+            return Some(&entry.request);
+        }
+        // Side-effect traits observed in the same device state update (for example, setting
+        // brightness on an off light also turns switch on) inherit the pending cause on that
+        // device, preferring LLM-derived and externally tainted causes.
+        self.by_trait
+            .iter()
+            .filter(|((s, _), _)| s == slug)
+            .map(|(_, entry)| entry)
+            .max_by_key(|entry| {
+                let p = &entry.request.provenance;
+                (p.llm_derived, p.tainted_by_external, entry.seq)
+            })
+            .map(|entry| &entry.request)
+    }
+
+    fn remove_device(&mut self, slug: &str) {
+        self.by_trait.retain(|(s, _), _| s != slug);
+    }
+
+    fn finish_poll(
+        &mut self,
+        core: &EngineCore,
+        polled_slugs: &[String],
+        poll_ok: bool,
+        events: &[EngineEvent],
+    ) {
+        self.by_trait.retain(|(slug, trait_name), entry| {
+            if !polled_slugs.iter().any(|s| s == slug) {
+                return true;
+            }
+            match &mut entry.kind {
+                PendingCauseKind::Settling => core.is_settling(slug, trait_name),
+                PendingCauseKind::Unconfirmed {
+                    target,
+                    observations_left,
+                } => {
+                    let matched_emitted = events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            EngineEvent::Fact {
+                                slug: s,
+                                trait_name: t,
+                                payload,
+                            } if s == slug && t == trait_name && matches_request(target, payload)
+                        )
+                    });
+                    if matched_emitted {
+                        return false;
+                    }
+                    if poll_ok && core.device_misses(slug) == 0 && !core.is_deferred(slug) {
+                        if core
+                            .last_trait_value(slug, trait_name)
+                            .is_some_and(|v| matches_request(target, v))
+                        {
+                            return false;
+                        }
+                        *observations_left = observations_left.saturating_sub(1);
+                        return *observations_left > 0;
+                    }
+                    true
+                }
+            }
+        });
+    }
+
+    fn finish_push(&mut self, core: &EngineCore, events: &[EngineEvent]) {
+        self.by_trait
+            .retain(|(slug, trait_name), entry| match &mut entry.kind {
+                PendingCauseKind::Settling => core.is_settling(slug, trait_name),
+                PendingCauseKind::Unconfirmed {
+                    target,
+                    observations_left,
+                } => {
+                    let mut saw_trait = false;
+                    for ev in events {
+                        if let EngineEvent::Fact {
+                            slug: s,
+                            trait_name: t,
+                            payload,
+                        } = ev
+                        {
+                            if s == slug && t == trait_name {
+                                if matches_request(target, payload) {
+                                    return false;
+                                }
+                                saw_trait = true;
+                            }
+                        }
+                    }
+                    if saw_trait {
+                        *observations_left = observations_left.saturating_sub(1);
+                        return *observations_left > 0;
+                    }
+                    true
+                }
+            });
+    }
+}
+
 /// A plugin, run by the host engine, as a `totem_core::Adapter`.
 pub struct PluginAdapter {
     manifest: AdapterManifest,
@@ -1915,12 +2152,18 @@ impl PluginAdapter {
             .unwrap_or(0)
     }
 
-    fn apply(&self, ctx: &AdapterContext, events: Vec<EngineEvent>, cause: Option<&Event>) {
+    fn apply(
+        &self,
+        ctx: &AdapterContext,
+        events: &[EngineEvent],
+        cause: Option<&Event>,
+        pending_causes: &mut PendingCauses,
+    ) {
         for event in events {
             match event {
                 EngineEvent::Mount { slug, profile, .. } => {
                     let (Some(path), Some(profile)) =
-                        (self.path(&slug), self.derived.profiles.get(&profile))
+                        (self.path(slug), self.derived.profiles.get(profile))
                     else {
                         continue;
                     };
@@ -1930,7 +2173,7 @@ impl PluginAdapter {
                     );
                     match ctx.register_thing(path.clone(), emits, profile.accepts()) {
                         Ok(thing) => {
-                            self.things.lock().insert(slug, thing);
+                            self.things.lock().insert(slug.clone(), thing);
                         }
                         Err(err) => {
                             tracing::warn!(%path, error = %err, "could not add a plugin's device to the hub");
@@ -1938,30 +2181,33 @@ impl PluginAdapter {
                     }
                 }
                 EngineEvent::Unmount { slug } => {
-                    if let Some(path) = self.path(&slug) {
+                    if let Some(path) = self.path(slug) {
                         let _ = ctx.unmount_owned(&path);
                     }
-                    self.things.lock().remove(&slug);
+                    self.things.lock().remove(slug);
+                    pending_causes.remove_device(slug);
                 }
                 EngineEvent::Fact {
                     slug,
                     trait_name,
                     payload,
                 } => {
-                    let thing = self.things.lock().get(&slug).copied();
-                    let (Some(thing), Some(path)) = (thing, self.path(&slug)) else {
+                    let thing = self.things.lock().get(slug).copied();
+                    let (Some(thing), Some(path)) = (thing, self.path(slug)) else {
                         continue;
                     };
                     let Ok(schema) = SchemaName::parse(format!("{trait_name}@1")) else {
                         continue;
                     };
-                    let fact = match cause {
+                    let effective_cause =
+                        cause.or_else(|| pending_causes.cause_for(slug, trait_name));
+                    let fact = match effective_cause {
                         Some(request) => Event::derived_from(
                             request,
                             thing,
                             path.clone(),
                             schema,
-                            payload,
+                            payload.clone(),
                             EventKind::Fact,
                             self.manifest.principal.clone(),
                             Origin::Adapter,
@@ -1970,7 +2216,7 @@ impl PluginAdapter {
                             thing,
                             path.clone(),
                             schema,
-                            payload,
+                            payload.clone(),
                             self.manifest.principal.clone(),
                             Origin::Adapter,
                         ),
@@ -2017,6 +2263,7 @@ impl PluginAdapter {
         ctx: &AdapterContext,
         core: &mut EngineCore,
         health: &mut HealthTracker,
+        pending_causes: &mut PendingCauses,
         delivery: totem_core::Delivery,
     ) {
         let event = delivery.event;
@@ -2028,15 +2275,12 @@ impl PluginAdapter {
                 .strip_prefix(&prefix)
                 .filter(|s| !s.is_empty() && !s.contains('/'))
                 .map(str::to_string);
-            let (events, answer) = match slug {
+            let trait_name = event.schema.family().to_string();
+            let target = normalise_command(&self.derived, &trait_name, &event.payload).payload;
+            let (events, answer) = match slug.as_deref() {
                 Some(slug) => {
-                    core.command(
-                        self.transport.as_ref(),
-                        &slug,
-                        &event.schema,
-                        &event.payload,
-                    )
-                    .await
+                    core.command(self.transport.as_ref(), slug, &event.schema, &event.payload)
+                        .await
                 }
                 None => (
                     Vec::new(),
@@ -2046,7 +2290,18 @@ impl PluginAdapter {
                     ),
                 ),
             };
-            self.apply(ctx, events, Some(&event));
+            self.apply(ctx, &events, Some(&event), pending_causes);
+            if let Some(slug) = slug.as_deref() {
+                pending_causes.record_after_command(
+                    core,
+                    self.derived.poll.confirm,
+                    slug,
+                    &trait_name,
+                    target,
+                    &answer,
+                    &event,
+                );
+            }
             self.sync_health(ctx, health, core, None);
             let (schema, payload) = match answer {
                 Answer::State(payload) => (event.schema.clone(), payload),
@@ -2077,6 +2332,7 @@ impl PluginAdapter {
         core: &mut EngineCore,
         requests: &Subscription,
         health: &mut HealthTracker,
+        pending_causes: &mut PendingCauses,
     ) {
         let timeout = self.derived.request_timeout;
         // Whether anything the plugin reaches answered this tick, for its connection health.
@@ -2098,7 +2354,7 @@ impl PluginAdapter {
                             };
                             tokio::select! {
                                 biased;
-                                Some(delivery) = requests.recv() => self.serve(ctx, core, health, delivery).await,
+                                Some(delivery) = requests.recv() => self.serve(ctx, core, health, pending_causes, delivery).await,
                                 result = self.transport.broadcast(port, &payload, self.discovery_wait) => {
                                     match &result {
                                         Ok(replies) if !replies.is_empty() => outcome(Ok(None)),
@@ -2106,18 +2362,18 @@ impl PluginAdapter {
                                         Err(err) => outcome(Err(err)),
                                     }
                                     let events = core.apply_broadcast(result);
-                                    self.apply(ctx, events, None);
+                                    self.apply(ctx, &events, None, pending_causes);
                                 }
                             }
                         }
                         DiscoveryJob::Probe { target, wire } => {
                             tokio::select! {
                                 biased;
-                                Some(delivery) = requests.recv() => self.serve(ctx, core, health, delivery).await,
+                                Some(delivery) = requests.recv() => self.serve(ctx, core, health, pending_causes, delivery).await,
                                 result = self.transport.exchange(&wire, timeout) => {
                                     outcome(result.as_ref().map(Reply::failed_status));
                                     let events = core.apply_probe(target.as_ref(), result);
-                                    self.apply(ctx, events, None);
+                                    self.apply(ctx, &events, None, pending_causes);
                                 }
                             }
                         }
@@ -2137,7 +2393,7 @@ impl PluginAdapter {
                         Some(delivery) = requests.recv() => {
                             // A request never waits behind a poll: this poll is dropped and
                             // its devices are read first next tick.
-                            self.serve(ctx, core, health, delivery).await;
+                            self.serve(ctx, core, health, pending_causes, delivery).await;
                             core.defer(std::slice::from_ref(job));
                         }
                         result = self.transport.exchange(&job.wire, timeout) => {
@@ -2145,18 +2401,18 @@ impl PluginAdapter {
                                 timeouts += 1;
                             }
                             outcome(result.as_ref().map(Reply::failed_status));
+                            let poll_ok = result
+                                .as_ref()
+                                .is_ok_and(|reply| reply.failed_status().is_none());
                             let events = core.apply_poll(job, result);
-                            self.apply(ctx, events, None);
+                            self.apply(ctx, &events, None, pending_causes);
+                            pending_causes.finish_poll(core, &job.slugs, poll_ok, &events);
                         }
                     }
                 }
             }
         }
-        let network_outcome = if heard {
-            Some(Ok(()))
-        } else {
-            missed.map(Err)
-        };
+        let network_outcome = if heard { Some(Ok(())) } else { missed.map(Err) };
         self.sync_health(ctx, health, core, network_outcome);
     }
 }
@@ -2181,8 +2437,9 @@ impl Adapter for PluginAdapter {
             self.targets.clone(),
         )
         .map_err(|e| CoreError::Adapter(e.to_string()))?;
+        let mut pending_causes = PendingCauses::default();
         let restored = core.restore();
-        self.apply(&ctx, restored, None);
+        self.apply(&ctx, &restored, None, &mut pending_causes);
         let mut health = HealthTracker::new(self.manifest.name.clone());
 
         let (push_tx, mut push_rx) = mpsc::channel::<PushFrame>(128);
@@ -2286,11 +2543,12 @@ impl Adapter for PluginAdapter {
                 }
                 delivery = requests.recv() => {
                     let Some(delivery) = delivery else { break };
-                    self.serve(&ctx, &mut core, &mut health, delivery).await;
+                    self.serve(&ctx, &mut core, &mut health, &mut pending_causes, delivery).await;
                 }
                 Some(frame) = push_rx.recv() => {
                     let events = core.apply_push_frame(frame.host.as_deref(), &frame.data);
-                    self.apply(&ctx, events, None);
+                    self.apply(&ctx, &events, None, &mut pending_causes);
+                    pending_causes.finish_push(&core, &events);
                     self.sync_health(&ctx, &mut health, &core, None);
                 }
                 (ip, port, reply) = next_discovered => {
@@ -2299,7 +2557,7 @@ impl Adapter for PluginAdapter {
                             let timeout = self.derived.request_timeout;
                             let probe_res = self.transport.exchange(&wire, timeout).await;
                             let events = core.apply_probe(target.as_ref(), probe_res);
-                            self.apply(&ctx, events, None);
+                            self.apply(&ctx, &events, None, &mut pending_causes);
                             self.sync_health(&ctx, &mut health, &core, None);
                             ensure_streams(&core, &mut active_streams);
                             Ok(())
@@ -2310,7 +2568,7 @@ impl Adapter for PluginAdapter {
                     let _ = reply.send(result);
                 }
                 done = next_tick => {
-                    self.run_tick(&ctx, &mut core, &requests, &mut health).await;
+                    self.run_tick(&ctx, &mut core, &requests, &mut health, &mut pending_causes).await;
                     ensure_streams(&core, &mut active_streams);
                     if let Some(done) = done {
                         let _ = done.send(());

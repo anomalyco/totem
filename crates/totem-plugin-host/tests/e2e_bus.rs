@@ -356,6 +356,389 @@ async fn assistant_request_preserves_taint_and_causality_on_confirmed_fact() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assistant_request_preserves_taint_and_causality_when_confirm_is_false() {
+    use totem_core::{
+        BusAction, Event, Origin, Path, PrincipalKind, Provenance, SchemaPattern, SubscriberClass,
+        DEFAULT_HOP_COUNT,
+    };
+
+    #[derive(Clone)]
+    struct CloudState {
+        on: bool,
+        brightness: u64,
+        /// When set, the next state poll returns this stale switch value before applying `on`.
+        stale_on_polls: usize,
+    }
+
+    let state = Arc::new(Mutex::new(CloudState {
+        on: false,
+        brightness: 20,
+        stale_on_polls: 0,
+    }));
+    let cloud = Arc::clone(&state);
+    let script = Script::new(move |wire| {
+        let (path, _) = http_parts(wire);
+        match path.as_str() {
+            "/router/api/v1/user/devices" => ok_json(&json!({
+                "data": [{
+                    "sku": "H6008",
+                    "device": "AA:BB",
+                    "deviceName": "Desk",
+                    "capabilities": [
+                        { "instance": "powerSwitch" },
+                        { "instance": "brightness" }
+                    ]
+                }]
+            })),
+            "/router/api/v1/device/state" => {
+                let mut s = cloud.lock();
+                let reported_on = if s.stale_on_polls > 0 {
+                    s.stale_on_polls -= 1;
+                    !s.on
+                } else {
+                    s.on
+                };
+                ok_json(&json!({
+                    "payload": {
+                        "capabilities": [
+                            { "instance": "online", "state": { "value": true } },
+                            { "instance": "powerSwitch", "state": { "value": u8::from(reported_on) } },
+                            { "instance": "brightness", "state": { "value": s.brightness } }
+                        ]
+                    }
+                }))
+            }
+            "/router/api/v1/device/control" => {
+                let Wire::Http {
+                    body: Some(body), ..
+                } = wire
+                else {
+                    unreachable!()
+                };
+                let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let mut s = cloud.lock();
+                match body
+                    .pointer("/payload/capability/instance")
+                    .and_then(|v| v.as_str())
+                {
+                    Some("powerSwitch") => {
+                        s.on = body.pointer("/payload/capability/value") == Some(&json!(1));
+                    }
+                    Some("brightness") => {
+                        if let Some(level) = body
+                            .pointer("/payload/capability/value")
+                            .and_then(|v| v.as_f64())
+                        {
+                            s.brightness = level.round() as u64;
+                            // Setting brightness on an off light turns it on as a side effect.
+                            s.on = true;
+                        }
+                    }
+                    other => panic!("unexpected capability: {other:?}"),
+                }
+                ok_json(&json!({ "code": 200 }))
+            }
+            other => panic!("{other}"),
+        }
+    });
+
+    let derived = PluginManifest::parse(&fixture("govee-cloud"))
+        .unwrap()
+        .derive()
+        .unwrap();
+    assert!(!derived.poll.confirm, "govee-cloud has confirm = false");
+    let (adapter, ticks) = PluginAdapter::new(
+        derived,
+        "0.1.0",
+        Arc::new(GoveeCodec),
+        script,
+        Arc::new(MemoryKv::new()),
+        Vec::new(),
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+
+    // Discovery + initial poll so baseline state is switch=false, brightness=0.2.
+    ticks.tick().await;
+    ticks.tick().await;
+    let initial = harness
+        .next_fact_matching("/govee-cloud/aa-bb", hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(initial.payload, json!({ "on": false }));
+
+    let agent = harness
+        .register_principal(
+            "/principals/assistant",
+            PrincipalKind::LlmAgent,
+            SubscriberClass::Agent,
+        )
+        .unwrap();
+    harness
+        .allow(
+            &agent,
+            BusAction::Request,
+            "/govee-cloud/**",
+            SchemaPattern::Any,
+        )
+        .unwrap();
+    harness
+        .allow(
+            &agent,
+            BusAction::Receive,
+            "/govee-cloud/**",
+            SchemaPattern::Any,
+        )
+        .unwrap();
+
+    let path = Path::new("/govee-cloud/aa-bb").unwrap();
+    let thing_id = harness.bus().paths().resolve(&path).unwrap();
+
+    // 1. Assistant turns switch on with confirm = false and one tick of cloud lag.
+    state.lock().stale_on_polls = 1;
+    let request = Event::request(
+        thing_id,
+        path.clone(),
+        hub::schema("switch@1"),
+        json!({ "on": true }),
+        3_000,
+        agent.clone(),
+        Origin::LlmDerived,
+    );
+    let request_id = request.id;
+    let trace_id = request.causality.trace_id;
+
+    harness.drain_events();
+    let answer = harness.bus().request(request).await.unwrap();
+    assert_eq!(answer.payload, json!({ "on": true }));
+
+    // First poll still returns stale switch=false (deduped); second poll observes switch=true.
+    ticks.tick().await;
+    ticks.tick().await;
+
+    let fact = harness
+        .next_fact_matching("/govee-cloud/aa-bb", hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(fact.payload, json!({ "on": true }));
+    assert!(
+        fact.provenance.llm_derived,
+        "polled switch@1 Fact after confirm=false Request must preserve llm_derived"
+    );
+    assert_eq!(
+        fact.causality.caused_by,
+        Some(request_id),
+        "polled switch@1 Fact after confirm=false Request must link caused_by"
+    );
+    assert_eq!(
+        fact.causality.trace_id, trace_id,
+        "polled switch@1 Fact after confirm=false Request must preserve trace_id"
+    );
+    assert!(
+        fact.causality.hop_count < DEFAULT_HOP_COUNT,
+        "polled switch@1 Fact after confirm=false Request must preserve decremented hop_count"
+    );
+
+    // 2. Once observed, an unrelated physical state change later is clean (not spuriously tainted).
+    harness.drain_events();
+    state.lock().on = false;
+    ticks.tick().await;
+
+    let manual_off = harness
+        .next_fact_matching("/govee-cloud/aa-bb", hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(manual_off.payload, json!({ "on": false }));
+    assert!(
+        !manual_off.provenance.llm_derived,
+        "unrelated later physical change must not inherit consumed pending cause"
+    );
+    assert!(!manual_off.provenance.tainted_by_external);
+    assert_eq!(manual_off.causality.caused_by, None);
+
+    // 3. Externally tainted brightness request turns on switch as a side effect: both observed
+    // Facts (brightness@1 and switch@1) must inherit llm_derived, tainted_by_external, and causality.
+    let tainted_request = Event::request(
+        thing_id,
+        path,
+        hub::schema("brightness@1"),
+        json!({ "level": 0.5 }),
+        3_000,
+        agent,
+        Origin::LlmDerived,
+    )
+    .with_provenance(Provenance {
+        origin: Origin::LlmDerived,
+        tainted_by_external: true,
+        llm_derived: true,
+    });
+    let tainted_id = tainted_request.id;
+    let tainted_trace = tainted_request.causality.trace_id;
+
+    harness.drain_events();
+    let answer2 = harness.bus().request(tainted_request).await.unwrap();
+    assert_eq!(answer2.payload, json!({ "level": 0.5 }));
+    ticks.tick().await;
+
+    let brightness_fact = harness
+        .next_fact_matching("/govee-cloud/aa-bb", hub::schema("brightness@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(brightness_fact.payload, json!({ "level": 0.5 }));
+    assert!(brightness_fact.provenance.llm_derived);
+    assert!(brightness_fact.provenance.tainted_by_external);
+    assert_eq!(brightness_fact.causality.caused_by, Some(tainted_id));
+    assert_eq!(brightness_fact.causality.trace_id, tainted_trace);
+    assert!(brightness_fact.causality.hop_count < DEFAULT_HOP_COUNT);
+
+    let side_effect_switch = harness
+        .next_fact_matching("/govee-cloud/aa-bb", hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(side_effect_switch.payload, json!({ "on": true }));
+    assert!(side_effect_switch.provenance.llm_derived);
+    assert!(side_effect_switch.provenance.tainted_by_external);
+    assert_eq!(side_effect_switch.causality.caused_by, Some(tainted_id));
+    assert_eq!(side_effect_switch.causality.trace_id, tainted_trace);
+    assert!(side_effect_switch.causality.hop_count < DEFAULT_HOP_COUNT);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moving_trait_settle_reads_preserve_causality_and_provenance() {
+    use totem_core::{
+        BusAction, Event, Origin, Path, PrincipalKind, Provenance, SchemaPattern, SubscriberClass,
+        DEFAULT_HOP_COUNT,
+    };
+    use totem_plugin_host::engine::Target;
+
+    let shelly = Arc::new(Mutex::new(FakeShelly::new("a8032ab1")));
+    let lab = Arc::clone(&shelly);
+    let script = Script::new(move |wire| {
+        let (path, query) = http_parts(wire);
+        let method = path.strip_prefix("/rpc/").unwrap_or(&path);
+        ok_json(&lab.lock().rpc(method, &query))
+    });
+
+    let (adapter, ticks) = PluginAdapter::new(
+        derive_local("shelly", &[]),
+        "0.1.0",
+        Arc::new(ShellyCodec),
+        script,
+        Arc::new(MemoryKv::new()),
+        vec![Target::new("Hall", "192.168.1.30")],
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+
+    // Discovery + initial poll.
+    ticks.tick().await;
+    ticks.tick().await;
+    let initial = harness
+        .next_fact_matching("/shelly/a8032ab1-cover0", hub::schema("cover@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        initial.payload,
+        json!({ "state": "closed", "position": 0.0 })
+    );
+
+    let owner = harness
+        .register_principal(
+            "/principals/owner",
+            PrincipalKind::Human,
+            SubscriberClass::Standard,
+        )
+        .unwrap();
+    harness
+        .allow(&owner, BusAction::Request, "/shelly/**", SchemaPattern::Any)
+        .unwrap();
+    harness
+        .allow(&owner, BusAction::Receive, "/shelly/**", SchemaPattern::Any)
+        .unwrap();
+
+    let path = Path::new("/shelly/a8032ab1-cover0").unwrap();
+    let thing_id = harness.bus().paths().resolve(&path).unwrap();
+
+    let request = Event::request(
+        thing_id,
+        path,
+        hub::schema("cover@1"),
+        json!({ "position": 1.0 }),
+        3_000,
+        owner,
+        Origin::Human,
+    )
+    .with_provenance(Provenance {
+        origin: Origin::Human,
+        tainted_by_external: true,
+        llm_derived: false,
+    });
+    let request_id = request.id;
+    let trace_id = request.causality.trace_id;
+
+    harness.drain_events();
+    let answer = harness.bus().request(request).await.unwrap();
+    assert_eq!(
+        answer.payload,
+        json!({ "state": "opening", "position": 0.0 })
+    );
+
+    let moving = harness
+        .next_fact_matching("/shelly/a8032ab1-cover0", hub::schema("cover@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        moving.payload,
+        json!({ "state": "opening", "position": 0.0 })
+    );
+    assert!(moving.provenance.tainted_by_external);
+    assert_eq!(moving.causality.caused_by, Some(request_id));
+    assert_eq!(moving.causality.trace_id, trace_id);
+    assert!(moving.causality.hop_count < DEFAULT_HOP_COUNT);
+
+    // Subsequent settle poll arrives at target and must still preserve causality and provenance.
+    harness.drain_events();
+    shelly.lock().settle();
+    ticks.tick().await;
+
+    let settled = harness
+        .next_fact_matching("/shelly/a8032ab1-cover0", hub::schema("cover@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(settled.payload, json!({ "state": "open", "position": 1.0 }));
+    assert!(settled.provenance.tainted_by_external);
+    assert_eq!(settled.causality.caused_by, Some(request_id));
+    assert_eq!(settled.causality.trace_id, trace_id);
+    assert!(settled.causality.hop_count < DEFAULT_HOP_COUNT);
+
+    // After settling completes, a later manual change has no stale pending cause.
+    harness.drain_events();
+    {
+        let mut s = shelly.lock();
+        s.cover_pos = 0;
+        s.cover_state = "closed".into();
+    }
+    ticks.tick().await;
+
+    let manual = harness
+        .next_fact_matching("/shelly/a8032ab1-cover0", hub::schema("cover@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        manual.payload,
+        json!({ "state": "closed", "position": 0.0 })
+    );
+    assert!(!manual.provenance.tainted_by_external);
+    assert_eq!(manual.causality.caused_by, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_codec_timeouts_surface_degraded_health_and_recover_on_success() {
     use totem_core::SchemaName;
     use totem_plugin_host::codec::{
