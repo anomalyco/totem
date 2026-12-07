@@ -53,6 +53,34 @@ pub fn change_words(schema: &str, payload: &Value) -> String {
             }
             (!parts.is_empty()).then(|| parts.join(", "))
         }
+        "valve" => match field("action").and_then(Value::as_str) {
+            Some("open") => Some("Open".to_owned()),
+            Some("close" | "stop") => Some("Close".to_owned()),
+            _ => field("active")
+                .or_else(|| field("on"))
+                .and_then(Value::as_bool)
+                .map(|open| {
+                    if open {
+                        match field("set_duration_secs")
+                            .or_else(|| field("set_duration"))
+                            .and_then(Value::as_u64)
+                            .filter(|s| *s >= 60)
+                        {
+                            Some(secs) => format!("Open for {} min", secs / 60),
+                            None => "Open".to_owned(),
+                        }
+                    } else {
+                        "Close".to_owned()
+                    }
+                })
+                .or_else(|| {
+                    field("position").and_then(Value::as_f64).map(|p| match percent(p) {
+                        100 => "Open".to_owned(),
+                        0 => "Close".to_owned(),
+                        n => format!("Set to {n}%"),
+                    })
+                }),
+        },
         "media_player" | "tv" => field("volume")
             .and_then(Value::as_f64)
             .map(|v| format!("Set volume to {}%", percent(v))),
@@ -143,6 +171,9 @@ mod tests {
             "Switch to heat, set to 21.5 °C"
         );
         assert_eq!(change_words("thermostat@1", &json!({ "target_celsius": 20 })), "Set to 20 °C");
+        assert_eq!(change_words("valve@1", &json!({ "active": true, "set_duration_secs": 600 })), "Open for 10 min");
+        assert_eq!(change_words("valve@1", &json!({ "active": false })), "Close");
+        assert_eq!(change_words("valve@1", &json!({ "action": "open" })), "Open");
     }
 
     #[test]

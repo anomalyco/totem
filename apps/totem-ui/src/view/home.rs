@@ -1444,7 +1444,12 @@ mod tests {
         // devices-hallway-disarm-confirm-dark and devices-workshop-cancel-dark showed
         // "Confirm Disarm" and "Cancel Print" beside "Not now".
         use crate::devices::command::DeviceAction;
-        let mut labels: Vec<String> = [DeviceAction::AlarmDisarm, DeviceAction::PrinterCancel]
+        let mut labels: Vec<String> = [
+            DeviceAction::AlarmDisarm,
+            DeviceAction::PrinterCancel,
+            DeviceAction::ValveRun { minutes: 10 },
+            DeviceAction::ValveStop,
+        ]
             .iter()
             .filter_map(|action| action.confirm_copy("Alarm").map(|(_, label)| label.to_owned()))
             .collect();
@@ -1454,7 +1459,7 @@ mod tests {
         for position in [0.0, 0.5, 1.0] {
             labels.push(cover_confirm_copy("Main Door", position).1.to_owned());
         }
-        assert_eq!(labels.len(), 7);
+        assert_eq!(labels.len(), 9);
         for label in &labels {
             assert!(sentence_case(label), "{label:?} is in title case");
         }

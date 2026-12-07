@@ -2605,6 +2605,96 @@ mod tests {
     }
 
     #[test]
+    fn valve_control_requires_two_step_confirm_and_escape_cancels() {
+        use rune::{Key, KeyEvent, Mods};
+        const VALVE: &str = "/home/garden/front-lawn";
+        let s = State::default();
+        let mut rt = Runtime::new(s, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let run_key = format!("valve-run-{VALVE}");
+        let (x, y) = rt.find(&run_key).expect("valve run button renders");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.devices.confirm.is_some(), "first press opens the confirm strip");
+        assert!(rt.find(&format!("device-confirm-{VALVE}")).is_some(), "confirm strip renders");
+        assert_eq!(
+            rt.state.latest_value(VALVE, "valve@1").unwrap()["active"],
+            serde_json::json!(false),
+            "nothing sent before confirm"
+        );
+
+        // Escape cancels without sending.
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.devices.confirm.is_none(), "Escape closes valve confirm");
+        assert_eq!(
+            rt.state.latest_value(VALVE, "valve@1").unwrap()["active"],
+            serde_json::json!(false)
+        );
+
+        // Press again and confirm: now the valve runs.
+        let (x, y) = rt.find(&run_key).expect("valve run button active again");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(2.0 / 60.0);
+        let (cx, cy) = rt
+            .find(&format!("device-confirm-yes-{VALVE}"))
+            .expect("confirm yes button renders");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(3.0 / 60.0);
+        assert_eq!(
+            rt.state.latest_value(VALVE, "valve@1").unwrap()["active"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
+    fn standalone_number_and_select_traits_render_polished_controls_on_home() {
+        use crate::protocol::{ThingId, ThingRecord};
+        let mut s = State::default();
+        s.things.push(ThingRecord {
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-00000000bbb1".to_owned(),
+                generation: 1,
+            },
+            primary_path: "/esphome/floor-target".to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: vec!["number@1".to_owned()],
+            schemas_accepted: vec!["number@1".to_owned()],
+            owner: Some("/adapters/esphome".to_owned()),
+            created_at: "2026-12-07T12:00:00Z".to_owned(),
+            mount_timestamps: std::collections::BTreeMap::new(),
+        });
+        s.values.insert(
+            ("/esphome/floor-target".to_owned(), "number@1".to_owned()),
+            serde_json::json!({ "value": 21.5, "min": 5.0, "max": 30.0, "step": 0.5, "unit": "°C" }),
+        );
+        s.things.push(ThingRecord {
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-00000000bbb2".to_owned(),
+                generation: 1,
+            },
+            primary_path: "/esphome/lamp-preset".to_owned(),
+            aliases: Vec::new(),
+            schemas_emitted: vec!["select@1".to_owned()],
+            schemas_accepted: vec!["select@1".to_owned()],
+            owner: Some("/adapters/esphome".to_owned()),
+            created_at: "2026-12-07T12:00:00Z".to_owned(),
+            mount_timestamps: std::collections::BTreeMap::new(),
+        });
+        s.values.insert(
+            ("/esphome/lamp-preset".to_owned(), "select@1".to_owned()),
+            serde_json::json!({ "option": "eco", "options": ["eco", "comfort", "boost"] }),
+        );
+        let mut rt = Runtime::new(s, view::view, (1280.0, 900.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(rt.find("number-/esphome/floor-target").is_some(), "number@1 stepper renders");
+        assert!(rt.find("choice-/esphome/lamp-preset").is_some(), "select@1 segmented control renders");
+    }
+
+    #[test]
     fn the_room_sheet_closes_when_the_window_widens_and_stays_closed_when_it_narrows() {
         let s = State::default();
         let mut rt = Runtime::new(s, view::view, (390.0, 800.0), Env::new(true, 2.0));
