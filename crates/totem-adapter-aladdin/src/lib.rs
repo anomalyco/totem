@@ -14,6 +14,16 @@
 //!   its owned prefix, its egress allowlist, the vault handle it authenticates with, the clock
 //!   it polls on, and the single event loop that folds each response back into state.
 //!
+//! # Not yet verified against a live account
+//!
+//! The Genie wire codec is tested only against simulated and recorded-shape responses: loopback
+//! mock servers and hand-built fixtures in the vendor's documented shape. It has not yet been
+//! verified against a live Genie account. The Partner API paths and status words follow the
+//! vendor's partner documentation; the mobile gateway body, its integer door status and its
+//! numeric fault codes are not from any vendor document. Whether the vendor treats `open` on an
+//! already open door as a no-op or a toggle is also unverified. The ignored
+//! `tests/live_genie_smoke.rs` test is the place to check a real account, read-only.
+//!
 //! # Safety
 //!
 //! `cover@1` is [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical),
@@ -33,7 +43,7 @@
 //! let body = br#"{"doors":[{"id":"bay-1","state":"closed"}]}"#;
 //!
 //! // No network, no clock, no credential: bytes in, deltas out.
-//! let (_, deltas) = codec.decode_poll(&(), 200, body)?;
+//! let (_, deltas) = codec.decode_poll(&Default::default(), 200, body)?;
 //! assert_eq!(deltas.len(), 1);
 //! assert_eq!(deltas[0].key().as_str(), "doors/bay-1");
 //! # Ok::<(), totem_adapter_sdk::pure::AlgebraError>(())

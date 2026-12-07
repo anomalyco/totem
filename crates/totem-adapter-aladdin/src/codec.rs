@@ -51,6 +51,35 @@
 //! [`LegacyRest`](AladdinApiMode::LegacyRest) deliberately keeps the historical single-request
 //! behaviour and declares no verification: its placeholder surface has no status read this crate
 //! can describe, and changing it would silently alter every existing deployment.
+//!
+//! # A door that stopped part-way
+//!
+//! The Partner API reports `timeout_opening` and `timeout_closing`, and the mobile gateway
+//! reports status `3` and `6`, when a door stopped before it reached its end position. All four
+//! decode to the same two states, `open_timeout` and `closed_timeout`, with no position (the
+//! cloud does not say where the door stopped) and a `fault` that repeats the state word. A
+//! confirmation that observes one fails with that word as its code, so every client can say
+//! "the door did not finish closing" instead of a generic fault.
+//!
+//! # Faults and obstructions
+//!
+//! `obstruction` is set only on an explicit obstruction signal. A numeric mobile `fault` code is
+//! not one: no vendor document says what the codes mean, so a non-zero code is reported as a
+//! `fault` naming the code and fails a confirmation as `device_fault`, never as an obstruction.
+//!
+//! # Doors that leave the account
+//!
+//! [`AladdinPollState`] remembers which doors the last complete list contained. When a later
+//! successful, non-empty list no longer contains one, the poll emits [`ThingDelta::Remove`] for
+//! it, so a door removed from the account stops looking live. A failed poll, an empty list, a
+//! single-door status body and a list with any record the codec had to skip (an invalid id, a
+//! missing door index, a device without its `doors` field) never remove anything: none of them
+//! is evidence that a door is gone.
+//!
+//! This memory lives only in the running process. A door removed from the account while the hub
+//! is down was never seen by this process, so it is not removed after a restart.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -178,7 +207,8 @@ pub struct GenieDoor {
     /// Optional human-readable label. Never used as an identifier.
     #[serde(default)]
     pub name: Option<String>,
-    /// Vendor status word: `open`, `closed`, `opening`, `closing` or `unknown`.
+    /// Vendor status word: `open`, `closed`, `opening`, `closing`, `timeout_opening`,
+    /// `timeout_closing` or `unknown`.
     pub status: String,
     /// Vendor link word: `connected`, `paired` or `not_config`.
     #[serde(default)]
@@ -217,7 +247,8 @@ pub struct GenieDeviceDoor {
     /// Optional human-readable label. Never used as an identifier.
     #[serde(default)]
     pub name: Option<String>,
-    /// Vendor status word: `open`, `closed`, `opening`, `closing` or `unknown`.
+    /// Vendor status word: `open`, `closed`, `opening`, `closing`, `timeout_opening`,
+    /// `timeout_closing` or `unknown`.
     #[serde(default)]
     pub status: Option<String>,
     /// Vendor link word: `connected`, `paired` or `not_config`.
@@ -240,9 +271,11 @@ pub struct GenieDevice {
     /// Device-level status, used only when a nested door omits its own.
     #[serde(default)]
     pub status: Option<String>,
-    /// Every door the device exposes.
-    #[serde(default)]
-    pub doors: Vec<GenieDeviceDoor>,
+    /// Every door the device exposes. `None` when the body omits the field, which is not the
+    /// same as an explicit empty list: a device without its door list makes the whole poll
+    /// incomplete, so no door is removed on its account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doors: Option<Vec<GenieDeviceDoor>>,
 }
 
 /// Body of the Genie Partner API device-list response.
@@ -269,9 +302,14 @@ pub struct MobileDoor {
     /// Vendor integer status: `1` open, `2` opening, `3` open timeout, `4` closed, `5` closing,
     /// `6` closed timeout, `0` and `7` unknown.
     pub door_status: i64,
-    /// Vendor numeric fault code; anything other than `0` is a fault.
+    /// Vendor numeric fault code; anything other than `0` is a fault. The codes are not from any
+    /// vendor document, so none of them is read as an obstruction.
     #[serde(default)]
     pub fault: i64,
+    /// Explicit obstruction signal, when the gateway reports one. This is the only input that
+    /// makes a mobile door report an obstruction.
+    #[serde(default, alias = "obstructed")]
+    pub obstruction: bool,
     /// Optional human-readable label. Never used as an identifier.
     #[serde(default)]
     pub name: Option<String>,
@@ -291,9 +329,11 @@ pub struct MobileDevice {
     /// Optional human-readable label. Never used as an identifier.
     #[serde(default)]
     pub name: Option<String>,
-    /// Every door the device exposes.
-    #[serde(default)]
-    pub doors: Vec<MobileDoor>,
+    /// Every door the device exposes. `None` when the body omits the field, which is not the
+    /// same as an explicit empty list: a device without its door list makes the whole poll
+    /// incomplete, so no door is removed on its account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doors: Option<Vec<MobileDoor>>,
 }
 
 /// Body of the mobile API Gateway device-list response.
@@ -483,18 +523,30 @@ pub fn door_status_to_cover(status: &str) -> CoverPayload {
     }
 }
 
+/// State word for a door that stopped before it finished opening.
+pub const OPEN_TIMEOUT: &str = "open_timeout";
+
+/// State word for a door that stopped before it finished closing.
+pub const CLOSED_TIMEOUT: &str = "closed_timeout";
+
 /// Maps a Genie Partner API door onto a `cover@1` payload.
 ///
 /// `status` is decoded through the shared vocabulary, so `unknown` keeps its text and claims no
-/// position. `link_status` and `battery_level` are carried through verbatim when the vendor
-/// reports them.
+/// position. The vendor's `timeout_opening` and `timeout_closing` mean the door stopped before
+/// it reached its end position; they decode to [`OPEN_TIMEOUT`] and [`CLOSED_TIMEOUT`] with no
+/// position and a `fault` naming the stop, exactly as the mobile timeout statuses do.
+/// `link_status` and `battery_level` are carried through verbatim when the vendor reports them.
 #[must_use]
 pub fn genie_status_to_cover(
     status: &str,
     link_status: Option<&str>,
     battery_level: Option<u8>,
 ) -> CoverPayload {
-    let mut cover = door_status_to_cover(status);
+    let mut cover = match status.to_ascii_lowercase().as_str() {
+        "timeout_opening" => stopped_cover(OPEN_TIMEOUT),
+        "timeout_closing" => stopped_cover(CLOSED_TIMEOUT),
+        _ => door_status_to_cover(status),
+    };
     cover.link_status = link_status.map(|word| word.to_ascii_lowercase());
     cover.battery_level = battery_level;
     cover
@@ -516,8 +568,13 @@ pub fn genie_status_to_cover(
 ///
 /// A timeout status claims no position: the door stopped somewhere the cloud cannot describe,
 /// and guessing a position for it would be exactly the kind of invented fact a safety-critical
-/// cover must never carry. Any non-zero `fault` sets `obstruction` and names the code in
-/// `fault`, so a consumer can react to it without parsing vendor integers.
+/// cover must never carry. Its `fault` repeats the state word, so the stop is named.
+///
+/// A non-zero `fault` code is named in `fault` ("device reported fault code N") and is **not**
+/// an obstruction: the codes are not from any vendor document, and telling a person something is
+/// in the doorway because of an unexplained number would be a guess with a physical consequence.
+/// This function never sets `obstruction`; only the gateway's explicit
+/// [`MobileDoor::obstruction`] signal does, when a poll decodes a whole door.
 #[must_use]
 pub fn mobile_door_to_cover(
     door_status: i64,
@@ -525,32 +582,43 @@ pub fn mobile_door_to_cover(
     link_status: Option<&str>,
     battery_level: Option<u8>,
 ) -> CoverPayload {
-    let (state, position, timeout_fault) = match door_status {
-        1 => ("open", Some(1.0), None),
-        2 => ("opening", Some(0.5), None),
-        3 => ("open_timeout", None, Some("open_timeout")),
-        4 => ("closed", Some(0.0), None),
-        5 => ("closing", Some(0.5), None),
-        6 => ("closed_timeout", None, Some("closed_timeout")),
-        _ => ("unknown", None, None),
+    let mut cover = match door_status {
+        1 => door_status_to_cover("open"),
+        2 => door_status_to_cover("opening"),
+        3 => stopped_cover(OPEN_TIMEOUT),
+        4 => door_status_to_cover("closed"),
+        5 => door_status_to_cover("closing"),
+        6 => stopped_cover(CLOSED_TIMEOUT),
+        _ => door_status_to_cover("unknown"),
     };
+    if fault != 0 {
+        cover.fault = Some(format!("device reported fault code {fault}"));
+    }
+    cover.link_status = link_status.map(|word| word.to_ascii_lowercase());
+    cover.battery_level = battery_level;
+    cover
+}
 
-    let fault_text = if fault != 0 {
-        Some(format!("device reported fault code {fault}"))
-    } else {
-        timeout_fault.map(str::to_string)
-    };
+/// Maps one whole mobile door onto a `cover@1` payload, including its explicit obstruction
+/// signal.
+fn mobile_cover(door: &MobileDoor) -> CoverPayload {
+    let mut cover = mobile_door_to_cover(
+        door.door_status,
+        door.fault,
+        door.link_status.as_deref(),
+        door.battery_level,
+    );
+    cover.obstruction = door.obstruction;
+    cover
+}
 
+/// A door that stopped before its end position: the state word, no position, and a fault that
+/// names the stop.
+fn stopped_cover(word: &str) -> CoverPayload {
     CoverPayload {
-        position,
-        tilt: None,
-        state: Some(state.to_string()),
-        action: None,
-        obstruction: fault != 0,
-        fault: fault_text,
-        link_status: link_status.map(|word| word.to_ascii_lowercase()),
-        battery_level,
-        confirmed: false,
+        state: Some(word.to_string()),
+        fault: Some(word.to_string()),
+        ..CoverPayload::default()
     }
 }
 
@@ -650,6 +718,10 @@ pub enum CoverVerdict {
     Reversed,
     /// The device is not configured, so no end state can ever be observed.
     NotConfigured,
+    /// The door stopped before it finished opening (`open_timeout`).
+    OpenTimeout,
+    /// The door stopped before it finished closing (`closed_timeout`).
+    ClosedTimeout,
 }
 
 /// Decides what one observation means for a command waiting for `target`.
@@ -661,6 +733,12 @@ pub enum CoverVerdict {
 /// `grace_ms` exists because a device legitimately still reports its starting position for a
 /// moment after a command is accepted. Only after the grace period does the opposite end state
 /// count as "the command did not take effect, or the door reversed".
+///
+/// A stopped door ([`OPEN_TIMEOUT`] or [`CLOSED_TIMEOUT`]) gets the same grace: closing a door
+/// that is stuck part-way is exactly when a command matters, and until the cloud reports the new
+/// motion it still reports the old stop. Inside the grace that is "not started yet"; after it,
+/// the stop fails the command with its own verdict. A stopped door is never confirmed. A fault
+/// other than the stop's own word still wins at once, as a fault.
 #[must_use]
 pub fn cover_verification_verdict(
     target: &str,
@@ -671,14 +749,29 @@ pub fn cover_verification_verdict(
     if observed.obstruction {
         return CoverVerdict::Obstructed;
     }
-    if observed.fault.is_some() {
-        return CoverVerdict::Faulted;
+
+    let state = observed.state.as_deref().unwrap_or("unknown");
+    let stopped = match state {
+        OPEN_TIMEOUT => Some(CoverVerdict::OpenTimeout),
+        CLOSED_TIMEOUT => Some(CoverVerdict::ClosedTimeout),
+        _ => None,
+    };
+    if let Some(fault) = observed.fault.as_deref() {
+        if stopped.is_none() || fault != state {
+            return CoverVerdict::Faulted;
+        }
     }
     if observed.link_status.as_deref() == Some("not_config") {
         return CoverVerdict::NotConfigured;
     }
+    if let Some(verdict) = stopped {
+        return if attempt.elapsed_ms <= grace_ms {
+            CoverVerdict::Pending
+        } else {
+            verdict
+        };
+    }
 
-    let state = observed.state.as_deref().unwrap_or("unknown");
     let (terminal, transitional, opposite) = match target {
         "open" => ("open", "opening", "closed"),
         "close" => ("closed", "closing", "open"),
@@ -702,12 +795,64 @@ pub fn cover_verification_verdict(
     CoverVerdict::Pending
 }
 
+/// What the codec remembers between polls: which doors the last complete list contained.
+///
+/// This is the only thing a poll carries forward, and only so a door that leaves the account can
+/// be removed instead of keeping its last state for ever. It holds thing keys, never a credential
+/// or a timestamp.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AladdinPollState {
+    /// Relative thing keys seen in the last complete list, plus any seen since.
+    seen: BTreeSet<String>,
+}
+
+impl AladdinPollState {
+    /// The state before any poll: no door seen yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            seen: BTreeSet::new(),
+        }
+    }
+
+    /// Relative thing keys the codec currently believes the account contains, in key order.
+    pub fn seen_doors(&self) -> impl Iterator<Item = &str> {
+        self.seen.iter().map(String::as_str)
+    }
+
+    /// Folds the doors one successful poll contained into the next state.
+    ///
+    /// Only a complete, non-empty list removes a door: each door the previous state held that
+    /// the list no longer contains gets a [`ThingDelta::Remove`], in key order. An empty list, a
+    /// partial body (a single door) or a list with a skipped record removes nothing and only adds
+    /// what it saw, because none of them is evidence that a door left the account.
+    fn next(
+        &self,
+        present: BTreeSet<String>,
+        complete: bool,
+        deltas: &mut Vec<ThingDelta>,
+    ) -> Result<Self, AlgebraError> {
+        if complete && !present.is_empty() {
+            for gone in self.seen.difference(&present) {
+                deltas.push(ThingDelta::Remove {
+                    key: ThingKey::new(gone.as_str())?,
+                });
+            }
+            return Ok(Self { seen: present });
+        }
+        let mut seen = self.seen.clone();
+        seen.extend(present);
+        Ok(Self { seen })
+    }
+}
+
 /// The pure Aladdin codec: a small copyable value implementing [`PollAdapter`].
 ///
 /// It holds the [`AladdinApiMode`] it speaks, the confirmation timing the host should apply, and
 /// an optional door-id-to-key mapping for deployments that want human-readable paths. It holds
-/// no other state: everything a poll learns is expressed as deltas, which is why the associated
-/// [`State`](PollAdapter::State) is the unit type.
+/// no other state: everything a poll learns is expressed as deltas, and the associated
+/// [`State`](PollAdapter::State) is only the set of doors the last complete list contained
+/// ([`AladdinPollState`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AladdinCodec {
     /// Which mode the described requests belong to.
@@ -1048,7 +1193,7 @@ impl AladdinCodec {
             AladdinApiMode::GenieOAuth2 => {
                 let expected = DoorRef::parse(&door_id)
                     .map_err(|_| AlgebraError::UnknownThing { key: key.clone() })?;
-                let doors = genie_doors_from_body(body)?;
+                let (doors, _) = genie_doors_from_body(body)?;
                 let cover = doors
                     .into_iter()
                     .find(|(door, _)| door == &expected)
@@ -1067,14 +1212,9 @@ impl AladdinCodec {
                     if device.device_id != expected.device_id {
                         continue;
                     }
-                    for door in device.doors {
+                    for door in device.doors.into_iter().flatten() {
                         if door.door_number == expected.door_number {
-                            return Ok(mobile_door_to_cover(
-                                door.door_status,
-                                door.fault,
-                                door.link_status.as_deref(),
-                                door.battery_level,
-                            ));
+                            return Ok(mobile_cover(&door));
                         }
                     }
                 }
@@ -1112,7 +1252,7 @@ impl AladdinCodec {
 }
 
 impl PollAdapter for AladdinCodec {
-    type State = ();
+    type State = AladdinPollState;
     type Command = CoverPayload;
 
     fn poll_spec(&self) -> HttpSpec {
@@ -1121,10 +1261,10 @@ impl PollAdapter for AladdinCodec {
 
     fn decode_poll(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         status: u16,
         body: &[u8],
-    ) -> Result<((), Vec<ThingDelta>), AlgebraError> {
+    ) -> Result<(AladdinPollState, Vec<ThingDelta>), AlgebraError> {
         if !(200..300).contains(&status) {
             return Err(AlgebraError::UnexpectedStatus {
                 status,
@@ -1133,6 +1273,11 @@ impl PollAdapter for AladdinCodec {
         }
 
         let mut deltas = Vec::new();
+        let mut present = BTreeSet::new();
+        // Whether this body is the whole door list, so a missing door really left the account.
+        // Any record this poll had to skip (an invalid id, a missing index, a device without its
+        // door list) clears it: an undecodable record is not evidence that its door is gone.
+        let mut complete = true;
         match self.mode {
             AladdinApiMode::LegacyRest => {
                 let list: CloudDoorListResponse =
@@ -1141,16 +1286,21 @@ impl PollAdapter for AladdinCodec {
                     })?;
                 for door in list.doors {
                     if validate_door_id(&door.id).is_err() {
+                        complete = false;
                         continue;
                     }
                     let key = self.thing_key_for_door(&door.id)?;
                     deltas.push(self.cover_delta(&key, &door_status_to_cover(&door.state))?);
+                    present.insert(key.as_str().to_string());
                 }
             }
             AladdinApiMode::GenieOAuth2 => {
-                for (door_ref, cover) in genie_doors_from_body(body)? {
+                let (doors, whole_list) = genie_doors_from_body(body)?;
+                complete = whole_list;
+                for (door_ref, cover) in doors {
                     let key = self.thing_key_for_door(&door_ref.key_segment())?;
                     deltas.push(self.cover_delta(&key, &cover)?);
+                    present.insert(key.as_str().to_string());
                 }
             }
             AladdinApiMode::GenieMobile => {
@@ -1160,27 +1310,29 @@ impl PollAdapter for AladdinCodec {
                     })?;
                 for device in list.devices {
                     if validate_door_id(&device.device_id).is_err() {
+                        complete = false;
                         continue;
                     }
-                    for door in device.doors {
+                    let Some(device_doors) = device.doors else {
+                        complete = false;
+                        continue;
+                    };
+                    for door in device_doors {
                         let Ok(door_ref) = DoorRef::new(device.device_id.clone(), door.door_number)
                         else {
+                            complete = false;
                             continue;
                         };
                         let key = self.thing_key_for_door(&door_ref.key_segment())?;
-                        let cover = mobile_door_to_cover(
-                            door.door_status,
-                            door.fault,
-                            door.link_status.as_deref(),
-                            door.battery_level,
-                        );
-                        deltas.push(self.cover_delta(&key, &cover)?);
+                        deltas.push(self.cover_delta(&key, &mobile_cover(&door))?);
+                        present.insert(key.as_str().to_string());
                     }
                 }
             }
         }
 
-        Ok(((), deltas))
+        let next = state.next(present, complete, &mut deltas)?;
+        Ok((next, deltas))
     }
 
     fn encode_command(
@@ -1214,11 +1366,11 @@ impl PollAdapter for AladdinCodec {
 
     fn decode_command_response(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         key: &ThingKey,
         status: u16,
         body: &[u8],
-    ) -> Result<((), Vec<ThingDelta>, Option<serde_json::Value>), AlgebraError> {
+    ) -> Result<(AladdinPollState, Vec<ThingDelta>, Option<serde_json::Value>), AlgebraError> {
         if !(200..300).contains(&status) {
             return Err(AlgebraError::UnexpectedStatus {
                 status,
@@ -1235,7 +1387,7 @@ impl PollAdapter for AladdinCodec {
                 Ok(cover) => vec![self.cover_delta(key, &cover)?],
                 Err(_) => Vec::new(),
             };
-            return Ok(((), deltas, None));
+            return Ok((state.clone(), deltas, None));
         }
 
         let door: CloudDoorStatus =
@@ -1252,7 +1404,7 @@ impl PollAdapter for AladdinCodec {
         let cover = door_status_to_cover(&door.state);
         let delta = self.cover_delta(key, &cover)?;
 
-        Ok(((), vec![delta], Some(cover_value(&cover)?)))
+        Ok((state.clone(), vec![delta], Some(cover_value(&cover)?)))
     }
 
     fn command_verification(
@@ -1330,6 +1482,22 @@ impl PollAdapter for AladdinCodec {
                 message: "device reports link_status 'not_config', so no end state can be observed"
                     .to_string(),
             },
+            CoverVerdict::OpenTimeout => VerificationStep::Failed {
+                deltas,
+                code: OPEN_TIMEOUT.to_string(),
+                message: format!(
+                    "device reports the door stopped before it finished opening; its position is \
+                     unknown and the '{target}' command did not reach its end state"
+                ),
+            },
+            CoverVerdict::ClosedTimeout => VerificationStep::Failed {
+                deltas,
+                code: CLOSED_TIMEOUT.to_string(),
+                message: format!(
+                    "device reports the door stopped before it finished closing; its position is \
+                     unknown and the '{target}' command did not reach its end state"
+                ),
+            },
         })
     }
 }
@@ -1338,18 +1506,33 @@ impl PollAdapter for AladdinCodec {
 ///
 /// The current vendor surface is device-oriented: `{"devices":[{"id":…,"doors":[…]}]}`. A flat
 /// `{"doors":[{…}]}` list from an earlier revision is still accepted, and so is a single door
-/// object, so a recorded fixture never has to be rewritten to keep decoding. A door with a
-/// hostile device id or an out-of-range index is skipped rather than aborting the whole list.
+/// object, so a recorded-shape fixture never has to be rewritten to keep decoding. A door with a
+/// hostile device id or an out-of-range or missing index is skipped rather than aborting the
+/// whole list.
+///
+/// The returned flag says whether the body is the whole door list. It is `true` only for a list
+/// (either shape) in which every record decoded and every device carried its `doors` field. A
+/// single door object, a list with a skipped record or a device without its door list gives
+/// `false`, because none of them is evidence that a door missing from it left the account.
 ///
 /// # Errors
 ///
 /// [`AlgebraError::Decode`] when the body is none of the accepted shapes.
-fn genie_doors_from_body(body: &[u8]) -> Result<Vec<(DoorRef, CoverPayload)>, AlgebraError> {
+#[allow(clippy::type_complexity)]
+fn genie_doors_from_body(
+    body: &[u8],
+) -> Result<(Vec<(DoorRef, CoverPayload)>, bool), AlgebraError> {
     if let Ok(list) = serde_json::from_slice::<GenieDeviceListResponse>(body) {
         let mut doors = Vec::new();
+        let mut complete = true;
         for device in list.devices {
-            for door in device.doors {
+            let Some(device_doors) = device.doors else {
+                complete = false;
+                continue;
+            };
+            for door in device_doors {
                 let Ok(door_ref) = DoorRef::new(device.id.clone(), door.index) else {
+                    complete = false;
                     continue;
                 };
                 let status = door
@@ -1363,13 +1546,15 @@ fn genie_doors_from_body(body: &[u8]) -> Result<Vec<(DoorRef, CoverPayload)>, Al
                 ));
             }
         }
-        return Ok(doors);
+        return Ok((doors, complete));
     }
 
     if let Ok(list) = serde_json::from_slice::<GenieDoorListResponse>(body) {
         let mut doors = Vec::new();
+        let mut complete = true;
         for door in list.doors {
             let Ok(door_ref) = DoorRef::new(door.device_id, door.door_number) else {
+                complete = false;
                 continue;
             };
             doors.push((
@@ -1381,7 +1566,7 @@ fn genie_doors_from_body(body: &[u8]) -> Result<Vec<(DoorRef, CoverPayload)>, Al
                 ),
             ));
         }
-        return Ok(doors);
+        return Ok((doors, complete));
     }
 
     if let Ok(door) = serde_json::from_slice::<GenieDoor>(body) {
@@ -1389,14 +1574,17 @@ fn genie_doors_from_body(body: &[u8]) -> Result<Vec<(DoorRef, CoverPayload)>, Al
             DoorRef::new(door.device_id, door.door_number).map_err(|_| AlgebraError::Decode {
                 message: "door status response carries an invalid door reference".to_string(),
             })?;
-        return Ok(vec![(
-            door_ref,
-            genie_status_to_cover(
-                &door.status,
-                door.link_status.as_deref(),
-                door.battery_level,
-            ),
-        )]);
+        return Ok((
+            vec![(
+                door_ref,
+                genie_status_to_cover(
+                    &door.status,
+                    door.link_status.as_deref(),
+                    door.battery_level,
+                ),
+            )],
+            false,
+        ));
     }
 
     Err(AlgebraError::Decode {
@@ -1427,6 +1615,9 @@ fn unsupported(message: impl Into<String>) -> AlgebraError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The state before any poll.
+    const NO_STATE: AladdinPollState = AladdinPollState::new();
 
     /// One recorded list response, replayed by several tests.
     const POLL_FIXTURE: &[u8] = br#"{
@@ -1541,11 +1732,11 @@ mod tests {
     #[test]
     fn poll_fixture_replays_to_identical_deltas() {
         let codec = AladdinCodec::new();
-        let ((), first) = codec
-            .decode_poll(&(), 200, POLL_FIXTURE)
+        let (_, first) = codec
+            .decode_poll(&NO_STATE, 200, POLL_FIXTURE)
             .expect("valid poll");
-        let ((), second) = codec
-            .decode_poll(&(), 200, POLL_FIXTURE)
+        let (_, second) = codec
+            .decode_poll(&NO_STATE, 200, POLL_FIXTURE)
             .expect("the same bytes decode again");
 
         assert_eq!(first, second, "the codec is a function: replay is exact");
@@ -1593,7 +1784,7 @@ mod tests {
                 AladdinApiMode::GenieOAuth2 => GENIE_POLL_FIXTURE,
                 AladdinApiMode::GenieMobile => MOBILE_POLL_FIXTURE,
             };
-            let (_, deltas) = codec.decode_poll(&(), 200, body).expect("valid poll");
+            let (_, deltas) = codec.decode_poll(&NO_STATE, 200, body).expect("valid poll");
             assert!(!deltas.is_empty(), "{:?} decodes doors", codec.mode());
             for delta in &deltas {
                 match delta {
@@ -1612,7 +1803,7 @@ mod tests {
         let codec = AladdinCodec::new();
 
         for status in [0, 199, 300, 404, 503] {
-            match codec.decode_poll(&(), status, b"{}") {
+            match codec.decode_poll(&NO_STATE, status, b"{}") {
                 Err(AlgebraError::UnexpectedStatus {
                     status: seen,
                     message,
@@ -1625,15 +1816,15 @@ mod tests {
         }
 
         assert!(matches!(
-            codec.decode_poll(&(), 200, b"not json"),
+            codec.decode_poll(&NO_STATE, 200, b"not json"),
             Err(AlgebraError::Decode { .. })
         ));
         assert!(matches!(
-            codec.decode_poll(&(), 200, br#"{"doors": {}}"#),
+            codec.decode_poll(&NO_STATE, 200, br#"{"doors": {}}"#),
             Err(AlgebraError::Decode { .. })
         ));
         assert!(matches!(
-            codec.decode_poll(&(), 204, b""),
+            codec.decode_poll(&NO_STATE, 204, b""),
             Err(AlgebraError::Decode { .. })
         ));
     }
@@ -1837,7 +2028,11 @@ mod tests {
     fn encode_command_emits_a_validated_relative_post() {
         let codec = AladdinCodec::new();
         let spec = codec
-            .encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None))
+            .encode_command(
+                &NO_STATE,
+                &key("doors/bay-1"),
+                command(Some("open"), None, None),
+            )
             .expect("command encodes");
 
         assert_eq!(spec.relative_path, "/v1/doors/bay-1/command");
@@ -1849,7 +2044,11 @@ mod tests {
         spec.validate().expect("the host will accept this spec");
 
         let from_position = codec
-            .encode_command(&(), &key("doors/bay-1"), command(None, Some(0.9), None))
+            .encode_command(
+                &NO_STATE,
+                &key("doors/bay-1"),
+                command(None, Some(0.9), None),
+            )
             .expect("position command encodes");
         assert_eq!(
             from_position.body.as_deref(),
@@ -1868,7 +2067,7 @@ mod tests {
             "doors",
         ] {
             let foreign = key(raw);
-            match codec.encode_command(&(), &foreign, command(Some("open"), None, None)) {
+            match codec.encode_command(&NO_STATE, &foreign, command(Some("open"), None, None)) {
                 Err(AlgebraError::UnknownThing { key: rejected }) => assert_eq!(rejected, foreign),
                 other => panic!("{raw} must be rejected, got {other:?}"),
             }
@@ -1881,8 +2080,8 @@ mod tests {
         let door = key("doors/bay-1");
         let body = br#"{"id":"bay-1","name":"Main","state":"open"}"#;
 
-        let ((), deltas, payload) = codec
-            .decode_command_response(&(), &door, 200, body)
+        let (_, deltas, payload) = codec
+            .decode_command_response(&NO_STATE, &door, 200, body)
             .expect("valid command response");
         assert_eq!(
             upserts(&deltas),
@@ -1898,8 +2097,8 @@ mod tests {
 
         // Replay: the same reply produces the same values.
         assert_eq!(
-            codec.decode_command_response(&(), &door, 200, body),
-            Ok(((), deltas, payload))
+            codec.decode_command_response(&NO_STATE, &door, 200, body),
+            Ok((NO_STATE, deltas, payload))
         );
     }
 
@@ -1912,7 +2111,7 @@ mod tests {
             br#"{"id":"../escape","state":"open"}"#.as_slice(),
             br#"{"id":"","state":"open"}"#.as_slice(),
         ] {
-            match codec.decode_command_response(&(), &requested, 200, body) {
+            match codec.decode_command_response(&NO_STATE, &requested, 200, body) {
                 Err(AlgebraError::UnknownThing { key: rejected }) => {
                     assert_eq!(rejected, requested);
                 }
@@ -1926,12 +2125,12 @@ mod tests {
         let codec = AladdinCodec::new();
         let door = key("doors/bay-1");
 
-        match codec.decode_command_response(&(), &door, 401, b"") {
+        match codec.decode_command_response(&NO_STATE, &door, 401, b"") {
             Err(AlgebraError::UnexpectedStatus { status, .. }) => assert_eq!(status, 401),
             other => panic!("401 must be rejected, got {other:?}"),
         }
         assert!(matches!(
-            codec.decode_command_response(&(), &door, 200, b"<html>"),
+            codec.decode_command_response(&NO_STATE, &door, 200, b"<html>"),
             Err(AlgebraError::Decode { .. })
         ));
     }
@@ -1954,7 +2153,7 @@ mod tests {
                 command(None, Some(1.0), None),
             ] {
                 let spec = codec
-                    .encode_command(&(), &key(&format!("doors/{id}")), cmd)
+                    .encode_command(&NO_STATE, &key(&format!("doors/{id}")), cmd)
                     .expect("command encodes");
                 spec.validate()
                     .unwrap_or_else(|err| panic!("spec for {id} is not host-safe: {err}"));
@@ -2032,7 +2231,11 @@ mod tests {
         assert_eq!(legacy.poll_spec().relative_path, "/v1/doors");
         assert_eq!(
             legacy
-                .encode_command(&(), &key("doors/bay-1"), command(Some("open"), None, None))
+                .encode_command(
+                    &NO_STATE,
+                    &key("doors/bay-1"),
+                    command(Some("open"), None, None)
+                )
                 .expect("command encodes")
                 .relative_path,
             "/v1/doors/bay-1/command"
@@ -2043,7 +2246,7 @@ mod tests {
         assert_eq!(partner.doors_path(), "/devices");
         assert_eq!(partner.poll_spec().relative_path, "/devices");
         let open = partner
-            .encode_command(&(), &key("doors/dev-1-1"), command(Some("open"), None, None))
+            .encode_command(&NO_STATE, &key("doors/dev-1-1"), command(Some("open"), None, None))
             .expect("command encodes");
         assert_eq!(open.relative_path, "/devices/dev-1/doors/1/command");
         assert_eq!(open.method.as_str(), "POST");
@@ -2052,7 +2255,11 @@ mod tests {
             Some(br#"{"command":"open"}"#.as_slice())
         );
         let close = partner
-            .encode_command(&(), &key("doors/dev-1-1"), command(None, Some(0.0), None))
+            .encode_command(
+                &NO_STATE,
+                &key("doors/dev-1-1"),
+                command(None, Some(0.0), None),
+            )
             .expect("command encodes");
         assert_eq!(close.relative_path, "/devices/dev-1/doors/1/command");
         assert_eq!(
@@ -2065,7 +2272,7 @@ mod tests {
         assert_eq!(mobile.doors_path(), "/devices");
         assert_eq!(mobile.poll_spec().relative_path, "/devices");
         let mobile_open = mobile
-            .encode_command(&(), &key("doors/dev-1-1"), command(Some("open"), None, None))
+            .encode_command(&NO_STATE, &key("doors/dev-1-1"), command(Some("open"), None, None))
             .expect("command encodes");
         assert_eq!(mobile_open.relative_path, "/devices/dev-1/door/1/command");
         assert_eq!(
@@ -2073,7 +2280,7 @@ mod tests {
             Some(br#"{"command_key":"OpenDoor"}"#.as_slice())
         );
         let mobile_close = mobile
-            .encode_command(&(), &key("doors/dev-1-1"), command(Some("close"), None, None))
+            .encode_command(&NO_STATE, &key("doors/dev-1-1"), command(Some("close"), None, None))
             .expect("command encodes");
         assert_eq!(
             mobile_close.body.as_deref(),
@@ -2093,7 +2300,7 @@ mod tests {
             let door = key("doors/dev-1-1");
             assert!(
                 matches!(
-                    codec.encode_command(&(), &door, command(Some("stop"), None, None)),
+                    codec.encode_command(&NO_STATE, &door, command(Some("stop"), None, None)),
                     Err(AlgebraError::UnsupportedCommand { .. })
                 ),
                 "{:?} has no stop",
@@ -2103,7 +2310,7 @@ mod tests {
             // A single-segment key that carries no `-<door number>` suffix names no door on
             // either Genie surface, so it is refused instead of being addressed to door zero.
             let unnumbered = key("doors/BAY_1");
-            match codec.encode_command(&(), &unnumbered, command(Some("open"), None, None)) {
+            match codec.encode_command(&NO_STATE, &unnumbered, command(Some("open"), None, None)) {
                 Err(AlgebraError::UnknownThing { key: rejected }) => {
                     assert_eq!(rejected, unnumbered)
                 }
@@ -2134,7 +2341,7 @@ mod tests {
                     command(None, Some(1.0), None),
                 ] {
                     let spec = codec
-                        .encode_command(&(), &key(&format!("doors/{id}")), cmd)
+                        .encode_command(&NO_STATE, &key(&format!("doors/{id}")), cmd)
                         .expect("command encodes");
                     spec.validate().unwrap_or_else(|err| {
                         panic!("{mode:?} spec for {id} is not host-safe: {err}")
@@ -2172,10 +2379,25 @@ mod tests {
             assert_eq!(cover.action, None, "{word}");
         }
 
+        // The Partner API's stop words decode to the shared stopped states, with no position and
+        // a fault that names the stop.
+        for (word, stopped) in [
+            ("timeout_opening", OPEN_TIMEOUT),
+            ("Timeout_Closing", CLOSED_TIMEOUT),
+        ] {
+            let cover = genie_status_to_cover(word, Some("connected"), Some(50));
+            assert_eq!(cover.state.as_deref(), Some(stopped), "{word}");
+            assert_eq!(cover.position, None, "{word}");
+            assert_eq!(cover.fault.as_deref(), Some(stopped), "{word}");
+            assert!(!cover.obstruction, "{word}");
+            assert_eq!(cover.link_status.as_deref(), Some("connected"));
+            assert_eq!(cover.battery_level, Some(50));
+        }
+
         // The Partner API decodes the same words to the same positions and carries the vendor's
         // link and battery words through unchanged.
         let (_, partner) = AladdinCodec::genie_oauth2()
-            .decode_poll(&(), 200, GENIE_POLL_FIXTURE)
+            .decode_poll(&NO_STATE, 200, GENIE_POLL_FIXTURE)
             .expect("valid poll");
         let seen = upserts(&partner);
         assert_eq!(
@@ -2224,7 +2446,7 @@ mod tests {
         let codec = AladdinCodec::genie_oauth2();
 
         let (_, nested) = codec
-            .decode_poll(&(), 200, GENIE_POLL_FIXTURE)
+            .decode_poll(&NO_STATE, 200, GENIE_POLL_FIXTURE)
             .expect("the device-oriented list decodes");
         assert_eq!(
             upserts(&nested)[0],
@@ -2240,7 +2462,7 @@ mod tests {
         );
 
         let (_, flat) = codec
-            .decode_poll(&(), 200, GENIE_FLAT_POLL_FIXTURE)
+            .decode_poll(&NO_STATE, 200, GENIE_FLAT_POLL_FIXTURE)
             .expect("the flat door list still decodes");
         assert_eq!(
             upserts(&flat),
@@ -2260,7 +2482,7 @@ mod tests {
             {"doorNumber":2,"status":"open","linkStatus":"connected","battery_level":7}
         ]}]}"#;
         let (_, deltas) = codec
-            .decode_poll(&(), 200, aliases)
+            .decode_poll(&NO_STATE, 200, aliases)
             .expect("aliases decode");
         assert_eq!(
             upserts(&deltas),
@@ -2277,7 +2499,7 @@ mod tests {
 
         // A body that is none of the accepted shapes is a decode failure, not an empty poll.
         assert!(matches!(
-            codec.decode_poll(&(), 200, b"{}"),
+            codec.decode_poll(&NO_STATE, 200, b"{}"),
             Err(AlgebraError::Decode { .. })
         ));
     }
@@ -2308,10 +2530,20 @@ mod tests {
             assert_eq!(cover.position, None, "status {code}");
         }
 
-        // Any non-zero fault code is an obstruction and is named.
+        // A timeout names itself in `fault`, and is not an obstruction.
+        assert_eq!(
+            mobile_door_to_cover(3, 0, None, None).fault.as_deref(),
+            Some(OPEN_TIMEOUT)
+        );
+        assert_eq!(
+            mobile_door_to_cover(6, 0, None, None).fault.as_deref(),
+            Some(CLOSED_TIMEOUT)
+        );
+
+        // A non-zero fault code is named, and is never an obstruction on its own.
         for code in [1_i64, 3, 255] {
             let cover = mobile_door_to_cover(4, code, None, None);
-            assert!(cover.obstruction, "fault {code}");
+            assert!(!cover.obstruction, "fault {code} is not an obstruction");
             assert_eq!(
                 cover.fault.as_deref(),
                 Some(format!("device reported fault code {code}").as_str())
@@ -2320,7 +2552,7 @@ mod tests {
         }
 
         let (_, deltas) = AladdinCodec::genie_mobile()
-            .decode_poll(&(), 200, MOBILE_POLL_FIXTURE)
+            .decode_poll(&NO_STATE, 200, MOBILE_POLL_FIXTURE)
             .expect("valid poll");
         let seen = upserts(&deltas);
         assert_eq!(
@@ -2337,7 +2569,6 @@ mod tests {
                 serde_json::json!({
                     "position": 0.5,
                     "state": "closing",
-                    "obstruction": true,
                     "fault": "device reported fault code 3"
                 })
             )
@@ -2443,7 +2674,7 @@ mod tests {
                 _ => key("doors/dev-1-1"),
             };
             let encoded = codec
-                .encode_command(&(), &door_key, command(Some("open"), None, None))
+                .encode_command(&NO_STATE, &door_key, command(Some("open"), None, None))
                 .expect("command encodes");
             assert_eq!(
                 encoded.headers,
@@ -2463,14 +2694,17 @@ mod tests {
                 AladdinApiMode::GenieOAuth2 => GENIE_POLL_FIXTURE,
                 AladdinApiMode::GenieMobile => MOBILE_POLL_FIXTURE,
             };
-            let (first_state, first) = codec.decode_poll(&(), 200, body).expect("valid poll");
-            let (second_state, second) = codec.decode_poll(&(), 200, body).expect("valid poll");
-            assert_eq!(first_state, ());
-            assert_eq!(second_state, ());
+            let (first_state, first) = codec.decode_poll(&NO_STATE, 200, body).expect("valid poll");
+            let (second_state, second) =
+                codec.decode_poll(&NO_STATE, 200, body).expect("valid poll");
+            assert_eq!(
+                first_state, second_state,
+                "{mode:?} remembers the same doors"
+            );
             assert_eq!(first, second, "{mode:?} decodes the same bytes identically");
             assert_eq!(
-                codec.encode_command(&(), &door_key, command(Some("open"), None, None)),
-                codec.encode_command(&(), &door_key, command(Some("open"), None, None)),
+                codec.encode_command(&NO_STATE, &door_key, command(Some("open"), None, None)),
+                codec.encode_command(&NO_STATE, &door_key, command(Some("open"), None, None)),
                 "{mode:?} encodes the same command identically"
             );
         }
@@ -2497,7 +2731,7 @@ mod tests {
         );
 
         let (_, deltas) = codec
-            .decode_poll(&(), 200, POLL_FIXTURE)
+            .decode_poll(&NO_STATE, 200, POLL_FIXTURE)
             .expect("valid poll");
         let seen = upserts(&deltas);
         assert_eq!(seen[0].0, "garage/garage_door");
@@ -2506,7 +2740,7 @@ mod tests {
         // A command arriving on the friendly path still addresses the right door.
         let spec = codec
             .encode_command(
-                &(),
+                &NO_STATE,
                 &key("garage/garage_door"),
                 command(Some("close"), None, None),
             )
@@ -2535,14 +2769,14 @@ mod tests {
 
         assert!(
             AladdinCodec::new()
-                .command_verification(&(), &legacy_door, &command(Some("close"), None, None))
+                .command_verification(&NO_STATE, &legacy_door, &command(Some("close"), None, None))
                 .is_none(),
             "the placeholder surface keeps its single-request behaviour"
         );
 
         let partner = AladdinCodec::genie_oauth2();
         let plan = partner
-            .command_verification(&(), &door, &command(Some("close"), None, None))
+            .command_verification(&NO_STATE, &door, &command(Some("close"), None, None))
             .expect("a close declares a plan");
         assert_eq!(plan.spec.relative_path, "/devices");
         assert_eq!(plan.spec.method.as_str(), "GET");
@@ -2553,17 +2787,17 @@ mod tests {
 
         let mobile = AladdinCodec::genie_mobile();
         let mobile_plan = mobile
-            .command_verification(&(), &door, &command(Some("open"), None, None))
+            .command_verification(&NO_STATE, &door, &command(Some("open"), None, None))
             .expect("an open declares a plan");
         assert_eq!(mobile_plan.spec.relative_path, "/devices");
         assert_eq!(mobile_plan.context, "open");
 
         // A command the codec cannot express declares no plan, so the encode error is the answer.
         assert!(partner
-            .command_verification(&(), &door, &command(Some("stop"), None, None))
+            .command_verification(&NO_STATE, &door, &command(Some("stop"), None, None))
             .is_none());
         assert!(partner
-            .command_verification(&(), &door, &command(None, None, None))
+            .command_verification(&NO_STATE, &door, &command(None, None, None))
             .is_none());
 
         // Timing is host policy expressed as a value.
@@ -2571,7 +2805,7 @@ mod tests {
             .with_confirm_timeout_ms(1_000)
             .with_confirm_poll_interval_ms(100);
         let tuned_plan = tuned
-            .command_verification(&(), &door, &command(Some("close"), None, None))
+            .command_verification(&NO_STATE, &door, &command(Some("close"), None, None))
             .expect("plan");
         assert_eq!(tuned_plan.timeout_ms, 1_000);
         assert_eq!(tuned_plan.interval_ms, 100);
@@ -2587,7 +2821,7 @@ mod tests {
 
         let closing = codec
             .decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &close,
                 attempt(1, 4_000),
@@ -2609,7 +2843,7 @@ mod tests {
 
         let confirmed = codec
             .decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &close,
                 attempt(2, 6_000),
@@ -2642,7 +2876,7 @@ mod tests {
         // The opposite end state is never a confirmation of an open.
         let opened = codec
             .decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &plan("open"),
                 attempt(0, 2_000),
@@ -2653,7 +2887,7 @@ mod tests {
         assert!(matches!(opened, VerificationStep::Confirmed { .. }));
         let wrong = codec
             .decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &plan("open"),
                 attempt(0, 2_000),
@@ -2675,12 +2909,12 @@ mod tests {
 
         let obstructed = codec
             .decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &close,
                 attempt(1, 4_000),
                 200,
-                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":5,"fault":2}]}]}"#,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":5,"fault":0,"obstruction":true}]}]}"#,
             )
             .expect("decodes");
         match obstructed {
@@ -2692,31 +2926,84 @@ mod tests {
                     "the obstruction fact is emitted before the failure"
                 );
             }
-            other => panic!("a fault code is an obstruction, got {other:?}"),
+            other => panic!("an obstruction signal is an obstruction, got {other:?}"),
+        }
+
+        let faulted = codec
+            .decode_verification(
+                &NO_STATE,
+                &door,
+                &close,
+                attempt(1, 4_000),
+                200,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":5,"fault":2}]}]}"#,
+            )
+            .expect("decodes");
+        match faulted {
+            VerificationStep::Failed {
+                deltas,
+                code,
+                message,
+            } => {
+                assert_eq!(code, "device_fault");
+                assert!(message.contains("fault code 2"), "{message}");
+                assert!(
+                    upserts(&deltas)[0].1.get("obstruction").is_none(),
+                    "a fault code is never reported as an obstruction"
+                );
+            }
+            other => panic!("a fault code is a device fault, got {other:?}"),
         }
 
         let timed_out = codec
             .decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &close,
-                attempt(1, 4_000),
+                attempt(9, 30_000),
                 200,
                 br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":6,"fault":0}]}]}"#,
             )
             .expect("decodes");
         match timed_out {
+            VerificationStep::Failed {
+                code,
+                message,
+                deltas,
+            } => {
+                assert_eq!(code, CLOSED_TIMEOUT);
+                assert!(
+                    message.contains("stopped before it finished closing"),
+                    "{message}"
+                );
+                assert!(upserts(&deltas)[0].1.get("position").is_none());
+            }
+            other => panic!("a stopped door fails with its own code, got {other:?}"),
+        }
+
+        // A stop that names a fault code as well is reported as the fault, with its code.
+        let stopped_and_faulted = codec
+            .decode_verification(
+                &NO_STATE,
+                &door,
+                &close,
+                attempt(9, 30_000),
+                200,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":6,"fault":9}]}]}"#,
+            )
+            .expect("decodes");
+        match stopped_and_faulted {
             VerificationStep::Failed { code, message, .. } => {
                 assert_eq!(code, "device_fault");
-                assert!(message.contains("closed_timeout"), "{message}");
+                assert!(message.contains("fault code 9"), "{message}");
             }
-            other => panic!("a timeout status is a fault, got {other:?}"),
+            other => panic!("a fault code wins over the stop, got {other:?}"),
         }
 
         // A door that keeps reporting its starting position past the grace period did not close.
         let reversed = codec
             .decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &close,
                 attempt(9, 30_000),
@@ -2732,7 +3019,7 @@ mod tests {
         let partner = AladdinCodec::genie_oauth2();
         let not_configured = partner
             .decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &plan("open"),
                 attempt(0, 2_000),
@@ -2748,7 +3035,7 @@ mod tests {
         // A status read that is not about this door is a decode failure, never a confirmation.
         assert!(matches!(
             codec.decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &close,
                 attempt(0, 2_000),
@@ -2758,7 +3045,7 @@ mod tests {
             Err(AlgebraError::UnknownThing { .. })
         ));
         assert!(matches!(
-            codec.decode_verification(&(), &door, &close, attempt(0, 2_000), 503, b"{}"),
+            codec.decode_verification(&NO_STATE, &door, &close, attempt(0, 2_000), 503, b"{}"),
             Err(AlgebraError::UnexpectedStatus { .. })
         ));
     }
@@ -2820,6 +3107,36 @@ mod tests {
             cover_verification_verdict("close", &faulted, attempt(0, 0), grace),
             CoverVerdict::Faulted
         );
+
+        // A stopped door waits out the grace (it may be the state before the command), then
+        // fails with its own verdict; it is never confirmed, whichever verb was asked for.
+        for (word, verdict) in [
+            (OPEN_TIMEOUT, CoverVerdict::OpenTimeout),
+            (CLOSED_TIMEOUT, CoverVerdict::ClosedTimeout),
+        ] {
+            let stopped = stopped_cover(word);
+            for target in ["open", "close"] {
+                assert_eq!(
+                    cover_verification_verdict(target, &stopped, attempt(0, grace), grace),
+                    CoverVerdict::Pending,
+                    "{word} inside the grace for {target}"
+                );
+                assert_eq!(
+                    cover_verification_verdict(target, &stopped, attempt(9, grace + 1), grace),
+                    verdict,
+                    "{word} after the grace for {target}"
+                );
+            }
+            // An obstruction still wins at once.
+            let blocked = CoverPayload {
+                obstruction: true,
+                ..stopped_cover(word)
+            };
+            assert_eq!(
+                cover_verification_verdict("close", &blocked, attempt(0, 0), grace),
+                CoverVerdict::Obstructed
+            );
+        }
 
         // An unknown state never confirms and never fails on its own.
         let unknown = CoverPayload {
@@ -2890,8 +3207,8 @@ mod tests {
                 }
                 _ => br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4,"fault":0}]}]}"#,
             };
-            let ((), deltas, payload) = codec
-                .decode_command_response(&(), &door, 200, body)
+            let (_, deltas, payload) = codec
+                .decode_command_response(&NO_STATE, &door, 200, body)
                 .expect("accepted command");
             assert_eq!(payload, None, "{:?} reply is not the answer", codec.mode());
             for (_, state) in upserts(&deltas) {
@@ -2902,15 +3219,15 @@ mod tests {
             }
 
             // An unparseable but accepted reply is tolerated: the verification still decides.
-            let ((), deltas, payload) = codec
-                .decode_command_response(&(), &door, 200, b"{}")
+            let (_, deltas, payload) = codec
+                .decode_command_response(&NO_STATE, &door, 200, b"{}")
                 .expect("accepted command with an empty object");
             assert!(deltas.is_empty());
             assert_eq!(payload, None);
 
             // A rejected command is still a rejection.
             assert!(matches!(
-                codec.decode_command_response(&(), &door, 409, b"{}"),
+                codec.decode_command_response(&NO_STATE, &door, 409, b"{}"),
                 Err(AlgebraError::UnexpectedStatus { .. })
             ));
         }
@@ -2922,7 +3239,7 @@ mod tests {
         let door = key("doors/dev-1-1");
         assert!(matches!(
             codec.decode_verification(
-                &(),
+                &NO_STATE,
                 &door,
                 &plan("stop"),
                 attempt(0, 0),
@@ -2931,5 +3248,256 @@ mod tests {
             ),
             Err(AlgebraError::UnsupportedCommand { .. })
         ));
+    }
+
+    #[test]
+    fn a_door_that_leaves_a_complete_list_is_removed_in_every_mode() {
+        let cases: [(AladdinCodec, &[u8], &[u8], &str); 3] = [
+            (
+                AladdinCodec::new(),
+                br#"{"doors":[{"id":"bay-1","state":"closed"},{"id":"bay-2","state":"open"}]}"#,
+                br#"{"doors":[{"id":"bay-1","state":"closed"}]}"#,
+                "doors/bay-2",
+            ),
+            (
+                AladdinCodec::genie_oauth2(),
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"index":2,"status":"open"}]}]}"#,
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]}]}"#,
+                "doors/dev-1-2",
+            ),
+            (
+                AladdinCodec::genie_mobile(),
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4},{"door_number":2,"door_status":1}]}]}"#,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]}]}"#,
+                "doors/dev-1-2",
+            ),
+        ];
+        for (codec, both, one, gone) in cases {
+            let mode = codec.mode();
+            let (state, first) = codec.decode_poll(&NO_STATE, 200, both).expect("decodes");
+            assert!(
+                !first
+                    .iter()
+                    .any(|delta| matches!(delta, ThingDelta::Remove { .. })),
+                "{mode:?}: the first poll removes nothing"
+            );
+            assert_eq!(state.seen_doors().count(), 2, "{mode:?}");
+
+            let (state, second) = codec.decode_poll(&state, 200, one).expect("decodes");
+            assert_eq!(
+                second.last(),
+                Some(&ThingDelta::Remove { key: key(gone) }),
+                "{mode:?}: the missing door is removed after the doors that remain"
+            );
+            assert_eq!(upserts(&second).len(), 1, "{mode:?}");
+            assert_eq!(state.seen_doors().collect::<Vec<_>>().len(), 1, "{mode:?}");
+
+            // A failed poll changes nothing, so it can never remove a door.
+            assert!(codec.decode_poll(&state, 503, one).is_err(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_partial_body_never_removes_a_door() {
+        let codec = AladdinCodec::genie_oauth2();
+        let (state, _) = codec
+            .decode_poll(&NO_STATE, 200, GENIE_POLL_FIXTURE)
+            .expect("decodes");
+        let before: Vec<String> = state.seen_doors().map(str::to_string).collect();
+
+        let (state, deltas) = codec
+            .decode_poll(&state, 200, br#"{"devices":[]}"#)
+            .expect("an empty list decodes");
+        assert!(deltas.is_empty(), "{deltas:?}");
+        assert_eq!(
+            state.seen_doors().map(str::to_string).collect::<Vec<_>>(),
+            before
+        );
+
+        let (state, deltas) = codec
+            .decode_poll(
+                &state,
+                200,
+                br#"{"device_id":"dev-1","door_number":1,"status":"closed"}"#,
+            )
+            .expect("a single door decodes");
+        assert_eq!(upserts(&deltas).len(), 1);
+        assert!(!deltas
+            .iter()
+            .any(|delta| matches!(delta, ThingDelta::Remove { .. })));
+        assert_eq!(
+            state.seen_doors().map(str::to_string).collect::<Vec<_>>(),
+            before
+        );
+
+        // A command reply never changes what the poll remembers.
+        let (after, _, _) = codec
+            .decode_command_response(&state, &key("doors/dev-1-1"), 200, b"")
+            .expect("an accepted command decodes");
+        assert_eq!(after, state);
+    }
+
+    /// Polls `first` then `second` and asserts the second removes nothing, still reports
+    /// `upserted` doors and still remembers every door the first one saw.
+    fn assert_skipped_record_removes_nothing(
+        codec: &AladdinCodec,
+        first: &[u8],
+        second: &[u8],
+        upserted: usize,
+        why: &str,
+    ) -> AladdinPollState {
+        let mode = codec.mode();
+        let (state, _) = codec.decode_poll(&NO_STATE, 200, first).expect("decodes");
+        let before: Vec<String> = state.seen_doors().map(str::to_string).collect();
+        assert_eq!(before.len(), 2, "{mode:?} {why}: baseline sees two doors");
+
+        let (state, deltas) = codec
+            .decode_poll(&state, 200, second)
+            .unwrap_or_else(|err| panic!("{mode:?} {why}: {err:?}"));
+        assert!(
+            !deltas
+                .iter()
+                .any(|delta| matches!(delta, ThingDelta::Remove { .. })),
+            "{mode:?} {why}: a skipped record removes nothing: {deltas:?}"
+        );
+        assert_eq!(upserts(&deltas).len(), upserted, "{mode:?} {why}");
+        assert_eq!(
+            state.seen_doors().map(str::to_string).collect::<Vec<_>>(),
+            before,
+            "{mode:?} {why}: every door is still remembered"
+        );
+        state
+    }
+
+    #[test]
+    fn a_partner_door_without_an_index_never_removes_a_door() {
+        let codec = AladdinCodec::genie_oauth2();
+        let both: &[u8] = br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"index":2,"status":"open"}]}]}"#;
+        for (second, why) in [
+            (
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"status":"open"}]}]}"#.as_slice(),
+                "missing index",
+            ),
+            (
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"idx":2,"status":"open"}]}]}"#.as_slice(),
+                "renamed index",
+            ),
+            (
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"index":4000,"status":"open"}]}]}"#.as_slice(),
+                "out-of-range index",
+            ),
+        ] {
+            assert_skipped_record_removes_nothing(&codec, both, second, 1, why);
+        }
+
+        // Once the list is whole again, a door that really left is still removed.
+        let state = assert_skipped_record_removes_nothing(
+            &codec,
+            both,
+            br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"status":"open"}]}]}"#,
+            1,
+            "missing index",
+        );
+        let (_, deltas) = codec
+            .decode_poll(
+                &state,
+                200,
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]}]}"#,
+            )
+            .expect("decodes");
+        assert_eq!(
+            deltas.last(),
+            Some(&ThingDelta::Remove {
+                key: key("doors/dev-1-2")
+            })
+        );
+    }
+
+    #[test]
+    fn a_device_without_its_doors_field_never_removes_a_door() {
+        let partner = AladdinCodec::genie_oauth2();
+        let partner_both: &[u8] = br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"dev-2","doors":[{"index":1,"status":"open"}]}]}"#;
+        assert_skipped_record_removes_nothing(
+            &partner,
+            partner_both,
+            br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"dev-2","status":"open"}]}"#,
+            1,
+            "partner device without doors",
+        );
+
+        let mobile = AladdinCodec::genie_mobile();
+        let mobile_both: &[u8] = br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"dev-2","doors":[{"door_number":1,"door_status":1}]}]}"#;
+        assert_skipped_record_removes_nothing(
+            &mobile,
+            mobile_both,
+            br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"dev-2"}]}"#,
+            1,
+            "mobile device without doors",
+        );
+
+        // An explicit empty door list is the device saying it has no doors, so the list is
+        // still whole and the door it lost is removed.
+        for (codec, both, emptied) in [
+            (
+                partner,
+                partner_both,
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"dev-2","doors":[]}]}"#.as_slice(),
+            ),
+            (
+                mobile,
+                mobile_both,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"dev-2","doors":[]}]}"#.as_slice(),
+            ),
+        ] {
+            let (state, _) = codec.decode_poll(&NO_STATE, 200, both).expect("decodes");
+            let (_, deltas) = codec.decode_poll(&state, 200, emptied).expect("decodes");
+            assert_eq!(
+                deltas.last(),
+                Some(&ThingDelta::Remove {
+                    key: key("doors/dev-2-1")
+                }),
+                "{:?}",
+                codec.mode()
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_id_next_to_a_valid_door_never_removes_a_door() {
+        let cases: [(AladdinCodec, &[u8], &[u8], &str); 5] = [
+            (
+                AladdinCodec::new(),
+                br#"{"doors":[{"id":"bay-1","state":"closed"},{"id":"bay-2","state":"open"}]}"#,
+                br#"{"doors":[{"id":"bay-1","state":"closed"},{"id":"bad.id","state":"open"}]}"#,
+                "legacy door id",
+            ),
+            (
+                AladdinCodec::genie_oauth2(),
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"dev-2","doors":[{"index":1,"status":"open"}]}]}"#,
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"../escape","doors":[{"index":1,"status":"open"}]}]}"#,
+                "partner device id",
+            ),
+            (
+                AladdinCodec::genie_oauth2(),
+                br#"{"doors":[{"device_id":"dev-1","door_number":1,"status":"closed"},{"device_id":"dev-2","door_number":1,"status":"open"}]}"#,
+                br#"{"doors":[{"device_id":"dev-1","door_number":1,"status":"closed"},{"device_id":"bad.id","door_number":1,"status":"open"}]}"#,
+                "flat partner device id",
+            ),
+            (
+                AladdinCodec::genie_mobile(),
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"dev-2","doors":[{"door_number":1,"door_status":1}]}]}"#,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"bad.id","doors":[{"door_number":1,"door_status":1}]}]}"#,
+                "mobile device id",
+            ),
+            (
+                AladdinCodec::genie_mobile(),
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4},{"door_number":2,"door_status":1}]}]}"#,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4},{"door_number":0,"door_status":1}]}]}"#,
+                "mobile door number",
+            ),
+        ];
+        for (codec, both, second, why) in cases {
+            assert_skipped_record_removes_nothing(&codec, both, second, 1, why);
+        }
     }
 }

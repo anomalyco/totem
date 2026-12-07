@@ -1,0 +1,32 @@
+{
+  "devices": [
+    {
+      "id": "gd5a1c0e7",
+      "name": "Garage",
+      "model": "ALDCM",
+      "serial": "F0AD4E0000A1",
+      "vendor": "GENIE",
+      "status": "online",
+      "doors": [
+        {
+          "index": 1,
+          "name": "Left bay",
+          "status": "closed",
+          "link_status": "connected",
+          "batteryLevel": 100,
+          "ble_strength": 0,
+          "rssi": -54
+        },
+        {
+          "index": 2,
+          "name": "Right bay",
+          "status": "open",
+          "link_status": "connected",
+          "batteryLevel": 81,
+          "ble_strength": 0,
+          "rssi": -61
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "devices": [
+    {
+      "id": "gd5a1c0e7",
+      "name": "Garage",
+      "model": "ALDCM",
+      "serial": "F0AD4E0000A1",
+      "vendor": "GENIE",
+      "status": "online",
+      "doors": [
+        {
+          "index": 1,
+          "name": "Left bay",
+          "status": "closed",
+          "link_status": "connected",
+          "batteryLevel": 100,
+          "ble_strength": 0,
+          "rssi": -54
+        },
+        {
+          "index": 2,
+          "name": "Right bay",
+          "status": "timeout_opening",
+          "link_status": "connected",
+          "batteryLevel": 81,
+          "ble_strength": 0,
+          "rssi": -61
+        }
+      ]
+    },
+    {
+      "id": "gd77b2f90",
+      "name": "Shop",
+      "model": "ALDCM",
+      "serial": "F0AD4E0000B7",
+      "vendor": "GENIE",
+      "status": "online",
+      "doors": [
+        {
+          "index": 1,
+          "name": "Shop door",
+          "status": "timeout_closing",
+          "link_status": "connected",
+          "batteryLevel": 64,
+          "ble_strength": 0,
+          "rssi": -70
+        }
+      ]
+    }
+  ]
+}

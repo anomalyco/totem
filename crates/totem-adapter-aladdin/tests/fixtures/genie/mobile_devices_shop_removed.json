@@ -1,0 +1,16 @@
+{
+  "devices": [
+    {
+      "device_id": "m-31a9",
+      "name": "Garage",
+      "serial_number": "F0AD4E00C0DE",
+      "model": "01",
+      "status": 3,
+      "doors": [
+        {"door_number": 1, "name": "Left bay", "door_status": 4, "fault": 0, "link_status": "connected", "battery_level": 100, "ble_strength": 0, "rssi": -52},
+        {"door_number": 2, "name": "Right bay", "door_status": 1, "fault": 0, "link_status": "connected", "battery_level": 77, "ble_strength": 0, "rssi": -60},
+        {"door_number": 3, "name": "Side bay", "door_status": 4, "fault": 0, "link_status": "connected", "battery_level": 90, "ble_strength": 0, "rssi": -58}
+      ]
+    }
+  ]
+}
