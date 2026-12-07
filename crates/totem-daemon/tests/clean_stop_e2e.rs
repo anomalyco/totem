@@ -4,13 +4,20 @@
 //! stop at once (SIGTERM, as a service manager does), and after it exits the activity history
 //! must hold every one of those requests. Before the fix the recorder dropped its queue on the
 //! stop signal and the process exited without waiting, so most of a burst was lost.
+//!
+//! The hub answers on its address before its integrations have started, so the burst waits
+//! until the hub says its helpers are running. A request that reaches the porch light before
+//! its helper listens is refused with nothing to answer it (a `no_route` rejection, still an
+//! HTTP 200), and a refused request is never handed to anyone, the activity history included.
+//! Only requests the porch light answered count as answered.
 
 #![cfg(unix)]
 
 use std::io::{BufRead as _, BufReader};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use totem_adapter_recorder::{RecorderQueryRequest, RecorderStorage, RecorderStore};
 use totem_core::{EventKind, Path, SchemaName};
 
@@ -59,6 +66,8 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
     };
 
     let client = reqwest::Client::new();
+    wait_for_helpers_running(&client, &url).await;
+
     let mut requests = tokio::task::JoinSet::new();
     // A few dozen at a time, like several apps at once; thousands of simultaneous connects
     // would only test the listen backlog.
@@ -69,7 +78,7 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
         let in_flight = std::sync::Arc::clone(&in_flight);
         requests.spawn(async move {
             let _permit = in_flight.acquire_owned().await.expect("semaphore");
-            client
+            let response = client
                 .post(format!("{url}/v1/requests"))
                 .bearer_auth(TOKEN)
                 .json(&json!({
@@ -80,16 +89,30 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
                 }))
                 .send()
                 .await
-                .map(|response| response.status().as_u16())
+                .expect("request sent");
+            let status = response.status().as_u16();
+            let body = response.text().await.expect("read the answer");
+            (status, body)
         });
     }
     let mut answered = 0;
+    let mut not_answered = Vec::new();
     while let Some(result) = requests.join_next().await {
-        if result.expect("request task").expect("request sent") == 200 {
+        let (status, body) = result.expect("request task");
+        let kind = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|answer| answer["outcome"]["kind"]["type"].as_str().map(str::to_owned));
+        if status == 200 && kind.as_deref() == Some("response") {
             answered += 1;
+        } else {
+            not_answered.push(format!("{status} {body}"));
         }
     }
-    assert_eq!(answered, BURST, "every request in the burst was answered");
+    assert_eq!(
+        answered, BURST,
+        "the porch light answered every request in the burst; not answered:\n{}",
+        not_answered.join("\n")
+    );
 
     // Stop at once, as a service manager does.
     let status = Command::new("kill")
@@ -128,4 +151,38 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
         recorded.events.len()
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Waits until the hub says its helpers are running, read from the retained
+/// `integration.status@1` Fact the hub keeps for them. Running means the helpers started and
+/// are ready, and a helper is ready only once it listens for requests.
+async fn wait_for_helpers_running(client: &reqwest::Client, url: &str) {
+    let mut status = client
+        .get(format!("{url}/v1/events"))
+        .query(&[
+            ("path_glob", "/system/integrations/helpers"),
+            ("schema", "integration.status@1"),
+        ])
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/events");
+    assert!(status.status().is_success(), "the hub streams its status: {}", status.status());
+    let mut seen = String::new();
+    let running = tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(chunk) = status.chunk().await.expect("read the hub's status") {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+            let said_running = seen
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+                .any(|frame| frame["event"]["payload"]["state"] == "running");
+            if said_running {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(running, Ok(true), "the hub never said its helpers are running:\n{seen}");
 }
