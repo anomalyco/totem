@@ -170,6 +170,14 @@ A scene, a toggle or a routine run by hand that changes one of these devices is 
 person who asked: a family member's waits for your approval in the same way, a guest's or an
 assistant's is refused, and yours and an admin's go straight to the device.
 
+Apple Home is not a person, so the hub cannot tell who in the Home app asked. Every change it asks
+for on a lock, garage door, valve or the alarm waits for your approval, Genie Aladdin Connect
+garage doors included, whether they are named in the configuration or the hub found them in your
+account later. Apple Home may show these doors and their state, and the hub gives it no grant
+that moves one by itself. A door the hub finds later gets exactly the access a configured one
+has: you open it directly, a family member asks first.
+See [Apple Home](apple-home.md#garage-doors-locks-and-the-alarm-from-the-home-app).
+
 Your own actions, and an admin's, go straight to the device. In the app and with `totem`, your
 own actions on locks, garage doors and the alarm ask you to confirm before they are sent: `totem`
 asks at the terminal, and a script that sends them adds `--yes` (without it, nothing is sent). A

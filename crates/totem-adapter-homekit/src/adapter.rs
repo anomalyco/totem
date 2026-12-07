@@ -118,7 +118,8 @@ impl HomeKitBridgeAdapter {
     /// `Ask` per schema family of every critical projection (state and request schema, since a
     /// device may accept either) outranks the `Any` allow on the same glob, so every lock, garage
     /// door, alarm and valve command from Apple Home asks first, whatever the mount order. A grant
-    /// pinned to one device (the documented Genie Aladdin Connect exception) still outranks it.
+    /// pinned to one device outranks it, so the hub never pins a request `Allow` for the bridge:
+    /// for a Genie Aladdin Connect door it pins this same `Ask` instead.
     pub fn protected_request_grants(scope: &PathGlob, registry: &ProjectionRegistry) -> Vec<Grant> {
         let principal =
             PrincipalId::new("/adapters/homekit").expect("static homekit principal valid");

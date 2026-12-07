@@ -827,8 +827,7 @@ configuration file below is the alternative.
 
 **Devices that appear:** in Apple Home, every Totem device the bridge knows how to show. Set
 `scope` to offer fewer. Unlocking a door, moving a garage door or changing the alarm from Apple
-Home waits for your approval in the Totem app, except for Genie Aladdin Connect garage doors;
-see [Apple Home](apple-home.md).
+Home waits for your approval in the Totem app; see [Apple Home](apple-home.md).
 
 ```toml
 [homekit]
