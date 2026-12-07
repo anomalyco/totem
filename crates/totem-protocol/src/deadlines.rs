@@ -112,4 +112,29 @@ mod tests {
             .expect("a number");
         assert_eq!(value, SAFETY_CONFIRM_BUDGET_MS);
     }
+
+    /// The Apple Home bridge gives a write to a protected device its own deadline and has no
+    /// dependency on this crate; this test keeps it equal to the confirmation budget, so a door
+    /// moved from Apple Home gets the same time to confirm as one moved from `totem` or the app.
+    #[test]
+    fn the_apple_home_bridge_keeps_the_same_safety_budget() {
+        let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../totem-adapter-homekit/src/server.rs");
+        let Ok(source) = std::fs::read_to_string(&server) else {
+            return;
+        };
+        let line = source
+            .lines()
+            .find(|line| line.trim_start().starts_with("pub const DEFAULT_CRITICAL_REQUEST_DEADLINE_MS: u64 ="))
+            .expect("the bridge declares DEFAULT_CRITICAL_REQUEST_DEADLINE_MS");
+        let value: u64 = line
+            .split('=')
+            .nth(1)
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse()
+            .expect("a number");
+        assert_eq!(value, SAFETY_CONFIRM_BUDGET_MS);
+    }
 }
