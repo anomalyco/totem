@@ -71,13 +71,18 @@ impl totem_routines::Home for State {
     }
 }
 
+/// How long a change to a garage door, cover or lock may take to be confirmed once it is sent:
+/// an adapter's own confirmation (at most 60 s) plus slack. The same number as
+/// `totem_protocol::deadlines::SAFETY_CONFIRM_BUDGET_MS`; the app does not depend on
+/// `totem-protocol`, so that crate's test reads this line to keep the two equal.
+pub const SAFETY_CONFIRM_BUDGET_MS: u64 = 90_000;
 /// Deadline for a cover move.
 ///
 /// A safety-critical cover adapter confirms the door's end state before it answers, so the bus
 /// deadline has to outlast that confirmation rather than just the HTTP round trip. With the
 /// ordinary five second deadline every real door move would be cut short and answered with a
-/// `confirmation_timeout`, so covers get a deadline long enough for a door to finish moving.
-pub const COVER_REQUEST_DEADLINE_MS: u64 = 60_000;
+/// `confirmation_timeout`, so covers get the whole safety budget.
+pub const COVER_REQUEST_DEADLINE_MS: u64 = SAFETY_CONFIRM_BUDGET_MS;
 /// Maximum retained events kept in the in-memory live stream ring buffer.
 pub const MAX_EVENTS: usize = 500;
 /// Status shown when the hub refuses this token the routines (a guest's).
@@ -3815,6 +3820,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                 state.last_error = Some(crate::hub_error::rejection_sentence(
                     &state.device_name(&event.path),
                     reason,
+                    slow_change_at(state, &event.path),
                 ));
             }
             // A rejection ends any compare-and-set hold on this Thing so the real state wins.
@@ -3843,6 +3849,7 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
                     &state.device_name(&event.path),
                     code,
                     message,
+                    slow_change_at(state, &event.path),
                 ));
             }
             clear_pending_for_path(state, &event.path);
@@ -3967,6 +3974,29 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
 }
 
 /// `true` while this app has a change to the device at `path` on its way or settling.
+/// Whether the device at `path` is a door, cover or lock, whose change takes time to finish:
+/// one that timed out after it was sent may still be happening.
+fn slow_change_at(state: &State, path: &str) -> Option<crate::hub_error::SlowChange> {
+    use crate::hub_error::SlowChange;
+    if let Some(slow) = state.devices.pending.get(path).and_then(|pending| pending.action.slow_change()) {
+        return Some(slow);
+    }
+    let asked = |schema: &str| {
+        state.latest_value(path, schema).is_some()
+            || state
+                .inflight_rollbacks
+                .get(path)
+                .is_some_and(|rollbacks| rollbacks.iter().any(|rb| rb.schema == schema))
+    };
+    if asked("lock@1") {
+        Some(SlowChange::Changes)
+    } else if asked("cover@1") || asked("blind@1") {
+        Some(SlowChange::Moves)
+    } else {
+        None
+    }
+}
+
 fn asked_here(state: &State, path: &str) -> bool {
     state.devices.pending.contains_key(path)
         || state.inflight_rollbacks.contains_key(path)
@@ -6813,6 +6843,124 @@ mod tests {
         }
     }
 
+    /// The app has no dependency on `totem-protocol`; `totem-protocol`'s own test reads this
+    /// file to keep the two numbers equal.
+    #[test]
+    fn a_cover_move_gets_the_hubs_whole_safety_budget() {
+        assert_eq!(SAFETY_CONFIRM_BUDGET_MS, 90_000);
+        assert_eq!(COVER_REQUEST_DEADLINE_MS, SAFETY_CONFIRM_BUDGET_MS);
+        // A token that must wait for approval still leaves the door its budget.
+        const { assert!(APPROVAL_WAIT_MS >= SAFETY_CONFIRM_BUDGET_MS) };
+    }
+
+    /// Sends a close to the door and answers it with `answer`; returns the row's sentence.
+    fn door_row_after(path: &str, answer: Event) -> Option<String> {
+        let mut s = connected_with_cover(path);
+        s.values.insert((path.to_owned(), "cover@1".to_owned()), json!({ "position": 1.0, "state": "open" }));
+        let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
+        let _ = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
+        let _ = update(&mut s, Msg::EventReceived(Box::new(answer)));
+        assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+        s.devices.failures.get(path).cloned()
+    }
+
+    #[test]
+    fn a_door_that_was_sent_a_change_and_timed_out_may_still_be_moving() {
+        let path = "/home/garage/main-door";
+        for code in ["confirmation_timeout", "device_timeout", "timeout", "door_reversed"] {
+            let row = door_row_after(path, adapter_error_event("ev-door", path, code, "x"));
+            assert_eq!(
+                row.as_deref(),
+                Some("Main Door may still be moving. Check it before trying again."),
+                "{code}"
+            );
+        }
+        // The hub stopped waiting for the door: it may still be moving too.
+        let mut late = adapter_error_event("ev-late", path, "x", "x");
+        late.schema = "request.rejected@1".to_owned();
+        late.kind = EventKind::Rejection {
+            correlation_id: "0196a1ee-0000-7000-8000-0000000000c2".to_owned(),
+            reason: json!({ "code": "timeout" }),
+        };
+        assert_eq!(
+            door_row_after(path, late).as_deref(),
+            Some("Main Door may still be moving. Check it before trying again.")
+        );
+    }
+
+    /// The hub's own deadline for a door is 90 s, which can be far more than
+    /// `PENDING_TICKS` state updates: the door stays in flight until the hub answers, and the
+    /// answer, in the shape the hub really sends, never says it didn't change.
+    #[test]
+    fn a_door_the_hub_stopped_waiting_for_after_many_updates_may_still_be_moving() {
+        let path = "/home/garage/main-door";
+        let mut s = connected_with_cover(path);
+        s.values.insert((path.to_owned(), "cover@1".to_owned()), json!({ "position": 1.0, "state": "open" }));
+        let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
+        let _ = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
+        for _ in 0..(crate::devices::ui::PENDING_TICKS + 100) {
+            crate::devices::ui::tick(&mut s);
+        }
+        assert!(s.devices.pending.contains_key(path), "the door is still waiting for the hub");
+        let mut late = adapter_error_event("ev-late", path, "x", "x");
+        late.schema = "request.rejected@1".to_owned();
+        late.kind = EventKind::Rejection {
+            correlation_id: "0196a1ee-0000-7000-8000-0000000000c3".to_owned(),
+            reason: json!({ "code": "timeout" }),
+        };
+        let _ = update(&mut s, Msg::EventReceived(Box::new(late.clone())));
+        assert_eq!(
+            s.devices.failures.get(path).map(String::as_str),
+            Some("Main Door may still be moving. Check it before trying again.")
+        );
+        assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+
+        // Had the marker gone anyway, the banner says the same, never "didn't change".
+        let mut s = connected_with_cover(path);
+        s.values.insert((path.to_owned(), "cover@1".to_owned()), json!({ "position": 1.0, "state": "open" }));
+        let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
+        let _ = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
+        s.devices.pending.clear();
+        assert!(asked_here(&s, path));
+        let _ = update(&mut s, Msg::EventReceived(Box::new(late)));
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("Main Door may still be moving. Check it before trying again.")
+        );
+    }
+
+    #[test]
+    fn a_lamp_still_ages_out_of_flight_but_a_lock_does_not() {
+        use crate::devices::command::DeviceAction;
+        let mut s = State::default();
+        s.devices.mark_pending("/home/lamp", DeviceAction::TurnOn);
+        s.devices.mark_pending("/home/front-lock", DeviceAction::Lock);
+        for _ in 0..crate::devices::ui::PENDING_TICKS {
+            crate::devices::ui::tick(&mut s);
+        }
+        assert!(!s.devices.pending.contains_key("/home/lamp"));
+        assert!(s.devices.pending.contains_key("/home/front-lock"));
+    }
+
+    #[test]
+    fn a_doors_own_codes_are_said_plainly_on_its_row() {
+        let path = "/home/garage/main-door";
+        for (code, sentence) in [
+            ("obstruction", "Main Door stopped because something is in the way. Check it before trying again."),
+            ("device_fault", "Main Door reported a fault. Check it before trying again."),
+            ("open_timeout", "Main Door didn't finish opening. Check it before trying again."),
+            ("closed_timeout", "Main Door didn't finish closing. Check it before trying again."),
+            (
+                "device_not_configured",
+                "Main Door isn't fully set up in its maker's app. Finish setting it up there, then check it \
+                 before trying again.",
+            ),
+        ] {
+            let row = door_row_after(path, adapter_error_event("ev-door", path, code, "x"));
+            assert_eq!(row.as_deref(), Some(sentence), "{code}");
+        }
+    }
+
     #[test]
     fn a_cover_move_gets_a_deadline_long_enough_for_the_adapter_to_confirm_it() {
         let path = "/home/garage/main-door";
@@ -6989,10 +7137,10 @@ mod tests {
         );
 
         let row = s.devices.failures.get(path).map(String::as_str);
-        assert!(
-            row.is_some_and(|message| message.contains("didn't confirm")
-                && !message.contains("confirmation_timeout")),
-            "an unconfirmed move must be reported in words on the door's row, got {row:?}"
+        assert_eq!(
+            row,
+            Some("Main Door may still be moving. Check it before trying again."),
+            "an unconfirmed move must be reported in words on the door's row"
         );
         assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
         assert!(s.devices.pending.is_empty(), "the door is no longer shown as moving");

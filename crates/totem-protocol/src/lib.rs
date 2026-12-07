@@ -11,6 +11,7 @@ use utoipa::{IntoParams, Modify, OpenApi, ToSchema};
 use uuid::Uuid;
 
 pub mod answer;
+pub mod deadlines;
 pub mod integration_admin;
 pub use integration_admin::*;
 pub mod rooms;

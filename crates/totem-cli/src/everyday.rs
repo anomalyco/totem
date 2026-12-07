@@ -12,7 +12,8 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use totem_client::{ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
-use totem_protocol::answer::{Refusal, RefusalWords};
+use totem_protocol::answer::{device_answer_words, Refusal, RefusalWords, SlowChange};
+use totem_protocol::deadlines;
 use totem_protocol::{
     Device, DeviceKind, EventKind, EventStreamQuery, GrantAskPayload, IntegrationStatus, Path,
     PendingApproval, PrincipalId, RejectionReason, RequestResponse, SchemaName, StreamControl,
@@ -571,16 +572,35 @@ fn outcome(sent: &Sent, hub: &Hub, device: &Device, plan: &Planned) -> Result<Va
     if let Some(message) = control::helper_refusal(name, plan, &reply.outcome.payload) {
         return Err(Problem::failed("not_accepted", message));
     }
+    // A door's or lock's own answer: one it sent and did not see finish may still be moving.
+    if let Some((code, message)) = device_answer_words(&reply.outcome.payload, name, device.kind) {
+        return Err(Problem::failed(code, message));
+    }
     if let Some(refusal) = Refusal::of(&reply.outcome.payload) {
         return Err(Problem::failed(refusal.code(), refusal.message(name)));
     }
+    let slow = SlowChange::of(device.kind);
     match &reply.outcome.kind {
         EventKind::Response { .. } => Ok(reply.outcome.payload.clone()),
         EventKind::Rejection { reason, .. } => Err(match reason {
             RejectionReason::Denied { .. } => denied(sent, name, plan),
+            // Someone may have approved it late, and then the door started moving.
+            RejectionReason::Timeout if sent.approval.is_some() && slow.is_some() => Problem::failed(
+                "not_confirmed",
+                format!(
+                    "{} was not approved in time, or was approved late. {}",
+                    plan.doing,
+                    slow.map_or_else(String::new, |slow| slow.may_still_be_going(name))
+                ),
+            ),
             RejectionReason::Timeout if sent.approval.is_some() => Problem::failed(
                 "approval_expired",
                 format!("No one approved {} in time, so nothing changed.", lower_first(&plan.doing)),
+            ),
+            // The change was sent: a door the hub stopped waiting for may still be moving.
+            RejectionReason::Timeout if slow.is_some() => Problem::failed(
+                "not_confirmed",
+                slow.map_or_else(String::new, |slow| slow.may_still_be_going(name)),
             ),
             RejectionReason::Timeout => Problem::failed(
                 "device_timeout",
@@ -657,7 +677,10 @@ async fn run_action<W: Write, E: Write>(
     out: &mut W,
     err: &mut E,
 ) -> Done {
-    let wait_secs = wait.wait;
+    // A lock, door or the alarm may wait for approval and then for the device to confirm it.
+    let deadline_ms = wait
+        .wait
+        .map_or_else(|| deadlines::default_deadline_ms(device.kind, 60_000), |secs| secs.saturating_mul(1000));
     // A change to a lock, garage door, cover, valve or the alarm is always sent, never
     // skipped on the state the hub holds: that state is stale while an earlier change is still
     // on its way, and the device has the last word (`docs/security.md`).
@@ -697,7 +720,7 @@ async fn run_action<W: Write, E: Write>(
         path,
         schema,
         payload: plan.payload.clone(),
-        deadline_ms: totem_client::clamp_deadline_ms(wait_secs.saturating_mul(1000)),
+        deadline_ms: totem_client::clamp_deadline_ms(deadline_ms),
         caused_by: None,
     };
     let sent = send_watching_approval(hub, body, &plan.doing, err).await;

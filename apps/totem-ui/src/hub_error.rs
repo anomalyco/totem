@@ -181,8 +181,67 @@ pub fn describe(err: &HubError, host: &str) -> Plain {
     Plain { what, next }
 }
 
-/// Sentence for a device command the hub refused with a synthetic rejection.
-pub fn rejection_sentence(device: &str, reason: &Value) -> String {
+/// A device whose change takes time to finish, so a change that was sent and not confirmed in
+/// time may still be happening. Mirrors `totem_protocol::answer::SlowChange`: the app has no
+/// dependency on `totem-protocol`, so the words are kept the same by tests on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlowChange {
+    /// A garage door, cover or blind: it moves.
+    Moves,
+    /// A lock: it changes.
+    Changes,
+}
+
+impl SlowChange {
+    /// "Main Door may still be moving. Check it before trying again."
+    pub fn may_still_be_going(self, device: &str) -> String {
+        match self {
+            Self::Moves => format!("{device} may still be moving. Check it before trying again."),
+            Self::Changes => format!("{device} may still be changing. Check it before trying again."),
+        }
+    }
+}
+
+/// Codes that mean a change may have been sent and its end was not seen.
+const NOT_CONFIRMED: &[&str] = &["confirmation_timeout", "device_timeout", "timeout", "door_reversed", "deadline_exceeded"];
+
+/// For a door, cover or lock that was sent a change and did not confirm it: the sentence that
+/// says it may still be going, never that nothing changed. `confirmation_timeout` and
+/// `door_reversed` only ever come after the change was sent, whatever the device.
+pub fn not_confirmed_sentence(device: &str, code: &str, slow: Option<SlowChange>) -> Option<String> {
+    if !NOT_CONFIRMED.contains(&code) {
+        return None;
+    }
+    let slow = slow.or_else(|| matches!(code, "confirmation_timeout" | "door_reversed").then_some(SlowChange::Moves))?;
+    Some(slow.may_still_be_going(device))
+}
+
+/// A garage door's or cover's own failure codes, in the same words `totem` and the assistant
+/// tools use.
+pub fn door_code_sentence(device: &str, code: &str) -> Option<String> {
+    Some(match code {
+        "obstruction" | "obstructed" => {
+            format!("{device} stopped because something is in the way. Check it before trying again.")
+        }
+        "device_fault" => format!("{device} reported a fault. Check it before trying again."),
+        "open_timeout" => format!("{device} didn't finish opening. Check it before trying again."),
+        "closed_timeout" => format!("{device} didn't finish closing. Check it before trying again."),
+        "device_not_configured" => format!(
+            "{device} isn't fully set up in its maker's app. Finish setting it up there, then check it \
+             before trying again."
+        ),
+        _ => return None,
+    })
+}
+
+/// Sentence for a device command the hub refused with a synthetic rejection. A door or lock
+/// (`slow`) the hub stopped waiting for was already sent the change and may still be going.
+///
+/// The hub's reason is an object tagged by `code` (`{"code":"timeout"}`,
+/// `{"code":"denied","detail":"..."}`); a bare string or a `message` or `reason` field is read
+/// too.
+pub fn rejection_sentence(device: &str, reason: &Value, slow: Option<SlowChange>) -> String {
+    let code = reason.get("code").and_then(Value::as_str).unwrap_or_default();
     let text = reason
         .as_str()
         .map(str::to_owned)
@@ -199,12 +258,15 @@ pub fn rejection_sentence(device: &str, reason: &Value) -> String {
                 .map(str::to_owned)
         })
         .unwrap_or_default();
-    let lower = text.to_ascii_lowercase();
+    let lower = format!("{code} {text}").to_ascii_lowercase();
     if lower.contains("permit") || lower.contains("denied") || lower.contains("grant") {
         format!("{device} didn't change: this access token isn't allowed to control it.")
     } else if lower.contains("deadline") || lower.contains("timeout") || lower.contains("timed out")
     {
-        format!("{device} didn't answer in time. Check that it is powered and in range.")
+        match slow {
+            Some(slow) => slow.may_still_be_going(device),
+            None => format!("{device} didn't answer in time. Check that it is powered and in range."),
+        }
     } else if lower.contains("expired") {
         format!("{device} didn't change: the approval expired. Try again.")
     } else if let Some(plain) = plain_server_message(&text) {
@@ -214,10 +276,13 @@ pub fn rejection_sentence(device: &str, reason: &Value) -> String {
     }
 }
 
-/// Sentence for a device that reported it could not carry a command through.
-pub fn device_failure_sentence(device: &str, code: &str, message: &str) -> String {
+/// Sentence for a device that reported it could not carry a command through. A door or lock
+/// (`slow`) that was sent the change and did not confirm it may still be going.
+pub fn device_failure_sentence(device: &str, code: &str, message: &str, slow: Option<SlowChange>) -> String {
     let code = code.to_ascii_lowercase();
-    if code.contains("obstruct") {
+    if let Some(sentence) = not_confirmed_sentence(device, &code, slow).or_else(|| door_code_sentence(device, &code)) {
+        sentence
+    } else if code.contains("obstruct") {
         format!("{device} stopped because something is in the way. Check it before trying again.")
     } else if code.contains("timeout") {
         format!("{device} didn't confirm that it finished. Check it before trying again.")
@@ -436,32 +501,71 @@ mod tests {
 
     #[test]
     fn rejections_never_print_quoted_json_or_codes() {
-        let quoted = rejection_sentence("Front Lock", &json!("not permitted"));
+        let quoted = rejection_sentence("Front Lock", &json!("not permitted"), Some(SlowChange::Changes));
         assert_eq!(
             quoted,
             "Front Lock didn't change: this access token isn't allowed to control it."
         );
         assert_human(&quoted);
-        let object = rejection_sentence("Pendants", &json!({ "kind": "x", "detail": [1, 2] }));
+        let object = rejection_sentence("Pendants", &json!({ "kind": "x", "detail": [1, 2] }), None);
         assert_eq!(object, "Pendants didn't change. Try again.");
-        let plain = rejection_sentence("Pendants", &json!("The bridge is busy"));
+        let plain = rejection_sentence("Pendants", &json!("The bridge is busy"), None);
         assert_eq!(plain, "Pendants didn't change: the bridge is busy.");
     }
 
     #[test]
-    fn device_failures_explain_the_code_instead_of_printing_it() {
-        let timeout = device_failure_sentence("Main Door", "closed_timeout", "door never closed");
+    fn a_door_or_lock_that_timed_out_after_it_was_sent_may_still_be_going() {
+        for code in ["confirmation_timeout", "device_timeout", "timeout", "door_reversed"] {
+            assert_eq!(
+                device_failure_sentence("Main Door", code, "", Some(SlowChange::Moves)),
+                "Main Door may still be moving. Check it before trying again."
+            );
+        }
         assert_eq!(
-            timeout,
-            "Main Door didn't confirm that it finished. Check it before trying again."
+            device_failure_sentence("Front Lock", "confirmation_timeout", "", Some(SlowChange::Changes)),
+            "Front Lock may still be changing. Check it before trying again."
         );
+        assert_eq!(
+            rejection_sentence("Main Door", &json!("timeout"), Some(SlowChange::Moves)),
+            "Main Door may still be moving. Check it before trying again."
+        );
+        // The shape the hub really sends: `RejectionReason` tagged by `code`.
+        assert_eq!(
+            rejection_sentence("Main Door", &json!({ "code": "timeout" }), Some(SlowChange::Moves)),
+            "Main Door may still be moving. Check it before trying again."
+        );
+        assert_eq!(
+            rejection_sentence("Front Lock", &json!({ "code": "timeout" }), Some(SlowChange::Changes)),
+            "Front Lock may still be changing. Check it before trying again."
+        );
+        assert_eq!(
+            rejection_sentence("Front Lock", &json!({ "code": "denied", "detail": "no grant" }), None),
+            "Front Lock didn't change: this access token isn't allowed to control it."
+        );
+        // A lamp that did not answer keeps its words, and nothing here says "nothing changed".
+        assert_eq!(
+            rejection_sentence("Lamp", &json!("timeout"), None),
+            "Lamp didn't answer in time. Check that it is powered and in range."
+        );
+        assert_eq!(
+            door_code_sentence("Main Door", "device_fault"),
+            Some("Main Door reported a fault. Check it before trying again.".to_owned())
+        );
+        assert_eq!(door_code_sentence("Main Door", "error"), None);
+    }
+
+    #[test]
+    fn device_failures_explain_the_code_instead_of_printing_it() {
+        let timeout = device_failure_sentence("Main Door", "closed_timeout", "door never closed", Some(SlowChange::Moves));
+        assert_eq!(timeout, "Main Door didn't finish closing. Check it before trying again.");
         assert_human(&timeout);
-        let blocked = device_failure_sentence("Main Door", "obstruction", "");
+        let blocked = device_failure_sentence("Main Door", "obstruction", "", Some(SlowChange::Moves));
         assert!(blocked.contains("in the way"));
         let internal = device_failure_sentence(
             "Main Door",
             "error",
             "the adapter could not carry out that request",
+            None,
         );
         assert_eq!(internal, "Main Door couldn't do that. Try again.");
     }

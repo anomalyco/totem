@@ -115,6 +115,17 @@ pub enum DeviceAction {
 }
 
 impl DeviceAction {
+    /// The slow change this action makes: a door or cover moves, a lock changes. A change
+    /// like that which timed out after it was sent may still be happening.
+    pub fn slow_change(&self) -> Option<crate::hub_error::SlowChange> {
+        use crate::hub_error::SlowChange;
+        match self {
+            Self::MoveCover(_) => Some(SlowChange::Moves),
+            Self::Lock | Self::Unlock => Some(SlowChange::Changes),
+            _ => None,
+        }
+    }
+
     /// Critical actions open the two-step confirm before anything is sent.
     pub fn is_critical(&self) -> bool {
         matches!(self, Self::AlarmDisarm | Self::PrinterCancel)
@@ -717,6 +728,12 @@ pub fn failure_sentence(code: &str, name: &str, action: &DeviceAction) -> String
         DeviceAction::AlarmArm(_) => "arm",
         _ => "continue",
     };
+    // A door or lock that was sent the change and did not confirm it may still be going.
+    if let Some(sentence) = crate::hub_error::not_confirmed_sentence(name, code, action.slow_change())
+        .or_else(|| crate::hub_error::door_code_sentence(name, code))
+    {
+        return sentence;
+    }
     match code {
         "missing_pin" => format!("Enter your code to {verb}."),
         "invalid_pin" | "invalid_pin_value" => "That code didn't work. Try again.".to_owned(),
@@ -726,12 +743,6 @@ pub fn failure_sentence(code: &str, name: &str, action: &DeviceAction) -> String
         "forbidden" | "grant_denied" | "denied" | "unauthorized" => {
             format!("You don't have permission to control {name}.")
         }
-        "closed_timeout" => format!("{name} didn't finish closing. Check the door."),
-        "open_timeout" => format!("{name} didn't finish opening. Check the door."),
-        "confirmation_timeout" => {
-            format!("{name} didn't confirm that it finished. Check it before trying again.")
-        }
-        "obstructed" | "obstruction" => format!("{name} stopped: something is in the way."),
         "jammed" => format!("{name} is jammed. Check it by hand."),
         "timeout" | "deadline_exceeded" => {
             format!("{name} didn't answer in time. Check that it's on and connected.")
@@ -1003,6 +1014,40 @@ mod tests {
     }
 
     #[test]
+    fn a_door_or_lock_change_that_timed_out_may_still_be_going() {
+        for code in ["confirmation_timeout", "device_timeout", "timeout", "door_reversed"] {
+            assert_eq!(
+                failure_sentence(code, "Main Door", &DeviceAction::MoveCover(100)),
+                "Main Door may still be moving. Check it before trying again.",
+                "{code}"
+            );
+        }
+        for action in [DeviceAction::Lock, DeviceAction::Unlock] {
+            assert_eq!(
+                failure_sentence("timeout", "Front Lock", &action),
+                "Front Lock may still be changing. Check it before trying again."
+            );
+        }
+        // A light that did not answer is not a door: it keeps its own words.
+        assert_eq!(
+            failure_sentence("timeout", "Lamp", &DeviceAction::TurnOn),
+            "Lamp didn't answer in time. Check that it's on and connected."
+        );
+        for (code, sentence) in [
+            ("obstruction", "Main Door stopped because something is in the way. Check it before trying again."),
+            ("device_fault", "Main Door reported a fault. Check it before trying again."),
+            ("open_timeout", "Main Door didn't finish opening. Check it before trying again."),
+            (
+                "device_not_configured",
+                "Main Door isn't fully set up in its maker's app. Finish setting it up there, then check it \
+                 before trying again.",
+            ),
+        ] {
+            assert_eq!(failure_sentence(code, "Main Door", &DeviceAction::MoveCover(0)), sentence);
+        }
+    }
+
+    #[test]
     fn critical_actions_and_failure_sentences() {
         assert!(DeviceAction::AlarmDisarm.is_critical());
         assert!(DeviceAction::PrinterCancel.is_critical());
@@ -1014,7 +1059,7 @@ mod tests {
         );
         assert_eq!(
             failure_sentence("closed_timeout", "Main Door", &DeviceAction::MoveCover(0)),
-            "Main Door didn't finish closing. Check the door."
+            "Main Door didn't finish closing. Check it before trying again."
         );
         assert_eq!(rejection_code(&json!({ "code": "grant_denied" })), "denied");
         assert_eq!(rejection_code(&json!("deadline exceeded")), "timeout");

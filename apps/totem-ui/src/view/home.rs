@@ -1087,18 +1087,46 @@ fn project_consumer_control(
 /// `cover@1` is `SafetyClass::Critical`, so the button never actuates anything itself. It arms
 /// the inline confirm strip beneath the row, exactly like the lock control, and the door only
 /// moves after the second, explicit confirmation.
+///
+/// A door that stopped part way, reported an obstruction or a fault, or is somewhere unknown
+/// offers both `Open` and `Close`, so it can always be closed from the app. So does one whose
+/// last command failed, once nothing is in flight. The badge then
+/// makes room: the row's subtitle already says what is wrong.
 fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
     let live = CoverLive::read(s, path);
-    let (_, position) = cover_state_and_position(s, path);
-    let (status, tone) = live.status_badge(position);
-    let should_close = matches!(live.state.as_deref(), Some("open" | "opening"))
-        || (live.state.is_none() && position.is_some_and(|p| p >= 0.5));
-    let (label, target) = if should_close {
-        ("Close", 0.0_f32)
-    } else {
-        ("Open", 1.0_f32)
+    let (state, position) = cover_state_and_position(s, path);
+    let pending = s.devices.pending.contains_key(path);
+    // A door whose last command failed (timed out, reversed) may have stopped anywhere, even
+    // while its last report still says "closing": with nothing in flight, it offers both.
+    let failed = !pending && s.devices.failures.contains_key(path);
+    let offer = crate::devices::model::cover_offer(
+        live.state.as_deref().or(state),
+        position,
+        live.obstruction,
+        live.fault.is_some(),
+        failed,
+    );
+    let button = |key: String, label: &'static str, target: f32| {
+        let path_arm = path.to_owned();
+        pill_action_button(k, dark, key, label, None, true, pending, move |s: &mut State, tx| {
+            dispatch(s, Msg::ArmCoverConfirm { path: path_arm.clone(), position: target }, tx);
+        })
     };
-    let path_arm = path.to_owned();
+    let (label, target) = match offer {
+        crate::devices::model::CoverOffer::Both => {
+            return row()
+                .key(format!("cover-action-{path}"))
+                .min_w(0.0)
+                .center_y()
+                .justify_end()
+                .gap(8.0)
+                .child(button(format!("cover-btn-open-{path}"), "Open", 1.0))
+                .child(button(format!("cover-btn-close-{path}"), "Close", 0.0));
+        }
+        crate::devices::model::CoverOffer::Close => ("Close", 0.0_f32),
+        crate::devices::model::CoverOffer::Open => ("Open", 1.0_f32),
+    };
+    let (status, tone) = live.status_badge(position);
 
     row()
         .key(format!("cover-action-{path}"))
@@ -1113,25 +1141,7 @@ fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
             &status,
             tone,
         ))
-        .child(pill_action_button(
-            k,
-            dark,
-            format!("cover-btn-{path}"),
-            label,
-            None,
-            true,
-            s.devices.pending.contains_key(path),
-            move |s: &mut State, tx| {
-                dispatch(
-                    s,
-                    Msg::ArmCoverConfirm {
-                        path: path_arm.clone(),
-                        position: target,
-                    },
-                    tx,
-                );
-            },
-        ))
+        .child(button(format!("cover-btn-{path}"), label, target))
 }
 
 /// HomeKit-style second step for a lock change: says what will happen, then asks for one
@@ -1338,6 +1348,9 @@ impl CoverLive {
             return ("Fault".to_owned(), CoverBadgeTone::Warning);
         }
         match self.state.as_deref() {
+            Some("open_timeout" | "closed_timeout" | "timeout_opening" | "timeout_closing" | "stopped") => {
+                ("Stopped".to_owned(), CoverBadgeTone::Warning)
+            }
             Some("opening") => ("Opening".to_owned(), CoverBadgeTone::Motion),
             Some("closing") => ("Closing".to_owned(), CoverBadgeTone::Motion),
             Some("open") => ("Open".to_owned(), CoverBadgeTone::Resting),
@@ -1368,6 +1381,10 @@ impl CoverLive {
         }
         let pct = position.map(|p| (p.clamp(0.0, 1.0) * 100.0).round());
         match (self.state.as_deref(), pct) {
+            (Some("open_timeout" | "timeout_opening"), _) => Some("Didn't finish opening".to_owned()),
+            (Some("closed_timeout" | "timeout_closing"), _) => Some("Didn't finish closing".to_owned()),
+            (Some("stopped"), Some(p)) => Some(format!("Stopped, {p:.0}%")),
+            (Some("stopped"), None) => Some("Stopped".to_owned()),
             (Some("opening"), Some(p)) => Some(format!("Opening, {p:.0}%")),
             (Some("opening"), None) => Some("Opening".to_owned()),
             (Some("closing"), Some(p)) => Some(format!("Closing, {p:.0}%")),
@@ -1526,6 +1543,25 @@ mod tests {
             live(Some("closed"), false, Some("device reported fault code 2")).subtitle(Some(0.0)),
             Some("Fault: check the door".to_owned())
         );
+    }
+
+    #[test]
+    fn a_door_that_stopped_part_way_says_so_in_words() {
+        for (state, words) in [
+            ("open_timeout", "Didn't finish opening"),
+            ("timeout_opening", "Didn't finish opening"),
+            ("closed_timeout", "Didn't finish closing"),
+            ("timeout_closing", "Didn't finish closing"),
+            ("stopped", "Stopped"),
+        ] {
+            assert_eq!(live(Some(state), false, None).subtitle(None), Some(words.to_owned()), "{state}");
+            assert_eq!(
+                live(Some(state), false, None).status_badge(None),
+                ("Stopped".to_owned(), CoverBadgeTone::Warning),
+                "{state}"
+            );
+        }
+        assert_eq!(live(Some("stopped"), false, None).subtitle(Some(0.4)), Some("Stopped, 40%".to_owned()));
     }
 
     #[test]
