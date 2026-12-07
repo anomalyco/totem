@@ -103,7 +103,11 @@ async fn a_stale_datagram_queued_before_a_request_is_dropped_not_returned() {
     dev.send_to(b"stale", b.local_addr().unwrap())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let queued = tokio::time::timeout(WAIT, b.queued())
+        .await
+        .expect("the stale datagram lands")
+        .unwrap();
+    assert_eq!(queued, dev.local_addr().unwrap());
     let reply = b
         .request("127.0.0.1", port, b"setPilot", WAIT)
         .await

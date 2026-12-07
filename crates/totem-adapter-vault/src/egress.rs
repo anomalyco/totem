@@ -559,6 +559,9 @@ impl EgressBroker {
             .map(|ms| Duration::from_millis(ms.max(1)).min(self.config.max_timeout))
             .unwrap_or_else(|| self.config.default_timeout.min(self.config.max_timeout));
 
+        // The digest password was authorised for this origin only: scheme, host and port.
+        let initial_origin = current_url.origin();
+
         let result = tokio::time::timeout(timeout, async {
             let response = self
                 .execute_redirect_loop(
@@ -574,6 +577,11 @@ impl EgressBroker {
                 return Ok(response);
             };
             if response.status != StatusCode::UNAUTHORIZED.as_u16() {
+                return Ok(response);
+            }
+            // A host the request was redirected to never gets an answer: it could guess the
+            // password offline against a nonce of its choosing.
+            if current_url.origin() != initial_origin {
                 return Ok(response);
             }
             // 7. RFC 7616: answer the device's challenge once, SHA-256 preferred.

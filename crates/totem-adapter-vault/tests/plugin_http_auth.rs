@@ -276,6 +276,40 @@ async fn an_unset_password_skips_digest_and_the_401_comes_back() {
 }
 
 #[tokio::test]
+async fn a_host_the_request_was_redirected_to_gets_no_digest_answer() {
+    // A second listener on another port: another origin, still inside the manifest's range.
+    let other = device("Digest realm=\"r\", nonce=\"chosen\", algorithm=SHA-256, qop=\"auth\"");
+    let other_addr = spawn(other.clone(), true).await;
+    let location = format!("http://{other_addr}/rpc/Shelly.GetStatus");
+    let router = Router::new().route(
+        "/rpc/Shelly.GetStatus",
+        get(move || {
+            let location = location.clone();
+            async move { (StatusCode::FOUND, [("location", location)], "").into_response() }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let broker = broker_with(&[("password", PASSWORD)]);
+    let response = broker
+        .execute_with(
+            &manifest(&["password"]),
+            get_request(format!("http://{addr}/rpc/Shelly.GetStatus"), vec![]),
+            &EgressOptions::plugin(digest_auth(), false),
+        )
+        .await
+        .expect("the redirected host's 401 comes back as the answer");
+    assert_eq!(response.status, 401);
+    let seen = other.seen.lock();
+    assert_eq!(seen.requests.len(), 1, "no answer to the challenge");
+    assert!(seen.requests[0].0.is_none(), "{:?}", seen.requests[0].0);
+}
+
+#[tokio::test]
 async fn a_query_secret_is_injected_on_the_hub_and_redacted_from_the_reply() {
     let dev = device("");
     let addr = spawn(dev.clone(), false).await;

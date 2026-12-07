@@ -211,6 +211,19 @@ impl UdpLanBroker {
         self.drained.load(Ordering::Relaxed)
     }
 
+    /// Waits until a datagram is queued on the socket and returns its sender, without taking it:
+    /// the next request or discovery drains it. For a test rig that must know a late reply has
+    /// landed before it asks again.
+    pub async fn queued(&self) -> Result<SocketAddr, UdpError> {
+        let socket = self.socket.lock().await;
+        let mut buf = vec![0u8; MAX_DATAGRAM_BYTES];
+        let (_, from) = socket
+            .peek_from(&mut buf)
+            .await
+            .map_err(|e| UdpError::Io(e.to_string()))?;
+        Ok(from)
+    }
+
     /// Sends `payload` to the device at `host:port` and returns its reply, or
     /// [`UdpError::Timeout`] after `timeout`. Only a datagram from that address and port is a
     /// reply; anything queued before the send is dropped.
