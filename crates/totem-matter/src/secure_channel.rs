@@ -164,7 +164,7 @@ pub struct SessionParameters {
 }
 
 impl SessionParameters {
-    fn from_structure(s: &TlvStructure) -> Result<Self, PayloadError> {
+    pub(crate) fn from_structure(s: &TlvStructure) -> Result<Self, PayloadError> {
         let idle = optional_uint::<u32>(s, 1)?
             .map(|v| MrpInterval::from_millis(v).ok_or(PayloadError::InvalidField(1)))
             .transpose()?;
@@ -182,7 +182,7 @@ impl SessionParameters {
         })
     }
 
-    fn to_structure(self) -> Result<TlvStructure, TlvError> {
+    pub(crate) fn to_structure(self) -> Result<TlvStructure, TlvError> {
         let mut s = TlvStructure::new();
         let fields: [(u8, Option<u64>); 7] = [
             (1, self.idle_interval.map(|v| u64::from(v.as_millis()))),
@@ -202,7 +202,7 @@ impl SessionParameters {
     }
 }
 
-fn optional_session_parameters(
+pub(crate) fn optional_session_parameters(
     s: &TlvStructure,
     tag: u8,
 ) -> Result<Option<SessionParameters>, PayloadError> {
