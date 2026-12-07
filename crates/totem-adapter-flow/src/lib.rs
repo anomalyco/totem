@@ -2268,6 +2268,7 @@ fn spawn_script_run(
             Arc::clone(&shared.scenes),
         );
         host.for_caller = request.for_caller;
+        let began = clock.now();
         let emitter = ctx.principal().clone();
         let outcome = execute_script(
             &host,
@@ -2375,7 +2376,15 @@ fn spawn_script_run(
             // Kept once it is done, never before: a run that waits is not "Ran." until its
             // last step, and a step refused on the way makes it a run that did not finish.
             if request.record {
-                let run = run_record(&shared.zone, &spec, &request.trigger, &unresolved, None, request.due);
+                let mut run = run_record(&shared.zone, &spec, &request.trigger, &unresolved, None, request.due);
+                // Told as of when its last step was done: a run that waited (`1 minute after
+                // sunset`, `wait 5 minutes`) did not happen when it was set off. A run set off by
+                // the clock is told from the tick's time, so the time it took on the engine's
+                // own clock is added; any other is told from now, when it is done.
+                if request.trigger.schema == totem_adapter_sdk::schemas::clock_tick() {
+                    let took = clock.now().saturating_sub(began);
+                    run.at += chrono::Duration::from_std(took).unwrap_or_default();
+                }
                 let refused = host.refusals.lock().first().cloned();
                 let run = match refused {
                     Some(words) if run.outcome != RunOutcome::Failed => refused_run(run, &words),

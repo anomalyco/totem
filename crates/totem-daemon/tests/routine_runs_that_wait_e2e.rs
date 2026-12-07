@@ -59,6 +59,7 @@ data_dir = "{dir}"
 state_db = "{dir}/state.db"
 root_token = "${{TOTEM_ROOT_TOKEN}}"
 log_level = "warn"
+time_zone = "Etc/UTC"
 
 [flows]
 enabled = true
@@ -192,6 +193,7 @@ async fn a_routine_set_off_by_its_trigger_that_waits_keeps_its_last_run_once_don
     let dir = TempDir::new();
     let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
     save(&daemon, desk_for_a_while("flow-desk", "Desk for a while", 1_000)).await;
+    let set_off = std::time::SystemTime::now();
     set(&daemon, GUEST, true).await;
     eventually("the desk lamp to come on", || async { is_on(&daemon, DESK) }).await;
     // While it waits, it has not run yet: its last run is not "Ran." before its last step.
@@ -200,6 +202,9 @@ async fn a_routine_set_off_by_its_trigger_that_waits_keeps_its_last_run_once_don
     eventually("its last run", || async { last_run(&daemon, "flow-desk").await.is_some() }).await;
     let run = last_run(&daemon, "flow-desk").await.unwrap();
     assert_eq!(run.outcome, RunOutcome::Ran, "{run:?}");
+    // It is told as of when its last step was done, after the wait, not when it was set off.
+    let waited = std::time::SystemTime::from(run.at).duration_since(set_off).unwrap_or_default();
+    assert!(waited >= Duration::from_millis(900), "{run:?} was kept {waited:?} after it was set off");
     daemon.shutdown().await.expect("the hub stops");
 }
 
@@ -280,5 +285,53 @@ async fn routines_that_set_each_other_off_say_where_the_hub_stopped_them() {
         false
     })
     .await;
+    daemon.shutdown().await.expect("the hub stops");
+}
+/// The clock, driven by hand: each tick stands for `when`.
+fn tick(daemon: &RunningDaemon, when: chrono::DateTime<chrono::Utc>) {
+    let bus = daemon.bus();
+    let clock = p("/adapters/clock/minute");
+    let _ = bus.schemas().register(totem_core::Schema::new(schema("clock.tick@1"), json!({})).with_retained(false));
+    let thing = match bus.paths().resolve(&clock) {
+        Some(thing) => thing,
+        None => {
+            let _ = bus.paths().register_owned(clock.clone(), vec![schema("clock.tick@1")], vec![], PrincipalId::root());
+            bus.paths().resolve(&clock).expect("the clock path")
+        }
+    };
+    bus.emit(Event::fact(
+        thing,
+        clock,
+        schema("clock.tick@1"),
+        json!({ "schedule": "minute", "interval_ms": 60_000, "sequence": 1, "emitted_at": when.to_rfc3339() }),
+        PrincipalId::root(),
+        Origin::Adapter,
+    ))
+    .expect("the tick is sent");
+}
+
+/// A routine at a time of day that waits is told as of when it was done, not its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_at_a_time_that_waits_is_told_as_of_when_it_was_done() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    let mut spec = desk_for_a_while("flow-desk-at-7", "Desk at 7", 400);
+    spec.trigger_route = TriggerRoute::new(
+        RouteFilter::new(
+            GrantTarget::PathGlob(totem_core::PathGlob::new("/adapters/clock/**").unwrap()),
+            SchemaPattern::Exact(schema("clock.tick@1")),
+        )
+        .with_retained(false),
+    );
+    spec.filter_predicates = vec![FilterPredicate::at_time_local(7, 0)];
+    save(&daemon, spec).await;
+    // Seven in the morning on the clock's first day: no real date.
+    let seven = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH + chrono::Duration::hours(7) + chrono::Duration::seconds(9);
+    tick(&daemon, seven);
+    eventually("its last run", || async { last_run(&daemon, "flow-desk-at-7").await.is_some() }).await;
+    let run = last_run(&daemon, "flow-desk-at-7").await.unwrap();
+    assert_eq!(run.outcome, RunOutcome::Ran, "{run:?}");
+    assert!(run.at - seven >= chrono::Duration::milliseconds(350), "{run:?}");
+    assert!(!is_on(&daemon, DESK));
     daemon.shutdown().await.expect("the hub stops");
 }
