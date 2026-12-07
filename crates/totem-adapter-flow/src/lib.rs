@@ -528,8 +528,8 @@ struct RunningFlow {
     stop_why: StopWhy,
     cancel_tx: watch::Sender<bool>,
     run_tx: mpsc::Sender<ManualRun>,
-    /// Answers whether it stopped a run in progress.
-    task: JoinHandle<bool>,
+    /// Answers how it stopped: whether that stopped a run in progress, and the runs it hands on.
+    task: JoinHandle<Stopped>,
 }
 
 /// Why a routine's task stops, for the runs it has in progress.
@@ -547,6 +547,30 @@ enum StopReason {
 
 /// Where a routine's task finds why it was told to stop.
 type StopWhy = Arc<parking_lot::Mutex<Option<StopReason>>>;
+
+/// A routine's runs in progress (and the ones waiting their turn), handed from its task to the
+/// one that replaces it when only its name changed: they finish as they would have, and a later
+/// change, removal or stop of the hub still stops them and says so.
+struct CarriedRuns {
+    active_runs: Vec<(u64, watch::Sender<bool>)>,
+    queued_runs: VecDeque<ScriptRunRequest>,
+    run_tasks: JoinSet<()>,
+    run_done_tx: mpsc::UnboundedSender<u64>,
+    run_done_rx: mpsc::UnboundedReceiver<u64>,
+    next_run_id: u64,
+    outstanding_runs: usize,
+    /// Where those runs read why they are told to stop: the replacing task's from then on.
+    stop_why: StopWhy,
+}
+
+/// How a routine's task ended.
+#[derive(Default)]
+struct Stopped {
+    /// It stopped a run in progress.
+    cut_short: bool,
+    /// The runs in progress it hands to the task that replaces it (a rename only).
+    carried: Option<CarriedRuns>,
+}
 
 /// Whether `next` is `prev` with only another name.
 fn only_renamed(prev: &FlowSpec, next: &FlowSpec) -> bool {
@@ -1736,9 +1760,11 @@ impl FlowEngineAdapter {
         spec: FlowSpec,
         installed_by: PrincipalId,
         install_provenance: Provenance,
+        carried: Option<CarriedRuns>,
     ) -> RunningFlow {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let stop_why: StopWhy = Arc::default();
+        // Runs handed on by a rename keep reading the cell they were started with.
+        let stop_why: StopWhy = carried.as_ref().map(|runs| Arc::clone(&runs.stop_why)).unwrap_or_default();
         let task_stop_why = Arc::clone(&stop_why);
         let (run_tx, run_rx) = mpsc::channel::<ManualRun>(MAX_PENDING_MANUAL_RUNS);
         // Attach trigger subscription synchronously as a passive Observer (M4) BEFORE spawning
@@ -1772,6 +1798,7 @@ impl FlowEngineAdapter {
                 run_rx,
                 cancel_rx,
                 task_stop_why,
+                carried,
             )
             .await
         });
@@ -1883,11 +1910,17 @@ impl FlowEngineAdapter {
         }
     }
 
-    /// Stops `running`; `true` when that stopped a run of it in progress.
-    async fn stop_running_flow(running: RunningFlow, why: StopReason) -> bool {
+    /// Stops `running`, and says whether that stopped a run of it in progress and which runs
+    /// it hands to the task that replaces it.
+    async fn stop_running_flow(running: RunningFlow, why: StopReason) -> Stopped {
         *running.stop_why.lock() = Some(why);
         let _ = running.cancel_tx.send(true);
-        running.task.await.unwrap_or(false)
+        let stopped = running.task.await.unwrap_or_default();
+        if let Some(runs) = &stopped.carried {
+            // The runs handed on are not told to stop: nothing has stopped them.
+            *runs.stop_why.lock() = None;
+        }
+        stopped
     }
 }
 
@@ -2564,19 +2597,20 @@ async fn run_flow_loop(
     mut run_rx: mpsc::Receiver<ManualRun>,
     mut cancel_rx: watch::Receiver<bool>,
     stop_why: StopWhy,
-) -> bool {
+    carried: Option<CarriedRuns>,
+) -> Stopped {
+    // Stopped before it ever listened: it still ends below, where runs handed to it are stopped.
+    let mut stopped_early = false;
     if spec.enabled && sub.is_none() {
         // Wait for the hub to finish starting, then listen.
         let mut gate = shared.gate.clone();
         tokio::select! {
-            started = gate.wait_for(|open| *open) => {
-                if started.is_err() {
-                    return false;
-                }
-            }
-            _ = cancel_rx.wait_for(|cancelled| *cancelled) => return false,
+            started = gate.wait_for(|open| *open) => stopped_early = started.is_err(),
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => stopped_early = true,
         }
-        sub = Some(ctx.subscribe_observer(spec.trigger_route.filter.clone(), spec.trigger_route.delivery));
+        if !stopped_early {
+            sub = Some(ctx.subscribe_observer(spec.trigger_route.filter.clone(), spec.trigger_route.delivery));
+        }
     }
     if sub.is_some() {
         stats.flows_listening.fetch_add(1, Ordering::Relaxed);
@@ -2609,18 +2643,36 @@ async fn run_flow_loop(
     let mut state = FlowRuntimeState::new();
     let mut deferred: HashMap<String, DeferredEntry> = HashMap::new();
     let mode = spec.trigger_route.execution_mode;
-    let mut active_runs: Vec<(u64, watch::Sender<bool>)> = Vec::new();
-    let mut queued_runs: VecDeque<ScriptRunRequest> = VecDeque::new();
-    let mut next_run_id: u64 = 1;
-    let mut outstanding_runs: usize = 0;
-    let mut run_tasks: JoinSet<()> = JoinSet::new();
-    let (run_done_tx, mut run_done_rx) = mpsc::unbounded_channel::<u64>();
+    // The runs in progress of the routine this one replaces by another name, or none.
+    let carried = carried.unwrap_or_else(|| {
+        let (run_done_tx, run_done_rx) = mpsc::unbounded_channel::<u64>();
+        CarriedRuns {
+            active_runs: Vec::new(),
+            queued_runs: VecDeque::new(),
+            run_tasks: JoinSet::new(),
+            run_done_tx,
+            run_done_rx,
+            next_run_id: 1,
+            outstanding_runs: 0,
+            stop_why: Arc::clone(&stop_why),
+        }
+    });
+    let CarriedRuns {
+        mut active_runs,
+        mut queued_runs,
+        mut run_tasks,
+        run_done_tx,
+        mut run_done_rx,
+        mut next_run_id,
+        mut outstanding_runs,
+        stop_why: _,
+    } = carried;
     // Keep one sender alive for the lifetime of the loop so `recv()` never resolves
     // to `None` (which would spin the select loop).
     let _run_done_keepalive = run_done_tx.clone();
 
     loop {
-        if *cancel_rx.borrow() {
+        if stopped_early || *cancel_rx.borrow() {
             break;
         }
 
@@ -3117,14 +3169,22 @@ async fn run_flow_loop(
         stats.flows_listening.fetch_sub(1, Ordering::Relaxed);
     }
     // Only the routine's name changed: the runs in progress are the same routine's and finish
-    // as they would have (their cancel senders go with them, so nothing cancels them).
-    if *stop_why.lock() == Some(StopReason::Renamed) && !active_runs.is_empty() {
-        queued_runs.clear();
-        tokio::spawn(async move {
-            let _keep_running = active_runs;
-            while run_tasks.join_next().await.is_some() {}
-        });
-        return false;
+    // as they would have. They go to the task that replaces this one, so whatever stops that
+    // one later (a change, a removal, the hub stopping) stops them too and says so.
+    if *stop_why.lock() == Some(StopReason::Renamed) && !(active_runs.is_empty() && queued_runs.is_empty()) {
+        return Stopped {
+            cut_short: false,
+            carried: Some(CarriedRuns {
+                active_runs,
+                queued_runs,
+                run_tasks,
+                run_done_tx,
+                run_done_rx,
+                next_run_id,
+                outstanding_runs,
+                stop_why,
+            }),
+        };
     }
     // Flow removal or shutdown cancels every in-flight Script run, drops queued ones, and
     // waits briefly for the tasks so no run outlives the flow that started it.
@@ -3143,7 +3203,7 @@ async fn run_flow_loop(
         tracing::warn!(flow_id = %spec.id, "script runs did not stop in time; aborting them");
         run_tasks.abort_all();
     }
-    cut_short
+    Stopped { cut_short, carried: None }
 }
 
 fn insert_deferred_bounded(
@@ -3700,6 +3760,7 @@ impl Adapter for FlowEngineAdapter {
                 spec.clone(),
                 PrincipalId::root(),
                 Provenance::from_origin(Origin::Human),
+                None,
             );
             active.insert(spec.id.clone(), running);
         }
@@ -3781,16 +3842,15 @@ impl Adapter for FlowEngineAdapter {
                                     match written {
                                         Ok(()) => {
                                             let id = parsed.spec.id.clone();
-                                            let replaced = if let Some(prev) = active.remove(&id) {
+                                            let (replaced, carried) = if let Some(prev) = active.remove(&id) {
                                                 let why = if only_renamed(&prev.spec, &parsed.spec) {
                                                     StopReason::Renamed
                                                 } else {
                                                     StopReason::Changed
                                                 };
-                                                let _ = Self::stop_running_flow(prev, why).await;
-                                                true
+                                                (true, Self::stop_running_flow(prev, why).await.carried)
                                             } else {
-                                                false
+                                                (false, None)
                                             };
                                             let running = Self::spawn_flow_task(
                                                 ctx.clone(),
@@ -3801,6 +3861,7 @@ impl Adapter for FlowEngineAdapter {
                                                 parsed.spec,
                                                 req.emitter.clone(),
                                                 req.provenance,
+                                                carried,
                                             );
                                             tracing::debug!(
                                                 flow_id = %running.spec.id,
@@ -3867,7 +3928,7 @@ impl Adapter for FlowEngineAdapter {
                                 match written {
                                     Ok(()) => {
                                         let (removed, cut_short) = match active.remove(&parsed.id) {
-                                            Some(prev) => (true, Self::stop_running_flow(prev, StopReason::Removed).await),
+                                            Some(prev) => (true, Self::stop_running_flow(prev, StopReason::Removed).await.cut_short),
                                             None => (false, false),
                                         };
                                         FlowRemoveResponse {

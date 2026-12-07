@@ -193,7 +193,6 @@ async fn a_routine_set_off_by_its_trigger_that_waits_keeps_its_last_run_once_don
     let dir = TempDir::new();
     let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
     save(&daemon, desk_for_a_while("flow-desk", "Desk for a while", 1_000)).await;
-    let set_off = std::time::SystemTime::now();
     set(&daemon, GUEST, true).await;
     eventually("the desk lamp to come on", || async { is_on(&daemon, DESK) }).await;
     // While it waits, it has not run yet: its last run is not "Ran." before its last step.
@@ -202,9 +201,8 @@ async fn a_routine_set_off_by_its_trigger_that_waits_keeps_its_last_run_once_don
     eventually("its last run", || async { last_run(&daemon, "flow-desk").await.is_some() }).await;
     let run = last_run(&daemon, "flow-desk").await.unwrap();
     assert_eq!(run.outcome, RunOutcome::Ran, "{run:?}");
-    // It is told as of when its last step was done, after the wait, not when it was set off.
-    let waited = std::time::SystemTime::from(run.at).duration_since(set_off).unwrap_or_default();
-    assert!(waited >= Duration::from_millis(900), "{run:?} was kept {waited:?} after it was set off");
+    // When it is told (after the wait, not when it was set off) is checked on the clock driven
+    // by hand, in `a_routine_at_a_time_that_waits_is_told_as_of_when_it_was_done`.
     daemon.shutdown().await.expect("the hub stops");
 }
 
@@ -220,6 +218,77 @@ async fn renaming_a_routine_while_it_waits_never_cuts_it_short() {
     eventually("the desk lamp to go off after the wait", || async { !is_on(&daemon, DESK) }).await;
     eventually("its last run", || async { last_run(&daemon, "flow-desk").await.is_some() }).await;
     assert_eq!(last_run(&daemon, "flow-desk").await.unwrap().outcome, RunOutcome::Ran);
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+/// A rename leaves the run waiting, and the routine's: removing the routine afterwards still
+/// stops it, so a routine that is gone never acts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_renamed_then_removed_while_it_waits_does_nothing_more() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    // After its wait it would turn the desk lamp off again.
+    save(&daemon, desk_for_a_while("flow-desk", "Desk for a while", 1_500)).await;
+    set(&daemon, GUEST, true).await;
+    eventually("the desk lamp to come on", || async { is_on(&daemon, DESK) }).await;
+    save(&daemon, desk_for_a_while("flow-desk", "Desk lamp a while", 1_500)).await;
+    let removed = ask_engine(&daemon, "flow.remove.request@1", json!({ "id": "flow-desk" })).await;
+    assert_eq!(removed["removed"], json!(true), "{removed}");
+    assert_eq!(removed["cut_short"], json!(true), "{removed}");
+    // A second routine with the same wait, set off now, ends after the removed one would have:
+    // once it is done, the removed one's steps after the wait were not.
+    save(&daemon, {
+        let mut marker = desk_for_a_while("flow-marker", "Marker", 1_500);
+        let (trigger_route, filter_predicates) = when_turns(GUEST, false);
+        marker.trigger_route = trigger_route;
+        marker.filter_predicates = filter_predicates;
+        marker.transform =
+            TransformSpec::Script { steps: vec![ScriptStep::Delay { ms: 1_500 }, switch_request(HALL, false)] };
+        marker
+    })
+    .await;
+    set(&daemon, GUEST, false).await;
+    eventually("the later routine to be done", || async { last_run(&daemon, "flow-marker").await.is_some() }).await;
+    assert!(is_on(&daemon, DESK), "the removed routine turned the desk lamp off after its wait");
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+/// A rename, then a real change while the run still waits: the run stops as it would have
+/// without the rename, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_renamed_then_changed_while_it_waits_says_the_rest_was_not_done() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    save(&daemon, desk_for_a_while("flow-desk", "Desk for a while", 60_000)).await;
+    set(&daemon, GUEST, true).await;
+    eventually("the desk lamp to come on", || async { is_on(&daemon, DESK) }).await;
+    save(&daemon, desk_for_a_while("flow-desk", "Desk lamp a while", 60_000)).await;
+    assert_eq!(last_run(&daemon, "flow-desk").await, None, "a rename stops nothing");
+    save(&daemon, desk_for_a_while("flow-desk", "Desk lamp a while", 30_000)).await;
+    eventually("its last run", || async { last_run(&daemon, "flow-desk").await.is_some() }).await;
+    let run = last_run(&daemon, "flow-desk").await.unwrap();
+    assert_eq!(run.outcome, RunOutcome::Failed, "{run:?}");
+    assert!(run.summary.contains("changed while it ran"), "{}", run.summary);
+    assert!(is_on(&daemon, DESK), "the step after the wait was done all the same");
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+/// A rename, then the hub stops while the run still waits: told when the hub starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_stopped_after_a_rename_while_a_routine_waits_says_so_when_it_starts_again() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    save(&daemon, desk_for_a_while("flow-desk", "Desk for a while", 60_000)).await;
+    set(&daemon, GUEST, true).await;
+    eventually("the desk lamp to come on", || async { is_on(&daemon, DESK) }).await;
+    save(&daemon, desk_for_a_while("flow-desk", "Desk lamp a while", 60_000)).await;
+    daemon.shutdown().await.expect("the hub stops");
+
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts again");
+    eventually("the run cut short to be told", || async { last_run(&daemon, "flow-desk").await.is_some() }).await;
+    let run = last_run(&daemon, "flow-desk").await.unwrap();
+    assert_eq!(run.outcome, RunOutcome::Failed, "{run:?}");
+    assert!(run.summary.contains("the hub stopped"), "{}", run.summary);
     daemon.shutdown().await.expect("the hub stops");
 }
 
