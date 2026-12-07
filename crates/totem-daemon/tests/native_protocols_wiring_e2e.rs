@@ -12,8 +12,12 @@
 //! 5. HomeKit bridge starts cleanly with `VaultPairingStore` when `vault.enabled = true`, seals
 //!    its pairings in the vault without creating a plaintext file, and migrates an existing
 //!    `0600` pairing file atomically into the vault.
-//! 6. HomeKit controller seals its pairing identity in the vault when `vault.enabled = true`.
-//! 7. Native Matter mode starts cleanly with `vault.enabled = true` and seals its fabric keys
+//! 6. HomeKit controller seals its pairing identity in the vault when `vault.enabled = true`
+//!    using stable, order-independent vault slot names derived from `owned_prefix`.
+//! 7. HomeKit pairing endpoints (`GET /v1/integrations/homekit/pairing`, `totemd homekit`,
+//!    and `DELETE /v1/integrations/homekit`) use the vault when enabled, never create a
+//!    plaintext pairing file, and survive restarts without `MigrationConflict`.
+//! 8. Native Matter mode starts cleanly with `vault.enabled = true` and seals its fabric keys
 //!    in the vault as `SecretKind::RadioKey`.
 
 #![forbid(unsafe_code)]
@@ -35,6 +39,7 @@ use totem_adapter_matter::native::{
 use totem_adapter_vault::SecretKind;
 use totem_core::{Path, PrincipalId, SchemaName};
 use totem_daemon::config::{DaemonConfig, MatterMode};
+use totem_daemon::homekit_setup::controller_pairing_slot_name;
 use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
 use uuid::Uuid;
 
@@ -650,6 +655,300 @@ target = "{target}"
         "legacy controller pairing file should be deleted after verified migration"
     );
     daemon.shutdown().await.expect("daemon stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_homekit_pairing_endpoint_uses_vault_and_survives_restart() {
+    let home = TempHome::new("hk-pairing-vault");
+    let extra = r#"
+[homekit]
+enabled = true
+bind_addr = "127.0.0.1:0"
+advertise_mdns = false
+"#;
+    let config = parse_runtime_config(home.path(), true, extra);
+    let daemon = DaemonRuntime::start(config).await.expect("daemon starts");
+    let vault = daemon.vault_store().expect("vault enabled");
+    let owner = PrincipalId::new("/adapters/homekit").expect("principal");
+    let plaintext_file = home.path().join("homekit-pairings.json");
+
+    let sealed = vault
+        .get(&owner, BRIDGE_PAIRINGS_SECRET_NAME)
+        .expect("vault read")
+        .expect("bridge pairings sealed in vault");
+    let sealed_json: Value =
+        serde_json::from_slice(sealed.value.as_bytes()).expect("valid sealed pairing JSON");
+    let expected_code = sealed_json["setup_code"]
+        .as_str()
+        .expect("setup_code in vault")
+        .to_string();
+    assert!(
+        !plaintext_file.exists(),
+        "plaintext pairing file must not exist after startup"
+    );
+
+    // 1. HTTP pairing endpoint returns the vault's setup code without creating a plaintext file.
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!(
+            "http://{}/v1/integrations/homekit/pairing",
+            daemon.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/integrations/homekit/pairing");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("pairing JSON");
+    assert_eq!(body["setup_code"].as_str(), Some(expected_code.as_str()));
+    assert!(
+        body["setup_uri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("X-HM://")),
+        "expected setup_uri: {body}"
+    );
+    assert_eq!(body["paired"], json!(false));
+    assert_eq!(body["locked"], json!(false));
+    assert!(
+        !plaintext_file.exists(),
+        "GET /v1/integrations/homekit/pairing must not create homekit-pairings.json"
+    );
+
+    // 2. CLI `totemd homekit` also reads from the vault without creating a plaintext file.
+    let cli_cfg = home.path().join("cli-totem.toml");
+    let d = home.path().display();
+    std::fs::write(
+        &cli_cfg,
+        format!(
+            r#"[daemon]
+bus_id = "native-wire-e2e"
+data_dir = "{d}"
+state_db = "{d}/state.db"
+
+[vault]
+enabled = true
+path = "{d}/vault.bin"
+passphrase = "${{TOTEM_VAULT_KEY}}"
+
+[homekit]
+enabled = true
+bind_addr = "127.0.0.1:0"
+advertise_mdns = false
+"#
+        ),
+    )
+    .expect("write cli config");
+    let cli_output = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        AsyncCommand::new(env!("CARGO_BIN_EXE_totemd"))
+            .arg("--config")
+            .arg(&cli_cfg)
+            .arg("homekit")
+            .env("HOME", home.path())
+            .env("TOTEM_VAULT_KEY", VAULT_PASSPHRASE)
+            .env("TOTEM_ROOT_TOKEN", ROOT_TOKEN)
+            .env_remove("TOTEM_CONFIG")
+            .current_dir(home.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("totemd homekit finished")
+    .expect("totemd homekit output");
+    let cli_stdout = String::from_utf8_lossy(&cli_output.stdout);
+    let cli_stderr = String::from_utf8_lossy(&cli_output.stderr);
+    assert_eq!(
+        cli_output.status.code(),
+        Some(0),
+        "totemd homekit failed:\nstdout: {cli_stdout}\nstderr: {cli_stderr}"
+    );
+    assert!(
+        cli_stdout.contains(&expected_code),
+        "totemd homekit should print vault setup code {expected_code}:\n{cli_stdout}"
+    );
+    assert!(
+        !plaintext_file.exists(),
+        "totemd homekit must not create homekit-pairings.json"
+    );
+
+    // 3. Restarting the daemon succeeds cleanly without MigrationConflict and keeps the code.
+    daemon.shutdown().await.expect("first daemon stops");
+    let restarted_config = parse_runtime_config(home.path(), true, extra);
+    let restarted = DaemonRuntime::start(restarted_config)
+        .await
+        .expect("restarted daemon starts without MigrationConflict");
+    let response = client
+        .get(format!(
+            "http://{}/v1/integrations/homekit/pairing",
+            restarted.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("GET /v1/integrations/homekit/pairing after restart");
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.expect("pairing JSON after restart");
+    assert_eq!(body["setup_code"].as_str(), Some(expected_code.as_str()));
+    assert!(!plaintext_file.exists());
+    restarted.shutdown().await.expect("restarted daemon stops");
+
+    // 4. Removing managed Apple Home deletes the sealed vault slot so re-adding resets it.
+    let remove_home = TempHome::new("hk-remove-vault");
+    let remove_cfg = parse_runtime_config(remove_home.path(), true, "");
+    let remove_daemon = DaemonRuntime::start(remove_cfg)
+        .await
+        .expect("daemon starts");
+    let remove_vault = remove_daemon.vault_store().expect("vault enabled");
+    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("pick free port");
+    let port = free.local_addr().expect("free addr").port();
+    drop(free);
+
+    let add_resp = client
+        .post(format!(
+            "http://{}/v1/integrations/homekit",
+            remove_daemon.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .json(&json!({ "values": { "port": port, "listen_address": "127.0.0.1" } }))
+        .send()
+        .await
+        .expect("POST /v1/integrations/homekit");
+    assert_eq!(add_resp.status(), 201);
+    assert!(
+        remove_vault
+            .get(&owner, BRIDGE_PAIRINGS_SECRET_NAME)
+            .expect("vault read")
+            .is_some(),
+        "adding managed homekit should seal pairings in vault"
+    );
+
+    let del_resp = client
+        .delete(format!(
+            "http://{}/v1/integrations/homekit",
+            remove_daemon.http_addr()
+        ))
+        .bearer_auth(ROOT_TOKEN)
+        .send()
+        .await
+        .expect("DELETE /v1/integrations/homekit");
+    assert_eq!(del_resp.status(), 200);
+    assert!(
+        remove_vault
+            .get(&owner, BRIDGE_PAIRINGS_SECRET_NAME)
+            .expect("vault read")
+            .is_none(),
+        "removing homekit must delete its sealed vault pairing slot"
+    );
+    remove_daemon.shutdown().await.expect("remove daemon stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_homekit_controllers_use_order_independent_vault_slots() {
+    let home = TempHome::new("hkctrl-multi");
+    let d1 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dummy 1");
+    let target1 = d1.local_addr().expect("addr 1");
+    let d2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind dummy 2");
+    let target2 = d2.local_addr().expect("addr 2");
+    drop((d1, d2));
+
+    let garage_path = home.path().join("garage-pairings.json");
+    let lock_path = home.path().join("lock-pairings.json");
+    let garage_slot = controller_pairing_slot_name("/homekit/garage");
+    let lock_slot = controller_pairing_slot_name("/homekit/lock");
+    let owner = PrincipalId::new("/adapters/homekit-controller").expect("principal");
+
+    // Start with a disabled default block + two enabled controllers in [[homekit_controllers]].
+    let initial_cfg = parse_runtime_config(
+        home.path(),
+        true,
+        &format!(
+            r#"
+[homekit_controller]
+enabled = false
+
+[[homekit_controllers]]
+enabled = true
+target = "{target1}"
+owned_prefix = "/homekit/garage"
+pairing_store_path = "{}"
+
+[[homekit_controllers]]
+enabled = true
+target = "{target2}"
+owned_prefix = "/homekit/lock"
+pairing_store_path = "{}"
+"#,
+            garage_path.display(),
+            lock_path.display()
+        ),
+    );
+    let daemon = DaemonRuntime::start(initial_cfg)
+        .await
+        .expect("initial multi-controller daemon starts");
+    let vault = daemon.vault_store().expect("vault enabled");
+
+    assert!(
+        vault
+            .get(&owner, CONTROLLER_PAIRINGS_SECRET_NAME)
+            .expect("vault read")
+            .is_none(),
+        "disabled default controller must not claim default slot"
+    );
+    assert!(
+        vault
+            .get(&owner, garage_slot.as_str())
+            .expect("vault read")
+            .is_some(),
+        "garage controller sealed under prefix-derived slot"
+    );
+    let lock_before = vault
+        .get(&owner, lock_slot.as_str())
+        .expect("vault read")
+        .expect("lock controller sealed under prefix-derived slot")
+        .value
+        .as_bytes()
+        .to_vec();
+    daemon.shutdown().await.expect("initial daemon stops");
+
+    // Remove the disabled [homekit_controller] and the first [[homekit_controllers]] entry:
+    // the lock controller shifts from index 2 to index 0, yet keeps its exact vault slot.
+    let edited_cfg = parse_runtime_config(
+        home.path(),
+        true,
+        &format!(
+            r#"
+[[homekit_controllers]]
+enabled = true
+target = "{target2}"
+owned_prefix = "/homekit/lock"
+pairing_store_path = "{}"
+"#,
+            lock_path.display()
+        ),
+    );
+    let restarted = DaemonRuntime::start(edited_cfg)
+        .await
+        .expect("edited daemon starts cleanly");
+    let vault = restarted.vault_store().expect("vault enabled");
+    let lock_after = vault
+        .get(&owner, lock_slot.as_str())
+        .expect("vault read")
+        .expect("lock controller still in its original slot")
+        .value
+        .as_bytes()
+        .to_vec();
+    assert_eq!(
+        lock_after, lock_before,
+        "reordering or removing other controllers must not change a controller's vault slot or identity"
+    );
+    assert!(
+        vault
+            .get(&owner, CONTROLLER_PAIRINGS_SECRET_NAME)
+            .expect("vault read")
+            .is_none(),
+        "non-/homekit controller must not migrate into default slot when shifted to index 0"
+    );
+    restarted.shutdown().await.expect("edited daemon stops");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

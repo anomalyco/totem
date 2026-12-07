@@ -73,7 +73,7 @@ use totem_adapter_helpers::{build_adapter as build_helpers_adapter, HelpersConfi
 use totem_adapter_homekit::{
     Advertiser, FilePairingStore, HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser,
     MdnsSdAdvertiser, MigrationOutcome, PairingStore, SlotName, UdpMdnsAdvertiser,
-    VaultPairingStore, VaultSlot, BRIDGE_PAIRINGS_SECRET_NAME, CONTROLLER_PAIRINGS_SECRET_NAME,
+    VaultPairingStore, VaultSlot, BRIDGE_PAIRINGS_SECRET_NAME,
 };
 use totem_adapter_homekit_controller::{
     mdns_observation_channel, ControllerPairingStore, FileControllerStore,
@@ -1114,7 +1114,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
             start_homekit_adapter(supervisor, grants, &homekit, vault)
         }
         "homekit_controller" => {
-            for (index, controller) in config.all_homekit_controllers().into_iter().enumerate() {
+            for controller in config.all_homekit_controllers() {
                 if !controller.enabled {
                     continue;
                 }
@@ -1131,7 +1131,6 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                     supervisor,
                     grants,
                     &controller,
-                    index,
                     config.daemon.camera_event_history(),
                     vault,
                     &ctx.homekit_mdns_sinks,
@@ -2763,7 +2762,6 @@ fn start_homekit_controller_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     controller: &crate::config::HomeKitControllerSection,
-    controller_index: usize,
     event_history: totem_adapter_sdk::schemas::CameraEventHistory,
     vault: Option<&Arc<VaultStore>>,
     mdns_sinks: &Arc<StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>>,
@@ -2777,13 +2775,7 @@ fn start_homekit_controller_adapter(
 
     let store: Arc<dyn ControllerPairingStore> = if let Some(vault_store) = vault {
         let owner = PrincipalId::new("/adapters/homekit-controller")?;
-        let raw_slot = if controller_index == 0 {
-            CONTROLLER_PAIRINGS_SECRET_NAME.to_string()
-        } else {
-            format!("{CONTROLLER_PAIRINGS_SECRET_NAME}-{}", controller_index + 1)
-        };
-        let slot_name =
-            SlotName::parse(raw_slot).map_err(|err| adapter_failed("homekit-controller", err))?;
+        let slot_name = crate::homekit_setup::controller_pairing_slot_name(&controller.owned_prefix);
         let slot = VaultSlot::new(Arc::clone(vault_store), owner, slot_name);
         let (store, outcome) = VaultControllerStore::migrate_from_file_if_present(
             slot,
