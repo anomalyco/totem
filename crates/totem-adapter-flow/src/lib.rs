@@ -3280,7 +3280,7 @@ fn dispatch_outputs(
     let requester = if for_caller { trigger.emitter.clone() } else { ctx.principal().clone() };
     for mut out in built.events {
         match out.kind {
-            EventKind::Request { correlation_id, .. } => {
+            EventKind::Request { .. } => {
                 // A change to a protected device that waits for a person: never asked when it
                 // would change nothing, and given time for a person to answer, with the
                 // routine's name so they know why it is asked.
@@ -3293,7 +3293,8 @@ fn dispatch_outputs(
                     protected::wait_for_a_person(&mut out);
                     protected::announce(
                         ctx,
-                        correlation_id,
+                        trigger,
+                        &out,
                         &protected::AskedBy::Routine(timing::routine_display_name(spec)),
                     );
                 }
@@ -4475,6 +4476,7 @@ fn spawn_scene_activation(
             &ctx,
             semaphore,
             Arc::clone(&stats),
+            &req,
             plan.events,
             (&req.emitter, scene_display_name(&scene)),
             Duration::from_millis(total_ms),
@@ -4743,10 +4745,12 @@ fn note_path(paths: &mut Vec<String>, path: &str) {
 /// setting, what happened. Each setting records its own outcome as it happens, so one that
 /// was answered just before the scene's overall deadline is counted as answered, and one
 /// that was sent but not answered is never counted as refused.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_scene_activation(
     ctx: &AdapterContext,
     semaphore: Arc<Semaphore>,
     stats: Arc<FlowEngineStats>,
+    cause: &Event,
     events: Vec<Event>,
     (requester, scene_name): (&PrincipalId, String),
     total_deadline: Duration,
@@ -4767,11 +4771,11 @@ async fn dispatch_scene_activation(
             outcome.confirmed += 1;
             continue;
         }
-        let Some(correlation_id) = event.correlation_id() else {
+        if event.correlation_id().is_none() {
             continue;
-        };
+        }
         protected::wait_for_a_person(&mut event);
-        protected::announce(ctx, correlation_id, &protected::AskedBy::Scene(scene_name.clone()));
+        protected::announce(ctx, cause, &event, &protected::AskedBy::Scene(scene_name.clone()));
         outcome.waiting_approval += 1;
         note_path(&mut outcome.waiting_approval_paths, event.path.as_str());
         stats.requests_sent.fetch_add(1, Ordering::Relaxed);

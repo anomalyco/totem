@@ -367,3 +367,75 @@ fn install_list_and_remove_a_plugin_and_ask_before_it_reaches_more() {
     let output = totem(&["plugins", "remove", "nuki", "--data-dir", s(&data)]);
     assert_eq!(output.status.code(), Some(5));
 }
+
+#[test]
+fn test_and_list_refuse_reserved_and_builtin_hub_ids_matching_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(data.join("plugins")).unwrap();
+
+    for (bad_id, expected_phrase) in [
+        ("system", "'system' is a name the hub keeps for itself"),
+        ("discovery", "'discovery' is a part of the hub"),
+    ] {
+        let replacement = format!("id = \"{bad_id}\"");
+        let staged = copy(
+            "kasa",
+            &tmp.path().join(format!("stage-{bad_id}")),
+            Some(("plugin.toml", "id = \"kasa\"", &replacement)),
+        );
+        let dir = data.join("plugins").join(bad_id);
+        fs::rename(&staged, &dir).unwrap();
+        let out = totem(&["plugins", "test", s(&dir)]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "totem plugins test must refuse {bad_id}: {}",
+            text(&out)
+        );
+        assert!(
+            text(&out).contains(expected_phrase),
+            "test output for {bad_id}: {}",
+            text(&out)
+        );
+    }
+
+    let listed = totem(&["plugins", "list", "--data-dir", s(&data)]);
+    assert!(listed.status.success(), "{}", text(&listed));
+    let words = text(&listed);
+    assert!(
+        words.contains("system  not loaded: 'system' is a name the hub keeps for itself"),
+        "{words}"
+    );
+    assert!(
+        words.contains("discovery  not loaded: 'discovery' is a part of the hub"),
+        "{words}"
+    );
+
+    let listed_json = totem(&["--json", "plugins", "list", "--data-dir", s(&data)]);
+    assert!(listed_json.status.success(), "{}", text(&listed_json));
+    let doc: Value = serde_json::from_slice(&listed_json.stdout).unwrap();
+    let plugins = doc["plugins"].as_array().unwrap();
+    assert_eq!(plugins.len(), 2, "{doc}");
+    for row in plugins {
+        assert!(
+            row["problem"].as_str().is_some_and(|p| !p.is_empty()),
+            "problem must be reported in --json list: {row}"
+        );
+    }
+}
+
+#[test]
+fn question_mark_in_plugin_error_never_gets_a_trailing_dot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = copy(
+        "wiz",
+        &tmp.path().join("colour"),
+        Some(("plugin.toml", "\"color\"", "\"colour\"")),
+    );
+    let out = totem(&["plugins", "test", s(&dir)]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("did you mean 'color'?"), "{err}");
+    assert!(!err.contains("?."), "must not double punctuation: {err}");
+}

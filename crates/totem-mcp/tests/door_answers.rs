@@ -57,7 +57,7 @@ async fn start_home() -> Home {
     for action in [BusAction::Emit, BusAction::Receive] {
         allow(&owner, action);
     }
-    for family in ["cover@1", "lock@1", "switch@1"] {
+    for family in ["cover@1", "blind@1", "lock@1", "valve@1", "security_system@1", "switch@1"] {
         bus.schemas().register(Schema::new(schema(family), json!({})).with_retained(true)).unwrap();
     }
     bus.schemas().register(Schema::new(schema("adapter.error@1"), json!({}))).unwrap();
@@ -65,7 +65,13 @@ async fn start_home() -> Home {
         ("/home/garage/garage-door", "cover@1", json!({"state": "closed", "position": 0.0})),
         ("/home/garage/left-garage", "cover@1", json!({"state": "closed", "position": 0.0})),
         ("/home/garage/right-garage", "cover@1", json!({"state": "open", "position": 1.0})),
+        ("/home/garage/slow-garage", "cover@1", json!({"state": "closed", "position": 0.0})),
+        ("/home/garage/quiet-garage", "cover@1", json!({"state": "closed", "position": 0.0})),
+        ("/home/hall/hall-blind", "blind@1", json!({"state": "closed", "position": 0.0})),
         ("/home/hall/front-door", "lock@1", json!({"locked": true})),
+        ("/home/hall/back-door", "lock@1", json!({"locked": true})),
+        ("/home/garden/garden-valve", "valve@1", json!({"active": false})),
+        ("/home/hall/alarm", "security_system@1", json!({"state": "disarmed"})),
         ("/home/hall/lamp", "switch@1", json!({"on": false})),
     ] {
         bus.paths().register_owned(p(path), vec![schema(family)], vec![schema(family)], owner.clone()).unwrap();
@@ -88,11 +94,19 @@ async fn start_home() -> Home {
                 continue;
             };
             seen.lock().unwrap().insert(event.path.as_str().to_owned(), deadline_ms);
+            if event.path.as_str() == "/home/garage/quiet-garage" {
+                continue;
+            }
             let code = match event.path.as_str() {
                 "/home/garage/garage-door" => Some("confirmation_timeout"),
                 "/home/garage/left-garage" => Some("obstruction"),
                 "/home/garage/right-garage" => Some("closed_timeout"),
+                "/home/garage/slow-garage" => Some("device_unreachable"),
+                "/home/hall/hall-blind" => Some("not_confirmed"),
                 "/home/hall/front-door" => Some("device_timeout"),
+                "/home/hall/back-door" => Some("not_confirmed"),
+                "/home/garden/garden-valve" => Some("device_unreachable"),
+                "/home/hall/alarm" => Some("device_unreachable"),
                 _ => None,
             };
             let (schema_name, payload) = match code {
@@ -156,6 +170,100 @@ async fn a_doors_own_codes_are_said_plainly() {
     let (_, answer) = control(&home, "right garage", "close").await;
     assert_eq!(answer["status"], json!("closed_timeout"), "{answer}");
     assert_eq!(answer["message"], json!("Right Garage didn't finish closing. Check it before trying again."));
+}
+
+async fn send_raw(home: &Home, args: Value) -> (bool, Value) {
+    let raw = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "send_device_request", "arguments": args },
+    })
+    .to_string();
+    let response = home.server.handle_raw_message(&raw).await.expect("a response");
+    let result = response.result.unwrap();
+    let text = result["content"][0]["text"].as_str().unwrap();
+    (result["isError"].as_bool().unwrap_or(false), serde_json::from_str(text).unwrap())
+}
+
+#[tokio::test]
+async fn plugin_unreachable_and_not_confirmed_on_protected_devices_say_may_still_be_going() {
+    let home = start_home().await;
+    for (device, action, expected) in [
+        ("slow garage", "open", "Slow Garage may still be moving. Check it before trying again."),
+        ("hall blind", "open", "Hall Blind may still be moving. Check it before trying again."),
+        ("back door", "unlock", "Back Door may still be changing. Check it before trying again."),
+        ("garden valve", "open", "Garden Valve may still be changing. Check it before trying again."),
+        ("alarm", "arm_away", "Alarm may still be changing. Check it before trying again."),
+    ] {
+        let (is_error, answer) = control(&home, device, action).await;
+        assert!(is_error, "{device}: {answer}");
+        assert_eq!(answer["status"], json!("not_confirmed"), "{device}: {answer}");
+        assert_eq!(answer["message"], json!(expected), "{device}: {answer}");
+        assert!(
+            !answer["message"].as_str().unwrap().contains("off or unreachable"),
+            "{device}: {answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn send_device_request_on_timed_out_or_unconfirmed_protected_device_says_may_still_be_going() {
+    let home = start_home().await;
+    // Hub timeout on a cover request: must say may still be moving, never generic timeout.
+    let (is_error, answer) = send_raw(
+        &home,
+        json!({
+            "path": "/home/garage/quiet-garage",
+            "schema": "cover@1",
+            "payload": { "action": "open" },
+            "deadline_ms": 200
+        }),
+    )
+    .await;
+    assert!(is_error, "{answer}");
+    assert_eq!(answer["status"], json!("not_confirmed"), "{answer}");
+    assert_eq!(
+        answer["message"],
+        json!("Quiet Garage may still be moving. Check it before trying again."),
+        "{answer}"
+    );
+
+    // Adapter returns device_unreachable on cover@1 via send_device_request.
+    let (is_error, answer) = send_raw(
+        &home,
+        json!({
+            "path": "/home/garage/slow-garage",
+            "schema": "cover@1",
+            "payload": { "action": "open" }
+        }),
+    )
+    .await;
+    assert!(is_error, "{answer}");
+    assert_eq!(answer["status"], json!("not_confirmed"), "{answer}");
+    assert_eq!(
+        answer["message"],
+        json!("Slow Garage may still be moving. Check it before trying again."),
+        "{answer}"
+    );
+
+    // Adapter returns not_confirmed on lock@1 via send_device_request.
+    let (is_error, answer) = send_raw(
+        &home,
+        json!({
+            "path": "/home/hall/back-door",
+            "schema": "lock@1",
+            "payload": { "locked": false }
+        }),
+    )
+    .await;
+    assert!(is_error, "{answer}");
+    assert_eq!(answer["status"], json!("not_confirmed"), "{answer}");
+    assert_eq!(
+        answer["message"],
+        json!("Back Door may still be changing. Check it before trying again."),
+        "{answer}"
+    );
 }
 
 #[tokio::test]

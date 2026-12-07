@@ -8,8 +8,8 @@
 
 use serde_json::{json, Value};
 use totem_adapter_sdk::totem_core::{
-    AdapterContext, CorrelationId, DeliveryClass, Event, EventKind, GrantTarget, Origin, Path,
-    PathGlob, PrincipalId, RouteFilter, Schema, SchemaName, SchemaPattern,
+    AdapterContext, DeliveryClass, Event, EventKind, GrantTarget, Origin, Path,
+    PathGlob, PrincipalId, RouteFilter, Schema, SchemaName, SchemaPattern, ThingId,
 };
 
 /// How long a routine's or scene's change to a protected device waits for a person to allow
@@ -68,8 +68,40 @@ pub fn wait_for_a_person(request: &mut Event) {
     }
 }
 
-/// Says which routine or scene the change `correlation_id` is for, before it is sent.
-pub fn announce(ctx: &AdapterContext, correlation_id: CorrelationId, asked_by: &AskedBy) {
+/// Builds the `routine.asks@1` fact derived from `cause` (the triggering event already on the
+/// bus), merging `request.provenance` so the causal chain and `llm_derived` /
+/// `tainted_by_external` flags are always preserved.
+pub fn announce_fact(
+    cause: &Event,
+    request: &Event,
+    thing: ThingId,
+    own: Path,
+    emitter: PrincipalId,
+    asked_by: &AskedBy,
+) -> Option<Event> {
+    let correlation_id = request.correlation_id()?;
+    let mut payload = json!({ "correlation_id": correlation_id });
+    match asked_by {
+        AskedBy::Routine(name) => payload["routine_name"] = Value::from(name.clone()),
+        AskedBy::Scene(name) => payload["scene_name"] = Value::from(name.clone()),
+    }
+    let mut fact = Event::derived_from(
+        cause,
+        thing,
+        own,
+        routine_asks_schema_name(),
+        payload,
+        EventKind::Fact,
+        emitter,
+        Origin::Adapter,
+    );
+    fact.provenance = fact.provenance.merge_parent(&request.provenance);
+    Some(fact)
+}
+
+/// Says which routine or scene the change `request` is for, before it is sent, derived from the
+/// triggering event `cause`.
+pub fn announce(ctx: &AdapterContext, cause: &Event, request: &Event, asked_by: &AskedBy) {
     let own = ctx.manifest().owned_prefix.clone();
     let Some(thing) = ctx
         .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
@@ -79,19 +111,9 @@ pub fn announce(ctx: &AdapterContext, correlation_id: CorrelationId, asked_by: &
     else {
         return;
     };
-    let mut payload = json!({ "correlation_id": correlation_id });
-    match asked_by {
-        AskedBy::Routine(name) => payload["routine_name"] = Value::from(name.clone()),
-        AskedBy::Scene(name) => payload["scene_name"] = Value::from(name.clone()),
-    }
-    let fact = Event::fact(
-        thing,
-        own,
-        routine_asks_schema_name(),
-        payload,
-        ctx.principal().clone(),
-        Origin::Adapter,
-    );
+    let Some(fact) = announce_fact(cause, request, thing, own, ctx.principal().clone(), asked_by) else {
+        return;
+    };
     if let Err(err) = ctx.emit(fact) {
         tracing::debug!(error = %err, "which routine asked for a change could not be told");
     }
@@ -145,5 +167,41 @@ mod tests {
         assert!(!already_holds(&json!({ "action": "close" }), &states));
         assert!(!already_holds(&json!({}), &states));
         assert!(!already_holds(&json!({ "locked": true }), &[]));
+    }
+
+    #[test]
+    fn announce_fact_derives_from_request_and_preserves_taint_and_causality() {
+        let req_thing = ThingId::mint();
+        let flow_thing = ThingId::mint();
+        let req = Event::request(
+            req_thing,
+            Path::new("/mock/lock").unwrap(),
+            SchemaName::parse("lock@1").unwrap(),
+            json!({ "locked": false }),
+            30_000,
+            PrincipalId::new("/principals/agent").unwrap(),
+            Origin::LlmDerived,
+        );
+        let trigger = Event::fact(
+            req_thing,
+            Path::new("/mock/lamp").unwrap(),
+            SchemaName::parse("switch@1").unwrap(),
+            json!({ "on": true }),
+            PrincipalId::new("/principals/agent").unwrap(),
+            Origin::LlmDerived,
+        );
+        let fact = announce_fact(
+            &trigger,
+            &req,
+            flow_thing,
+            Path::new("/adapters/flow").unwrap(),
+            PrincipalId::new("/adapters/flow").unwrap(),
+            &AskedBy::Routine("RLock".to_owned()),
+        )
+        .expect("request has correlation_id");
+        assert_eq!(fact.causality.caused_by, Some(trigger.id));
+        assert_eq!(fact.causality.trace_id, trigger.causality.trace_id);
+        assert!(fact.provenance.llm_derived, "llm_derived must never be dropped");
+        assert_eq!(fact.payload["routine_name"], json!("RLock"));
     }
 }

@@ -1296,8 +1296,21 @@ async fn handle_list_approvals(
         index.prune_expired(now);
         index.tracked()
     };
-    // A device is named in an approval as everywhere else: by the name the person gave it.
+    // A device is named in an approval as everywhere else: by the name the person gave it,
+    // else its retained `name@1` / friendly device name, falling back to its path segment.
     let layout = rooms::current_layout(&state).await;
+    let device_names: BTreeMap<String, String> = if tracked.is_empty() {
+        BTreeMap::new()
+    } else {
+        session_devices(&session, &layout)
+            .map(|devices| {
+                devices
+                    .into_iter()
+                    .map(|device| (device.path.as_str().to_owned(), device.name))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let mut approvals = Vec::new();
     for mut entry in tracked {
         // The bus's pending table is the truth; the index only names candidates.
@@ -1335,12 +1348,17 @@ async fn handle_list_approvals(
                             .reason
                             .replace(&format!("activated by {generic}."), &format!("activated by {name}."));
                     }
-                    pending.device_name = totem_routines::rooms::device_name(
-                        pending.device_path.as_str(),
-                        &pending.device_name,
-                        &layout,
-                    )
-                    .to_owned();
+                    pending.device_name = device_names
+                        .get(pending.device_path.as_str())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            totem_routines::rooms::device_name(
+                                pending.device_path.as_str(),
+                                &pending.device_name,
+                                &layout,
+                            )
+                            .to_owned()
+                        });
                     approvals.push(pending);
                 }
             }

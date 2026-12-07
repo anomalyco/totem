@@ -33,12 +33,12 @@ use tokio::task::JoinSet;
 use totem_client::home::control::{self, Action, ArmMode, Count, Setting, ThermostatMode, TimerCommand};
 use totem_client::home::find::{self, Found};
 use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
-use totem_core::compute_request_payload_hash;
-use totem_protocol::answer::{device_answer_words, SlowChange};
+use totem_core::{compute_request_payload_hash, BusAction, GrantEffect, ThingId};
+use totem_protocol::answer::{device_answer_words, kind_of_schema, SlowChange};
 use totem_protocol::{
     Device, DeviceKind, Event, EventId, EventKind, EventStreamQuery, GrantAskPayload,
-    IntegrationState, Path, PrincipalId, RejectionReason, RequestResponse, SchemaName,
-    StreamControl, SubmitRequestBody,
+    GrantsResponse, IntegrationState, Path, PrincipalId, RejectionReason, RequestResponse,
+    SchemaName, StreamControl, SubmitRequestBody,
 };
 use uuid::Uuid;
 
@@ -866,18 +866,47 @@ impl McpServer {
             .await;
         let result = match sent {
             Sent::Reply(reply) => match &reply.outcome.kind {
-                EventKind::Rejection { reason, .. } => tool_error(&json!({
-                    "status": rejection_status(reason),
-                    "message": refusal_for(&asked_path, &asked_schema, reason)
-                        .unwrap_or_else(|| rejection_message(reason, &what)),
-                    "correlation_id": reply.correlation_id,
-                })),
-                _ if answered_failure(&reply.outcome) => tool_error(&json!({
-                    "status": "failed",
-                    "message": format!("{what} did not work: the device answered that it could not do it."),
-                    "correlation_id": reply.correlation_id,
-                    "answer": reply.outcome.payload,
-                })),
+                EventKind::Rejection { reason, .. } => {
+                    if matches!(reason, RejectionReason::Timeout) {
+                        let (name, kind) = self.target_name_and_kind(&asked_path, &asked_schema).await;
+                        if let Some(slow) = SlowChange::of(kind) {
+                            return JsonRpcResponse::ok(
+                                id,
+                                tool_error(&json!({
+                                    "status": "not_confirmed",
+                                    "message": slow.may_still_be_going(&name),
+                                    "correlation_id": reply.correlation_id,
+                                })),
+                            );
+                        }
+                    }
+                    tool_error(&json!({
+                        "status": rejection_status(reason),
+                        "message": refusal_for(&asked_path, &asked_schema, reason)
+                            .unwrap_or_else(|| rejection_message(reason, &what)),
+                        "correlation_id": reply.correlation_id,
+                    }))
+                }
+                _ if answered_failure(&reply.outcome) => {
+                    let (name, kind) = self.target_name_and_kind(&asked_path, &asked_schema).await;
+                    if let Some((status, message)) =
+                        device_answer_words(&reply.outcome.payload, &name, kind)
+                    {
+                        tool_error(&json!({
+                            "status": status,
+                            "message": message,
+                            "correlation_id": reply.correlation_id,
+                            "answer": reply.outcome.payload,
+                        }))
+                    } else {
+                        tool_error(&json!({
+                            "status": "failed",
+                            "message": format!("{what} did not work: the device answered that it could not do it."),
+                            "correlation_id": reply.correlation_id,
+                            "answer": reply.outcome.payload,
+                        }))
+                    }
+                }
                 EventKind::Response { .. } => tool_ok(&json!({
                     "status": "ok",
                     "correlation_id": reply.correlation_id,
@@ -1036,16 +1065,34 @@ impl McpServer {
         JsonRpcResponse::ok(id, tool_ok(&body))
     }
 
-    /// The devices this assistant can see, and the schemas each accepts.
-    async fn devices_with_abilities(&self) -> Result<Vec<(Device, Vec<String>)>, ClientError> {
+    /// Resolves the friendly name and kind of a device targeted by `send_device_request`,
+    /// falling back to the path words and schema-inferred kind if the device is not listed.
+    async fn target_name_and_kind(&self, path: &Path, schema: &SchemaName) -> (String, DeviceKind) {
+        if let Ok(list) = self.client.list_devices().await {
+            if let Some(device) = list.devices.into_iter().find(|d| d.path == *path) {
+                let kind = if device.kind == DeviceKind::Other {
+                    kind_of_schema(schema.as_str())
+                } else {
+                    device.kind
+                };
+                return (device.name, kind);
+            }
+        }
+        (device_words(path), kind_of_schema(schema.as_str()))
+    }
+
+    /// The devices this assistant can see, their ThingIds (when listed), and the schemas each accepts.
+    async fn devices_with_records(
+        &self,
+    ) -> Result<Vec<(Device, Option<ThingId>, Vec<String>)>, ClientError> {
         let devices = self.client.list_devices().await?.devices;
         let paths = self.client.list_paths().await?.paths;
         Ok(devices
             .into_iter()
             .map(|device| {
-                let accepted = paths
-                    .iter()
-                    .find(|record| record.thing_id.id == device.id)
+                let record = paths.iter().find(|record| record.thing_id.id == device.id);
+                let thing_id = record.map(|record| record.thing_id);
+                let accepted = record
                     .map(|record| {
                         record
                             .schemas_accepted
@@ -1054,8 +1101,18 @@ impl McpServer {
                             .collect()
                     })
                     .unwrap_or_default();
-                (device, accepted)
+                (device, thing_id, accepted)
             })
+            .collect())
+    }
+
+    /// The devices this assistant can see, and the schemas each accepts.
+    async fn devices_with_abilities(&self) -> Result<Vec<(Device, Vec<String>)>, ClientError> {
+        Ok(self
+            .devices_with_records()
+            .await?
+            .into_iter()
+            .map(|(device, _, accepted)| (device, accepted))
             .collect())
     }
 
@@ -1096,13 +1153,14 @@ impl McpServer {
             }
         }
         let room = room.map(|r| find::normalize(&r)).filter(|r| !r.is_empty());
-        let devices = match self.devices_with_abilities().await {
+        let devices = match self.devices_with_records().await {
             Ok(list) => list,
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
+        let grants = self.client.list_grants().await.ok();
         let list: Vec<Value> = devices
             .iter()
-            .filter(|(d, _)| {
+            .filter(|(d, _, _)| {
                 room.as_ref().is_none_or(|r| {
                     // A room by name or id; "No room" lists the devices in none.
                     match (d.room.as_deref(), d.room_id.as_deref()) {
@@ -1113,7 +1171,18 @@ impl McpServer {
                     }
                 })
             })
-            .map(|(d, accepted)| {
+            .map(|(d, thing_id, accepted)| {
+                let allowed_accepted: Vec<String> = match (grants.as_ref(), thing_id) {
+                    (Some(grants), Some(tid)) => accepted
+                        .iter()
+                        .filter(|raw| {
+                            SchemaName::parse(raw.as_str())
+                                .is_ok_and(|schema| may_request(grants, *tid, &d.path, &schema))
+                        })
+                        .cloned()
+                        .collect(),
+                    _ => accepted.clone(),
+                };
                 json!({
                     "id": d.id,
                     "name": d.name,
@@ -1121,7 +1190,7 @@ impl McpServer {
                     "kind": d.kind,
                     "state": d.summary,
                     "available": d.available,
-                    "can": can_do(d, accepted),
+                    "can": can_do(d, &allowed_accepted),
                     "details": d.state,
                 })
             })
@@ -1308,11 +1377,21 @@ impl McpServer {
                     ),
                     "device": device_json,
                 })),
-                _ => tool_ok(&json!({
-                    "status": "ok",
-                    "message": control::settled(&device.name, &plan, &reply.outcome.payload),
-                    "device": device_json,
-                })),
+                _ => {
+                    if let Some(message) = control::contradicted(&device.name, &plan, &reply.outcome.payload) {
+                        tool_error(&json!({
+                            "status": "not_confirmed",
+                            "message": message,
+                            "device": device_json,
+                        }))
+                    } else {
+                        tool_ok(&json!({
+                            "status": "ok",
+                            "message": control::settled(&device.name, &plan, &reply.outcome.payload),
+                            "device": device_json,
+                        }))
+                    }
+                }
             },
             Sent::Pending { approval_id } => pending_result(approval_id, &plan.doing),
             // The hub toggles for whoever may turn the device on and off; this access may not.
@@ -1873,6 +1952,28 @@ const CONTROL_ACTIONS: [&str; 28] = [
     "cancel_timer",
     "finish_timer",
 ];
+
+/// Whether the caller's grants permit sending a `BusAction::Request` of `schema` to `(thing_id, path)`
+/// (either directly via `Allow` or subject to approval via `Ask`; monotone `Deny` always wins).
+fn may_request(grants: &GrantsResponse, thing_id: ThingId, path: &Path, schema: &SchemaName) -> bool {
+    if grants.principal.is_root() {
+        return true;
+    }
+    let mut allowed = false;
+    for grant in &grants.grants {
+        if grant.action != BusAction::Request {
+            continue;
+        }
+        if !grant.target.matches(thing_id, path) || !grant.schema.matches(schema) {
+            continue;
+        }
+        match grant.effect {
+            GrantEffect::Deny => return false,
+            GrantEffect::Allow | GrantEffect::Ask => allowed = true,
+        }
+    }
+    allowed
+}
 
 /// What `device` (which takes `accepted`) can do, as the `control_device` actions it takes:
 /// exactly those the tool would send, so what a device says it can do and what it accepts

@@ -853,9 +853,9 @@ pub fn helper_refusal(name: &str, plan: &Planned, answer: &Value) -> Option<Stri
     }
 }
 
-/// What a change to a value that lives in the hub left, from its answer: `Volume is 40%`,
-/// `Visits is 4`, `House mode is away`, `Tea timer is running, 3 min left`. Anything else
-/// reads as the plan said.
+/// What a confirmed change left, from the hub's answer: `Volume is 40%`, `Visits is 4`,
+/// `House mode is away`, `Tea timer is running, 3 min left`, `Liar brightness is 10%`,
+/// `Liar is off`. Falls back to the plan's sentence when the answer carries no state value.
 pub fn settled(name: &str, plan: &Planned, answer: &Value) -> String {
     match plan.schema.as_str() {
         NUMBER_REQUEST => answer.get("value").and_then(Value::as_f64).map(|value| {
@@ -874,9 +874,39 @@ pub fn settled(name: &str, plan: &Planned, answer: &Value) -> String {
             }
         }),
         schema if is_cover_family(schema) => cover_settled(name, answer),
-        _ => None,
+        schema => match schema_family(schema) {
+            "switch" | "outlet" | "light" | "power" => answer
+                .get("on")
+                .and_then(Value::as_bool)
+                .map(|on| format!("{name} is {}", if on { "on" } else { "off" })),
+            "brightness" => brightness_settled(name, schema, answer),
+            "color_temp" => answer
+                .get("kelvin")
+                .and_then(Value::as_f64)
+                .filter(|kelvin| kelvin.is_finite() && *kelvin > 0.0)
+                .map(|kelvin| format!("{name} color temperature is {}", Setting::ColorTemperature.show(kelvin))),
+            "color" => color_settled(name, answer),
+            _ => None,
+        },
     }
     .unwrap_or_else(|| plan.done.clone())
+}
+
+/// When a confirmed `switch@1` (or power family) answer directly contradicts the requested
+/// `on`/`off` state, explains what actually happened so the caller reports a failure instead
+/// of claiming the device changed.
+pub fn contradicted(name: &str, plan: &Planned, answer: &Value) -> Option<String> {
+    if !matches!(schema_family(&plan.schema), "switch" | "outlet" | "light" | "power") {
+        return None;
+    }
+    let wanted = plan.payload.get("on").and_then(Value::as_bool)?;
+    let actual = answer.get("on").and_then(Value::as_bool)?;
+    if actual == wanted {
+        return None;
+    }
+    let actual_word = if actual { "on" } else { "off" };
+    let wanted_word = if wanted { "on" } else { "off" };
+    Some(format!("{name} is still {actual_word}, so it did not turn {wanted_word}."))
 }
 
 /// Where a device that takes time to get there (a lock, a garage door or other cover, the
@@ -986,11 +1016,55 @@ pub fn progress(device: &Device, action: &Action) -> Option<Progress> {
     Some(Progress { asked, now })
 }
 
+fn schema_family(schema: &str) -> &str {
+    let family = schema.split_once('@').map_or(schema, |(family, _)| family);
+    family.strip_suffix(".request").unwrap_or(family)
+}
+
 /// Whether `schema` moves a blind, shade, curtain or garage door.
 fn is_cover_family(schema: &str) -> bool {
-    let family = schema.split_once('@').map_or(schema, |(family, _)| family);
-    let family = family.strip_suffix(".request").unwrap_or(family);
+    let family = schema_family(schema);
     family == "blind" || COVER_FAMILIES.contains(&family)
+}
+
+fn brightness_settled(name: &str, schema: &str, answer: &Value) -> Option<String> {
+    let level = answer.get("level").and_then(Value::as_f64).filter(|v| v.is_finite())?;
+    let percent = if schema.contains(".request@") {
+        if (0.0..=100.0).contains(&level) {
+            if level > 0.0 && level < 1.0 { level * 100.0 } else { level }
+        } else {
+            return None;
+        }
+    } else if (0.0..=1.0).contains(&level) {
+        level * 100.0
+    } else {
+        return None;
+    };
+    Some(format!("{name} brightness is {}", Setting::Brightness.show(percent)))
+}
+
+fn color_settled(name: &str, answer: &Value) -> Option<String> {
+    let hue = answer.get("hue").and_then(Value::as_f64).filter(|v| (0.0..=360.0).contains(v));
+    let sat = answer
+        .get("saturation")
+        .and_then(Value::as_f64)
+        .filter(|v| (0.0..=1.0).contains(v));
+    match (hue, sat) {
+        (Some(h), Some(s)) => Some(format!(
+            "{name} color is hue {}°, saturation {}%",
+            trim_number(h),
+            trim_number(s * 100.0)
+        )),
+        (Some(h), None) => Some(format!("{name} color is hue {}°", trim_number(h))),
+        (None, _) => {
+            let (r, g, b) = (
+                answer.get("r").and_then(Value::as_u64)?,
+                answer.get("g").and_then(Value::as_u64)?,
+                answer.get("b").and_then(Value::as_u64)?,
+            );
+            Some(format!("{name} color is rgb({r}, {g}, {b})"))
+        }
+    }
 }
 
 /// What a blind or garage door said it is doing, from its answer: `Blinds is moving to 50%
@@ -1450,5 +1524,47 @@ mod tests {
         assert_eq!(Setting::parse("Brightness"), Some(Setting::Brightness));
         assert_eq!(Setting::parse("color-temp"), Some(Setting::ColorTemperature));
         assert_eq!(Setting::parse("colour"), None);
+    }
+
+    #[test]
+    fn settled_uses_confirmed_result_for_switch_brightness_color_and_color_temp() {
+        let liar = device("Hall", "Liar", DeviceKind::Light);
+
+        // WiZ clamps 1% brightness to 10%: settled must say 10%, not 1%.
+        let dim = plan(&liar, &accepts(&["brightness@1"]), Action::Set(Setting::Brightness, 1.0)).unwrap();
+        assert_eq!(settled("Liar", &dim, &json!({ "level": 0.1 })), "Liar brightness is 10%");
+        let dim_req = plan(&liar, &accepts(&["brightness.request@1"]), Action::Set(Setting::Brightness, 1.0)).unwrap();
+        assert_eq!(settled("Liar", &dim_req, &json!({ "level": 10 })), "Liar brightness is 10%");
+
+        // Color temperature clamped by device.
+        let ct = plan(&liar, &accepts(&["color_temp@1"]), Action::Set(Setting::ColorTemperature, 2000.0)).unwrap();
+        assert_eq!(settled("Liar", &ct, &json!({ "kelvin": 2700 })), "Liar color temperature is 2700 K");
+
+        // Color confirmed answer.
+        let color_plan = Planned {
+            schema: "color@1".to_owned(),
+            payload: json!({ "hue": 120.0, "saturation": 1.0 }),
+            doing: "Setting Liar color".to_owned(),
+            done: "Liar color is set".to_owned(),
+            via: None,
+        };
+        assert_eq!(
+            settled("Liar", &color_plan, &json!({ "hue": 120.0, "saturation": 0.5 })),
+            "Liar color is hue 120°, saturation 50%"
+        );
+
+        // Switch whose confirmed answer disagrees with the requested state.
+        let on = plan(&liar, &accepts(&["switch@1"]), Action::On).unwrap();
+        assert_eq!(settled("Liar", &on, &json!({ "on": false })), "Liar is off");
+        assert_eq!(
+            contradicted("Liar", &on, &json!({ "on": false })).as_deref(),
+            Some("Liar is still off, so it did not turn on.")
+        );
+        assert_eq!(contradicted("Liar", &on, &json!({ "on": true })), None);
+        assert_eq!(contradicted("Liar", &on, &json!({ "ok": true })), None);
+        // Switch whose answer has no state falls back to plan.done.
+        assert_eq!(settled("Liar", &on, &json!({ "ok": true })), "Liar is on");
+        // Clamped brightness is not a contradiction.
+        assert_eq!(contradicted("Liar", &dim, &json!({ "level": 0.1 })), None);
     }
 }

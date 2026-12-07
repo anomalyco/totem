@@ -1684,3 +1684,213 @@ async fn the_root_bearer_token_is_refused_on_a_relayed_request_end_to_end() {
 
     supervisor.shutdown_all();
 }
+
+#[tokio::test]
+async fn pending_approvals_use_device_name_fact_when_present() {
+    let bus = EventBus::new("bus-approvals-device-names");
+    bus.grants().set_policy_active(true);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    supervisor.start_root_adapter(server).unwrap();
+
+    let owner = PrincipalId::new("/adapters/mock").unwrap();
+    let family = PrincipalId::new("/principals/family").unwrap();
+    bus.grants().register_principal(owner.clone(), PrincipalKind::Adapter, SubscriberClass::Standard);
+    bus.grants().register_principal(family.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+
+    let lock_schema = SchemaName::parse("lock@1").unwrap();
+    let name_schema = SchemaName::parse("name@1").unwrap();
+    bus.schemas()
+        .register(
+            Schema::new(lock_schema.clone(), json!({}))
+                .with_retained(true)
+                .with_safety(totem_core::SafetyClass::Critical),
+        )
+        .unwrap();
+    bus.schemas()
+        .register(Schema::new(name_schema.clone(), json!({})).with_retained(true))
+        .unwrap();
+
+    let front_tid = bus
+        .paths()
+        .register_owned(
+            p("/mock/lock"),
+            vec![lock_schema.clone(), name_schema.clone()],
+            vec![lock_schema.clone()],
+            owner.clone(),
+        )
+        .unwrap();
+    let back_tid = bus
+        .paths()
+        .register_owned(
+            p("/mock/lock2"),
+            vec![lock_schema.clone(), name_schema.clone()],
+            vec![lock_schema.clone()],
+            owner.clone(),
+        )
+        .unwrap();
+    let unnamed_tid = bus
+        .paths()
+        .register_owned(
+            p("/mock/side-gate"),
+            vec![lock_schema.clone()],
+            vec![lock_schema.clone()],
+            owner.clone(),
+        )
+        .unwrap();
+
+    for action in [BusAction::Emit, BusAction::Receive] {
+        bus.grants()
+            .add_grant(Grant::new(
+                owner.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    for action in [BusAction::Emit, BusAction::Receive, BusAction::Request, BusAction::Approve] {
+        bus.grants()
+            .add_grant(Grant::new(
+                PrincipalId::root(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    bus.grants()
+        .add_grant(Grant::new(
+            family.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    bus.grants()
+        .add_grant(Grant::new(
+            family.clone(),
+            BusAction::Request,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(lock_schema.clone()),
+            GrantEffect::Ask,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+
+    // Publish retained state + name@1 facts for Front Door and Back Door; leave side-gate unnamed.
+    for (tid, path, friendly) in [
+        (front_tid, "/mock/lock", Some("Front Door")),
+        (back_tid, "/mock/lock2", Some("Back Door")),
+        (unnamed_tid, "/mock/side-gate", None),
+    ] {
+        bus.emit(Event::fact(
+            tid,
+            p(path),
+            lock_schema.clone(),
+            json!({ "locked": true }),
+            owner.clone(),
+            Origin::Adapter,
+        ))
+        .unwrap();
+        if let Some(name) = friendly {
+            bus.emit(Event::fact(
+                tid,
+                p(path),
+                name_schema.clone(),
+                json!({ "name": name }),
+                owner.clone(),
+                Origin::Adapter,
+            ))
+            .unwrap();
+        }
+    }
+
+    // Keep a handler route subscribed so requests suspend on Ask rather than NoRoute.
+    let _handler = bus.subscribe(Route::new(
+        owner.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::new("/mock/**").unwrap()), SchemaPattern::Any),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+
+    let ask_sub = bus.subscribe(Route::new(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Exact(SchemaName::grant_ask())),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+
+    let root_tok = bus
+        .grants()
+        .mint_stream_token(&PrincipalId::root(), GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 300)
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+    let family_tok = bus
+        .grants()
+        .mint_stream_token(&family, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 300)
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+
+    let mut req_tasks = Vec::new();
+    for path in ["/mock/lock", "/mock/lock2", "/mock/side-gate"] {
+        let tok = family_tok.clone();
+        let schema = lock_schema.clone();
+        req_tasks.push(tokio::spawn(async move {
+            http_request(
+                addr,
+                "POST",
+                "/v1/requests",
+                Some(&tok),
+                Some(
+                    &serde_json::to_value(SubmitRequestBody {
+                        path: p(path),
+                        schema,
+                        payload: json!({ "locked": false }),
+                        deadline_ms: 5_000,
+                        caused_by: None,
+                    })
+                    .unwrap(),
+                ),
+            )
+            .await
+        }));
+    }
+
+    // Wait for all three grant.ask@1 events.
+    for _ in 0..3 {
+        tokio::time::timeout(Duration::from_secs(2), ask_sub.recv())
+            .await
+            .expect("grant.ask@1 expected")
+            .unwrap();
+    }
+
+    let listed = http_request(addr, "GET", "/v1/approvals", Some(&root_tok), None).await;
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let listed: ApprovalsResponse = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(listed.approvals.len(), 3, "{listed:?}");
+
+    let by_path: std::collections::BTreeMap<String, String> = listed
+        .approvals
+        .iter()
+        .map(|a| (a.device_path.as_str().to_owned(), a.device_name.clone()))
+        .collect();
+    assert_eq!(by_path.get("/mock/lock").map(String::as_str), Some("Front Door"));
+    assert_eq!(by_path.get("/mock/lock2").map(String::as_str), Some("Back Door"));
+    assert_eq!(by_path.get("/mock/side-gate").map(String::as_str), Some("Side Gate"));
+
+    for task in req_tasks {
+        task.abort();
+    }
+    supervisor.shutdown_all();
+}

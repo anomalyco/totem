@@ -343,3 +343,116 @@ async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
 
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_use() {
+    let dir = TempDir(std::env::temp_dir().join(format!("totem-mcp-s3-1-{}", Uuid::now_v7())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    start_home(&daemon).await;
+
+    // Register additional protected kinds (cover, blind, valve, alarm) alongside the lock and lamp.
+    let bus = daemon.bus();
+    let owner = PrincipalId::new("/adapters/sim-assistant-home").unwrap();
+    for name in ["cover@1", "blind@1", "valve@1", "security_system@1"] {
+        let _ = bus.schemas().register(
+            Schema::new(schema(name), json!({ "type": "object" }))
+                .with_retained(true)
+                .with_safety(SafetyClass::Critical),
+        );
+    }
+    for (path, s, state) in [
+        ("/home/garage/garage-door", "cover@1", json!({ "state": "closed", "position": 0.0 })),
+        ("/home/hall/hall-blind", "blind@1", json!({ "state": "closed", "position": 0.0 })),
+        ("/home/garden/garden-valve", "valve@1", json!({ "active": false })),
+        ("/home/hall/alarm", "security_system@1", json!({ "state": "disarmed" })),
+    ] {
+        let tid = bus
+            .paths()
+            .register_owned(p(path), vec![schema(s)], vec![schema(s)], owner.clone())
+            .unwrap();
+        bus.emit(Event::fact(tid, p(path), schema(s), state, owner.clone(), Origin::Adapter))
+            .unwrap();
+    }
+
+    let url = format!("http://{}", daemon.http_addr());
+    let agent_token = daemon
+        .state_store()
+        .mint_principal(
+            PrincipalId::new("/principals/assistant-cap-check").unwrap(),
+            PrincipalRole::Agent,
+            "Assistant",
+        )
+        .unwrap()
+        .bearer_token;
+    let guest_token = daemon
+        .state_store()
+        .mint_principal(
+            PrincipalId::new("/principals/guest-cap-check").unwrap(),
+            PrincipalRole::Guest,
+            "Guest",
+        )
+        .unwrap()
+        .bearer_token;
+    let admin_token = daemon
+        .state_store()
+        .mint_principal(
+            PrincipalId::new("/principals/admin-cap-check").unwrap(),
+            PrincipalRole::Admin,
+            "Admin",
+        )
+        .unwrap()
+        .bearer_token;
+
+    let assistant = McpServer::try_new(url.as_str(), agent_token.as_str()).unwrap();
+    let guest = McpServer::try_new(url.as_str(), guest_token.as_str()).unwrap();
+    let admin = McpServer::try_new(url.as_str(), admin_token.as_str()).unwrap();
+
+    // Assistant: everyday Lamp keeps its actions; protected devices advertise NO control actions.
+    let (failed, listed) = call(&assistant, "list_devices", json!({})).await;
+    assert!(!failed, "{listed}");
+    let devices = listed["devices"].as_array().unwrap();
+    let lamp = devices.iter().find(|d| d["name"] == "Lamp").expect("Lamp listed");
+    assert_eq!(lamp["can"], json!(["turn_on", "turn_off", "toggle"]), "{lamp}");
+    for protected_name in ["Front Door", "Garage Door", "Hall Blind", "Garden Valve", "Alarm"] {
+        let dev = devices
+            .iter()
+            .find(|d| d["name"] == protected_name)
+            .unwrap_or_else(|| panic!("{protected_name} listed for assistant: {listed}"));
+        assert_eq!(
+            dev["can"],
+            json!([]),
+            "assistant must not be told it can control {protected_name}: {dev}"
+        );
+    }
+
+    // Guest: never sees or gets advertised protected lock/open/close/arm actions.
+    let (failed, guest_listed) = call(&guest, "list_devices", json!({})).await;
+    assert!(!failed, "{guest_listed}");
+    for dev in guest_listed["devices"].as_array().unwrap() {
+        let can = dev["can"].as_array().unwrap();
+        for forbidden in ["lock", "unlock", "open", "close", "arm_home", "arm_away", "arm_night", "disarm"] {
+            assert!(
+                !can.contains(&json!(forbidden)),
+                "guest must not be advertised {forbidden}: {dev}"
+            );
+        }
+    }
+
+    // Admin: protected devices DO advertise their full actions.
+    let (failed, admin_listed) = call(&admin, "list_devices", json!({})).await;
+    assert!(!failed, "{admin_listed}");
+    let admin_devices = admin_listed["devices"].as_array().unwrap();
+    let admin_door = admin_devices
+        .iter()
+        .find(|d| d["name"] == "Front Door")
+        .expect("Front Door listed for admin");
+    assert_eq!(admin_door["can"], json!(["lock", "unlock"]), "{admin_door}");
+    let admin_garage = admin_devices
+        .iter()
+        .find(|d| d["name"] == "Garage Door")
+        .expect("Garage Door listed for admin");
+    assert_eq!(admin_garage["can"], json!(["set_position", "open", "close"]), "{admin_garage}");
+
+    daemon.shutdown().await.unwrap();
+}

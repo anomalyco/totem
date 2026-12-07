@@ -748,6 +748,21 @@ async fn run_action<W: Write, E: Write>(
     } else {
         control::settled(&device.name, &plan, &result)
     };
+    if let Some(message) = control::contradicted(&device.name, &plan, &result) {
+        if hub.json {
+            json_out(
+                out,
+                &json!({
+                    "ok": false,
+                    "device": { "id": device.id, "name": device.name, "room": device.room },
+                    "done": done,
+                    "approval_id": sent.approval.as_ref().map(|a| a.approval_id),
+                    "result": result,
+                }),
+            )?;
+        }
+        return Err(Problem::failed("not_confirmed", message));
+    }
     // A lock, garage door, cover, valve or the alarm takes the change at once and gets there
     // later: say what is true, never "is open" before it says it is.
     let progress = if control::takes_time(device) {

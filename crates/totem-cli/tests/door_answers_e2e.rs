@@ -75,7 +75,7 @@ async fn start_home() -> Home {
     for action in [BusAction::Emit, BusAction::Receive] {
         allow(&bus, &owner, action);
     }
-    for family in ["cover@1", "lock@1", "switch@1"] {
+    for family in ["cover@1", "blind@1", "lock@1", "valve@1", "security_system@1", "switch@1", "brightness@1"] {
         bus.schemas().register(Schema::new(schema(family), json!({})).with_retained(true)).unwrap();
     }
     bus.schemas().register(Schema::new(schema("adapter.error@1"), json!({}))).unwrap();
@@ -86,7 +86,12 @@ async fn start_home() -> Home {
         ("/home/garage/back-garage", "cover@1", json!({"state": "closed", "position": 0.0})),
         ("/home/garage/shed-garage", "cover@1", json!({"state": "closed", "position": 0.0})),
         ("/home/garage/quiet-garage", "cover@1", json!({"state": "closed", "position": 0.0})),
+        ("/home/garage/slow-garage", "cover@1", json!({"state": "closed", "position": 0.0})),
+        ("/home/hall/hall-blind", "blind@1", json!({"state": "closed", "position": 0.0})),
         ("/home/hall/front-door", "lock@1", json!({"locked": true})),
+        ("/home/hall/back-door", "lock@1", json!({"locked": true})),
+        ("/home/garden/garden-valve", "valve@1", json!({"active": false})),
+        ("/home/hall/alarm", "security_system@1", json!({"state": "disarmed"})),
         ("/home/hall/lamp", "switch@1", json!({"on": false})),
     ];
     for (path, family, state) in devices {
@@ -94,6 +99,18 @@ async fn start_home() -> Home {
         let thing = bus.paths().resolve(&p(path)).unwrap();
         bus.emit(Event::fact(thing, p(path), schema(family), state, owner.clone(), Origin::Adapter)).unwrap();
     }
+    // A light that clamps 1% brightness to 10% and refuses to turn on while acking switch@1 with on: false.
+    bus.paths()
+        .register_owned(
+            p("/home/hall/liar"),
+            vec![schema("switch@1"), schema("brightness@1")],
+            vec![schema("switch@1"), schema("brightness@1")],
+            owner.clone(),
+        )
+        .unwrap();
+    let liar_tid = bus.paths().resolve(&p("/home/hall/liar")).unwrap();
+    bus.emit(Event::fact(liar_tid, p("/home/hall/liar"), schema("switch@1"), json!({"on": false}), owner.clone(), Origin::Adapter)).unwrap();
+    bus.emit(Event::fact(liar_tid, p("/home/hall/liar"), schema("brightness@1"), json!({"level": 0.1}), owner.clone(), Origin::Adapter)).unwrap();
 
     let deadlines = Arc::new(Mutex::new(BTreeMap::new()));
     let seen = Arc::clone(&deadlines);
@@ -118,7 +135,12 @@ async fn start_home() -> Home {
                 "/home/garage/back-garage" => Some(json!({"code": "device_not_configured"})),
                 "/home/garage/shed-garage" => Some(json!({"code": "door_reversed"})),
                 "/home/garage/quiet-garage" => continue,
+                "/home/garage/slow-garage" => Some(json!({"code": "device_unreachable"})),
+                "/home/hall/hall-blind" => Some(json!({"code": "not_confirmed"})),
                 "/home/hall/front-door" => Some(json!({"code": "device_timeout"})),
+                "/home/hall/back-door" => Some(json!({"code": "not_confirmed"})),
+                "/home/garden/garden-valve" => Some(json!({"code": "device_unreachable"})),
+                "/home/hall/alarm" => Some(json!({"code": "device_unreachable"})),
                 _ => None,
             };
             if let Some(mut answer) = answer {
@@ -133,10 +155,19 @@ async fn start_home() -> Home {
                 ));
                 continue;
             }
+            let reply_payload = if event.path.as_str() == "/home/hall/liar" {
+                match event.schema.as_str() {
+                    "brightness@1" => json!({"level": 0.1}),
+                    "switch@1" => json!({"on": false}),
+                    _ => event.payload.clone(),
+                }
+            } else {
+                event.payload.clone()
+            };
             let _ = integration_bus.emit(Event::response_to(
                 event,
                 event.schema.clone(),
-                event.payload.clone(),
+                reply_payload,
                 owner.clone(),
                 Origin::Adapter,
             ));
@@ -201,6 +232,31 @@ async fn a_garage_door_that_did_not_confirm_may_still_be_moving_never_nothing_ch
 }
 
 #[tokio::test]
+async fn plugin_unreachable_and_not_confirmed_on_protected_devices_never_say_nothing_changed() {
+    let home = start_home().await;
+    for (args, expected) in [
+        (&["open", "slow garage", "--yes"][..], "Slow Garage may still be moving. Check it before trying again.\n"),
+        (&["open", "hall blind"][..], "Hall Blind may still be moving. Check it before trying again.\n"),
+        (&["unlock", "back door", "--yes"][..], "Back Door may still be changing. Check it before trying again.\n"),
+        (&["on", "garden valve"][..], "Garden Valve may still be changing. Check it before trying again.\n"),
+        (&["arm", "away", "alarm", "--yes"][..], "Alarm may still be changing. Check it before trying again.\n"),
+    ] {
+        let out = home.run(args).await;
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stdout={}", text(&out.stdout));
+        let said = text(&out.stderr);
+        assert!(!said.contains("nothing changed"), "{args:?}: {said}");
+        assert_eq!(said, expected, "{args:?}");
+    }
+    let out = home.run(&["--json", "open", "slow garage", "--yes"]).await;
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["error"]["code"], json!("not_confirmed"), "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        json!("Slow Garage may still be moving. Check it before trying again.")
+    );
+}
+
+#[tokio::test]
 async fn a_lock_that_did_not_confirm_may_still_be_changing() {
     let home = start_home().await;
     let out = home.run(&["unlock", "front door", "--yes"]).await;
@@ -248,4 +304,32 @@ async fn a_protected_change_waits_long_enough_for_approval_and_the_door_to_confi
     assert_eq!(home.deadline("/home/garage/garage-door"), Some(20_000));
     let _ = home.run(&["on", "lamp"]).await;
     assert_eq!(home.deadline("/home/hall/lamp"), Some(60_000));
+}
+
+#[tokio::test]
+async fn confirmed_result_is_printed_and_contradicted_switch_fails_cleanly() {
+    let home = start_home().await;
+
+    // Clamped brightness (requested 1%, device confirmed 10%).
+    let out = home.run(&["--json", "set", "liar", "brightness", "1"]).await;
+    assert_eq!(out.status.code(), Some(0), "stderr={}", text(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], json!(true), "{doc}");
+    assert_eq!(doc["done"], json!("Liar brightness is 10%"), "{doc}");
+    assert_eq!(doc["result"], json!({"level": 0.1}), "{doc}");
+
+    // Contradicted switch@1 (requested on, device confirmed on: false) -> exit 1, ok: false.
+    let out = home.run(&["--json", "on", "liar"]).await;
+    assert_eq!(out.status.code(), Some(1), "stdout={}", text(&out.stdout));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], json!(false), "{doc}");
+    assert_eq!(doc["done"], json!("Liar is off"), "{doc}");
+    assert_eq!(doc["result"], json!({"on": false}), "{doc}");
+    assert_eq!(doc["error"]["code"], json!("not_confirmed"), "{doc}");
+
+    // Plain text mode prints the error to stderr and exits 1.
+    let out = home.run(&["on", "liar"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "stdout={}", text(&out.stdout));
+    assert_eq!(text(&out.stderr), "Liar is still off, so it did not turn on.\n");
 }

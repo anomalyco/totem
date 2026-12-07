@@ -98,7 +98,7 @@ fn sentence(text: &str) -> String {
     } else {
         crate::home::text::capitalize(text)
     };
-    if !out.ends_with('.') {
+    if !out.ends_with(['.', '?', '!']) {
         out.push('.');
     }
     out
@@ -177,6 +177,9 @@ fn load(dir: &Path) -> Result<LoadedPlugin, Problem> {
 pub fn test<W: Write>(dir: &Path, json: bool, out: &mut W) -> Result<(), Problem> {
     let loaded = load(dir)?;
     let derived = &loaded.derived;
+    if let Some(problem) = totem_daemon::plugins::id_problem(&derived.id, false) {
+        return Err(Problem::failed("plugin_refused", sentence(&problem)));
+    }
     let replies = match read_optional_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES)
         .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?
     {
@@ -629,10 +632,16 @@ pub fn list<W: Write>(data: &Path, json: bool, out: &mut W) -> Result<(), Proble
             .join(format!("{name}.json"))
             .exists();
         match load_plugin(&folder.join(name), None) {
-            Ok(loaded) if loaded.derived.id == *name => rows.push(json!({
-                "id": name, "name": loaded.derived.name, "category": loaded.derived.category,
-                "connection": loaded.derived.connection(), "added": added, "problem": null,
-            })),
+            Ok(loaded) if loaded.derived.id == *name => {
+                if let Some(problem) = totem_daemon::plugins::id_problem(&loaded.derived.id, false) {
+                    rows.push(json!({ "id": name, "added": added, "problem": problem }));
+                } else {
+                    rows.push(json!({
+                        "id": name, "name": loaded.derived.name, "category": loaded.derived.category,
+                        "connection": loaded.derived.connection(), "added": added, "problem": null,
+                    }));
+                }
+            }
             Ok(loaded) => rows.push(json!({ "id": name, "added": added, "problem": format!("the folder '{name}' holds the plugin '{}'", loaded.derived.id) })),
             Err(e) => rows.push(json!({ "id": name, "added": added, "problem": e.to_string() })),
         }
@@ -730,5 +739,21 @@ pub fn remove<W: Write>(id: &str, data: &Path, json: bool, out: &mut W) -> Resul
             .as_bytes(),
         )
         .map_err(io_problem)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sentence;
+
+    #[test]
+    fn sentence_keeps_question_and_exclamation_marks() {
+        assert_eq!(
+            sentence("plugin.toml: 'colour' is not a standard trait; did you mean 'color'?"),
+            "plugin.toml: 'colour' is not a standard trait; did you mean 'color'?"
+        );
+        assert_eq!(sentence("watch out!"), "Watch out!");
+        assert_eq!(sentence("already ended."), "Already ended.");
+        assert_eq!(sentence("plain message"), "Plain message.");
     }
 }

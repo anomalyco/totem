@@ -1014,3 +1014,172 @@ async fn a_routines_lock_is_asked_while_an_unlock_is_still_on_its_way() {
 
     supervisor.shutdown_all();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assistant_triggered_routine_refuses_protected_step_and_routine_asks_preserves_causality() {
+    let bus = EventBus::new("bus-assistant-taint-protected");
+    bus.grants().set_policy_active(true);
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    allow_owner(&bus);
+    let unlock = EmitAction::EmitRequest {
+        target_path: p("/home/entry/front"),
+        schema: schema("lock@1"),
+        deadline_ms: 30_000,
+        payload_override: Some(json!({ "locked": false })),
+        idempotency_key_template: None,
+    };
+    let on_lamp = FlowSpec {
+        id: "unlock-on-lamp".to_string(),
+        name: Some("RLock".to_string()),
+        enabled: true,
+        trigger_route: TriggerRoute::new(
+            RouteFilter::new(
+                GrantTarget::ExactPath(p("/home/hall/lamp")),
+                SchemaPattern::Exact(schema("switch@1")),
+            )
+            .with_retained(false),
+        ),
+        filter_predicates: Vec::new(),
+        transform: TransformSpec::Identity,
+        conditions: Vec::new(),
+        emit_actions: vec![unlock],
+    };
+    let engine = start_engine(&supervisor, vec![on_lamp]).await;
+    bus.schemas()
+        .register(
+            Schema::new(schema("lock@1"), json!({ "type": "object" }))
+                .with_retained(true)
+                .with_safety(SafetyClass::Critical),
+        )
+        .unwrap();
+    bus.grants()
+        .set_critical_rule(engine.manifest().principal.clone(), totem_core::CriticalRule::AskFirst);
+    let home = start_home(
+        &supervisor,
+        vec![
+            ("/home/hall/lamp", "switch@1", false),
+            ("/home/entry/front", "lock@1", true),
+        ],
+    )
+    .await;
+    let lamp_tid = bus.paths().resolve(&p("/home/hall/lamp")).unwrap();
+    let lock_tid = bus.paths().resolve(&p("/home/entry/front")).unwrap();
+    for (who, actions) in [
+        (principal(HOME_PRINCIPAL), vec![BusAction::Emit, BusAction::Receive]),
+        (principal("/adapters/flow"), vec![BusAction::Receive]),
+    ] {
+        for action in actions {
+            bus.grants()
+                .add_grant(Grant::new(
+                    who.clone(),
+                    action,
+                    GrantTarget::Thing(lock_tid),
+                    SchemaPattern::Exact(schema("lock@1")),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ))
+                .unwrap();
+        }
+    }
+
+    let watcher = principal("/users/owner");
+    bus.grants()
+        .register_principal(watcher.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Receive, BusAction::Approve] {
+        bus.grants()
+            .add_grant(Grant::new(
+                watcher.clone(),
+                action,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    let grant_asks = bus.subscribe(Route::new(
+        watcher.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(SchemaName::grant_ask()),
+        ),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let routine_asks = bus.subscribe(Route::new(
+        watcher.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(SchemaName::parse("routine.asks@1").unwrap()),
+        ),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+
+    // 1. Assistant-derived trigger (llm_derived: true): must be refused by FollowsFromAssistant,
+    // NEVER held for approval and NEVER emit routine.asks@1.
+    let agent = principal("/principals/assistant");
+    bus.grants()
+        .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+    let agent_req = Event::request(
+        lamp_tid,
+        p("/home/hall/lamp"),
+        schema("switch@1"),
+        json!({ "on": true }),
+        5_000,
+        agent,
+        Origin::LlmDerived,
+    );
+    let tainted_fact = Event::derived_from(
+        &agent_req,
+        lamp_tid,
+        p("/home/hall/lamp"),
+        schema("switch@1"),
+        json!({ "on": true }),
+        EventKind::Fact,
+        principal(HOME_PRINCIPAL),
+        Origin::Adapter,
+    );
+    assert!(tainted_fact.provenance.llm_derived);
+    let rejected_before = engine.stats().requests_rejected;
+    bus.emit(tainted_fact).unwrap();
+    wait_for("assistant-derived protected step to be refused", || {
+        engine.stats().requests_rejected > rejected_before
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        bus.pending_ask_count(),
+        0,
+        "assistant-triggered routine must refuse protected step, never hold for approval"
+    );
+    assert!(
+        grant_asks.try_recv().is_none(),
+        "no grant.ask@1 may be emitted for an assistant-triggered routine"
+    );
+    assert!(
+        routine_asks.try_recv().is_none(),
+        "no routine.asks@1 may be emitted for an assistant-triggered routine"
+    );
+    assert!(
+        home.received_at("/home/entry/front").is_empty(),
+        "lock must never receive an unlock from an assistant-triggered routine"
+    );
+
+    // 2. Untainted human/adapter trigger: asks for approval AND routine.asks@1 preserves caused_by.
+    home.report("/home/hall/lamp", "switch@1", json!({ "on": true }));
+    let ask = next_ask(&grant_asks).await;
+    assert_eq!(ask.path.as_str(), "/home/entry/front");
+    let announced = tokio::time::timeout(Duration::from_secs(2), routine_asks.recv())
+        .await
+        .expect("routine.asks@1 announced")
+        .expect("delivery")
+        .event;
+    assert!(
+        announced.causality.caused_by.is_some(),
+        "routine.asks@1 must derive from the routine's request so causality is never dropped: {announced:?}"
+    );
+    assert_eq!(announced.payload["routine_name"], json!("RLock"));
+
+    supervisor.shutdown_all();
+}

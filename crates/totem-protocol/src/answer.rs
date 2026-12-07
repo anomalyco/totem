@@ -12,7 +12,18 @@ use crate::DeviceKind;
 pub use totem_core::answer::Refusal;
 
 /// Codes an adapter answers with when a change may have been sent and its end was not seen.
-const NOT_CONFIRMED: &[&str] = &["confirmation_timeout", "device_timeout", "timeout", "door_reversed"];
+///
+/// Includes `not_confirmed` (command sent, device did not yet show the new state) and
+/// `device_unreachable` (integration gave up waiting for the device's reply after sending):
+/// for protected / actuating devices, neither means nothing changed.
+const NOT_CONFIRMED: &[&str] = &[
+    "confirmation_timeout",
+    "device_timeout",
+    "timeout",
+    "door_reversed",
+    "not_confirmed",
+    "device_unreachable",
+];
 
 /// Of [`NOT_CONFIRMED`], the codes only an adapter that already sent the change answers with.
 const SENT_THEN_UNCONFIRMED: &[&str] = &["confirmation_timeout", "door_reversed"];
@@ -21,9 +32,9 @@ const SENT_THEN_UNCONFIRMED: &[&str] = &["confirmation_timeout", "door_reversed"
 /// may still be happening.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlowChange {
-    /// A garage door or cover: it moves.
+    /// A garage door, cover or blind: it moves.
     Moves,
-    /// A lock: it changes.
+    /// A lock, valve or alarm: it changes.
     Changes,
 }
 
@@ -33,9 +44,16 @@ impl SlowChange {
     pub const fn of(kind: DeviceKind) -> Option<Self> {
         match kind {
             DeviceKind::GarageDoor | DeviceKind::Cover => Some(Self::Moves),
-            DeviceKind::Lock => Some(Self::Changes),
+            DeviceKind::Lock | DeviceKind::Valve | DeviceKind::Alarm => Some(Self::Changes),
             _ => None,
         }
+    }
+
+    /// The slow change a request schema makes when only the schema is known, or `None` for one
+    /// that answers at once.
+    #[must_use]
+    pub fn of_schema(schema: &str) -> Option<Self> {
+        Self::of(kind_of_schema(schema))
     }
 
     /// "Garage Door may still be moving. Check it before trying again."
@@ -45,6 +63,21 @@ impl SlowChange {
             Self::Moves => format!("{name} may still be moving. Check it before trying again."),
             Self::Changes => format!("{name} may still be changing. Check it before trying again."),
         }
+    }
+}
+
+/// Best-effort [`DeviceKind`] inferred from a request schema name when only the schema is known.
+#[must_use]
+pub fn kind_of_schema(schema: &str) -> DeviceKind {
+    let family = schema.split_once('@').map_or(schema, |(family, _)| family);
+    let family = family.strip_suffix(".request").unwrap_or(family);
+    match family {
+        "garage_door" => DeviceKind::GarageDoor,
+        "cover" | "blind" => DeviceKind::Cover,
+        "lock" => DeviceKind::Lock,
+        "valve" => DeviceKind::Valve,
+        "alarm.control" | "security_system" => DeviceKind::Alarm,
+        _ => DeviceKind::Other,
     }
 }
 
@@ -155,11 +188,33 @@ mod tests {
 
     #[test]
     fn a_lock_that_timed_out_after_it_was_sent_may_still_be_changing() {
-        for code in ["confirmation_timeout", "device_timeout", "timeout"] {
+        for code in ["confirmation_timeout", "device_timeout", "timeout", "not_confirmed", "device_unreachable"] {
             let (status, message) = device_answer_words(&json!({"ok": false, "code": code}), "Front Door", DeviceKind::Lock)
                 .expect("a lock's own words");
-            assert_eq!(status, "not_confirmed");
+            assert_eq!(status, "not_confirmed", "{code}");
             assert_eq!(message, "Front Door may still be changing. Check it before trying again.");
+            assert!(!message.contains("nothing changed"), "{message}");
+        }
+    }
+
+    #[test]
+    fn plugin_unconfirmed_and_unreachable_on_all_protected_kinds_never_say_nothing_changed() {
+        for code in ["not_confirmed", "device_unreachable"] {
+            for (kind, name, expected) in [
+                (DeviceKind::GarageDoor, "Garage Door", "Garage Door may still be moving. Check it before trying again."),
+                (DeviceKind::Cover, "Hall Blind", "Hall Blind may still be moving. Check it before trying again."),
+                (DeviceKind::Lock, "Front Door", "Front Door may still be changing. Check it before trying again."),
+                (DeviceKind::Valve, "Garden Valve", "Garden Valve may still be changing. Check it before trying again."),
+                (DeviceKind::Alarm, "Alarm", "Alarm may still be changing. Check it before trying again."),
+            ] {
+                let (status, message) = device_answer_words(&json!({"ok": false, "code": code}), name, kind)
+                    .unwrap_or_else(|| panic!("{kind:?} with {code} must not fall back to nothing changed"));
+                assert_eq!(status, "not_confirmed", "{kind:?} {code}");
+                assert_eq!(message, expected, "{kind:?} {code}");
+                assert!(!message.contains("nothing changed"), "{message}");
+            }
+            // Non-protected devices keep ordinary unreachable/failed wording.
+            assert_eq!(device_answer_words(&json!({"ok": false, "code": code}), "Lamp", DeviceKind::Light), None);
         }
     }
 
