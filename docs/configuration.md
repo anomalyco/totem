@@ -12,7 +12,9 @@ Device integrations are in the [integrations reference](integrations.md).
   is noticed before the hub starts a new, empty home in another folder.
 - Integrations you add from the app are saved separately, one file each, in
   `<data_dir>/integrations/`. If `totem.toml` also has a section for the same integration,
-  `totem.toml` wins and the app shows that integration as set in the hub's config file.
+  `totem.toml` wins and the app shows that integration as set in the hub's config file. The one
+  exception is helpers: switches added from the app are used beside a `[helpers]` section (see
+  [Helpers](integrations.md#helpers)).
 - A setting the hub does not know is an error, and `check` lists the settings that are allowed.
 - Passwords and keys never go in the file. Write `"${VARIABLE}"` to read one from the
   environment, or `"secret://<name>"` for one saved in the vault. A section with

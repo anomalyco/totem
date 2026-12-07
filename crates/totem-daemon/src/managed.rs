@@ -302,8 +302,10 @@ where
 ///
 /// The form makes only switches; numbers, choices, counters, timers and groups are written in
 /// totem.toml, so a person uses both. A switch totem.toml has itself (the same path) is
-/// totem.toml's. `None` when the saved file cannot be used or the switches do not fit the
-/// section (another `owned_prefix`, a clash with another helper): the file is then shadowed.
+/// totem.toml's. `None` when the saved file cannot be used, either of the two is turned off
+/// (a section that is off runs nothing, and switches turned off from the app stay off), or the
+/// switches do not fit the section (another `owned_prefix`, a clash with another helper): the
+/// file is then shadowed.
 fn join_helper_switches<F>(config: &DaemonConfig, raw: &str, lookup: F) -> Option<(DaemonConfig, usize)>
 where
     F: Fn(&str) -> Option<String>,
@@ -312,6 +314,9 @@ where
     let saved = fragment.helpers?;
     let mut merged = config.clone();
     let section = merged.helpers.as_mut()?;
+    if !section.enabled || !saved.enabled {
+        return None;
+    }
     let mut added = 0;
     for switch in saved.input_booleans {
         if section.input_booleans.iter().any(|own| own.path == switch.path) {
@@ -507,21 +512,23 @@ pub fn merge_managed(base: &DaemonConfig) -> MergeReport {
         );
     }
     for (id, added) in &report.joined {
-        tracing::info!("{}", joined_note(id, *added));
+        tracing::info!("{}", joined_note(id, *added, &managed_file(&base.daemon.data_dir, id)));
     }
     report
 }
 
 /// What happens to the switches added from the app or the totem command when totem.toml has a
-/// section of its own for `id` (see [`MergeReport::joined`]).
-pub fn joined_note(id: &str, added: usize) -> String {
-    let switches = match added {
-        1 => "the switch".to_string(),
-        n => format!("the {n} switches"),
+/// section of its own for `id` (see [`MergeReport::joined`]), and how to change or remove
+/// them: the app and the totem command no longer can, so the saved `file` is named.
+pub fn joined_note(id: &str, added: usize, file: &Path) -> String {
+    let (switches, it) = match added {
+        1 => ("the switch added from the app or the totem command is".to_string(), "it"),
+        n => (format!("the {n} switches added from the app or the totem command are"), "one"),
     };
     format!(
-        "{} is set in totem.toml; {switches} added from the app or the totem command are used beside it. To change or remove them, write them in totem.toml.",
-        crate::integrations::display_name(id)
+        "{} is set in totem.toml; {switches} used beside it. To change {it}, write it in totem.toml. To remove {it}, delete it from {} (or delete that file), then restart the hub.",
+        crate::integrations::display_name(id),
+        file.display()
     )
 }
 
@@ -637,6 +644,32 @@ mod tests {
         assert_eq!(switches, [("/helpers/guest-mode", "Guest mode (file)"), ("/helpers/porch-light", "Porch light")]);
         assert_eq!(helpers.input_numbers.len(), 1);
         assert!(!report.managed.contains_key("helpers"), "the section is totem.toml's");
+        // How to remove one is said, with the file it is in: the app no longer can.
+        let note = joined_note("helpers", 1, Path::new("/data/integrations/helpers.toml"));
+        assert!(note.contains("the switch added from the app or the totem command is used beside it"), "{note}");
+        assert!(note.contains("To remove it, delete it from /data/integrations/helpers.toml"), "{note}");
+        assert!(joined_note("helpers", 2, Path::new("/d/helpers.toml")).contains("the 2 switches"));
+    }
+
+    /// Switches are used beside a section only when both are on: a `[helpers]` section that is
+    /// off (or empty) runs nothing, and switches turned off from the app stay off.
+    #[test]
+    fn switches_join_only_a_helpers_section_that_is_on_and_only_when_they_are_on() {
+        let number = "\n[[helpers.input_numbers]]\npath = \"/helpers/volume\"\nname = \"Volume\"\nmin = 0.0\nmax = 100.0\nstep = 1.0\ninitial = 42.0\n";
+        let saved = |enabled: bool| {
+            format!("[helpers]\nenabled = {enabled}\n\n[[helpers.input_booleans]]\npath = \"/helpers/porch-light\"\nname = \"Porch light\"\n")
+        };
+        for (section, saved) in [
+            ("[helpers]\n".to_string(), saved(true)),
+            (format!("[helpers]\nenabled = false\n{number}"), saved(true)),
+            (format!("[helpers]\nenabled = true\n{number}"), saved(false)),
+        ] {
+            let report = merge_files(&base(&section), vec![("helpers".to_string(), saved)], no_env);
+            assert!(report.joined.is_empty(), "{section}: {:?}", report.joined);
+            assert_eq!(report.shadowed, vec!["helpers".to_string()], "{section}");
+            let helpers = report.config.helpers.as_ref().expect("helpers");
+            assert!(helpers.input_booleans.is_empty(), "{section}");
+        }
     }
 
     #[test]

@@ -1654,8 +1654,11 @@ totem integrations add helpers --set switches.1.name="Guest mode" --set switches
 Each switch is kept at `/helpers/<name>`, like `/helpers/guest-mode`. Numbers, choice lists,
 counters, timers, groups and meters go in the configuration file, as below. Switches added with
 the form stay when you then write a `[helpers]` section: the hub uses them beside it, and a
-group may name them as members. From then on, change or remove those switches by writing them in
-the configuration file; `totemd check` says how many there are.
+group may name them as members (both have to be turned on: a `[helpers]` section with
+`enabled = false` runs nothing). From then on the app and the `totem` command no longer change
+them. To change one, write it in the configuration file, which wins for a switch at the same
+path. To remove one, delete it from `<data_dir>/integrations/helpers.toml` (or delete that
+file), then restart the hub. `totemd check` says how many there are and names the file.
 
 **You need:** nothing.
 
