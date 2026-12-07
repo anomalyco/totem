@@ -1,0 +1,71 @@
+# What the Somfy TaHoma codec must make of real /setup/devices answers and blind commands.
+
+[[identify]]
+reply = '[{"deviceURL":"io://1234-5678-9012/1234567","label":"Living room shutter","controllableName":"io:RollerShutterGenericIOComponent","states":[{"name":"core:ClosureState","type":1,"value":40},{"name":"core:OpenClosedState","type":3,"value":"open"}]},{"deviceURL":"rts://1234-5678-9012/16711681","label":"Patio blind","controllableName":"rts:ExteriorVenetianBlindRTSComponent","states":[]},{"deviceURL":"internal://1234-5678-9012/pod/0","label":"TaHoma","controllableName":"internal:PodV2Component","states":[]}]'
+found = [
+  { id = "io-1234-5678-9012-1234567", profile = "blind", name = "Living room shutter", data = { deviceURL = "io://1234-5678-9012/1234567" } },
+  { id = "rts-1234-5678-9012-16711681", profile = "blind", name = "Patio blind", data = { deviceURL = "rts://1234-5678-9012/16711681" } },
+]
+
+# Closure 0 means fully open (Totem position 1.0).
+[[state]]
+profile = "blind"
+reply = '[{"deviceURL":"io://1234-5678-9012/1234567","states":[{"name":"core:ClosureState","value":0},{"name":"core:OpenClosedState","value":"open"}]}]'
+facts = { blind = { state = "open", position = 1.0 } }
+
+# Closure 100 means fully closed (Totem position 0.0).
+[[state]]
+profile = "blind"
+reply = '[{"deviceURL":"io://1234-5678-9012/1234567","states":[{"name":"core:ClosureState","value":100},{"name":"core:OpenClosedState","value":"closed"}]}]'
+facts = { blind = { state = "closed", position = 0.0 } }
+
+# Closure 40 means 60% open (Totem position 0.6, state stopped).
+[[state]]
+profile = "blind"
+reply = '[{"deviceURL":"io://1234-5678-9012/1234567","states":[{"name":"core:ClosureState","value":40},{"name":"core:OpenClosedState","value":"open"}]}]'
+facts = { blind = { state = "stopped", position = 0.6 } }
+
+# A device that reports only core:OpenClosedState still reports open or closed.
+[[state]]
+profile = "blind"
+device = { id = "rts-1234-5678-9012-16711681", data = { deviceURL = "rts://1234-5678-9012/16711681" } }
+reply = '[{"deviceURL":"rts://1234-5678-9012/16711681","states":[{"name":"core:OpenClosedState","value":"closed"}]}]'
+facts = { blind = { state = "closed" } }
+
+# One-way RTS blinds with no state feedback yield no facts.
+[[state]]
+profile = "blind"
+device = { id = "rts-1234-5678-9012-16711681", data = { deviceURL = "rts://1234-5678-9012/16711681" } }
+reply = '[{"deviceURL":"rts://1234-5678-9012/16711681","states":[]}]'
+none = true
+
+[[poll]]
+profile = "blind"
+sends = { path = "/enduser-mobile-web/1/enduserAPI/setup/devices" }
+
+[[command]]
+profile = "blind"
+request = { schema = "blind@1", payload = { action = "open" } }
+sends = { method = "POST", path = "/enduser-mobile-web/1/enduserAPI/exec/apply", body = { label = "Totem", actions = [{ deviceURL = "io://1234-5678-9012/1234567", commands = [{ name = "open", parameters = [] }] }] } }
+
+[[command]]
+profile = "blind"
+request = { schema = "blind@1", payload = { action = "close" } }
+sends = { method = "POST", path = "/enduser-mobile-web/1/enduserAPI/exec/apply", body = { label = "Totem", actions = [{ deviceURL = "io://1234-5678-9012/1234567", commands = [{ name = "close", parameters = [] }] }] } }
+
+[[command]]
+profile = "blind"
+request = { schema = "blind@1", payload = { action = "stop" } }
+sends = { method = "POST", path = "/enduser-mobile-web/1/enduserAPI/exec/apply", body = { label = "Totem", actions = [{ deviceURL = "io://1234-5678-9012/1234567", commands = [{ name = "stop", parameters = [] }] }] } }
+
+# Totem position 0.75 (75% open) inverts to Somfy setClosure 25.
+[[command]]
+profile = "blind"
+request = { schema = "blind@1", payload = { position = 0.75 } }
+sends = { method = "POST", path = "/enduser-mobile-web/1/enduserAPI/exec/apply", body = { label = "Totem", actions = [{ deviceURL = "io://1234-5678-9012/1234567", commands = [{ name = "setClosure", parameters = [25] }] }] } }
+
+# Totem position 0.0 (fully closed) inverts to Somfy setClosure 100.
+[[command]]
+profile = "blind"
+request = { schema = "blind@1", payload = { position = 0.0 } }
+sends = { method = "POST", path = "/enduser-mobile-web/1/enduserAPI/exec/apply", body = { label = "Totem", actions = [{ deviceURL = "io://1234-5678-9012/1234567", commands = [{ name = "setClosure", parameters = [100] }] }] } }

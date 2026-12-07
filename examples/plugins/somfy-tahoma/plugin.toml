@@ -1,0 +1,27 @@
+id = "somfy-tahoma"
+name = "Somfy TaHoma"
+category = "hubs"
+summary = "Somfy io and RTS blinds and roller shutters through a local TaHoma hub."
+
+[http]
+port = 8443
+headers = { Authorization = "Bearer secret://token" }
+cleartext = true
+
+[discovery]
+probe = "/enduser-mobile-web/1/enduserAPI/setup/devices"
+targets = "hubs"
+every_secs = 300
+
+[poll]
+every_secs = 15
+
+[profiles]
+blind = ["blind"]
+
+[[fields]]
+key = "token"
+label = "Developer token"
+kind = "secret"
+required = true
+help = "Turn on Developer Mode in your Somfy account, then create a local API token for your hub."

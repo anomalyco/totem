@@ -1,0 +1,25 @@
+id = "yeelight"
+name = "Yeelight"
+category = "lights"
+summary = "Yeelight Wi-Fi bulbs and strips over local TCP JSON-RPC."
+
+[tcp]
+port = 55443
+framing = "newline"
+
+[discovery]
+probe = '{"id":1,"method":"get_prop","params":["power","bright","ct","rgb","color_mode","name"]}'
+targets = "lights"
+every_secs = 300
+
+[poll]
+request = '{"id":1,"method":"get_prop","params":["power","bright","ct","rgb","color_mode","name"]}'
+every_secs = 10
+
+[profiles]
+mono = ["switch", "brightness"]
+tunable = ["switch", "brightness", "color_temp"]
+color = ["switch", "brightness", "color", "color_temp"]
+
+[ranges]
+kelvin = [1700, 6500]
