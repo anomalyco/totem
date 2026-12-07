@@ -10,11 +10,12 @@
 //! What it proves:
 //!
 //! 1. `GET /devices` decodes the vendor's integer `door_status` onto `cover@1` state and
-//!    position, keeps `unknown` position-free, and turns a non-zero `fault` into an obstruction;
+//!    position, keeps `unknown` position-free, names a non-zero `fault` code as a device fault
+//!    (never as an obstruction), and reports an obstruction only on an explicit signal;
 //! 2. a command is never answered from the acceptance reply: `POST /devices/<id>/door/<n>/command`
 //!    with `{"command_key":"CloseDoor"}` is only answered once the device reports `door_status 4`;
 //! 3. an obstruction observed while confirming aborts the command with an explicit error and
-//!    emits the obstruction fact;
+//!    emits the obstruction fact, and a fault code aborts it as `device_fault` instead;
 //! 4. a device that never reaches the requested end state fails with `confirmation_timeout`
 //!    instead of reporting a closed door;
 //! 5. the host injects both credentials — `Authorization: Bearer …` and `x-api-key` — from two
@@ -78,14 +79,15 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// Bus deadline the confirmation tests submit their requests with.
 const REQUEST_DEADLINE_MS: u64 = 20_000;
 
-/// One `(door_status, fault)` observation the vendor reports.
-type Observation = (i64, i64);
+/// One `(door_status, fault, obstruction)` observation the vendor reports.
+type Observation = (i64, i64, bool);
 
 /// One simulated door: what the device list reports, and what the next reads report.
 #[derive(Clone)]
 struct DoorSim {
     door_status: i64,
     fault: i64,
+    obstruction: bool,
     battery_level: Option<u8>,
     link_status: Option<String>,
     queue: VecDeque<Observation>,
@@ -99,6 +101,7 @@ impl DoorSim {
         Self {
             door_status,
             fault,
+            obstruction: false,
             battery_level: Some(88),
             link_status: Some("connected".to_string()),
             queue: VecDeque::new(),
@@ -112,14 +115,16 @@ impl DoorSim {
         if let Some(held) = self.hold {
             self.door_status = held.0;
             self.fault = held.1;
+            self.obstruction = held.2;
             return held;
         }
         if let Some(next) = self.queue.pop_front() {
             self.door_status = next.0;
             self.fault = next.1;
+            self.obstruction = next.2;
             return next;
         }
-        (self.door_status, self.fault)
+        (self.door_status, self.fault, self.obstruction)
     }
 
     fn accept_command(&mut self, scripted: Option<Vec<Observation>>, default: &[Observation]) {
@@ -136,6 +141,7 @@ impl DoorSim {
             "door_number": door_number,
             "door_status": self.door_status,
             "fault": self.fault,
+            "obstruction": self.obstruction,
             "name": "Main",
             "link_status": self.link_status,
             "battery_level": self.battery_level,
@@ -180,6 +186,7 @@ impl MockGateway {
         self.with(|door| {
             door.door_status = door_status;
             door.fault = fault;
+            door.obstruction = false;
             door.queue.clear();
             door.hold = None;
         });
@@ -322,11 +329,11 @@ async fn door_command(
     match command_key {
         "OpenDoor" => {
             let scripted = door.open_script.clone();
-            door.accept_command(scripted, &[(2, 0), (1, 0)]);
+            door.accept_command(scripted, &[(2, 0, false), (1, 0, false)]);
         }
         "CloseDoor" => {
             let scripted = door.close_script.clone();
-            door.accept_command(scripted, &[(5, 0), (4, 0)]);
+            door.accept_command(scripted, &[(5, 0, false), (4, 0, false)]);
         }
         _ => return Err(StatusCode::BAD_REQUEST),
     }
@@ -489,7 +496,7 @@ async fn prime(fixture: &Fixture) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 1. The vendor's integer status and fault code reach cover state, position and obstruction.
+// 1. The vendor's integer status and fault code reach cover state, position and fault.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -548,7 +555,8 @@ async fn mobile_integer_status_and_fault_reach_cover_state() {
         "an unchanged payload must not be re-emitted"
     );
 
-    // A non-zero fault code is an obstruction and is named, whatever the status says.
+    // A non-zero fault code is a named device fault, whatever the status says. It is never an
+    // obstruction: the code alone does not say that something is in the doorway.
     for fault in [1_i64, 3, 255] {
         sequence += 1;
         fixture.gateway.set(5, fault);
@@ -560,7 +568,11 @@ async fn mobile_integer_status_and_fault_reach_cover_state() {
             .next_fact_matching(DOOR_PATH, schemas::cover(), Duration::from_secs(5))
             .await
             .unwrap_or_else(|err| panic!("no cover fact for fault {fault}: {err}"));
-        assert_eq!(fact.payload["obstruction"], true, "fault {fault}");
+        assert!(
+            fact.payload.get("obstruction").is_none(),
+            "fault {fault} is not an obstruction: {}",
+            fact.payload
+        );
         assert_eq!(
             fact.payload["fault"],
             format!("device reported fault code {fault}"),
@@ -596,7 +608,9 @@ async fn a_close_is_answered_only_after_the_device_reports_closed() {
     prime(&fixture).await;
     harness.drain_events();
 
-    fixture.gateway.script_close(&[(5, 0), (5, 0), (4, 0)]);
+    fixture
+        .gateway
+        .script_close(&[(5, 0, false), (5, 0, false), (4, 0, false)]);
     let response = harness
         .request_as(
             &fixture.operator,
@@ -652,8 +666,8 @@ async fn an_obstruction_aborts_the_command_and_surfaces_an_error() {
     prime(&fixture).await;
     harness.drain_events();
 
-    // The door starts closing and then reports a fault code.
-    fixture.gateway.script_close(&[(5, 0), (5, 2)]);
+    // The door starts closing and then reports an explicit obstruction.
+    fixture.gateway.script_close(&[(5, 0, false), (5, 0, true)]);
     let response = harness
         .request_as(
             &fixture.operator,
@@ -694,6 +708,49 @@ async fn an_obstruction_aborts_the_command_and_surfaces_an_error() {
     );
 }
 
+#[tokio::test]
+async fn a_fault_code_aborts_the_command_as_a_device_fault_not_an_obstruction() {
+    let fixture = boot(1, 0).await;
+    let harness = &fixture.harness;
+    prime(&fixture).await;
+    harness.drain_events();
+
+    // The door starts closing and then reports a numeric fault code with no obstruction signal.
+    fixture
+        .gateway
+        .script_close(&[(5, 0, false), (5, 2, false)]);
+    let response = harness
+        .request_as(
+            &fixture.operator,
+            DOOR_PATH,
+            schemas::cover(),
+            json!({ "action": "close" }),
+            REQUEST_DEADLINE_MS,
+        )
+        .await
+        .expect("close response");
+
+    assert_eq!(response.schema, totem_adapter_sdk::adapter_error_name());
+    assert_eq!(response.payload["ok"], false);
+    assert_eq!(response.payload["code"], "device_fault");
+
+    let mut saw_fault = false;
+    while let Ok(fact) = harness
+        .next_fact_matching(DOOR_PATH, schemas::cover(), Duration::from_millis(200))
+        .await
+    {
+        assert!(
+            fact.payload.get("obstruction").is_none(),
+            "a fault code must never be reported as an obstruction: {}",
+            fact.payload
+        );
+        if fact.payload["fault"] == "device reported fault code 2" {
+            saw_fault = true;
+        }
+    }
+    assert!(saw_fault, "the fault code must be visible as a fact");
+}
+
 // ---------------------------------------------------------------------------------------------
 // 4. A device that never reaches the end state fails closed.
 // ---------------------------------------------------------------------------------------------
@@ -705,7 +762,7 @@ async fn a_close_that_never_reaches_closed_fails_with_confirmation_timeout() {
     prime(&fixture).await;
     harness.drain_events();
 
-    fixture.gateway.hold((5, 0));
+    fixture.gateway.hold((5, 0, false));
     let response = harness
         .request_as(
             &fixture.operator,

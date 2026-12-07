@@ -765,7 +765,7 @@ async fn vault_broker_refreshes_an_expired_access_token_and_injects_both_credent
         .expect("the partner poll spec is host-safe");
     let command_spec = codec
         .encode_command(
-            &(),
+            &Default::default(),
             &ThingKey::new(format!("doors/{DOOR_ID}")).expect("valid door key"),
             CoverPayload {
                 action: Some("open".to_string()),
@@ -1254,6 +1254,61 @@ async fn a_door_that_goes_back_to_open_fails_instead_of_claiming_closed() {
     assert_eq!(response.schema, totem_adapter_sdk::adapter_error_name());
     assert_eq!(response.payload["ok"], false);
     assert_eq!(response.payload["code"], "door_reversed");
+}
+
+#[tokio::test]
+async fn a_door_that_stops_part_way_fails_with_closed_timeout_and_no_position() {
+    let fixture = boot("open", true).await;
+    let harness = &fixture.harness;
+    pin_operator_requests(&fixture);
+    prime(&fixture).await;
+    harness.drain_events();
+
+    // The door starts closing and then the vendor reports it stopped before it finished.
+    fixture.api.script_close(&[
+        "closing",
+        "timeout_closing",
+        "timeout_closing",
+        "timeout_closing",
+        "timeout_closing",
+        "timeout_closing",
+    ]);
+    let response = harness
+        .request_as(
+            &fixture.operator,
+            DOOR_PATH,
+            schemas::cover(),
+            json!({ "action": "close" }),
+            REQUEST_DEADLINE_MS,
+        )
+        .await
+        .expect("close response");
+
+    assert_eq!(response.schema, totem_adapter_sdk::adapter_error_name());
+    assert_eq!(response.payload["ok"], false);
+    assert_eq!(
+        response.payload["code"], "closed_timeout",
+        "a door that stopped part-way is named, not reported as a generic fault or a timeout: {}",
+        response.payload
+    );
+
+    let mut saw_stopped = false;
+    while let Ok(fact) = harness
+        .next_fact_matching(DOOR_PATH, schemas::cover(), Duration::from_millis(200))
+        .await
+    {
+        if fact.payload["state"] == "closed_timeout" {
+            saw_stopped = true;
+            assert!(
+                fact.payload.get("position").is_none(),
+                "a stopped door claims no position: {}",
+                fact.payload
+            );
+            assert_eq!(fact.payload["fault"], "closed_timeout");
+            assert!(fact.payload.get("obstruction").is_none());
+        }
+    }
+    assert!(saw_stopped, "the stopped state must be visible as a fact");
 }
 
 // ---------------------------------------------------------------------------------------------

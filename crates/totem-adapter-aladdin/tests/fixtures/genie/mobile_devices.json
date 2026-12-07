@@ -1,0 +1,27 @@
+{
+  "devices": [
+    {
+      "device_id": "m-31a9",
+      "name": "Garage",
+      "serial_number": "F0AD4E00C0DE",
+      "model": "01",
+      "status": 3,
+      "doors": [
+        {"door_number": 1, "name": "Left bay", "door_status": 4, "fault": 0, "link_status": "connected", "battery_level": 100, "ble_strength": 0, "rssi": -52},
+        {"door_number": 2, "name": "Right bay", "door_status": 3, "fault": 0, "link_status": "connected", "battery_level": 77, "ble_strength": 0, "rssi": -60},
+        {"door_number": 3, "name": "Side bay", "door_status": 6, "fault": 0, "link_status": "connected", "battery_level": 90, "ble_strength": 0, "rssi": -58}
+      ]
+    },
+    {
+      "device_id": "m-52f0",
+      "name": "Shop",
+      "serial_number": "F0AD4E00BEEF",
+      "model": "01",
+      "status": 3,
+      "doors": [
+        {"door_number": 1, "name": "Shop door", "door_status": 5, "fault": 7, "link_status": "connected", "battery_level": 55, "ble_strength": 0, "rssi": -71},
+        {"door_number": 2, "name": "Shop rear", "door_status": 5, "fault": 0, "obstruction": true, "link_status": "connected", "battery_level": 58, "ble_strength": 0, "rssi": -69}
+      ]
+    }
+  ]
+}
