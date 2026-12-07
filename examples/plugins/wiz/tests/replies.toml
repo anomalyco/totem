@@ -1,0 +1,55 @@
+# What the WiZ codec must make of real datagrams. `totem plugins test` replays these.
+
+[[identify]]
+reply = '{"method":"getSystemConfig","env":"pro","result":{"mac":"a8bb5006033d","moduleName":"ESP01_SHRGB_03","fwVersion":"1.25.0"}}'
+found = [{ id = "a8bb5006033d", profile = "color" }]
+
+[[identify]]
+reply = '{"method":"getSystemConfig","result":{"mac":"6c2990aa0001","moduleName":"ESP10_SOCKET_06"}}'
+found = [{ id = "6c2990aa0001", profile = "plug" }]
+
+[[identify]]
+reply = '{"method":"getSystemConfig","result":{"mac":"a8bb50000002","moduleName":"ESP05_SHTW_21"}}'
+found = [{ id = "a8bb50000002", profile = "tunable" }]
+
+[[identify]]
+reply = '{"method":"getPilot","result":{"state":true}}'
+found = []
+
+[[state]]
+profile = "color"
+reply = '{"method":"getPilot","env":"pro","result":{"mac":"a8bb5006033d","state":true,"dimming":50,"r":255,"g":0,"b":0}}'
+facts = { switch = { on = true }, brightness = { level = 0.5 }, color = { hue = 0.0, saturation = 1.0 } }
+
+[[state]]
+profile = "tunable"
+reply = '{"method":"getPilot","result":{"state":false,"dimming":100,"temp":2700}}'
+facts = { switch = { on = false }, brightness = { level = 1.0 }, color_temp = { kelvin = 2700 } }
+
+# A late setPilot acknowledgement is not a state reply: the hub reads again.
+[[state]]
+profile = "color"
+reply = '{"method":"setPilot","result":{"success":true}}'
+none = true
+
+[[command]]
+profile = "color"
+request = { schema = "switch@1", payload = { on = false } }
+sends = '{"method":"setPilot","params":{"state":false}}'
+
+# WiZ dims from 10%: a request for 1% asks for 10.
+[[command]]
+profile = "color"
+request = { schema = "brightness@1", payload = { level = 0.01 } }
+sends = '{"method":"setPilot","params":{"state":true,"dimming":10}}'
+
+# The hub clamps colour temperature to [ranges] kelvin before the codec sees it.
+[[command]]
+profile = "tunable"
+request = { schema = "color_temp@1", payload = { kelvin = 9000 } }
+sends = '{"method":"setPilot","params":{"state":true,"temp":6500}}'
+
+[[command]]
+profile = "color"
+request = { schema = "color@1", payload = { hue = 120.0, saturation = 1.0 } }
+sends = '{"method":"setPilot","params":{"state":true,"r":0,"g":255,"b":0}}'

@@ -3,8 +3,8 @@
 //!
 //! A codec does no I/O, keeps no clock and draws no random numbers of its own: what it needs of
 //! time and chance comes in [`CodecContext`], so the same input always gives the same output.
-//! The next step plugs a PsychoScript `codec.js` in behind [`CodecRunner`]; the engine does not
-//! change.
+//! A plugin's `codec.js` runs behind [`CodecRunner`] as [`crate::psychoscript::PsychoScriptCodec`];
+//! the engine does not know or care which language a codec is written in.
 
 use std::collections::BTreeMap;
 

@@ -31,6 +31,7 @@ pub mod integrations;
 pub mod locate;
 pub mod logging;
 pub mod managed;
+pub mod plugins;
 pub(crate) mod rooms;
 pub mod runtime;
 pub mod secret_uses;

@@ -1,0 +1,35 @@
+# What the Nuki codec must make of a bridge's /list.
+
+[[identify]]
+reply = '[{"nukiId":11,"deviceType":0,"name":"Front","lastKnownState":{"state":3,"batteryChargeState":80}},{"nukiId":12,"deviceType":4,"name":"Back","lastKnownState":{"state":1,"batteryChargeState":55}}]'
+found = [
+  { id = "nuki-11", profile = "lock", name = "Front", data = { nukiId = 11, deviceType = 0 } },
+  { id = "nuki-12", profile = "lock", name = "Back", data = { nukiId = 12, deviceType = 4 } },
+]
+
+[[state]]
+profile = "lock"
+device = { id = "nuki-12", data = { nukiId = 12, deviceType = 4 } }
+reply = '[{"nukiId":11,"lastKnownState":{"state":3,"batteryChargeState":80}},{"nukiId":12,"lastKnownState":{"state":1,"batteryChargeState":55}}]'
+facts = { lock = { locked = true, state = "locked" }, battery = { level = 55 } }
+
+# Locking is still unlocked until the bolt is home.
+[[state]]
+profile = "lock"
+reply = '[{"nukiId":11,"lastKnownState":{"state":4,"batteryChargeState":80}}]'
+facts = { lock = { locked = false, state = "locking" } }
+
+[[poll]]
+profile = "lock"
+sends = { path = "/list" }
+
+[[command]]
+profile = "lock"
+request = { schema = "lock@1", payload = { locked = true } }
+sends = { path = "/lockAction", query = { nukiId = "11", deviceType = "0", action = "2" } }
+
+[[command]]
+profile = "lock"
+device = { id = "nuki-12", data = { nukiId = 12, deviceType = 4 } }
+request = { schema = "lock@1", payload = { locked = false } }
+sends = { path = "/lockAction", query = { nukiId = "12", deviceType = "4", action = "1" } }

@@ -52,6 +52,7 @@ use crate::kv::{KvBackend, KvStore};
 use crate::manifest::{Derived, Transport as PluginTransport, ADAPTER_ERROR_SCHEMA};
 use crate::traits::{standard_trait, StandardProfile};
 use crate::transport::{Reply, Transport, TransportError, Wire};
+use totem_adapter_sdk::health::ConnectionReport;
 
 /// The stable codes a refused request carries.
 pub mod codes {
@@ -447,14 +448,18 @@ impl EngineCore {
                 .take(MAX_SLUG_LEN)
                 .collect();
         }
-        if !self.devices.contains_key(&base) {
+        // The leaf the plugin's connection health is published at is never a device's.
+        let taken = |slug: &str| {
+            self.devices.contains_key(slug) || slug == totem_adapter_sdk::health::HEALTH_THING_LEAF
+        };
+        if !taken(&base) {
             return base;
         }
         for n in 2.. {
             let suffix = format!("-{n}");
             let stem: String = base.chars().take(MAX_SLUG_LEN - suffix.len()).collect();
             let candidate = format!("{}{suffix}", stem.trim_end_matches('-'));
-            if !self.devices.contains_key(&candidate) {
+            if !taken(&candidate) {
                 return candidate;
             }
         }
@@ -1003,38 +1008,7 @@ impl EngineCore {
     }
 
     fn normalise(&self, trait_name: &str, payload: &Value) -> Command {
-        let mut payload = payload.clone();
-        if let Some(object) = payload.as_object_mut() {
-            match trait_name {
-                "color_temp" => {
-                    let kelvin = object.get("kelvin").and_then(Value::as_f64).or_else(|| {
-                        object
-                            .get("mireds")
-                            .and_then(Value::as_f64)
-                            .filter(|m| *m > 0.0)
-                            .map(|m| 1_000_000.0 / m)
-                    });
-                    if let Some(kelvin) = kelvin {
-                        let (low, high) = self.derived.kelvin;
-                        let clamped = kelvin.round().clamp(f64::from(low), f64::from(high)) as u32;
-                        object.insert("kelvin".to_string(), json!(clamped));
-                        object.remove("mireds");
-                    }
-                }
-                "brightness" | "cover" | "blind" => {
-                    for key in ["level", "position", "tilt"] {
-                        if let Some(v) = object.get(key).and_then(Value::as_f64) {
-                            object.insert(key.to_string(), json!(v.clamp(0.0, 1.0)));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Command {
-            trait_name: trait_name.to_string(),
-            payload,
-        }
+        normalise_command(&self.derived, trait_name, payload)
     }
 
     /// Runs one request through the codec, the device and confirm-after-write.
@@ -1214,6 +1188,43 @@ impl EngineCore {
             Some(reported) => Answer::State(reported),
         };
         (events, answer)
+    }
+}
+
+/// A request as the codec sees it: kelvin from mireds and clamped to `[ranges] kelvin`, levels
+/// and positions clamped to 0..1. The engine and `tests/replies.toml` both use it.
+pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -> Command {
+    let mut payload = payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        match trait_name {
+            "color_temp" => {
+                let kelvin = object.get("kelvin").and_then(Value::as_f64).or_else(|| {
+                    object
+                        .get("mireds")
+                        .and_then(Value::as_f64)
+                        .filter(|m| *m > 0.0)
+                        .map(|m| 1_000_000.0 / m)
+                });
+                if let Some(kelvin) = kelvin {
+                    let (low, high) = derived.kelvin;
+                    let clamped = kelvin.round().clamp(f64::from(low), f64::from(high)) as u32;
+                    object.insert("kelvin".to_string(), json!(clamped));
+                    object.remove("mireds");
+                }
+            }
+            "brightness" | "cover" | "blind" => {
+                for key in ["level", "position", "tilt"] {
+                    if let Some(v) = object.get(key).and_then(Value::as_f64) {
+                        object.insert(key.to_string(), json!(v.clamp(0.0, 1.0)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Command {
+        trait_name: trait_name.to_string(),
+        payload,
     }
 }
 
@@ -1568,8 +1579,22 @@ impl PluginAdapter {
         }
     }
 
-    async fn run_tick(&self, ctx: &AdapterContext, core: &mut EngineCore, requests: &Subscription) {
+    async fn run_tick(
+        &self,
+        ctx: &AdapterContext,
+        core: &mut EngineCore,
+        requests: &Subscription,
+        health: &ConnectionReport,
+    ) {
         let timeout = self.derived.request_timeout;
+        // Whether anything the plugin reaches answered this tick, for its connection health.
+        let mut heard = false;
+        let mut missed: Option<String> = None;
+        let mut outcome = |result: Result<Option<u16>, &TransportError>| match result {
+            Ok(None) => heard = true,
+            Ok(Some(status)) => missed = Some(format!("HTTP {status}")),
+            Err(err) => missed = Some(err.to_string()),
+        };
         match core.plan_tick() {
             TickPlan::Idle => {}
             TickPlan::Discovery(jobs) => {
@@ -1583,6 +1608,11 @@ impl PluginAdapter {
                                 biased;
                                 Some(delivery) = requests.recv() => self.serve(ctx, core, delivery).await,
                                 result = self.transport.broadcast(port, &payload, self.discovery_wait) => {
+                                    match &result {
+                                        Ok(replies) if !replies.is_empty() => outcome(Ok(None)),
+                                        Ok(_) => {}
+                                        Err(err) => outcome(Err(err)),
+                                    }
                                     let events = core.apply_broadcast(result);
                                     self.apply(ctx, events);
                                 }
@@ -1593,6 +1623,7 @@ impl PluginAdapter {
                                 biased;
                                 Some(delivery) = requests.recv() => self.serve(ctx, core, delivery).await,
                                 result = self.transport.exchange(&wire, timeout) => {
+                                    outcome(result.as_ref().map(Reply::failed_status));
                                     let events = core.apply_probe(target.as_ref(), result);
                                     self.apply(ctx, events);
                                 }
@@ -1621,12 +1652,18 @@ impl PluginAdapter {
                             if matches!(result, Err(TransportError::Timeout)) {
                                 timeouts += 1;
                             }
+                            outcome(result.as_ref().map(Reply::failed_status));
                             let events = core.apply_poll(job, result);
                             self.apply(ctx, events);
                         }
                     }
                 }
             }
+        }
+        if heard {
+            health(Ok(()));
+        } else if let Some(reason) = missed {
+            health(Err(reason));
         }
     }
 }
@@ -1653,6 +1690,7 @@ impl Adapter for PluginAdapter {
         .map_err(|e| CoreError::Adapter(e.to_string()))?;
         let restored = core.restore();
         self.apply(&ctx, restored);
+        let health = totem_adapter_sdk::health::connection_report_for(&ctx);
 
         let glob = PathGlob::new(format!("{}/**", self.manifest.owned_prefix.as_str()))?;
         let requests = ctx.subscribe(
@@ -1698,7 +1736,7 @@ impl Adapter for PluginAdapter {
                     self.serve(&ctx, &mut core, delivery).await;
                 }
                 done = next_tick => {
-                    self.run_tick(&ctx, &mut core, &requests).await;
+                    self.run_tick(&ctx, &mut core, &requests, &health).await;
                     if let Some(done) = done {
                         let _ = done.send(());
                     }

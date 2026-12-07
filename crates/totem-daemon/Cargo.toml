@@ -106,6 +106,7 @@ totem-adapter-govee = { path = "../totem-adapter-govee" }
 totem-adapter-wiz = { path = "../totem-adapter-wiz" }
 totem-adapter-bambu = { path = "../totem-adapter-bambu" }
 totem-adapter-hvac = { path = "../totem-adapter-hvac" }
+totem-plugin-host = { path = "../totem-plugin-host" }
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 rustls.workspace = true
 rustls-pemfile = "2"

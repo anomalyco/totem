@@ -9,8 +9,15 @@ description = "Runs Totem plugins: one host engine owns every socket, loop and s
 [dependencies]
 totem-core = { path = "../totem-core" }
 totem-adapter-vault = { path = "../totem-adapter-vault" }
+totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 async-trait.workspace = true
+oxc_allocator = "0.159"
+oxc_ast = "0.159"
+oxc_ast_visit = "0.159"
+oxc_parser = { version = "0.159", default-features = false }
+oxc_span = "0.159"
 parking_lot.workspace = true
+psychoscript.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -22,7 +29,6 @@ url.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 axum.workspace = true
-totem-adapter-sdk = { path = "../totem-adapter-sdk" }
 
 [lints]
 workspace = true

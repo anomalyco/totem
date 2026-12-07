@@ -1,0 +1,48 @@
+# What the Kasa codec must make of real (XOR-obfuscated) datagrams, in hex.
+# The first is a metered plug answering get_sysinfo + get_realtime:
+# {"system":{"get_sysinfo":{"deviceId":"8006ABCD","alias":"Kettle","feature":"TIM:ENE","relay_state":1,...}},"emeter":{"get_realtime":{"power_mw":12500,"total_wh":1500}}}
+
+[[identify]]
+reply_hex = "d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08ba9cda8deb7d4b1f89cbe84a69eae9ea8e9abe8ac8ea280e18de485f6d4eecc87e296e28eebc9e5c7a1c4a5d1a4d6b391ab89dd94d9e3a6e8ad8fa381f396fa9be2bdcebadbafcae8d2e3cfed80e182a09ab88dbd87c4f3c98bcdf7c7f6ccfccef4c4f7d5a8d5f9dbbed3b6c2a7d5f7cdb694f396e2bdcfaacba7d3bad7b290aad1f383ec9bfe8cd3bec9ebd1e0d2e7d7e7cbe99df286e78bd4a3cbe9d3e2d7e7d7aad7aa"
+found = [{ id = "8006ABCD", profile = "metered", name = "Kettle" }]
+
+# A power strip: one Thing per outlet, by its child id.
+[[identify]]
+reply_hex = "d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08ba9cda8deb7d4b1f89cbe84a69eae9ea8fbaffdb4e4c6eac8a9c5accdbe9ca684c0a5d6bd9dee9ae881f1d3ffddb0d1b290aa88bd8db7f4c3f9bbfdc7f7b68cbcfec4f4b795b99bf890f995f183e688aa90cbb092fb9fbd87a59dad9dabf8acfeb7e7d7e7c5e9cbaac6afcebd9fa587cbaac7b795b99be89cfd89eccef4c5b894efcda4c0e2d8fac2f2c2f4a7f3a1e8b888b99bb795f498f190e3c1fbd99ffe90b29ebccfbbdaaecbe9d3e39ec3bec3efcda8c5a0d4b1c3e1dba082e795e7b8dbb4d0b597ad80b1ccb1"
+found = [
+  { id = "8006STRIP00", profile = "plug", name = "Lamp", data = { outlet = "8006STRIP00" } },
+  { id = "8006STRIP01", profile = "plug", name = "Fan", data = { outlet = "8006STRIP01" } },
+]
+
+[[state]]
+profile = "metered"
+reply_hex = "d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08ba9cda8deb7d4b1f89cbe84a69eae9ea8e9abe8ac8ea280e18de485f6d4eecc87e296e28eebc9e5c7a1c4a5d1a4d6b391ab89dd94d9e3a6e8ad8fa381f396fa9be2bdcebadbafcae8d2e3cfed80e182a09ab88dbd87c4f3c98bcdf7c7f6ccfccef4c4f7d5a8d5f9dbbed3b6c2a7d5f7cdb694f396e2bdcfaacba7d3bad7b290aad1f383ec9bfe8cd3bec9ebd1e0d2e7d7e7cbe99df286e78bd4a3cbe9d3e2d7e7d7aad7aa"
+facts = { switch = { on = true }, power = { watts = 12.5 }, energy = { kwh = 1.5 } }
+
+# Older firmware: power in W, total in kWh.
+[[state]]
+profile = "metered"
+device = { id = "8006OLD" }
+reply_hex = "d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08ba9cda8deb7d4b1f89cbe84a69eae9ea8e7abefcde1c3a2cea7c6b597ad8fc7a2c3b7d2a082ae8cea8fee9aef9df8dae0c296df92a8eda3e6c4e8cab8ddb1d0a9f685f190e481a399a9d4a985a7c2afcabedba98bb1cae88fea9ec1b3d6b7dbafc6abceecd6ad8fff90e782f0d2e8d8f6c3efcdb9d6a2c3af8db785ab99acd1acd1"
+facts = { switch = { on = false }, power = { watts = 0.5 }, energy = { kwh = 2.25 } }
+
+[[state]]
+profile = "plug"
+device = { id = "8006STRIP01", data = { outlet = "8006STRIP01" } }
+reply_hex = "d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08ba9cda8deb7d4b1f89cbe84a69eae9ea8fbaffdb4e4c6eac8a9c5accdbe9ca684c0a5d6bd9dee9ae881f1d3ffddb0d1b290aa88bd8db7f4c3f9bbfdc7f7b68cbcfec4f4b795b99bf890f995f183e688aa90cbb092fb9fbd87a59dad9dabf8acfeb7e7d7e7c5e9cbaac6afcebd9fa587cbaac7b795b99be89cfd89eccef4c5b894efcda4c0e2d8fac2f2c2f4a7f3a1e8b888b99bb795f498f190e3c1fbd99ffe90b29ebccfbbdaaecbe9d3e39ec3bec3efcda8c5a0d4b1c3e1dba082e795e7b8dbb4d0b597ad80b1ccb1"
+facts = { switch = { on = false } }
+
+[[poll]]
+profile = "metered"
+sends_hex = "d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08bf68ba785e08de89cf98ba993e8caadc8bce391f495f98de489eccef48ff28ff2"
+
+[[command]]
+profile = "metered"
+request = { schema = "switch@1", payload = { on = false } }
+sends_hex = "d0f281f88bff9af7d5ef94b6c5a0d48bf99cf091e8b7c4b0d1a5c0e2d8a381f286e793f6d4eedea3dea3"
+
+[[command]]
+profile = "plug"
+device = { id = "8006STRIP01", data = { outlet = "8006STRIP01" } }
+request = { schema = "switch@1", payload = { on = true } }
+sends_hex = "d0f281f88bff9af7d5ef94b6c5a0d48bf99cf091e8b7c4b0d1a5c0e2d8a381f286e793f6d4eedfa2dff3d1b2ddb3c7a2daae8cb6cdef8ce48de185dab3d7a486bce7c5fdcdfdcb98cc9ed787b786a4f984f9"

@@ -119,6 +119,9 @@ sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+# The confined JavaScript runtime plugin codecs run in (`totem-plugin-host`). Without the default `locale` data and
+# without `preserve-order`, which would otherwise turn on serde_json's ordered maps in every crate here.
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "80a36f34acf92a28d7ca96e950a09ffc98a393e2", default-features = false }
 toml = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = "0.1"
