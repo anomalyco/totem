@@ -17,6 +17,10 @@
 
 use totem_adapter_sdk::{SdkError, SdkResult};
 
+mod entities;
+
+pub use entities::*;
+
 /// Maximum accepted length of a single length-delimited Protobuf field (1 MiB).
 pub const MAX_PROTO_FIELD_BYTES: usize = 1024 * 1024;
 
@@ -90,6 +94,46 @@ pub mod msg {
     pub const LIST_ENTITIES_BUTTON_RESPONSE: u32 = 61;
     /// `ButtonCommandRequest` (client to node).
     pub const BUTTON_COMMAND_REQUEST: u32 = 62;
+    /// `ListEntitiesFanResponse` (node to client).
+    pub const LIST_ENTITIES_FAN_RESPONSE: u32 = 14;
+    /// `ListEntitiesTextSensorResponse` (node to client).
+    pub const LIST_ENTITIES_TEXT_SENSOR_RESPONSE: u32 = 18;
+    /// `FanStateResponse` (node to client).
+    pub const FAN_STATE_RESPONSE: u32 = 23;
+    /// `TextSensorStateResponse` (node to client).
+    pub const TEXT_SENSOR_STATE_RESPONSE: u32 = 27;
+    /// `FanCommandRequest` (client to node).
+    pub const FAN_COMMAND_REQUEST: u32 = 31;
+    /// `ListEntitiesNumberResponse` (node to client).
+    pub const LIST_ENTITIES_NUMBER_RESPONSE: u32 = 49;
+    /// `NumberStateResponse` (node to client).
+    pub const NUMBER_STATE_RESPONSE: u32 = 50;
+    /// `NumberCommandRequest` (client to node).
+    pub const NUMBER_COMMAND_REQUEST: u32 = 51;
+    /// `ListEntitiesSelectResponse` (node to client).
+    pub const LIST_ENTITIES_SELECT_RESPONSE: u32 = 52;
+    /// `SelectStateResponse` (node to client).
+    pub const SELECT_STATE_RESPONSE: u32 = 53;
+    /// `SelectCommandRequest` (client to node).
+    pub const SELECT_COMMAND_REQUEST: u32 = 54;
+    /// `ListEntitiesSirenResponse` (node to client).
+    pub const LIST_ENTITIES_SIREN_RESPONSE: u32 = 55;
+    /// `SirenStateResponse` (node to client).
+    pub const SIREN_STATE_RESPONSE: u32 = 56;
+    /// `SirenCommandRequest` (client to node).
+    pub const SIREN_COMMAND_REQUEST: u32 = 57;
+    /// `ListEntitiesLockResponse` (node to client).
+    pub const LIST_ENTITIES_LOCK_RESPONSE: u32 = 58;
+    /// `LockStateResponse` (node to client).
+    pub const LOCK_STATE_RESPONSE: u32 = 59;
+    /// `LockCommandRequest` (client to node).
+    pub const LOCK_COMMAND_REQUEST: u32 = 60;
+    /// `ListEntitiesValveResponse` (node to client).
+    pub const LIST_ENTITIES_VALVE_RESPONSE: u32 = 109;
+    /// `ValveStateResponse` (node to client).
+    pub const VALVE_STATE_RESPONSE: u32 = 110;
+    /// `ValveCommandRequest` (client to node).
+    pub const VALVE_COMMAND_REQUEST: u32 = 111;
 }
 
 /// Protobuf wire types understood by this codec.
@@ -697,11 +741,31 @@ pub struct LightInfo {
     pub legacy_supports_brightness: bool,
     /// Legacy color temperature capability flag.
     pub legacy_supports_color_temperature: bool,
+    /// Legacy RGB capability flag (nodes older than API 1.6).
+    pub legacy_supports_rgb: bool,
     /// `true` when the entity is hidden by default.
     pub disabled_by_default: bool,
 }
 
 impl LightInfo {
+    /// `true` when any advertised color mode (or the legacy flag) carries an RGB channel.
+    pub fn supports_rgb(&self) -> bool {
+        self.legacy_supports_rgb
+            || self
+                .supported_color_modes
+                .iter()
+                .any(|mode| color_mode::has_rgb(*mode))
+    }
+
+    /// `true` when any advertised color mode (or the legacy flag) carries a color temperature.
+    pub fn supports_color_temperature(&self) -> bool {
+        self.legacy_supports_color_temperature
+            || self
+                .supported_color_modes
+                .iter()
+                .any(|mode| color_mode::has_color_temperature(*mode))
+    }
+
     /// Decodes a `ListEntitiesLightResponse` payload.
     pub fn decode(buf: &[u8]) -> SdkResult<Self> {
         let mut out = Self {
@@ -712,6 +776,7 @@ impl LightInfo {
         while let Some(field) = decoder.next_field()? {
             match field.number {
                 5 => out.legacy_supports_brightness = field.as_bool(),
+                6 => out.legacy_supports_rgb = field.as_bool(),
                 8 => out.legacy_supports_color_temperature = field.as_bool(),
                 9 => out.min_mireds = field.as_f32().unwrap_or(0.0),
                 10 => out.max_mireds = field.as_f32().unwrap_or(0.0),
@@ -729,6 +794,9 @@ impl LightInfo {
         encode_entity_base(&self.base, &mut out);
         if self.legacy_supports_brightness {
             encode_bool_field(5, true, &mut out);
+        }
+        if self.legacy_supports_rgb {
+            encode_bool_field(6, true, &mut out);
         }
         if self.legacy_supports_color_temperature {
             encode_bool_field(8, true, &mut out);
@@ -1191,6 +1259,14 @@ pub struct LightStateUpdate {
     pub color_temperature: f32,
     /// Active color mode.
     pub color_mode: u32,
+    /// Brightness of the RGB channels in `0.0..=1.0` (`0.0` when unset).
+    pub color_brightness: f32,
+    /// Red channel in `0.0..=1.0`.
+    pub red: f32,
+    /// Green channel in `0.0..=1.0`.
+    pub green: f32,
+    /// Blue channel in `0.0..=1.0`.
+    pub blue: f32,
     /// `true` when the node has no valid value yet.
     pub missing_state: bool,
 }
@@ -1205,7 +1281,11 @@ impl LightStateUpdate {
                 1 => out.key = field.as_u32(),
                 2 => out.state = field.as_bool(),
                 3 => out.brightness = field.as_f32().unwrap_or(0.0),
+                4 => out.red = field.as_f32().unwrap_or(0.0),
+                5 => out.green = field.as_f32().unwrap_or(0.0),
+                6 => out.blue = field.as_f32().unwrap_or(0.0),
                 8 => out.color_temperature = field.as_f32().unwrap_or(0.0),
+                10 => out.color_brightness = field.as_f32().unwrap_or(0.0),
                 11 => out.color_mode = field.as_u32(),
                 _ => {}
             }
@@ -1219,8 +1299,20 @@ impl LightStateUpdate {
         encode_fixed32_field(1, self.key, &mut out);
         encode_bool_field(2, self.state, &mut out);
         encode_float_field(3, self.brightness, &mut out);
+        if self.red != 0.0 {
+            encode_float_field(4, self.red, &mut out);
+        }
+        if self.green != 0.0 {
+            encode_float_field(5, self.green, &mut out);
+        }
+        if self.blue != 0.0 {
+            encode_float_field(6, self.blue, &mut out);
+        }
         if self.color_temperature > 0.0 {
             encode_float_field(8, self.color_temperature, &mut out);
+        }
+        if self.color_brightness != 0.0 {
+            encode_float_field(10, self.color_brightness, &mut out);
         }
         if self.color_mode != 0 {
             encode_uint32_field(11, self.color_mode, &mut out);
@@ -1431,6 +1523,12 @@ pub struct LightCommand {
     pub color_temperature_mireds: Option<f32>,
     /// Optional transition length in milliseconds.
     pub transition_length_ms: Option<u32>,
+    /// Desired RGB channels, each in `0.0..=1.0`.
+    pub rgb: Option<[f32; 3]>,
+    /// Desired brightness of the RGB channels in `0.0..=1.0`.
+    pub color_brightness: Option<f32>,
+    /// Desired color mode.
+    pub color_mode: Option<u32>,
 }
 
 impl LightCommand {
@@ -1446,6 +1544,12 @@ impl LightCommand {
             encode_bool_field(4, true, &mut out);
             encode_float_field(5, brightness, &mut out);
         }
+        if let Some([red, green, blue]) = self.rgb {
+            encode_bool_field(6, true, &mut out);
+            encode_float_field(7, red, &mut out);
+            encode_float_field(8, green, &mut out);
+            encode_float_field(9, blue, &mut out);
+        }
         if let Some(mireds) = self.color_temperature_mireds {
             encode_bool_field(12, true, &mut out);
             encode_float_field(13, mireds, &mut out);
@@ -1453,6 +1557,14 @@ impl LightCommand {
         if let Some(transition) = self.transition_length_ms {
             encode_bool_field(14, true, &mut out);
             encode_uint32_field(15, transition, &mut out);
+        }
+        if let Some(color_brightness) = self.color_brightness {
+            encode_bool_field(20, true, &mut out);
+            encode_float_field(21, color_brightness, &mut out);
+        }
+        if let Some(mode) = self.color_mode {
+            encode_bool_field(22, true, &mut out);
+            encode_uint32_field(23, mode, &mut out);
         }
         out
     }
@@ -1464,6 +1576,10 @@ impl LightCommand {
         let mut has_brightness = false;
         let mut has_color_temperature = false;
         let mut has_transition = false;
+        let mut has_rgb = false;
+        let mut has_color_brightness = false;
+        let mut has_color_mode = false;
+        let mut rgb = [0.0f32; 3];
         let mut decoder = Decoder::new(buf);
         while let Some(field) = decoder.next_field()? {
             match field.number {
@@ -1472,6 +1588,14 @@ impl LightCommand {
                 3 => out.state = Some(field.as_bool()),
                 4 => has_brightness = field.as_bool(),
                 5 => out.brightness = field.as_f32(),
+                6 => has_rgb = field.as_bool(),
+                7 => rgb[0] = field.as_f32().unwrap_or(0.0),
+                8 => rgb[1] = field.as_f32().unwrap_or(0.0),
+                9 => rgb[2] = field.as_f32().unwrap_or(0.0),
+                20 => has_color_brightness = field.as_bool(),
+                21 => out.color_brightness = field.as_f32(),
+                22 => has_color_mode = field.as_bool(),
+                23 => out.color_mode = Some(field.as_u32()),
                 12 => has_color_temperature = field.as_bool(),
                 13 => out.color_temperature_mireds = field.as_f32(),
                 14 => has_transition = field.as_bool(),
@@ -1490,6 +1614,13 @@ impl LightCommand {
         }
         if !has_transition {
             out.transition_length_ms = None;
+        }
+        out.rgb = has_rgb.then_some(rgb);
+        if !has_color_brightness {
+            out.color_brightness = None;
+        }
+        if !has_color_mode {
+            out.color_mode = None;
         }
         Ok(out)
     }
@@ -1651,6 +1782,29 @@ pub mod color_mode {
     pub const COLOR_TEMPERATURE: u32 = 11;
     /// RGB light.
     pub const RGB: u32 = 35;
+    /// RGB plus white channel light.
+    pub const RGB_WHITE: u32 = 39;
+    /// RGB plus color temperature light.
+    pub const RGB_COLOR_TEMPERATURE: u32 = 47;
+    /// RGB plus cold and warm white light.
+    pub const RGB_COLD_WARM_WHITE: u32 = 51;
+
+    /// `ColorCapability` bit: color temperature.
+    pub const CAPABILITY_COLOR_TEMPERATURE: u32 = 8;
+    /// `ColorCapability` bit: cold and warm white channels (also a color temperature).
+    pub const CAPABILITY_COLD_WARM_WHITE: u32 = 16;
+    /// `ColorCapability` bit: RGB channels.
+    pub const CAPABILITY_RGB: u32 = 32;
+
+    /// `true` when `mode` carries RGB channels.
+    pub fn has_rgb(mode: u32) -> bool {
+        mode & CAPABILITY_RGB != 0
+    }
+
+    /// `true` when `mode` carries a color temperature.
+    pub fn has_color_temperature(mode: u32) -> bool {
+        mode & (CAPABILITY_COLOR_TEMPERATURE | CAPABILITY_COLD_WARM_WHITE) != 0
+    }
 }
 
 /// ESPHome `ClimateMode` wire values.
@@ -1927,6 +2081,7 @@ mod tests {
             max_mireds: 500.0,
             legacy_supports_brightness: true,
             legacy_supports_color_temperature: true,
+            legacy_supports_rgb: false,
             disabled_by_default: false,
         };
         assert_eq!(LightInfo::decode(&light.encode()).unwrap(), light);
@@ -2016,6 +2171,7 @@ mod tests {
             color_temperature: 250.0,
             color_mode: color_mode::COLOR_TEMPERATURE,
             missing_state: false,
+            ..LightStateUpdate::default()
         };
         assert_eq!(LightStateUpdate::decode(&light.encode()).unwrap(), light);
 
@@ -2067,6 +2223,7 @@ mod tests {
             brightness: Some(0.5),
             color_temperature_mireds: Some(250.0),
             transition_length_ms: Some(500),
+            ..LightCommand::default()
         };
         assert_eq!(
             LightCommand::decode(&light_cmd.encode()).unwrap(),
@@ -2099,6 +2256,93 @@ mod tests {
             ButtonCommand::decode(&button_cmd.encode()).unwrap(),
             button_cmd
         );
+    }
+
+    #[test]
+    fn light_color_and_color_temperature_roundtrip() {
+        let info = LightInfo {
+            base: EntityBase {
+                key: 77,
+                object_id: "strip".to_string(),
+                name: "Strip".to_string(),
+            },
+            supported_color_modes: vec![color_mode::RGB_COLOR_TEMPERATURE, color_mode::RGB],
+            min_mireds: 153.0,
+            max_mireds: 500.0,
+            legacy_supports_brightness: true,
+            legacy_supports_color_temperature: false,
+            legacy_supports_rgb: true,
+            disabled_by_default: false,
+        };
+        let decoded = LightInfo::decode(&info.encode()).unwrap();
+        assert_eq!(decoded, info);
+        assert!(decoded.supports_rgb());
+        assert!(decoded.supports_color_temperature());
+
+        let ct_only = LightInfo {
+            supported_color_modes: vec![color_mode::COLOR_TEMPERATURE],
+            legacy_supports_rgb: false,
+            ..info.clone()
+        };
+        assert!(!ct_only.supports_rgb());
+        assert!(ct_only.supports_color_temperature());
+        assert!(color_mode::has_rgb(color_mode::RGB_WHITE));
+        assert!(color_mode::has_rgb(color_mode::RGB_COLD_WARM_WHITE));
+        assert!(!color_mode::has_rgb(color_mode::COLOR_TEMPERATURE));
+        assert!(color_mode::has_color_temperature(
+            color_mode::RGB_COLOR_TEMPERATURE
+        ));
+        assert!(!color_mode::has_color_temperature(color_mode::RGB));
+        assert!(!color_mode::has_color_temperature(color_mode::BRIGHTNESS));
+
+        let state = LightStateUpdate {
+            key: 77,
+            state: true,
+            brightness: 0.8,
+            color_temperature: 300.0,
+            color_mode: color_mode::RGB,
+            color_brightness: 1.0,
+            red: 1.0,
+            green: 0.5,
+            blue: 0.25,
+            missing_state: false,
+        };
+        let frame = state.encode();
+        assert_eq!(LightStateUpdate::decode(&frame).unwrap(), state);
+        for cut in 0..frame.len() {
+            let _ = LightStateUpdate::decode(&frame[..cut]);
+        }
+        assert!(LightStateUpdate::decode(&frame[..frame.len() - 1]).is_err());
+
+        let command = LightCommand {
+            key: 77,
+            state: Some(true),
+            brightness: None,
+            color_temperature_mireds: None,
+            transition_length_ms: None,
+            rgb: Some([0.0, 0.5, 1.0]),
+            color_brightness: Some(1.0),
+            color_mode: Some(color_mode::RGB),
+        };
+        let frame = command.encode();
+        assert_eq!(LightCommand::decode(&frame).unwrap(), command);
+        for cut in 0..frame.len() {
+            let _ = LightCommand::decode(&frame[..cut]);
+        }
+        assert!(LightCommand::decode(&frame[..frame.len() - 1]).is_err());
+
+        // Without has_rgb the channel values are ignored, as the protocol says.
+        let mut stray = Vec::new();
+        encode_fixed32_field(1, 77, &mut stray);
+        encode_float_field(7, 1.0, &mut stray);
+        assert_eq!(LightCommand::decode(&stray).unwrap().rgb, None);
+
+        let ct = LightCommand {
+            key: 77,
+            color_temperature_mireds: Some(370.0),
+            ..LightCommand::default()
+        };
+        assert_eq!(LightCommand::decode(&ct.encode()).unwrap(), ct);
     }
 
     /// proto3 drops zero-valued scalars, so key-only cover/climate frames are the
