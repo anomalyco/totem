@@ -306,7 +306,7 @@ pub enum LogFormat {
 /// `camera`, `voice`, `zigbee`, `sonos`, `tplink`, `wled`, `lifx`, `appletv`,
 /// `cast`, `tv`, `tuya`, `ev`, `irrigation`, `vacuum`, `alarm`,
 /// `adaptive_lighting`, `powercalc`, `health`, `scheduler`, `room_presence`,
-/// `nest`, `sonoff`, `meross`, `govee`, `bambu` and `hvac`.
+/// `nest`, `sonoff`, `meross`, `govee`, `wiz`, `bambu` and `hvac`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyProfile {
@@ -860,6 +860,8 @@ pub struct DaemonConfig {
     pub meross: Option<MerossSection>,
     /// Optional Govee LAN light Adapter section.
     pub govee: Option<GoveeSection>,
+    /// Optional WiZ LAN light and plug Adapter section.
+    pub wiz: Option<WizSection>,
     /// Optional Bambu Lab LAN-mode printer Adapter section.
     pub bambu: Option<BambuSection>,
     /// Optional local HVAC and thermal-comfort Adapter section.
@@ -1885,6 +1887,10 @@ max_active_candidates = 32
 
         if let Some(section) = &self.govee {
             validate_govee_section(section, &mut adapter_names)?;
+        }
+
+        if let Some(section) = &self.wiz {
+            validate_wiz_section(section, &mut adapter_names)?;
         }
 
         if let Some(section) = &self.bambu {
@@ -4197,7 +4203,7 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         .and_then(|federation| federation.edge.as_ref())
         .is_some_and(|edge| edge.enabled);
 
-    let candidates: [(&'static str, bool); 41] = [
+    let candidates: [(&'static str, bool); 42] = [
         ("flows", config.flows.enabled),
         ("hue", config.hue.as_ref().is_some_and(|s| s.enabled)),
         ("lutron", config.lutron.as_ref().is_some_and(|s| s.enabled)),
@@ -4274,6 +4280,7 @@ pub(crate) fn first_write_adapter_section(config: &DaemonConfig) -> Option<&'sta
         ("sonoff", config.sonoff.as_ref().is_some_and(|s| s.enabled)),
         ("meross", config.meross.as_ref().is_some_and(|s| s.enabled)),
         ("govee", config.govee.as_ref().is_some_and(|s| s.enabled)),
+        ("wiz", config.wiz.as_ref().is_some_and(|s| s.enabled)),
         ("bambu", config.bambu.as_ref().is_some_and(|s| s.enabled)),
         ("hvac", config.hvac.as_ref().is_some_and(|s| s.enabled)),
     ];
@@ -9327,6 +9334,79 @@ impl Default for GoveeSection {
     }
 }
 
+/// WiZ LAN (UDP) light and plug Adapter settings.
+///
+/// WiZ needs no account and no credential: a device answers any host on the same link, so this
+/// section declares no secret field at all. The Adapter accepts Requests, so it is refused under
+/// [`SafetyProfile::SideBySideReadonly`].
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct WizSection {
+    /// Whether the Adapter is started.
+    pub enabled: bool,
+    /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
+    pub name: String,
+    /// Path prefix this Adapter owns on the Totem tree.
+    pub owned_prefix: String,
+    /// `host:port` the UDP socket binds to; port `0` picks a free port.
+    pub bind_addr: String,
+    /// `host:port` destination of the discovery question.
+    pub broadcast_addr: String,
+    /// Extra unicast `host:port` destinations asked in addition to the broadcast.
+    pub static_targets: Vec<String>,
+    /// Lights the person entered, each listed from the start under `<owned_prefix>/<id>`,
+    /// before it answers, and asked directly at its address.
+    pub lights: Vec<WizLight>,
+    /// Interval between discovery questions in seconds.
+    pub discovery_interval_secs: u64,
+    /// Interval between state refreshes in seconds.
+    pub poll_interval_secs: u64,
+    /// How long a command waits for its reply before it is retried, in milliseconds.
+    pub request_timeout_ms: u64,
+    /// How long startup waits for the first device, in seconds.
+    pub discovery_wait_secs: u64,
+    /// Extra attempts of a command before it is declared failed.
+    pub max_retries: u8,
+    /// Strictly local CIDRs declared as the Adapter's only permitted egress.
+    pub allowed_cidrs: Vec<String>,
+}
+
+/// One WiZ light the person entered.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct WizLight {
+    /// The id the light is kept by: the last segment of its path.
+    pub id: String,
+    /// Its `address:port`, a local address literal.
+    pub target: String,
+}
+
+impl Default for WizSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            name: "wiz".to_string(),
+            owned_prefix: "/wiz".to_string(),
+            bind_addr: totem_adapter_wiz::DEFAULT_BIND_ADDR.to_string(),
+            broadcast_addr: totem_adapter_wiz::DEFAULT_BROADCAST_ADDR.to_string(),
+            static_targets: Vec::new(),
+            lights: Vec::new(),
+            discovery_interval_secs: totem_adapter_wiz::DEFAULT_DISCOVERY_INTERVAL.as_secs(),
+            poll_interval_secs: totem_adapter_wiz::DEFAULT_POLL_INTERVAL.as_secs(),
+            request_timeout_ms: u64::try_from(
+                totem_adapter_wiz::DEFAULT_REQUEST_TIMEOUT.as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            discovery_wait_secs: totem_adapter_wiz::DEFAULT_DISCOVERY_WAIT.as_secs(),
+            max_retries: totem_adapter_wiz::DEFAULT_MAX_RETRIES,
+            allowed_cidrs: totem_adapter_wiz::DEFAULT_LOCAL_CIDRS
+                .iter()
+                .map(|cidr| (*cidr).to_string())
+                .collect(),
+        }
+    }
+}
+
 /// One Bambu Lab LAN-mode printer.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -9743,6 +9823,54 @@ fn validate_govee_section(
         ));
     }
     require_strictly_local_cidrs("govee.allowed_cidrs", &section.allowed_cidrs)?;
+    Ok(())
+}
+
+fn validate_wiz_section(
+    section: &WizSection,
+    adapter_names: &mut HashSet<String>,
+) -> Result<(), ConfigError> {
+    if !section.enabled {
+        return Ok(());
+    }
+    require_adapter_name(&section.name, "wiz.name", adapter_names)?;
+    require_owned_prefix_outside_reserved(&section.owned_prefix, "wiz.owned_prefix")?;
+    require_totem_path(&section.owned_prefix, "wiz.owned_prefix")?;
+    for (field, value) in [
+        ("wiz.bind_addr", section.bind_addr.as_str()),
+        ("wiz.broadcast_addr", section.broadcast_addr.as_str()),
+    ] {
+        value.trim().parse::<SocketAddr>().map_err(|err| {
+            ConfigError::Validation(format!("{field} must be a host:port socket address: {err}"))
+        })?;
+    }
+    for target in &section.static_targets {
+        require_local_socket_addr(target, "wiz.static_targets[]")?;
+    }
+    for light in &section.lights {
+        if light.id.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "wiz.lights[].id must not be empty".to_string(),
+            ));
+        }
+        require_local_socket_addr(&light.target, "wiz.lights[].target")?;
+    }
+    if section.discovery_interval_secs == 0
+        || section.poll_interval_secs == 0
+        || section.request_timeout_ms == 0
+        || section.discovery_wait_secs == 0
+    {
+        return Err(ConfigError::Validation(
+            "wiz discovery_interval_secs, poll_interval_secs, request_timeout_ms and discovery_wait_secs must all be greater than zero".to_string(),
+        ));
+    }
+    if section.max_retries > totem_adapter_wiz::MAX_RETRY_LIMIT {
+        return Err(ConfigError::Validation(format!(
+            "wiz.max_retries must not exceed {}",
+            totem_adapter_wiz::MAX_RETRY_LIMIT
+        )));
+    }
+    require_strictly_local_cidrs("wiz.allowed_cidrs", &section.allowed_cidrs)?;
     Ok(())
 }
 
@@ -13009,6 +13137,10 @@ owned_prefix = "/homekit/three"
             "[govee]\nenabled = true\nname = \"unit-govee\"\nowned_prefix = \"/govee/unit\"\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
         (
+            "wiz",
+            "[wiz]\nenabled = true\nallowed_cidrs = [\"192.168.0.0/16\"]\nlights = [{ id = \"porch\", target = \"192.168.1.40:38899\" }]\n",
+        ),
+        (
             "bambu",
             "[bambu]\nenabled = true\n\n[[bambu.printers]]\nname = \"unit-bambu\"\nowned_prefix = \"/bambu/unit\"\nhost = \"192.168.0.97\"\nserial = \"01S00C123456789\"\naccess_code_handle = \"secret://bambu-unit\"\ntls_insecure = true\nallowed_cidrs = [\"192.168.0.0/16\"]\n",
         ),
@@ -13050,6 +13182,13 @@ owned_prefix = "/homekit/three"
                     let govee = config.govee.expect("govee section");
                     assert!(govee.enabled);
                     assert_eq!(govee.command_port, totem_adapter_govee::GOVEE_COMMAND_PORT);
+                }
+                "wiz" => {
+                    let wiz = config.wiz.expect("wiz section");
+                    assert!(wiz.enabled);
+                    assert_eq!(wiz.bind_addr, "0.0.0.0:0");
+                    assert_eq!(wiz.lights.len(), 1);
+                    assert_eq!(wiz.lights[0].target, "192.168.1.40:38899");
                 }
                 "bambu" => {
                     let bambu = config.bambu.expect("bambu section");

@@ -439,6 +439,28 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
         }),
     );
 
+    // WiZ: a `getPilot` reply carries the colour as RGB.
+    let wiz = format!(
+        r#"{{"method":"getPilot","env":"pro","result":{{"mac":"a8bb5006033d","state":true,
+            "sceneId":0,"dimming":100,"r":{r},"g":{g},"b":{b},"c":0,"w":0}}}}"#
+    );
+    let totem_adapter_wiz::WizDatagram::Pilot { pilot, .. } =
+        totem_adapter_wiz::decode_datagram(wiz.as_bytes()).expect("datagram")
+    else {
+        panic!("a state reply");
+    };
+    hub.report(
+        "/home/wiz/light",
+        "color@1",
+        first_fact(
+            totem_adapter_wiz::facts(totem_adapter_wiz::WizKind::Color, &pilot),
+            |fact| match fact {
+                totem_adapter_wiz::WizFact::Color(color) => Some(color),
+                _ => None,
+            },
+        ),
+    );
+
     // LIFX: HSBK with hue and saturation in sixteen bits.
     let hsbk = totem_adapter_lifx::Hsbk {
         hue: totem_adapter_lifx::hue_degrees_to_raw(230.0),
@@ -575,6 +597,7 @@ async fn a_blue_light_reads_the_same_from_every_integration() {
         &states,
         &[
             "/home/govee/light",
+            "/home/wiz/light",
             "/home/lifx/light",
             "/home/meross/light",
             "/home/tplink/light",

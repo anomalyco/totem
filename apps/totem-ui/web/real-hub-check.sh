@@ -6,8 +6,9 @@
 # apostrophe and an accent, the same after a reload, and a sentence the hub can't run refused
 # with its reason; names in every language (Arabic, Chinese, emoji, accents, a 40-character
 # name, two devices called the same) and a guest's token on every screen; and keyboard and
-# screen-reader basics (names, Tab order, focus ring, Return, Space, Escape), in headless Chrome,
-# saving a screenshot of every step. The `totem` command
+# screen-reader basics (names, Tab order, focus ring, Return, Space, Escape); and the app opened
+# over plain http on the home network, with no WebGPU, moving to WebGL2 and sitting still when
+# nothing changes; in headless Chrome, saving a screenshot of every step. The `totem` command
 # runs beside the app on the same hub and has to agree with it at every rooms and routines step.
 #
 # Usage: apps/totem-ui/web/real-hub-check.sh [screenshot-folder]
@@ -21,9 +22,9 @@
 # rooms steps), signs in with the hub's own access token (family and guest tokens are minted
 # with totemd access mint), and removes everything again when it ends. Needs Node 22 or later.
 # check/real-hub.mjs, check/sign-in-link.mjs, check/rooms.mjs, check/routines.mjs,
-# check/names.mjs (with ink.mjs), check/keyboard.mjs, check/hub-features.mjs (with
-# fake-shelly.mjs and hub-features.toml) and check/approvals.mjs hold the steps and what each one
-# checks.
+# check/names.mjs (with ink.mjs), check/keyboard.mjs, check/plain-http.mjs,
+# check/hub-features.mjs (with fake-shelly.mjs and hub-features.toml) and check/approvals.mjs hold
+# the steps and what each one checks.
 set -euo pipefail
 
 ui_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -73,10 +74,10 @@ cleanup() {
 trap cleanup EXIT
 
 # Starts a new totemd in a fresh temporary HOME on a free port, serving this build of the web
-# app, with the settings in the file $1 (if given) added to its totem.toml and its home time zone
-# set to $2 (if given). Sets home, config and base.
+# app, with the settings in the file $1 (if given) added to its totem.toml, its home time zone
+# set to $2 (if given) and the name $3 (if given) in its allowed_hosts. Sets home, config and base.
 start_hub() {
-    local extra=${1:-} zone=${2:-}
+    local extra=${1:-} zone=${2:-} host=${3:-}
     home=$(mktemp -d "${TMPDIR:-/tmp}/totem-real-hub.XXXXXX")
     homes+=("$home")
     local port
@@ -97,6 +98,14 @@ EOF
 import sys
 path, zone = sys.argv[1:]
 text = open(path).read().replace("[daemon]\n", f'[daemon]\ntime_zone = "{zone}"\n', 1)
+open(path, "w").write(text)
+EOF
+    fi
+    if [[ -n $host ]]; then
+        python3 - "$config" "$host" <<'EOF'
+import sys
+path, host = sys.argv[1:]
+text = open(path).read().replace("# allowed_hosts = ", f'allowed_hosts = ["{host}"]\n# allowed_hosts = ', 1)
 open(path, "w").write(text)
 EOF
     fi
@@ -174,6 +183,12 @@ done
 CHROME=$chrome TOTEM_CLI=$totem CHECK_HOME=$home SHELLY_PORT=$shelly_port HOME_ZONE=Pacific/Kiritimati \
     FAMILY_TOKEN_FILE=$home/family-token GUEST_TOKEN_FILE=$home/guest-token AGENT_TOKEN_FILE=$home/agent-token \
     node "$ui_dir/web/check/hub-features.mjs" "$base" "$home/data/access-token" "$out" || status=$?
+[[ $status -eq 0 ]] || hub_failed $status
+
+# Plain http on the home network (#2), on a hub of its own that also answers to a home-network
+# name: no WebGPU there, so the app has to move to WebGL2 and sit still when nothing changes.
+start_hub "" "" totem.home.arpa
+CHROME=$chrome node "$ui_dir/web/check/plain-http.mjs" "$base" "$home/data/access-token" "$out" || status=$?
 [[ $status -eq 0 ]] || hub_failed $status
 
 # A fresh hub has no device a member's request would need approval for, so the approval

@@ -633,7 +633,7 @@ pub const CATEGORIES: &[(&str, &str)] = &[
 pub fn category_of(entry: &CatalogEntry) -> &'static str {
     match entry.id.as_str() {
         "hue" | "lutron" | "insteon" | "shelly" | "tplink" | "wled" | "lifx" | "tuya" | "sonoff"
-        | "meross" | "govee" | "adaptive_lighting" => "lights",
+        | "meross" | "govee" | "wiz" | "adaptive_lighting" => "lights",
         "hvac" | "nest" => "climate",
         "aladdin" => "doors",
         "alarm" | "unifi" => "security",
@@ -1095,12 +1095,13 @@ mod tests {
         ("irrigation", "other"), ("vacuum", "other"), ("ups", "energy"), ("alarm", "security"),
         ("adaptive_lighting", "lights"), ("powercalc", "energy"), ("scheduler", "other"),
         ("room_presence", "sensors"), ("nest", "climate"), ("sonoff", "lights"), ("meross", "lights"),
-        ("govee", "lights"), ("bambu", "other"), ("hvac", "climate"), ("federation", "hubs"),
+        ("govee", "lights"), ("wiz", "lights"), ("bambu", "other"), ("hvac", "climate"),
+        ("federation", "hubs"),
     ];
 
     #[test]
     fn every_integration_the_hub_lists_has_a_real_category() {
-        assert_eq!(HUB_CATALOG.len(), 51);
+        assert_eq!(HUB_CATALOG.len(), 52);
         let mut used = std::collections::BTreeSet::new();
         for (id, hub_category) in HUB_CATALOG {
             let e = entry(json!({ "id": id, "name": id, "category": hub_category }));

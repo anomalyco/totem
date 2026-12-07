@@ -405,6 +405,11 @@ fn sources_with(history: totem_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             vec![totem_adapter_weather::host::weather_schema()],
         ),
         source(
+            "totem-adapter-wiz",
+            "WiZ",
+            totem_adapter_wiz::schemas::wiz_schemas(),
+        ),
+        source(
             "totem-adapter-wled",
             "WLED",
             totem_adapter_wled::schemas::wled_schemas(),

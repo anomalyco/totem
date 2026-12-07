@@ -945,6 +945,7 @@ fn integration_enabled(config: &DaemonConfig, id: &str) -> bool {
         "sonoff" => on!(sonoff),
         "meross" => on!(meross),
         "govee" => on!(govee),
+        "wiz" => on!(wiz),
         "bambu" => on!(bambu),
         "hvac" => on!(hvac),
         "federation" => config.federation.as_ref().is_some_and(|federation| {
@@ -1235,6 +1236,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         "sonoff" => start_sonoff_adapters(supervisor, grants, section!(sonoff), vault).await,
         "meross" => start_meross_adapters(supervisor, &ctx.grants, section!(meross), vault).await,
         "govee" => start_govee_adapter(supervisor, grants, section!(govee)).await,
+        "wiz" => start_wiz_adapter(supervisor, grants, section!(wiz)).await,
         "bambu" => start_bambu_adapters(supervisor, &ctx.grants, section!(bambu), vault).await,
         "hvac" => start_hvac_adapters(supervisor, grants, section!(hvac), vault).await,
         "federation" => {
@@ -6450,6 +6452,59 @@ async fn start_govee_adapter(
         &principal,
         async { app.wait_ready().await.map_err(CoreError::from) },
         "govee",
+    )
+    .await?;
+    Ok(())
+}
+
+/// Starts the WiZ LAN (UDP) light and plug Adapter.
+async fn start_wiz_adapter(
+    supervisor: &Arc<Supervisor>,
+    grants: &GrantTable,
+    section: &crate::config::WizSection,
+) -> Result<(), DaemonError> {
+    use totem_adapter_wiz::{WizAdapter, WizAdapterConfig};
+    let config = WizAdapterConfig::new()
+        .with_name(section.name.trim())
+        .with_owned_prefix(section.owned_prefix.trim())
+        .with_bind_addr(section.bind_addr.trim())
+        .with_broadcast_addr(section.broadcast_addr.trim())
+        .with_static_targets(
+            section
+                .static_targets
+                .iter()
+                .map(|target| target.trim().to_string()),
+        )
+        .with_entered_lights(
+            section
+                .lights
+                .iter()
+                .map(|light| (light.id.trim().to_string(), light.target.trim().to_string())),
+        )
+        .with_intervals(
+            Duration::from_secs(section.discovery_interval_secs.max(1)),
+            Duration::from_secs(section.poll_interval_secs.max(1)),
+        )
+        .with_request_budget(
+            Duration::from_millis(section.request_timeout_ms.max(1)),
+            section.max_retries,
+        )
+        .with_discovery_wait(Duration::from_secs(section.discovery_wait_secs.max(1)))
+        .with_allowed_cidrs(
+            section
+                .allowed_cidrs
+                .iter()
+                .map(|cidr| cidr.trim().to_string()),
+        );
+    let adapter = WizAdapter::build(config).map_err(|err| adapter_failed("wiz", err))?;
+    let app = adapter.app();
+    let principal =
+        start_guarded_root_adapter(supervisor, grants, Arc::clone(&app) as Arc<dyn Adapter>)?;
+    wait_adapter_ready(
+        supervisor,
+        &principal,
+        async { app.wait_ready().await.map_err(CoreError::from) },
+        "wiz",
     )
     .await?;
     Ok(())

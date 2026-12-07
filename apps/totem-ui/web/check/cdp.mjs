@@ -11,12 +11,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-export async function launch(chrome, { width = 1180, height = 820 } = {}) {
+// `args` are more Chrome switches, put before the first page.
+export async function launch(chrome, { width = 1180, height = 820, args = [] } = {}) {
   const profile = mkdtempSync(join(tmpdir(), 'totem-check-chrome-'));
   const proc = spawn(chrome, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--hide-scrollbars',
-    '--enable-unsafe-webgpu', `--window-size=${width},${height}`, 'about:blank',
+    '--enable-unsafe-webgpu', `--window-size=${width},${height}`, ...args, 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe'] });
   const wsUrl = await new Promise((resolve, reject) => {
     let buf = '';

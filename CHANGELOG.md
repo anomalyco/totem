@@ -42,8 +42,10 @@ The first version. Totem is built from source; there are no packaged releases.
 
 ### Integrations
 
-- 52 integrations. 39 are added from the app: 37 with a form, and Philips Hue and Lutron
+- 53 integrations. 40 are added from the app: 38 with a form, and Philips Hue and Lutron
   Caseta by pressing the button on the bridge. 13 are set up in the configuration file.
+- WiZ lights and plugs are found and controlled on the home network with no account; a light
+  entered by address is listed at once and takes its place when it answers.
 - Helpers: on and off switches that live in the hub are added with a form, one name each.
 - Integrations added from the app can be changed, turned off and removed there, with no
   restart. Removing one removes its devices.
