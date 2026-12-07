@@ -360,7 +360,11 @@ async fn scenes_save_captures_the_home_as_it_is_now() {
 
     let again = hub.totem(&["scenes", "save", &name.to_lowercase()]).await;
     assert_eq!(again.status.code(), Some(2));
-    assert!(text(&again.stderr).contains("already called"), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stderr).contains(&format!("There is already a scene called {name}.")),
+        "{}",
+        text(&again.stderr)
+    );
 
     let human = hub.totem(&["scenes", "save", "Film", "night"]).await;
     assert!(human.status.success(), "{}", text(&human.stderr));

@@ -352,12 +352,13 @@ fn rename_scene(state: &mut State) -> Vec<Effect> {
         state.routines_status = Some("That's already its name.".to_owned());
         return Vec::new();
     }
-    if state
+    if let Some(other) = state
         .scenes
         .iter()
-        .any(|other| other.id != id && totem_routines::same_name::same(&other.name, &name))
+        .find(|other| other.id != id && totem_routines::same_name::same(&other.name, &name))
     {
-        state.routines_status = Some(format!("Another scene is already called {name}. Choose a different name."));
+        // The scene that has the name, as it is shown, as rooms and the command line say it.
+        state.routines_status = Some(format!("There is already a scene called {}. Choose another name.", other.name));
         return Vec::new();
     }
     if state.preview_mode || !state.connection.is_connected() {
