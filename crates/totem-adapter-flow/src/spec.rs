@@ -947,6 +947,10 @@ pub struct FlowRemoveResponse {
     pub id: String,
     pub removed: bool,
     pub active_flows: usize,
+    /// The routine was running when it was removed (waiting between its steps): the steps it
+    /// had not done yet will not be done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_short: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

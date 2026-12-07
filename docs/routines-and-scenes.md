@@ -171,7 +171,8 @@ A scene with a device that does not answer sets the others and says which did no
 A routine that waits between its actions has its last run once its last action is done.
 Renaming it while it waits changes nothing about that run. Changing what it does, removing it,
 or stopping the hub while it waits stops the run there, so the actions after the wait are not
-done, and its last run says so (after a stop, as soon as the hub starts again):
+done. `totem routines remove` says so, and a changed routine's last run says so, as does a
+stopped one's as soon as the hub starts again:
 
 ```text
 Didn't finish: the hub stopped while it ran, so its steps after that were not done.

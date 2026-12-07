@@ -335,3 +335,22 @@ async fn a_routine_at_a_time_that_waits_is_told_as_of_when_it_was_done() {
     assert!(!is_on(&daemon, DESK));
     daemon.shutdown().await.expect("the hub stops");
 }
+
+/// Removing a routine while it waits says the steps after the wait will not be done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_routine_while_it_waits_says_it_was_cut_short() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    save(&daemon, desk_for_a_while("flow-desk", "Desk for a while", 60_000)).await;
+    set(&daemon, GUEST, true).await;
+    eventually("the desk lamp to come on", || async { is_on(&daemon, DESK) }).await;
+    let removed = ask_engine(&daemon, "flow.remove.request@1", json!({ "id": "flow-desk" })).await;
+    assert_eq!(removed["removed"], json!(true), "{removed}");
+    assert_eq!(removed["cut_short"], json!(true), "{removed}");
+    // A routine removed while nothing of it runs cuts nothing short.
+    save(&daemon, desk_for_a_while("flow-idle", "Idle", 60_000)).await;
+    let removed = ask_engine(&daemon, "flow.remove.request@1", json!({ "id": "flow-idle" })).await;
+    assert_eq!(removed["removed"], json!(true), "{removed}");
+    assert_ne!(removed["cut_short"], json!(true), "{removed}");
+    daemon.shutdown().await.expect("the hub stops");
+}

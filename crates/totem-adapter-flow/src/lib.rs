@@ -528,7 +528,8 @@ struct RunningFlow {
     stop_why: StopWhy,
     cancel_tx: watch::Sender<bool>,
     run_tx: mpsc::Sender<ManualRun>,
-    task: JoinHandle<()>,
+    /// Answers whether it stopped a run in progress.
+    task: JoinHandle<bool>,
 }
 
 /// Why a routine's task stops, for the runs it has in progress.
@@ -1753,7 +1754,7 @@ impl FlowEngineAdapter {
                 cancel_rx,
                 task_stop_why,
             )
-            .await;
+            .await
         });
         RunningFlow {
             spec,
@@ -1863,10 +1864,11 @@ impl FlowEngineAdapter {
         }
     }
 
-    async fn stop_running_flow(running: RunningFlow, why: StopReason) {
+    /// Stops `running`; `true` when that stopped a run of it in progress.
+    async fn stop_running_flow(running: RunningFlow, why: StopReason) -> bool {
         *running.stop_why.lock() = Some(why);
         let _ = running.cancel_tx.send(true);
-        let _ = running.task.await;
+        running.task.await.unwrap_or(false)
     }
 }
 
@@ -2543,17 +2545,17 @@ async fn run_flow_loop(
     mut run_rx: mpsc::Receiver<ManualRun>,
     mut cancel_rx: watch::Receiver<bool>,
     stop_why: StopWhy,
-) {
+) -> bool {
     if spec.enabled && sub.is_none() {
         // Wait for the hub to finish starting, then listen.
         let mut gate = shared.gate.clone();
         tokio::select! {
             started = gate.wait_for(|open| *open) => {
                 if started.is_err() {
-                    return;
+                    return false;
                 }
             }
-            _ = cancel_rx.wait_for(|cancelled| *cancelled) => return,
+            _ = cancel_rx.wait_for(|cancelled| *cancelled) => return false,
         }
         sub = Some(ctx.subscribe_observer(spec.trigger_route.filter.clone(), spec.trigger_route.delivery));
     }
@@ -3079,10 +3081,11 @@ async fn run_flow_loop(
             let _keep_running = active_runs;
             while run_tasks.join_next().await.is_some() {}
         });
-        return;
+        return false;
     }
     // Flow removal or shutdown cancels every in-flight Script run, drops queued ones, and
     // waits briefly for the tasks so no run outlives the flow that started it.
+    let cut_short = !active_runs.is_empty();
     for (_, cancel) in active_runs.drain(..) {
         let _ = cancel.send(true);
     }
@@ -3097,6 +3100,7 @@ async fn run_flow_loop(
         tracing::warn!(flow_id = %spec.id, "script runs did not stop in time; aborting them");
         run_tasks.abort_all();
     }
+    cut_short
 }
 
 fn insert_deferred_bounded(
@@ -3739,7 +3743,7 @@ impl Adapter for FlowEngineAdapter {
                                                 } else {
                                                     StopReason::Changed
                                                 };
-                                                Self::stop_running_flow(prev, why).await;
+                                                let _ = Self::stop_running_flow(prev, why).await;
                                                 true
                                             } else {
                                                 false
@@ -3818,17 +3822,16 @@ impl Adapter for FlowEngineAdapter {
                                 };
                                 match written {
                                     Ok(()) => {
-                                        let removed = if let Some(prev) = active.remove(&parsed.id) {
-                                            Self::stop_running_flow(prev, StopReason::Removed).await;
-                                            true
-                                        } else {
-                                            false
+                                        let (removed, cut_short) = match active.remove(&parsed.id) {
+                                            Some(prev) => (true, Self::stop_running_flow(prev, StopReason::Removed).await),
+                                            None => (false, false),
                                         };
                                         FlowRemoveResponse {
                                             ok: true,
                                             id: parsed.id,
                                             removed,
                                             active_flows: active.len(),
+                                            cut_short,
                                             error: None,
                                         }
                                     }
@@ -3837,6 +3840,7 @@ impl Adapter for FlowEngineAdapter {
                                         id: parsed.id,
                                         removed: false,
                                         active_flows: active.len(),
+                                        cut_short: false,
                                         error: Some(msg),
                                     },
                                 }
@@ -3846,6 +3850,7 @@ impl Adapter for FlowEngineAdapter {
                                 id: String::new(),
                                 removed: false,
                                 active_flows: active.len(),
+                                cut_short: false,
                                 error: Some(format!("invalid flow.remove.request@1 payload: {err}")),
                             },
                         };
@@ -4301,7 +4306,7 @@ impl Adapter for FlowEngineAdapter {
         }
 
         for (_, running) in active {
-            Self::stop_running_flow(running, StopReason::Shutdown).await;
+            let _ = Self::stop_running_flow(running, StopReason::Shutdown).await;
         }
         let _ = self.ready_tx.send(false);
 

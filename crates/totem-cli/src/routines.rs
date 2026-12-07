@@ -440,9 +440,20 @@ async fn remove<R: BufRead, W: Write, E: Write>(
             return Err(Problem::failed("cancelled", "Nothing was removed."));
         }
     }
-    manage(hub, ROUTINE_REMOVE, json!({ "id": id }), "Routines").await?;
+    let answer = manage(hub, ROUTINE_REMOVE, json!({ "id": id }), "Routines").await?;
+    // It was running (waiting between its steps): what it had not done yet will not be done.
+    let cut_short = answer.get("cut_short").and_then(Value::as_bool).unwrap_or(false);
     if hub.json {
-        return json_out(out, &json!({ "ok": true, "routine": { "id": id, "name": name }, "removed": true }));
+        return json_out(
+            out,
+            &json!({ "ok": true, "routine": { "id": id, "name": name }, "removed": true, "cut_short": cut_short }),
+        );
+    }
+    if cut_short {
+        return print(
+            out,
+            &format!("Removed the routine {name}. It was running, so its steps it had not done yet will not be done.\n"),
+        );
     }
     print(out, &format!("Removed the routine {name}.\n"))
 }
