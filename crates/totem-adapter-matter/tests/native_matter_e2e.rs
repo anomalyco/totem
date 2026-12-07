@@ -938,3 +938,363 @@ async fn combined_on_off_and_door_lock_endpoint_preserves_critical_isolation_ove
 
     harness.shutdown();
 }
+
+#[tokio::test]
+async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_lifecycle() {
+    use totem_adapter_sdk::totem_core::{
+        CriticalRule, DeliveryClass, Event, Grant, GrantEffect, GrantTarget, Origin, PathGlob,
+        PrincipalKind, Provenance, Route, RouteFilter, SchemaName, SubscriberClass,
+    };
+
+    let mut rng = DetRng::new(71);
+    let sim = UdpSimNode::spawn(71, SimulatedNode::new(default_sim_config(), &mut rng).unwrap())
+        .await;
+
+    let vault = Arc::new(VaultStore::in_memory());
+    let config = NativeMatterConfig::new("/matter", sim.trust_store())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock())
+        .with_request_timeout(Duration::from_secs(4))
+        .with_commission_timeout(Duration::from_secs(8));
+
+    let harness = TestHarness::new();
+    let adapter = NativeMatterAdapter::new(config.clone(), vault).unwrap();
+    let _handle = harness.mount_app(adapter.app()).await.unwrap();
+
+    let ctrl_path = "/matter/controller";
+    let s_commission = SchemaName::parse("matter.commission@1").unwrap();
+    let s_nodes = SchemaName::parse("matter.nodes@1").unwrap();
+    let s_open_window = SchemaName::parse("matter.open_window@1").unwrap();
+    let s_remove = SchemaName::parse("matter.remove_node@1").unwrap();
+
+    let ctrl_tid = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new(ctrl_path).unwrap())
+        .expect("/matter/controller must be mounted on startup");
+
+    // Invariant 11: pairing-code schemas are ephemeral and must never reach Storage observers.
+    assert!(
+        harness.bus().schemas().is_ephemeral(&s_commission),
+        "matter.commission@1 must be ephemeral"
+    );
+    assert!(
+        harness.bus().schemas().is_ephemeral(&s_open_window),
+        "matter.open_window@1 must be ephemeral"
+    );
+
+    let storage_probe_principal = PrincipalId::new("/recorders/matter-probe").unwrap();
+    harness.bus().grants().register_principal(
+        storage_probe_principal.clone(),
+        PrincipalKind::Adapter,
+        SubscriberClass::Storage,
+    );
+    harness
+        .bus()
+        .grants()
+        .add_grant(Grant::new(
+            storage_probe_principal.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let storage_probe = harness.bus().subscribe(Route::observer(
+        storage_probe_principal,
+        SubscriberClass::Storage,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
+            .with_retained(false),
+        DeliveryClass::Latest { capacity: 4096 },
+    ));
+
+    // 1. Register family, guest, agent, and delegated owner principals, giving every one of them
+    //    explicit Request/Receive grants on /matter/** so we prove the adapter enforces
+    //    acts_as_owner + !llm_derived itself even if bus grants are broad.
+    let family = PrincipalId::new("/principals/family-member").unwrap();
+    let guest = PrincipalId::new("/principals/guest-visitor").unwrap();
+    let agent = PrincipalId::new("/principals/assistant-agent").unwrap();
+    let delegated_owner = PrincipalId::new("/principals/co-owner").unwrap();
+
+    for (p, kind) in [
+        (&family, PrincipalKind::Human),
+        (&guest, PrincipalKind::Human),
+        (&agent, PrincipalKind::LlmAgent),
+        (&delegated_owner, PrincipalKind::Human),
+    ] {
+        harness
+            .bus()
+            .grants()
+            .register_principal(p.clone(), kind, SubscriberClass::Standard);
+        for action in [BusAction::Request, BusAction::Receive] {
+            harness
+                .bus()
+                .grants()
+                .add_grant(Grant::new(
+                    p.clone(),
+                    action,
+                    GrantTarget::PathGlob(PathGlob::new("/matter/**").unwrap()),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ))
+                .unwrap();
+        }
+    }
+    harness
+        .bus()
+        .grants()
+        .set_critical_rule(delegated_owner.clone(), CriticalRule::Owner);
+
+    let manual_code_str = ManualPairingCode {
+        discriminator: Discriminator::new(DISCRIMINATOR).unwrap().short(),
+        passcode: Passcode::new(PASSCODE).unwrap(),
+        vendor_product: None,
+    }
+    .digits();
+
+    let payloads: Vec<(SchemaName, serde_json::Value)> = vec![
+        (
+            s_commission.clone(),
+            json!({
+                "code": manual_code_str,
+                "host": sim.addr().ip().to_string(),
+                "port": sim.addr().port(),
+            }),
+        ),
+        (s_nodes.clone(), json!({})),
+        (s_open_window.clone(), json!({ "node_id": 2 })),
+        (s_remove.clone(), json!({ "node_id": 2 })),
+    ];
+
+    // Family, guest, and agent are refused on every management schema.
+    for (who, origin) in [
+        (&family, Origin::Human),
+        (&guest, Origin::Human),
+        (&agent, Origin::LlmDerived),
+    ] {
+        for (schema, payload) in &payloads {
+            let req = Event::request(
+                ctrl_tid,
+                Path::new(ctrl_path).unwrap(),
+                schema.clone(),
+                payload.clone(),
+                5_000,
+                who.clone(),
+                origin,
+            );
+            let reply = harness.bus().request(req).await.unwrap();
+            assert_eq!(
+                reply.schema,
+                schemas::adapter_error(),
+                "{who} must be refused on {schema}, got {reply:?}"
+            );
+            assert_eq!(reply.payload["code"], json!("denied"));
+        }
+    }
+
+    // Even an owner carrying llm_derived or tainted_by_external provenance is refused.
+    for (llm_derived, tainted) in [(true, false), (false, true), (true, true)] {
+        for (schema, payload) in &payloads {
+            let req = Event::request(
+                ctrl_tid,
+                Path::new(ctrl_path).unwrap(),
+                schema.clone(),
+                payload.clone(),
+                5_000,
+                delegated_owner.clone(),
+                Origin::Human,
+            )
+            .with_provenance(Provenance {
+                origin: Origin::Human,
+                llm_derived,
+                tainted_by_external: tainted,
+            });
+            let reply = harness.bus().request(req).await.unwrap();
+            assert_eq!(
+                reply.schema,
+                schemas::adapter_error(),
+                "tainted owner (llm={llm_derived}, ext={tainted}) must be refused on {schema}"
+            );
+            assert_eq!(reply.payload["code"], json!("denied"));
+        }
+    }
+    assert!(!sim.is_commissioned(), "refused requests must never commission");
+
+    // 2. Delegated owner with clean provenance can list (empty initially).
+    let list0 = harness
+        .bus()
+        .request(Event::request(
+            ctrl_tid,
+            Path::new(ctrl_path).unwrap(),
+            s_nodes.clone(),
+            json!({}),
+            5_000,
+            delegated_owner.clone(),
+            Origin::Human,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list0.schema, s_nodes);
+    assert_eq!(list0.payload["nodes"], json!([]));
+
+    // 3. Reject non-local / metadata IP and bad pairing code cleanly.
+    for bad_host in ["8.8.8.8", "169.254.169.254", "fd00:ec2::254"] {
+        let reply = harness
+            .request(
+                ctrl_path,
+                s_commission.clone(),
+                json!({ "code": manual_code_str, "host": bad_host, "port": 5540 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.schema, schemas::adapter_error());
+        assert_eq!(reply.payload["code"], json!("non_local_address"));
+    }
+
+    let bad_code_reply = harness
+        .request(
+            ctrl_path,
+            s_commission.clone(),
+            json!({ "code": "00000000000", "host": "127.0.0.1", "port": sim.addr().port() }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_code_reply.schema, schemas::adapter_error());
+    assert_eq!(bad_code_reply.payload["code"], json!("invalid_code"));
+
+    // 4. Commission via matter.commission@1.
+    let comm_reply = harness
+        .request(
+            ctrl_path,
+            s_commission.clone(),
+            json!({
+                "code": manual_code_str,
+                "host": sim.addr().ip().to_string(),
+                "port": sim.addr().port(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comm_reply.schema, s_commission, "got {comm_reply:?}");
+    let node_id_num = comm_reply.payload["node_id"].as_u64().expect("node_id");
+    assert_eq!(comm_reply.payload["vendor_id"], json!(0xFFF1));
+    assert_eq!(comm_reply.payload["product_id"], json!(0x8000));
+    let node_id = totem_matter::ids::NodeId::new(node_id_num).unwrap();
+    wait_for_subscribed(&adapter, node_id).await;
+    wait_for_path(&harness, &config.endpoint_path(node_id, EP_LIGHT)).await;
+
+    // 5. List via matter.nodes@1.
+    let list1 = harness
+        .request(ctrl_path, s_nodes.clone(), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list1.schema, s_nodes);
+    let nodes = list1.payload["nodes"].as_array().expect("nodes array");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["node_id"], json!(node_id_num));
+    assert_eq!(nodes[0]["vendor_id"], json!(0xFFF1));
+    assert_eq!(nodes[0]["product_id"], json!(0x8000));
+    assert_eq!(nodes[0]["reachable"], json!(true));
+    assert_eq!(nodes[0]["subscribed"], json!(true));
+    assert!(!nodes[0]["endpoints"].as_array().unwrap().is_empty());
+
+    // 6. Open multi-admin window via matter.open_window@1 (reject out-of-range timeout first).
+    let bad_timeout = harness
+        .request(
+            ctrl_path,
+            s_open_window.clone(),
+            json!({ "node_id": node_id_num, "timeout_secs": 30 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_timeout.schema, schemas::adapter_error());
+    assert_eq!(bad_timeout.payload["code"], json!("invalid_timeout"));
+
+    let win = harness
+        .request(
+            ctrl_path,
+            s_open_window.clone(),
+            json!({ "node_id": node_id_num, "timeout_secs": 180 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(win.schema, s_open_window, "got {win:?}");
+    let manual = win.payload["manual_code"].as_str().expect("manual_code");
+    let manual_digits = win.payload["manual_code_digits"]
+        .as_str()
+        .expect("manual_code_digits");
+    let qr = win.payload["qr_payload"].as_str().expect("qr_payload");
+    assert!(qr.starts_with("MT:"), "expected MT: QR payload, got {qr}");
+    let parsed_manual = OnboardingPayload::parse(manual).expect("manual code parses");
+    let parsed_qr = OnboardingPayload::parse(qr).expect("QR payload parses");
+    assert_eq!(parsed_manual.passcode(), parsed_qr.passcode());
+    assert!(sim.window_open());
+
+    // 7. Remove node via matter.remove_node@1.
+    let rem = harness
+        .request(
+            ctrl_path,
+            s_remove.clone(),
+            json!({ "node_id": node_id_num }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rem.schema, s_remove, "got {rem:?}");
+    assert_eq!(rem.payload["removed"], json!(true));
+    assert!(!sim.is_commissioned());
+
+    let list2 = harness
+        .request(ctrl_path, s_nodes.clone(), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(list2.payload["nodes"], json!([]));
+
+    // Removing again returns unknown_node.
+    let rem_again = harness
+        .request(
+            ctrl_path,
+            s_remove.clone(),
+            json!({ "node_id": node_id_num }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rem_again.schema, schemas::adapter_error());
+    assert_eq!(rem_again.payload["code"], json!("unknown_node"));
+
+    // 8. Verify the Storage-class observer saw non-ephemeral controller events (proving the
+    //    probe was active) and never received matter.commission@1 or matter.open_window@1 or any
+    //    raw pairing code / minted passcode payload.
+    let mut storage_events = Vec::new();
+    while let Some(delivery) = storage_probe.try_recv() {
+        if let Some(ack) = delivery.ack {
+            ack.ack();
+        }
+        storage_events.push(delivery.event);
+    }
+    assert!(
+        storage_events.iter().any(|ev| ev.schema == s_nodes),
+        "storage observer should receive non-ephemeral matter.nodes@1 events"
+    );
+    for ev in &storage_events {
+        assert_ne!(
+            ev.schema, s_commission,
+            "Storage observer must never receive ephemeral matter.commission@1: {ev:?}"
+        );
+        assert_ne!(
+            ev.schema, s_open_window,
+            "Storage observer must never receive ephemeral matter.open_window@1: {ev:?}"
+        );
+        let serialized = ev.payload.to_string();
+        for secret in [&manual_code_str, manual, manual_digits, qr] {
+            assert!(
+                !serialized.contains(secret),
+                "Storage observer event {} leaked pairing secret",
+                ev.schema
+            );
+        }
+    }
+
+    harness.shutdown();
+}

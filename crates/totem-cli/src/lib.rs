@@ -13,6 +13,7 @@ pub mod everyday;
 pub mod format;
 pub mod home;
 pub mod home_time;
+pub mod matter;
 pub mod plugins;
 pub mod problem;
 pub mod rooms;
@@ -141,6 +142,13 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         return plugins::run(args, cli.config.as_deref(), json, out, err);
     }
 
+    // `totem matter parse` is strictly offline: never look for a hub or token.
+    if let Command::Matter(args) = &cli.command {
+        if let matter::MatterCommand::Parse { code } = &args.command {
+            return matter::parse_code(code, json, out);
+        }
+    }
+
     // `totem dev adapter` never touches the hub, so it never looks for one either.
     let offline = matches!(&cli.command, Command::Dev(d) if matches!(d.command, cli::DevCommand::Adapter(_)));
     let conn = (!offline).then(|| connection(&cli));
@@ -226,6 +234,11 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             }
         },
         Command::Watch(args) => everyday::watch(&hub, args, out, err).await,
+        Command::Matter(args) => {
+            use std::io::IsTerminal as _;
+            let interactive = !json && std::io::stdin().is_terminal();
+            matter::run(&hub, &args.command, input, interactive, out, err).await
+        }
         Command::Completions(_) | Command::Dev(_) | Command::Plugins(_) => Err(Problem::new(
             Exit::Failed,
             "internal",

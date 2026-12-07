@@ -133,7 +133,7 @@ impl TypedSchema for AvailabilityState {
 /// Returns every canonical [`totem_adapter_sdk::schemas`] descriptor used by the native Matter
 /// adapter, preserving every `SafetyClass::Critical` classification verbatim.
 pub fn native_matter_schemas() -> Vec<Schema> {
-    vec![
+    let mut list = vec![
         schemas::switch_schema(),
         schemas::brightness_schema(),
         schemas::color_schema(),
@@ -149,7 +149,9 @@ pub fn native_matter_schemas() -> Vec<Schema> {
         schemas::battery_schema(),
         schemas::availability_schema(),
         schemas::adapter_error_schema(),
-    ]
+    ];
+    list.extend(crate::native::manage::matter_management_schemas());
+    list
 }
 
 /// Returns `true` when `schema` is a `SafetyClass::Critical` trait that must never emit
@@ -346,6 +348,7 @@ impl EndpointRawState {
 pub struct NodeProjectionState {
     node_reachable: bool,
     root_label: Option<String>,
+    root_vendor_name: Option<String>,
     root_product_name: Option<String>,
     endpoints: BTreeMap<EndpointId, EndpointRawState>,
     mounted: BTreeMap<EndpointId, (Vec<SchemaName>, Vec<SchemaName>)>,
@@ -364,6 +367,7 @@ impl NodeProjectionState {
         Self {
             node_reachable: true,
             root_label: None,
+            root_vendor_name: None,
             root_product_name: None,
             endpoints: BTreeMap::new(),
             mounted: BTreeMap::new(),
@@ -374,6 +378,21 @@ impl NodeProjectionState {
     /// Returns whether the node itself currently has a live operational session.
     pub fn node_reachable(&self) -> bool {
         self.node_reachable
+    }
+
+    /// Returns the node's root BasicInformation vendor name, if reported.
+    pub fn vendor_name(&self) -> Option<&str> {
+        self.root_vendor_name.as_deref()
+    }
+
+    /// Returns the node's root BasicInformation product name, if reported.
+    pub fn product_name(&self) -> Option<&str> {
+        self.root_product_name.as_deref()
+    }
+
+    /// Returns the node's root BasicInformation node label, if reported.
+    pub fn node_label(&self) -> Option<&str> {
+        self.root_label.as_deref()
     }
 
     /// Updates node-level reachability and returns `availability@1` Facts for every mounted
@@ -535,6 +554,11 @@ impl NodeProjectionState {
                             if !label.as_str().is_empty() =>
                         {
                             self.root_label = Some(label.as_str().to_string());
+                        }
+                        BasicInformationAttribute::VendorName(name)
+                            if !name.as_str().is_empty() =>
+                        {
+                            self.root_vendor_name = Some(name.as_str().to_string());
                         }
                         BasicInformationAttribute::ProductName(name)
                             if !name.as_str().is_empty() =>

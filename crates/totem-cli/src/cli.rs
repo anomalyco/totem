@@ -117,6 +117,9 @@ time such as 5m to start it for). For example: totem set \"House mode\" option a
     /// Print a shell completion script, for example: totem completions zsh
     Completions(CompletionsArgs),
 
+    /// Commission, list, share and remove native Matter devices
+    Matter(crate::matter::MatterArgs),
+
     /// Test, install, list and remove plugins: plugin.toml and codec.js (needs no hub)
     Plugins(crate::plugins::PluginsArgs),
 
