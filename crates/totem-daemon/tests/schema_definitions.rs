@@ -270,11 +270,11 @@ fn sources_with(history: totem_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             totem_adapter_lifx::schemas::lifx_schemas(),
         ),
         source("totem-adapter-lutron", "Lutron", sdk::common_schemas()),
-        source(
-            "totem-adapter-matter",
-            "Matter",
-            totem_adapter_matter::schemas::matter_schemas(),
-        ),
+        source("totem-adapter-matter", "Matter", {
+            let mut all = totem_adapter_matter::schemas::matter_schemas();
+            all.extend(totem_adapter_matter::native::native_matter_schemas());
+            all
+        }),
         source("totem-adapter-media", "media", {
             vec![
                 one(totem_adapter_media::media_player_schema(), "media"),

@@ -942,8 +942,8 @@ async fn combined_on_off_and_door_lock_endpoint_preserves_critical_isolation_ove
 #[tokio::test]
 async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_lifecycle() {
     use totem_adapter_sdk::totem_core::{
-        CriticalRule, Event, Grant, GrantEffect, GrantTarget, Origin, PathGlob, PrincipalKind,
-        Provenance, SchemaName, SubscriberClass,
+        CriticalRule, DeliveryClass, Event, Grant, GrantEffect, GrantTarget, Origin, PathGlob,
+        PrincipalKind, Provenance, Route, RouteFilter, SchemaName, SubscriberClass,
     };
 
     let mut rng = DetRng::new(71);
@@ -972,6 +972,42 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
         .paths()
         .resolve(&Path::new(ctrl_path).unwrap())
         .expect("/matter/controller must be mounted on startup");
+
+    // Invariant 11: pairing-code schemas are ephemeral and must never reach Storage observers.
+    assert!(
+        harness.bus().schemas().is_ephemeral(&s_commission),
+        "matter.commission@1 must be ephemeral"
+    );
+    assert!(
+        harness.bus().schemas().is_ephemeral(&s_open_window),
+        "matter.open_window@1 must be ephemeral"
+    );
+
+    let storage_probe_principal = PrincipalId::new("/recorders/matter-probe").unwrap();
+    harness.bus().grants().register_principal(
+        storage_probe_principal.clone(),
+        PrincipalKind::Adapter,
+        SubscriberClass::Storage,
+    );
+    harness
+        .bus()
+        .grants()
+        .add_grant(Grant::new(
+            storage_probe_principal.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let storage_probe = harness.bus().subscribe(Route::observer(
+        storage_probe_principal,
+        SubscriberClass::Storage,
+        RouteFilter::new(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
+            .with_retained(false),
+        DeliveryClass::Latest { capacity: 4096 },
+    ));
 
     // 1. Register family, guest, agent, and delegated owner principals, giving every one of them
     //    explicit Request/Receive grants on /matter/** so we prove the adapter enforces
@@ -1186,6 +1222,9 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
         .unwrap();
     assert_eq!(win.schema, s_open_window, "got {win:?}");
     let manual = win.payload["manual_code"].as_str().expect("manual_code");
+    let manual_digits = win.payload["manual_code_digits"]
+        .as_str()
+        .expect("manual_code_digits");
     let qr = win.payload["qr_payload"].as_str().expect("qr_payload");
     assert!(qr.starts_with("MT:"), "expected MT: QR payload, got {qr}");
     let parsed_manual = OnboardingPayload::parse(manual).expect("manual code parses");
@@ -1223,6 +1262,39 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
         .unwrap();
     assert_eq!(rem_again.schema, schemas::adapter_error());
     assert_eq!(rem_again.payload["code"], json!("unknown_node"));
+
+    // 8. Verify the Storage-class observer saw non-ephemeral controller events (proving the
+    //    probe was active) and never received matter.commission@1 or matter.open_window@1 or any
+    //    raw pairing code / minted passcode payload.
+    let mut storage_events = Vec::new();
+    while let Some(delivery) = storage_probe.try_recv() {
+        if let Some(ack) = delivery.ack {
+            ack.ack();
+        }
+        storage_events.push(delivery.event);
+    }
+    assert!(
+        storage_events.iter().any(|ev| ev.schema == s_nodes),
+        "storage observer should receive non-ephemeral matter.nodes@1 events"
+    );
+    for ev in &storage_events {
+        assert_ne!(
+            ev.schema, s_commission,
+            "Storage observer must never receive ephemeral matter.commission@1: {ev:?}"
+        );
+        assert_ne!(
+            ev.schema, s_open_window,
+            "Storage observer must never receive ephemeral matter.open_window@1: {ev:?}"
+        );
+        let serialized = ev.payload.to_string();
+        for secret in [&manual_code_str, manual, manual_digits, qr] {
+            assert!(
+                !serialized.contains(secret),
+                "Storage observer event {} leaked pairing secret",
+                ev.schema
+            );
+        }
+    }
 
     harness.shutdown();
 }

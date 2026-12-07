@@ -52,6 +52,9 @@ pub fn matter_remove_node() -> SchemaName {
 }
 
 /// Schema descriptor for `matter.commission@1`.
+///
+/// Marked `ephemeral` (Invariant 11) so raw pairing codes are never delivered to
+/// `SubscriberClass::Storage` or `SubscriberClass::Agent` observers.
 pub fn matter_commission_schema() -> Schema {
     Schema::new(
         matter_commission(),
@@ -67,6 +70,7 @@ pub fn matter_commission_schema() -> Schema {
         }),
     )
     .with_retained(false)
+    .with_ephemeral(true)
     .with_safety(SafetyClass::Standard)
     .with_description("Owner-only request to commission a Matter device at a local IP address")
 }
@@ -86,6 +90,9 @@ pub fn matter_nodes_schema() -> Schema {
 }
 
 /// Schema descriptor for `matter.open_window@1`.
+///
+/// Marked `ephemeral` (Invariant 11) so minted multi-admin passcodes and QR payloads are
+/// never delivered to `SubscriberClass::Storage` or `SubscriberClass::Agent` observers.
 pub fn matter_open_window_schema() -> Schema {
     Schema::new(
         matter_open_window(),
@@ -100,6 +107,7 @@ pub fn matter_open_window_schema() -> Schema {
         }),
     )
     .with_retained(false)
+    .with_ephemeral(true)
     .with_safety(SafetyClass::Standard)
     .with_description("Owner-only request to open a timed multi-admin Matter commissioning window")
 }
