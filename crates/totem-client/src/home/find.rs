@@ -233,19 +233,28 @@ pub fn find_room<'a>(rooms: &'a [Room], query: &str) -> Found<'a, Room> {
     if q.is_empty() {
         return Found::None(Vec::new());
     }
-    let exact: Vec<&Room> = rooms
-        .iter()
-        .filter(|r| normalize(&r.name) == q || normalize(&r.id) == q)
-        .collect();
-    if !exact.is_empty() {
-        return one_or_many(exact);
+    let by_name: Vec<&Room> = rooms.iter().filter(|r| normalize(&r.name) == q).collect();
+    if !by_name.is_empty() {
+        return one_or_many(by_name);
+    }
+    // An id is made from a name and can lose letters ("caf" for "Café"): when another room's
+    // name also starts with the words typed, the room meant is asked, never chosen silently.
+    let q_words = words(query);
+    let by_id: Vec<&Room> = rooms.iter().filter(|r| normalize(&r.id) == q).collect();
+    if !by_id.is_empty() {
+        let mut found = by_id;
+        for room in rooms.iter().filter(|r| words_prefix(&q_words, &words(&r.name))) {
+            if !found.iter().any(|known| known.id == room.id) {
+                found.push(room);
+            }
+        }
+        return one_or_many(found);
     }
     let lq = loose(query);
     let loosely: Vec<&Room> = rooms.iter().filter(|r| loose(&r.name) == lq).collect();
     if !loosely.is_empty() {
         return one_or_many(loosely);
     }
-    let q_words = words(query);
     let partial: Vec<&Room> = rooms
         .iter()
         .filter(|r| words_prefix(&q_words, &words(&r.name)))
@@ -470,6 +479,11 @@ pub(crate) mod tests {
         assert!(matches!(find_room(&rooms, "CAF\u{c9}"), Found::Many(ref both) if both.len() == 2));
         assert!(matches!(find_room(&rooms, "cafe"), Found::One(r) if r.name == "Cafe"));
         assert!(matches!(find_room(&rooms[..1], "cafe"), Found::One(r) if r.id == "caf"));
+        // "caf" is one room's id (made from its name) and starts the other's name: it could be
+        // either, so it is asked, never chosen silently.
+        let two = [rooms[0].clone(), rooms[2].clone()];
+        assert!(matches!(find_room(&two, "caf"), Found::Many(ref both) if both.len() == 2));
+        assert!(matches!(find_room(&two, "cafe"), Found::One(r) if r.name == "Cafe"));
     }
 
     /// The rule for names after a rename: the name a device is shown with finds it; a name it
