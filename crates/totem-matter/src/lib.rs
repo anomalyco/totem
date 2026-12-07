@@ -35,6 +35,9 @@
 //! * [`attest`]: device attestation, DAC to PAI to PAA.
 //! * [`case`]: section 4.14.2 CASE initiator (Sigma1/2/3 and resumption), and a responder
 //!   for tests.
+//! * [`im`]: chapter 8 and 10 Interaction Model messages, chunked report assembly and the
+//!   data-version guard.
+//! * [`clusters`]: typed ids and payload codecs for the infrastructure and lighting clusters.
 //!
 //! Cryptography comes only from RustCrypto crates. Nothing here implements curve, field or
 //! cipher arithmetic; the protocol code only composes primitives.
@@ -55,9 +58,11 @@ pub mod attest;
 pub mod case;
 pub mod cert;
 pub mod clock;
+pub mod clusters;
 pub mod crypto;
 pub mod discovery;
 pub mod ids;
+pub mod im;
 pub mod message;
 pub mod mrp;
 pub mod onboarding;
