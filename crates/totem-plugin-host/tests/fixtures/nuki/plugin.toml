@@ -1,0 +1,26 @@
+id = "nuki"
+name = "Nuki"
+category = "security"
+summary = "Nuki smart locks, through the Nuki Bridge on your own network."
+
+[http]
+port = 8080
+query = { token = "secret://token" }
+cleartext = true
+
+[discovery]
+probe = "/list"
+targets = "bridges"
+
+[poll]
+every_secs = 30
+
+[profiles]
+lock = ["lock", "battery"]
+
+[[fields]]
+key = "token"
+label = "Bridge token"
+kind = "secret"
+required = true
+help = "In the Nuki app: Manage Bridge, turn on the HTTP API and copy the token it shows."

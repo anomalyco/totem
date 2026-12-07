@@ -1,0 +1,1710 @@
+//! The one host engine that runs a plugin.
+//!
+//! [`EngineCore`] is deterministic: it plans each tick (discovery or polling), takes the
+//! replies, runs a command through confirm-after-write, and says what to mount and publish as
+//! [`EngineEvent`]s. It never touches a socket: every byte goes through a [`Transport`], and
+//! every decision about a protocol through the plugin's [`CodecRunner`].
+//!
+//! [`PluginAdapter`] is the shell: a `totem_core::Adapter` that owns the loop, mounts Things,
+//! publishes facts and answers requests. A request never waits behind a slow poll: the poll in
+//! flight is dropped (its device is read first next tick) and the request is served at once.
+//!
+//! What the engine guarantees for every plugin, without a line of plugin code:
+//!
+//! - **Discovery** by broadcast and/or each typed address; new devices mounted, a changed
+//!   address followed, a changed profile remounted; paths kept across restarts in the private
+//!   store.
+//! - **Polling** round-robin, `polls_per_tick` devices a tick; identical requests in one tick
+//!   (channels of one device, locks behind one bridge) sent once; a tick ends after two
+//!   timeouts and the skipped devices go first next time.
+//! - **Retries**: a device that misses is skipped for `2^misses` ticks (60 s at most), and
+//!   `availability@1` says `down` after `stale_after` misses and `up` at the next answer.
+//! - **Dedup**: a fact is published only when it changed; `color` and `color_temp` are one mode,
+//!   so leaving white for the same colour publishes the colour again.
+//! - **Confirm-after-write**: the answer to a request is the device's own read-back. Instant
+//!   traits must match (within a tolerance); actuating traits must be at the target or moving
+//!   toward it, and are then followed until they settle. A stale reply that slipped past the
+//!   drain cannot confirm a write: it does not match, so the device is read again.
+//! - **Refusals** carry a stable code: `device_unreachable`, `device_timeout`,
+//!   `device_refused`, `unsupported_capability`, `protocol_error`, `not_confirmed`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot, watch};
+use totem_core::{
+    ipv4_in_cidrs, Adapter, AdapterContext, AdapterManifest, CoreError, DeliveryClass, Event,
+    EventKind, GrantTarget, Origin, Path, PathGlob, RouteFilter, SandboxCapability, SchemaName,
+    SchemaPattern, Subscription, ThingId,
+};
+
+use crate::codec::{
+    CodecContext, CodecError, CodecRequest, CodecRunner, Command, Device, FactMap, Found, HttpCall,
+};
+use crate::kv::{KvBackend, KvStore};
+use crate::manifest::{Derived, Transport as PluginTransport, ADAPTER_ERROR_SCHEMA};
+use crate::traits::{standard_trait, StandardProfile};
+use crate::transport::{Reply, Transport, TransportError, Wire};
+
+/// The stable codes a refused request carries.
+pub mod codes {
+    /// The device did not answer the write, even once resent.
+    pub const DEVICE_UNREACHABLE: &str = "device_unreachable";
+    /// The write went through but the device never reported its state.
+    pub const DEVICE_TIMEOUT: &str = "device_timeout";
+    /// The device or its cloud said no (an HTTP error, a refusal in the reply).
+    pub const DEVICE_REFUSED: &str = "device_refused";
+    /// The device's profile has no such trait, or the codec cannot do it.
+    pub const UNSUPPORTED_CAPABILITY: &str = "unsupported_capability";
+    /// A reply did not follow the protocol.
+    pub const PROTOCOL_ERROR: &str = "protocol_error";
+    /// Something that moves did not start moving.
+    pub const NOT_CONFIRMED: &str = "not_confirmed";
+}
+
+/// Read-backs after a write before the engine gives its answer.
+pub const CONFIRM_READS: usize = 2;
+/// Reads a moving device gets at the front of later ticks until it settles.
+pub const SETTLE_READS: u32 = 10;
+/// The longest a missing device is skipped.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long a broadcast collects replies.
+pub const DISCOVERY_WAIT: Duration = Duration::from_millis(2_000);
+/// The store key the engine remembers devices under.
+pub const DEVICES_KEY: &str = "devices.v1";
+/// The most devices one plugin mounts.
+pub const MAX_DEVICES: usize = 256;
+/// The longest slug.
+pub const MAX_SLUG_LEN: usize = 48;
+const MAX_MESSAGE_CHARS: usize = 120;
+
+/// The hub's time and chance, as a codec sees them.
+pub trait Clock: Send + Sync {
+    /// Milliseconds since the Unix epoch.
+    fn now_ms(&self) -> i64;
+    /// A fresh seed.
+    fn random_seed(&self) -> u64;
+}
+
+/// The computer's clock and the standard library's per-process random keys.
+#[derive(Debug, Default)]
+pub struct SystemClock {
+    counter: AtomicU64,
+}
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_default()
+    }
+
+    fn random_seed(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(self.counter.fetch_add(1, Ordering::Relaxed));
+        hasher.finish()
+    }
+}
+
+/// A clock a test sets by hand: the same run gives the same codec inputs.
+#[derive(Debug, Default)]
+pub struct ManualClock {
+    now_ms: AtomicI64,
+    seed: AtomicU64,
+}
+
+impl ManualClock {
+    /// A clock at `now_ms` whose seeds count up from `seed`.
+    pub fn new(now_ms: i64, seed: u64) -> Self {
+        Self {
+            now_ms: AtomicI64::new(now_ms),
+            seed: AtomicU64::new(seed),
+        }
+    }
+
+    /// Moves the clock forward.
+    pub fn advance(&self, ms: i64) {
+        self.now_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> i64 {
+        self.now_ms.load(Ordering::Relaxed)
+    }
+
+    fn random_seed(&self) -> u64 {
+        self.seed.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+/// One address a person typed into the setup form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub name: String,
+    pub host: String,
+}
+
+impl Target {
+    /// A target.
+    pub fn new(name: impl Into<String>, host: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            host: host.into(),
+        }
+    }
+
+    /// The items of the form's `targets` group in `settings` (`{"lights": [{"name", "host"}]}`).
+    pub fn from_settings(derived: &Derived, settings: &Value) -> Vec<Target> {
+        let Some(key) = &derived.discovery.targets else {
+            return Vec::new();
+        };
+        settings
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let host = item.get("host")?.as_str()?.trim().to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or(&host)
+                            .to_string();
+                        Some(Target { name, host })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// What the engine wants mounted, removed or published.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EngineEvent {
+    Mount {
+        slug: String,
+        profile: String,
+        name: String,
+    },
+    Unmount {
+        slug: String,
+    },
+    Fact {
+        slug: String,
+        trait_name: String,
+        payload: Value,
+    },
+}
+
+/// The engine's answer to a request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    /// Done: the device's own state for the requested trait.
+    State(Value),
+    /// Not done, and why.
+    Refused { code: &'static str, message: String },
+}
+
+impl Answer {
+    fn refused(code: &'static str, message: impl Into<String>) -> Self {
+        let message: String = message.into();
+        Self::Refused {
+            code,
+            message: message.chars().take(MAX_MESSAGE_CHARS).collect(),
+        }
+    }
+}
+
+/// One discovery step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiscoveryJob {
+    /// The probe to everyone on the plugin's port.
+    Broadcast { payload: Vec<u8> },
+    /// The probe to one typed address, or to the cloud.
+    Probe { target: Option<Target>, wire: Wire },
+}
+
+/// One poll: a request and every device whose state it reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PollJob {
+    pub wire: Wire,
+    pub slugs: Vec<String>,
+}
+
+/// What one tick does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TickPlan {
+    Discovery(Vec<DiscoveryJob>),
+    Poll(Vec<PollJob>),
+    Idle,
+}
+
+/// Why the engine cannot run this plugin.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct EngineError(pub String);
+
+#[derive(Debug, Clone)]
+struct Settle {
+    trait_name: String,
+    target: Value,
+    reads_left: u32,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    device: Device,
+    last: BTreeMap<String, Value>,
+    misses: u32,
+    available: Option<bool>,
+    skip_until: u64,
+    settle: Option<Settle>,
+}
+
+impl Entry {
+    fn new(device: Device) -> Self {
+        Self {
+            device,
+            last: BTreeMap::new(),
+            misses: 0,
+            available: None,
+            skip_until: 0,
+            settle: None,
+        }
+    }
+}
+
+/// The deterministic heart of the engine. See the module documentation.
+pub struct EngineCore {
+    derived: Arc<Derived>,
+    codec: Arc<dyn CodecRunner>,
+    clock: Arc<dyn Clock>,
+    kv: KvStore,
+    targets: Vec<Target>,
+    devices: BTreeMap<String, Entry>,
+    by_id: BTreeMap<String, String>,
+    order: Vec<String>,
+    cursor: usize,
+    front: VecDeque<String>,
+    tick: u64,
+    next_discovery: u64,
+    target_cursor: usize,
+    probe: Option<Vec<u8>>,
+    warned_profiles: BTreeSet<String>,
+}
+
+impl EngineCore {
+    /// An engine for `derived` with `codec`, remembering devices in `kv`, probing `targets`.
+    pub fn new(
+        derived: Arc<Derived>,
+        codec: Arc<dyn CodecRunner>,
+        clock: Arc<dyn Clock>,
+        kv: KvStore,
+        targets: Vec<Target>,
+    ) -> Result<Self, EngineError> {
+        let mut core = Self {
+            derived,
+            codec,
+            clock,
+            kv,
+            targets: Vec::new(),
+            devices: BTreeMap::new(),
+            by_id: BTreeMap::new(),
+            order: Vec::new(),
+            cursor: 0,
+            front: VecDeque::new(),
+            tick: 0,
+            next_discovery: 1,
+            target_cursor: 0,
+            probe: None,
+            warned_profiles: BTreeSet::new(),
+        };
+        let ctx = core.ctx();
+        core.probe = core
+            .codec
+            .probe(&ctx)
+            .or_else(|| core.derived.discovery.probe.clone().map(String::into_bytes));
+        if matches!(core.derived.transport, PluginTransport::Udp { .. }) && core.probe.is_none() {
+            return Err(EngineError(format!(
+                "{} has no way to find devices: give [discovery] probe, or a probe in the codec",
+                core.derived.name
+            )));
+        }
+        core.set_targets(targets);
+        Ok(core)
+    }
+
+    /// Replaces the typed addresses; an address that is not an IPv4 literal inside the
+    /// plugin's ranges is left out. The next tick looks for devices again.
+    pub fn set_targets(&mut self, targets: Vec<Target>) -> Vec<Target> {
+        let (kept, refused): (Vec<Target>, Vec<Target>) = targets.into_iter().partition(|t| {
+            t.host
+                .parse::<Ipv4Addr>()
+                .is_ok_and(|ip| ipv4_in_cidrs(ip, &self.derived.lan_cidrs))
+        });
+        for target in &refused {
+            tracing::warn!(plugin = %self.derived.id, host = %target.host, "an address outside the plugin's local ranges was left out");
+        }
+        self.targets = kept;
+        self.target_cursor = 0;
+        self.next_discovery = self.tick + 1;
+        refused
+    }
+
+    fn ctx(&self) -> CodecContext {
+        CodecContext {
+            now_ms: self.clock.now_ms(),
+            random_seed: self.clock.random_seed(),
+        }
+    }
+
+    /// The devices mounted now.
+    pub fn devices(&self) -> Vec<Device> {
+        self.order
+            .iter()
+            .filter_map(|slug| self.devices.get(slug).map(|e| e.device.clone()))
+            .collect()
+    }
+
+    /// The private store.
+    pub fn kv(&self) -> &KvStore {
+        &self.kv
+    }
+
+    /// Mounts every device remembered in the store, before any reply.
+    pub fn restore(&mut self) -> Vec<EngineEvent> {
+        let Some(bytes) = self.kv.get(DEVICES_KEY) else {
+            return Vec::new();
+        };
+        let remembered: Vec<Device> = serde_json::from_slice(bytes).unwrap_or_default();
+        let mut events = Vec::new();
+        for device in remembered {
+            if !self.derived.profiles.contains_key(&device.profile)
+                || self.devices.contains_key(&device.slug)
+                || self.by_id.contains_key(&device.id)
+                || self.devices.len() >= MAX_DEVICES
+            {
+                continue;
+            }
+            events.extend(self.mount_events(&device));
+            self.by_id.insert(device.id.clone(), device.slug.clone());
+            self.order.push(device.slug.clone());
+            self.devices.insert(device.slug.clone(), Entry::new(device));
+        }
+        events
+    }
+
+    fn mount_events(&self, device: &Device) -> Vec<EngineEvent> {
+        vec![
+            EngineEvent::Mount {
+                slug: device.slug.clone(),
+                profile: device.profile.clone(),
+                name: device.name.clone(),
+            },
+            EngineEvent::Fact {
+                slug: device.slug.clone(),
+                trait_name: "name".to_string(),
+                payload: json!({ "name": device.name }),
+            },
+        ]
+    }
+
+    fn persist(&mut self) {
+        let devices = self.devices();
+        let bytes = serde_json::to_vec(&devices).unwrap_or_default();
+        if let Err(err) = self.kv.put(DEVICES_KEY, &bytes) {
+            tracing::warn!(plugin = %self.derived.id, error = %err, "could not remember the plugin's devices");
+        }
+    }
+
+    fn slug_for(&self, id: &str) -> String {
+        let mut base = String::new();
+        for c in id.chars().flat_map(char::to_lowercase) {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                base.push(c);
+            } else if !base.ends_with('-') {
+                base.push('-');
+            }
+        }
+        let mut base: String = base.trim_matches('-').chars().take(MAX_SLUG_LEN).collect();
+        base = base.trim_end_matches('-').to_string();
+        if base.is_empty() || !base.starts_with(|c: char| c.is_ascii_lowercase()) {
+            base = format!("d-{base}")
+                .trim_end_matches('-')
+                .chars()
+                .take(MAX_SLUG_LEN)
+                .collect();
+        }
+        if !self.devices.contains_key(&base) {
+            return base;
+        }
+        for n in 2.. {
+            let suffix = format!("-{n}");
+            let stem: String = base.chars().take(MAX_SLUG_LEN - suffix.len()).collect();
+            let candidate = format!("{}{suffix}", stem.trim_end_matches('-'));
+            if !self.devices.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        unreachable!("an unused suffix always exists")
+    }
+
+    /// Plans the next tick: discovery when due, otherwise polling.
+    pub fn plan_tick(&mut self) -> TickPlan {
+        self.tick += 1;
+        if self.tick >= self.next_discovery {
+            let jobs = self.plan_discovery();
+            if !jobs.is_empty() {
+                return TickPlan::Discovery(jobs);
+            }
+        }
+        let jobs = self.plan_poll();
+        if jobs.is_empty() {
+            TickPlan::Idle
+        } else {
+            TickPlan::Poll(jobs)
+        }
+    }
+
+    fn discovery_ticks(&self) -> u64 {
+        u64::from(
+            self.derived
+                .discovery
+                .every_secs
+                .div_ceil(self.derived.poll.every_secs),
+        )
+        .max(1)
+    }
+
+    fn plan_discovery(&mut self) -> Vec<DiscoveryJob> {
+        let mut jobs = Vec::new();
+        let budget = self.derived.polls_per_tick;
+        let mut more_targets = false;
+        let derived = Arc::clone(&self.derived);
+        match &derived.transport {
+            PluginTransport::Udp { port } => {
+                let probe = self.probe.clone().unwrap_or_default();
+                if self.derived.discovery.broadcast {
+                    jobs.push(DiscoveryJob::Broadcast {
+                        payload: probe.clone(),
+                    });
+                }
+                let (batch, more) = self.next_targets(budget);
+                more_targets = more;
+                for target in batch {
+                    jobs.push(DiscoveryJob::Probe {
+                        wire: Wire::Datagram {
+                            host: target.host.clone(),
+                            port: *port,
+                            payload: probe.clone(),
+                        },
+                        target: Some(target),
+                    });
+                }
+            }
+            PluginTransport::LanHttp { .. } => {
+                let path = self.derived.discovery.probe.clone().unwrap_or_default();
+                let (batch, more) = self.next_targets(budget);
+                more_targets = more;
+                for target in batch {
+                    if let Ok(wire) =
+                        self.http_wire(Some(&target.host), &HttpCall::get(path.clone()))
+                    {
+                        jobs.push(DiscoveryJob::Probe {
+                            target: Some(target),
+                            wire,
+                        });
+                    }
+                }
+            }
+            PluginTransport::CloudHttp { .. } => {
+                let path = self.derived.discovery.probe.clone().unwrap_or_default();
+                if let Ok(wire) = self.http_wire(None, &HttpCall::get(path)) {
+                    jobs.push(DiscoveryJob::Probe { target: None, wire });
+                }
+            }
+        }
+        self.next_discovery = if more_targets {
+            self.tick + 1
+        } else {
+            self.tick + self.discovery_ticks()
+        };
+        jobs
+    }
+
+    fn next_targets(&mut self, budget: usize) -> (Vec<Target>, bool) {
+        let start = self.target_cursor.min(self.targets.len());
+        let end = (start + budget).min(self.targets.len());
+        let batch = self.targets[start..end].to_vec();
+        let more = end < self.targets.len();
+        self.target_cursor = if more { end } else { 0 };
+        (batch, more)
+    }
+
+    fn plan_poll(&mut self) -> Vec<PollJob> {
+        let budget = self.derived.polls_per_tick;
+        let mut chosen: Vec<String> = Vec::new();
+        let mut leftover = VecDeque::new();
+        // Settling devices, then those a tick skipped or that sent a non-state reply.
+        let settling: Vec<String> = self
+            .order
+            .iter()
+            .filter(|s| self.devices.get(*s).is_some_and(|e| e.settle.is_some()))
+            .cloned()
+            .collect();
+        let deferred: Vec<String> = self.front.drain(..).collect();
+        for slug in settling.into_iter().chain(deferred) {
+            if !self.devices.contains_key(&slug) || chosen.contains(&slug) {
+                continue;
+            }
+            if chosen.len() < budget {
+                chosen.push(slug);
+            } else if !leftover.contains(&slug) {
+                leftover.push_back(slug);
+            }
+        }
+        self.front = leftover;
+        let n = self.order.len();
+        let mut visited = 0;
+        while chosen.len() < budget && visited < n {
+            let slug = self.order[self.cursor % n].clone();
+            self.cursor = (self.cursor + 1) % n;
+            visited += 1;
+            let Some(entry) = self.devices.get(&slug) else {
+                continue;
+            };
+            if chosen.contains(&slug) || entry.skip_until > self.tick {
+                continue;
+            }
+            chosen.push(slug);
+        }
+        let mut jobs: Vec<PollJob> = Vec::new();
+        for slug in chosen {
+            let Some(entry) = self.devices.get(&slug) else {
+                continue;
+            };
+            match self.poll_wire(&entry.device) {
+                Ok(wire) => match jobs.iter_mut().find(|j| j.wire == wire) {
+                    Some(job) => job.slugs.push(slug),
+                    None => jobs.push(PollJob {
+                        wire,
+                        slugs: vec![slug],
+                    }),
+                },
+                Err(message) => {
+                    tracing::warn!(plugin = %self.derived.id, device = %slug, %message, "cannot read this device");
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Puts the devices of `jobs` first in the next tick: their poll was not finished.
+    pub fn defer(&mut self, jobs: &[PollJob]) {
+        for job in jobs {
+            for slug in &job.slugs {
+                if !self.front.contains(slug) {
+                    self.front.push_back(slug.clone());
+                }
+            }
+        }
+    }
+
+    fn poll_wire(&self, device: &Device) -> Result<Wire, String> {
+        match self.codec.poll_request(device, &self.ctx()) {
+            Some(request) => self.to_wire(device, request),
+            None => match (&self.derived.transport, &self.derived.poll.request) {
+                (PluginTransport::Udp { .. }, Some(text)) => {
+                    self.to_wire(device, CodecRequest::Datagram(text.clone().into_bytes()))
+                }
+                _ => Err("the codec gives no poll request".to_string()),
+            },
+        }
+    }
+
+    fn to_wire(&self, device: &Device, request: CodecRequest) -> Result<Wire, String> {
+        match (&self.derived.transport, request) {
+            (PluginTransport::Udp { port }, CodecRequest::Datagram(payload)) => {
+                let host = device
+                    .host
+                    .clone()
+                    .ok_or_else(|| format!("{} has no address yet", device.name))?;
+                Ok(Wire::Datagram {
+                    host,
+                    port: *port,
+                    payload,
+                })
+            }
+            (PluginTransport::Udp { .. }, CodecRequest::Http(_)) => {
+                Err("a [udp] plugin's codec asked for an HTTP call".to_string())
+            }
+            (_, CodecRequest::Datagram(_)) => {
+                Err("an [http] plugin's codec asked for a datagram".to_string())
+            }
+            (_, CodecRequest::Http(call)) => self.http_wire(device.host.as_deref(), &call),
+        }
+    }
+
+    fn http_wire(&self, host: Option<&str>, call: &HttpCall) -> Result<Wire, String> {
+        if !call.path.starts_with('/') || call.path.contains(['?', '#']) {
+            return Err(format!("'{}' is not a path", call.path));
+        }
+        let base = match &self.derived.transport {
+            PluginTransport::CloudHttp { base_url, .. } => base_url.clone(),
+            PluginTransport::LanHttp { port } => {
+                let host = host.ok_or("the device has no address yet")?;
+                format!("http://{host}:{port}")
+            }
+            PluginTransport::Udp { .. } => return Err("a [udp] plugin has no HTTP".to_string()),
+        };
+        let mut url =
+            url::Url::parse(&format!("{base}{}", call.path)).map_err(|e| e.to_string())?;
+        let pairs: Vec<(&str, &str)> = call
+            .query
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .chain(
+                self.derived
+                    .http
+                    .query
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            )
+            .collect();
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+        let mut headers: Vec<(String, String)> = self
+            .derived
+            .http
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if call.body.is_some() {
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+        Ok(Wire::Http {
+            method: call.method.as_str().to_string(),
+            url: url.to_string(),
+            headers,
+            body: call.body.clone(),
+        })
+    }
+
+    /// Takes the replies to a broadcast, by sender address.
+    pub fn apply_broadcast(
+        &mut self,
+        result: Result<Vec<(String, Vec<u8>)>, TransportError>,
+    ) -> Vec<EngineEvent> {
+        let replies = match result {
+            Ok(replies) => replies,
+            Err(err) => {
+                tracing::debug!(plugin = %self.derived.id, error = %err, "a discovery broadcast failed");
+                return Vec::new();
+            }
+        };
+        let mut events = Vec::new();
+        for (host, bytes) in replies {
+            let ctx = self.ctx();
+            match self.codec.identify(&bytes, &ctx) {
+                Ok(found) => {
+                    for item in found {
+                        events.extend(self.record_found(item, Some(host.clone()), None));
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(plugin = %self.derived.id, %host, error = %err, "a discovery reply was not understood");
+                }
+            }
+        }
+        events
+    }
+
+    /// Takes the reply to one probe.
+    pub fn apply_probe(
+        &mut self,
+        target: Option<&Target>,
+        result: Result<Reply, TransportError>,
+    ) -> Vec<EngineEvent> {
+        let reply = match result {
+            Ok(reply) if reply.failed_status().is_none() => reply,
+            Ok(reply) => {
+                tracing::warn!(plugin = %self.derived.id, status = ?reply.failed_status(), "a discovery request was refused");
+                return Vec::new();
+            }
+            Err(err) => {
+                tracing::debug!(plugin = %self.derived.id, error = %err, "a discovery request got no answer");
+                return Vec::new();
+            }
+        };
+        let ctx = self.ctx();
+        let found = match self.codec.identify(reply.body(), &ctx) {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::warn!(plugin = %self.derived.id, error = %err, "a discovery reply was not understood");
+                return Vec::new();
+            }
+        };
+        // One Thing takes the name typed for its address. Several (the locks behind one
+        // bridge, the channels of one relay) keep the names they give themselves, or are
+        // numbered after it: "Hall", "Hall 2".
+        let several = found.len() > 1;
+        let mut events = Vec::new();
+        for (index, item) in found.into_iter().enumerate() {
+            let name = target.map(|t| match &item.name {
+                Some(own) if several && !own.trim().is_empty() => own.trim().to_string(),
+                _ if index == 0 => t.name.clone(),
+                _ => format!("{} {}", t.name, index + 1),
+            });
+            events.extend(self.record_found(item, target.map(|t| t.host.clone()), name));
+        }
+        events
+    }
+
+    fn record_found(
+        &mut self,
+        found: Found,
+        host: Option<String>,
+        name_hint: Option<String>,
+    ) -> Vec<EngineEvent> {
+        if !self.derived.profiles.contains_key(&found.profile) {
+            if self.warned_profiles.insert(found.profile.clone()) {
+                tracing::warn!(plugin = %self.derived.id, profile = %found.profile, "the codec named a profile plugin.toml does not declare; the device was not added");
+            }
+            return Vec::new();
+        }
+        let id = found.id.trim().to_string();
+        if id.is_empty() || id.len() > 256 {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if let Some(slug) = self.by_id.get(&id).cloned() {
+            let mut remount = None;
+            let mut changed = false;
+            if let Some(entry) = self.devices.get_mut(&slug) {
+                if host.is_some() && entry.device.host != host {
+                    entry.device.host = host;
+                    changed = true;
+                }
+                if !found.data.is_null() && entry.device.data != found.data {
+                    entry.device.data = found.data;
+                    changed = true;
+                }
+                if let Some(name) = name_hint.filter(|n| *n != entry.device.name) {
+                    entry.device.name = name.clone();
+                    events.push(EngineEvent::Fact {
+                        slug: slug.clone(),
+                        trait_name: "name".to_string(),
+                        payload: json!({ "name": name }),
+                    });
+                    changed = true;
+                }
+                if entry.device.profile != found.profile {
+                    entry.device.profile = found.profile;
+                    entry.last.clear();
+                    entry.available = None;
+                    entry.settle = None;
+                    remount = Some(entry.device.clone());
+                    changed = true;
+                }
+            }
+            if let Some(device) = remount {
+                events.push(EngineEvent::Unmount { slug: slug.clone() });
+                events.extend(self.mount_events(&device));
+            }
+            if changed {
+                self.persist();
+            }
+            return events;
+        }
+        if self.devices.len() >= MAX_DEVICES {
+            tracing::warn!(plugin = %self.derived.id, "the plugin already has {MAX_DEVICES} devices; a new one was not added");
+            return events;
+        }
+        let slug = self.slug_for(&id);
+        let name = name_hint
+            .or_else(|| found.name.clone().filter(|n| !n.trim().is_empty()))
+            .unwrap_or_else(|| id.clone());
+        let device = Device {
+            id: id.clone(),
+            slug: slug.clone(),
+            profile: found.profile,
+            host,
+            name,
+            data: found.data,
+        };
+        events.extend(self.mount_events(&device));
+        self.by_id.insert(id, slug.clone());
+        self.order.push(slug.clone());
+        self.devices.insert(slug, Entry::new(device));
+        self.persist();
+        events
+    }
+
+    /// Takes the reply to one poll and hands it to every device that asked.
+    pub fn apply_poll(
+        &mut self,
+        job: &PollJob,
+        result: Result<Reply, TransportError>,
+    ) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        match result {
+            Ok(reply) if reply.failed_status().is_none() => {
+                for slug in &job.slugs {
+                    let Some(device) = self.devices.get(slug).map(|e| e.device.clone()) else {
+                        continue;
+                    };
+                    let ctx = self.ctx();
+                    match self.codec.decode_state(&device, reply.body(), &ctx) {
+                        Ok(facts) if facts.is_empty() => {
+                            // Not a state reply (a late acknowledgement): read again first.
+                            if !self.front.contains(slug) {
+                                self.front.push_back(slug.clone());
+                            }
+                        }
+                        Ok(facts) => events.extend(self.reported(slug, facts)),
+                        Err(err) => {
+                            tracing::debug!(plugin = %self.derived.id, device = %slug, error = %err, "a state reply was not understood");
+                            events.extend(self.missed(slug));
+                        }
+                    }
+                }
+            }
+            Ok(reply) => {
+                tracing::debug!(plugin = %self.derived.id, status = ?reply.failed_status(), "a poll was refused");
+                for slug in &job.slugs {
+                    events.extend(self.missed(slug));
+                }
+            }
+            Err(err) => {
+                tracing::debug!(plugin = %self.derived.id, error = %err, "a poll got no answer");
+                for slug in &job.slugs {
+                    events.extend(self.missed(slug));
+                }
+            }
+        }
+        events
+    }
+
+    fn max_backoff_ticks(&self) -> u64 {
+        (MAX_BACKOFF.as_secs() / u64::from(self.derived.poll.every_secs)).max(1)
+    }
+
+    fn missed(&mut self, slug: &str) -> Vec<EngineEvent> {
+        let tick = self.tick;
+        let cap = self.max_backoff_ticks();
+        let stale_after = self.derived.poll.stale_after;
+        let Some(entry) = self.devices.get_mut(slug) else {
+            return Vec::new();
+        };
+        entry.misses = entry.misses.saturating_add(1);
+        let backoff = 1u64
+            .checked_shl(entry.misses.min(32))
+            .unwrap_or(u64::MAX)
+            .min(cap);
+        entry.skip_until = tick.saturating_add(backoff);
+        if let Some(settle) = &mut entry.settle {
+            settle.reads_left = settle.reads_left.saturating_sub(1);
+            if settle.reads_left == 0 {
+                entry.settle = None;
+            }
+        }
+        if entry.misses >= stale_after && entry.available != Some(false) {
+            entry.available = Some(false);
+            return vec![EngineEvent::Fact {
+                slug: slug.to_string(),
+                trait_name: "availability".to_string(),
+                payload: json!({ "status": "down" }),
+            }];
+        }
+        Vec::new()
+    }
+
+    /// A device answered with `facts`: it is up, and what changed is published.
+    fn reported(&mut self, slug: &str, mut facts: FactMap) -> Vec<EngineEvent> {
+        let Some(profile) = self
+            .devices
+            .get(slug)
+            .and_then(|e| self.derived.profiles.get(&e.device.profile))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let Some(entry) = self.devices.get_mut(slug) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        entry.misses = 0;
+        entry.skip_until = 0;
+        // A cloud may know a device is offline although the cloud itself answered.
+        let up = match facts.remove("availability") {
+            Some(payload) => payload.get("status").and_then(Value::as_str) != Some("down"),
+            None => true,
+        };
+        if entry.available != Some(up) {
+            entry.available = Some(up);
+            events.push(EngineEvent::Fact {
+                slug: slug.to_string(),
+                trait_name: "availability".to_string(),
+                payload: json!({ "status": if up { "up" } else { "down" } }),
+            });
+        }
+        facts.remove("name");
+        let present: BTreeSet<String> = facts.keys().cloned().collect();
+        for (trait_name, payload) in facts {
+            if !profile.has(&trait_name) {
+                continue;
+            }
+            if entry.last.get(&trait_name) == Some(&payload) {
+                continue;
+            }
+            // A light shows a colour or a white: the two are one mode, so publishing one makes
+            // the other publishable again, even unchanged.
+            let partner = match trait_name.as_str() {
+                "color" => Some("color_temp"),
+                "color_temp" => Some("color"),
+                _ => None,
+            };
+            if let Some(partner) = partner.filter(|p| !present.contains(*p)) {
+                entry.last.remove(partner);
+            }
+            entry.last.insert(trait_name.clone(), payload.clone());
+            events.push(EngineEvent::Fact {
+                slug: slug.to_string(),
+                trait_name,
+                payload,
+            });
+        }
+        if let Some(settle) = entry.settle.clone() {
+            let reported = entry.last.get(&settle.trait_name).cloned();
+            let done = reported.is_some_and(|r| {
+                progress(&settle.trait_name, &settle.target, &r, None) == Progress::AtTarget
+            });
+            if done || settle.reads_left <= 1 {
+                entry.settle = None;
+            } else if let Some(s) = &mut entry.settle {
+                s.reads_left -= 1;
+            }
+        }
+        events
+    }
+
+    fn normalise(&self, trait_name: &str, payload: &Value) -> Command {
+        let mut payload = payload.clone();
+        if let Some(object) = payload.as_object_mut() {
+            match trait_name {
+                "color_temp" => {
+                    let kelvin = object.get("kelvin").and_then(Value::as_f64).or_else(|| {
+                        object
+                            .get("mireds")
+                            .and_then(Value::as_f64)
+                            .filter(|m| *m > 0.0)
+                            .map(|m| 1_000_000.0 / m)
+                    });
+                    if let Some(kelvin) = kelvin {
+                        let (low, high) = self.derived.kelvin;
+                        let clamped = kelvin.round().clamp(f64::from(low), f64::from(high)) as u32;
+                        object.insert("kelvin".to_string(), json!(clamped));
+                        object.remove("mireds");
+                    }
+                }
+                "brightness" | "cover" | "blind" => {
+                    for key in ["level", "position", "tilt"] {
+                        if let Some(v) = object.get(key).and_then(Value::as_f64) {
+                            object.insert(key.to_string(), json!(v.clamp(0.0, 1.0)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Command {
+            trait_name: trait_name.to_string(),
+            payload,
+        }
+    }
+
+    /// Runs one request through the codec, the device and confirm-after-write.
+    pub async fn command(
+        &mut self,
+        transport: &dyn Transport,
+        slug: &str,
+        schema: &SchemaName,
+        payload: &Value,
+    ) -> (Vec<EngineEvent>, Answer) {
+        let plugin = self.derived.name.clone();
+        let Some(device) = self.devices.get(slug).map(|e| e.device.clone()) else {
+            return (
+                Vec::new(),
+                Answer::refused(
+                    codes::DEVICE_UNREACHABLE,
+                    format!("{plugin} has no device here"),
+                ),
+            );
+        };
+        let name = device.name.clone();
+        let trait_name = schema.family().to_string();
+        let accepts = self
+            .derived
+            .profiles
+            .get(&device.profile)
+            .is_some_and(|p| p.accepts().contains(schema));
+        if !accepts {
+            return (
+                Vec::new(),
+                Answer::refused(
+                    codes::UNSUPPORTED_CAPABILITY,
+                    format!("{name} cannot take {}", schema.as_str()),
+                ),
+            );
+        }
+        let command = self.normalise(&trait_name, payload);
+        let ctx = self.ctx();
+        let request = match self.codec.encode_command(&device, &command, &ctx) {
+            Ok(request) => request,
+            Err(CodecError::Unsupported) => {
+                return (
+                    Vec::new(),
+                    Answer::refused(
+                        codes::UNSUPPORTED_CAPABILITY,
+                        format!("{name} cannot do that"),
+                    ),
+                );
+            }
+            Err(CodecError::Malformed(m)) => {
+                return (Vec::new(), Answer::refused(codes::PROTOCOL_ERROR, m));
+            }
+            Err(CodecError::Refused(m)) => {
+                return (Vec::new(), Answer::refused(codes::DEVICE_REFUSED, m));
+            }
+        };
+        let wire = match self.to_wire(&device, request) {
+            Ok(wire) => wire,
+            Err(message) => {
+                return (
+                    Vec::new(),
+                    Answer::refused(codes::DEVICE_UNREACHABLE, message),
+                );
+            }
+        };
+        let timeout = self.derived.request_timeout;
+        // Commands are absolute, so one resend is safe.
+        let mut sent = transport.exchange(&wire, timeout).await;
+        if sent.is_err() {
+            sent = transport.exchange(&wire, timeout).await;
+        }
+        match sent {
+            Err(TransportError::Denied(message)) => {
+                return (
+                    Vec::new(),
+                    Answer::refused(codes::DEVICE_UNREACHABLE, message),
+                );
+            }
+            Err(_) => {
+                return (
+                    Vec::new(),
+                    Answer::refused(codes::DEVICE_UNREACHABLE, format!("{name} did not answer")),
+                );
+            }
+            Ok(reply) => {
+                if let Some(status) = reply.failed_status() {
+                    let message = if status == 401 {
+                        format!("{name} asks for a password; add it in the integration's settings")
+                    } else {
+                        format!("{name} answered HTTP {status}")
+                    };
+                    return (Vec::new(), Answer::refused(codes::DEVICE_REFUSED, message));
+                }
+            }
+        }
+
+        if !self.derived.poll.confirm {
+            // Eventual state: the next poll corrects it. Never an actuating trait.
+            return (Vec::new(), Answer::State(command.payload));
+        }
+        self.confirm(transport, slug, &device, &command).await
+    }
+
+    async fn confirm(
+        &mut self,
+        transport: &dyn Transport,
+        slug: &str,
+        device: &Device,
+        command: &Command,
+    ) -> (Vec<EngineEvent>, Answer) {
+        let name = device.name.clone();
+        let trait_name = command.trait_name.clone();
+        let actuates = standard_trait(&trait_name).is_some_and(|s| s.actuates);
+        let mut events = Vec::new();
+        let mut last_reported: Option<Value> = None;
+        let timeout = self.derived.request_timeout;
+        for _ in 0..CONFIRM_READS {
+            let wire = match self.poll_wire(device) {
+                Ok(wire) => wire,
+                Err(_) => break,
+            };
+            let reply = match transport.exchange(&wire, timeout).await {
+                Ok(reply) if reply.failed_status().is_none() => reply,
+                _ => continue,
+            };
+            let ctx = self.ctx();
+            let facts = match self.codec.decode_state(device, reply.body(), &ctx) {
+                Ok(facts) => facts,
+                Err(err) => {
+                    return (
+                        events,
+                        Answer::refused(codes::PROTOCOL_ERROR, err.to_string()),
+                    );
+                }
+            };
+            if facts.is_empty() {
+                continue;
+            }
+            let previous = self
+                .devices
+                .get(slug)
+                .and_then(|e| e.last.get(&trait_name).cloned());
+            let reported = facts.get(&trait_name).cloned();
+            events.extend(self.reported(slug, facts));
+            let Some(reported) = reported else {
+                continue;
+            };
+            last_reported = Some(reported.clone());
+            if actuates {
+                match progress(&trait_name, &command.payload, &reported, previous.as_ref()) {
+                    Progress::AtTarget => return (events, Answer::State(reported)),
+                    Progress::Moving => {
+                        if let Some(entry) = self.devices.get_mut(slug) {
+                            entry.settle = Some(Settle {
+                                trait_name: trait_name.clone(),
+                                target: command.payload.clone(),
+                                reads_left: SETTLE_READS,
+                            });
+                        }
+                        return (events, Answer::State(reported));
+                    }
+                    Progress::NotMoving => {}
+                }
+            } else if matches_request(&command.payload, &reported) {
+                return (events, Answer::State(reported));
+            }
+        }
+        let answer = match last_reported {
+            None => Answer::refused(
+                codes::DEVICE_TIMEOUT,
+                format!("{name} did not report its state"),
+            ),
+            Some(_) if actuates => {
+                Answer::refused(codes::NOT_CONFIRMED, format!("{name} did not start moving"))
+            }
+            // The device's own answer is the truth, even when it differs (a 10% floor).
+            Some(reported) => Answer::State(reported),
+        };
+        (events, answer)
+    }
+}
+
+fn tolerance(key: &str) -> f64 {
+    match key {
+        "kelvin" => 50.0,
+        "mireds" => 5.0,
+        "hue" => 2.0,
+        "target_celsius" | "celsius" | "target" => 2.0,
+        _ => 0.02,
+    }
+}
+
+/// Whether `reported` shows what `requested` asked: every key both have agrees (words and
+/// booleans exactly, numbers within a tolerance), and at least one key is shared.
+pub fn matches_request(requested: &Value, reported: &Value) -> bool {
+    let (Some(req), Some(rep)) = (requested.as_object(), reported.as_object()) else {
+        return requested == reported;
+    };
+    let mut compared = 0;
+    for (key, want) in req {
+        let Some(got) = rep.get(key) else {
+            continue;
+        };
+        compared += 1;
+        let same = match (want.as_f64(), got.as_f64()) {
+            (Some(w), Some(g)) => (w - g).abs() <= tolerance(key),
+            _ => want == got,
+        };
+        if !same {
+            return false;
+        }
+    }
+    compared > 0
+}
+
+/// Where something that moves is, relative to what was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    AtTarget,
+    Moving,
+    NotMoving,
+}
+
+/// Whether an actuating trait is at the target, moving toward it, or neither.
+pub fn progress(
+    trait_name: &str,
+    requested: &Value,
+    reported: &Value,
+    previous: Option<&Value>,
+) -> Progress {
+    let word = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    let number = |v: &Value, key: &str| v.get(key).and_then(Value::as_f64);
+    match trait_name {
+        "cover" | "blind" => {
+            let target = number(requested, "position").or_else(|| {
+                match word(requested, "action").as_deref() {
+                    Some("open") => Some(1.0),
+                    Some("close") => Some(0.0),
+                    _ => None,
+                }
+            });
+            let Some(target) = target else {
+                // A stop: whatever it reports is the answer.
+                return Progress::AtTarget;
+            };
+            let state = word(reported, "state");
+            let position = number(reported, "position");
+            if position.is_some_and(|p| (p - target).abs() <= 0.02)
+                || (state.as_deref() == Some("open") && target >= 0.98)
+                || (state.as_deref() == Some("closed") && target <= 0.02)
+            {
+                return Progress::AtTarget;
+            }
+            let from = position.or_else(|| previous.and_then(|p| number(p, "position")));
+            match state.as_deref() {
+                Some("opening") if from.is_none_or(|f| target > f) => return Progress::Moving,
+                Some("closing") if from.is_none_or(|f| target < f) => return Progress::Moving,
+                _ => {}
+            }
+            let before = previous.and_then(|p| number(p, "position"));
+            match (before, position) {
+                (Some(b), Some(p)) if (target - p).abs() + 0.005 < (target - b).abs() => {
+                    Progress::Moving
+                }
+                _ => Progress::NotMoving,
+            }
+        }
+        "lock" => {
+            let Some(want) = requested.get("locked").and_then(Value::as_bool) else {
+                return Progress::NotMoving;
+            };
+            if reported.get("locked").and_then(Value::as_bool) == Some(want) {
+                return Progress::AtTarget;
+            }
+            match word(reported, "state").as_deref() {
+                Some("locking") if want => Progress::Moving,
+                Some("unlocking") if !want => Progress::Moving,
+                _ => Progress::NotMoving,
+            }
+        }
+        "valve" => {
+            for key in ["active", "on"] {
+                if let Some(want) = requested.get(key) {
+                    return if reported.get(key) == Some(want) {
+                        Progress::AtTarget
+                    } else {
+                        Progress::NotMoving
+                    };
+                }
+            }
+            Progress::NotMoving
+        }
+        "security_system" => {
+            let Some(want) = word(requested, "target_state").or_else(|| word(requested, "state"))
+            else {
+                return Progress::NotMoving;
+            };
+            if word(reported, "state").as_deref() == Some(want.as_str()) {
+                return Progress::AtTarget;
+            }
+            let arming = ["arming", "pending"];
+            let shows_arming = word(reported, "mode").is_some_and(|m| arming.contains(&m.as_str()))
+                || word(reported, "state").is_some_and(|m| arming.contains(&m.as_str()));
+            if want != "disarmed" && shows_arming {
+                Progress::Moving
+            } else {
+                Progress::NotMoving
+            }
+        }
+        _ => {
+            if matches_request(requested, reported) {
+                Progress::AtTarget
+            } else {
+                Progress::NotMoving
+            }
+        }
+    }
+}
+
+enum Ticks {
+    Every(Duration),
+    Manual(tokio::sync::Mutex<mpsc::Receiver<oneshot::Sender<()>>>),
+}
+
+/// Starts ticks by hand, for a test or a "refresh now" button.
+#[derive(Clone)]
+pub struct TickHandle(mpsc::Sender<oneshot::Sender<()>>);
+
+impl TickHandle {
+    /// Starts one tick; the receiver resolves when it has finished.
+    pub fn start(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.0.try_send(tx);
+        rx
+    }
+
+    /// Runs one tick and waits for it to finish.
+    pub async fn tick(&self) {
+        let _ = self.start().await;
+    }
+}
+
+/// A plugin, run by the host engine, as a `totem_core::Adapter`.
+pub struct PluginAdapter {
+    manifest: AdapterManifest,
+    derived: Arc<Derived>,
+    codec: Arc<dyn CodecRunner>,
+    transport: Arc<dyn Transport>,
+    clock: Arc<dyn Clock>,
+    kv: Arc<dyn KvBackend>,
+    targets: Vec<Target>,
+    ticks: Ticks,
+    discovery_wait: Duration,
+    things: Mutex<HashMap<String, ThingId>>,
+}
+
+impl PluginAdapter {
+    /// The plugin `derived` (version `version`) with its `codec`, reaching devices through
+    /// `transport`, remembering them in `kv`, probing `targets`.
+    pub fn new(
+        derived: Derived,
+        version: &str,
+        codec: Arc<dyn CodecRunner>,
+        transport: Arc<dyn Transport>,
+        kv: Arc<dyn KvBackend>,
+        targets: Vec<Target>,
+    ) -> Result<Self, EngineError> {
+        let manifest = derived.adapter_manifest(version);
+        manifest
+            .validate()
+            .map_err(|e| EngineError(e.to_string()))?;
+        let every = Duration::from_secs(u64::from(derived.poll.every_secs));
+        Ok(Self {
+            manifest,
+            derived: Arc::new(derived),
+            codec,
+            transport,
+            clock: Arc::new(SystemClock::default()),
+            kv,
+            targets,
+            ticks: Ticks::Every(every),
+            discovery_wait: DISCOVERY_WAIT,
+            things: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// With `clock` instead of the computer's.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Collects broadcast replies for `wait` instead of [`DISCOVERY_WAIT`] (never longer).
+    pub fn with_discovery_wait(mut self, wait: Duration) -> Self {
+        self.discovery_wait = wait.min(DISCOVERY_WAIT);
+        self
+    }
+
+    /// Ticks only when the returned handle says so.
+    pub fn with_manual_ticks(mut self) -> (Self, TickHandle) {
+        let (tx, rx) = mpsc::channel(16);
+        self.ticks = Ticks::Manual(tokio::sync::Mutex::new(rx));
+        (self, TickHandle(tx))
+    }
+
+    fn path(&self, slug: &str) -> Option<Path> {
+        Path::new(format!("{}/{slug}", self.manifest.owned_prefix.as_str())).ok()
+    }
+
+    fn kv_bytes(&self) -> u32 {
+        self.manifest
+            .sandbox
+            .iter()
+            .find_map(|c| match c {
+                SandboxCapability::Kv { max_bytes } => Some(*max_bytes),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    fn apply(&self, ctx: &AdapterContext, events: Vec<EngineEvent>) {
+        for event in events {
+            match event {
+                EngineEvent::Mount { slug, profile, .. } => {
+                    let (Some(path), Some(profile)) =
+                        (self.path(&slug), self.derived.profiles.get(&profile))
+                    else {
+                        continue;
+                    };
+                    let mut emits = profile.emits();
+                    emits.push(
+                        SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema is valid"),
+                    );
+                    match ctx.register_thing(path.clone(), emits, profile.accepts()) {
+                        Ok(thing) => {
+                            self.things.lock().insert(slug, thing);
+                        }
+                        Err(err) => {
+                            tracing::warn!(%path, error = %err, "could not add a plugin's device to the hub");
+                        }
+                    }
+                }
+                EngineEvent::Unmount { slug } => {
+                    if let Some(path) = self.path(&slug) {
+                        let _ = ctx.unmount_owned(&path);
+                    }
+                    self.things.lock().remove(&slug);
+                }
+                EngineEvent::Fact {
+                    slug,
+                    trait_name,
+                    payload,
+                } => {
+                    let thing = self.things.lock().get(&slug).copied();
+                    let (Some(thing), Some(path)) = (thing, self.path(&slug)) else {
+                        continue;
+                    };
+                    let Ok(schema) = SchemaName::parse(format!("{trait_name}@1")) else {
+                        continue;
+                    };
+                    let fact = Event::fact(
+                        thing,
+                        path.clone(),
+                        schema,
+                        payload,
+                        self.manifest.principal.clone(),
+                        Origin::Adapter,
+                    );
+                    if let Err(err) = ctx.emit(fact) {
+                        tracing::debug!(%path, error = %err, "a plugin's fact was not published");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn serve(
+        &self,
+        ctx: &AdapterContext,
+        core: &mut EngineCore,
+        delivery: totem_core::Delivery,
+    ) {
+        let event = delivery.event;
+        if matches!(event.kind, EventKind::Request { .. }) {
+            let prefix = format!("{}/", self.manifest.owned_prefix.as_str());
+            let slug = event
+                .path
+                .as_str()
+                .strip_prefix(&prefix)
+                .filter(|s| !s.is_empty() && !s.contains('/'))
+                .map(str::to_string);
+            let (events, answer) = match slug {
+                Some(slug) => {
+                    core.command(
+                        self.transport.as_ref(),
+                        &slug,
+                        &event.schema,
+                        &event.payload,
+                    )
+                    .await
+                }
+                None => (
+                    Vec::new(),
+                    Answer::refused(
+                        codes::DEVICE_UNREACHABLE,
+                        format!("{} has no device here", self.derived.name),
+                    ),
+                ),
+            };
+            self.apply(ctx, events);
+            let (schema, payload) = match answer {
+                Answer::State(payload) => (event.schema.clone(), payload),
+                Answer::Refused { code, message } => (
+                    SchemaName::parse(ADAPTER_ERROR_SCHEMA).expect("static schema is valid"),
+                    json!({ "ok": false, "code": code, "message": message }),
+                ),
+            };
+            let response = Event::response_to(
+                &event,
+                schema,
+                payload,
+                self.manifest.principal.clone(),
+                Origin::Adapter,
+            );
+            if let Err(err) = ctx.emit(response) {
+                tracing::warn!(path = %event.path, error = %err, "a plugin's answer was not delivered");
+            }
+        }
+        if let Some(ack) = delivery.ack {
+            ack.ack();
+        }
+    }
+
+    async fn run_tick(&self, ctx: &AdapterContext, core: &mut EngineCore, requests: &Subscription) {
+        let timeout = self.derived.request_timeout;
+        match core.plan_tick() {
+            TickPlan::Idle => {}
+            TickPlan::Discovery(jobs) => {
+                for job in jobs {
+                    match job {
+                        DiscoveryJob::Broadcast { payload } => {
+                            let PluginTransport::Udp { port } = self.derived.transport else {
+                                continue;
+                            };
+                            tokio::select! {
+                                biased;
+                                Some(delivery) = requests.recv() => self.serve(ctx, core, delivery).await,
+                                result = self.transport.broadcast(port, &payload, self.discovery_wait) => {
+                                    let events = core.apply_broadcast(result);
+                                    self.apply(ctx, events);
+                                }
+                            }
+                        }
+                        DiscoveryJob::Probe { target, wire } => {
+                            tokio::select! {
+                                biased;
+                                Some(delivery) = requests.recv() => self.serve(ctx, core, delivery).await,
+                                result = self.transport.exchange(&wire, timeout) => {
+                                    let events = core.apply_probe(target.as_ref(), result);
+                                    self.apply(ctx, events);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            TickPlan::Poll(jobs) => {
+                let mut timeouts = 0;
+                for (index, job) in jobs.iter().enumerate() {
+                    // Two timeouts end the tick; the rest go first next time.
+                    if timeouts >= 2 {
+                        core.defer(&jobs[index..]);
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        Some(delivery) = requests.recv() => {
+                            // A request never waits behind a poll: this poll is dropped and
+                            // its devices are read first next tick.
+                            self.serve(ctx, core, delivery).await;
+                            core.defer(std::slice::from_ref(job));
+                        }
+                        result = self.transport.exchange(&job.wire, timeout) => {
+                            if matches!(result, Err(TransportError::Timeout)) {
+                                timeouts += 1;
+                            }
+                            let events = core.apply_poll(job, result);
+                            self.apply(ctx, events);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Adapter for PluginAdapter {
+    fn manifest(&self) -> &AdapterManifest {
+        &self.manifest
+    }
+
+    async fn run(
+        &self,
+        ctx: AdapterContext,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), CoreError> {
+        let store = KvStore::open(self.kv_bytes(), Arc::clone(&self.kv));
+        let mut core = EngineCore::new(
+            Arc::clone(&self.derived),
+            Arc::clone(&self.codec),
+            Arc::clone(&self.clock),
+            store,
+            self.targets.clone(),
+        )
+        .map_err(|e| CoreError::Adapter(e.to_string()))?;
+        let restored = core.restore();
+        self.apply(&ctx, restored);
+
+        let glob = PathGlob::new(format!("{}/**", self.manifest.owned_prefix.as_str()))?;
+        let requests = ctx.subscribe(
+            RouteFilter::new(GrantTarget::PathGlob(glob), SchemaPattern::Any).with_retained(false),
+            DeliveryClass::Reliable { capacity: 128 },
+        );
+        let mut interval = match &self.ticks {
+            Ticks::Every(every) => {
+                let mut interval = tokio::time::interval(*every);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                Some(interval)
+            }
+            Ticks::Manual(_) => None,
+        };
+        let mut manual = match &self.ticks {
+            Ticks::Manual(rx) => Some(rx.lock().await),
+            Ticks::Every(_) => None,
+        };
+
+        loop {
+            let next_tick = async {
+                match (&mut interval, &mut manual) {
+                    (Some(interval), _) => {
+                        interval.tick().await;
+                        None
+                    }
+                    (None, Some(rx)) => match rx.recv().await {
+                        Some(done) => Some(done),
+                        None => std::future::pending().await,
+                    },
+                    (None, None) => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                delivery = requests.recv() => {
+                    let Some(delivery) = delivery else { break };
+                    self.serve(&ctx, &mut core, delivery).await;
+                }
+                done = next_tick => {
+                    self.run_tick(&ctx, &mut core, &requests).await;
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
