@@ -259,8 +259,8 @@ impl Transcript {
     ) -> Result<DerivedKeys, Spake2pError> {
         let m = uncompressed(&point_m()).ok_or(Spake2pError::InvalidShare)?;
         let n = uncompressed(&point_n()).ok_or(Spake2pError::InvalidShare)?;
-        let z = uncompressed(z).ok_or(Spake2pError::InvalidShare)?;
-        let v = uncompressed(v).ok_or(Spake2pError::InvalidShare)?;
+        let z = Zeroizing::new(uncompressed(z).ok_or(Spake2pError::InvalidShare)?);
+        let v = Zeroizing::new(uncompressed(v).ok_or(Spake2pError::InvalidShare)?);
         let w0: Zeroizing<[u8; 32]> = Zeroizing::new(w0.to_repr().into());
         let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
         let parts: [&[u8]; 10] = [
@@ -271,8 +271,8 @@ impl Transcript {
             &n,
             x,
             y,
-            &z,
-            &v,
+            z.as_ref(),
+            v.as_ref(),
             w0.as_ref(),
         ];
         for part in parts {
@@ -288,8 +288,8 @@ impl Transcript {
         }
         let (kca, kcb) = kc.split_at(16);
         Ok(DerivedKeys {
-            z,
-            v,
+            z: *z,
+            v: *v,
             ka: copy16(ka),
             ke: copy16(ke),
             kca: copy16(kca),
@@ -409,12 +409,12 @@ impl Prover {
     /// Takes the verifier's share `Y` and derives the keys.
     pub fn finish(self, verifier_share: &P256Point) -> Result<ProverFinished, Spake2pError> {
         let y = verifier_share.to_projective();
-        let unblinded = sub(y, mul(point_n(), &self.secrets.w0));
+        let unblinded = Zeroizing::new(sub(y, mul(point_n(), &self.secrets.w0)));
         if bool::from(unblinded.is_identity()) {
             return Err(Spake2pError::InvalidShare);
         }
-        let z = mul(unblinded, &self.x);
-        let v = mul(unblinded, &self.secrets.w1);
+        let z = Zeroizing::new(mul(*unblinded, &self.x));
+        let v = Zeroizing::new(mul(*unblinded, &self.secrets.w1));
         let keys = self.transcript.derive(
             self.share.as_bytes(),
             verifier_share.as_bytes(),
@@ -429,6 +429,15 @@ impl Prover {
         })
     }
 }
+
+// `NonZeroScalar` implements `Zeroize` but does not wipe itself on drop.
+impl Drop for Prover {
+    fn drop(&mut self) {
+        self.x.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Prover {}
 
 impl fmt::Debug for Prover {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -526,12 +535,12 @@ impl Verifier {
     /// Takes the prover's share `X` and derives the keys.
     pub fn finish(self, prover_share: &P256Point) -> Result<VerifierFinished, Spake2pError> {
         let x = prover_share.to_projective();
-        let unblinded = sub(x, mul(point_m(), &self.secrets.w0));
+        let unblinded = Zeroizing::new(sub(x, mul(point_m(), &self.secrets.w0)));
         if bool::from(unblinded.is_identity()) {
             return Err(Spake2pError::InvalidShare);
         }
-        let z = mul(unblinded, &self.y);
-        let v = mul(self.secrets.l.to_projective(), &self.y);
+        let z = Zeroizing::new(mul(*unblinded, &self.y));
+        let v = Zeroizing::new(mul(self.secrets.l.to_projective(), &self.y));
         let keys = self.transcript.derive(
             prover_share.as_bytes(),
             self.share.as_bytes(),
@@ -546,6 +555,15 @@ impl Verifier {
         })
     }
 }
+
+// `NonZeroScalar` implements `Zeroize` but does not wipe itself on drop.
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        self.y.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Verifier {}
 
 impl fmt::Debug for Verifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

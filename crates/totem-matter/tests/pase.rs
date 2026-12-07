@@ -469,3 +469,12 @@ fn pake_messages_round_trip_and_secrets_are_redacted() {
     let i2r = format!("{:?}", run.commissioner.keys.i2r().expose_secret());
     assert!(!text.contains(&i2r));
 }
+
+#[test]
+fn spake2p_parties_wipe_their_ephemeral_scalars_on_drop() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<totem_matter::spake2p::Prover>();
+    assert_zeroize_on_drop::<totem_matter::spake2p::Verifier>();
+    assert_zeroize_on_drop::<totem_matter::spake2p::ProverSecrets>();
+    assert_zeroize_on_drop::<totem_matter::spake2p::DerivedKeys>();
+}

@@ -3,7 +3,8 @@
 //!
 //! [`verify_device_attestation`] fails closed with a typed error for every way a chain can be
 //! wrong: a malformed certificate, a PAI not issued by a trusted PAA, a broken signature,
-//! a CA flag or key usage out of profile, a certificate outside its validity window at the
+//! a CA flag or key usage out of profile, a repeated extension or an unrecognised critical
+//! one (RFC 5280 4.2), a certificate outside its validity window at the
 //! injected time, or vendor and product ids that disagree along the chain or with what the
 //! device reports in Basic Information.
 //!
@@ -48,6 +49,9 @@ pub enum AttestationError {
     /// A signature does not verify.
     #[error("{0:?} signature does not verify")]
     BadSignature(ChainLink),
+    /// A critical extension this crate does not recognise (RFC 5280 4.2).
+    #[error("{0:?} carries an unrecognised critical extension")]
+    UnrecognisedCriticalExtension(ChainLink),
     /// A CA flag, path length or key usage outside the attestation profile.
     #[error("{0:?} does not fit the attestation certificate profile")]
     Profile(ChainLink),
@@ -239,7 +243,18 @@ impl PaaTrustStore {
     }
 }
 
+fn check_critical_extensions(
+    cert: &AttestationCert,
+    link: ChainLink,
+) -> Result<(), AttestationError> {
+    if cert.parsed.has_unrecognised_critical_extension() {
+        return Err(AttestationError::UnrecognisedCriticalExtension(link));
+    }
+    Ok(())
+}
+
 fn check_ca_profile(cert: &AttestationCert, link: ChainLink) -> Result<(), AttestationError> {
+    check_critical_extensions(cert, link)?;
     let (is_ca, path_len) = cert
         .parsed
         .basic_constraints()
@@ -309,6 +324,7 @@ pub fn verify_device_attestation(
 
     // Profile.
     check_ca_profile(&pai, ChainLink::Pai)?;
+    check_critical_extensions(&dac, ChainLink::Dac)?;
     let (dac_is_ca, _) = dac
         .parsed
         .basic_constraints()

@@ -41,6 +41,9 @@ pub enum CertError {
     /// An extension is missing, repeated or malformed.
     #[error("extension: {0}")]
     InvalidExtension(&'static str),
+    /// A critical extension this crate does not recognise (RFC 5280 4.2).
+    #[error("{0} carries an unrecognised critical extension")]
+    UnrecognisedCriticalExtension(&'static str),
     /// The certificate's role does not fit its place in the chain.
     #[error("certificate role: {0}")]
     WrongRole(&'static str),
@@ -885,6 +888,21 @@ impl MatterCert {
         {
             return Err(CertError::InvalidExtension("extended key usage repeats"));
         }
+        // A future extension may carry any OID, including one of the known ones; every
+        // extension must still appear at most once (RFC 5280 4.2).
+        let oids = extensions
+            .iter()
+            .map(|e| {
+                e.to_x509()
+                    .oid()
+                    .ok_or(CertError::InvalidExtension("future extension is not DER"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (i, id) in oids.iter().enumerate() {
+            if oids.iter().skip(i.saturating_add(1)).any(|o| o == id) {
+                return Err(CertError::InvalidExtension("an extension repeats"));
+            }
+        }
         if let NotAfter::At(end) = validity.not_after {
             if end < validity.not_before {
                 return Err(CertError::InvalidField("not-after precedes not-before"));
@@ -1201,7 +1219,19 @@ fn check_issued(
         .map_err(|_| CertError::BadSignature(name))
 }
 
+fn check_critical_extensions(cert: &MatterCert, name: &'static str) -> Result<(), CertError> {
+    if cert
+        .extensions
+        .iter()
+        .any(|e| e.to_x509().is_unrecognised_critical())
+    {
+        return Err(CertError::UnrecognisedCriticalExtension(name));
+    }
+    Ok(())
+}
+
 fn check_ca(cert: &MatterCert, role: CertRole, name: &'static str) -> Result<(), CertError> {
+    check_critical_extensions(cert, name)?;
     if cert.role != role {
         return Err(CertError::WrongRole(name));
     }
@@ -1234,6 +1264,7 @@ pub fn verify_chain(
     if noc.role != CertRole::Node {
         return Err(CertError::WrongRole("NOC"));
     }
+    check_critical_extensions(noc, "NOC")?;
     let (is_ca, _) = noc.basic_constraints();
     if is_ca || noc.key_usage() & key_usage::DIGITAL_SIGNATURE == 0 {
         return Err(CertError::WrongRole("NOC"));

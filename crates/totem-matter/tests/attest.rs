@@ -13,7 +13,7 @@ use totem_matter::crypto::{PrivateKey, Signer};
 use totem_matter::ids::{ProductId, VendorId};
 use totem_matter::secret::AttestationChallenge;
 use totem_matter::x509::{
-    key_identifier, key_usage, oid, NameAttribute, TbsCertificate, X509Extension,
+    key_identifier, key_usage, oid, NameAttribute, TbsCertificate, X509Error, X509Extension,
     NO_WELL_DEFINED_EXPIRATION,
 };
 
@@ -224,6 +224,7 @@ fn cert(
     is_ca: bool,
     path_len: Option<u8>,
     not_after: UnixTime,
+    extra: &[X509Extension],
 ) -> Vec<u8> {
     let public_key = key.public_key();
     let issuer_key_id = key_identifier(&issuer.map_or(public_key.clone(), |i| i.key.public_key()));
@@ -244,7 +245,10 @@ fn cert(
             X509Extension::KeyUsage(usage),
             X509Extension::SubjectKeyId(key_identifier(&public_key).to_vec()),
             X509Extension::AuthorityKeyId(issuer_key_id.to_vec()),
-        ],
+        ]
+        .into_iter()
+        .chain(extra.iter().cloned())
+        .collect(),
     };
     let signer: &dyn Signer = issuer.map_or(key as &dyn Signer, |i| &i.key as &dyn Signer);
     tbs.sign(signer).unwrap()
@@ -254,6 +258,8 @@ fn ca(
     issuer: Option<&Ca>,
     subject: Vec<NameAttribute>,
     path_len: Option<u8>,
+    not_after: UnixTime,
+    extra: &[X509Extension],
     rng: &mut TestRng,
 ) -> Ca {
     let key = PrivateKey::generate(rng);
@@ -263,7 +269,8 @@ fn ca(
         subject.clone(),
         true,
         path_len,
-        NO_WELL_DEFINED_EXPIRATION,
+        not_after,
+        extra,
     );
     Ca { key, subject, der }
 }
@@ -285,6 +292,10 @@ struct Spec<'a> {
     dac_cn: &'a str,
     dac_is_ca: bool,
     dac_not_after: UnixTime,
+    pai_not_after: UnixTime,
+    paa_not_after: UnixTime,
+    dac_extra: &'a [X509Extension],
+    pai_extra: &'a [X509Extension],
 }
 
 const GOOD: Spec<'static> = Spec {
@@ -296,6 +307,10 @@ const GOOD: Spec<'static> = Spec {
     dac_cn: "Totem Test DAC",
     dac_is_ca: false,
     dac_not_after: NO_WELL_DEFINED_EXPIRATION,
+    pai_not_after: NO_WELL_DEFINED_EXPIRATION,
+    paa_not_after: NO_WELL_DEFINED_EXPIRATION,
+    dac_extra: &[],
+    pai_extra: &[],
 };
 
 fn chain(spec: Spec<'_>) -> Chain {
@@ -304,12 +319,16 @@ fn chain(spec: Spec<'_>) -> Chain {
         None,
         name("Totem Test PAA", spec.paa_vid, None),
         Some(1),
+        spec.paa_not_after,
+        &[],
         &mut rng,
     );
     let pai = ca(
         Some(&paa),
         name("Totem Test PAI", spec.pai_vid, spec.pai_pid),
         Some(0),
+        spec.pai_not_after,
+        spec.pai_extra,
         &mut rng,
     );
     let dac_key = PrivateKey::generate(&mut rng);
@@ -320,6 +339,7 @@ fn chain(spec: Spec<'_>) -> Chain {
         spec.dac_is_ca,
         None,
         spec.dac_not_after,
+        spec.dac_extra,
     );
     let mut trust = PaaTrustStore::new();
     trust.add_der(&paa.der).unwrap();
@@ -471,5 +491,141 @@ fn attestation_signature_binds_the_dac_key_and_the_challenge() {
         )
         .unwrap_err(),
         AttestationError::AttestationSignature
+    );
+}
+
+// ---- extensions (RFC 5280 4.2) and the rest of the validity windows ---------------------
+
+/// An extension with OID 1.2.3.4 and a NULL value, critical or not.
+fn unknown_extension(critical: bool) -> X509Extension {
+    let der = if critical {
+        vec![
+            0x30, 0x0C, 0x06, 0x03, 0x2A, 0x03, 0x04, 0x01, 0x01, 0xFF, 0x04, 0x02, 0x05, 0x00,
+        ]
+    } else {
+        vec![
+            0x30, 0x09, 0x06, 0x03, 0x2A, 0x03, 0x04, 0x04, 0x02, 0x05, 0x00,
+        ]
+    };
+    X509Extension::Other(der)
+}
+
+#[test]
+fn unrecognised_critical_extensions_fail_closed() {
+    let critical = [unknown_extension(true)];
+    assert_eq!(
+        run(Spec {
+            dac_extra: &critical,
+            ..GOOD
+        })
+        .unwrap_err(),
+        AttestationError::UnrecognisedCriticalExtension(ChainLink::Dac)
+    );
+    assert_eq!(
+        run(Spec {
+            pai_extra: &critical,
+            ..GOOD
+        })
+        .unwrap_err(),
+        AttestationError::UnrecognisedCriticalExtension(ChainLink::Pai)
+    );
+    // An extension this crate does not model, such as nameConstraints, is refused when
+    // critical: the issuer's restriction must not be silently dropped.
+    let name_constraints = [X509Extension::Other(vec![
+        0x30, 0x0C, 0x06, 0x03, 0x55, 0x1D, 0x1E, 0x01, 0x01, 0xFF, 0x04, 0x02, 0x30, 0x00,
+    ])];
+    assert_eq!(
+        run(Spec {
+            pai_extra: &name_constraints,
+            ..GOOD
+        })
+        .unwrap_err(),
+        AttestationError::UnrecognisedCriticalExtension(ChainLink::Pai)
+    );
+    // The PAA is refused when it is added to the trust store.
+    let mut rng = TestRng::new(9);
+    let paa = ca(
+        None,
+        name("Totem Test PAA", Some("FFF1"), None),
+        Some(1),
+        NO_WELL_DEFINED_EXPIRATION,
+        &critical,
+        &mut rng,
+    );
+    assert_eq!(
+        PaaTrustStore::new().add_der(&paa.der).unwrap_err(),
+        AttestationError::UnrecognisedCriticalExtension(ChainLink::Paa)
+    );
+}
+
+#[test]
+fn unrecognised_non_critical_extensions_are_ignored() {
+    let extra = [unknown_extension(false)];
+    run(Spec {
+        dac_extra: &extra,
+        pai_extra: &extra,
+        ..GOOD
+    })
+    .unwrap();
+}
+
+#[test]
+fn duplicate_extensions_fail_closed() {
+    let second_ca = [X509Extension::BasicConstraints {
+        is_ca: true,
+        path_len: None,
+    }];
+    assert_eq!(
+        run(Spec {
+            dac_extra: &second_ca,
+            ..GOOD
+        })
+        .unwrap_err(),
+        AttestationError::Malformed(
+            ChainLink::Dac,
+            X509Error::DuplicateExtension(oid::BASIC_CONSTRAINTS)
+        )
+    );
+    let second_usage = [X509Extension::KeyUsage(key_usage::KEY_CERT_SIGN)];
+    assert_eq!(
+        run(Spec {
+            dac_extra: &second_usage,
+            ..GOOD
+        })
+        .unwrap_err(),
+        AttestationError::Malformed(
+            ChainLink::Dac,
+            X509Error::DuplicateExtension(oid::KEY_USAGE)
+        )
+    );
+    let twice = [unknown_extension(false), unknown_extension(false)];
+    assert!(matches!(
+        run(Spec {
+            pai_extra: &twice,
+            ..GOOD
+        })
+        .unwrap_err(),
+        AttestationError::Malformed(ChainLink::Pai, X509Error::DuplicateExtension(_))
+    ));
+}
+
+#[test]
+fn expired_pai_and_paa_fail_closed() {
+    let yesterday = UnixTime::from_unix_seconds(NOW_UNIX - 86_400);
+    assert_eq!(
+        run(Spec {
+            pai_not_after: yesterday,
+            ..GOOD
+        })
+        .unwrap_err(),
+        AttestationError::Expired(ChainLink::Pai)
+    );
+    assert_eq!(
+        run(Spec {
+            paa_not_after: yesterday,
+            ..GOOD
+        })
+        .unwrap_err(),
+        AttestationError::Expired(ChainLink::Paa)
     );
 }

@@ -12,6 +12,7 @@ use totem_matter::clock::UnixTime;
 use totem_matter::crypto::{EcdsaSignature, PrivateKey, Signer};
 use totem_matter::ids::{FabricId, NodeId};
 use totem_matter::secret::{compressed_fabric_id, AttestationChallenge, Ipk};
+use totem_matter::x509::{oid, X509Error, X509Extension};
 
 fn now() -> UnixTime {
     UnixTime::from_unix_seconds(NOW_UNIX)
@@ -503,4 +504,112 @@ fn signatures_round_trip_between_raw_and_der() {
     let restored = PrivateKey::from_bytes(key.to_bytes().as_ref()).unwrap();
     assert_eq!(restored.public_key(), key.public_key());
     assert_eq!(format!("{key:?}"), "PrivateKey(<redacted>)");
+}
+
+// ---- extensions (RFC 5280 4.2) ----------------------------------------------------------
+
+/// An extension with OID 1.2.3.4 and a NULL value, critical or not.
+fn unknown_extension(critical: bool) -> X509Extension {
+    let der = if critical {
+        vec![
+            0x30, 0x0C, 0x06, 0x03, 0x2A, 0x03, 0x04, 0x01, 0x01, 0xFF, 0x04, 0x02, 0x05, 0x00,
+        ]
+    } else {
+        vec![
+            0x30, 0x09, 0x06, 0x03, 0x2A, 0x03, 0x04, 0x04, 0x02, 0x05, 0x00,
+        ]
+    };
+    X509Extension::Other(der)
+}
+
+/// `cert` with `extra` appended to its extensions, re-signed by `signer`.
+fn with_extension(cert: &MatterCert, extra: X509Extension, signer: &dyn Signer) -> Vec<u8> {
+    let mut tbs = cert.to_x509_tbs().unwrap();
+    tbs.extensions.push(extra);
+    tbs.sign(signer).unwrap()
+}
+
+#[test]
+fn unrecognised_critical_extensions_fail_the_chain() {
+    let mut rng = TestRng::new(20);
+    let (rcac, root) = new_fabric(&mut rng);
+    let key = PrivateKey::generate(&mut rng);
+    let noc = issue_noc(
+        &mut rng,
+        &root,
+        &rcac,
+        &VerifiedCsr::for_own_key(&key),
+        &noc_params(validity_from(NOW_UNIX - 10, None)),
+    )
+    .unwrap();
+
+    // NOC: through DER and through TLV.
+    let critical_noc =
+        MatterCert::from_x509_der(&with_extension(&noc, unknown_extension(true), &root)).unwrap();
+    let via_tlv = MatterCert::decode_tlv(&critical_noc.encode_tlv().unwrap()).unwrap();
+    for cert in [&critical_noc, &via_tlv] {
+        assert_eq!(
+            verify_chain(cert, None, &rcac, Some(now())).unwrap_err(),
+            CertError::UnrecognisedCriticalExtension("NOC")
+        );
+    }
+
+    // RCAC.
+    let critical_rcac =
+        MatterCert::from_x509_der(&with_extension(&rcac, unknown_extension(true), &root)).unwrap();
+    assert_eq!(
+        verify_chain(&noc, None, &critical_rcac, Some(now())).unwrap_err(),
+        CertError::UnrecognisedCriticalExtension("RCAC")
+    );
+
+    // A non-critical unknown extension is carried and ignored.
+    let plain_noc =
+        MatterCert::from_x509_der(&with_extension(&noc, unknown_extension(false), &root)).unwrap();
+    verify_chain(&plain_noc, None, &rcac, Some(now())).unwrap();
+    let plain_via_tlv = MatterCert::decode_tlv(&plain_noc.encode_tlv().unwrap()).unwrap();
+    verify_chain(&plain_via_tlv, None, &rcac, Some(now())).unwrap();
+}
+
+#[test]
+fn duplicate_extensions_are_refused() {
+    let mut rng = TestRng::new(21);
+    let (rcac, root) = new_fabric(&mut rng);
+    let key = PrivateKey::generate(&mut rng);
+    let noc = issue_noc(
+        &mut rng,
+        &root,
+        &rcac,
+        &VerifiedCsr::for_own_key(&key),
+        &noc_params(validity_from(NOW_UNIX - 10, None)),
+    )
+    .unwrap();
+
+    // DER: a second basicConstraints claiming CA.
+    let der = with_extension(
+        &noc,
+        X509Extension::BasicConstraints {
+            is_ca: true,
+            path_len: None,
+        },
+        &root,
+    );
+    assert_eq!(
+        MatterCert::from_x509_der(&der).unwrap_err(),
+        CertError::X509(X509Error::DuplicateExtension(oid::BASIC_CONSTRAINTS))
+    );
+
+    // TLV: a future extension carrying basicConstraints' OID (1.2.3.4 -> 2.5.29.19, both
+    // three bytes) next to the real one.
+    let plain =
+        MatterCert::from_x509_der(&with_extension(&noc, unknown_extension(false), &root)).unwrap();
+    let mut tlv = plain.encode_tlv().unwrap();
+    let at = tlv
+        .windows(5)
+        .position(|w| w == [0x06, 0x03, 0x2A, 0x03, 0x04])
+        .unwrap();
+    tlv[at + 2..at + 5].copy_from_slice(&[0x55, 0x1D, 0x13]);
+    assert_eq!(
+        MatterCert::decode_tlv(&tlv).unwrap_err(),
+        CertError::InvalidExtension("an extension repeats")
+    );
 }

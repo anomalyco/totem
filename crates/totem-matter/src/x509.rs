@@ -109,6 +109,9 @@ pub enum X509Error {
     /// A time outside what X.509 or this crate can represent.
     #[error("time out of range")]
     TimeOutOfRange,
+    /// The same extension appears more than once (RFC 5280 4.2).
+    #[error("extension {0} appears more than once")]
+    DuplicateExtension(ObjectIdentifier),
     /// A signature or key problem.
     #[error(transparent)]
     Crypto(#[from] CryptoError),
@@ -312,6 +315,31 @@ fn key_usage_from_der(der: &[u8]) -> Result<u16, X509Error> {
 }
 
 impl X509Extension {
+    /// True for an extension this crate does not model that its issuer marked critical.
+    /// RFC 5280 4.2: a verifier must reject a certificate carrying one. A known extension
+    /// with unusual criticality is kept as [`X509Extension::Other`] and so counts here too
+    /// when marked critical. An `Other` that does not parse also counts, failing closed.
+    pub fn is_unrecognised_critical(&self) -> bool {
+        match self {
+            X509Extension::Other(der) => {
+                x509_cert::ext::Extension::from_der(der).map_or(true, |ext| ext.critical)
+            }
+            _ => false,
+        }
+    }
+
+    /// The extension's OID, or `None` for an [`X509Extension::Other`] that does not parse.
+    pub fn oid(&self) -> Option<ObjectIdentifier> {
+        Some(match self {
+            X509Extension::BasicConstraints { .. } => oid::BASIC_CONSTRAINTS,
+            X509Extension::KeyUsage(_) => oid::KEY_USAGE,
+            X509Extension::ExtendedKeyUsage(_) => oid::EXT_KEY_USAGE,
+            X509Extension::SubjectKeyId(_) => oid::SUBJECT_KEY_ID,
+            X509Extension::AuthorityKeyId(_) => oid::AUTHORITY_KEY_ID,
+            X509Extension::Other(der) => x509_cert::ext::Extension::from_der(der).ok()?.extn_id,
+        })
+    }
+
     fn to_extension(&self) -> Result<x509_cert::ext::Extension, X509Error> {
         let (extn_id, critical, value) = match self {
             X509Extension::BasicConstraints { is_ca, path_len } => (
@@ -568,6 +596,17 @@ impl ParsedCertificate {
             return Err(X509Error::UnsupportedSignatureAlgorithm);
         }
         let public_key = p256_key_from_spki(tbs.subject_public_key_info())?;
+        if let Some(exts) = tbs.extensions() {
+            for (i, ext) in exts.iter().enumerate() {
+                if exts
+                    .iter()
+                    .skip(i.saturating_add(1))
+                    .any(|e| e.extn_id == ext.extn_id)
+                {
+                    return Err(X509Error::DuplicateExtension(ext.extn_id));
+                }
+            }
+        }
         let extensions = tbs
             .extensions()
             .map(|exts| {
@@ -623,6 +662,15 @@ impl ParsedCertificate {
             X509Extension::SubjectKeyId(id) => Some(id.as_slice()),
             _ => None,
         })
+    }
+
+    /// True when the certificate carries a critical extension this crate does not
+    /// recognise; such a certificate must not be accepted (RFC 5280 4.2).
+    pub fn has_unrecognised_critical_extension(&self) -> bool {
+        self.tbs
+            .extensions
+            .iter()
+            .any(X509Extension::is_unrecognised_critical)
     }
 
     /// The authority key identifier, if present.
