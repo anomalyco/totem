@@ -786,9 +786,31 @@ async fn every_refusal_has_its_code() {
     tick(&mut engine, script.as_ref()).await;
     let gone = lab.lock().remove("192.168.1.10").unwrap();
     script.take_sent();
-    let (_, unreachable) = engine
+    let (_, write_timeout) = engine
         .command(
             script.as_ref(),
+            COLOR_MAC,
+            &schema("switch@1"),
+            &json!({"on": true}),
+        )
+        .await;
+    assert_eq!(
+        write_timeout,
+        Answer::Refused {
+            code: codes::DEVICE_TIMEOUT,
+            message: format!("{COLOR_MAC} did not answer in time")
+        }
+    );
+    assert_eq!(
+        script.take_sent().len(),
+        2,
+        "sent once more: commands are absolute"
+    );
+    let refused_transport =
+        Script::new(|_| Err(TransportError::Unreachable("connection refused".into())));
+    let (_, unreachable) = engine
+        .command(
+            refused_transport.as_ref(),
             COLOR_MAC,
             &schema("switch@1"),
             &json!({"on": true}),
@@ -800,11 +822,6 @@ async fn every_refusal_has_its_code() {
             code: codes::DEVICE_UNREACHABLE,
             message: format!("{COLOR_MAC} did not answer")
         }
-    );
-    assert_eq!(
-        script.take_sent().len(),
-        2,
-        "sent once more: commands are absolute"
     );
     lab.lock().insert("192.168.1.10".into(), gone);
 

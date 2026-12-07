@@ -232,3 +232,259 @@ async fn govee_answers_from_the_command_and_reports_an_offline_light() {
         "the broker injects the key; the engine never holds it"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assistant_request_preserves_taint_and_causality_on_confirmed_fact() {
+    use totem_core::{
+        BusAction, Event, Origin, Path, PrincipalKind, Provenance, SchemaPattern, SubscriberClass,
+        DEFAULT_HOP_COUNT,
+    };
+
+    let gate = Arc::new(Gate {
+        bulb: Mutex::new(FakeWiz::new("a8bb50000001", "ESP01_SHRGB_03")),
+        hold_next_poll: AtomicBool::new(false),
+        held: AtomicUsize::new(0),
+    });
+    let (adapter, ticks) = PluginAdapter::new(
+        derive_local("wiz", &[]),
+        "0.1.0",
+        Arc::new(WizCodec::default()),
+        gate.clone(),
+        Arc::new(MemoryKv::new()),
+        Vec::new(),
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+    ticks.tick().await;
+    harness
+        .next_fact_matching("/wiz/**", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+
+    let agent = harness
+        .register_principal(
+            "/principals/assistant",
+            PrincipalKind::LlmAgent,
+            SubscriberClass::Agent,
+        )
+        .unwrap();
+    harness
+        .allow(&agent, BusAction::Request, "/wiz/**", SchemaPattern::Any)
+        .unwrap();
+    harness
+        .allow(&agent, BusAction::Receive, "/wiz/**", SchemaPattern::Any)
+        .unwrap();
+
+    let path = Path::new("/wiz/a8bb50000001").unwrap();
+    let thing_id = harness.bus().paths().resolve(&path).unwrap();
+
+    // Turn on via an LLM-derived request (Decision 0010: FollowsFromAssistant).
+    let request = Event::request(
+        thing_id,
+        path.clone(),
+        hub::schema("switch@1"),
+        json!({"on": true}),
+        3_000,
+        agent.clone(),
+        Origin::LlmDerived,
+    );
+    assert!(request.provenance.llm_derived);
+    let request_id = request.id;
+    let trace_id = request.causality.trace_id;
+
+    harness.drain_events();
+    let answer = harness.bus().request(request).await.unwrap();
+    assert_eq!(answer.payload, json!({"on": true}));
+
+    let fact = harness
+        .next_fact_matching("/wiz/a8bb50000001", hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(fact.payload, json!({"on": true}));
+    assert!(
+        fact.provenance.llm_derived,
+        "confirmed switch@1 Fact must preserve llm_derived taint from its originating Request"
+    );
+    assert_eq!(
+        fact.causality.caused_by,
+        Some(request_id),
+        "confirmed switch@1 Fact must link caused_by to its originating Request"
+    );
+    assert_eq!(
+        fact.causality.trace_id, trace_id,
+        "confirmed switch@1 Fact must preserve trace_id from its originating Request"
+    );
+    assert!(
+        fact.causality.hop_count < DEFAULT_HOP_COUNT,
+        "confirmed switch@1 Fact must preserve decremented hop_count"
+    );
+
+    // Also verify external taint propagates monotonically alongside llm_derived.
+    let tainted_request = Event::request(
+        thing_id,
+        path,
+        hub::schema("switch@1"),
+        json!({"on": false}),
+        3_000,
+        agent,
+        Origin::LlmDerived,
+    )
+    .with_provenance(Provenance {
+        origin: Origin::LlmDerived,
+        tainted_by_external: true,
+        llm_derived: true,
+    });
+    let tainted_id = tainted_request.id;
+    let tainted_trace = tainted_request.causality.trace_id;
+
+    harness.drain_events();
+    let answer2 = harness.bus().request(tainted_request).await.unwrap();
+    assert_eq!(answer2.payload, json!({"on": false}));
+
+    let fact2 = harness
+        .next_fact_matching("/wiz/a8bb50000001", hub::schema("switch@1"), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(fact2.payload, json!({"on": false}));
+    assert!(fact2.provenance.llm_derived);
+    assert!(fact2.provenance.tainted_by_external);
+    assert_eq!(fact2.causality.caused_by, Some(tainted_id));
+    assert_eq!(fact2.causality.trace_id, tainted_trace);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_codec_timeouts_surface_degraded_health_and_recover_on_success() {
+    use totem_core::SchemaName;
+    use totem_plugin_host::codec::{
+        CodecContext, CodecError, CodecRequest, CodecRunner, Command, Device, FactMap, Found,
+    };
+    use totem_plugin_host::engine::Target;
+    use totem_plugin_host::psychoscript::PsychoScriptCodec;
+
+    struct SwitchableCodec {
+        fail: Arc<AtomicBool>,
+        broken: PsychoScriptCodec,
+        good: WizCodec,
+    }
+
+    impl CodecRunner for SwitchableCodec {
+        fn identify(&self, reply: &[u8], ctx: &CodecContext) -> Result<Vec<Found>, CodecError> {
+            if self.fail.load(Ordering::SeqCst) {
+                self.broken.identify(reply, ctx)
+            } else {
+                self.good.identify(reply, ctx)
+            }
+        }
+
+        fn poll_request(&self, dev: &Device, ctx: &CodecContext) -> Option<CodecRequest> {
+            self.good.poll_request(dev, ctx)
+        }
+
+        fn decode_state(
+            &self,
+            dev: &Device,
+            reply: &[u8],
+            ctx: &CodecContext,
+        ) -> Result<FactMap, CodecError> {
+            if self.fail.load(Ordering::SeqCst) {
+                self.broken.decode_state(dev, reply, ctx)
+            } else {
+                self.good.decode_state(dev, reply, ctx)
+            }
+        }
+
+        fn encode_command(
+            &self,
+            dev: &Device,
+            cmd: &Command,
+            ctx: &CodecContext,
+        ) -> Result<CodecRequest, CodecError> {
+            self.good.encode_command(dev, cmd, ctx)
+        }
+    }
+
+    let mut derived = derive_local("wiz", &[]);
+    // Re-probe every tick so consecutive ticks exercise discovery immediately.
+    derived.discovery.broadcast = false;
+    derived.discovery.every_secs = derived.poll.every_secs;
+
+    let broken_js = r#"
+function identify(reply) {
+    while (true) {}
+}
+function decodeState(dev, reply) {
+    while (true) {}
+}
+function encodeCommand(dev, cmd) {
+    return null;
+}
+"#;
+    let broken = PsychoScriptCodec::compile(broken_js, &derived).unwrap();
+    let fail = Arc::new(AtomicBool::new(true));
+    let codec = Arc::new(SwitchableCodec {
+        fail: Arc::clone(&fail),
+        broken,
+        good: WizCodec::default(),
+    });
+
+    let bulb = FakeWiz::new("a8bb50000001", "ESP01_SHRGB_03");
+    let config_reply = bulb.config();
+    let script = Script::new(move |_| Ok(Reply::Datagram(config_reply.clone())));
+
+    let (adapter, ticks) = PluginAdapter::new(
+        derived,
+        "0.1.0",
+        codec,
+        script,
+        Arc::new(MemoryKv::new()),
+        vec![Target::new("Loop", "192.168.1.10")],
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+
+    // First timeout: below consecutive failure threshold.
+    ticks.tick().await;
+    // Second consecutive timeout: must publish degraded health naming the plugin and plain cause.
+    harness.drain_events();
+    ticks.tick().await;
+
+    let degraded = harness
+        .next_fact_matching("/wiz/connection", SchemaName::adapter_health(), WAIT)
+        .await
+        .expect("expected degraded adapter.health@1 after consecutive timeouts");
+    assert_eq!(degraded.payload["status"], json!("degraded"));
+    let reason = degraded.payload["reason"]
+        .as_str()
+        .expect("degraded health should carry a plain reason");
+    assert!(
+        reason.contains("WiZ"),
+        "degraded health reason should name the plugin, got: {reason:?}"
+    );
+    assert!(
+        !reason.to_ascii_lowercase().contains("codec"),
+        "degraded health reason must not use internal jargon 'codec', got: {reason:?}"
+    );
+
+    // Recovery: codec succeeds on the next tick and clears degraded health back to running.
+    fail.store(false, Ordering::SeqCst);
+    harness.drain_events();
+    ticks.tick().await;
+
+    let recovered = harness
+        .next_fact_matching("/wiz/connection", SchemaName::adapter_health(), WAIT)
+        .await
+        .expect("expected running adapter.health@1 after codec recovers");
+    assert_eq!(recovered.payload["status"], json!("running"));
+    assert!(
+        recovered.payload.get("reason").is_none(),
+        "recovered health should clear reason, got: {:?}",
+        recovered.payload
+    );
+}

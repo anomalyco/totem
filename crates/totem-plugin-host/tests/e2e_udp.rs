@@ -138,7 +138,7 @@ async fn wiz_is_found_read_and_switched_through_the_hub() {
         .unwrap();
     assert_eq!(refused.schema.as_str(), "adapter.error@1");
     assert_eq!(refused.payload["ok"], json!(false));
-    assert_eq!(refused.payload["code"], json!("device_unreachable"));
+    assert_eq!(refused.payload["code"], json!("device_timeout"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -309,3 +309,182 @@ async fn nuki_gets_its_token_from_the_vault_lists_once_for_two_locks_and_a_lock_
         "every call carried the vault's token"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_http_write_that_stalls_returns_device_timeout_not_unreachable() {
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Clone)]
+    struct SlowBridge {
+        fake: Arc<Mutex<FakeNuki>>,
+        stall_write: Arc<AtomicBool>,
+        writes_received: Arc<AtomicUsize>,
+    }
+
+    async fn list_handler(
+        State(bridge): State<SlowBridge>,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> Response {
+        if query.get("token").map(String::as_str) != Some(TOKEN) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        Json(bridge.fake.lock().list()).into_response()
+    }
+
+    async fn action_handler(
+        State(bridge): State<SlowBridge>,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> Response {
+        if query.get("token").map(String::as_str) != Some(TOKEN) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        bridge.writes_received.fetch_add(1, Ordering::SeqCst);
+        let id = query["nukiId"].parse().unwrap();
+        let action = query["action"].parse().unwrap();
+        // Device applies the command BEFORE stalling its HTTP response (Hunt 11 S1-1a).
+        let reply = bridge.fake.lock().lock_action(id, action);
+        if bridge.stall_write.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        Json(reply).into_response()
+    }
+
+    let bridge = SlowBridge {
+        fake: Arc::new(Mutex::new(FakeNuki {
+            locks: vec![(11, "Front Door".into(), 1, 80)],
+            jammed: false,
+        })),
+        stall_write: Arc::new(AtomicBool::new(true)),
+        writes_received: Arc::default(),
+    };
+    let router = Router::new()
+        .route("/list", get(list_handler))
+        .route("/lockAction", get(action_handler))
+        .with_state(bridge.clone());
+    let port = listen(router).await;
+
+    let mut derived = derive_local("nuki", &[("port = 8080", &format!("port = {port}"))]);
+    derived.request_timeout = Duration::from_millis(250);
+    let transport = http_transport(&derived, vault_broker("nuki", "token", TOKEN));
+    let (adapter, ticks) = PluginAdapter::new(
+        derived,
+        "0.1.0",
+        Arc::new(NukiCodec),
+        transport,
+        Arc::new(MemoryKv::new()),
+        vec![Target::new("Front Bridge", "127.0.0.1")],
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let harness = hub::hub();
+    harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+
+    ticks.tick().await;
+    harness
+        .next_fact_matching("/nuki/nuki-11", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+
+    harness
+        .bus()
+        .grants()
+        .set_critical_rule(PrincipalId::root(), totem_core::CriticalRule::Owner);
+
+    // Unlock stalls after accepting and applying the command: must answer `device_timeout`,
+    // never `device_unreachable`.
+    let refused = harness
+        .request_as(
+            &PrincipalId::root(),
+            "/nuki/nuki-11",
+            hub::schema("lock@1"),
+            json!({"locked": false}),
+            5_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.schema.as_str(), "adapter.error@1");
+    assert_eq!(refused.payload["ok"], json!(false));
+    assert_eq!(
+        refused.payload["code"],
+        json!("device_timeout"),
+        "slow write after request is accepted must report device_timeout, not device_unreachable: {:?}",
+        refused.payload
+    );
+    assert!(
+        bridge.writes_received.load(Ordering::SeqCst) >= 1,
+        "server accepted the write before stalling"
+    );
+    assert_eq!(
+        bridge.fake.lock().locks[0].2,
+        3,
+        "device unlocked even though its HTTP response timed out"
+    );
+
+    // Contrast: when the server refuses the TCP connection before any write is accepted,
+    // the error stays `device_unreachable`.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let mut down_derived = derive_local("nuki", &[("port = 8080", &format!("port = {closed_port}"))]);
+    down_derived.request_timeout = Duration::from_millis(250);
+    let down_transport = http_transport(&down_derived, vault_broker("nuki", "token", TOKEN));
+    // Pre-populate kv with the known lock so the adapter mounts it without discovery.
+    let kv = Arc::new(MemoryKv::new());
+    let known = serde_json::to_vec(&vec![totem_plugin_host::codec::Device {
+        id: "nuki-11".into(),
+        slug: "nuki-11".into(),
+        profile: "lock".into(),
+        host: Some("127.0.0.1".into()),
+        name: "Front Door".into(),
+        data: json!({"nukiId": 11, "deviceType": 0}),
+    }])
+    .unwrap();
+    totem_plugin_host::kv::KvBackend::save(
+        kv.as_ref(),
+        totem_plugin_host::engine::DEVICES_KEY,
+        Some(&known),
+    );
+
+    let (down_adapter, _down_ticks) = PluginAdapter::new(
+        down_derived,
+        "0.1.0",
+        Arc::new(NukiCodec),
+        down_transport,
+        kv,
+        vec![Target::new("Front Bridge", "127.0.0.1")],
+    )
+    .unwrap()
+    .with_clock(hub::clock())
+    .with_manual_ticks();
+    let down_harness = hub::hub();
+    down_harness.mount_adapter(Arc::new(down_adapter)).await.unwrap();
+    down_harness
+        .next_fact_matching("/nuki/nuki-11", hub::schema("name@1"), WAIT)
+        .await
+        .unwrap();
+    down_harness
+        .bus()
+        .grants()
+        .set_critical_rule(PrincipalId::root(), totem_core::CriticalRule::Owner);
+
+    let unreachable = down_harness
+        .request_as(
+            &PrincipalId::root(),
+            "/nuki/nuki-11",
+            hub::schema("lock@1"),
+            json!({"locked": true}),
+            5_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unreachable.schema.as_str(), "adapter.error@1");
+    assert_eq!(unreachable.payload["ok"], json!(false));
+    assert_eq!(
+        unreachable.payload["code"],
+        json!("device_unreachable"),
+        "connection refused before sending must report device_unreachable: {:?}",
+        unreachable.payload
+    );
+}
