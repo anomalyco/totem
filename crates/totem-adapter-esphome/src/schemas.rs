@@ -10,11 +10,19 @@
 //! - [`SensorReading`] for generic numeric readings (`sensor@1`),
 //! - [`BinarySensorReading`] for generic boolean readings (`binary_sensor@1`),
 //! - [`ButtonPress`] for momentary actions (`button.press@1`),
-//! - [`NodeInfo`] for retained node metadata (`esphome.node_info@1`).
+//! - [`NodeInfo`] for retained node metadata (`esphome.node_info@1`),
+//! - [`NumberValue`] for number entities (`number@1`),
+//! - [`SelectOption`] for select entities (`select@1`),
+//! - [`TextSensorReading`] for read-only text (`text_sensor@1`).
+//!
+//! Fans, locks, valves and light colour use the shared definitions (`fan@1`, `lock@1`
+//! and `valve@1` with [`totem_core::SafetyClass::Critical`] for the last two, and
+//! `color@1`); [`FanState`], [`LockState`], [`ValveState`] and [`ColorState`] are this
+//! Adapter's typed views of them and register the shared descriptors unchanged.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use totem_adapter_sdk::schemas::TypedSchema;
+use totem_adapter_sdk::schemas::{self as standard, TypedSchema};
 use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 
 /// Canonical schema name for `sensor@1`.
@@ -116,6 +124,84 @@ pub fn node_info_schema() -> Schema {
     .with_description("Retained ESPHome node metadata reported by DeviceInfoResponse")
 }
 
+/// Canonical schema name for `number@1`.
+pub fn number() -> SchemaName {
+    SchemaName::parse("number@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `select@1`.
+pub fn select() -> SchemaName {
+    SchemaName::parse("select@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `text_sensor@1`.
+pub fn text_sensor() -> SchemaName {
+    SchemaName::parse("text_sensor@1").expect("static schema valid")
+}
+
+/// Descriptor for `number@1` (retained, `SafetyClass::Standard`).
+///
+/// A device setpoint with the bounds the device advertised. A request carries `value`;
+/// the Adapter clamps it into `min..=max` and snaps it to `step` before sending.
+pub fn number_schema() -> Schema {
+    Schema::new(
+        number(),
+        json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": {
+                "value": { "type": "number" },
+                "min": { "type": "number" },
+                "max": { "type": "number" },
+                "step": { "type": "number" },
+                "unit": { "type": "string" },
+                "device_class": { "type": "string" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Numeric device setting, clamped to its min, max and step")
+}
+
+/// Descriptor for `select@1` (retained, `SafetyClass::Standard`).
+///
+/// A request carries `option`, which must be one of the device's advertised `options`.
+pub fn select_schema() -> Schema {
+    Schema::new(
+        select(),
+        json!({
+            "type": "object",
+            "required": ["option"],
+            "properties": {
+                "option": { "type": "string" },
+                "options": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("One option chosen from the device's advertised list")
+}
+
+/// Descriptor for `text_sensor@1` (retained, `SafetyClass::Standard`, read-only).
+pub fn text_sensor_schema() -> Schema {
+    Schema::new(
+        text_sensor(),
+        json!({
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": { "type": "string" },
+                "device_class": { "type": "string" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Read-only text a device reports")
+}
+
 /// Returns every non-standard Schema descriptor this Adapter registers.
 pub fn esphome_schemas() -> Vec<Schema> {
     vec![
@@ -123,7 +209,211 @@ pub fn esphome_schemas() -> Vec<Schema> {
         binary_sensor_schema(),
         button_press_schema(),
         node_info_schema(),
+        number_schema(),
+        select_schema(),
+        text_sensor_schema(),
     ]
+}
+
+/// Returns the shared descriptors (from [`totem_adapter_sdk::schemas`]) this Adapter
+/// registers beyond [`totem_adapter_sdk::schemas::common_schemas`].
+pub fn shared_schemas() -> Vec<Schema> {
+    vec![
+        standard::fan_schema(),
+        standard::lock_schema(),
+        standard::valve_schema(),
+        standard::color_schema(),
+    ]
+}
+
+/// Payload for `number@1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NumberValue {
+    /// The setting's value.
+    pub value: f64,
+    /// Smallest accepted value, when the device advertised one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    /// Largest accepted value, when the device advertised one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// Step between accepted values, when the device advertised one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    /// Unit, when the device reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Device class hint, when the device reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_class: Option<String>,
+}
+
+impl TypedSchema for NumberValue {
+    fn schema_name() -> SchemaName {
+        number()
+    }
+
+    fn schema_descriptor() -> Schema {
+        number_schema()
+    }
+}
+
+/// Payload for `select@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectOption {
+    /// The chosen option.
+    pub option: String,
+    /// Every option the device offers (Facts only; ignored in a request).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+impl TypedSchema for SelectOption {
+    fn schema_name() -> SchemaName {
+        select()
+    }
+
+    fn schema_descriptor() -> Schema {
+        select_schema()
+    }
+}
+
+/// Payload for `text_sensor@1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextSensorReading {
+    /// Text exactly as reported (capped by the codec).
+    pub text: String,
+    /// Device class hint, when the device reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_class: Option<String>,
+}
+
+impl TypedSchema for TextSensorReading {
+    fn schema_name() -> SchemaName {
+        text_sensor()
+    }
+
+    fn schema_descriptor() -> Schema {
+        text_sensor_schema()
+    }
+}
+
+/// Payload for the shared `fan@1`: `speed` is a percentage; `oscillating` and
+/// `direction` (`forward` or `reverse`) appear when the fan supports them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FanState {
+    /// On or off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    /// Speed in percent `0.0..=100.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    /// Oscillation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oscillating: Option<bool>,
+    /// Direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+}
+
+impl TypedSchema for FanState {
+    fn schema_name() -> SchemaName {
+        standard::fan()
+    }
+
+    fn schema_descriptor() -> Schema {
+        standard::fan_schema()
+    }
+}
+
+/// Payload for the shared `lock@1` (`SafetyClass::Critical`).
+///
+/// `locked` is `true` only when the lock reports that it is locked; `state` says more
+/// (`locked`, `unlocked`, `jammed`, `locking`, `unlocking`). A request sets `locked`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LockState {
+    /// Whether the lock is locked.
+    pub locked: bool,
+    /// The lock's own state word (a string here; other integrations may send a number).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<serde_json::Value>,
+}
+
+impl TypedSchema for LockState {
+    fn schema_name() -> SchemaName {
+        standard::lock()
+    }
+
+    fn schema_descriptor() -> Schema {
+        standard::lock_schema()
+    }
+}
+
+/// Payload for the shared `valve@1` (`SafetyClass::Critical`).
+///
+/// `active` and `on` are `true` while the valve is not fully closed. ESPHome valves also
+/// report `position` (`0.0` closed to `1.0` open) and `state` (`open`, `closed`,
+/// `opening`, `closing`). A request sets `active` or `on`, a `position` when the valve
+/// supports one, or `action` (`open`, `close`, `stop`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ValveState {
+    /// Open (or opening) rather than closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    /// Same as `active`, for integrations that say `on`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    /// Position from `0.0` closed to `1.0` open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<f64>,
+    /// `open`, `closed`, `opening` or `closing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Request only: `open`, `close` or `stop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+impl TypedSchema for ValveState {
+    fn schema_name() -> SchemaName {
+        standard::valve()
+    }
+
+    fn schema_descriptor() -> Schema {
+        standard::valve_schema()
+    }
+}
+
+/// Payload for the shared `color@1`: hue in degrees and saturation `0.0..=1.0`, plus the
+/// RGB triple (`0..=255`) the light reports. A request may carry `hue` and/or
+/// `saturation`, or all of `r`, `g` and `b`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColorState {
+    /// Hue in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<f64>,
+    /// Saturation from `0.0` (white) to `1.0` (full colour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
+    /// Red channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r: Option<u32>,
+    /// Green channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g: Option<u32>,
+    /// Blue channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b: Option<u32>,
+}
+
+impl TypedSchema for ColorState {
+    fn schema_name() -> SchemaName {
+        standard::color()
+    }
+
+    fn schema_descriptor() -> Schema {
+        standard::color_schema()
+    }
 }
 
 /// Payload for `sensor@1`.
@@ -306,6 +596,33 @@ mod tests {
         );
         assert_eq!(node_info_schema().name, node_info());
         assert_eq!(node_info_schema().safety, SafetyClass::Standard);
+        for schema in [number_schema(), select_schema(), text_sensor_schema()] {
+            assert!(schema.retained);
+            assert_eq!(schema.safety, SafetyClass::Standard);
+        }
+        assert_eq!(number_schema().name.as_str(), "number@1");
+        assert_eq!(select_schema().name.as_str(), "select@1");
+        assert_eq!(text_sensor_schema().name.as_str(), "text_sensor@1");
+    }
+
+    #[test]
+    fn locks_and_valves_use_the_shared_critical_definitions() {
+        assert_eq!(LockState::schema_descriptor(), standard::lock_schema());
+        assert_eq!(LockState::schema_descriptor().safety, SafetyClass::Critical);
+        assert_eq!(ValveState::schema_descriptor(), standard::valve_schema());
+        assert_eq!(
+            ValveState::schema_descriptor().safety,
+            SafetyClass::Critical
+        );
+        assert_eq!(FanState::schema_descriptor(), standard::fan_schema());
+        assert_eq!(ColorState::schema_descriptor(), standard::color_schema());
+        let shared: Vec<_> = shared_schemas().into_iter().map(|s| s.name).collect();
+        assert!(shared.contains(&standard::lock()));
+        assert!(shared.contains(&standard::valve()));
+        // No name is defined twice between this Adapter's own and shared descriptors.
+        for own in esphome_schemas() {
+            assert!(!shared.contains(&own.name), "{} defined twice", own.name);
+        }
     }
 
     #[test]

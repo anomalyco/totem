@@ -6,14 +6,18 @@
 //! - every ESPHome protocol entity becomes a Totem Thing under the Adapter's owned prefix
 //!   (`/esphome/light/<id>`, `/esphome/switch/<id>`, `/esphome/sensor/<id>`,
 //!   `/esphome/binary_sensor/<id>`, `/esphome/climate/<id>`, `/esphome/cover/<id>`,
-//!   `/esphome/button/<id>`), plus `/esphome/node` for retained node metadata;
+//!   `/esphome/button/<id>`, `/esphome/fan/<id>`, `/esphome/lock/<id>`, `/esphome/valve/<id>`,
+//!   `/esphome/number/<id>`, `/esphome/select/<id>`, `/esphome/text_sensor/<id>`,
+//!   `/esphome/siren/<id>`), plus `/esphome/node` for retained node metadata;
 //! - pushed states become normalized Totem `Fact` Events (`switch@1`, `brightness@1`,
 //!   `color_temp@1`, `temperature@1`, `humidity@1`, `occupancy@1`, `cover@1`,
-//!   `thermostat@1`, plus the generic `sensor@1`, `binary_sensor@1`, `button.press@1`);
+//!   `thermostat@1`, `color@1`, `fan@1`, `lock@1`, `valve@1`, plus the generic `sensor@1`,
+//!   `binary_sensor@1`, `button.press@1`, `number@1`, `select@1`, `text_sensor@1`);
 //! - Totem `Request` Events become ESPHome command frames and are answered with a
 //!   correlated `Response`;
-//! - `cover@1` is [`totem_adapter_sdk::totem_core::SafetyClass::Critical`] and cover
-//!   Things accept only that schema.
+//! - `cover@1`, `lock@1` and `valve@1` are
+//!   [`totem_adapter_sdk::totem_core::SafetyClass::Critical`]; their Things accept only that
+//!   schema, and lock and valve commands are answered only with the device's own report.
 //!
 //! # Modules
 //! - [`proto`]: minimal Protobuf wire codec and the ESPHome message codecs.
@@ -23,6 +27,10 @@
 //!   `button.press@1`, `esphome.node_info@1`) and Path segment sanitisation.
 //! - [`adapter`]: [`EsphomeConfig`] and [`build_esphome_adapter`].
 //! - [`mock`]: deterministic in-memory node for integration tests.
+//! - [`convert`]: pure unit conversions (HS and RGB, Kelvin and mireds, number clamping,
+//!   select options, fan speed levels).
+//! - [`mdns`]: pure `_esphomelib._tcp.local.` advertisement parser producing typed,
+//!   local-address-only [`DiscoveredEsphomeNode`] records for multi-node wiring.
 //!
 //! ```no_run
 //! use totem_adapter_esphome::{
@@ -42,7 +50,9 @@
 //! ```
 
 pub mod adapter;
+pub mod convert;
 pub mod framing;
+pub mod mdns;
 pub mod mock;
 pub mod proto;
 pub mod schemas;
@@ -56,10 +66,13 @@ pub use framing::{
     NoiseTransport, PlaintextTransport, TcpEsphomeConnector, DEFAULT_MAX_FRAME_BYTES,
     MAX_NOISE_HANDSHAKE_FRAME_BYTES,
 };
+pub use mdns::{ApiEncryption, DiscoveredEsphomeNode, EsphomeMdnsAdvert, MdnsError, TxtRecords};
 pub use schemas::{
-    binary_sensor, binary_sensor_schema, button_press, button_press_schema, node_info, node_info_schema,
-    sanitize_path_segment, sensor, sensor_schema, BinarySensorReading, ButtonPress, NodeInfo,
-    SensorReading,
+    binary_sensor, binary_sensor_schema, button_press, button_press_schema, node_info,
+    node_info_schema, number, number_schema, sanitize_path_segment, select, select_schema, sensor,
+    sensor_schema, text_sensor, text_sensor_schema, BinarySensorReading, ButtonPress, ColorState,
+    FanState, LockState, NodeInfo, NumberValue, SelectOption, SensorReading, TextSensorReading,
+    ValveState,
 };
 
 /// Default TCP port of the ESPHome Native API.

@@ -1,7 +1,18 @@
-//! `MqttAdapter`: bridges an MQTT broker (with Home Assistant MQTT Discovery)
-//! onto the Totem EventBus using only the public `totem-core` adapter API.
+//! `MqttAdapter`: bridges an MQTT broker (with Home Assistant MQTT Discovery and Tasmota's
+//! own discovery) onto the Totem EventBus using only the public `totem-core` adapter API.
+//!
+//! This is the I/O shell. What a payload means lives in the pure modules:
+//! [`crate::discovery`] (HA discovery), [`crate::tasmota`] (Tasmota discovery) and
+//! [`crate::codec`] (MQTT messages to and from Totem's standard traits).
+//!
+//! # Critical entities
+//!
+//! A lock, cover, valve or alarm panel mounts with its `SafetyClass::Critical` trait
+//! (`lock@1`, `cover@1`, `valve@1`, `security_system@1`) and accepts nothing else, so the hub's
+//! Critical rules (pinning, approval) always apply to it. A write to one is never reported as
+//! done until the device's own state report says so.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -9,6 +20,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
+use totem_adapter_sdk::schemas as sdk;
 use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
@@ -17,11 +29,13 @@ use totem_adapter_sdk::totem_core::{
 };
 use tracing::{debug, warn};
 
+use crate::codec;
 use crate::discovery::{
-    AvailabilityMode, DeviceMetadata, DiscoveryComponent, DiscoveryConfig, DiscoveryTopic,
+    parse_device_discovery, DeviceComponentEntry, DeviceDiscoveryTopic, DeviceMetadata,
+    DiscoveryComponent, DiscoveryConfig, DiscoveryTopic,
 };
 use crate::schemas;
-use crate::template::evaluate_value_template;
+use crate::tasmota::{self, TasmotaDevice, TasmotaKind, TasmotaTopic};
 use crate::transport::{MqttMessage, MqttTransport, MqttTransportEvent, QoS};
 
 /// Default maximum number of concurrently mounted MQTT-discovered Things.
@@ -29,6 +43,9 @@ pub const DEFAULT_MAX_MOUNTED_THINGS: usize = 2048;
 
 /// Default maximum number of retired path tombstones retained in memory.
 pub const DEFAULT_MAX_RETIRED_PATHS: usize = 2048;
+
+/// Default topic prefix Tasmota announces itself under (`SetOption19 0`).
+pub const DEFAULT_TASMOTA_DISCOVERY_PREFIX: &str = "tasmota/discovery";
 
 /// Configuration for [`MqttAdapter`].
 #[derive(Debug, Clone)]
@@ -42,6 +59,18 @@ pub struct MqttAdapterConfig {
     pub birth_payload: String,
     pub max_mounted_things: usize,
     pub max_retired_paths: usize,
+    /// Also report the older MQTT-only facts (`light.state@1`, `lock.state@1`) and take the
+    /// older MQTT-only requests (`light.command.request@1`) on non-Critical entities, next to
+    /// the standard traits. On by default so existing routines keep working.
+    pub emit_legacy_schemas: bool,
+    /// Where Tasmota's own discovery is read from; `None` turns it off.
+    pub tasmota_discovery_prefix: Option<String>,
+    /// Skip entities Zigbee2MQTT announces, for a hub whose Zigbee integration already reads
+    /// the same Zigbee2MQTT bridge, so each device is mounted once.
+    pub skip_z2m_bridge_devices: bool,
+    /// Skip entities whose discovery `origin` name starts with one of these (compared without
+    /// regard to case), for bridges another integration already covers.
+    pub ignore_origin_prefixes: Vec<String>,
 }
 
 impl Default for MqttAdapterConfig {
@@ -63,7 +92,28 @@ impl Default for MqttAdapterConfig {
             birth_payload: "online".to_string(),
             max_mounted_things: DEFAULT_MAX_MOUNTED_THINGS,
             max_retired_paths: DEFAULT_MAX_RETIRED_PATHS,
+            emit_legacy_schemas: true,
+            tasmota_discovery_prefix: Some(DEFAULT_TASMOTA_DISCOVERY_PREFIX.to_string()),
+            skip_z2m_bridge_devices: false,
+            ignore_origin_prefixes: Vec::new(),
         }
+    }
+}
+
+impl MqttAdapterConfig {
+    /// Whether an entity announced by `config` belongs to a bridge this hub reads another way.
+    pub fn skips(&self, config: &DiscoveryConfig) -> bool {
+        if self.skip_z2m_bridge_devices && config.is_from_zigbee2mqtt() {
+            return true;
+        }
+        let Some(origin) = config.origin.as_ref().and_then(|o| o.name.as_deref()) else {
+            return false;
+        };
+        let origin = origin.trim().to_ascii_lowercase();
+        self.ignore_origin_prefixes
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .any(|p| !p.is_empty() && origin.starts_with(&p))
     }
 }
 
@@ -84,6 +134,8 @@ struct ActiveBinding {
     thing_id: ThingId,
     path: Path,
     config: DiscoveryConfig,
+    /// The schemas this Thing takes requests on.
+    accepted: Vec<SchemaName>,
     /// Latest per-topic availability truth value (`topic -> online`).
     availability_states: BTreeMap<String, bool>,
     /// Last computed aggregate availability.
@@ -113,6 +165,13 @@ struct RegistryState {
     /// triggers `replace_hardware`.
     retired_by_path: HashMap<Path, RetiredMount>,
     retired_order: VecDeque<Path>,
+    /// Multi-entity discovery messages (device discovery, Tasmota) -> the topic keys they
+    /// announced last, so an entity they stop announcing is removed.
+    groups: HashMap<String, BTreeSet<String>>,
+    /// Tasmota devices by MAC, as their last `config` message described them.
+    tasmota_devices: HashMap<String, TasmotaDevice>,
+    /// A Tasmota `sensors` message that arrived before its device's `config`.
+    tasmota_pending_sensors: HashMap<String, Vec<u8>>,
 }
 
 /// Clean-room MQTT & Home Assistant MQTT Discovery Adapter.
@@ -133,7 +192,7 @@ impl MqttAdapter {
             schemas::all_mqtt_schemas().into_iter().map(|s| s.name).collect();
         schemas_emitted.push(SchemaName::adapter_health());
 
-        let schemas_accepted = vec![
+        let mut schemas_accepted = vec![
             schemas::light_command_request(),
             schemas::switch_command_request(),
             schemas::cover_command_request(),
@@ -142,6 +201,22 @@ impl MqttAdapter {
             schemas::button_command_request(),
             schemas::fan_command_request(),
         ];
+        schemas_accepted.extend([
+            sdk::switch(),
+            sdk::brightness(),
+            sdk::color(),
+            sdk::color_temp(),
+            sdk::fan(),
+            sdk::cover(),
+            sdk::lock(),
+            sdk::valve(),
+            sdk::thermostat(),
+            sdk::security_system(),
+            schemas::number(),
+            schemas::select(),
+            schemas::scene(),
+            schemas::humidifier(),
+        ]);
 
         let bus_grants = vec![
             Grant::new(
@@ -215,47 +290,30 @@ impl MqttAdapter {
             .read()
             .by_unique_id
             .values()
-            .map(|b| MountedThingInfo {
-                unique_id: b.config.unique_id.clone(),
-                thing_id: b.thing_id,
-                path: b.path.clone(),
-                component: b.config.component,
-                name: b.config.name.clone(),
-                device: b.config.device.clone(),
-                available: b.aggregate_available,
-            })
+            .map(info_of)
             .collect()
     }
 
     /// Looks up a currently mounted MQTT Thing by its stable `unique_id`.
     pub fn thing_by_unique_id(&self, unique_id: &str) -> Option<MountedThingInfo> {
-        self.registry
-            .read()
-            .by_unique_id
-            .get(unique_id)
-            .map(|b| MountedThingInfo {
-                unique_id: b.config.unique_id.clone(),
-                thing_id: b.thing_id,
-                path: b.path.clone(),
-                component: b.config.component,
-                name: b.config.name.clone(),
-                device: b.config.device.clone(),
-                available: b.aggregate_available,
-            })
+        self.registry.read().by_unique_id.get(unique_id).map(info_of)
     }
 
     async fn subscribe_discovery_topics(&self) -> Result<(), CoreError> {
         let prefix = self.config.discovery_prefix.trim_matches('/');
-        let f4 = format!("{prefix}/+/+/config");
-        let f5 = format!("{prefix}/+/+/+/config");
-        self.transport
-            .subscribe(&f4, QoS::AtLeastOnce)
-            .await
-            .map_err(|e| CoreError::Adapter(e.to_string()))?;
-        self.transport
-            .subscribe(&f5, QoS::AtLeastOnce)
-            .await
-            .map_err(|e| CoreError::Adapter(e.to_string()))?;
+        // `<prefix>/+/+/config` and `<prefix>/+/+/+/config` also match device discovery
+        // (`<prefix>/device/[<node_id>/]<object_id>/config`).
+        let mut filters = vec![format!("{prefix}/+/+/config"), format!("{prefix}/+/+/+/config")];
+        if let Some(tasmota) = self.tasmota_prefix() {
+            filters.push(format!("{tasmota}/+/config"));
+            filters.push(format!("{tasmota}/+/sensors"));
+        }
+        for filter in filters {
+            self.transport
+                .subscribe(&filter, QoS::AtLeastOnce)
+                .await
+                .map_err(|e| CoreError::Adapter(e.to_string()))?;
+        }
 
         if let Some(birth_topic) = &self.config.birth_topic {
             let _ = self
@@ -268,6 +326,14 @@ impl MqttAdapter {
                 .await;
         }
         Ok(())
+    }
+
+    fn tasmota_prefix(&self) -> Option<&str> {
+        self.config
+            .tasmota_discovery_prefix
+            .as_deref()
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty())
     }
 
     /// Publishes the broker connection's health on the bridge Thing.
@@ -314,37 +380,205 @@ impl MqttAdapter {
     }
 
     async fn handle_mqtt_message(&self, ctx: &AdapterContext, msg: MqttMessage) {
+        if let Some(device_topic) =
+            DeviceDiscoveryTopic::parse(&msg.topic, &self.config.discovery_prefix)
+        {
+            self.handle_device_discovery(ctx, &device_topic, &msg.payload)
+                .await;
+            return;
+        }
         if let Some(disc_topic) = DiscoveryTopic::parse(&msg.topic, &self.config.discovery_prefix) {
             if msg.payload.is_empty() {
-                self.handle_discovery_removal(ctx, &disc_topic).await;
+                self.remove_topic_key(ctx, &disc_topic.topic_key()).await;
             } else {
-                self.handle_discovery_upsert(ctx, &disc_topic, &msg.payload)
-                    .await;
+                match DiscoveryConfig::parse_json(&disc_topic, &msg.payload) {
+                    Ok(config) => self.upsert(ctx, &disc_topic, config).await,
+                    Err(err) => {
+                        warn!(topic = %disc_topic.topic_key(), error = %err, "ignoring invalid MQTT discovery config");
+                    }
+                }
             }
             return;
+        }
+        if let Some(prefix) = self.tasmota_prefix() {
+            if let Some(tasmota_topic) = TasmotaTopic::parse(&msg.topic, prefix) {
+                self.handle_tasmota(ctx, &tasmota_topic, &msg.payload).await;
+                return;
+            }
         }
 
         self.handle_data_publish(ctx, &msg);
     }
 
-    async fn handle_discovery_upsert(
+    async fn handle_device_discovery(
         &self,
         ctx: &AdapterContext,
-        disc_topic: &DiscoveryTopic,
+        topic: &DeviceDiscoveryTopic,
         payload: &[u8],
     ) {
-        let config = match DiscoveryConfig::parse_json(disc_topic, payload) {
-            Ok(c) => c,
+        let group = topic.group_key();
+        if payload.is_empty() {
+            self.apply_group(ctx, &group, Vec::new()).await;
+            return;
+        }
+        let entries = match parse_device_discovery(topic, payload) {
+            Ok(entries) => entries,
             Err(err) => {
-                warn!(topic = %disc_topic.topic_key(), error = %err, "ignoring invalid MQTT discovery config");
+                warn!(topic = %group, error = %err, "ignoring invalid MQTT device discovery config");
                 return;
             }
         };
+        let mut configs = Vec::new();
+        for entry in entries {
+            match entry {
+                DeviceComponentEntry::Config(boxed) => configs.push(*boxed),
+                DeviceComponentEntry::Removed(_) => {}
+                DeviceComponentEntry::Invalid { key, reason } => {
+                    warn!(topic = %group, component = %key, reason = %reason, "ignoring an invalid component of an MQTT device");
+                }
+            }
+        }
+        self.apply_group(ctx, &group, configs).await;
+    }
 
+    async fn handle_tasmota(&self, ctx: &AdapterContext, topic: &TasmotaTopic, payload: &[u8]) {
+        let prefix = topic.prefix.clone();
+        let config_group = topic.config_group();
+        let sensors_group = topic.sensors_group();
+        match topic.kind {
+            TasmotaKind::Config => {
+                if payload.is_empty() {
+                    {
+                        let mut reg = self.registry.write();
+                        reg.tasmota_devices.remove(&topic.mac);
+                        reg.tasmota_pending_sensors.remove(&topic.mac);
+                    }
+                    self.apply_group(ctx, &config_group, Vec::new()).await;
+                    self.apply_group(ctx, &sensors_group, Vec::new()).await;
+                    return;
+                }
+                let device = match tasmota::parse_config(topic, payload) {
+                    Ok(device) => device,
+                    Err(err) => {
+                        warn!(mac = %topic.mac, error = %err, "ignoring an invalid Tasmota discovery config");
+                        return;
+                    }
+                };
+                let entities = match device.entities(&config_group, &prefix) {
+                    Ok(entities) => entities,
+                    Err(err) => {
+                        warn!(mac = %topic.mac, error = %err, "ignoring an invalid Tasmota discovery config");
+                        return;
+                    }
+                };
+                let pending = {
+                    let mut reg = self.registry.write();
+                    if !reg.tasmota_devices.contains_key(&topic.mac)
+                        && reg.tasmota_devices.len() >= self.config.max_mounted_things
+                    {
+                        warn!(mac = %topic.mac, "ignoring a Tasmota device: too many devices");
+                        return;
+                    }
+                    reg.tasmota_devices.insert(topic.mac.clone(), device.clone());
+                    reg.tasmota_pending_sensors.remove(&topic.mac)
+                };
+                let configs = parse_entities(entities);
+                self.apply_group(ctx, &config_group, configs).await;
+                if let Some(sensors) = pending {
+                    self.apply_tasmota_sensors(ctx, &device, &sensors_group, &prefix, &sensors)
+                        .await;
+                }
+            }
+            TasmotaKind::Sensors => {
+                if payload.is_empty() {
+                    self.apply_group(ctx, &sensors_group, Vec::new()).await;
+                    return;
+                }
+                let device = {
+                    let mut reg = self.registry.write();
+                    let device = reg.tasmota_devices.get(&topic.mac).cloned();
+                    if device.is_none() {
+                        let full = reg.tasmota_pending_sensors.len()
+                            >= self.config.max_mounted_things
+                            && !reg.tasmota_pending_sensors.contains_key(&topic.mac);
+                        if !full {
+                            reg.tasmota_pending_sensors
+                                .insert(topic.mac.clone(), payload.to_vec());
+                        }
+                    }
+                    device
+                };
+                if let Some(device) = device {
+                    self.apply_tasmota_sensors(ctx, &device, &sensors_group, &prefix, payload)
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn apply_tasmota_sensors(
+        &self,
+        ctx: &AdapterContext,
+        device: &TasmotaDevice,
+        group: &str,
+        prefix: &str,
+        payload: &[u8],
+    ) {
+        match device.sensor_entities(group, prefix, payload) {
+            Ok(entities) => {
+                let configs = parse_entities(entities);
+                self.apply_group(ctx, group, configs).await;
+            }
+            Err(err) => {
+                warn!(mac = %device.mac, error = %err, "ignoring invalid Tasmota sensors");
+            }
+        }
+    }
+
+    /// Mounts what a multi-entity discovery message announces now and removes what it
+    /// announced before and no longer does.
+    async fn apply_group(
+        &self,
+        ctx: &AdapterContext,
+        group: &str,
+        entries: Vec<(DiscoveryTopic, DiscoveryConfig)>,
+    ) {
+        let new_keys: BTreeSet<String> = entries.iter().map(|(t, _)| t.topic_key()).collect();
+        let old_keys = {
+            let mut reg = self.registry.write();
+            let known = reg.groups.contains_key(group);
+            if !known && !new_keys.is_empty() && reg.groups.len() >= self.config.max_mounted_things
+            {
+                warn!(group = %group, "ignoring an MQTT device: too many devices");
+                return;
+            }
+            let old = reg.groups.remove(group).unwrap_or_default();
+            if !new_keys.is_empty() {
+                reg.groups.insert(group.to_string(), new_keys.clone());
+            }
+            old
+        };
+        for key in old_keys.difference(&new_keys) {
+            self.remove_topic_key(ctx, key).await;
+        }
+        for (topic, config) in entries {
+            self.upsert(ctx, &topic, config).await;
+        }
+    }
+
+    async fn upsert(&self, ctx: &AdapterContext, disc_topic: &DiscoveryTopic, config: DiscoveryConfig) {
+        if self.config.skips(&config) {
+            debug!(
+                unique_id = %config.unique_id,
+                "skipping an MQTT entity another integration already covers"
+            );
+            return;
+        }
+        let legacy = self.config.emit_legacy_schemas;
         let unique_id = config.unique_id.clone();
         let topic_key = disc_topic.topic_key();
         let desired_path = config.derive_thing_path(&self.config.owned_prefix, disc_topic);
-        let (emitted, accepted) = schemas::schemas_for_component(config.component);
+        let (emitted, accepted) = schemas::schemas_for_config(&config, legacy);
         let new_topics = config.subscribed_topics();
 
         let (thing_id, final_path, topics_to_sub, topics_to_unsub) = {
@@ -416,7 +650,7 @@ impl MqttAdapter {
                                 crate::discovery::sanitize_segment(&unique_id)
                             ))
                             .expect("sanitized disambiguated path valid");
-                            match ctx.register_thing(fallback.clone(), emitted, accepted) {
+                            match ctx.register_thing(fallback.clone(), emitted, accepted.clone()) {
                                 Ok(tid) => (tid, fallback, Vec::new()),
                                 Err(err) => {
                                     warn!(error = %err, "Could not add an MQTT device to the hub");
@@ -473,6 +707,7 @@ impl MqttAdapter {
                     thing_id,
                     path: final_path.clone(),
                     config: config.clone(),
+                    accepted,
                     availability_states: prev_avty,
                     aggregate_available: prev_agg,
                     cached_state: prev_cached,
@@ -497,6 +732,7 @@ impl MqttAdapter {
             }
         }
 
+        let (traits, _) = codec::trait_schemas(&config);
         let mounted_payload = json!({
             "unique_id": unique_id,
             "component": config.component,
@@ -504,8 +740,11 @@ impl MqttAdapter {
             "device_class": config.device_class,
             "unit_of_measurement": config.unit_of_measurement,
             "device": config.device,
+            "origin": config.origin,
             "state_topic": config.state_topic,
             "command_topic": config.command_topic,
+            "traits": traits.iter().map(SchemaName::as_str).collect::<Vec<_>>(),
+            "critical": config.component.is_critical(),
         });
         let event = Event::fact(
             thing_id,
@@ -520,11 +759,10 @@ impl MqttAdapter {
         }
     }
 
-    async fn handle_discovery_removal(&self, ctx: &AdapterContext, disc_topic: &DiscoveryTopic) {
-        let topic_key = disc_topic.topic_key();
+    async fn remove_topic_key(&self, ctx: &AdapterContext, topic_key: &str) {
         let removed = {
             let mut reg = self.registry.write();
-            let Some(unique_id) = reg.topic_key_to_unique_id.remove(&topic_key) else {
+            let Some(unique_id) = reg.topic_key_to_unique_id.remove(topic_key) else {
                 return;
             };
             let Some(binding) = reg.by_unique_id.remove(&unique_id) else {
@@ -604,6 +842,7 @@ impl MqttAdapter {
             Ok(s) => s.to_string(),
             Err(_) => return,
         };
+        let legacy = self.config.emit_legacy_schemas;
 
         let events_to_emit: Vec<Event> = {
             let mut reg = self.registry.write();
@@ -617,16 +856,45 @@ impl MqttAdapter {
                     continue;
                 };
 
-                // 1. Check availability topics.
-                if let Some(ev) = evaluate_availability(binding, &msg.topic, &raw_text, ctx) {
-                    out.push(ev);
+                // 1. Availability topics.
+                if let Some(online) = codec::apply_availability(
+                    &binding.config,
+                    &mut binding.availability_states,
+                    &msg.topic,
+                    &raw_text,
+                ) {
+                    binding.aggregate_available = Some(online);
+                    out.push(Event::fact(
+                        binding.thing_id,
+                        binding.path.clone(),
+                        schemas::availability(),
+                        json!({
+                            "status": if online { "online" } else { "offline" },
+                            "unique_id": binding.config.unique_id,
+                            "topic": msg.topic,
+                        }),
+                        ctx.principal().clone(),
+                        Origin::Adapter,
+                    ));
                 }
 
-                // 2. Check component state topics.
-                if let Some(ev) =
-                    evaluate_component_state(binding, &msg.topic, &raw_text, msg.retain, ctx)
-                {
-                    out.push(ev);
+                // 2. Component state topics, as legacy facts and standard traits.
+                for projection in codec::decode_state(
+                    &binding.config,
+                    &mut binding.cached_state,
+                    &msg.topic,
+                    &raw_text,
+                    msg.retain,
+                    legacy,
+                ) {
+                    out.push(Event::fact(
+                        binding.thing_id,
+                        binding.path.clone(),
+                        projection.schema,
+                        projection.payload,
+                        ctx.principal().clone(),
+                        Origin::Adapter,
+                    ));
                 }
             }
             out
@@ -634,8 +902,24 @@ impl MqttAdapter {
 
         for ev in events_to_emit {
             if let Err(err) = ctx.emit(ev) {
+                // A Critical trait on a Thing nobody has confirmed yet cannot be emitted; the
+                // hub says so here, and the Thing reports once a person pins it.
                 debug!(error = %err, "failed to emit normalized MQTT event");
             }
+        }
+    }
+
+    /// Answers `request` with `adapter.error@1` (`ok: false`).
+    fn refuse(&self, ctx: &AdapterContext, request: &Event, code: &str, message: &str) {
+        let resp = Event::response_to(
+            request,
+            sdk::adapter_error(),
+            json!({ "ok": false, "code": code, "message": message }),
+            ctx.principal().clone(),
+            Origin::Adapter,
+        );
+        if let Err(err) = ctx.emit(resp) {
+            warn!(error = %err, "Could not answer an MQTT command");
         }
     }
 
@@ -644,80 +928,165 @@ impl MqttAdapter {
             let reg = self.registry.read();
             let uid = reg.thing_id_to_unique_id.get(&request.thing_id).cloned();
             uid.and_then(|u| {
-                reg.by_unique_id
-                    .get(&u)
-                    .map(|b| (b.config.clone(), b.path.clone()))
+                reg.by_unique_id.get(&u).map(|b| {
+                    (
+                        b.config.clone(),
+                        b.accepted.clone(),
+                        b.cached_state.clone(),
+                        b.thing_id,
+                        b.path.clone(),
+                    )
+                })
             })
         };
 
-        let Some((config, _path)) = binding_info else {
+        let Some((config, accepted, cache, thing_id, path)) = binding_info else {
             return;
         };
 
-        let publishes = match translate_request_to_mqtt(&config, request) {
-            Ok(p) => p,
-            Err(reason) => {
-                if let Some(resp_schema) = schemas::response_schema_for_component(config.component)
-                {
-                    let resp = Event::response_to(
-                        request,
-                        resp_schema,
-                        json!({
-                            "ok": false,
-                            "error": reason,
-                            "published_topics": [],
-                        }),
-                        ctx.principal().clone(),
-                        Origin::Adapter,
-                    );
-                    let _ = ctx.emit(resp);
-                }
-                return;
-            }
-        };
+        if !accepted.contains(&request.schema) {
+            let message = if config.component.is_critical() {
+                format!(
+                    "this {} takes only its Critical trait, not {}",
+                    config.component.as_str(),
+                    request.schema
+                )
+            } else {
+                format!(
+                    "this {} does not take {}",
+                    config.component.as_str(),
+                    request.schema
+                )
+            };
+            self.refuse(ctx, request, "unsupported_command", &message);
+            return;
+        }
 
-        let mut published_topics = Vec::with_capacity(publishes.len());
-        for msg in publishes {
+        if codec::is_legacy_request(&request.schema) {
+            self.handle_legacy_request(ctx, request, &config).await;
+            return;
+        }
+
+        let encoded =
+            match codec::encode_command(&config, &cache, &request.schema, &request.payload) {
+                Ok(encoded) => encoded,
+                Err(err) => {
+                    self.refuse(ctx, request, err.code, &err.message);
+                    return;
+                }
+            };
+
+        let mut published_topics = Vec::with_capacity(encoded.messages.len());
+        for msg in encoded.messages {
             let topic_name = msg.topic.clone();
             if let Err(err) = self.transport.publish(msg).await {
-                if let Some(resp_schema) = schemas::response_schema_for_component(config.component)
-                {
-                    let resp = Event::response_to(
-                        request,
-                        resp_schema,
-                        json!({
-                            "ok": false,
-                            "error": err.to_string(),
-                            "published_topics": published_topics,
-                        }),
-                        ctx.principal().clone(),
-                        Origin::Adapter,
-                    );
-                    let _ = ctx.emit(resp);
-                }
+                self.refuse(ctx, request, "disconnected", &err.to_string());
                 return;
             }
             published_topics.push(topic_name);
         }
 
-        if let Some(resp_schema) = schemas::response_schema_for_component(config.component) {
+        // A Critical write is never reported as done until the device says so.
+        if !config.component.is_critical() {
+            for projection in encoded.optimistic {
+                let fact = Event::fact(
+                    thing_id,
+                    path.clone(),
+                    projection.schema,
+                    projection.payload,
+                    ctx.principal().clone(),
+                    Origin::Adapter,
+                );
+                if let Err(err) = ctx.emit(fact) {
+                    debug!(error = %err, "could not report an optimistic MQTT state");
+                }
+            }
+        }
+
+        let resp = Event::response_to(
+            request,
+            request.schema.clone(),
+            json!({ "ok": true, "published_topics": published_topics }),
+            ctx.principal().clone(),
+            Origin::Adapter,
+        );
+        if let Err(err) = ctx.emit(resp) {
+            warn!(error = %err, "Could not answer an MQTT command");
+        }
+    }
+
+    /// The older MQTT-only requests, kept for non-Critical entities.
+    async fn handle_legacy_request(
+        &self,
+        ctx: &AdapterContext,
+        request: &Event,
+        config: &DiscoveryConfig,
+    ) {
+        let Some(resp_schema) = schemas::response_schema_for_component(config.component) else {
+            self.refuse(ctx, request, "unsupported_command", "no MQTT-only request here");
+            return;
+        };
+        let respond = |payload: Value| {
             let resp = Event::response_to(
                 request,
-                resp_schema,
-                json!({
-                    "ok": true,
-                    "published_topics": published_topics,
-                }),
+                resp_schema.clone(),
+                payload,
                 ctx.principal().clone(),
                 Origin::Adapter,
             );
             if let Err(err) = ctx.emit(resp) {
                 warn!(error = %err, "Could not answer an MQTT command");
             }
+        };
+        let publishes = match codec::encode_legacy_command(config, &request.payload) {
+            Ok(p) => p,
+            Err(reason) => {
+                respond(json!({ "ok": false, "error": reason, "published_topics": [] }));
+                return;
+            }
+        };
+        let mut published_topics = Vec::with_capacity(publishes.len());
+        for msg in publishes {
+            let topic_name = msg.topic.clone();
+            if let Err(err) = self.transport.publish(msg).await {
+                respond(json!({
+                    "ok": false,
+                    "error": err.to_string(),
+                    "published_topics": published_topics,
+                }));
+                return;
+            }
+            published_topics.push(topic_name);
         }
+        respond(json!({ "ok": true, "published_topics": published_topics }));
     }
 }
 
+fn info_of(b: &ActiveBinding) -> MountedThingInfo {
+    MountedThingInfo {
+        unique_id: b.config.unique_id.clone(),
+        thing_id: b.thing_id,
+        path: b.path.clone(),
+        component: b.config.component,
+        name: b.config.name.clone(),
+        device: b.config.device.clone(),
+        available: b.aggregate_available,
+    }
+}
+
+/// Parses Tasmota entities into discovery configs, dropping (and logging) any that fail.
+fn parse_entities(entities: Vec<(DiscoveryTopic, Value)>) -> Vec<(DiscoveryTopic, DiscoveryConfig)> {
+    entities
+        .into_iter()
+        .filter_map(|(topic, payload)| match DiscoveryConfig::from_value(&topic, &payload) {
+            Ok(config) => Some((topic, config)),
+            Err(err) => {
+                warn!(topic = %topic.topic_key(), error = %err, "ignoring an invalid Tasmota entity");
+                None
+            }
+        })
+        .collect()
+}
 #[async_trait]
 impl Adapter for MqttAdapter {
     fn manifest(&self) -> &AdapterManifest {
@@ -730,7 +1099,16 @@ impl Adapter for MqttAdapter {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
         for schema in schemas::all_mqtt_schemas() {
-            ctx.register_schema(schema)?;
+            let name = schema.name.clone();
+            if let Err(err) = ctx.register_schema(schema) {
+                // A shared standard trait may already be held by the hub, as another
+                // integration (or the hub itself) registered it; this adapter uses that one.
+                if schemas::is_shared(&name) {
+                    warn!(schema = %name, error = %err, "using the hub's own definition of a shared trait");
+                } else {
+                    return Err(err);
+                }
+            }
         }
 
         // Register the root MQTT bridge Thing at owned_prefix if not already mounted. It
@@ -746,7 +1124,11 @@ impl Adapter for MqttAdapter {
             DeliveryClass::Reliable { capacity: 256 },
         );
 
-        self.subscribe_discovery_topics().await?;
+        if let Err(err) = self.subscribe_discovery_topics().await {
+            // The transport reports why (an unreachable broker, a TLS setup that cannot be
+            // built) as a disconnect; discovery is subscribed again once it connects.
+            warn!(error = %err, "could not subscribe to MQTT discovery yet");
+        }
 
         loop {
             tokio::select! {
@@ -838,763 +1220,5 @@ fn bridge_thing(ctx: &AdapterContext, owned_prefix: &Path) -> Option<ThingId> {
             debug!(error = %err, "could not mount the MQTT bridge Thing");
             None
         }
-    }
-}
-
-fn evaluate_availability(
-    binding: &mut ActiveBinding,
-    topic: &str,
-    raw_text: &str,
-    ctx: &AdapterContext,
-) -> Option<Event> {
-    let mut matched_latest: Option<bool> = None;
-    for entry in &binding.config.availability {
-        if entry.topic != topic {
-            continue;
-        }
-        let extracted = match &entry.value_template {
-            Some(tpl) => match evaluate_value_template(tpl, raw_text) {
-                Ok(Value::String(s)) => s,
-                Ok(other) => other.to_string(),
-                Err(_) => raw_text.to_string(),
-            },
-            None => raw_text.to_string(),
-        };
-        let is_online = if extracted == entry.payload_available {
-            Some(true)
-        } else if extracted == entry.payload_not_available {
-            Some(false)
-        } else {
-            None
-        };
-        if let Some(online) = is_online {
-            binding
-                .availability_states
-                .insert(entry.topic.clone(), online);
-            matched_latest = Some(online);
-        }
-    }
-
-    let latest = matched_latest?;
-    let aggregate = match binding.config.availability_mode {
-        AvailabilityMode::Latest => latest,
-        AvailabilityMode::All => binding
-            .config
-            .availability
-            .iter()
-            .all(|e| binding.availability_states.get(&e.topic).copied() == Some(true)),
-        AvailabilityMode::Any => binding
-            .config
-            .availability
-            .iter()
-            .any(|e| binding.availability_states.get(&e.topic).copied() == Some(true)),
-    };
-
-    binding.aggregate_available = Some(aggregate);
-    Some(Event::fact(
-        binding.thing_id,
-        binding.path.clone(),
-        schemas::availability(),
-        json!({
-            "status": if aggregate { "online" } else { "offline" },
-            "unique_id": binding.config.unique_id,
-            "topic": topic,
-        }),
-        ctx.principal().clone(),
-        Origin::Adapter,
-    ))
-}
-
-fn evaluate_component_state(
-    binding: &mut ActiveBinding,
-    topic: &str,
-    raw_text: &str,
-    retained: bool,
-    ctx: &AdapterContext,
-) -> Option<Event> {
-    match binding.config.component {
-        DiscoveryComponent::Light => evaluate_light_state(binding, topic, raw_text, retained, ctx),
-        DiscoveryComponent::Switch => {
-            if binding.config.state_topic.as_deref() != Some(topic) {
-                return None;
-            }
-            let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-            let on_token = binding
-                .config
-                .state_on
-                .as_deref()
-                .unwrap_or(&binding.config.payload_on);
-            let on = value_matches_token(&val, on_token);
-            Some(Event::fact(
-                binding.thing_id,
-                binding.path.clone(),
-                schemas::switch_state(),
-                json!({
-                    "on": on,
-                    "raw": val,
-                    "retained": retained,
-                }),
-                ctx.principal().clone(),
-                Origin::Adapter,
-            ))
-        }
-        DiscoveryComponent::Sensor => {
-            if binding.config.state_topic.as_deref() != Some(topic) {
-                return None;
-            }
-            let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-            let normalized = coerce_sensor_value(val);
-            let mut payload = json!({
-                "value": normalized,
-                "retained": retained,
-            });
-            if let Some(unit) = &binding.config.unit_of_measurement {
-                payload["unit"] = json!(unit);
-            }
-            if let Some(dc) = &binding.config.device_class {
-                payload["device_class"] = json!(dc);
-            }
-            Some(Event::fact(
-                binding.thing_id,
-                binding.path.clone(),
-                schemas::sensor_reading(),
-                payload,
-                ctx.principal().clone(),
-                Origin::Adapter,
-            ))
-        }
-        DiscoveryComponent::BinarySensor => {
-            if binding.config.state_topic.as_deref() != Some(topic) {
-                return None;
-            }
-            let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-            let active = value_matches_token(&val, &binding.config.payload_on);
-            let mut payload = json!({
-                "active": active,
-                "raw": val,
-                "retained": retained,
-            });
-            if let Some(dc) = &binding.config.device_class {
-                payload["device_class"] = json!(dc);
-            }
-            Some(Event::fact(
-                binding.thing_id,
-                binding.path.clone(),
-                schemas::binary_sensor_state(),
-                payload,
-                ctx.principal().clone(),
-                Origin::Adapter,
-            ))
-        }
-        DiscoveryComponent::Cover => evaluate_cover_state(binding, topic, raw_text, retained, ctx),
-        DiscoveryComponent::Lock => {
-            if binding.config.state_topic.as_deref() != Some(topic) {
-                return None;
-            }
-            let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-            let locked = value_matches_token(&val, &binding.config.state_locked);
-            let state_str = if locked {
-                "locked"
-            } else if value_matches_token(&val, &binding.config.state_unlocked) {
-                "unlocked"
-            } else {
-                "unknown"
-            };
-            Some(Event::fact(
-                binding.thing_id,
-                binding.path.clone(),
-                schemas::lock_state(),
-                json!({
-                    "locked": locked,
-                    "state": state_str,
-                    "raw": val,
-                    "retained": retained,
-                }),
-                ctx.principal().clone(),
-                Origin::Adapter,
-            ))
-        }
-        DiscoveryComponent::Climate => {
-            evaluate_climate_state(binding, topic, raw_text, retained, ctx)
-        }
-        DiscoveryComponent::Button => {
-            if binding.config.state_topic.as_deref() != Some(topic) {
-                return None;
-            }
-            let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-            Some(Event::fact(
-                binding.thing_id,
-                binding.path.clone(),
-                schemas::button_event(),
-                json!({
-                    "pressed": true,
-                    "payload": val,
-                    "retained": retained,
-                }),
-                ctx.principal().clone(),
-                Origin::Adapter,
-            ))
-        }
-        DiscoveryComponent::Fan => evaluate_fan_state(binding, topic, raw_text, retained, ctx),
-    }
-}
-
-fn evaluate_light_state(
-    binding: &mut ActiveBinding,
-    topic: &str,
-    raw_text: &str,
-    retained: bool,
-    ctx: &AdapterContext,
-) -> Option<Event> {
-    let mut updated = false;
-
-    if binding.config.state_topic.as_deref() == Some(topic) {
-        if binding.config.light_schema == "json" {
-            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_text) {
-                if let Some(st) = obj.get("state") {
-                    let on = value_matches_token(st, &binding.config.payload_on);
-                    binding.cached_state.insert("on".to_string(), json!(on));
-                }
-                if let Some(bri) = obj.get("brightness").and_then(Value::as_f64) {
-                    let pct =
-                        ((bri / binding.config.brightness_scale as f64) * 100.0).round() as u64;
-                    binding
-                        .cached_state
-                        .insert("brightness".to_string(), json!(bri));
-                    binding
-                        .cached_state
-                        .insert("brightness_pct".to_string(), json!(pct.min(100)));
-                }
-                if let Some(ct) = obj.get("color_temp") {
-                    binding
-                        .cached_state
-                        .insert("color_temp".to_string(), ct.clone());
-                }
-                if let Some(color) = obj.get("color") {
-                    binding
-                        .cached_state
-                        .insert("color".to_string(), color.clone());
-                }
-                updated = true;
-            }
-        } else {
-            let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-            let on = value_matches_token(&val, &binding.config.payload_on);
-            binding.cached_state.insert("on".to_string(), json!(on));
-            updated = true;
-        }
-    }
-
-    if binding.config.brightness_state_topic.as_deref() == Some(topic) {
-        let val = extract_or_raw(binding.config.brightness_value_template.as_deref(), raw_text);
-        if let Some(bri) = val
-            .as_f64()
-            .or_else(|| val.as_str().and_then(|s| s.parse::<f64>().ok()))
-        {
-            let pct = ((bri / binding.config.brightness_scale as f64) * 100.0).round() as u64;
-            binding
-                .cached_state
-                .insert("brightness".to_string(), json!(bri));
-            binding
-                .cached_state
-                .insert("brightness_pct".to_string(), json!(pct.min(100)));
-            updated = true;
-        }
-    }
-
-    if binding.config.rgb_state_topic.as_deref() == Some(topic) {
-        let parts: Vec<u8> = raw_text
-            .split(',')
-            .filter_map(|p| p.trim().parse::<u8>().ok())
-            .collect();
-        if parts.len() == 3 {
-            binding.cached_state.insert("rgb".to_string(), json!(parts));
-            updated = true;
-        }
-    }
-
-    if binding.config.color_temp_state_topic.as_deref() == Some(topic) {
-        if let Ok(ct) = raw_text.trim().parse::<u32>() {
-            binding
-                .cached_state
-                .insert("color_temp".to_string(), json!(ct));
-            updated = true;
-        }
-    }
-
-    if !updated {
-        return None;
-    }
-
-    let mut payload = binding.cached_state.clone();
-    payload.entry("on".to_string()).or_insert(json!(false));
-    payload.insert("retained".to_string(), json!(retained));
-
-    Some(Event::fact(
-        binding.thing_id,
-        binding.path.clone(),
-        schemas::light_state(),
-        Value::Object(payload),
-        ctx.principal().clone(),
-        Origin::Adapter,
-    ))
-}
-
-fn evaluate_cover_state(
-    binding: &mut ActiveBinding,
-    topic: &str,
-    raw_text: &str,
-    retained: bool,
-    ctx: &AdapterContext,
-) -> Option<Event> {
-    let mut updated = false;
-    if binding.config.state_topic.as_deref() == Some(topic) {
-        let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-        let state = if value_matches_token(&val, &binding.config.state_open) {
-            "open".to_string()
-        } else if value_matches_token(&val, &binding.config.state_closed) {
-            "closed".to_string()
-        } else {
-            value_to_plain_string(&val)
-        };
-        binding
-            .cached_state
-            .insert("state".to_string(), json!(state));
-        updated = true;
-    }
-    if binding.config.position_topic.as_deref() == Some(topic) {
-        let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-        if let Some(pos) = val
-            .as_u64()
-            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-        {
-            binding
-                .cached_state
-                .insert("position".to_string(), json!(pos.min(100)));
-            binding
-                .cached_state
-                .entry("state".to_string())
-                .or_insert_with(|| json!(if pos > 0 { "open" } else { "closed" }));
-            updated = true;
-        }
-    }
-    if !updated {
-        return None;
-    }
-    let mut payload = binding.cached_state.clone();
-    payload.insert("retained".to_string(), json!(retained));
-    Some(Event::fact(
-        binding.thing_id,
-        binding.path.clone(),
-        schemas::cover_state(),
-        Value::Object(payload),
-        ctx.principal().clone(),
-        Origin::Adapter,
-    ))
-}
-
-fn evaluate_climate_state(
-    binding: &mut ActiveBinding,
-    topic: &str,
-    raw_text: &str,
-    retained: bool,
-    ctx: &AdapterContext,
-) -> Option<Event> {
-    let mut updated = false;
-    if binding.config.current_temperature_topic.as_deref() == Some(topic) {
-        let val = extract_or_raw(
-            binding
-                .config
-                .current_temperature_template
-                .as_deref()
-                .or(binding.config.value_template.as_deref()),
-            raw_text,
-        );
-        binding
-            .cached_state
-            .insert("current_temperature".to_string(), coerce_sensor_value(val));
-        updated = true;
-    }
-    if binding.config.temperature_state_topic.as_deref() == Some(topic) {
-        let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-        binding
-            .cached_state
-            .insert("target_temperature".to_string(), coerce_sensor_value(val));
-        updated = true;
-    }
-    if binding.config.mode_state_topic.as_deref() == Some(topic) {
-        let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-        binding
-            .cached_state
-            .insert("mode".to_string(), json!(value_to_plain_string(&val)));
-        updated = true;
-    }
-    if !updated {
-        return None;
-    }
-    let mut payload = binding.cached_state.clone();
-    payload.insert("retained".to_string(), json!(retained));
-    Some(Event::fact(
-        binding.thing_id,
-        binding.path.clone(),
-        schemas::climate_state(),
-        Value::Object(payload),
-        ctx.principal().clone(),
-        Origin::Adapter,
-    ))
-}
-
-fn evaluate_fan_state(
-    binding: &mut ActiveBinding,
-    topic: &str,
-    raw_text: &str,
-    retained: bool,
-    ctx: &AdapterContext,
-) -> Option<Event> {
-    let mut updated = false;
-    if binding.config.state_topic.as_deref() == Some(topic) {
-        let val = extract_or_raw(binding.config.value_template.as_deref(), raw_text);
-        let on = value_matches_token(&val, &binding.config.payload_on);
-        binding.cached_state.insert("on".to_string(), json!(on));
-        updated = true;
-    }
-    if binding.config.percentage_state_topic.as_deref() == Some(topic) {
-        let val = extract_or_raw(
-            binding.config.percentage_value_template.as_deref(),
-            raw_text,
-        );
-        if let Some(pct) = val
-            .as_u64()
-            .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-        {
-            binding
-                .cached_state
-                .insert("percentage".to_string(), json!(pct.min(100)));
-            updated = true;
-        }
-    }
-    if !updated {
-        return None;
-    }
-    let mut payload = binding.cached_state.clone();
-    payload.insert("retained".to_string(), json!(retained));
-    Some(Event::fact(
-        binding.thing_id,
-        binding.path.clone(),
-        schemas::fan_state(),
-        Value::Object(payload),
-        ctx.principal().clone(),
-        Origin::Adapter,
-    ))
-}
-
-fn translate_request_to_mqtt(
-    config: &DiscoveryConfig,
-    request: &Event,
-) -> Result<Vec<MqttMessage>, String> {
-    let qos = QoS::from_u8(config.qos);
-    let retain = config.retain;
-    let obj = request
-        .payload
-        .as_object()
-        .ok_or_else(|| "request payload must be a JSON object".to_string())?;
-
-    let mut msgs = Vec::new();
-    match config.component {
-        DiscoveryComponent::Light => {
-            if config.light_schema == "json" {
-                let cmd_topic = config
-                    .command_topic
-                    .as_ref()
-                    .ok_or_else(|| "light has no command_topic".to_string())?;
-                let mut cmd = Map::new();
-                if let Some(on) = obj.get("on").and_then(Value::as_bool) {
-                    cmd.insert(
-                        "state".to_string(),
-                        json!(if on {
-                            &config.payload_on
-                        } else {
-                            &config.payload_off
-                        }),
-                    );
-                }
-                if let Some(bri) = obj.get("brightness").and_then(Value::as_u64) {
-                    cmd.insert("brightness".to_string(), json!(bri));
-                } else if let Some(pct) = obj.get("brightness_pct").and_then(Value::as_f64) {
-                    let scaled =
-                        ((pct.clamp(0.0, 100.0) / 100.0) * config.brightness_scale as f64).round()
-                            as u64;
-                    cmd.insert("brightness".to_string(), json!(scaled));
-                }
-                if let Some(ct) = obj.get("color_temp") {
-                    cmd.insert("color_temp".to_string(), ct.clone());
-                }
-                if let Some(color) = obj.get("color") {
-                    cmd.insert("color".to_string(), color.clone());
-                }
-                if let Some(transition) = obj.get("transition") {
-                    cmd.insert("transition".to_string(), transition.clone());
-                }
-                let bytes = serde_json::to_vec(&Value::Object(cmd))
-                    .map_err(|e| format!("failed to encode light command JSON: {e}"))?;
-                msgs.push(
-                    MqttMessage::new(cmd_topic.clone(), bytes)
-                        .with_qos(qos)
-                        .with_retain(retain),
-                );
-            } else {
-                if let Some(on) = obj.get("on").and_then(Value::as_bool) {
-                    let cmd_topic = config
-                        .command_topic
-                        .as_ref()
-                        .ok_or_else(|| "light has no command_topic".to_string())?;
-                    let body = if on {
-                        &config.payload_on
-                    } else {
-                        &config.payload_off
-                    };
-                    msgs.push(
-                        MqttMessage::new(cmd_topic.clone(), body.as_bytes().to_vec())
-                            .with_qos(qos)
-                            .with_retain(retain),
-                    );
-                }
-                if let Some(bri_topic) = &config.brightness_command_topic {
-                    if let Some(bri) = obj.get("brightness").and_then(Value::as_u64) {
-                        msgs.push(
-                            MqttMessage::new(bri_topic.clone(), bri.to_string().into_bytes())
-                                .with_qos(qos)
-                                .with_retain(retain),
-                        );
-                    } else if let Some(pct) = obj.get("brightness_pct").and_then(Value::as_f64) {
-                        let scaled = ((pct.clamp(0.0, 100.0) / 100.0)
-                            * config.brightness_scale as f64)
-                            .round() as u64;
-                        msgs.push(
-                            MqttMessage::new(bri_topic.clone(), scaled.to_string().into_bytes())
-                                .with_qos(qos)
-                                .with_retain(retain),
-                        );
-                    }
-                }
-                if let (Some(rgb_topic), Some(rgb)) =
-                    (&config.rgb_command_topic, obj.get("rgb").and_then(Value::as_array))
-                {
-                    let parts: Vec<String> = rgb
-                        .iter()
-                        .filter_map(Value::as_u64)
-                        .map(|n| n.to_string())
-                        .collect();
-                    if parts.len() == 3 {
-                        msgs.push(
-                            MqttMessage::new(rgb_topic.clone(), parts.join(",").into_bytes())
-                                .with_qos(qos)
-                                .with_retain(retain),
-                        );
-                    }
-                }
-                if let (Some(ct_topic), Some(ct)) = (
-                    &config.color_temp_command_topic,
-                    obj.get("color_temp").and_then(Value::as_u64),
-                ) {
-                    msgs.push(
-                        MqttMessage::new(ct_topic.clone(), ct.to_string().into_bytes())
-                            .with_qos(qos)
-                            .with_retain(retain),
-                    );
-                }
-            }
-        }
-        DiscoveryComponent::Switch => {
-            let cmd_topic = config
-                .command_topic
-                .as_ref()
-                .ok_or_else(|| "switch has no command_topic".to_string())?;
-            let on = obj
-                .get("on")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| "switch command requires boolean 'on'".to_string())?;
-            let body = if on {
-                &config.payload_on
-            } else {
-                &config.payload_off
-            };
-            msgs.push(
-                MqttMessage::new(cmd_topic.clone(), body.as_bytes().to_vec())
-                    .with_qos(qos)
-                    .with_retain(retain),
-            );
-        }
-        DiscoveryComponent::Cover => {
-            if let Some(action) = obj.get("action").and_then(Value::as_str) {
-                let cmd_topic = config
-                    .command_topic
-                    .as_ref()
-                    .ok_or_else(|| "cover has no command_topic".to_string())?;
-                let body = match action {
-                    "open" => &config.payload_open,
-                    "close" => &config.payload_close,
-                    "stop" => &config.payload_stop,
-                    other => return Err(format!("unsupported cover action '{other}'")),
-                };
-                msgs.push(
-                    MqttMessage::new(cmd_topic.clone(), body.as_bytes().to_vec())
-                        .with_qos(qos)
-                        .with_retain(retain),
-                );
-            }
-            if let Some(pos) = obj.get("position").and_then(Value::as_u64) {
-                let pos_topic = config
-                    .set_position_topic
-                    .as_ref()
-                    .ok_or_else(|| "cover has no set_position_topic".to_string())?;
-                msgs.push(
-                    MqttMessage::new(pos_topic.clone(), pos.min(100).to_string().into_bytes())
-                        .with_qos(qos)
-                        .with_retain(retain),
-                );
-            }
-        }
-        DiscoveryComponent::Lock => {
-            let cmd_topic = config
-                .command_topic
-                .as_ref()
-                .ok_or_else(|| "lock has no command_topic".to_string())?;
-            let action = obj
-                .get("action")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "lock command requires 'action' ('lock' or 'unlock')".to_string())?;
-            let body = match action {
-                "lock" => &config.payload_lock,
-                "unlock" => &config.payload_unlock,
-                other => return Err(format!("unsupported lock action '{other}'")),
-            };
-            msgs.push(
-                MqttMessage::new(cmd_topic.clone(), body.as_bytes().to_vec())
-                    .with_qos(qos)
-                    .with_retain(retain),
-            );
-        }
-        DiscoveryComponent::Climate => {
-            if let Some(mode) = obj.get("mode").and_then(Value::as_str) {
-                let topic = config
-                    .mode_command_topic
-                    .as_ref()
-                    .ok_or_else(|| "climate has no mode_command_topic".to_string())?;
-                msgs.push(
-                    MqttMessage::new(topic.clone(), mode.as_bytes().to_vec())
-                        .with_qos(qos)
-                        .with_retain(retain),
-                );
-            }
-            if let Some(temp) = obj.get("target_temperature").and_then(Value::as_f64) {
-                let topic = config
-                    .temperature_command_topic
-                    .as_ref()
-                    .ok_or_else(|| "climate has no temperature_command_topic".to_string())?;
-                msgs.push(
-                    MqttMessage::new(topic.clone(), temp.to_string().into_bytes())
-                        .with_qos(qos)
-                        .with_retain(retain),
-                );
-            }
-        }
-        DiscoveryComponent::Button => {
-            let cmd_topic = config
-                .command_topic
-                .as_ref()
-                .ok_or_else(|| "button has no command_topic".to_string())?;
-            msgs.push(
-                MqttMessage::new(cmd_topic.clone(), config.payload_press.as_bytes().to_vec())
-                    .with_qos(qos)
-                    .with_retain(retain),
-            );
-        }
-        DiscoveryComponent::Fan => {
-            if let Some(on) = obj.get("on").and_then(Value::as_bool) {
-                let cmd_topic = config
-                    .command_topic
-                    .as_ref()
-                    .ok_or_else(|| "fan has no command_topic".to_string())?;
-                let body = if on {
-                    &config.payload_on
-                } else {
-                    &config.payload_off
-                };
-                msgs.push(
-                    MqttMessage::new(cmd_topic.clone(), body.as_bytes().to_vec())
-                        .with_qos(qos)
-                        .with_retain(retain),
-                );
-            }
-            if let Some(pct) = obj.get("percentage").and_then(Value::as_u64) {
-                let pct_topic = config
-                    .percentage_command_topic
-                    .as_ref()
-                    .ok_or_else(|| "fan has no percentage_command_topic".to_string())?;
-                msgs.push(
-                    MqttMessage::new(pct_topic.clone(), pct.min(100).to_string().into_bytes())
-                        .with_qos(qos)
-                        .with_retain(retain),
-                );
-            }
-        }
-        DiscoveryComponent::Sensor | DiscoveryComponent::BinarySensor => {
-            return Err("read-only sensor does not accept commands".to_string());
-        }
-    }
-
-    if msgs.is_empty() {
-        return Err("command request contained no actionable fields".to_string());
-    }
-    Ok(msgs)
-}
-
-fn extract_or_raw(template: Option<&str>, raw_text: &str) -> Value {
-    match template {
-        Some(tpl) => evaluate_value_template(tpl, raw_text)
-            .unwrap_or_else(|_| Value::String(raw_text.to_string())),
-        None => Value::String(raw_text.to_string()),
-    }
-}
-
-fn coerce_sensor_value(val: Value) -> Value {
-    match val {
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if let Ok(i) = trimmed.parse::<i64>() {
-                Value::Number(i.into())
-            } else if let Ok(f) = trimmed.parse::<f64>() {
-                serde_json::Number::from_f64(f)
-                    .map(Value::Number)
-                    .unwrap_or(Value::String(s))
-            } else {
-                Value::String(s)
-            }
-        }
-        other => other,
-    }
-}
-
-fn value_matches_token(val: &Value, expected: &str) -> bool {
-    match val {
-        Value::String(s) => s.trim().eq_ignore_ascii_case(expected.trim()),
-        Value::Bool(b) => {
-            (*b && matches!(expected.to_ascii_lowercase().as_str(), "on" | "true" | "1"))
-                || (!*b
-                    && matches!(
-                        expected.to_ascii_lowercase().as_str(),
-                        "off" | "false" | "0"
-                    ))
-        }
-        Value::Number(n) => n.to_string() == expected.trim(),
-        _ => false,
-    }
-}
-
-fn value_to_plain_string(val: &Value) -> String {
-    match val {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
     }
 }

@@ -815,3 +815,365 @@ mod tests {
         ));
     }
 }
+
+/// Largest rendered command payload, in bytes.
+pub const MAX_RENDERED_LEN: usize = 4096;
+
+/// Renders a Home Assistant MQTT *command* template (`command_template`,
+/// `command_on_template`, `rgb_command_template`) with the variables in `vars`.
+///
+/// The declarative subset a device's discovery payload uses for commands:
+/// - `{{ name }}` with the filters `d` / `default(x)`, `int`, `float`, `round(n)`, `string`,
+///   `lower`, `upper`; string and number literals;
+/// - `{% if name is defined %}`, `{% if name is not defined %}`, `{% if name %}`,
+///   `{% if name == 'x' %}` / `!=`, with `{% else %}` and `{% endif %}`, nested;
+/// - Jinja's whitespace control (`{%-`, `-%}`, `{{-`, `-}}`).
+///
+/// Anything else (loops, calls, attribute access on objects) is refused, so a hostile payload
+/// can never run code.
+pub fn render_command_template(
+    template: &str,
+    vars: &serde_json::Map<String, Value>,
+) -> Result<String, TemplateError> {
+    if template.len() > MAX_TEMPLATE_LEN {
+        return Err(TemplateError::LimitExceeded(format!(
+            "template length {} exceeds max {MAX_TEMPLATE_LEN}",
+            template.len()
+        )));
+    }
+    let tokens = tokenize_command_template(template)?;
+    let mut out = String::new();
+    // Each frame: (this branch is emitting, some branch of this `if` already matched).
+    let mut stack: Vec<(bool, bool)> = Vec::new();
+    let emitting = |stack: &[(bool, bool)]| stack.iter().all(|(on, _)| *on);
+    for token in tokens {
+        match token {
+            RenderToken::Text(text) => {
+                if emitting(&stack) {
+                    out.push_str(&text);
+                }
+            }
+            RenderToken::Expr(expr) => {
+                if emitting(&stack) {
+                    let value = render_expr(&expr, vars)?;
+                    out.push_str(&render_value_text(&value));
+                }
+            }
+            RenderToken::Tag(tag) => {
+                let tag = tag.trim();
+                if let Some(cond) = tag.strip_prefix("if ") {
+                    if stack.len() >= MAX_TEMPLATE_DEPTH {
+                        return Err(TemplateError::LimitExceeded(
+                            "if blocks nested too deeply".to_string(),
+                        ));
+                    }
+                    let taken = render_condition(cond, vars)?;
+                    stack.push((taken, taken));
+                } else if let Some(cond) = tag.strip_prefix("elif ") {
+                    let taken = render_condition(cond, vars)?;
+                    let frame = stack.last_mut().ok_or_else(|| {
+                        TemplateError::InvalidExpression("elif without if".to_string())
+                    })?;
+                    let now = !frame.1 && taken;
+                    frame.0 = now;
+                    frame.1 |= now;
+                } else if tag == "else" {
+                    let frame = stack.last_mut().ok_or_else(|| {
+                        TemplateError::InvalidExpression("else without if".to_string())
+                    })?;
+                    frame.0 = !frame.1;
+                    frame.1 = true;
+                } else if tag == "endif" {
+                    stack.pop().ok_or_else(|| {
+                        TemplateError::InvalidExpression("endif without if".to_string())
+                    })?;
+                } else {
+                    return Err(TemplateError::UnsupportedTemplate(format!(
+                        "unsupported tag '{tag}'"
+                    )));
+                }
+            }
+        }
+        if out.len() > MAX_RENDERED_LEN {
+            return Err(TemplateError::LimitExceeded(format!(
+                "rendered payload exceeds {MAX_RENDERED_LEN} bytes"
+            )));
+        }
+    }
+    if !stack.is_empty() {
+        return Err(TemplateError::InvalidExpression(
+            "if without endif".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+enum RenderToken {
+    Text(String),
+    Expr(String),
+    Tag(String),
+}
+
+fn tokenize_command_template(template: &str) -> Result<Vec<RenderToken>, TemplateError> {
+    let mut tokens = Vec::new();
+    let mut rest = template;
+    let mut trim_next_leading = false;
+    while !rest.is_empty() {
+        let next = [rest.find("{{"), rest.find("{%")]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(start) = next else {
+            let text = if trim_next_leading { rest.trim_start() } else { rest };
+            tokens.push(RenderToken::Text(text.to_string()));
+            break;
+        };
+        let mut text = &rest[..start];
+        if trim_next_leading {
+            text = text.trim_start();
+        }
+        let is_expr = rest[start..].starts_with("{{");
+        let close = if is_expr { "}}" } else { "%}" };
+        let body_start = start + 2;
+        let end = rest[body_start..]
+            .find(close)
+            .map(|i| body_start + i)
+            .ok_or_else(|| TemplateError::InvalidExpression("unclosed template block".into()))?;
+        let mut body = &rest[body_start..end];
+        if let Some(stripped) = body.strip_prefix('-') {
+            text = text.trim_end();
+            body = stripped;
+        }
+        trim_next_leading = false;
+        if let Some(stripped) = body.strip_suffix('-') {
+            trim_next_leading = true;
+            body = stripped;
+        }
+        if !text.is_empty() {
+            tokens.push(RenderToken::Text(text.to_string()));
+        }
+        let body = body.trim().to_string();
+        tokens.push(if is_expr {
+            RenderToken::Expr(body)
+        } else {
+            RenderToken::Tag(body)
+        });
+        rest = &rest[end + 2..];
+    }
+    Ok(tokens)
+}
+
+fn render_condition(
+    cond: &str,
+    vars: &serde_json::Map<String, Value>,
+) -> Result<bool, TemplateError> {
+    let cond = cond.trim();
+    if let Some(name) = cond.strip_suffix(" is not defined") {
+        return Ok(!vars.contains_key(render_ident(name)?));
+    }
+    if let Some(name) = cond.strip_suffix(" is defined") {
+        return Ok(vars.contains_key(render_ident(name)?));
+    }
+    for (op, equal) in [("==", true), ("!=", false)] {
+        if let Some((left, right)) = cond.split_once(op) {
+            let left = render_operand(left.trim(), vars)?;
+            let right = render_operand(right.trim(), vars)?;
+            let same = render_value_text(&left) == render_value_text(&right);
+            return Ok(same == equal);
+        }
+    }
+    let value = vars.get(render_ident(cond)?).cloned().unwrap_or(Value::Null);
+    Ok(match value {
+        Value::Null => false,
+        Value::Bool(b) => b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    })
+}
+
+fn render_ident(raw: &str) -> Result<&str, TemplateError> {
+    let raw = raw.trim();
+    let valid = !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !raw.starts_with(|c: char| c.is_ascii_digit());
+    if valid {
+        Ok(raw)
+    } else {
+        Err(TemplateError::UnsupportedTemplate(format!(
+            "unsupported name '{raw}'"
+        )))
+    }
+}
+
+fn render_operand(
+    raw: &str,
+    vars: &serde_json::Map<String, Value>,
+) -> Result<Value, TemplateError> {
+    let raw = raw.trim();
+    if raw.len() >= 2
+        && ((raw.starts_with('\'') && raw.ends_with('\''))
+            || (raw.starts_with('"') && raw.ends_with('"')))
+    {
+        return Ok(Value::String(raw[1..raw.len() - 1].to_string()));
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        return Ok(Value::from(n));
+    }
+    if let Ok(f) = raw.parse::<f64>() {
+        if f.is_finite() {
+            return Ok(Value::from(f));
+        }
+    }
+    let name = render_ident(raw)?;
+    vars.get(name)
+        .cloned()
+        .ok_or_else(|| TemplateError::FieldNotFound(name.to_string()))
+}
+
+fn render_expr(expr: &str, vars: &serde_json::Map<String, Value>) -> Result<Value, TemplateError> {
+    let mut parts = expr.split('|');
+    let head = parts.next().unwrap_or_default().trim();
+    let filters: Vec<&str> = parts.map(str::trim).collect();
+    let mut value = match render_operand(head, vars) {
+        Ok(v) => Some(v),
+        Err(TemplateError::FieldNotFound(_)) => None,
+        Err(err) => return Err(err),
+    };
+    for filter in filters {
+        let (name, arg) = match filter.split_once('(') {
+            Some((name, rest)) => (
+                name.trim(),
+                Some(
+                    rest.strip_suffix(')')
+                        .ok_or_else(|| {
+                            TemplateError::InvalidExpression(format!("bad filter '{filter}'"))
+                        })?
+                        .trim(),
+                ),
+            ),
+            None => (filter, None),
+        };
+        value = match name {
+            "d" | "default" => match value {
+                Some(v) => Some(v),
+                None => Some(match arg {
+                    Some(a) if !a.is_empty() => render_operand(a, vars)?,
+                    _ => Value::String(String::new()),
+                }),
+            },
+            "int" => value.map(|v| {
+                render_number(&v)
+                    .map(|f| Value::from(f.trunc() as i64))
+                    .unwrap_or(Value::from(0))
+            }),
+            "float" => value.map(|v| render_number(&v).map(Value::from).unwrap_or(Value::from(0.0))),
+            "round" => {
+                let digits = arg
+                    .and_then(|a| a.parse::<i32>().ok())
+                    .unwrap_or(0)
+                    .clamp(0, 10);
+                value.map(|v| match render_number(&v) {
+                    Some(f) => {
+                        let factor = 10f64.powi(digits);
+                        Value::from((f * factor).round() / factor)
+                    }
+                    None => v,
+                })
+            }
+            "string" => value.map(|v| Value::String(render_value_text(&v))),
+            "lower" => value.map(|v| Value::String(render_value_text(&v).to_lowercase())),
+            "upper" => value.map(|v| Value::String(render_value_text(&v).to_uppercase())),
+            other => {
+                return Err(TemplateError::UnsupportedTemplate(format!(
+                    "unsupported filter '{other}'"
+                )))
+            }
+        };
+    }
+    value.ok_or_else(|| TemplateError::FieldNotFound(head.to_string()))
+}
+
+fn render_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+    .filter(|f: &f64| f.is_finite())
+}
+
+/// The text a value renders as: integers without a fraction, Jinja's `True` / `False`.
+fn render_value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Null => "None".to_string(),
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e15 && n.is_f64() => {
+                format!("{}", f as i64)
+            }
+            _ => n.to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn vars(v: Value) -> serde_json::Map<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn renders_variables_defaults_and_numbers() {
+        let v = vars(json!({"value": 3, "action": "ARM_AWAY", "brightness": 127.0}));
+        assert_eq!(render_command_template("{{ value }}", &v).unwrap(), "3");
+        assert_eq!(
+            render_command_template(r#"{"action":"{{ action }}","code":"{{ code | d }}"}"#, &v)
+                .unwrap(),
+            r#"{"action":"ARM_AWAY","code":""}"#
+        );
+        assert_eq!(render_command_template("{{ brightness }}", &v).unwrap(), "127");
+        assert_eq!(
+            render_command_template("{{ brightness | int }}", &v).unwrap(),
+            "127"
+        );
+        assert_eq!(
+            render_command_template("{{ missing | default('x') }}", &v).unwrap(),
+            "x"
+        );
+        assert!(render_command_template("{{ missing }}", &v).is_err());
+    }
+
+    #[test]
+    fn renders_if_blocks_with_whitespace_control() {
+        let tpl = "on,{%- if brightness is defined -%}{{ brightness }}{%- else -%}none{%- endif -%},{{ red | d }}-{{ green | d }}";
+        let with = vars(json!({"brightness": 50, "red": 1, "green": 2}));
+        assert_eq!(render_command_template(tpl, &with).unwrap(), "on,50,1-2");
+        let without = vars(json!({}));
+        assert_eq!(render_command_template(tpl, &without).unwrap(), "on,none,-");
+        let eq = "{% if state == 'on' %}1{% elif state == 'off' %}0{% else %}?{% endif %}";
+        assert_eq!(render_command_template(eq, &vars(json!({"state":"off"}))).unwrap(), "0");
+    }
+
+    #[test]
+    fn refuses_anything_that_is_not_declarative() {
+        let v = vars(json!({"value": 1}));
+        assert!(render_command_template("{% for x in y %}{% endfor %}", &v).is_err());
+        assert!(render_command_template("{{ value.__class__ }}", &v).is_err());
+        assert!(render_command_template("{{ value | attr('x') }}", &v).is_err());
+        assert!(render_command_template("{% if value %}", &v).is_err());
+        assert!(render_command_template("{{ value", &v).is_err());
+        let long = "x".repeat(MAX_TEMPLATE_LEN + 1);
+        assert!(render_command_template(&long, &v).is_err());
+    }
+}

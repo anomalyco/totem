@@ -4841,6 +4841,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-matter"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "totem-mcp"
 version = "0.1.0"
 dependencies = [

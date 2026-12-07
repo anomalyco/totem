@@ -39,6 +39,30 @@ async fn next_event_matching(
     }
 }
 
+/// Pins one Thing as the hub does when a person confirms a newly found lock or garage door: the
+/// observer's `Request` and `Receive`, and the adapter's `Emit` and `Receive` (a Critical
+/// trait on a new Thing is never covered by a path grant).
+fn pin_for_requests(bus: &EventBus, observer: &PrincipalId, thing: totem_core::ThingId) {
+    let adapter = PrincipalId::new("/adapters/mqtt").unwrap();
+    for (principal, action) in [
+        (observer.clone(), BusAction::Request),
+        (observer.clone(), BusAction::Receive),
+        (adapter.clone(), BusAction::Emit),
+        (adapter, BusAction::Receive),
+    ] {
+        bus.grants()
+            .add_grant(Grant::new(
+                principal,
+                action,
+                GrantTarget::Thing(thing),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+}
+
 fn setup_bus_and_adapter() -> (
     Arc<EventBus>,
     Arc<Supervisor>,
@@ -192,7 +216,7 @@ async fn zigbee2mqtt_light_sensor_availability_and_command_roundtrip() {
 
     let mut got_light = None;
     let mut got_sensor = None;
-    for _ in 0..4 {
+    for _ in 0..12 {
         let ev = tokio::time::timeout(Duration::from_secs(2), sub.recv())
             .await
             .unwrap()
@@ -420,7 +444,26 @@ async fn covers_all_remaining_components_zwave_tasmota_shelly_esphome_frigate() 
         ))
         .await
         .unwrap();
+    // A lock is Critical: the older MQTT-only request is refused and nothing is sent.
     assert!(matches!(lock_resp.kind, EventKind::Response { .. }));
+    assert_eq!(lock_resp.payload["ok"], json!(false));
+    assert!(broker.published_on("zwave/front_door/lock/set").is_empty());
+
+    // Once a person pins the lock, `lock@1` (SafetyClass::Critical) drives it.
+    pin_for_requests(&bus, &observer, lock_mounted.thing_id);
+    let lock_resp = bus
+        .request(Event::request(
+            lock_mounted.thing_id,
+            lock_mounted.path.clone(),
+            SchemaName::parse("lock@1").unwrap(),
+            json!({ "locked": false }),
+            2_000,
+            observer.clone(),
+            Origin::Human,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(lock_resp.payload["ok"], json!(true));
     assert_eq!(broker.published_on("zwave/front_door/lock/set")[0].payload, b"UNLOCK");
 
     let cover_resp = bus
@@ -436,6 +479,23 @@ async fn covers_all_remaining_components_zwave_tasmota_shelly_esphome_frigate() 
         .await
         .unwrap();
     assert!(matches!(cover_resp.kind, EventKind::Response { .. }));
+    assert_eq!(cover_resp.payload["ok"], json!(false));
+    assert!(broker.published_on("shellies/blinds/roller/0/command/pos").is_empty());
+
+    pin_for_requests(&bus, &observer, cover_mounted.thing_id);
+    let cover_resp = bus
+        .request(Event::request(
+            cover_mounted.thing_id,
+            cover_mounted.path.clone(),
+            SchemaName::parse("cover@1").unwrap(),
+            json!({ "position": 0.3 }),
+            2_000,
+            observer.clone(),
+            Origin::Human,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cover_resp.payload["ok"], json!(true));
     assert_eq!(broker.published_on("shellies/blinds/roller/0/command/pos")[0].payload, b"30");
 
     let clim_resp = bus

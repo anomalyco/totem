@@ -21,8 +21,11 @@ use crate::framing::{FrameTransport, NoisePsk, NoiseTransport, PlaintextTranspor
 use crate::proto::{
     self, msg, BinarySensorInfo, BinarySensorStateUpdate, ButtonCommand, ButtonInfo,
     ClimateCommand, ClimateInfo, ClimateStateUpdate, CoverCommand, CoverInfo, CoverStateUpdate,
-    DeviceInfo, EntityBase, LightCommand, LightInfo, LightStateUpdate, SensorInfo,
-    SensorStateUpdate, SwitchCommand, SwitchInfo, SwitchStateUpdate,
+    DeviceInfo, EntityBase, FanCommand, FanInfo, FanStateUpdate, LightCommand, LightInfo,
+    LightStateUpdate, LockCommand, LockInfo, LockStateUpdate, NumberCommand, NumberInfo,
+    NumberStateUpdate, SelectCommand, SelectInfo, SelectStateUpdate, SensorInfo, SensorStateUpdate,
+    SirenCommand, SirenInfo, SirenStateUpdate, SwitchCommand, SwitchInfo, SwitchStateUpdate,
+    TextSensorInfo, TextSensorStateUpdate, ValveCommand, ValveInfo, ValveStateUpdate,
 };
 
 /// Entity kind exposed by the mock node.
@@ -42,6 +45,20 @@ pub enum MockEntityKind {
     Cover,
     /// Stateless button.
     Button,
+    /// Fan.
+    Fan,
+    /// Lock.
+    Lock,
+    /// Valve.
+    Valve,
+    /// Number.
+    Number,
+    /// Select.
+    Select,
+    /// Text sensor.
+    TextSensor,
+    /// Siren.
+    Siren,
 }
 
 /// Description of one entity the mock node advertises.
@@ -63,9 +80,100 @@ pub struct MockEntitySpec {
     pub supports_brightness: bool,
     /// Whether a light supports color temperature.
     pub supports_color_temperature: bool,
+    /// Whether a light supports RGB.
+    pub supports_rgb: bool,
+    /// Select options.
+    pub options: Vec<String>,
+    /// Number bounds and step as `[min, max, step]`.
+    pub number_range: [f32; 3],
+    /// Fan speed level count (`0` for no speed control).
+    pub speed_count: i32,
 }
 
 impl MockEntitySpec {
+    fn blank() -> Self {
+        Self {
+            kind: MockEntityKind::Switch,
+            key: 0,
+            object_id: String::new(),
+            name: String::new(),
+            device_class: None,
+            unit: None,
+            supports_brightness: false,
+            supports_color_temperature: false,
+            supports_rgb: false,
+            options: Vec::new(),
+            number_range: [0.0, 0.0, 0.0],
+            speed_count: 0,
+        }
+    }
+
+    fn named(kind: MockEntityKind, key: u32, object_id: &str, name: &str) -> Self {
+        Self {
+            kind,
+            key,
+            object_id: object_id.to_string(),
+            name: name.to_string(),
+            ..Self::blank()
+        }
+    }
+
+    /// Builds a dimmable light with RGB channels and a color temperature.
+    pub fn rgb_light(key: u32, object_id: &str, name: &str) -> Self {
+        Self {
+            supports_rgb: true,
+            ..Self::light(key, object_id, name)
+        }
+    }
+
+    /// Builds a fan with `speed_count` speed levels, oscillation and direction.
+    pub fn fan(key: u32, object_id: &str, name: &str, speed_count: i32) -> Self {
+        Self {
+            speed_count,
+            ..Self::named(MockEntityKind::Fan, key, object_id, name)
+        }
+    }
+
+    /// Builds a lock.
+    pub fn lock(key: u32, object_id: &str, name: &str) -> Self {
+        Self::named(MockEntityKind::Lock, key, object_id, name)
+    }
+
+    /// Builds a positionable water valve.
+    pub fn valve(key: u32, object_id: &str, name: &str) -> Self {
+        Self {
+            device_class: Some("water".to_string()),
+            ..Self::named(MockEntityKind::Valve, key, object_id, name)
+        }
+    }
+
+    /// Builds a number with `min`, `max` and `step`.
+    pub fn number(key: u32, object_id: &str, name: &str, range: [f32; 3], unit: &str) -> Self {
+        Self {
+            number_range: range,
+            unit: Some(unit.to_string()),
+            ..Self::named(MockEntityKind::Number, key, object_id, name)
+        }
+    }
+
+    /// Builds a select offering `options`.
+    pub fn select(key: u32, object_id: &str, name: &str, options: &[&str]) -> Self {
+        Self {
+            options: options.iter().map(|option| option.to_string()).collect(),
+            ..Self::named(MockEntityKind::Select, key, object_id, name)
+        }
+    }
+
+    /// Builds a text sensor.
+    pub fn text_sensor(key: u32, object_id: &str, name: &str) -> Self {
+        Self::named(MockEntityKind::TextSensor, key, object_id, name)
+    }
+
+    /// Builds a siren.
+    pub fn siren(key: u32, object_id: &str, name: &str) -> Self {
+        Self::named(MockEntityKind::Siren, key, object_id, name)
+    }
+
     fn base(&self) -> EntityBase {
         EntityBase {
             key: self.key,
@@ -85,6 +193,7 @@ impl MockEntitySpec {
             unit: None,
             supports_brightness: true,
             supports_color_temperature: true,
+            ..Self::blank()
         }
     }
 
@@ -99,6 +208,7 @@ impl MockEntitySpec {
             unit: None,
             supports_brightness: false,
             supports_color_temperature: false,
+            ..Self::blank()
         }
     }
 
@@ -113,6 +223,7 @@ impl MockEntitySpec {
             unit: Some(unit.to_string()),
             supports_brightness: false,
             supports_color_temperature: false,
+            ..Self::blank()
         }
     }
 
@@ -127,6 +238,7 @@ impl MockEntitySpec {
             unit: None,
             supports_brightness: false,
             supports_color_temperature: false,
+            ..Self::blank()
         }
     }
 
@@ -141,6 +253,7 @@ impl MockEntitySpec {
             unit: Some("°C".to_string()),
             supports_brightness: false,
             supports_color_temperature: false,
+            ..Self::blank()
         }
     }
 
@@ -155,6 +268,7 @@ impl MockEntitySpec {
             unit: None,
             supports_brightness: false,
             supports_color_temperature: false,
+            ..Self::blank()
         }
     }
 
@@ -169,6 +283,7 @@ impl MockEntitySpec {
             unit: None,
             supports_brightness: false,
             supports_color_temperature: false,
+            ..Self::blank()
         }
     }
 }
@@ -186,6 +301,18 @@ pub enum RecordedCommand {
     Climate(ClimateCommand),
     /// `ButtonCommandRequest`.
     Button(ButtonCommand),
+    /// `FanCommandRequest`.
+    Fan(FanCommand),
+    /// `LockCommandRequest`.
+    Lock(LockCommand),
+    /// `ValveCommandRequest`.
+    Valve(ValveCommand),
+    /// `NumberCommandRequest`.
+    Number(NumberCommand),
+    /// `SelectCommandRequest`.
+    Select(SelectCommand),
+    /// `SirenCommandRequest`.
+    Siren(SirenCommand),
 }
 
 /// A pause point inside the mock's entity discovery, used to test what the
@@ -265,7 +392,7 @@ pub struct MockNodeConfig {
     pub auto_ack_commands: bool,
     /// Whether the node refuses switch and light commands: it answers each with a state push
     /// that is the opposite of what was asked, the way a device with an interlock or a
-    /// restore rule does.
+    /// restore rule does. A refused lock command answers `JAMMED`.
     pub refuse_commands: bool,
     /// Optional pause point between the entity list and `ListEntitiesDoneResponse`.
     pub discovery_gate: Option<Arc<MockDiscoveryGate>>,
@@ -496,6 +623,7 @@ impl MockEsphomeNode {
                 proto::color_mode::BRIGHTNESS
             },
             missing_state: false,
+            ..LightStateUpdate::default()
         };
         self.push_frame(msg::LIGHT_STATE_RESPONSE, update.encode())
     }
@@ -527,6 +655,85 @@ impl MockEsphomeNode {
             missing_state: false,
         };
         self.push_frame(msg::CLIMATE_STATE_RESPONSE, update.encode())
+    }
+
+    /// Pushes a `LightStateResponse` in RGB mode.
+    pub fn push_rgb_light(&self, key: u32, on: bool, brightness: f32, rgb: [f32; 3]) -> bool {
+        let update = LightStateUpdate {
+            key,
+            state: on,
+            brightness,
+            color_mode: proto::color_mode::RGB,
+            color_brightness: 1.0,
+            red: rgb[0],
+            green: rgb[1],
+            blue: rgb[2],
+            // ESPHome keeps reporting the last color temperature while in RGB mode.
+            color_temperature: 300.0,
+            missing_state: false,
+        };
+        self.push_frame(msg::LIGHT_STATE_RESPONSE, update.encode())
+    }
+
+    /// Pushes a `FanStateResponse`.
+    pub fn push_fan(&self, update: FanStateUpdate) -> bool {
+        self.push_frame(msg::FAN_STATE_RESPONSE, update.encode())
+    }
+
+    /// Pushes a `LockStateResponse`.
+    pub fn push_lock(&self, key: u32, state: u32) -> bool {
+        self.push_frame(
+            msg::LOCK_STATE_RESPONSE,
+            LockStateUpdate { key, state }.encode(),
+        )
+    }
+
+    /// Pushes a `ValveStateResponse`.
+    pub fn push_valve(&self, key: u32, position: f32, operation: u32) -> bool {
+        let update = ValveStateUpdate {
+            key,
+            position,
+            current_operation: operation,
+        };
+        self.push_frame(msg::VALVE_STATE_RESPONSE, update.encode())
+    }
+
+    /// Pushes a `NumberStateResponse`.
+    pub fn push_number(&self, key: u32, value: f32) -> bool {
+        let update = NumberStateUpdate {
+            key,
+            state: value,
+            missing_state: false,
+        };
+        self.push_frame(msg::NUMBER_STATE_RESPONSE, update.encode())
+    }
+
+    /// Pushes a `SelectStateResponse`.
+    pub fn push_select(&self, key: u32, option: &str) -> bool {
+        let update = SelectStateUpdate {
+            key,
+            state: option.to_string(),
+            missing_state: false,
+        };
+        self.push_frame(msg::SELECT_STATE_RESPONSE, update.encode())
+    }
+
+    /// Pushes a `TextSensorStateResponse`.
+    pub fn push_text_sensor(&self, key: u32, text: &str) -> bool {
+        let update = TextSensorStateUpdate {
+            key,
+            state: text.to_string(),
+            missing_state: false,
+        };
+        self.push_frame(msg::TEXT_SENSOR_STATE_RESPONSE, update.encode())
+    }
+
+    /// Pushes a `SirenStateResponse`.
+    pub fn push_siren(&self, key: u32, on: bool) -> bool {
+        self.push_frame(
+            msg::SIREN_STATE_RESPONSE,
+            SirenStateUpdate { key, state: on }.encode(),
+        )
     }
 
     /// Drops the active connection, forcing the Adapter to reconnect and resync.
@@ -693,16 +900,23 @@ async fn handle_frame(
                 state.commands.lock().push(RecordedCommand::Light(command));
                 if cfg.auto_ack_commands {
                     let on = command.state.unwrap_or(true) != cfg.refuse_commands;
+                    let [red, green, blue] = command.rgb.unwrap_or([0.0; 3]);
                     let update = LightStateUpdate {
                         key: command.key,
                         state: on,
                         brightness: command.brightness.unwrap_or(if on { 1.0 } else { 0.0 }),
                         color_temperature: command.color_temperature_mireds.unwrap_or(0.0),
-                        color_mode: if command.color_temperature_mireds.is_some() {
+                        color_mode: if command.rgb.is_some() {
+                            proto::color_mode::RGB
+                        } else if command.color_temperature_mireds.is_some() {
                             proto::color_mode::COLOR_TEMPERATURE
                         } else {
                             proto::color_mode::BRIGHTNESS
                         },
+                        color_brightness: if command.rgb.is_some() { 1.0 } else { 0.0 },
+                        red,
+                        green,
+                        blue,
                         missing_state: false,
                     };
                     let _ = transport
@@ -767,6 +981,144 @@ async fn handle_frame(
             }
             Err(_) => false,
         },
+        msg::FAN_COMMAND_REQUEST => match FanCommand::decode(payload) {
+            Ok(command) => {
+                state.commands.lock().push(RecordedCommand::Fan(command));
+                if cfg.auto_ack_commands {
+                    let update = FanStateUpdate {
+                        key: command.key,
+                        state: command.state.unwrap_or(true) != cfg.refuse_commands,
+                        oscillating: command.oscillating.unwrap_or(false),
+                        direction: command.direction.unwrap_or(proto::fan_direction::FORWARD),
+                        speed_level: command.speed_level.unwrap_or(1),
+                    };
+                    let _ = transport
+                        .send_frame(msg::FAN_STATE_RESPONSE, &update.encode())
+                        .await;
+                }
+                true
+            }
+            Err(_) => false,
+        },
+        msg::LOCK_COMMAND_REQUEST => match LockCommand::decode(payload) {
+            Ok(command) => {
+                let key = command.key;
+                let locking = command.command == proto::lock_command::LOCK;
+                state.commands.lock().push(RecordedCommand::Lock(command));
+                if cfg.auto_ack_commands {
+                    // A real lock reports that it is moving before it reports where it ended.
+                    let (moving, settled) = if locking {
+                        (proto::lock_state::LOCKING, proto::lock_state::LOCKED)
+                    } else {
+                        (proto::lock_state::UNLOCKING, proto::lock_state::UNLOCKED)
+                    };
+                    let settled = if cfg.refuse_commands {
+                        proto::lock_state::JAMMED
+                    } else {
+                        settled
+                    };
+                    for lock_state in [moving, settled] {
+                        let update = LockStateUpdate {
+                            key,
+                            state: lock_state,
+                        };
+                        if transport
+                            .send_frame(msg::LOCK_STATE_RESPONSE, &update.encode())
+                            .await
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        },
+        msg::VALVE_COMMAND_REQUEST => match ValveCommand::decode(payload) {
+            Ok(command) => {
+                state.commands.lock().push(RecordedCommand::Valve(command));
+                if cfg.auto_ack_commands {
+                    let frames = match command.position {
+                        Some(target) => {
+                            let operation = if target > 0.0 {
+                                proto::valve_operation::OPENING
+                            } else {
+                                proto::valve_operation::CLOSING
+                            };
+                            vec![(0.5, operation), (target, proto::valve_operation::IDLE)]
+                        }
+                        None => vec![(0.5, proto::valve_operation::IDLE)],
+                    };
+                    for (position, operation) in frames {
+                        let update = ValveStateUpdate {
+                            key: command.key,
+                            position,
+                            current_operation: operation,
+                        };
+                        if transport
+                            .send_frame(msg::VALVE_STATE_RESPONSE, &update.encode())
+                            .await
+                            .is_err()
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        },
+        msg::NUMBER_COMMAND_REQUEST => match NumberCommand::decode(payload) {
+            Ok(command) => {
+                state.commands.lock().push(RecordedCommand::Number(command));
+                if cfg.auto_ack_commands {
+                    let update = NumberStateUpdate {
+                        key: command.key,
+                        state: command.state,
+                        missing_state: false,
+                    };
+                    let _ = transport
+                        .send_frame(msg::NUMBER_STATE_RESPONSE, &update.encode())
+                        .await;
+                }
+                true
+            }
+            Err(_) => false,
+        },
+        msg::SELECT_COMMAND_REQUEST => match SelectCommand::decode(payload) {
+            Ok(command) => {
+                let update = SelectStateUpdate {
+                    key: command.key,
+                    state: command.state.clone(),
+                    missing_state: false,
+                };
+                state.commands.lock().push(RecordedCommand::Select(command));
+                if cfg.auto_ack_commands {
+                    let _ = transport
+                        .send_frame(msg::SELECT_STATE_RESPONSE, &update.encode())
+                        .await;
+                }
+                true
+            }
+            Err(_) => false,
+        },
+        msg::SIREN_COMMAND_REQUEST => match SirenCommand::decode(payload) {
+            Ok(command) => {
+                let update = SirenStateUpdate {
+                    key: command.key,
+                    state: command.state.unwrap_or(true) != cfg.refuse_commands,
+                };
+                state.commands.lock().push(RecordedCommand::Siren(command));
+                if cfg.auto_ack_commands {
+                    let _ = transport
+                        .send_frame(msg::SIREN_STATE_RESPONSE, &update.encode())
+                        .await;
+                }
+                true
+            }
+            Err(_) => false,
+        },
         _ => true,
     }
 }
@@ -780,7 +1132,9 @@ fn encode_entity(entity: &MockEntitySpec) -> (u32, Vec<u8>) {
         MockEntityKind::Light => {
             let info = LightInfo {
                 base: entity.base(),
-                supported_color_modes: if entity.supports_color_temperature {
+                supported_color_modes: if entity.supports_rgb {
+                    vec![proto::color_mode::RGB, proto::color_mode::COLOR_TEMPERATURE]
+                } else if entity.supports_color_temperature {
                     vec![
                         proto::color_mode::BRIGHTNESS,
                         proto::color_mode::COLOR_TEMPERATURE,
@@ -792,6 +1146,7 @@ fn encode_entity(entity: &MockEntitySpec) -> (u32, Vec<u8>) {
                 max_mireds: 500.0,
                 legacy_supports_brightness: entity.supports_brightness,
                 legacy_supports_color_temperature: entity.supports_color_temperature,
+                legacy_supports_rgb: false,
                 disabled_by_default: false,
             };
             (msg::LIST_ENTITIES_LIGHT_RESPONSE, info.encode())
@@ -857,6 +1212,69 @@ fn encode_entity(entity: &MockEntitySpec) -> (u32, Vec<u8>) {
                 disabled_by_default: false,
             };
             (msg::LIST_ENTITIES_BUTTON_RESPONSE, info.encode())
+        }
+        MockEntityKind::Fan => {
+            let info = FanInfo {
+                base: entity.base(),
+                supports_oscillation: true,
+                supports_speed: entity.speed_count > 0,
+                supports_direction: true,
+                supported_speed_count: entity.speed_count,
+                disabled_by_default: false,
+            };
+            (msg::LIST_ENTITIES_FAN_RESPONSE, info.encode())
+        }
+        MockEntityKind::Lock => {
+            let info = LockInfo {
+                base: entity.base(),
+                ..LockInfo::default()
+            };
+            (msg::LIST_ENTITIES_LOCK_RESPONSE, info.encode())
+        }
+        MockEntityKind::Valve => {
+            let info = ValveInfo {
+                base: entity.base(),
+                device_class: entity.device_class.clone().unwrap_or_default(),
+                supports_position: true,
+                supports_stop: true,
+                ..ValveInfo::default()
+            };
+            (msg::LIST_ENTITIES_VALVE_RESPONSE, info.encode())
+        }
+        MockEntityKind::Number => {
+            let [min_value, max_value, step] = entity.number_range;
+            let info = NumberInfo {
+                base: entity.base(),
+                min_value,
+                max_value,
+                step,
+                unit_of_measurement: entity.unit.clone().unwrap_or_default(),
+                ..NumberInfo::default()
+            };
+            (msg::LIST_ENTITIES_NUMBER_RESPONSE, info.encode())
+        }
+        MockEntityKind::Select => {
+            let info = SelectInfo {
+                base: entity.base(),
+                options: entity.options.clone(),
+                disabled_by_default: false,
+            };
+            (msg::LIST_ENTITIES_SELECT_RESPONSE, info.encode())
+        }
+        MockEntityKind::TextSensor => {
+            let info = TextSensorInfo {
+                base: entity.base(),
+                ..TextSensorInfo::default()
+            };
+            (msg::LIST_ENTITIES_TEXT_SENSOR_RESPONSE, info.encode())
+        }
+        MockEntityKind::Siren => {
+            let info = SirenInfo {
+                base: entity.base(),
+                tones: vec!["alarm".to_string()],
+                ..SirenInfo::default()
+            };
+            (msg::LIST_ENTITIES_SIREN_RESPONSE, info.encode())
         }
     }
 }

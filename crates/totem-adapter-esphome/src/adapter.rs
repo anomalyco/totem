@@ -19,6 +19,10 @@
 //!
 //! - `cover@1` is [`totem_adapter_sdk::totem_core::SafetyClass::Critical`]; cover Things
 //!   accept **only** `cover@1` and never a Standard schema.
+//! - `lock@1` and `valve@1` are Critical too: lock Things accept only `lock@1`, valve
+//!   Things only `valve@1`, and a command to either is answered only with the device's own
+//!   report. The requested state is never published on the device's behalf: when the node
+//!   stays silent the request fails and nothing is published.
 //! - All numeric inputs are checked with `is_finite()` and explicit range bounds; Kelvin
 //!   conversion guards against division by zero.
 //! - The legacy plaintext password handshake is not supported: a node that requires a
@@ -44,6 +48,7 @@ use std::time::Duration;
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+use totem_adapter_sdk::last_word::{agrees, describe};
 use totem_adapter_sdk::schemas as standard;
 use totem_adapter_sdk::schemas::TypedSchema;
 use totem_adapter_sdk::totem_core::SchemaName;
@@ -51,18 +56,22 @@ use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, Answer, HandlerResponse, Heard, LastWord, RequestContext, SdkError,
     SdkResult, ThingHandle,
 };
-use totem_adapter_sdk::last_word::{agrees, describe};
 
+use crate::convert;
 use crate::framing::{EsphomeConnector, FrameTransport};
 use crate::proto::{
     self, msg, BinarySensorInfo, ButtonCommand, ButtonInfo, ClimateCommand, ClimateInfo,
     ClimateStateUpdate, ConnectRequest, ConnectResponse, CoverCommand, CoverInfo, CoverStateUpdate,
-    DeviceInfo, HelloRequest, HelloResponse, LightCommand, LightInfo, LightStateUpdate, SensorInfo,
-    SensorStateUpdate, SwitchCommand, SwitchInfo, SwitchStateUpdate,
+    DeviceInfo, FanCommand, FanInfo, FanStateUpdate, HelloRequest, HelloResponse, LightCommand,
+    LightInfo, LightStateUpdate, LockCommand, LockInfo, LockStateUpdate, NumberCommand, NumberInfo,
+    NumberStateUpdate, SelectCommand, SelectInfo, SelectStateUpdate, SensorInfo, SensorStateUpdate,
+    SirenCommand, SirenInfo, SirenStateUpdate, SwitchCommand, SwitchInfo, SwitchStateUpdate,
+    TextSensorInfo, TextSensorStateUpdate, ValveCommand, ValveInfo, ValveStateUpdate,
 };
 use crate::schemas::{
-    self as esphome_schemas, sanitize_path_segment, BinarySensorReading, ButtonPress, NodeInfo,
-    SensorReading,
+    self as esphome_schemas, sanitize_path_segment, BinarySensorReading, ButtonPress, ColorState,
+    FanState, LockState, NodeInfo, NumberValue, SelectOption, SensorReading, TextSensorReading,
+    ValveState,
 };
 
 /// ESPHome API protocol major version spoken by this Adapter.
@@ -209,6 +218,13 @@ enum EntityKind {
     Climate,
     Cover,
     Button,
+    Fan,
+    Lock,
+    Valve,
+    Number,
+    Select,
+    TextSensor,
+    Siren,
 }
 
 impl EntityKind {
@@ -221,6 +237,13 @@ impl EntityKind {
             Self::Climate => "climate",
             Self::Cover => "cover",
             Self::Button => "button",
+            Self::Fan => "fan",
+            Self::Lock => "lock",
+            Self::Valve => "valve",
+            Self::Number => "number",
+            Self::Select => "select",
+            Self::TextSensor => "text_sensor",
+            Self::Siren => "siren",
         }
     }
 
@@ -233,7 +256,60 @@ impl EntityKind {
             Self::Climate => "climate",
             Self::Cover => "cover",
             Self::Button => "button",
+            Self::Fan => "fan",
+            Self::Lock => "lock",
+            Self::Valve => "valve",
+            Self::Number => "number",
+            Self::Select => "select",
+            Self::TextSensor => "text sensor",
+            Self::Siren => "siren",
         }
+    }
+}
+
+/// What discovery learned about an entity beyond its kind, needed to validate requests and
+/// shape state.
+#[derive(Debug, Clone, Default)]
+enum EntityMeta {
+    #[default]
+    Plain,
+    Light {
+        supports_rgb: bool,
+        min_mireds: f32,
+        max_mireds: f32,
+    },
+    Fan {
+        supports_speed: bool,
+        speed_count: i32,
+        supports_oscillation: bool,
+        supports_direction: bool,
+    },
+    Lock {
+        requires_code: bool,
+    },
+    Valve {
+        supports_position: bool,
+        supports_stop: bool,
+    },
+    Number {
+        min: f32,
+        max: f32,
+        step: f32,
+    },
+    Select {
+        options: Arc<[String]>,
+    },
+}
+
+impl EntityMeta {
+    fn light_supports_rgb(&self) -> bool {
+        matches!(
+            self,
+            Self::Light {
+                supports_rgb: true,
+                ..
+            }
+        )
     }
 }
 
@@ -248,6 +324,7 @@ struct MountedEntity {
     handle: ThingHandle,
     unit: Option<String>,
     device_class: Option<String>,
+    meta: EntityMeta,
     /// The ordered path every publish about this entity goes through.
     words: Arc<LastWord>,
 }
@@ -324,6 +401,12 @@ where
     let cover_glob = format!("{prefix}/cover/*");
     let climate_glob = format!("{prefix}/climate/*");
     let button_glob = format!("{prefix}/button/*");
+    let fan_glob = format!("{prefix}/fan/*");
+    let lock_glob = format!("{prefix}/lock/*");
+    let valve_glob = format!("{prefix}/valve/*");
+    let number_glob = format!("{prefix}/number/*");
+    let select_glob = format!("{prefix}/select/*");
+    let siren_glob = format!("{prefix}/siren/*");
 
     let run_cfg = config.clone();
     let run_topology = Arc::clone(&topology);
@@ -334,6 +417,14 @@ where
         .egress_local_only(config.egress_cidrs.clone())
         .register_schemas(standard::common_schemas())
         .register_schemas(esphome_schemas::esphome_schemas())
+        .register_schemas(esphome_schemas::shared_schemas())
+        .emit_typed_schema::<TextSensorReading>()
+        .bidirectional_typed_schema::<NumberValue>()
+        .bidirectional_typed_schema::<SelectOption>()
+        .bidirectional_typed_schema::<FanState>()
+        .bidirectional_typed_schema::<LockState>()
+        .bidirectional_typed_schema::<ValveState>()
+        .bidirectional_typed_schema::<ColorState>()
         .emit_typed_schema::<SensorReading>()
         .emit_typed_schema::<BinarySensorReading>()
         .emit_typed_schema::<ButtonPress>()
@@ -362,6 +453,7 @@ where
                         brightness: Some(if desired.on { 1.0 } else { 0.0 }),
                         color_temperature_mireds: None,
                         transition_length_ms: None,
+                        ..LightCommand::default()
                     };
                     let switch_state = standard::SwitchState { on: desired.on };
                     let brightness = standard::BrightnessState {
@@ -396,6 +488,7 @@ where
                         brightness: Some(level as f32),
                         color_temperature_mireds: None,
                         transition_length_ms: None,
+                        ..LightCommand::default()
                     };
                     let brightness = standard::BrightnessState { level };
                     command_entity(
@@ -420,12 +513,14 @@ where
                 async move {
                     let (kelvin, mireds) = validate_color_temperature(&desired)?;
                     let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    let (kelvin, mireds) = clamp_to_light_range(&entity.meta, kelvin, mireds);
                     let command = LightCommand {
                         key: entity.key,
                         state: None,
                         brightness: None,
                         color_temperature_mireds: Some(mireds as f32),
                         transition_length_ms: None,
+                        ..LightCommand::default()
                     };
                     let confirmed = standard::ColorTempState {
                         kelvin,
@@ -588,6 +683,309 @@ where
                         ),
                         vec![expect(&confirmed)?],
                         Confirmation::UnlessDeviceSpoke,
+                    )
+                    .await?;
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Light Things with RGB channels accept color@1.
+        .on_request_typed::<ColorState, _, _>(&light_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    if !entity.meta.light_supports_rgb() {
+                        return Err(SdkError::handler(
+                            "unsupported_color",
+                            "this light has no colour channels",
+                        ));
+                    }
+                    let previous = entity
+                        .words
+                        .last_said(&entity.path, standard::color().as_str());
+                    let (hue, saturation) = color_request(&desired, previous.as_ref())?;
+                    let rgb = convert::hs_to_rgb(hue, saturation).ok_or_else(|| {
+                        SdkError::handler("invalid_color", "colour could not be converted to RGB")
+                    })?;
+                    let wire = rgb.map(|channel| channel as f32);
+                    let command = LightCommand {
+                        key: entity.key,
+                        rgb: Some(wire),
+                        ..LightCommand::default()
+                    };
+                    let confirmed = color_state_from_rgb(wire.map(f64::from)).ok_or_else(|| {
+                        SdkError::handler("invalid_color", "colour has no hue or saturation")
+                    })?;
+                    let wanted = ColorState {
+                        hue: confirmed.hue,
+                        saturation: confirmed.saturation,
+                        ..ColorState::default()
+                    };
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout),
+                        vec![expect(&wanted)?],
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Fan Things accept switch@1 and fan@1.
+        .on_request_typed::<standard::SwitchState, _, _>(&fan_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Fan)?;
+                    let command = FanCommand {
+                        key: entity.key,
+                        state: Some(desired.on),
+                        ..FanCommand::default()
+                    };
+                    let confirmed = standard::SwitchState { on: desired.on };
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::FAN_COMMAND_REQUEST, command.encode(), timeout),
+                        vec![expect(&confirmed)?],
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        .on_request_typed::<FanState, _, _>(&fan_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Fan)?;
+                    let (command, confirmed) = build_fan_command(&entity, &desired)?;
+                    let mut expected = vec![expect(&confirmed)?];
+                    if let Some(on) = confirmed.on {
+                        expected.push(expect(&standard::SwitchState { on })?);
+                    }
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::FAN_COMMAND_REQUEST, command.encode(), timeout),
+                        expected,
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Lock Things accept only `lock@1` (SafetyClass::Critical), answered by the device.
+        .on_request_typed::<LockState, _, _>(&lock_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Lock)?;
+                    if req.schema().as_str() != standard::lock().as_str() {
+                        return Err(SdkError::handler(
+                            "unsupported_schema",
+                            "lock Things accept only lock@1",
+                        ));
+                    }
+                    if matches!(
+                        entity.meta,
+                        EntityMeta::Lock {
+                            requires_code: true
+                        }
+                    ) {
+                        return Err(SdkError::handler(
+                            "lock_requires_code",
+                            "this lock needs a code for every command, which Totem does not send",
+                        ));
+                    }
+                    let command = LockCommand {
+                        key: entity.key,
+                        command: if desired.locked {
+                            proto::lock_command::LOCK
+                        } else {
+                            proto::lock_command::UNLOCK
+                        },
+                        code: None,
+                    };
+                    let target = if desired.locked {
+                        proto::lock_state::as_str(proto::lock_state::LOCKED)
+                    } else {
+                        proto::lock_state::as_str(proto::lock_state::UNLOCKED)
+                    };
+                    let said = command_critical(
+                        &entity,
+                        Outbound::new(&slot, msg::LOCK_COMMAND_REQUEST, command.encode(), timeout),
+                        standard::lock(),
+                        |said| said.get("state").and_then(Value::as_str) == Some(target),
+                        |said| {
+                            said.get("state").and_then(Value::as_str)
+                                == Some(proto::lock_state::as_str(proto::lock_state::JAMMED))
+                        },
+                    )
+                    .await?;
+                    Ok(HandlerResponse::with_schema(standard::lock(), said))
+                }
+            }
+        })?
+        // Valve Things accept only `valve@1` (SafetyClass::Critical), answered by the device.
+        .on_request_typed::<ValveState, _, _>(&valve_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Valve)?;
+                    if req.schema().as_str() != standard::valve().as_str() {
+                        return Err(SdkError::handler(
+                            "unsupported_schema",
+                            "valve Things accept only valve@1",
+                        ));
+                    }
+                    let command = build_valve_command(&entity, &desired)?;
+                    let target = command.position.map(f64::from);
+                    let said = command_critical(
+                        &entity,
+                        Outbound::new(&slot, msg::VALVE_COMMAND_REQUEST, command.encode(), timeout),
+                        standard::valve(),
+                        move |said| valve_settled(said, target),
+                        |_| false,
+                    )
+                    .await?;
+                    Ok(HandlerResponse::with_schema(standard::valve(), said))
+                }
+            }
+        })?
+        // Number Things accept `number@1`, clamped and snapped to the device's range.
+        .on_request_typed::<NumberValue, _, _>(&number_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity =
+                        require_entity(&topology, req.path().as_str(), EntityKind::Number)?;
+                    let (min, max, step) = number_bounds(&entity.meta);
+                    let value =
+                        convert::snap_number(desired.value, min, max, step).ok_or_else(|| {
+                            SdkError::handler("invalid_value", "number value must be finite")
+                        })?;
+                    let command = NumberCommand {
+                        key: entity.key,
+                        state: value as f32,
+                    };
+                    let confirmed = number_value(&entity, value);
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(
+                            &slot,
+                            msg::NUMBER_COMMAND_REQUEST,
+                            command.encode(),
+                            timeout,
+                        ),
+                        vec![expect(&confirmed)?],
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Select Things accept `select@1` naming one of the advertised options.
+        .on_request_typed::<SelectOption, _, _>(&select_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity =
+                        require_entity(&topology, req.path().as_str(), EntityKind::Select)?;
+                    let options = select_options(&entity.meta);
+                    let option = convert::select_option(&options, &desired.option)
+                        .ok_or_else(|| {
+                            SdkError::handler(
+                                "invalid_option",
+                                format!(
+                                    "'{}' is not one of this select's options",
+                                    truncate_chars(&desired.option, 64)
+                                ),
+                            )
+                        })?
+                        .to_string();
+                    let command = SelectCommand {
+                        key: entity.key,
+                        state: option.clone(),
+                    };
+                    let confirmed = SelectOption {
+                        option,
+                        options: options.to_vec(),
+                    };
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(
+                            &slot,
+                            msg::SELECT_COMMAND_REQUEST,
+                            command.encode(),
+                            timeout,
+                        ),
+                        vec![expect(&confirmed)?],
+                        Confirmation::FromDevice,
+                    )
+                    .await?;
+                    HandlerResponse::typed(&confirmed)
+                }
+            }
+        })?
+        // Siren Things accept switch@1.
+        .on_request_typed::<standard::SwitchState, _, _>(&siren_glob, {
+            let topology = Arc::clone(&topology);
+            let slot = Arc::clone(&command_slot);
+            let timeout = config.request_timeout;
+            move |req, desired| {
+                let topology = Arc::clone(&topology);
+                let slot = Arc::clone(&slot);
+                async move {
+                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Siren)?;
+                    let command = SirenCommand {
+                        key: entity.key,
+                        state: Some(desired.on),
+                        ..SirenCommand::default()
+                    };
+                    let confirmed = standard::SwitchState { on: desired.on };
+                    command_entity(
+                        &req,
+                        &entity,
+                        Outbound::new(&slot, msg::SIREN_COMMAND_REQUEST, command.encode(), timeout),
+                        vec![expect(&confirmed)?],
+                        Confirmation::FromDevice,
                     )
                     .await?;
                     HandlerResponse::typed(&confirmed)
@@ -819,6 +1217,283 @@ fn build_climate_command(
     })
 }
 
+/// Clamps a requested colour temperature into the range the light advertised, reporting the
+/// Kelvin value that matches the mireds actually sent.
+fn clamp_to_light_range(meta: &EntityMeta, kelvin: u32, mireds: u32) -> (u32, u32) {
+    let EntityMeta::Light {
+        min_mireds,
+        max_mireds,
+        ..
+    } = meta
+    else {
+        return (kelvin, mireds);
+    };
+    let clamped = convert::clamp_mireds(mireds, *min_mireds, *max_mireds);
+    if clamped == mireds {
+        return (kelvin, mireds);
+    }
+    let kelvin = convert::mireds_to_kelvin(f64::from(clamped)).unwrap_or(kelvin);
+    (kelvin, clamped)
+}
+
+/// Resolves a `color@1` request to a hue and saturation. A request with all of `r`, `g` and
+/// `b` uses them; otherwise a missing `hue` or `saturation` keeps the light's last reported
+/// one (or red at full saturation when it never reported a colour).
+fn color_request(desired: &ColorState, previous: Option<&Value>) -> SdkResult<(f64, f64)> {
+    if let (Some(r), Some(g), Some(b)) = (desired.r, desired.g, desired.b) {
+        if r > 255 || g > 255 || b > 255 {
+            return Err(SdkError::handler(
+                "invalid_color",
+                "r, g and b must each be in 0..=255",
+            ));
+        }
+        let rgb = [r, g, b].map(|channel| f64::from(channel) / 255.0);
+        return convert::rgb_to_hs(rgb).ok_or_else(|| {
+            SdkError::handler(
+                "invalid_color",
+                "an all-dark colour has no hue; turn the light off instead",
+            )
+        });
+    }
+    if desired.hue.is_none() && desired.saturation.is_none() {
+        return Err(SdkError::handler(
+            "invalid_color",
+            "color@1 requires hue and/or saturation, or all of r, g and b",
+        ));
+    }
+    let previous_field = |field: &str| previous.and_then(|said| said.get(field)?.as_f64());
+    let hue = desired.hue.or_else(|| previous_field("hue")).unwrap_or(0.0);
+    let saturation = desired
+        .saturation
+        .or_else(|| previous_field("saturation"))
+        .unwrap_or(1.0);
+    if !hue.is_finite() || !(0.0..=360.0).contains(&hue) {
+        return Err(SdkError::handler(
+            "invalid_color",
+            "hue must be a finite number of degrees in 0.0..=360.0",
+        ));
+    }
+    validate_unit_interval(saturation, "saturation")?;
+    Ok((hue, saturation))
+}
+
+/// The `color@1` payload for normalized RGB channels: hue to a tenth of a degree, saturation
+/// to a thousandth, and the bytes.
+fn color_state_from_rgb(rgb: [f64; 3]) -> Option<ColorState> {
+    let (hue, saturation) = convert::rgb_to_hs(rgb)?;
+    let [r, g, b] = rgb.map(|channel| u32::from(convert::channel_to_byte(channel)));
+    Some(ColorState {
+        hue: Some(convert::round_to(hue, 1) % 360.0),
+        saturation: Some(convert::round_to(saturation, 3)),
+        r: Some(r),
+        g: Some(g),
+        b: Some(b),
+    })
+}
+
+fn fan_capabilities(meta: &EntityMeta) -> (bool, i32, bool, bool) {
+    match meta {
+        EntityMeta::Fan {
+            supports_speed,
+            speed_count,
+            supports_oscillation,
+            supports_direction,
+        } => (
+            *supports_speed,
+            *speed_count,
+            *supports_oscillation,
+            *supports_direction,
+        ),
+        _ => (false, 0, false, false),
+    }
+}
+
+/// Builds the command for a `fan@1` request and the state it asks for.
+fn build_fan_command(
+    entity: &MountedEntity,
+    desired: &FanState,
+) -> SdkResult<(FanCommand, FanState)> {
+    let (supports_speed, speed_count, supports_oscillation, supports_direction) =
+        fan_capabilities(&entity.meta);
+    let mut command = FanCommand {
+        key: entity.key,
+        ..FanCommand::default()
+    };
+    let mut confirmed = FanState::default();
+
+    if let Some(speed) = desired.speed {
+        if !speed.is_finite() || !(0.0..=100.0).contains(&speed) {
+            return Err(SdkError::handler(
+                "invalid_value",
+                "fan speed must be a finite percentage in 0.0..=100.0",
+            ));
+        }
+        if !supports_speed || speed_count <= 0 {
+            return Err(SdkError::handler(
+                "unsupported_fan_speed",
+                "this fan has no speed levels",
+            ));
+        }
+    }
+    match (desired.on, desired.speed) {
+        (Some(false), _) => {
+            command.state = Some(false);
+            confirmed.on = Some(false);
+        }
+        (_, Some(speed)) => {
+            let level = convert::fan_percent_to_level(speed, speed_count).unwrap_or(0);
+            if level == 0 {
+                command.state = Some(false);
+                confirmed.on = Some(false);
+            } else {
+                command.state = Some(true);
+                command.speed_level = Some(level);
+                confirmed.on = Some(true);
+                confirmed.speed = convert::fan_level_to_percent(level, speed_count);
+            }
+        }
+        (Some(true), None) => {
+            command.state = Some(true);
+            confirmed.on = Some(true);
+        }
+        (None, None) => {}
+    }
+    if let Some(oscillating) = desired.oscillating {
+        if !supports_oscillation {
+            return Err(SdkError::handler(
+                "unsupported_fan_oscillation",
+                "this fan cannot oscillate",
+            ));
+        }
+        command.oscillating = Some(oscillating);
+        confirmed.oscillating = Some(oscillating);
+    }
+    if let Some(direction) = desired.direction.as_deref() {
+        if !supports_direction {
+            return Err(SdkError::handler(
+                "unsupported_fan_direction",
+                "this fan cannot change direction",
+            ));
+        }
+        let wire = proto::fan_direction::parse(direction).ok_or_else(|| {
+            SdkError::handler(
+                "invalid_fan_direction",
+                "fan direction must be 'forward' or 'reverse'",
+            )
+        })?;
+        command.direction = Some(wire);
+        confirmed.direction = Some(proto::fan_direction::as_str(wire).to_string());
+    }
+    if command.state.is_none() && command.oscillating.is_none() && command.direction.is_none() {
+        return Err(SdkError::handler(
+            "invalid_fan_request",
+            "fan@1 requires on, speed, oscillating or direction",
+        ));
+    }
+    Ok((command, confirmed))
+}
+
+/// Builds the command for a `valve@1` request.
+fn build_valve_command(entity: &MountedEntity, desired: &ValveState) -> SdkResult<ValveCommand> {
+    let (supports_position, supports_stop) = match entity.meta {
+        EntityMeta::Valve {
+            supports_position,
+            supports_stop,
+        } => (supports_position, supports_stop),
+        _ => (false, false),
+    };
+    let mut command = ValveCommand {
+        key: entity.key,
+        ..ValveCommand::default()
+    };
+    if let Some(action) = desired.action.as_deref() {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "open" => command.position = Some(1.0),
+            "close" => command.position = Some(0.0),
+            "stop" => {
+                if !supports_stop {
+                    return Err(SdkError::handler(
+                        "unsupported_valve_action",
+                        "this valve cannot stop mid-travel",
+                    ));
+                }
+                command.stop = true;
+            }
+            other => {
+                return Err(SdkError::handler(
+                    "unsupported_valve_action",
+                    format!("unsupported valve action '{}'", truncate_chars(other, 32)),
+                ))
+            }
+        }
+    } else if let Some(position) = desired.position {
+        let position = validate_unit_interval(position, "valve position")?;
+        if !supports_position && position != 0.0 && position != 1.0 {
+            return Err(SdkError::handler(
+                "unsupported_valve_position",
+                "this valve only opens fully or closes fully",
+            ));
+        }
+        command.position = Some(position as f32);
+    } else if let Some(open) = desired.active.or(desired.on) {
+        command.position = Some(if open { 1.0 } else { 0.0 });
+    } else {
+        return Err(SdkError::handler(
+            "invalid_valve_request",
+            "valve@1 requires active, on, position or action",
+        ));
+    }
+    Ok(command)
+}
+
+/// Whether the device's `valve@1` word shows it settled where it was asked: idle, and at the
+/// target position when there was one (any idle position answers a stop).
+fn valve_settled(said: &Value, target: Option<f64>) -> bool {
+    let idle = matches!(
+        said.get("state").and_then(Value::as_str),
+        Some("open") | Some("closed")
+    );
+    let at_target = match target {
+        Some(target) => said
+            .get("position")
+            .and_then(Value::as_f64)
+            .is_some_and(|position| (position - target).abs() <= 0.01),
+        None => true,
+    };
+    idle && at_target
+}
+
+fn number_bounds(meta: &EntityMeta) -> (f32, f32, f32) {
+    match meta {
+        EntityMeta::Number { min, max, step } => (*min, *max, *step),
+        _ => (f32::NAN, f32::NAN, f32::NAN),
+    }
+}
+
+/// The `number@1` payload for `value` with the entity's advertised range.
+fn number_value(entity: &MountedEntity, value: f64) -> NumberValue {
+    let (min, max, step) = number_bounds(&entity.meta);
+    let finite = |bound: f32| {
+        let bound = f64::from(bound);
+        bound.is_finite().then(|| convert::round_to(bound, 6))
+    };
+    NumberValue {
+        value,
+        min: finite(min),
+        max: finite(max),
+        step: finite(step).filter(|step| *step > 0.0),
+        unit: entity.unit.clone(),
+        device_class: entity.device_class.clone(),
+    }
+}
+
+fn select_options(meta: &EntityMeta) -> Arc<[String]> {
+    match meta {
+        EntityMeta::Select { options } => Arc::clone(options),
+        _ => Arc::from(Vec::new()),
+    }
+}
+
 /// One command frame to send, with where to send it and how long to wait.
 struct Outbound<'a> {
     slot: &'a Mutex<Option<CommandSender>>,
@@ -928,6 +1603,65 @@ async fn command_entity(
     Ok(())
 }
 
+/// Sends one command to a Critical entity (a lock or a valve) and answers it only with the
+/// device's own word.
+///
+/// Waits, up to the command timeout, for the node to report a state that `settled` accepts,
+/// looking past transitional words (`locking`, `opening`). A word `refused` accepts
+/// (`jammed`) ends the wait at once and fails the request. Nothing is ever published on the
+/// device's behalf: when the node stays silent the request fails, and its own next report is
+/// the next word anyone sees.
+async fn command_critical(
+    entity: &MountedEntity,
+    outbound: Outbound<'_>,
+    schema: SchemaName,
+    settled: impl Fn(&Value) -> bool,
+    refused: impl Fn(&Value) -> bool,
+) -> SdkResult<Value> {
+    let words = &entity.words;
+    let path = entity.path.as_str();
+    let already = words
+        .last_said(path, schema.as_str())
+        .filter(|said| settled(said));
+    let command = words.command_started(path);
+    let window = outbound.timeout;
+    dispatch_command(
+        outbound.slot,
+        outbound.msg_type,
+        outbound.payload,
+        outbound.timeout,
+    )
+    .await?;
+    // Already there: a node pushes nothing for a command that changes nothing.
+    if let Some(said) = already {
+        return Ok(said);
+    }
+
+    match words
+        .device_word_after(path, schema.as_str(), command, window, |said| {
+            settled(said) || refused(said)
+        })
+        .await
+    {
+        Answer::Said(said) if settled(&said) => Ok(said),
+        Answer::Said(said) => Err(SdkError::handler(
+            "device_refused",
+            format!(
+                "The device did not do that. It reports {}.",
+                describe(&said)
+            ),
+        )),
+        Answer::Superseded => Err(SdkError::handler(
+            "superseded",
+            "A newer command to this device went out before it answered this one.",
+        )),
+        Answer::Silent => Err(SdkError::handler(
+            "device_unconfirmed",
+            "The device did not confirm the change in time. Nothing was reported on its behalf.",
+        )),
+    }
+}
+
 async fn dispatch_command(
     slot: &Mutex<Option<CommandSender>>,
     msg_type: u32,
@@ -975,6 +1709,7 @@ fn entity_schemas(
     kind: EntityKind,
     unit: Option<&str>,
     device_class: Option<&str>,
+    meta: &EntityMeta,
 ) -> (
     Vec<totem_adapter_sdk::totem_core::SchemaName>,
     Vec<totem_adapter_sdk::totem_core::SchemaName>,
@@ -994,18 +1729,17 @@ fn entity_schemas(
     };
 
     match kind {
-        EntityKind::Light => (
-            vec![
+        EntityKind::Light => {
+            let mut schemas = vec![
                 standard::switch(),
                 standard::brightness(),
                 standard::color_temp(),
-            ],
-            vec![
-                standard::switch(),
-                standard::brightness(),
-                standard::color_temp(),
-            ],
-        ),
+            ];
+            if meta.light_supports_rgb() {
+                schemas.push(standard::color());
+            }
+            (schemas.clone(), schemas)
+        }
         EntityKind::Switch => (vec![standard::switch()], vec![standard::switch()]),
         EntityKind::Sensor => {
             let mut emitted = vec![esphome_schemas::sensor()];
@@ -1025,6 +1759,23 @@ fn entity_schemas(
             vec![esphome_schemas::button_press()],
             vec![esphome_schemas::button_press()],
         ),
+        EntityKind::Fan => (
+            vec![standard::switch(), standard::fan()],
+            vec![standard::switch(), standard::fan()],
+        ),
+        // Critical: a lock or valve Thing accepts its own Critical schema and nothing else.
+        EntityKind::Lock => (vec![standard::lock()], vec![standard::lock()]),
+        EntityKind::Valve => (vec![standard::valve()], vec![standard::valve()]),
+        EntityKind::Number => (
+            vec![esphome_schemas::number()],
+            vec![esphome_schemas::number()],
+        ),
+        EntityKind::Select => (
+            vec![esphome_schemas::select()],
+            vec![esphome_schemas::select()],
+        ),
+        EntityKind::TextSensor => (vec![esphome_schemas::text_sensor()], Vec::new()),
+        EntityKind::Siren => (vec![standard::switch()], vec![standard::switch()]),
     }
 }
 
@@ -1060,6 +1811,21 @@ struct DiscoveredEntity<'a> {
     name: &'a str,
     unit: Option<String>,
     device_class: Option<String>,
+    meta: EntityMeta,
+}
+
+impl<'a> DiscoveredEntity<'a> {
+    fn new(kind: EntityKind, base: &'a proto::EntityBase) -> Self {
+        Self {
+            key: base.key,
+            kind,
+            object_id: &base.object_id,
+            name: &base.name,
+            unit: None,
+            device_class: None,
+            meta: EntityMeta::Plain,
+        }
+    }
 }
 
 fn mount_entity(
@@ -1076,6 +1842,7 @@ fn mount_entity(
         name,
         unit,
         device_class,
+        meta,
     } = entity;
 
     let base = if object_id.trim().is_empty() {
@@ -1104,7 +1871,7 @@ fn mount_entity(
         }
     }
 
-    let (emitted, accepted) = entity_schemas(kind, unit.as_deref(), device_class.as_deref());
+    let (emitted, accepted) = entity_schemas(kind, unit.as_deref(), device_class.as_deref(), &meta);
     let handle = match rt.thing(&path) {
         Some(handle) => handle,
         None => {
@@ -1136,6 +1903,7 @@ fn mount_entity(
             handle,
             unit,
             device_class,
+            meta,
             words,
         },
     );
@@ -1406,6 +2174,11 @@ async fn discover_entities(
                         name: &info.base.name,
                         unit: None,
                         device_class: None,
+                        meta: EntityMeta::Light {
+                            supports_rgb: info.supports_rgb(),
+                            min_mireds: info.min_mireds,
+                            max_mireds: info.max_mireds,
+                        },
                     },
                 )?;
                 discovered += 1;
@@ -1425,6 +2198,7 @@ async fn discover_entities(
                         name: &info.base.name,
                         unit: None,
                         device_class: None,
+                        meta: EntityMeta::Plain,
                     },
                 )?;
                 discovered += 1;
@@ -1444,6 +2218,7 @@ async fn discover_entities(
                         name: &info.base.name,
                         unit: non_empty(&info.unit_of_measurement),
                         device_class: non_empty(&info.device_class),
+                        meta: EntityMeta::Plain,
                     },
                 )?;
                 discovered += 1;
@@ -1463,6 +2238,7 @@ async fn discover_entities(
                         name: &info.base.name,
                         unit: None,
                         device_class: non_empty(&info.device_class),
+                        meta: EntityMeta::Plain,
                     },
                 )?;
                 discovered += 1;
@@ -1482,6 +2258,7 @@ async fn discover_entities(
                         name: &info.base.name,
                         unit: None,
                         device_class: None,
+                        meta: EntityMeta::Plain,
                     },
                 )?;
                 discovered += 1;
@@ -1501,6 +2278,7 @@ async fn discover_entities(
                         name: &info.base.name,
                         unit: None,
                         device_class: non_empty(&info.device_class),
+                        meta: EntityMeta::Plain,
                     },
                 )?;
                 discovered += 1;
@@ -1520,15 +2298,109 @@ async fn discover_entities(
                         name: &info.base.name,
                         unit: None,
                         device_class: non_empty(&info.device_class),
+                        meta: EntityMeta::Plain,
                     },
                 )?;
                 discovered += 1;
+            }
+            msg::LIST_ENTITIES_FAN_RESPONSE => {
+                let info = FanInfo::decode(&payload)?;
+                let entity = DiscoveredEntity {
+                    meta: EntityMeta::Fan {
+                        supports_speed: info.supports_speed,
+                        speed_count: info.supported_speed_count,
+                        supports_oscillation: info.supports_oscillation,
+                        supports_direction: info.supports_direction,
+                    },
+                    ..DiscoveredEntity::new(EntityKind::Fan, &info.base)
+                };
+                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+            }
+            msg::LIST_ENTITIES_LOCK_RESPONSE => {
+                let info = LockInfo::decode(&payload)?;
+                let entity = DiscoveredEntity {
+                    meta: EntityMeta::Lock {
+                        requires_code: info.requires_code,
+                    },
+                    ..DiscoveredEntity::new(EntityKind::Lock, &info.base)
+                };
+                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+            }
+            msg::LIST_ENTITIES_VALVE_RESPONSE => {
+                let info = ValveInfo::decode(&payload)?;
+                let entity = DiscoveredEntity {
+                    device_class: non_empty(&info.device_class),
+                    meta: EntityMeta::Valve {
+                        supports_position: info.supports_position,
+                        supports_stop: info.supports_stop,
+                    },
+                    ..DiscoveredEntity::new(EntityKind::Valve, &info.base)
+                };
+                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+            }
+            msg::LIST_ENTITIES_NUMBER_RESPONSE => {
+                let info = NumberInfo::decode(&payload)?;
+                let entity = DiscoveredEntity {
+                    unit: non_empty(&info.unit_of_measurement),
+                    device_class: non_empty(&info.device_class),
+                    meta: EntityMeta::Number {
+                        min: info.min_value,
+                        max: info.max_value,
+                        step: info.step,
+                    },
+                    ..DiscoveredEntity::new(EntityKind::Number, &info.base)
+                };
+                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+            }
+            msg::LIST_ENTITIES_SELECT_RESPONSE => {
+                let info = SelectInfo::decode(&payload)?;
+                let entity = DiscoveredEntity {
+                    meta: EntityMeta::Select {
+                        options: Arc::from(info.options.clone()),
+                    },
+                    ..DiscoveredEntity::new(EntityKind::Select, &info.base)
+                };
+                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+            }
+            msg::LIST_ENTITIES_TEXT_SENSOR_RESPONSE => {
+                let info = TextSensorInfo::decode(&payload)?;
+                let entity = DiscoveredEntity {
+                    device_class: non_empty(&info.device_class),
+                    ..DiscoveredEntity::new(EntityKind::TextSensor, &info.base)
+                };
+                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+            }
+            msg::LIST_ENTITIES_SIREN_RESPONSE => {
+                let info = SirenInfo::decode(&payload)?;
+                let entity = DiscoveredEntity::new(EntityKind::Siren, &info.base);
+                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
             }
             _ => {}
         }
     }
 
     tracing::debug!(entities = discovered, "ESPHome discovery completed");
+    Ok(())
+}
+
+/// Counts one discovered entity against the budget and mounts it.
+fn admit(
+    rt: &AdapterRuntime,
+    topology: &RwLock<Topology>,
+    cfg: &EsphomeConfig,
+    prefix: &str,
+    discovered: &mut usize,
+    entity: DiscoveredEntity<'_>,
+) -> SdkResult<()> {
+    ensure_discovery_budget(*discovered, cfg.max_entities)?;
+    mount_entity(
+        rt,
+        topology,
+        prefix,
+        cfg.max_entities.saturating_add(1),
+        entity,
+    )?;
+    *discovered += 1;
     Ok(())
 }
 
@@ -1651,7 +2523,14 @@ async fn handle_live_frame(
         | msg::SWITCH_STATE_RESPONSE
         | msg::LIGHT_STATE_RESPONSE
         | msg::COVER_STATE_RESPONSE
-        | msg::CLIMATE_STATE_RESPONSE => {
+        | msg::CLIMATE_STATE_RESPONSE
+        | msg::FAN_STATE_RESPONSE
+        | msg::LOCK_STATE_RESPONSE
+        | msg::VALVE_STATE_RESPONSE
+        | msg::NUMBER_STATE_RESPONSE
+        | msg::SELECT_STATE_RESPONSE
+        | msg::TEXT_SENSOR_STATE_RESPONSE
+        | msg::SIREN_STATE_RESPONSE => {
             if let Err(err) = emit_state(topology, msg_type, payload) {
                 tracing::debug!(error = %err, msg_type, "ignoring malformed ESPHome state frame");
             }
@@ -1720,9 +2599,130 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
                 emit_climate(&entity, &update);
             }
         }
+        msg::FAN_STATE_RESPONSE => {
+            let update = FanStateUpdate::decode(payload)?;
+            let entity = topology.read().entity(EntityKind::Fan, update.key);
+            if let Some(entity) = entity {
+                entity.say(&standard::SwitchState { on: update.state });
+                entity.say(&fan_state_from_update(&entity.meta, &update));
+            }
+        }
+        msg::LOCK_STATE_RESPONSE => {
+            let update = LockStateUpdate::decode(payload)?;
+            let entity = topology.read().entity(EntityKind::Lock, update.key);
+            if let (Some(entity), Some(state)) = (entity, lock_state_from_update(&update)) {
+                entity.say(&state);
+            }
+        }
+        msg::VALVE_STATE_RESPONSE => {
+            let update = ValveStateUpdate::decode(payload)?;
+            let entity = topology.read().entity(EntityKind::Valve, update.key);
+            if let (Some(entity), Some(state)) = (entity, valve_state_from_update(&update)) {
+                entity.say(&state);
+            }
+        }
+        msg::NUMBER_STATE_RESPONSE => {
+            let update = NumberStateUpdate::decode(payload)?;
+            if update.missing_state || !update.state.is_finite() {
+                return Ok(());
+            }
+            let entity = topology.read().entity(EntityKind::Number, update.key);
+            if let Some(entity) = entity {
+                let value = convert::round_to(f64::from(update.state), 6);
+                entity.say(&number_value(&entity, value));
+            }
+        }
+        msg::SELECT_STATE_RESPONSE => {
+            let update = SelectStateUpdate::decode(payload)?;
+            if update.missing_state {
+                return Ok(());
+            }
+            let entity = topology.read().entity(EntityKind::Select, update.key);
+            if let Some(entity) = entity {
+                entity.say(&SelectOption {
+                    option: update.state,
+                    options: select_options(&entity.meta).to_vec(),
+                });
+            }
+        }
+        msg::TEXT_SENSOR_STATE_RESPONSE => {
+            let update = TextSensorStateUpdate::decode(payload)?;
+            if update.missing_state {
+                return Ok(());
+            }
+            let entity = topology.read().entity(EntityKind::TextSensor, update.key);
+            if let Some(entity) = entity {
+                entity.say(&TextSensorReading {
+                    text: update.state,
+                    device_class: entity.device_class.clone(),
+                });
+            }
+        }
+        msg::SIREN_STATE_RESPONSE => {
+            let update = SirenStateUpdate::decode(payload)?;
+            let entity = topology.read().entity(EntityKind::Siren, update.key);
+            if let Some(entity) = entity {
+                entity.say(&standard::SwitchState { on: update.state });
+            }
+        }
         _ => {}
     }
     Ok(())
+}
+
+/// The `fan@1` payload for one device state frame: `oscillating`, `direction` and `speed`
+/// only when the fan advertised them.
+fn fan_state_from_update(meta: &EntityMeta, update: &FanStateUpdate) -> FanState {
+    let (supports_speed, speed_count, supports_oscillation, supports_direction) =
+        fan_capabilities(meta);
+    FanState {
+        on: Some(update.state),
+        speed: if supports_speed {
+            convert::fan_level_to_percent(update.speed_level, speed_count)
+        } else {
+            None
+        },
+        oscillating: supports_oscillation.then_some(update.oscillating),
+        direction: supports_direction
+            .then(|| proto::fan_direction::as_str(update.direction).to_string()),
+    }
+}
+
+/// The `lock@1` payload for one device state frame, or `None` when the lock reports no
+/// state (`LOCK_STATE_NONE`, or a value this Adapter does not know). Only `LOCKED` is
+/// reported as locked.
+fn lock_state_from_update(update: &LockStateUpdate) -> Option<LockState> {
+    let word = proto::lock_state::as_str(update.state);
+    if word == "unknown" {
+        return None;
+    }
+    Some(LockState {
+        locked: proto::lock_state::is_locked(update.state),
+        state: Some(Value::String(word.to_string())),
+    })
+}
+
+/// The `valve@1` payload for one device state frame, or `None` for a position outside
+/// `0.0..=1.0`. A key-only frame is a closed, idle valve (the proto3 defaults).
+fn valve_state_from_update(update: &ValveStateUpdate) -> Option<ValveState> {
+    let position = f64::from(update.position);
+    if !position.is_finite() || !(0.0..=1.0).contains(&position) {
+        return None;
+    }
+    let state = match update.current_operation {
+        proto::valve_operation::OPENING => "opening",
+        proto::valve_operation::CLOSING => "closing",
+        _ if position <= 0.0 => "closed",
+        _ => "open",
+    };
+    let active = position > 0.0 || update.current_operation == proto::valve_operation::OPENING;
+    Some(ValveState {
+        active: Some(active),
+        on: Some(active),
+        position: Some(convert::round_to(position, 4)),
+        state: Some(state.to_string()),
+        action: None,
+    })
 }
 
 fn emit_sensor(entity: &MountedEntity, value: f32) {
@@ -1793,14 +2793,25 @@ fn emit_light(entity: &MountedEntity, update: &LightStateUpdate) {
     entity.say(&standard::SwitchState { on: update.state });
     entity.say(&standard::BrightnessState { level });
 
-    let mireds = f64::from(update.color_temperature);
-    if mireds.is_finite() && mireds >= 1.0 {
-        let kelvin = 1_000_000.0 / mireds;
-        if kelvin.is_finite() && (1000.0..=20000.0).contains(&kelvin) {
+    // A light reports its last colour temperature even while it shows RGB, so the
+    // temperature is only its state when the active mode carries one.
+    let mode = update.color_mode;
+    if mode == proto::color_mode::UNKNOWN || proto::color_mode::has_color_temperature(mode) {
+        let mireds = f64::from(update.color_temperature);
+        if let Some(kelvin) = convert::mireds_to_kelvin(mireds) {
             entity.say(&standard::ColorTempState {
-                kelvin: kelvin.round() as u32,
+                kelvin,
                 mireds: Some(mireds.round() as u32),
             });
+        }
+    }
+
+    let rgb = [update.red, update.green, update.blue].map(f64::from);
+    let shows_rgb = proto::color_mode::has_rgb(mode)
+        || (mode == proto::color_mode::UNKNOWN && rgb.iter().any(|channel| *channel > 0.0));
+    if shows_rgb && entity.meta.light_supports_rgb() {
+        if let Some(color) = color_state_from_rgb(rgb) {
+            entity.say(&color);
         }
     }
 }
