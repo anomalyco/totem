@@ -35,8 +35,15 @@ pub enum ManifestError {
         secret_handle: String,
         egress: String,
     },
+    #[error(
+        "an adapter that sends datagrams on the local network cannot also reach the internet ('{egress}'): local datagrams never stack with internet egress"
+    )]
+    LocalNetworkAndInternetEgress { egress: String },
     #[error("invalid manifest configuration: {0}")]
     Invalid(String),
+    /// A profile of traits is not one the hub can mount; the message is one plain sentence.
+    #[error("{0}")]
+    InvalidDeviceProfile(String),
 }
 
 /// Errors returned by `totem-core` operations.

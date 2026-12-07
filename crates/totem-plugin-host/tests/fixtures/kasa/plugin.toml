@@ -1,0 +1,18 @@
+id = "kasa"
+name = "TP-Link Kasa"
+category = "energy"
+summary = "Kasa smart plugs and power strips that answer on your own network."
+
+[udp]
+port = 9999
+
+[discovery]
+broadcast = true
+targets = "devices"
+
+[poll]
+every_secs = 10
+
+[profiles]
+plug = ["switch"]
+metered = ["switch", "power", "energy"]

@@ -13,12 +13,18 @@
 //!   response includes any non-identity `Content-Encoding`
 //! - Response body, response header, and error message redaction of exact secret values
 //! - Clamped request timeouts (`max_timeout`) and metadata-only audit event emission
+//! - Per-plugin host-owned auth ([`HttpAuth`]: RFC 7616 digest with SHA-256 and an MD5
+//!   fallback, basic, bearer), `secret://` placeholders as whole query values, an unset
+//!   optional secret left out ([`UnsetSecret::Omit`]), and no secret over plain `http` unless
+//!   the plugin's manifest says `cleartext` ([`EgressOptions`])
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use bytes::Bytes;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -27,9 +33,10 @@ use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use parking_lot::RwLock;
+use rand_core::{OsRng, RngCore};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use totem_core::{AdapterManifest, SandboxCapability, SecretMode};
@@ -43,7 +50,7 @@ use crate::network::{
 use crate::oauth::{HttpOAuthRefresher, OAuthBroker};
 use crate::secret::{
     find_secret_placeholders, normalize_secret_name, redact_bytes, redact_str, SecretEntry,
-    SecretKind, SecretValue,
+    SecretKind, SecretValue, SECRET_SCHEME_PREFIX,
 };
 use crate::store::VaultStore;
 
@@ -102,6 +109,74 @@ impl Default for EgressBrokerConfig {
             max_response_bytes: 4 * 1024 * 1024,
             default_timeout: Duration::from_secs(15),
             max_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// How the broker proves who a plugin is to a device or service. The secret is read host-side
+/// from the vault; the plugin only ever names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpAuth {
+    /// RFC 7616 digest, answered when the device challenges with a 401: SHA-256 when offered,
+    /// MD5 when that is all an older device offers. The password itself never leaves the hub.
+    Digest { user: String, secret: String },
+    /// `Authorization: Basic`, sent with every request.
+    Basic { user: String, secret: String },
+    /// `Authorization: Bearer`, sent with every request.
+    Bearer { secret: String },
+}
+
+impl HttpAuth {
+    /// The secret's handle or name (`secret://password` or `password`).
+    pub fn secret(&self) -> &str {
+        match self {
+            Self::Digest { secret, .. } | Self::Basic { secret, .. } | Self::Bearer { secret } => {
+                secret
+            }
+        }
+    }
+}
+
+/// What a `secret://` placeholder naming a secret nobody set means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsetSecret {
+    /// The request is refused with [`VaultError::SecretNotFound`].
+    Refuse,
+    /// The header or query pair naming it is removed, and auth with it is not attempted: an
+    /// optional password left empty.
+    Omit,
+}
+
+/// Per-plugin rules for one [`EgressBroker::execute_with`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressOptions {
+    /// Auth the host performs.
+    pub auth: Option<HttpAuth>,
+    /// Whether a secret may travel over plain `http` (a header, a query value, basic or
+    /// bearer). Digest needs no permission: its password is never sent.
+    pub allow_cleartext_secrets: bool,
+    /// What an unset secret means.
+    pub unset_secret: UnsetSecret,
+}
+
+impl EgressOptions {
+    /// The broker's original rules, kept by [`EgressBroker::execute`]: no auth, a missing
+    /// secret is an error, and plain `http` is allowed.
+    pub fn legacy() -> Self {
+        Self {
+            auth: None,
+            allow_cleartext_secrets: true,
+            unset_secret: UnsetSecret::Refuse,
+        }
+    }
+
+    /// A plugin's rules: the auth its manifest declares, plain `http` only when it says
+    /// `cleartext = true`, and an unset secret left out.
+    pub fn plugin(auth: Option<HttpAuth>, cleartext: bool) -> Self {
+        Self {
+            auth,
+            allow_cleartext_secrets: cleartext,
+            unset_secret: UnsetSecret::Omit,
         }
     }
 }
@@ -215,10 +290,31 @@ impl EgressBroker {
     }
 
     /// Executes an outbound HTTP request on behalf of `manifest`.
+    ///
+    /// The broker's original rules: no host-owned auth, a `secret://` placeholder whose secret
+    /// is missing is an error, and a secret may travel over plain `http` (the manifest's own
+    /// ranges and hosts still bind it). A plugin goes through [`EgressBroker::execute_with`].
     pub async fn execute(
         &self,
         manifest: &AdapterManifest,
         request: EgressRequest,
+    ) -> Result<EgressResponse, VaultError> {
+        self.execute_with(manifest, request, &EgressOptions::legacy())
+            .await
+    }
+
+    /// Executes an outbound HTTP request on behalf of `manifest` under `options`: the
+    /// host-owned [`HttpAuth`], whether a secret may cross the network unencrypted, and what an
+    /// unset secret means.
+    ///
+    /// `secret://<name>` is replaced in header values (anywhere in the value) and in query
+    /// values (the whole value only). With [`UnsetSecret::Omit`], a header or query pair naming
+    /// a secret nobody set is removed, and auth whose secret is unset is not attempted.
+    pub async fn execute_with(
+        &self,
+        manifest: &AdapterManifest,
+        request: EgressRequest,
+        options: &EgressOptions,
     ) -> Result<EgressResponse, VaultError> {
         // 1. Always enforce Exfiltration Triangle invariant on the manifest first.
         if let Err(err) = manifest.validate() {
@@ -260,27 +356,92 @@ impl EgressBroker {
             return Err(err);
         }
 
-        // 2. Resolve and inject `secret://<name>` header placeholders strictly for initial_host.
+        let deny = |err: VaultError, secret: Option<&str>| {
+            self.emit_audit(
+                manifest,
+                "egress",
+                "deny",
+                Some(&initial_host),
+                secret,
+                Some(&err.to_string()),
+            );
+            err
+        };
+
         let mut injected_secrets: Vec<SecretValue> = Vec::new();
         let mut injected_secret_names: Vec<String> = Vec::new();
         let mut injected_header_names: HashSet<String> = HashSet::new();
+        // Secrets that would travel as they are (a header, a query value, basic or bearer):
+        // the cleartext guard counts these, not a digest password, which never leaves.
+        let mut sent_as_is = false;
+
+        // 2. Resolve `secret://<name>` placeholders that are whole query values.
+        // Decoded first: a placeholder may arrive percent-encoded (`secret%3A%2F%2Ftoken`).
+        let pairs: Vec<(String, String)> = current_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if pairs
+            .iter()
+            .any(|(k, v)| k.contains(SECRET_SCHEME_PREFIX) || v.contains(SECRET_SCHEME_PREFIX))
+        {
+            let mut rebuilt: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+            for (key, value) in pairs {
+                if key.contains(SECRET_SCHEME_PREFIX) {
+                    return Err(deny(VaultError::InvalidPlaceholder(key), None));
+                }
+                let placeholders = find_secret_placeholders(&value).map_err(|e| deny(e, None))?;
+                if placeholders.is_empty() {
+                    rebuilt.push((key, value));
+                    continue;
+                }
+                let whole = placeholders.len() == 1
+                    && placeholders[0].0 == 0
+                    && placeholders[0].1 == value.len();
+                if !whole {
+                    return Err(deny(
+                        VaultError::InvalidPlaceholder(format!(
+                            "a secret in the query must be the whole value of '{key}'"
+                        )),
+                        None,
+                    ));
+                }
+                let secret_name = placeholders[0].2.clone();
+                match self
+                    .resolve_injectable_secret(manifest, &secret_name, &initial_host, options)
+                    .await
+                {
+                    Ok(Some(entry)) => {
+                        let secret_str = entry.value.as_str()?.to_string();
+                        rebuilt.push((key, secret_str));
+                        injected_secrets.push(entry.value);
+                        injected_secret_names.push(secret_name);
+                        sent_as_is = true;
+                    }
+                    // Unset and optional: the pair is removed.
+                    Ok(None) => {}
+                    Err(err) => return Err(deny(err, Some(&secret_name))),
+                }
+            }
+            if rebuilt.is_empty() {
+                current_url.set_query(None);
+            } else {
+                current_url
+                    .query_pairs_mut()
+                    .clear()
+                    .extend_pairs(rebuilt.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            }
+        }
+
+        // 3. Resolve and inject `secret://<name>` header placeholders strictly for initial_host.
         let mut resolved_headers: Vec<(String, String)> = Vec::with_capacity(request.headers.len());
 
-        for (raw_name, raw_value) in &request.headers {
-            let placeholders = match find_secret_placeholders(raw_value) {
-                Ok(p) => p,
-                Err(err) => {
-                    self.emit_audit(
-                        manifest,
-                        "egress",
-                        "deny",
-                        Some(&initial_host),
-                        None,
-                        Some(&err.to_string()),
-                    );
-                    return Err(err);
-                }
-            };
+        'headers: for (raw_name, raw_value) in &request.headers {
+            // The host owns auth when the plugin declares it: a guest's own is dropped.
+            if options.auth.is_some() && raw_name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            let placeholders = find_secret_placeholders(raw_value).map_err(|e| deny(e, None))?;
             if placeholders.is_empty() {
                 resolved_headers.push((raw_name.clone(), raw_value.clone()));
                 continue;
@@ -288,75 +449,101 @@ impl EgressBroker {
 
             let mut expanded = String::with_capacity(raw_value.len() + 64);
             let mut last = 0usize;
+            let mut header_secrets: Vec<(SecretValue, String)> = Vec::new();
             for (start, end, secret_name) in placeholders {
                 expanded.push_str(&raw_value[last..start]);
                 let entry = match self
-                    .resolve_authorized_secret(manifest, &secret_name, &initial_host)
+                    .resolve_injectable_secret(manifest, &secret_name, &initial_host, options)
                     .await
                 {
-                    Ok(e) => e,
-                    Err(err) => {
-                        self.emit_audit(
-                            manifest,
-                            "egress",
-                            "deny",
-                            Some(&initial_host),
-                            Some(&secret_name),
-                            Some(&err.to_string()),
-                        );
-                        return Err(err);
-                    }
+                    Ok(Some(entry)) => entry,
+                    // Unset and optional: the header is removed.
+                    Ok(None) => continue 'headers,
+                    Err(err) => return Err(deny(err, Some(&secret_name))),
                 };
-
-                // Refuse header injection of HMAC signing keys (strict kind separation).
-                if matches!(entry.metadata.kind, SecretKind::HmacSigningKey) {
-                    let err = VaultError::SecretKindMismatch {
-                        secret_name: secret_name.clone(),
-                        expected: "header-injectable token".to_string(),
-                        actual: entry.metadata.kind.kind_label().to_string(),
-                    };
-                    self.emit_audit(
-                        manifest,
-                        "egress",
-                        "deny",
-                        Some(&initial_host),
-                        Some(&secret_name),
-                        Some(&err.to_string()),
-                    );
-                    return Err(err);
-                }
-
                 let secret_str = entry.value.as_str()?;
                 expanded.push_str(secret_str);
-                injected_secrets.push(entry.value);
-                injected_secret_names.push(secret_name);
+                header_secrets.push((entry.value, secret_name));
                 last = end;
             }
             expanded.push_str(&raw_value[last..]);
-
+            for (value, name) in header_secrets {
+                injected_secrets.push(value);
+                injected_secret_names.push(name);
+            }
+            sent_as_is = true;
             injected_header_names.insert(raw_name.to_ascii_lowercase());
             resolved_headers.push((raw_name.clone(), expanded));
+        }
+
+        // 4. Host-owned auth: the secret is read here and never handed to the adapter.
+        let mut digest: Option<(String, SecretValue)> = None;
+        if let Some(auth) = &options.auth {
+            let secret_name = normalize_secret_name(auth.secret())
+                .map_err(|e| deny(e, None))?
+                .to_string();
+            let entry = self
+                .resolve_injectable_secret(manifest, &secret_name, &initial_host, options)
+                .await
+                .map_err(|e| deny(e, Some(&secret_name)))?;
+            if let Some(entry) = entry {
+                match auth {
+                    HttpAuth::Basic { user, .. } => {
+                        let pair = format!("{user}:{}", entry.value.as_str()?);
+                        resolved_headers.push((
+                            "Authorization".to_string(),
+                            format!("Basic {}", BASE64_STANDARD.encode(pair.as_bytes())),
+                        ));
+                        injected_header_names.insert("authorization".to_string());
+                        sent_as_is = true;
+                        injected_secrets.push(SecretValue::from_utf8(
+                            BASE64_STANDARD.encode(pair.as_bytes()),
+                        ));
+                        injected_secrets.push(entry.value);
+                    }
+                    HttpAuth::Bearer { .. } => {
+                        resolved_headers.push((
+                            "Authorization".to_string(),
+                            format!("Bearer {}", entry.value.as_str()?),
+                        ));
+                        injected_header_names.insert("authorization".to_string());
+                        sent_as_is = true;
+                        injected_secrets.push(entry.value);
+                    }
+                    HttpAuth::Digest { user, .. } => {
+                        injected_secrets.push(entry.value.clone());
+                        digest = Some((user.clone(), entry.value));
+                    }
+                }
+                injected_secret_names.push(secret_name);
+            }
         }
 
         let has_injected_secrets = !injected_secrets.is_empty();
         let primary_secret_name = injected_secret_names.first().map(String::as_str);
 
-        // 3. Anti-bypass hardening when secrets are injected:
+        // 5. A secret that would cross the network unencrypted needs the manifest's word.
+        if sent_as_is
+            && !options.allow_cleartext_secrets
+            && !current_url.scheme().eq_ignore_ascii_case("https")
+        {
+            return Err(deny(
+                VaultError::InvalidUrl {
+                    url: request.url.clone(),
+                    reason: "this would send a secret across the network unencrypted; the plugin must say [http] cleartext = true, or use digest".to_string(),
+                },
+                primary_secret_name,
+            ));
+        }
+
+        // 6. Anti-bypass hardening when secrets are injected:
         //    reject TRACE, strip Range/If-Range/TE/Accept-Encoding, force Accept-Encoding: identity.
         if has_injected_secrets {
             if current_method == Method::TRACE {
                 let err = VaultError::InvalidMethod(
                     "TRACE is forbidden on secret-injected requests".to_string(),
                 );
-                self.emit_audit(
-                    manifest,
-                    "egress",
-                    "deny",
-                    Some(&initial_host),
-                    primary_secret_name,
-                    Some(&err.to_string()),
-                );
-                return Err(err);
+                return Err(deny(err, primary_secret_name));
             }
 
             resolved_headers.retain(|(name, _)| {
@@ -372,17 +559,55 @@ impl EgressBroker {
             .map(|ms| Duration::from_millis(ms.max(1)).min(self.config.max_timeout))
             .unwrap_or_else(|| self.config.default_timeout.min(self.config.max_timeout));
 
-        let result = tokio::time::timeout(
-            timeout,
+        let result = tokio::time::timeout(timeout, async {
+            let response = self
+                .execute_redirect_loop(
+                    manifest,
+                    &mut current_url,
+                    &mut current_method,
+                    &mut resolved_headers,
+                    &mut current_body,
+                    &injected_header_names,
+                )
+                .await?;
+            let Some((user, password)) = &digest else {
+                return Ok(response);
+            };
+            if response.status != StatusCode::UNAUTHORIZED.as_u16() {
+                return Ok(response);
+            }
+            // 7. RFC 7616: answer the device's challenge once, SHA-256 preferred.
+            let Some(challenge) = pick_digest_challenge(&response.headers) else {
+                return Ok(response);
+            };
+            let uri = match current_url.query() {
+                Some(q) => format!("{}?{q}", current_url.path()),
+                None => current_url.path().to_string(),
+            };
+            let Some(authorization) = digest_authorization(
+                &challenge,
+                current_method.as_str(),
+                &uri,
+                user,
+                password.as_str()?,
+                &fresh_cnonce(),
+            ) else {
+                return Ok(response);
+            };
+            let mut answered = injected_header_names.clone();
+            answered.insert("authorization".to_string());
+            resolved_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+            resolved_headers.push(("Authorization".to_string(), authorization));
             self.execute_redirect_loop(
                 manifest,
                 &mut current_url,
                 &mut current_method,
                 &mut resolved_headers,
                 &mut current_body,
-                &injected_header_names,
-            ),
-        )
+                &answered,
+            )
+            .await
+        })
         .await;
 
         let secret_slices: Vec<&[u8]> = injected_secrets.iter().map(|s| s.as_bytes()).collect();
@@ -392,42 +617,18 @@ impl EgressBroker {
                 let err = VaultError::Timeout {
                     timeout_ms: timeout.as_millis() as u64,
                 };
-                self.emit_audit(
-                    manifest,
-                    "egress",
-                    "deny",
-                    Some(&initial_host),
-                    primary_secret_name,
-                    Some(&err.to_string()),
-                );
-                Err(err)
+                Err(deny(err, primary_secret_name))
             }
             Ok(Err(err)) => {
                 let redacted = redact_error(err, &secret_slices);
-                self.emit_audit(
-                    manifest,
-                    "egress",
-                    "deny",
-                    Some(&initial_host),
-                    primary_secret_name,
-                    Some(&redacted.to_string()),
-                );
-                Err(redacted)
+                Err(deny(redacted, primary_secret_name))
             }
             Ok(Ok(mut response)) => {
                 // Fail closed if upstream returned a non-identity Content-Encoding on a
                 // secret-injected request (blocks compressed-body redaction bypass).
                 if has_injected_secrets {
                     if let Err(err) = validate_identity_content_encoding(&response.headers) {
-                        self.emit_audit(
-                            manifest,
-                            "egress",
-                            "deny",
-                            Some(&initial_host),
-                            primary_secret_name,
-                            Some(&err.to_string()),
-                        );
-                        return Err(err);
+                        return Err(deny(err, primary_secret_name));
                     }
                 }
 
@@ -450,6 +651,36 @@ impl EgressBroker {
                 Ok(response)
             }
         }
+    }
+
+    /// The secret `secret_name` for a header, a query value or auth, or `None` when nobody set
+    /// it and `options` lets an unset secret be left out.
+    async fn resolve_injectable_secret(
+        &self,
+        manifest: &AdapterManifest,
+        secret_name: &str,
+        host: &str,
+        options: &EgressOptions,
+    ) -> Result<Option<SecretEntry>, VaultError> {
+        let entry = match self
+            .resolve_authorized_secret(manifest, secret_name, host)
+            .await
+        {
+            Ok(entry) => entry,
+            Err(VaultError::SecretNotFound { .. }) if options.unset_secret == UnsetSecret::Omit => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        // Refuse injection of HMAC signing keys (strict kind separation).
+        if matches!(entry.metadata.kind, SecretKind::HmacSigningKey) {
+            return Err(VaultError::SecretKindMismatch {
+                secret_name: secret_name.to_string(),
+                expected: "header-injectable token".to_string(),
+                actual: entry.metadata.kind.kind_label().to_string(),
+            });
+        }
+        Ok(Some(entry))
     }
 
     /// Computes a host-side HMAC-SHA256 digest using a sealed [`SecretKind::HmacSigningKey`]
@@ -919,5 +1150,398 @@ fn redact_error(err: VaultError, secrets: &[&[u8]]) -> VaultError {
             reason: redact_str(&reason, secrets),
         },
         other => other,
+    }
+}
+
+/// One parsed `WWW-Authenticate: Digest` challenge.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DigestChallenge {
+    pub realm: String,
+    pub nonce: String,
+    pub opaque: Option<String>,
+    /// `SHA-256`, `MD5`, or their `-sess` forms; absent means MD5.
+    pub algorithm: String,
+    /// Whether the server offers `qop=auth`.
+    pub qop_auth: bool,
+}
+
+/// The hash a digest algorithm names, or `None` for one this broker does not speak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigestHash {
+    Sha256,
+    Md5,
+}
+
+impl DigestChallenge {
+    fn hash(&self) -> Option<(DigestHash, bool)> {
+        let algorithm = self.algorithm.to_ascii_uppercase();
+        let (base, sess) = match algorithm.strip_suffix("-SESS") {
+            Some(base) => (base.to_string(), true),
+            None => (algorithm, false),
+        };
+        match base.as_str() {
+            "" | "MD5" => Some((DigestHash::Md5, sess)),
+            "SHA-256" => Some((DigestHash::Sha256, sess)),
+            _ => None,
+        }
+    }
+}
+
+/// Parses one header value as a digest challenge.
+pub fn parse_digest_challenge(header: &str) -> Option<DigestChallenge> {
+    let trimmed = header.trim_start();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("digest ") {
+        return None;
+    }
+    let mut challenge = DigestChallenge::default();
+    let mut have_realm = false;
+    for (key, value) in parse_auth_params(&trimmed[7..]) {
+        match key.to_ascii_lowercase().as_str() {
+            "realm" => {
+                challenge.realm = value;
+                have_realm = true;
+            }
+            "nonce" => challenge.nonce = value,
+            "opaque" => challenge.opaque = Some(value),
+            "algorithm" => challenge.algorithm = value,
+            "qop" => {
+                challenge.qop_auth = value
+                    .split(',')
+                    .any(|q| q.trim().eq_ignore_ascii_case("auth"));
+            }
+            _ => {}
+        }
+    }
+    (have_realm && !challenge.nonce.is_empty()).then_some(challenge)
+}
+
+/// Splits `k=v, k="quoted, value"` into pairs, undoing `\\` escapes inside quotes.
+fn parse_auth_params(input: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == ',' || bytes[i].is_whitespace()) {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != '=' && bytes[i] != ',' {
+            i += 1;
+        }
+        let key: String = bytes[key_start..i]
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if i >= bytes.len() || bytes[i] != '=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == '"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != '"' {
+                if bytes[i] == '\\' && i + 1 < bytes.len() {
+                    i += 1;
+                }
+                value.push(bytes[i]);
+                i += 1;
+            }
+            i += 1;
+        } else {
+            while i < bytes.len() && bytes[i] != ',' {
+                value.push(bytes[i]);
+                i += 1;
+            }
+            value = value.trim().to_string();
+        }
+        if !key.is_empty() {
+            out.push((key, value));
+        }
+    }
+    out
+}
+
+/// The best digest challenge among a response's headers: SHA-256 over MD5.
+fn pick_digest_challenge(headers: &[(String, String)]) -> Option<DigestChallenge> {
+    let mut best: Option<DigestChallenge> = None;
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("www-authenticate") {
+            continue;
+        }
+        let Some(challenge) = parse_digest_challenge(value) else {
+            continue;
+        };
+        let Some((hash, _)) = challenge.hash() else {
+            continue;
+        };
+        let better = match &best {
+            None => true,
+            Some(current) => {
+                hash == DigestHash::Sha256
+                    && current.hash().map(|(h, _)| h) != Some(DigestHash::Sha256)
+            }
+        };
+        if better {
+            best = Some(challenge);
+        }
+    }
+    best
+}
+
+fn fresh_cnonce() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    hex(&bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn digest_hex(hash: DigestHash, input: &str) -> String {
+    match hash {
+        DigestHash::Sha256 => hex(&Sha256::digest(input.as_bytes())),
+        DigestHash::Md5 => hex(&md5(input.as_bytes())),
+    }
+}
+
+/// The `response` value of RFC 7616 for one request (`nc` is `00000001`: one answer per
+/// challenge). `None` for an algorithm this broker does not speak.
+#[allow(clippy::too_many_arguments)]
+pub fn digest_response(
+    challenge: &DigestChallenge,
+    method: &str,
+    uri: &str,
+    user: &str,
+    password: &str,
+    nc: &str,
+    cnonce: &str,
+) -> Option<String> {
+    let (hash, sess) = challenge.hash()?;
+    let mut ha1 = digest_hex(hash, &format!("{user}:{}:{password}", challenge.realm));
+    if sess {
+        ha1 = digest_hex(hash, &format!("{ha1}:{}:{cnonce}", challenge.nonce));
+    }
+    let ha2 = digest_hex(hash, &format!("{method}:{uri}"));
+    Some(if challenge.qop_auth {
+        digest_hex(
+            hash,
+            &format!("{ha1}:{}:{nc}:{cnonce}:auth:{ha2}", challenge.nonce),
+        )
+    } else {
+        digest_hex(hash, &format!("{ha1}:{}:{ha2}", challenge.nonce))
+    })
+}
+
+fn quote(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The `Authorization` header answering `challenge` for one request.
+pub fn digest_authorization(
+    challenge: &DigestChallenge,
+    method: &str,
+    uri: &str,
+    user: &str,
+    password: &str,
+    cnonce: &str,
+) -> Option<String> {
+    const NC: &str = "00000001";
+    let response = digest_response(challenge, method, uri, user, password, NC, cnonce)?;
+    let algorithm = if challenge.algorithm.is_empty() {
+        "MD5".to_string()
+    } else {
+        challenge.algorithm.clone()
+    };
+    let mut header = format!(
+        "Digest username=\"{}\", realm=\"{}\", nonce=\"{}\", uri=\"{}\", algorithm={algorithm}, response=\"{response}\"",
+        quote(user),
+        quote(&challenge.realm),
+        quote(&challenge.nonce),
+        quote(uri),
+    );
+    if challenge.qop_auth {
+        header.push_str(&format!(
+            ", qop=auth, nc={NC}, cnonce=\"{}\"",
+            quote(cnonce)
+        ));
+    }
+    if let Some(opaque) = &challenge.opaque {
+        header.push_str(&format!(", opaque=\"{}\"", quote(opaque)));
+    }
+    Some(header)
+}
+
+/// MD5 (RFC 1321), only for answering digest challenges from older devices.
+fn md5(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let k: Vec<u32> = (0..64)
+        .map(|i: u32| ((f64::from(i) + 1.0).sin().abs() * 4_294_967_296.0) as u32)
+        .collect();
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    let mut message = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (blocks, _) = message.as_chunks::<64>();
+    for block in blocks {
+        let mut m = [0u32; 16];
+        for (slot, word) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_le_bytes(*word);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let rotated = a
+                .wrapping_add(f)
+                .wrapping_add(k[i])
+                .wrapping_add(m[g])
+                .rotate_left(S[i]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(rotated);
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn md5_matches_rfc_1321() {
+        assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            hex(&md5(b"The quick brown fox jumps over the lazy dog")),
+            "9e107d9d372bb6826bd81d3542a419d6"
+        );
+        let long = vec![b'a'; 1000];
+        assert_eq!(hex(&md5(&long)), "cabe45dcc9ae5b66ba86600cca6b8ba8");
+    }
+
+    fn rfc_7616_challenge(algorithm: &str) -> DigestChallenge {
+        parse_digest_challenge(&format!(
+            "Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm={algorithm}, nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\""
+        ))
+        .expect("the RFC's challenge parses")
+    }
+
+    #[test]
+    fn digest_matches_rfc_7616_examples() {
+        let cnonce = "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ";
+        let md5 = rfc_7616_challenge("MD5");
+        assert!(md5.qop_auth);
+        assert_eq!(
+            digest_response(
+                &md5,
+                "GET",
+                "/dir/index.html",
+                "Mufasa",
+                "Circle of Life",
+                "00000001",
+                cnonce
+            )
+            .unwrap(),
+            "8ca523f5e9506fed4657c9700eebdbec"
+        );
+        let sha = rfc_7616_challenge("SHA-256");
+        assert_eq!(
+            digest_response(
+                &sha,
+                "GET",
+                "/dir/index.html",
+                "Mufasa",
+                "Circle of Life",
+                "00000001",
+                cnonce
+            )
+            .unwrap(),
+            "753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1"
+        );
+        let header = digest_authorization(
+            &sha,
+            "GET",
+            "/dir/index.html",
+            "Mufasa",
+            "Circle of Life",
+            cnonce,
+        )
+        .unwrap();
+        assert!(header.starts_with("Digest username=\"Mufasa\""), "{header}");
+        assert!(header.contains("algorithm=SHA-256"), "{header}");
+        assert!(header.contains("qop=auth, nc=00000001"), "{header}");
+        assert!(
+            header.contains("opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\""),
+            "{header}"
+        );
+        assert!(!header.contains("Circle of Life"));
+    }
+
+    #[test]
+    fn sha256_is_preferred_and_unknown_algorithms_are_skipped() {
+        let headers = vec![
+            (
+                "WWW-Authenticate".to_string(),
+                "Digest realm=\"r\", nonce=\"n\", algorithm=MD5".to_string(),
+            ),
+            (
+                "www-authenticate".to_string(),
+                "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256, qop=\"auth\"".to_string(),
+            ),
+            (
+                "WWW-Authenticate".to_string(),
+                "Basic realm=\"r\"".to_string(),
+            ),
+        ];
+        assert_eq!(
+            pick_digest_challenge(&headers).unwrap().algorithm,
+            "SHA-256"
+        );
+        let only_odd = vec![(
+            "WWW-Authenticate".to_string(),
+            "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256".to_string(),
+        )];
+        assert!(pick_digest_challenge(&only_odd).is_none());
+        assert!(parse_digest_challenge("Digest nonce=\"n\"").is_none());
     }
 }

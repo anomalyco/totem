@@ -207,6 +207,94 @@ pub fn is_strictly_local_cidr(cidr: &str) -> bool {
     }
 }
 
+/// The shortest interval, in milliseconds, at which the host may wake an adapter on a
+/// [`SandboxCapability::Timer`].
+pub const MIN_TIMER_INTERVAL_MS: u32 = 1_000;
+
+/// The most a [`SandboxCapability::Kv`] store may hold, keys and values counted: 16 MiB.
+pub const MAX_KV_BYTES: u32 = 16 * 1024 * 1024;
+
+/// The lowest port a [`SandboxCapability::UdpLan`] may name: below it are the computer's own
+/// services (DNS, DHCP, NTP), never one an adapter talks to.
+pub const MIN_UDP_LAN_PORT: u16 = 1024;
+
+/// The most ranges or ports one [`SandboxCapability::UdpLan`] may name.
+pub const MAX_UDP_LAN_ENTRIES: usize = 32;
+
+/// The private IPv4 blocks a [`SandboxCapability::UdpLan`] range must sit inside: RFC 1918 and
+/// loopback. Link-local (`169.254.0.0/16`) is left out: it holds the cloud metadata address.
+const PRIVATE_IPV4_BLOCKS: &[(u32, u8)] = &[
+    (0x0A00_0000, 8),  // 10.0.0.0/8
+    (0xAC10_0000, 12), // 172.16.0.0/12
+    (0xC0A8_0000, 16), // 192.168.0.0/16
+    (0x7F00_0000, 8),  // 127.0.0.0/8
+];
+
+/// Parses `a.b.c.d/prefix` as an IPv4 network: the address must be the network's own (no host
+/// bits set), so a range reads exactly as wide as it is.
+pub fn parse_ipv4_cidr(cidr: &str) -> Option<(u32, u8)> {
+    let (ip_str, prefix_str) = cidr.trim().split_once('/')?;
+    let ip: std::net::Ipv4Addr = ip_str.parse().ok()?;
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let prefix: u8 = prefix_str.parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    let addr = u32::from(ip);
+    if addr & ipv4_mask(prefix) != addr {
+        return None;
+    }
+    Some((addr, prefix))
+}
+
+fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        !0u32 << (32 - u32::from(prefix))
+    }
+}
+
+/// Whether the network `inner` lies wholly inside the network `outer`.
+fn ipv4_within(inner: (u32, u8), outer: (u32, u8)) -> bool {
+    inner.1 >= outer.1 && inner.0 & ipv4_mask(outer.1) == outer.0
+}
+
+/// Whether `cidr` is an IPv4 network wholly inside RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16`) or loopback (`127.0.0.0/8`), written with its network address.
+///
+/// Stricter than [`is_strictly_local_cidr`]: no IPv6, no link-local (it holds the cloud metadata
+/// address `169.254.169.254`), and `192.168.1.1/24` is refused for `192.168.1.0/24`.
+pub fn is_private_ipv4_cidr(cidr: &str) -> bool {
+    parse_ipv4_cidr(cidr).is_some_and(|net| {
+        PRIVATE_IPV4_BLOCKS
+            .iter()
+            .any(|block| ipv4_within(net, *block))
+    })
+}
+
+/// Whether `ip` falls inside one of `cidrs` (each read by [`parse_ipv4_cidr`]).
+pub fn ipv4_in_cidrs(ip: std::net::Ipv4Addr, cidrs: &[String]) -> bool {
+    let addr = u32::from(ip);
+    cidrs
+        .iter()
+        .filter_map(|c| parse_ipv4_cidr(c))
+        .any(|(net, prefix)| addr & ipv4_mask(prefix) == net)
+}
+
+/// Whether the IPv4 network `child` lies wholly inside one of `parents`.
+fn ipv4_cidr_covered(child: &str, parents: &[String]) -> bool {
+    let Some(child) = parse_ipv4_cidr(child) else {
+        return false;
+    };
+    parents
+        .iter()
+        .filter_map(|p| parse_ipv4_cidr(p))
+        .any(|parent| ipv4_within(child, parent))
+}
+
 /// Network egress capability declared in an adapter manifest (Invariant 7).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -296,6 +384,24 @@ pub enum SandboxCapability {
     Egress(EgressRule),
     Hardware(String),
     Secret(SecretMode),
+    /// Datagrams to devices on the local network, sent by the host on the adapter's behalf:
+    /// only to addresses inside `cidrs` (private IPv4: RFC 1918 or loopback), only to `ports`
+    /// (each 1024 or above), and to the broadcast address only when `broadcast` is set. It
+    /// never stacks with internet egress (decision 0015).
+    UdpLan {
+        cidrs: Vec<String>,
+        ports: Vec<u16>,
+        broadcast: bool,
+    },
+    /// The host wakes the adapter no more often than every `min_interval_ms` (1000 at least).
+    Timer {
+        min_interval_ms: u32,
+    },
+    /// A private key-value store the host keeps for the adapter, holding at most `max_bytes`
+    /// of keys and values together (1 byte to 16 MiB).
+    Kv {
+        max_bytes: u32,
+    },
 }
 
 /// Enforces the **Exfiltration Triangle invariant** and validates all `LocalOnly` CIDRs (M6).
@@ -327,6 +433,58 @@ pub fn validate_sandbox_capabilities(caps: &[SandboxCapability]) -> Result<(), M
         }
     }
 
+    // 0015: datagrams to the local network never stack with internet egress, whatever the
+    // secrets: an adapter that hears the home's network must not be able to tell the internet.
+    if caps
+        .iter()
+        .any(|cap| matches!(cap, SandboxCapability::UdpLan { .. }))
+    {
+        for cap in caps {
+            if let SandboxCapability::Egress(rule) = cap {
+                if rule.allows_internet() {
+                    return Err(ManifestError::LocalNetworkAndInternetEgress {
+                        egress: format!("{rule:?}"),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut timers = 0usize;
+    let mut stores = 0usize;
+    for cap in caps {
+        match cap {
+            SandboxCapability::UdpLan { cidrs, ports, .. } => validate_udp_lan(cidrs, ports)?,
+            SandboxCapability::Timer { min_interval_ms } => {
+                timers += 1;
+                if *min_interval_ms < MIN_TIMER_INTERVAL_MS {
+                    return Err(ManifestError::Invalid(format!(
+                        "a timer may wake an adapter every {MIN_TIMER_INTERVAL_MS} ms at most, not every {min_interval_ms} ms"
+                    )));
+                }
+            }
+            SandboxCapability::Kv { max_bytes } => {
+                stores += 1;
+                if *max_bytes == 0 || *max_bytes > MAX_KV_BYTES {
+                    return Err(ManifestError::Invalid(format!(
+                        "a private store holds from 1 byte to {MAX_KV_BYTES} bytes, not {max_bytes}"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    if timers > 1 {
+        return Err(ManifestError::Invalid(
+            "an adapter declares one timer at most".to_string(),
+        ));
+    }
+    if stores > 1 {
+        return Err(ManifestError::Invalid(
+            "an adapter declares one store at most".to_string(),
+        ));
+    }
+
     // M6: Validate every LocalOnly CIDR is strictly private/local even without DirectLocalOnly.
     for cap in caps {
         if let SandboxCapability::Egress(EgressRule::LocalOnly { cidrs }) = cap {
@@ -340,6 +498,46 @@ pub fn validate_sandbox_capabilities(caps: &[SandboxCapability]) -> Result<(), M
         }
     }
 
+    Ok(())
+}
+
+/// Checks one [`SandboxCapability::UdpLan`]'s ranges and ports.
+fn validate_udp_lan(cidrs: &[String], ports: &[u16]) -> Result<(), ManifestError> {
+    if cidrs.is_empty() {
+        return Err(ManifestError::Invalid(
+            "local datagrams need at least one private range to reach".to_string(),
+        ));
+    }
+    if cidrs.len() > MAX_UDP_LAN_ENTRIES || ports.len() > MAX_UDP_LAN_ENTRIES {
+        return Err(ManifestError::Invalid(format!(
+            "local datagrams name at most {MAX_UDP_LAN_ENTRIES} ranges and {MAX_UDP_LAN_ENTRIES} ports"
+        )));
+    }
+    for cidr in cidrs {
+        if !is_private_ipv4_cidr(cidr) {
+            return Err(ManifestError::Invalid(format!(
+                "'{cidr}' is not a private IPv4 range inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 127.0.0.0/8"
+            )));
+        }
+    }
+    if ports.is_empty() {
+        return Err(ManifestError::Invalid(
+            "local datagrams need at least one port to reach".to_string(),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for port in ports {
+        if *port < MIN_UDP_LAN_PORT {
+            return Err(ManifestError::Invalid(format!(
+                "port {port} belongs to the computer's own services; a port to reach is {MIN_UDP_LAN_PORT} or above"
+            )));
+        }
+        if !seen.insert(*port) {
+            return Err(ManifestError::Invalid(format!(
+                "port {port} is named twice"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -394,6 +592,64 @@ pub fn intersect_sandbox_capabilities(
                 });
                 if allowed {
                     effective.push(SandboxCapability::Secret(c_sec.clone()));
+                }
+            }
+            SandboxCapability::UdpLan {
+                cidrs: c_cidrs,
+                ports: c_ports,
+                broadcast: c_broadcast,
+            } => {
+                for p in parent {
+                    if let SandboxCapability::UdpLan {
+                        cidrs: p_cidrs,
+                        ports: p_ports,
+                        broadcast: p_broadcast,
+                    } = p
+                    {
+                        let cidrs: Vec<String> = c_cidrs
+                            .iter()
+                            .filter(|c| ipv4_cidr_covered(c, p_cidrs))
+                            .cloned()
+                            .collect();
+                        let ports: Vec<u16> = c_ports
+                            .iter()
+                            .filter(|port| p_ports.contains(port))
+                            .copied()
+                            .collect();
+                        if !cidrs.is_empty() && !ports.is_empty() {
+                            effective.push(SandboxCapability::UdpLan {
+                                cidrs,
+                                ports,
+                                broadcast: *c_broadcast && *p_broadcast,
+                            });
+                        }
+                    }
+                }
+            }
+            SandboxCapability::Timer {
+                min_interval_ms: c_ms,
+            } => {
+                // A child never ticks faster than its parent.
+                let parent_ms = parent.iter().find_map(|p| match p {
+                    SandboxCapability::Timer { min_interval_ms } => Some(*min_interval_ms),
+                    _ => None,
+                });
+                if let Some(p_ms) = parent_ms {
+                    effective.push(SandboxCapability::Timer {
+                        min_interval_ms: (*c_ms).max(p_ms),
+                    });
+                }
+            }
+            SandboxCapability::Kv { max_bytes: c_bytes } => {
+                // A child never stores more than its parent.
+                let parent_bytes = parent.iter().find_map(|p| match p {
+                    SandboxCapability::Kv { max_bytes } => Some(*max_bytes),
+                    _ => None,
+                });
+                if let Some(p_bytes) = parent_bytes {
+                    effective.push(SandboxCapability::Kv {
+                        max_bytes: (*c_bytes).min(p_bytes),
+                    });
                 }
             }
         }

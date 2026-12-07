@@ -13,6 +13,7 @@
 pub mod adapter;
 pub mod answer;
 pub mod bus;
+pub mod device_profile;
 pub mod error;
 pub mod event;
 pub mod grant;
@@ -31,17 +32,22 @@ pub use bus::{
     EventBus, Subscription, MAX_PENDING_ASKS_PER_PRINCIPAL, MAX_PENDING_REQUESTS_PER_PRINCIPAL,
     MAX_REQUEST_DEADLINE_MS,
 };
+pub use device_profile::{
+    suggest_trait, trait_spec, DeviceProfile, StandardTrait, TraitSpec, MAX_PROFILE_TRAITS,
+    MAX_TRAIT_NAME_LEN, RUNTIME_TRAITS,
+};
 pub use error::{CoreError, ManifestError, RejectionReason};
 pub use event::{
     compute_request_payload_hash, BusId, Causality, CorrelationId, Event, EventId, EventKind,
     GrantApprovalPayload, GrantAskPayload, Origin, Provenance, DEFAULT_HOP_COUNT,
 };
 pub use grant::{
-    intersect_sandbox_capabilities, is_strictly_local_cidr, validate_sandbox_capabilities,
-    AskReason, BusAction, DenyReason, EffectiveChildGrants, EgressRule, Grant, GrantCheck,
-    GrantConstraints, GrantDecision, GrantEffect, GrantEpoch, GrantTable, GrantTarget, PrincipalId,
-    PrincipalKind, CriticalRule, RateLimit, SandboxCapability, SecretMode,
-    StreamCapabilityToken,
+    intersect_sandbox_capabilities, ipv4_in_cidrs, is_private_ipv4_cidr, is_strictly_local_cidr,
+    parse_ipv4_cidr, validate_sandbox_capabilities, AskReason, BusAction, CriticalRule, DenyReason,
+    EffectiveChildGrants, EgressRule, Grant, GrantCheck, GrantConstraints, GrantDecision,
+    GrantEffect, GrantEpoch, GrantTable, GrantTarget, PrincipalId, PrincipalKind, RateLimit,
+    SandboxCapability, SecretMode, StreamCapabilityToken, MAX_KV_BYTES, MAX_UDP_LAN_ENTRIES,
+    MIN_TIMER_INTERVAL_MS, MIN_UDP_LAN_PORT,
 };
 pub use kernel::{
     critical_protects, fit_first_hand_hop_budget, step, ApprovalBindingError, ApprovalInputs, CausalityInputs, CausalityOutcome, CausalityRecord, DeliveryDecision, WithheldHops,

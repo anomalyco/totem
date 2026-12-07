@@ -4887,6 +4887,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "totem-core",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "totem-protocol"
 version = "0.1.0"
 dependencies = [

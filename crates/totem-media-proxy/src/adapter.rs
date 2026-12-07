@@ -61,7 +61,7 @@ impl MediaProxyAdapter {
             .iter()
             .find_map(|capability| match capability {
                 SandboxCapability::Egress(rule) => Some(rule),
-                SandboxCapability::Hardware(_) | SandboxCapability::Secret(_) => None,
+                _ => None,
             });
         if declared != Some(&config.egress.rule) {
             return Err(MediaProxyError::ManifestEgressMismatch);

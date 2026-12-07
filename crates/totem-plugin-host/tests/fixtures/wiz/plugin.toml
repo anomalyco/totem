@@ -1,0 +1,26 @@
+id = "wiz"
+name = "WiZ"
+category = "lights"
+summary = "Wi-Fi bulbs and plugs that answer on your own network."
+
+[udp]
+port = 38899
+
+[discovery]
+probe = '{"method":"getSystemConfig","params":{}}'
+broadcast = true
+targets = "lights"
+every_secs = 300
+
+[poll]
+request = '{"method":"getPilot","params":{}}'
+every_secs = 5
+
+[profiles]
+plug = ["switch"]
+dimmable = ["switch", "brightness"]
+tunable = ["switch", "brightness", "color_temp"]
+color = ["switch", "brightness", "color", "color_temp"]
+
+[ranges]
+kelvin = [2200, 6500]
