@@ -1711,11 +1711,17 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
         match found {
             Some((set, last)) => {
                 days |= set;
-                // A lead word (`on`, `every`, `each`) and joining `and` / `or` go too.
+                // A lead word (`on`, `every`, `each`) and joining `and` / `or` go too, and an
+                // `only` before them (`only on weekdays`).
                 if i > 0
                     && matches!(spans[i - 1].2.as_str(), "on" | "every" | "each" | "and" | "or" | "from")
                     && !used.contains(&(i - 1))
                 {
+                    used.push(i - 1);
+                    if i > 1 && spans[i - 2].2 == "only" && !used.contains(&(i - 2)) {
+                        used.push(i - 2);
+                    }
+                } else if i > 0 && spans[i - 1].2 == "only" && !used.contains(&(i - 1)) {
                     used.push(i - 1);
                 }
                 for k in i..=last {
@@ -5361,6 +5367,12 @@ impl Parser<'_> {
         if trimmed.is_empty() {
             return;
         }
+        // A toggle depends on how the device is when the routine runs; a routine says which
+        // way to turn it.
+        if !self.lex.quoted(trimmed[0]) && matches!(self.lex.word(trimmed[0]), "toggle" | "toggles" | "flip") {
+            self.ask("A routine can't toggle a device: say turn on or turn off instead.".to_owned());
+            return;
+        }
         let source = self.lex.text(&trimmed);
         let out = self.parse_chunk(&trimmed);
         let asked = !out.questions.is_empty();
@@ -6370,6 +6382,17 @@ mod tests {
             assert_eq!(every.routine.trigger, Some(ParsedTrigger::TimeOfDay { hour, minute }), "{sentence}");
             assert_eq!(every.routine.actions.len(), 1, "{sentence}");
         }
+        // A toggle is not a routine's action: the answer says so, never that the device is unknown.
+        let toggle = parse("At sunset, toggle Living Ceiling", &things);
+        assert_eq!(toggle.questions.len(), 1, "{:?}", toggle.questions);
+        assert!(toggle.questions[0].text.contains("turn on or turn off"), "{:?}", toggle.questions);
+        assert!(!toggle.questions[0].text.contains("Which device"), "{:?}", toggle.questions);
+        // Days after a device's change are not understood yet: the answer says that, and never
+        // reads "only" as part of the device's name.
+        let device_days = parse("When motion is detected in Studio, turn on Desk Lamp only on weekdays", &things);
+        let asked: Vec<&str> = device_days.questions.iter().map(|q| q.text.as_str()).collect();
+        assert!(asked.iter().any(|q| q.contains("Days of the week only go with a time")), "{asked:?}");
+        assert!(!asked.iter().any(|q| q.contains("Which device")), "{asked:?}");
         let sun = parse("At sunset every day, turn on Living Ceiling", &things);
         assert_eq!(sun.unresolved, Vec::<String>::new());
         assert_eq!(sun.routine.trigger, Some(ParsedTrigger::Sunset { offset_min: 0 }));
