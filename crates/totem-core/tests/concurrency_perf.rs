@@ -405,11 +405,15 @@ fn concurrent_rename_and_replace_hardware_never_deadlock_or_leak_stale_retained(
 
     // Emitters keep writing retained state for whatever identity currently owns
     // their slot, following renames and hardware replacement.
+    // Set once any emitter has emitted, so the readers attach while there is state to replay
+    // (on a loaded machine they could otherwise finish before the first emission).
+    let emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut handles = Vec::new();
     for slot in 0..SLOTS {
         let bus = Arc::clone(&bus);
         let emitter = emitter.clone();
         let schema = retained_schema.clone();
+        let emitted = Arc::clone(&emitted);
         handles.push(std::thread::spawn(move || {
             let marker = format!("slot-{slot}");
             let moved_marker = format!("moved-{slot}-");
@@ -419,13 +423,18 @@ fn concurrent_rename_and_replace_hardware_never_deadlock_or_leak_stale_retained(
                         || rec.primary_path.as_str().contains(&moved_marker)
                 });
                 if let Some(rec) = candidate {
-                    let _ = bus.emit(fact(
-                        rec.thing_id,
-                        &rec.primary_path,
-                        &schema,
-                        &emitter,
-                        n,
-                    ));
+                    if bus
+                        .emit(fact(
+                            rec.thing_id,
+                            &rec.primary_path,
+                            &schema,
+                            &emitter,
+                            n,
+                        ))
+                        .is_ok()
+                    {
+                        emitted.store(true, std::sync::atomic::Ordering::Release);
+                    }
                 }
                 std::thread::yield_now();
             }
@@ -452,8 +461,14 @@ fn concurrent_rename_and_replace_hardware_never_deadlock_or_leak_stale_retained(
     // Readers attach repeatedly with retained replay while the tree churns.
     let reader_bus = Arc::clone(&bus);
     let reader_sub = subscriber.clone();
+    let reader_emitted = Arc::clone(&emitted);
     let reader = std::thread::spawn(move || {
         let mut deliveries = 0usize;
+        // Bounded: should no emission ever land, the assertion below says so instead of hanging.
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !reader_emitted.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < give_up {
+            std::thread::yield_now();
+        }
         for _ in 0..40 {
             let route = Route::observer(
                 reader_sub.clone(),
