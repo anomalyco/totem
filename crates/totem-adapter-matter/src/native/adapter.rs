@@ -794,31 +794,25 @@ impl NativeMatterAdapter {
         )?;
 
         let h_color = handle.clone();
-        builder = builder.on_request_typed::<ColorState, _, _>(
-            &endpoint_glob,
-            move |req, desired| {
+        builder =
+            builder.on_request_typed::<ColorState, _, _>(&endpoint_glob, move |req, desired| {
                 let handle = h_color.clone();
                 async move { handle_color(handle, req, desired).await }
-            },
-        )?;
+            })?;
 
         let h_lock = handle.clone();
-        builder = builder.on_request_typed::<LockState, _, _>(
-            &endpoint_glob,
-            move |req, desired| {
+        builder =
+            builder.on_request_typed::<LockState, _, _>(&endpoint_glob, move |req, desired| {
                 let handle = h_lock.clone();
                 async move { handle_lock(handle, req, desired).await }
-            },
-        )?;
+            })?;
 
         let h_cover = handle.clone();
-        builder = builder.on_request_typed::<CoverState, _, _>(
-            &endpoint_glob,
-            move |req, desired| {
+        builder =
+            builder.on_request_typed::<CoverState, _, _>(&endpoint_glob, move |req, desired| {
                 let handle = h_cover.clone();
                 async move { handle_cover(handle, req, desired).await }
-            },
-        )?;
+            })?;
 
         let h_thermostat = handle.clone();
         builder = builder.on_request_typed::<ThermostatState, _, _>(
@@ -961,7 +955,10 @@ fn ensure_available(spec: &EndpointProjection) -> SdkResult<()> {
     if !spec.available {
         return Err(SdkError::handler(
             "node_unavailable",
-            format!("Matter endpoint {} is currently unreachable", spec.endpoint_id.get()),
+            format!(
+                "Matter endpoint {} is currently unreachable",
+                spec.endpoint_id.get()
+            ),
         ));
     }
     Ok(())
@@ -970,8 +967,12 @@ fn ensure_available(spec: &EndpointProjection) -> SdkResult<()> {
 fn map_matter_err(err: NativeMatterError) -> SdkError {
     match err {
         NativeMatterError::Sdk(e) => e,
-        NativeMatterError::Timeout(d) => SdkError::Timeout(format!("Matter command timed out after {d:?}")),
-        NativeMatterError::NotRunning => SdkError::Disconnected("native Matter adapter stopped".to_string()),
+        NativeMatterError::Timeout(d) => {
+            SdkError::Timeout(format!("Matter command timed out after {d:?}"))
+        }
+        NativeMatterError::NotRunning => {
+            SdkError::Disconnected("native Matter adapter stopped".to_string())
+        }
         other => SdkError::handler("matter_command_failed", other.to_string()),
     }
 }
@@ -1125,6 +1126,8 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
     {
         let mut topo = shared.topology.write();
         topo.nodes.clear();
+        topo.by_key.clear();
+        topo.key_by_path.clear();
         for node_id in controller.nodes() {
             topo.nodes.insert(
                 node_id,
@@ -1169,8 +1172,10 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
     } = shell;
 
     let mut rng = OsCryptoRng;
-    let mut pending: HashMap<RequestId, oneshot::Sender<Result<ControllerReply, NativeMatterError>>> =
-        HashMap::new();
+    let mut pending: HashMap<
+        RequestId,
+        oneshot::Sender<Result<ControllerReply, NativeMatterError>>,
+    > = HashMap::new();
     let mut projectors: HashMap<NodeId, NodeProjectionState> = HashMap::new();
     for node_id in controller.nodes() {
         projectors.insert(node_id, NodeProjectionState::new());
@@ -1275,6 +1280,7 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                 let Some(action) = maybe_action else {
                     break;
                 };
+                pending.retain(|_, tx| !tx.is_closed());
                 if pending.len() >= MAX_INFLIGHT_REQUESTS {
                     let reply = match action {
                         ShellAction::Commission { reply, .. }
@@ -1363,9 +1369,15 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
         }
     }
 
-    // Clean shutdown: detach channel and wake any waiting callers.
+    // Clean shutdown: detach channel, clear live topology, and wake any waiting callers.
     *shared.action_tx.write() = None;
     *shared.local_addr.write() = None;
+    {
+        let mut topo = shared.topology.write();
+        topo.nodes.clear();
+        topo.by_key.clear();
+        topo.key_by_path.clear();
+    }
     for (_, tx) in pending.drain() {
         let _ = tx.send(Err(NativeMatterError::NotRunning));
     }
@@ -1388,6 +1400,13 @@ async fn process_outputs(
     timer_armed: &mut bool,
 ) {
     let mut next_wake: Option<MatterInstant> = None;
+    let mut report_batches: Vec<(
+        NodeId,
+        Vec<(
+            totem_matter::im::ConcreteAttributePath,
+            totem_matter::tlv::TlvValue,
+        )>,
+    )> = Vec::new();
 
     for output in outputs {
         match output {
@@ -1423,21 +1442,17 @@ async fn process_outputs(
                 value,
                 data_version: _,
             } => {
-                let projector = projectors.entry(node).or_default();
-                let delta = projector.apply_report(path, value);
-                for mount in delta.mounts {
-                    if let Err(err) = ensure_mounted(rt, shared, node, mount) {
-                        warn!(node = %node, error = %err, "failed to mount Matter endpoint Thing");
-                    }
-                }
-                for (ep_id, schema, payload) in delta.facts {
-                    emit_endpoint_fact(shared, node, ep_id, schema, payload);
+                if let Some((_, batch)) = report_batches.iter_mut().find(|(n, _)| *n == node) {
+                    batch.push((path, value));
+                } else {
+                    report_batches.push((node, vec![(path, value)]));
                 }
             }
             ControllerOutput::Event { node, report: _ } => {
                 debug!(node = %node, "received Matter event report");
             }
             ControllerOutput::NodeStatus { node, reachable } => {
+                flush_report_batches(&mut report_batches, rt, shared, projectors);
                 let projector = projectors.entry(node).or_default();
                 let facts = projector.set_node_reachable(reachable);
                 for (ep_id, schema, payload) in facts {
@@ -1454,6 +1469,7 @@ async fn process_outputs(
                 }
             }
             ControllerOutput::Reply { request, result } => {
+                flush_report_batches(&mut report_batches, rt, shared, projectors);
                 if let Ok(ControllerReply::Removed { node }) = &result {
                     projectors.remove(node);
                     let mut guard = shared.topology.write();
@@ -1492,6 +1508,8 @@ async fn process_outputs(
         }
     }
 
+    flush_report_batches(&mut report_batches, rt, shared, projectors);
+
     // Refresh node summary snapshot.
     {
         let mut guard = shared.topology.write();
@@ -1517,6 +1535,32 @@ async fn process_outputs(
         }
         None => {
             *timer_armed = false;
+        }
+    }
+}
+
+fn flush_report_batches(
+    batches: &mut Vec<(
+        NodeId,
+        Vec<(
+            totem_matter::im::ConcreteAttributePath,
+            totem_matter::tlv::TlvValue,
+        )>,
+    )>,
+    rt: &AdapterRuntime,
+    shared: &NativeShared,
+    projectors: &mut HashMap<NodeId, NodeProjectionState>,
+) {
+    for (node, reports) in batches.drain(..) {
+        let projector = projectors.entry(node).or_default();
+        let delta = projector.apply_reports(reports);
+        for mount in delta.mounts {
+            if let Err(err) = ensure_mounted(rt, shared, node, mount) {
+                warn!(node = %node, error = %err, "failed to mount Matter endpoint Thing");
+            }
+        }
+        for (ep_id, schema, payload) in delta.facts {
+            emit_endpoint_fact(shared, node, ep_id, schema, payload);
         }
     }
 }

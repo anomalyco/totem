@@ -1948,22 +1948,26 @@ fn advance<R: CryptoRng + ?Sized>(
             let mut product = None;
             for entry in &report.attribute_reports {
                 if let AttributeReport::Data(d) = entry {
-                    let value = d.data.as_u64().and_then(|v| u16::try_from(v).ok());
-                    match d.path.attribute {
-                        Some(basic_information::VENDOR_ID) => vendor = value,
-                        Some(basic_information::PRODUCT_ID) => product = value,
-                        _ => {}
+                    if d.path.endpoint == Some(ROOT_ENDPOINT)
+                        && d.path.cluster == Some(basic_information::ID)
+                    {
+                        let value = d.data.as_u64().and_then(|v| u16::try_from(v).ok());
+                        match d.path.attribute {
+                            Some(basic_information::VENDOR_ID) => vendor = value,
+                            Some(basic_information::PRODUCT_ID) => product = value,
+                            _ => {}
+                        }
                     }
                 }
             }
+            let (Some(vendor), Some(product)) = (vendor, product) else {
+                return Err(ControllerError::UnexpectedResponse);
+            };
             if let Some(c) = node.commissioning.as_mut() {
-                c.reported = match (vendor, product) {
-                    (Some(v), Some(p)) => Some(ReportedIdentity {
-                        vendor_id: VendorId::new(v),
-                        product_id: ProductId::new(p),
-                    }),
-                    _ => None,
-                };
+                c.reported = Some(ReportedIdentity {
+                    vendor_id: VendorId::new(vendor),
+                    product_id: ProductId::new(product),
+                });
             }
             progress(node, CommissionStep::ArmingFailSafe, cx);
             let arm = ArmFailSafe {
@@ -2015,13 +2019,15 @@ fn advance<R: CryptoRng + ?Sized>(
                 .commissioning
                 .as_mut()
                 .ok_or(ControllerError::Cancelled)?;
-            let (Some(dac), Some(pai)) = (c.dac.as_deref(), c.pai.as_deref()) else {
+            let (Some(dac), Some(pai), Some(reported)) =
+                (c.dac.as_deref(), c.pai.as_deref(), c.reported)
+            else {
                 return Err(ControllerError::UnexpectedResponse);
             };
             // Fail closed: the chain to a trusted PAA, ids consistent with Basic
             // Information, the signature over this session's challenge, and our nonce.
             let device =
-                verify_device_attestation(dac, pai, &cx.config.trust, cx.now.unix, c.reported)?;
+                verify_device_attestation(dac, pai, &cx.config.trust, cx.now.unix, Some(reported))?;
             verify_attestation_signature(
                 &response.attestation_elements,
                 &response.attestation_signature,
@@ -2625,12 +2631,18 @@ fn finish<R: CryptoRng + ?Sized>(
                 node.removed = true;
                 node.record = None;
                 node.subscription = None;
+                node.subscribing = false;
+                node.inbound.clear();
+                node.channel = Channel::None;
                 if node.reachable {
                     node.reachable = false;
                     cx.out.push(ControllerOutput::NodeStatus {
                         node: node.id,
                         reachable: false,
                     });
+                }
+                for op in core::mem::take(&mut node.ops) {
+                    finish(node, op.purpose, Err(ControllerError::Cancelled), cx);
                 }
                 for q in core::mem::take(&mut node.queue) {
                     finish(node, q.purpose, Err(ControllerError::Cancelled), cx);

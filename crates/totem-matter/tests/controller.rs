@@ -14,6 +14,7 @@ use totem_matter::attest::{AttestationError, PaaTrustStore};
 use totem_matter::cert::CaseAuthTag;
 use totem_matter::clock::{Instant, UnixTime};
 use totem_matter::clusters::administrator_commissioning::CommissioningTimeout;
+use totem_matter::clusters::basic_information;
 use totem_matter::clusters::color_control::{self, Mireds, MoveToColorTemperature};
 use totem_matter::clusters::door_lock::{self, LockDoor, UnlockDoor};
 use totem_matter::clusters::level_control::{self, Level, MoveToLevelFields, MoveToLevelWithOnOff};
@@ -674,4 +675,63 @@ fn a_command_while_unreachable_waits_for_the_session_then_runs() {
     assert!(world.controller.is_reachable(node));
     let retry = world.request(6, node, NodeCommand::invoke(LIGHT, &On).unwrap());
     assert!(matches!(retry, ControllerReply::Invoked(_)));
+}
+
+#[test]
+fn missing_basic_information_identity_fails_closed() {
+    for missing in [basic_information::VENDOR_ID, basic_information::PRODUCT_ID] {
+        let mut world = World::new(23, true);
+        let removed = world.node.remove_attribute(ConcreteAttributePath {
+            endpoint: EndpointId::new(0),
+            cluster: basic_information::ID,
+            attribute: missing,
+        });
+        assert!(removed.is_some());
+
+        world.feed(ControllerInput::Commission {
+            request: RequestId(1),
+            address: world.address.clone(),
+            payload: manual(PASSCODE, 3840),
+        });
+        world.run_for(300, 50);
+        let log = world.take_log();
+        assert_eq!(
+            reply(&log, 1).unwrap_err(),
+            ControllerError::UnexpectedResponse,
+            "missing BasicInformation attribute {missing:?} must fail closed"
+        );
+        assert!(!world.node.fail_safe_armed());
+        assert!(!world.node.is_commissioned());
+        assert!(world.controller.nodes().is_empty());
+        assert!(records(&log).is_empty());
+    }
+}
+
+#[test]
+fn remove_node_cancels_sibling_inflight_ops() {
+    let mut world = World::new(29, true);
+    let node = commission(&mut world);
+    world.take_log();
+
+    // Start a command so it enters node.ops, but do not deliver its datagram to the node yet.
+    let _sent = world.controller.step(
+        world.clock(),
+        ControllerInput::Command {
+            request: RequestId(100),
+            node,
+            command: NodeCommand::invoke(LIGHT, &On).unwrap(),
+        },
+        &mut world.rng,
+    );
+
+    // Removing the node while RequestId(100) is still in-flight must cancel RequestId(100).
+    world.feed(ControllerInput::RemoveNode {
+        request: RequestId(101),
+        node,
+    });
+    let log = world.take_log();
+    assert_eq!(reply(&log, 101).unwrap(), ControllerReply::Removed { node });
+    assert_eq!(reply(&log, 100).unwrap_err(), ControllerError::Cancelled);
+    assert!(!world.node.is_commissioned());
+    assert!(world.controller.nodes().is_empty());
 }

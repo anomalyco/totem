@@ -288,11 +288,10 @@ fn parse_node_id_hex(secret_name: &str, hex_id: &str) -> Result<NodeId, VaultFab
             secret_name: secret_name.to_string(),
         });
     }
-    let raw = u64::from_str_radix(hex_id, 16).map_err(|_| {
-        VaultFabricError::MalformedNodeSecretName {
+    let raw =
+        u64::from_str_radix(hex_id, 16).map_err(|_| VaultFabricError::MalformedNodeSecretName {
             secret_name: secret_name.to_string(),
-        }
-    })?;
+        })?;
     NodeId::new(raw).map_err(|_| VaultFabricError::MalformedNodeSecretName {
         secret_name: secret_name.to_string(),
     })
@@ -447,11 +446,23 @@ mod tests {
         let loaded = restored_store
             .load_or_generate_fabric(&cfg, UnixTime::from_unix_seconds(FIXED_UNIX), &mut rng)
             .unwrap();
-        assert_eq!(loaded.root_key_bytes().as_slice(), generated.root_key_bytes().as_slice());
+        assert_eq!(
+            loaded.root_key_bytes().as_slice(),
+            generated.root_key_bytes().as_slice()
+        );
         assert_eq!(loaded.rcac_tlv().unwrap(), generated.rcac_tlv().unwrap());
-        assert_eq!(loaded.ipk_epoch_bytes().as_slice(), generated.ipk_epoch_bytes().as_slice());
-        assert_eq!(loaded.hub_key_bytes().as_slice(), generated.hub_key_bytes().as_slice());
-        assert_eq!(loaded.hub_noc_tlv().unwrap(), generated.hub_noc_tlv().unwrap());
+        assert_eq!(
+            loaded.ipk_epoch_bytes().as_slice(),
+            generated.ipk_epoch_bytes().as_slice()
+        );
+        assert_eq!(
+            loaded.hub_key_bytes().as_slice(),
+            generated.hub_key_bytes().as_slice()
+        );
+        assert_eq!(
+            loaded.hub_noc_tlv().unwrap(),
+            generated.hub_noc_tlv().unwrap()
+        );
 
         let loaded_nodes = restored_store.load_nodes().unwrap();
         assert_eq!(loaded_nodes.len(), 1);
@@ -495,7 +506,9 @@ mod tests {
         assert!(!store_debug.contains(&hub_hex));
 
         // Delete one entry to simulate partial corruption.
-        assert!(vault.delete(&test_principal(), FABRIC_HUB_NOC_KEY_SECRET).unwrap());
+        assert!(vault
+            .delete(&test_principal(), FABRIC_HUB_NOC_KEY_SECRET)
+            .unwrap());
         let err = store.load_fabric().unwrap_err();
         assert!(matches!(
             err,
@@ -527,7 +540,11 @@ mod tests {
             PaaTrustStore::new(),
         );
         let err = store
-            .load_or_generate_fabric(&other_cfg, UnixTime::from_unix_seconds(FIXED_UNIX), &mut rng)
+            .load_or_generate_fabric(
+                &other_cfg,
+                UnixTime::from_unix_seconds(FIXED_UNIX),
+                &mut rng,
+            )
             .unwrap_err();
         assert!(matches!(err, VaultFabricError::FabricIdentityMismatch));
 

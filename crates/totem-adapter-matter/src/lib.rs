@@ -49,6 +49,11 @@ pub use adapter::{
     PROJECTED_ATTRIBUTES,
 };
 pub use mock::{CapturedCommand, CapturedWrite, MatterMockServer};
+pub use native::{
+    FixedUnixClock, LocalPeerAddr, MatterClock, NativeMatterAdapter, NativeMatterConfig,
+    NativeMatterError, NativeMatterHandle, OpenedWindow, SystemMatterClock, VaultFabricError,
+    VaultFabricStore,
+};
 pub use protocol::{
     device_command_frame, extract_node_id, extract_nodes, extract_nodes_with_limit,
     is_allowed_device_command, is_supported_cluster, parse_attribute_update, parse_incoming,
@@ -61,11 +66,6 @@ pub use protocol::{
     DEFAULT_MAX_ATTRIBUTES_PER_NODE,
 };
 pub use schemas::{lock, lock_schema, matter_schemas, LockState};
-pub use native::{
-    FixedUnixClock, LocalPeerAddr, MatterClock, NativeMatterAdapter, NativeMatterConfig,
-    NativeMatterError, NativeMatterHandle, OpenedWindow, SystemMatterClock, VaultFabricError,
-    VaultFabricStore,
-};
 pub use transport::{
     parse_ws_endpoint, TungsteniteTransport, WsConnection, WsEndpoint, WsTransport,
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_MATTER_PORT, DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_SEND_TIMEOUT,

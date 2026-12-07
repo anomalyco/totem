@@ -251,7 +251,9 @@ pub struct ProjectionDelta {
 #[derive(Debug, Clone, Default)]
 struct EndpointRawState {
     device_types: Vec<DeviceType>,
+    has_device_type_list: bool,
     server_list: BTreeSet<ClusterId>,
+    has_server_list: bool,
     parts_list: Vec<EndpointId>,
     observed_clusters: BTreeSet<ClusterId>,
     attrs: BTreeMap<(ClusterId, AttributeId), TlvValue>,
@@ -294,8 +296,12 @@ impl EndpointRawState {
             // present or when no hue/xy attributes have claimed color-only.
             self.attr(color_control::ID, color_control::COLOR_TEMPERATURE_MIREDS)
                 .is_some()
-                || (self.attr(color_control::ID, color_control::CURRENT_HUE).is_none()
-                    && self.attr(color_control::ID, color_control::CURRENT_X).is_none())
+                || (self
+                    .attr(color_control::ID, color_control::CURRENT_HUE)
+                    .is_none()
+                    && self
+                        .attr(color_control::ID, color_control::CURRENT_X)
+                        .is_none())
         }
     }
 
@@ -308,8 +314,12 @@ impl EndpointRawState {
                 || self
                     .attr(color_control::ID, color_control::CURRENT_SATURATION)
                     .is_some()
-                || self.attr(color_control::ID, color_control::CURRENT_X).is_some()
-                || self.attr(color_control::ID, color_control::CURRENT_Y).is_some()
+                || self
+                    .attr(color_control::ID, color_control::CURRENT_X)
+                    .is_some()
+                || self
+                    .attr(color_control::ID, color_control::CURRENT_Y)
+                    .is_some()
         }
     }
 
@@ -392,7 +402,16 @@ impl NodeProjectionState {
             return None;
         }
         let raw = self.endpoints.get(&endpoint_id)?;
+        // Wait for Descriptor::ServerList (mandatory on every Matter endpoint per Core Spec 9.5)
+        // before mounting, so low-numbered clusters (such as OnOff 0x0006) cannot prematurely
+        // mount a multi-cluster or Critical endpoint with an incomplete or downgraded schema set.
+        if !raw.has_server_list {
+            return None;
+        }
         let all_clusters = raw.all_clusters();
+        if all_clusters.contains(&boolean_state::ID) && !raw.has_device_type_list {
+            return None;
+        }
 
         // Critical isolation:
         // - DoorLock endpoints accept ONLY `lock@1`.
@@ -482,44 +501,66 @@ impl NodeProjectionState {
 
     /// Applies one Matter attribute report and returns any new/updated endpoint mounts and
     /// authoritative Totem Facts.
-    pub fn apply_report(&mut self, path: ConcreteAttributePath, value: TlvValue) -> ProjectionDelta {
-        let mut delta = ProjectionDelta::default();
-        let ep = path.endpoint;
-        let cluster = path.cluster;
-        let attr = path.attribute;
+    pub fn apply_report(
+        &mut self,
+        path: ConcreteAttributePath,
+        value: TlvValue,
+    ) -> ProjectionDelta {
+        self.apply_reports(std::iter::once((path, value)))
+    }
 
-        // Root endpoint BasicInformation metadata.
-        if ep.get() == 0 && cluster == basic_information::ID {
-            if let Ok(Some(decoded)) = BasicInformationAttribute::decode(attr, &value) {
-                match decoded {
-                    BasicInformationAttribute::NodeLabel(label) if !label.as_str().is_empty() => {
-                        self.root_label = Some(label.as_str().to_string());
+    /// Applies a batch of Matter attribute reports (such as a single reassembled priming or
+    /// subscription `ReportData`) before computing mounts and Facts, ensuring multi-cluster
+    /// endpoints mount once with their complete schema set and Critical isolation holds across
+    /// any attribute arrival order.
+    pub fn apply_reports(
+        &mut self,
+        reports: impl IntoIterator<Item = (ConcreteAttributePath, TlvValue)>,
+    ) -> ProjectionDelta {
+        let mut delta = ProjectionDelta::default();
+        let mut bridged_reachability_changed: BTreeSet<EndpointId> = BTreeSet::new();
+        let mut descriptor_changed: BTreeSet<EndpointId> = BTreeSet::new();
+        let mut updated_clusters: BTreeMap<EndpointId, BTreeSet<ClusterId>> = BTreeMap::new();
+
+        for (path, value) in reports {
+            let ep = path.endpoint;
+            let cluster = path.cluster;
+            let attr = path.attribute;
+
+            // Root endpoint BasicInformation metadata.
+            if ep.get() == 0 && cluster == basic_information::ID {
+                if let Ok(Some(decoded)) = BasicInformationAttribute::decode(attr, &value) {
+                    match decoded {
+                        BasicInformationAttribute::NodeLabel(label)
+                            if !label.as_str().is_empty() =>
+                        {
+                            self.root_label = Some(label.as_str().to_string());
+                        }
+                        BasicInformationAttribute::ProductName(name)
+                            if !name.as_str().is_empty() =>
+                        {
+                            self.root_product_name = Some(name.as_str().to_string());
+                        }
+                        _ => {}
                     }
-                    BasicInformationAttribute::ProductName(name) if !name.as_str().is_empty() => {
-                        self.root_product_name = Some(name.as_str().to_string());
-                    }
-                    _ => {}
                 }
             }
-        }
 
-        // Update endpoint raw state.
-        let mut bridged_reachability_changed = false;
-        let mut descriptor_changed = false;
-        {
             let entry = self.endpoints.entry(ep).or_default();
             entry.observed_clusters.insert(cluster);
             entry.attrs.insert((cluster, attr), value.clone());
 
             if cluster == descriptor::ID {
                 if let Ok(Some(decoded)) = DescriptorAttribute::decode(attr, &value) {
-                    descriptor_changed = true;
+                    descriptor_changed.insert(ep);
                     match decoded {
                         DescriptorAttribute::DeviceTypeList(types) => {
                             entry.device_types = types;
+                            entry.has_device_type_list = true;
                         }
                         DescriptorAttribute::ServerList(servers) => {
                             entry.server_list = servers.into_iter().collect();
+                            entry.has_server_list = true;
                         }
                         DescriptorAttribute::PartsList(parts) => {
                             entry.parts_list = parts;
@@ -546,121 +587,115 @@ impl NodeProjectionState {
                             if entry.bridged_reachable != Some(r) =>
                         {
                             entry.bridged_reachable = Some(r);
-                            bridged_reachability_changed = true;
+                            bridged_reachability_changed.insert(ep);
                         }
                         _ => {}
                     }
                 }
             }
+
+            if ep.get() > 0 {
+                updated_clusters.entry(ep).or_default().insert(cluster);
+            }
         }
 
-        // If a bridged container's Reachable changed, propagate availability to its children.
-        if bridged_reachability_changed {
-            let children = self.children_of(ep);
-            for child in children {
-                self.maybe_record_mount(child, &mut delta);
-                if let Some(spec) = self.project_endpoint(child) {
-                    if spec.emitted.contains(&schemas::availability()) {
-                        delta.facts.push((
-                            child,
-                            schemas::availability(),
-                            json!({ "status": if spec.available { "up" } else { "down" } }),
-                        ));
+        // Propagate parent bridge reachability and PartsList changes to child endpoints.
+        let mut affected_eps: BTreeSet<EndpointId> = updated_clusters.keys().copied().collect();
+        let mut availability_changed: BTreeSet<EndpointId> = BTreeSet::new();
+        for &parent in &bridged_reachability_changed {
+            if parent.get() > 0 {
+                availability_changed.insert(parent);
+                affected_eps.insert(parent);
+            }
+            for child in self.children_of(parent) {
+                if child.get() > 0 {
+                    availability_changed.insert(child);
+                    affected_eps.insert(child);
+                }
+            }
+        }
+        for &parent in &descriptor_changed {
+            if parent.get() > 0 {
+                for child in self.children_of(parent) {
+                    if child.get() > 0 {
+                        affected_eps.insert(child);
                     }
                 }
             }
         }
 
-        // If a parent's PartsList changed, refresh mount metadata on its children.
-        if descriptor_changed && ep.get() > 0 {
-            let children = self.children_of(ep);
-            for child in children {
-                self.maybe_record_mount(child, &mut delta);
+        for ep in affected_eps {
+            let newly_mounted = self.maybe_record_mount(ep, &mut delta);
+            let Some(spec) = self.project_endpoint(ep) else {
+                continue;
+            };
+
+            if (newly_mounted || availability_changed.contains(&ep))
+                && spec.emitted.contains(&schemas::availability())
+                && !delta
+                    .facts
+                    .iter()
+                    .any(|(e, s, _)| *e == ep && *s == schemas::availability())
+            {
+                delta.facts.push((
+                    ep,
+                    schemas::availability(),
+                    json!({ "status": if spec.available { "up" } else { "down" } }),
+                ));
             }
-        }
 
-        if ep.get() == 0 {
-            return delta;
-        }
-
-        let newly_mounted = self.maybe_record_mount(ep, &mut delta);
-        let Some(spec) = self.project_endpoint(ep) else {
-            return delta;
-        };
-
-        if newly_mounted && spec.emitted.contains(&schemas::availability()) {
-            delta.facts.push((
-                ep,
-                schemas::availability(),
-                json!({ "status": if spec.available { "up" } else { "down" } }),
-            ));
-        }
-
-        if bridged_reachability_changed
-            && !newly_mounted
-            && spec.emitted.contains(&schemas::availability())
-        {
-            delta.facts.push((
-                ep,
-                schemas::availability(),
-                json!({ "status": if spec.available { "up" } else { "down" } }),
-            ));
-        }
-
-        // If Descriptor arrived AFTER an application attribute (for example BooleanState
-        // waiting on DeviceTypeList), emit snapshots only for schemas that have not yet been
-        // emitted for this endpoint, avoiding spurious duplicate priming facts.
-        if newly_mounted || descriptor_changed {
-            let mut to_emit = Vec::new();
-            if let Some(raw) = self.endpoints.get(&ep) {
-                let already = self.emitted_once.get(&ep);
-                for c in &spec.clusters {
-                    if let Some(facts) = project_cluster_facts(raw, &spec, *c) {
-                        for (schema, payload) in facts {
-                            let seen = already.is_some_and(|set| set.contains(&schema));
-                            if !seen
-                                && !delta
-                                    .facts
-                                    .iter()
-                                    .any(|(e, s, _)| *e == ep && *s == schema)
-                            {
-                                to_emit.push((schema, payload));
+            // If the endpoint just became mountable or its Descriptor changed, emit initial
+            // snapshots for schemas that have not yet been emitted for this endpoint.
+            if newly_mounted || descriptor_changed.contains(&ep) {
+                let mut to_emit = Vec::new();
+                if let Some(raw) = self.endpoints.get(&ep) {
+                    let already = self.emitted_once.get(&ep);
+                    for c in &spec.clusters {
+                        if let Some(facts) = project_cluster_facts(raw, &spec, *c) {
+                            for (schema, payload) in facts {
+                                let seen = already.is_some_and(|set| set.contains(&schema));
+                                if !seen
+                                    && !delta.facts.iter().any(|(e, s, _)| *e == ep && *s == schema)
+                                {
+                                    to_emit.push((schema, payload));
+                                }
                             }
                         }
                     }
                 }
+                let seen_set = self.emitted_once.entry(ep).or_default();
+                for (schema, payload) in to_emit {
+                    seen_set.insert(schema.clone());
+                    delta.facts.push((ep, schema, payload));
+                }
             }
-            let seen_set = self.emitted_once.entry(ep).or_default();
-            for (schema, payload) in to_emit {
-                seen_set.insert(schema.clone());
-                delta.facts.push((ep, schema, payload));
-            }
-            if cluster == descriptor::ID {
-                return delta;
-            }
-        }
 
-        // Emit projected Fact(s) for the updated application cluster, strictly respecting the
-        // endpoint's projected cluster set (so e.g. OnOff on a DoorLock never emits switch@1).
-        if spec.clusters.contains(&cluster) {
-            let mut to_emit = Vec::new();
-            if let Some(raw) = self.endpoints.get(&ep) {
-                if let Some(facts) = project_cluster_facts(raw, &spec, cluster) {
-                    for (schema, payload) in facts {
-                        if !delta
-                            .facts
-                            .iter()
-                            .any(|(e, s, _)| *e == ep && *s == schema)
-                        {
-                            to_emit.push((schema, payload));
+            // Emit projected Fact(s) for each updated application cluster, strictly respecting
+            // the endpoint's projected cluster set (so e.g. OnOff on a DoorLock never emits
+            // switch@1).
+            if let Some(clusters) = updated_clusters.get(&ep) {
+                let mut to_emit = Vec::new();
+                if let Some(raw) = self.endpoints.get(&ep) {
+                    for &cluster in clusters {
+                        if cluster == descriptor::ID || !spec.clusters.contains(&cluster) {
+                            continue;
+                        }
+                        if let Some(facts) = project_cluster_facts(raw, &spec, cluster) {
+                            for (schema, payload) in facts {
+                                if !delta.facts.iter().any(|(e, s, _)| *e == ep && *s == schema)
+                                    && !to_emit.iter().any(|(s, _)| *s == schema)
+                                {
+                                    to_emit.push((schema, payload));
+                                }
+                            }
                         }
                     }
                 }
-            }
-            let seen_set = self.emitted_once.entry(ep).or_default();
-            for (schema, payload) in to_emit {
-                seen_set.insert(schema.clone());
-                delta.facts.push((ep, schema, payload));
+                let seen_set = self.emitted_once.entry(ep).or_default();
+                for (schema, payload) in to_emit {
+                    seen_set.insert(schema.clone());
+                    delta.facts.push((ep, schema, payload));
+                }
             }
         }
 
@@ -958,7 +993,11 @@ fn project_cluster_facts(
 fn project_color_payload(raw: &EndpointRawState) -> Option<Value> {
     let mode = raw
         .attr(color_control::ID, color_control::COLOR_MODE)
-        .and_then(|v| ColorControlAttribute::decode(color_control::COLOR_MODE, v).ok().flatten())
+        .and_then(|v| {
+            ColorControlAttribute::decode(color_control::COLOR_MODE, v)
+                .ok()
+                .flatten()
+        })
         .and_then(|a| match a {
             ColorControlAttribute::ColorMode(m) => Some(m),
             _ => None,
@@ -1338,8 +1377,8 @@ pub fn color_temp_request_to_command(
             ),
         ));
     }
-    let mireds_u16 = ((1_000_000.0 / f64::from(desired.kelvin)).round() as u32).clamp(50, 1000)
-        as u16;
+    let mireds_u16 =
+        ((1_000_000.0 / f64::from(desired.kelvin)).round() as u32).clamp(50, 1000) as u16;
     let mireds = Mireds::new(mireds_u16)
         .ok_or_else(|| SdkError::handler("invalid_mireds", "mireds out of Matter range"))?;
     let cmd = NodeCommand::invoke(
@@ -1631,7 +1670,10 @@ pub fn thermostat_request_to_commands(
 ) -> SdkResult<(Vec<NodeCommand>, ThermostatState)> {
     let requested_mode = match desired.mode.as_deref() {
         Some(raw) => Some(parse_system_mode(raw).ok_or_else(|| {
-            SdkError::handler("invalid_mode", format!("unsupported thermostat mode '{raw}'"))
+            SdkError::handler(
+                "invalid_mode",
+                format!("unsupported thermostat mode '{raw}'"),
+            )
         })?),
         None => None,
     };
@@ -1646,7 +1688,10 @@ pub fn thermostat_request_to_commands(
             }
             let raw_hundredths = (target * 100.0).round() as i16;
             let temp = Temperature::new(raw_hundredths).ok_or_else(|| {
-                SdkError::handler("invalid_setpoint", "setpoint out of Matter temperature range")
+                SdkError::handler(
+                    "invalid_setpoint",
+                    "setpoint out of Matter temperature range",
+                )
             })?;
             Some((temp, target))
         }
@@ -1669,7 +1714,10 @@ pub fn thermostat_request_to_commands(
         ));
     }
     if let Some((temp, _)) = requested_target {
-        let attr = if matches!(effective_mode, Some(SystemMode::Cool | SystemMode::Precooling)) {
+        let attr = if matches!(
+            effective_mode,
+            Some(SystemMode::Cool | SystemMode::Precooling)
+        ) {
             ThermostatAttribute::OccupiedCoolingSetpoint(temp)
         } else {
             ThermostatAttribute::OccupiedHeatingSetpoint(temp)
@@ -1809,11 +1857,29 @@ mod tests {
         assert!(!is_critical_schema(&schemas::switch()));
     }
 
+    fn server_list_tlv(clusters: &[ClusterId]) -> TlvValue {
+        TlvValue::Array(
+            clusters
+                .iter()
+                .map(|c| TlvValue::UInt(u64::from(c.get())))
+                .collect(),
+        )
+    }
+
     #[test]
     fn projects_all_standard_traits_and_critical_isolation() {
         let mut node = NodeProjectionState::new();
 
         // Ep 1: full color + CT + dimmable light.
+        let _ = node.apply_report(
+            at(1, descriptor::ID, descriptor::SERVER_LIST),
+            server_list_tlv(&[
+                on_off::ID,
+                level_control::ID,
+                color_control::ID,
+                descriptor::ID,
+            ]),
+        );
         let _ = node.apply_report(
             at(1, color_control::ID, global::FEATURE_MAP),
             TlvValue::UInt(u64::from(
@@ -1821,12 +1887,9 @@ mod tests {
             )),
         );
         let d_on = node.apply_report(at(1, on_off::ID, on_off::ON_OFF), TlvValue::Bool(true));
-        assert!(d_on
-            .facts
-            .iter()
-            .any(|(ep, s, v)| *ep == EndpointId::new(1)
-                && *s == schemas::switch()
-                && *v == json!({ "on": true })));
+        assert!(d_on.facts.iter().any(|(ep, s, v)| *ep == EndpointId::new(1)
+            && *s == schemas::switch()
+            && *v == json!({ "on": true })));
 
         let d_lvl = node.apply_report(
             at(1, level_control::ID, level_control::CURRENT_LEVEL),
@@ -1838,12 +1901,19 @@ mod tests {
             .any(|(_, s, v)| *s == schemas::brightness() && *v == json!({ "level": 0.5 })));
 
         let d_ct = node.apply_report(
-            at(1, color_control::ID, color_control::COLOR_TEMPERATURE_MIREDS),
+            at(
+                1,
+                color_control::ID,
+                color_control::COLOR_TEMPERATURE_MIREDS,
+            ),
             TlvValue::UInt(250),
         );
-        assert!(d_ct.facts.iter().any(|(_, s, v)| *s == schemas::color_temp()
-            && v["kelvin"] == 4000
-            && v["mireds"] == 250));
+        assert!(d_ct
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::color_temp()
+                && v["kelvin"] == 4000
+                && v["mireds"] == 250));
 
         let _ = node.apply_report(
             at(1, color_control::ID, color_control::CURRENT_HUE),
@@ -1871,11 +1941,16 @@ mod tests {
             at(2, door_lock::ID, door_lock::LOCK_STATE),
             TlvValue::UInt(1),
         );
-        assert!(d_lock.facts.iter().any(|(_, s, v)| *s == schemas::lock()
-            && *v == json!({ "locked": true, "state": "locked" })));
+        assert!(d_lock
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::lock()
+                && *v == json!({ "locked": true, "state": "locked" })));
         let lock_spec = node.project_endpoint(EndpointId::new(2)).unwrap();
         assert_eq!(lock_spec.accepted, vec![schemas::lock()]);
-        assert!(lock_spec.check_actuation_allowed(&schemas::switch()).is_err());
+        assert!(lock_spec
+            .check_actuation_allowed(&schemas::switch())
+            .is_err());
         assert!(lock_spec.check_actuation_allowed(&schemas::lock()).is_ok());
 
         // Ep 3: WindowCovering (Critical) with OnOff also present -> MUST accept ONLY cover@1!
@@ -1899,9 +1974,22 @@ mod tests {
             && v["state"] == "open"));
         let cover_spec = node.project_endpoint(EndpointId::new(3)).unwrap();
         assert_eq!(cover_spec.accepted, vec![schemas::cover()]);
-        assert!(cover_spec.check_actuation_allowed(&schemas::switch()).is_err());
+        assert!(cover_spec
+            .check_actuation_allowed(&schemas::switch())
+            .is_err());
 
         // Ep 4: Thermostat + Temperature + Humidity + Occupancy + Battery
+        let _ = node.apply_report(
+            at(4, descriptor::ID, descriptor::SERVER_LIST),
+            server_list_tlv(&[
+                thermostat::ID,
+                temperature_measurement::ID,
+                relative_humidity_measurement::ID,
+                occupancy_sensing::ID,
+                power_source::ID,
+                descriptor::ID,
+            ]),
+        );
         let _ = node.apply_report(
             at(4, thermostat::ID, thermostat::SYSTEM_MODE),
             TlvValue::UInt(4), // Heat
@@ -1914,13 +2002,20 @@ mod tests {
             at(4, thermostat::ID, thermostat::LOCAL_TEMPERATURE),
             TlvValue::Int(2000),
         );
-        assert!(d_th.facts.iter().any(|(_, s, v)| *s == schemas::thermostat()
-            && v["mode"] == "heat"
-            && v["target_celsius"] == 21.5
-            && v["current_celsius"] == 20.0));
+        assert!(d_th
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::thermostat()
+                && v["mode"] == "heat"
+                && v["target_celsius"] == 21.5
+                && v["current_celsius"] == 20.0));
 
         let d_temp = node.apply_report(
-            at(4, temperature_measurement::ID, temperature_measurement::MEASURED_VALUE),
+            at(
+                4,
+                temperature_measurement::ID,
+                temperature_measurement::MEASURED_VALUE,
+            ),
             TlvValue::Int(2234),
         );
         assert!(d_temp
@@ -1961,6 +2056,12 @@ mod tests {
 
         // Ep 5: Contact Sensor (BooleanState + Contact Sensor device type)
         let _ = node.apply_report(
+            at(5, descriptor::ID, descriptor::SERVER_LIST),
+            server_list_tlv(&[boolean_state::ID, descriptor::ID]),
+        );
+        // Must wait for DeviceTypeList before mounting BooleanState.
+        assert!(node.project_endpoint(EndpointId::new(5)).is_none());
+        let _ = node.apply_report(
             at(5, descriptor::ID, descriptor::DEVICE_TYPE_LIST),
             TlvValue::Array(vec![device_type_tlv(DEVICE_TYPE_CONTACT_SENSOR)]),
         );
@@ -1976,10 +2077,105 @@ mod tests {
 
         // Ep 6: BooleanState with unknown device type -> mounts nothing (fail-closed)
         let _ = node.apply_report(
+            at(6, descriptor::ID, descriptor::SERVER_LIST),
+            server_list_tlv(&[boolean_state::ID, descriptor::ID]),
+        );
+        let _ = node.apply_report(
+            at(6, descriptor::ID, descriptor::DEVICE_TYPE_LIST),
+            TlvValue::Array(vec![device_type_tlv(0x00FF)]),
+        );
+        let _ = node.apply_report(
             at(6, boolean_state::ID, boolean_state::STATE_VALUE),
             TlvValue::Bool(true),
         );
         assert!(node.project_endpoint(EndpointId::new(6)).is_none());
+    }
+
+    #[test]
+    fn defers_mount_until_descriptor_and_batches_multi_cluster_priming() {
+        let mut node = NodeProjectionState::new();
+
+        // OnOff arriving BEFORE Descriptor on a DoorLock endpoint must neither mount nor emit switch@1.
+        let early_on_off =
+            node.apply_report(at(2, on_off::ID, on_off::ON_OFF), TlvValue::Bool(true));
+        assert!(early_on_off.mounts.is_empty());
+        assert!(early_on_off.facts.is_empty());
+        assert!(node.project_endpoint(EndpointId::new(2)).is_none());
+
+        let rest = node.apply_reports([
+            (
+                at(2, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[on_off::ID, descriptor::ID, door_lock::ID]),
+            ),
+            (
+                at(2, door_lock::ID, door_lock::LOCK_STATE),
+                TlvValue::UInt(1),
+            ),
+        ]);
+        assert_eq!(rest.mounts.len(), 1);
+        assert_eq!(rest.mounts[0].accepted, vec![schemas::lock()]);
+        assert!(!rest.mounts[0].emitted.contains(&schemas::switch()));
+        assert!(rest.facts.iter().all(|(_, s, _)| *s != schemas::switch()));
+        assert!(rest.facts.iter().any(|(_, s, _)| *s == schemas::lock()));
+
+        // Multi-cluster light priming in cluster-ID order via apply_reports mounts once with all traits.
+        let light_delta = node.apply_reports([
+            (at(1, on_off::ID, on_off::ON_OFF), TlvValue::Bool(false)),
+            (
+                at(1, level_control::ID, level_control::CURRENT_LEVEL),
+                TlvValue::UInt(127),
+            ),
+            (
+                at(1, descriptor::ID, descriptor::DEVICE_TYPE_LIST),
+                TlvValue::Array(vec![device_type_tlv(0x010D)]),
+            ),
+            (
+                at(1, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[
+                    on_off::ID,
+                    level_control::ID,
+                    descriptor::ID,
+                    color_control::ID,
+                ]),
+            ),
+            (
+                at(1, color_control::ID, color_control::CURRENT_HUE),
+                TlvValue::UInt(0),
+            ),
+            (
+                at(1, color_control::ID, color_control::CURRENT_SATURATION),
+                TlvValue::UInt(0),
+            ),
+            (
+                at(
+                    1,
+                    color_control::ID,
+                    color_control::COLOR_TEMPERATURE_MIREDS,
+                ),
+                TlvValue::UInt(370),
+            ),
+            (
+                at(1, color_control::ID, color_control::COLOR_MODE),
+                TlvValue::UInt(2),
+            ),
+        ]);
+        assert_eq!(light_delta.mounts.len(), 1);
+        let mount = &light_delta.mounts[0];
+        for expected in [
+            schemas::switch(),
+            schemas::brightness(),
+            schemas::color_temp(),
+            schemas::color(),
+        ] {
+            assert!(
+                mount.emitted.contains(&expected),
+                "missing emitted schema {expected}"
+            );
+            assert!(
+                mount.accepted.contains(&expected),
+                "missing accepted schema {expected}"
+            );
+        }
     }
 
     #[test]
@@ -1996,7 +2192,19 @@ mod tests {
             TlvValue::Array(vec![TlvValue::UInt(2)]),
         );
         let _ = node.apply_report(
-            at(2, bridged_device_basic_information::ID, bridged_device_basic_information::NODE_LABEL),
+            at(2, descriptor::ID, descriptor::SERVER_LIST),
+            server_list_tlv(&[
+                on_off::ID,
+                descriptor::ID,
+                bridged_device_basic_information::ID,
+            ]),
+        );
+        let _ = node.apply_report(
+            at(
+                2,
+                bridged_device_basic_information::ID,
+                bridged_device_basic_information::NODE_LABEL,
+            ),
             TlvValue::Utf8("Porch Lamp".to_string()),
         );
         let _ = node.apply_report(at(2, on_off::ID, on_off::ON_OFF), TlvValue::Bool(false));
@@ -2009,7 +2217,11 @@ mod tests {
 
         // Parent bridged node goes unreachable -> child availability becomes down.
         let delta = node.apply_report(
-            at(1, bridged_device_basic_information::ID, bridged_device_basic_information::REACHABLE),
+            at(
+                1,
+                bridged_device_basic_information::ID,
+                bridged_device_basic_information::REACHABLE,
+            ),
             TlvValue::Bool(false),
         );
         assert!(delta.facts.iter().any(|(ep, s, v)| {

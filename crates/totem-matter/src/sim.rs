@@ -486,6 +486,11 @@ impl SimulatedNode {
         }
     }
 
+    /// Removes an attribute from the simulated node (used to test missing mandatory attributes).
+    pub fn remove_attribute(&mut self, path: ConcreteAttributePath) -> Option<TlvValue> {
+        self.attributes.remove(&path)
+    }
+
     /// CASE sessions resumed with `Sigma2Resume` so far.
     pub fn resumptions(&self) -> usize {
         self.resumptions

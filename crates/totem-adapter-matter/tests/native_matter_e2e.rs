@@ -218,7 +218,8 @@ impl UdpSimNode {
                     if task_paused.load(Ordering::Relaxed) {
                         Duration::from_millis(25)
                     } else {
-                        let now_ms = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let now_ms =
+                            u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
                         match guard.next_deadline() {
                             Some(at) => {
                                 Duration::from_millis(at.as_millis().saturating_sub(now_ms))
@@ -339,6 +340,11 @@ impl UdpSimNode {
     fn reboot(&self) {
         self.inner.lock().reboot();
     }
+
+    fn set_attribute(&self, path: ConcreteAttributePath, value: TlvValue) {
+        self.inner.lock().set_attribute(path, value);
+        self.wake.notify_one();
+    }
 }
 
 impl Drop for UdpSimNode {
@@ -450,6 +456,39 @@ async fn commission_toggle_critical_lock_restart_and_case_resumption_over_real_u
         .await
         .unwrap();
     assert_eq!(initial_switch.payload, json!({ "on": false }));
+
+    // Verify EP_LIGHT's immutable ThingRecord in totem-core contains all four light traits
+    // (switch@1, brightness@1, color_temp@1, color@1) rather than only the first-arriving cluster.
+    let light_thing_id = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new(&light_path).unwrap())
+        .expect("EP_LIGHT must be mounted in totem-core");
+    let light_record = harness
+        .bus()
+        .paths()
+        .get(light_thing_id)
+        .expect("EP_LIGHT ThingRecord must exist");
+    for expected in [
+        schemas::switch(),
+        schemas::brightness(),
+        schemas::color_temp(),
+        schemas::color(),
+    ] {
+        assert!(
+            light_record.schemas_emitted.contains(&expected),
+            "EP_LIGHT ThingRecord missing emitted schema {expected}: {:?}",
+            light_record.schemas_emitted
+        );
+        assert!(
+            light_record.schemas_accepted.contains(&expected),
+            "EP_LIGHT ThingRecord missing accepted schema {expected}: {:?}",
+            light_record.schemas_accepted
+        );
+    }
+    assert!(light_record
+        .schemas_emitted
+        .contains(&schemas::availability()));
 
     let initial_temp = harness
         .next_fact_matching(&sensor_path, schemas::temperature(), WAIT)
@@ -697,8 +736,11 @@ async fn non_local_peer_addresses_are_rejected_fail_closed() {
 async fn tampered_attestation_fails_closed_over_real_udp() {
     // Case A: Untrusted PAA (empty trust store) fails closed and rolls back fail-safe.
     let mut rng = DetRng::new(29);
-    let untrusted_sim =
-        UdpSimNode::spawn(29, SimulatedNode::new(default_sim_config(), &mut rng).unwrap()).await;
+    let untrusted_sim = UdpSimNode::spawn(
+        29,
+        SimulatedNode::new(default_sim_config(), &mut rng).unwrap(),
+    )
+    .await;
 
     let vault_a = Arc::new(VaultStore::in_memory());
     let config_a = NativeMatterConfig::new("/matter", PaaTrustStore::new())
@@ -710,7 +752,10 @@ async fn tampered_attestation_fails_closed_over_real_udp() {
     let _handle_a = harness_a.mount_app(adapter_a.app()).await.unwrap();
 
     let err_a = adapter_a
-        .commission(manual_payload(PASSCODE, DISCRIMINATOR), untrusted_sim.addr())
+        .commission(
+            manual_payload(PASSCODE, DISCRIMINATOR),
+            untrusted_sim.addr(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -790,5 +835,106 @@ async fn mounts_directly_via_totem_core_adapter_trait() {
         .unwrap();
     adapter.wait_ready().await.unwrap();
     assert!(adapter.local_addr().is_some());
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn combined_on_off_and_door_lock_endpoint_preserves_critical_isolation_over_real_udp() {
+    let ep_combo = EndpointId::new(1);
+    let mut rng = DetRng::new(43);
+    let sim_config = SimConfig {
+        passcode: Passcode::new(PASSCODE).unwrap(),
+        discriminator: Discriminator::new(DISCRIMINATOR).unwrap(),
+        vendor_id: VendorId::new(0xFFF1),
+        product_id: ProductId::new(0x8000),
+        now: fixed_unix(),
+        endpoints: vec![SimEndpoint {
+            id: ep_combo,
+            device_types: vec![0x000A],
+            // OnOff (0x0006) sorts BEFORE Descriptor (0x001D) and DoorLock (0x0101).
+            clusters: vec![
+                sim_cluster(on_off::ID, vec![(0x0000, TlvValue::Bool(true))]),
+                sim_cluster(door_lock::ID, vec![(0x0000, TlvValue::UInt(1))]),
+            ],
+        }],
+    };
+    let sim = UdpSimNode::spawn(43, SimulatedNode::new(sim_config, &mut rng).unwrap()).await;
+
+    let vault = Arc::new(VaultStore::in_memory());
+    let config = NativeMatterConfig::new("/matter", sim.trust_store())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock())
+        .with_request_timeout(Duration::from_secs(4))
+        .with_commission_timeout(Duration::from_secs(8));
+
+    let harness = TestHarness::new();
+    let adapter = NativeMatterAdapter::new(config.clone(), vault).unwrap();
+    let _handle = harness.mount_app(adapter.app()).await.unwrap();
+
+    let node_id = adapter
+        .commission(manual_payload(PASSCODE, DISCRIMINATOR), sim.addr())
+        .await
+        .unwrap();
+    wait_for_subscribed(&adapter, node_id).await;
+
+    let combo_path = config.endpoint_path(node_id, ep_combo);
+    wait_for_path(&harness, &combo_path).await;
+
+    // Wait for initial availability@1 Fact so priming has completely flushed onto the bus.
+    let _avail = harness
+        .next_fact_matching(&combo_path, schemas::availability(), WAIT)
+        .await
+        .unwrap();
+
+    // Verify totem-core's immutable ThingRecord accepted ONLY lock@1 and never switch@1.
+    let thing_id = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new(&combo_path).unwrap())
+        .expect("combined lock endpoint must be mounted");
+    let record = harness
+        .bus()
+        .paths()
+        .get(thing_id)
+        .expect("combined lock ThingRecord must exist");
+    assert_eq!(record.schemas_accepted, vec![schemas::lock()]);
+    assert!(
+        !record.schemas_emitted.contains(&schemas::switch()),
+        "Critical DoorLock endpoint must never register switch@1: {:?}",
+        record.schemas_emitted
+    );
+    assert!(record.schemas_emitted.contains(&schemas::lock()));
+
+    // Mutate OnOff on the device after priming as well: still zero switch@1 Facts ever emitted.
+    sim.set_attribute(
+        ConcreteAttributePath {
+            endpoint: ep_combo,
+            cluster: on_off::ID,
+            attribute: on_off::ON_OFF,
+        },
+        TlvValue::Bool(false),
+    );
+    let spurious_switch = harness
+        .next_fact_matching(&combo_path, schemas::switch(), Duration::from_millis(150))
+        .await;
+    assert!(
+        spurious_switch.is_err(),
+        "combined OnOff + DoorLock endpoint must emit zero switch@1 Facts, got {spurious_switch:?}"
+    );
+
+    // A Standard switch@1 Request targeting the combined endpoint must fail closed without
+    // invoking OnOff on the device.
+    let bypass = harness
+        .request(&combo_path, schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(bypass.schema, schemas::adapter_error());
+    assert!(
+        sim.invocations()
+            .iter()
+            .all(|i| i.path.cluster != on_off::ID),
+        "refused switch@1 Request must never invoke OnOff on a DoorLock endpoint"
+    );
+
     harness.shutdown();
 }
