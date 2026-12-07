@@ -1,7 +1,8 @@
 //! The hub's own definition of every trait a plugin may name.
 //!
 //! A plugin never registers a schema: it names standard traits in `[profiles]`, and the hub
-//! registers, as root and before any plugin mounts a Thing, the one shared definition of each
+//! registers, as root, once a plugin is installed and again before each plugin starts (so before
+//! any plugin mounts a Thing), the one shared definition of each
 //! (`totem_adapter_sdk::schemas`, the same constructors the built-in integrations use, so the
 //! hub's one-definition rule holds). Whether a trait is `SafetyClass::Critical` is decided here,
 //! by the hub, never by a plugin: `lock@1`, `cover@1`, `valve@1` and `security_system@1` are

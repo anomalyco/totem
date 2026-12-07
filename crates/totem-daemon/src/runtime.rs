@@ -1049,6 +1049,9 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
     // A plugin may carry the id of a built-in device integration only while that one is not set
     // up, so it is looked up first.
     if let Some(installed) = ctx.plugins.get(id) {
+        crate::plugins::schemas::register(&ctx.bus).map_err(|err| {
+            DaemonError::Startup(format!("the hub's definitions of the standard traits could not be registered: {err}"))
+        })?;
         let adapter = crate::plugins::build(&installed, &ctx.plugins, &ctx.grants, vault)
             .await
             .map_err(DaemonError::Startup)?;
@@ -1425,8 +1428,6 @@ impl DaemonRuntime {
             Arc::clone(&state_store) as Arc<dyn totem_core::IdentityJournal>
         );
         bootstrap_root_grants(&bus)?;
-        // The hub's own definition of every trait a plugin may name, before any plugin mounts.
-        crate::plugins::schemas::register(&bus)?;
         // The owner sees every device the moment it appears, locks and alarms included: asking
         // the owner to approve their own look would only ever hide it. Acting on a new lock
         // still asks; members and agents keep needing an approval even to read one.
@@ -1716,6 +1717,10 @@ impl DaemonRuntime {
         plugins.scan(&|id| {
             crate::managed::has_section(&base_config, id) || merge.managed.contains_key(id)
         });
+        // The hub's own definition of every trait a plugin may name, before any plugin mounts.
+        if !plugins.all().is_empty() {
+            crate::plugins::schemas::register(&bus)?;
+        }
         let context = Arc::new(IntegrationContext {
             plugins,
             supervisor: Arc::clone(&supervisor),
