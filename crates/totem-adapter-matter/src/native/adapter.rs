@@ -44,11 +44,19 @@ use totem_matter::controller::{
     ControllerConfig, ControllerError, ControllerInput, ControllerOutput, ControllerReply,
     MatterController, NodeCommand, Now, PeerAddress, RequestId,
 };
-use totem_matter::ids::{FabricId, NodeId};
+use totem_matter::ids::{FabricId, NodeId, ProductId, VendorId};
 use totem_matter::im::EndpointId;
-use totem_matter::onboarding::{Discriminator, ManualPairingCode, OnboardingPayload};
+use totem_matter::onboarding::{Discriminator, ManualPairingCode, OnboardingPayload, QrPayload};
 use tracing::{debug, info, warn};
 
+use crate::native::manage::{
+    ensure_owner_request, format_manual_code, matter_commission, matter_nodes, matter_open_window,
+    matter_remove_node, parse_node_id, window_qr_payload, MatterCommissionRequest,
+    MatterCommissionResponse, MatterEndpointSummary, MatterNodeSummary, MatterNodesRequest,
+    MatterNodesResponse, MatterOpenWindowRequest, MatterOpenWindowResponse,
+    MatterRemoveNodeRequest, MatterRemoveNodeResponse, ParsedCommissionRequest,
+    ParsedOpenWindowRequest,
+};
 use crate::native::project::{
     brightness_request_to_command, color_request_to_command, color_temp_request_to_command,
     cover_request_to_commands, is_critical_schema, lock_request_to_command, native_matter_schemas,
@@ -335,6 +343,13 @@ pub struct OpenedWindow {
     pub discriminator: Discriminator,
 }
 
+impl OpenedWindow {
+    /// Builds an on-network `MT:` QR payload for this commissioning window.
+    pub fn qr_payload(&self, vendor_id: VendorId, product_id: ProductId) -> QrPayload {
+        window_qr_payload(&self.manual_code, self.discriminator, vendor_id, product_id)
+    }
+}
+
 /// Configuration for [`NativeMatterAdapter`].
 #[derive(Clone)]
 pub struct NativeMatterConfig {
@@ -432,6 +447,12 @@ impl NativeMatterConfig {
         let prefix = self.owned_prefix.trim_end_matches('/');
         format!("{prefix}/node/{}/ep/{}", node_id.get(), endpoint_id.get())
     }
+
+    /// Canonical Totem path for the owner-only Matter controller management surface.
+    pub fn controller_path(&self) -> String {
+        let prefix = self.owned_prefix.trim_end_matches('/');
+        format!("{prefix}/controller")
+    }
 }
 
 enum ShellAction {
@@ -467,6 +488,12 @@ struct MountedEndpoint {
 
 #[derive(Debug, Default, Clone)]
 struct NodeStatusSnapshot {
+    address: String,
+    vendor_id: u16,
+    product_id: u16,
+    vendor_name: Option<String>,
+    product_name: Option<String>,
+    node_label: Option<String>,
     reachable: bool,
     subscribed: bool,
 }
@@ -651,6 +678,22 @@ impl NativeMatterHandle {
         ids
     }
 
+    /// Returns detailed summaries for all commissioned nodes, sorted by node id.
+    pub fn node_summaries(&self) -> Vec<MatterNodeSummary> {
+        let guard = self.shared.topology.read();
+        let mut ids: Vec<NodeId> = guard.nodes.keys().copied().collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|node_id| build_node_summary(&self.shared.config, &guard, node_id))
+            .collect()
+    }
+
+    /// Returns a detailed summary for a single commissioned node, if known.
+    pub fn node_summary(&self, node: NodeId) -> Option<MatterNodeSummary> {
+        let guard = self.shared.topology.read();
+        build_node_summary(&self.shared.config, &guard, node)
+    }
+
     /// Returns `true` when `node` currently has a live operational CASE session.
     pub fn is_reachable(&self, node: NodeId) -> bool {
         self.shared
@@ -713,6 +756,7 @@ impl NativeMatterAdapter {
     ) -> Result<Self, NativeMatterError> {
         let prefix = config.owned_prefix.trim_end_matches('/').to_string();
         let endpoint_glob = format!("{prefix}/node/*/ep/*");
+        let controller_path = config.controller_path();
 
         let shared = Arc::new(NativeShared {
             config: config.clone(),
@@ -763,7 +807,58 @@ impl NativeMatterAdapter {
                 schemas::lock(),
                 schemas::cover(),
                 schemas::thermostat(),
-            ]);
+            ])
+            .mount_thing(
+                &controller_path,
+                Vec::new(),
+                vec![
+                    matter_commission(),
+                    matter_nodes(),
+                    matter_open_window(),
+                    matter_remove_node(),
+                ],
+            )?;
+
+        // Owner-only management handlers on {prefix}/controller.
+        let h_commission = handle.clone();
+        builder = builder.on_request::<MatterCommissionRequest, _, _>(
+            &controller_path,
+            matter_commission(),
+            move |req, body| {
+                let handle = h_commission.clone();
+                async move { handle_commission(handle, req, body).await }
+            },
+        )?;
+
+        let h_nodes = handle.clone();
+        builder = builder.on_request::<MatterNodesRequest, _, _>(
+            &controller_path,
+            matter_nodes(),
+            move |req, _body| {
+                let handle = h_nodes.clone();
+                async move { handle_nodes(handle, req).await }
+            },
+        )?;
+
+        let h_open_window = handle.clone();
+        builder = builder.on_request::<MatterOpenWindowRequest, _, _>(
+            &controller_path,
+            matter_open_window(),
+            move |req, body| {
+                let handle = h_open_window.clone();
+                async move { handle_open_window(handle, req, body).await }
+            },
+        )?;
+
+        let h_remove_node = handle.clone();
+        builder = builder.on_request::<MatterRemoveNodeRequest, _, _>(
+            &controller_path,
+            matter_remove_node(),
+            move |req, body| {
+                let handle = h_remove_node.clone();
+                async move { handle_remove_node(handle, req, body).await }
+            },
+        )?;
 
         // Request handlers (all routed through the single-owner UDP shell).
         let h_switch = handle.clone();
@@ -964,17 +1059,160 @@ fn ensure_available(spec: &EndpointProjection) -> SdkResult<()> {
     Ok(())
 }
 
+fn build_node_summary(
+    config: &NativeMatterConfig,
+    topo: &NativeTopology,
+    node_id: NodeId,
+) -> Option<MatterNodeSummary> {
+    let snap = topo.nodes.get(&node_id)?;
+    let mut endpoints: Vec<MatterEndpointSummary> = topo
+        .by_key
+        .iter()
+        .filter(|((n, _), _)| *n == node_id)
+        .map(|((_, ep_id), mounted)| {
+            let mut schema_names: Vec<String> = mounted
+                .projection
+                .emitted
+                .iter()
+                .map(|s| s.as_str().to_string())
+                .collect();
+            schema_names.sort();
+            MatterEndpointSummary {
+                endpoint_id: ep_id.get(),
+                path: config.endpoint_path(node_id, *ep_id),
+                name: mounted.projection.name.clone(),
+                available: mounted.projection.available,
+                bridged: mounted.projection.bridged,
+                schemas: schema_names,
+            }
+        })
+        .collect();
+    endpoints.sort_by_key(|ep| ep.endpoint_id);
+    Some(MatterNodeSummary {
+        node_id: node_id.get(),
+        address: snap.address.clone(),
+        vendor_id: snap.vendor_id,
+        product_id: snap.product_id,
+        vendor_name: snap.vendor_name.clone(),
+        product_name: snap.product_name.clone(),
+        label: snap.node_label.clone(),
+        reachable: snap.reachable,
+        subscribed: snap.subscribed,
+        endpoints,
+    })
+}
+
 fn map_matter_err(err: NativeMatterError) -> SdkError {
     match err {
         NativeMatterError::Sdk(e) => e,
+        NativeMatterError::NonLocalAddress(addr) => SdkError::handler(
+            "non_local_address",
+            format!("peer address {addr} is not a permitted local Matter address"),
+        ),
+        NativeMatterError::InvalidAddress(raw) => {
+            SdkError::handler("invalid_address", format!("invalid peer address '{raw}'"))
+        }
+        NativeMatterError::Controller(ControllerError::UnknownNode(id)) => SdkError::handler(
+            "unknown_node",
+            format!("Matter node {} is not commissioned on this hub", id.get()),
+        ),
+        NativeMatterError::Controller(ControllerError::Unreachable) => {
+            SdkError::handler("node_unavailable", "Matter node is currently unreachable")
+        }
         NativeMatterError::Timeout(d) => {
             SdkError::Timeout(format!("Matter command timed out after {d:?}"))
         }
         NativeMatterError::NotRunning => {
-            SdkError::Disconnected("native Matter adapter stopped".to_string())
+            SdkError::Disconnected("native Matter controller stopped".to_string())
         }
         other => SdkError::handler("matter_command_failed", other.to_string()),
     }
+}
+
+async fn handle_commission(
+    handle: NativeMatterHandle,
+    req: RequestContext,
+    body: MatterCommissionRequest,
+) -> SdkResult<HandlerResponse> {
+    ensure_owner_request(&req)?;
+    let parsed = ParsedCommissionRequest::parse(&body)?;
+    let addr = parsed.address.socket_addr();
+    let node_id = handle
+        .commission(parsed.payload, addr)
+        .await
+        .map_err(map_matter_err)?;
+    let summary = handle.node_summary(node_id);
+    let resp = MatterCommissionResponse {
+        node_id: node_id.get(),
+        address: summary
+            .as_ref()
+            .map(|s| s.address.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| addr.to_string()),
+        vendor_id: summary.as_ref().map_or(0, |s| s.vendor_id),
+        product_id: summary.as_ref().map_or(0, |s| s.product_id),
+        vendor_name: summary.as_ref().and_then(|s| s.vendor_name.clone()),
+        product_name: summary.as_ref().and_then(|s| s.product_name.clone()),
+        label: summary.as_ref().and_then(|s| s.label.clone()),
+    };
+    let value = serde_json::to_value(&resp)?;
+    Ok(HandlerResponse::json(value))
+}
+
+async fn handle_nodes(
+    handle: NativeMatterHandle,
+    req: RequestContext,
+) -> SdkResult<HandlerResponse> {
+    ensure_owner_request(&req)?;
+    let resp = MatterNodesResponse {
+        nodes: handle.node_summaries(),
+    };
+    let value = serde_json::to_value(&resp)?;
+    Ok(HandlerResponse::json(value))
+}
+
+async fn handle_open_window(
+    handle: NativeMatterHandle,
+    req: RequestContext,
+    body: MatterOpenWindowRequest,
+) -> SdkResult<HandlerResponse> {
+    ensure_owner_request(&req)?;
+    let parsed = ParsedOpenWindowRequest::parse(&body)?;
+    let opened = handle
+        .open_commissioning_window(parsed.node_id, parsed.timeout)
+        .await
+        .map_err(map_matter_err)?;
+    let (vendor_id, product_id) = handle
+        .node_summary(parsed.node_id)
+        .map(|s| (VendorId::new(s.vendor_id), ProductId::new(s.product_id)))
+        .unwrap_or((VendorId::new(0), ProductId::new(0)));
+    let qr_payload = opened.qr_payload(vendor_id, product_id).to_string();
+    let resp = MatterOpenWindowResponse {
+        node_id: parsed.node_id.get(),
+        manual_code: format_manual_code(&opened.manual_code),
+        manual_code_digits: opened.manual_code.digits(),
+        qr_payload,
+        discriminator: opened.discriminator.get(),
+        timeout_secs: parsed.timeout.get(),
+    };
+    let value = serde_json::to_value(&resp)?;
+    Ok(HandlerResponse::json(value))
+}
+
+async fn handle_remove_node(
+    handle: NativeMatterHandle,
+    req: RequestContext,
+    body: MatterRemoveNodeRequest,
+) -> SdkResult<HandlerResponse> {
+    ensure_owner_request(&req)?;
+    let node_id = parse_node_id(body.node_id)?;
+    handle.remove_node(node_id).await.map_err(map_matter_err)?;
+    let resp = MatterRemoveNodeResponse {
+        node_id: node_id.get(),
+        removed: true,
+    };
+    let value = serde_json::to_value(&resp)?;
+    Ok(HandlerResponse::json(value))
 }
 
 async fn handle_switch(
@@ -1129,9 +1367,18 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
         topo.by_key.clear();
         topo.key_by_path.clear();
         for node_id in controller.nodes() {
+            let record = controller.record(node_id);
             topo.nodes.insert(
                 node_id,
                 NodeStatusSnapshot {
+                    address: record
+                        .map(|r| r.address.as_str().to_string())
+                        .unwrap_or_default(),
+                    vendor_id: record.map_or(0, |r| r.vendor_id.get()),
+                    product_id: record.map_or(0, |r| r.product_id.get()),
+                    vendor_name: None,
+                    product_name: None,
+                    node_label: None,
                     reachable: controller.is_reachable(node_id),
                     subscribed: controller.is_subscribed(node_id),
                 },
@@ -1489,6 +1736,7 @@ async fn process_outputs(
                     }
                     guard.key_by_path.retain(|_, (n, _)| n != node);
                 }
+                refresh_node_snapshots(shared, controller, projectors);
                 if let Some(tx) = pending.remove(&request) {
                     let _ = tx.send(result.map_err(NativeMatterError::Controller));
                 }
@@ -1510,20 +1758,7 @@ async fn process_outputs(
 
     flush_report_batches(&mut report_batches, rt, shared, projectors);
 
-    // Refresh node summary snapshot.
-    {
-        let mut guard = shared.topology.write();
-        guard.nodes.clear();
-        for node_id in controller.nodes() {
-            guard.nodes.insert(
-                node_id,
-                NodeStatusSnapshot {
-                    reachable: controller.is_reachable(node_id),
-                    subscribed: controller.is_subscribed(node_id),
-                },
-            );
-        }
-    }
+    refresh_node_snapshots(shared, controller, projectors);
 
     match next_wake {
         Some(at) => {
@@ -1536,6 +1771,34 @@ async fn process_outputs(
         None => {
             *timer_armed = false;
         }
+    }
+}
+
+fn refresh_node_snapshots(
+    shared: &NativeShared,
+    controller: &MatterController,
+    projectors: &HashMap<NodeId, NodeProjectionState>,
+) {
+    let mut guard = shared.topology.write();
+    guard.nodes.clear();
+    for node_id in controller.nodes() {
+        let record = controller.record(node_id);
+        let projector = projectors.get(&node_id);
+        guard.nodes.insert(
+            node_id,
+            NodeStatusSnapshot {
+                address: record
+                    .map(|r| r.address.as_str().to_string())
+                    .unwrap_or_default(),
+                vendor_id: record.map_or(0, |r| r.vendor_id.get()),
+                product_id: record.map_or(0, |r| r.product_id.get()),
+                vendor_name: projector.and_then(|p| p.vendor_name().map(str::to_string)),
+                product_name: projector.and_then(|p| p.product_name().map(str::to_string)),
+                node_label: projector.and_then(|p| p.node_label().map(str::to_string)),
+                reachable: controller.is_reachable(node_id),
+                subscribed: controller.is_subscribed(node_id),
+            },
+        );
     }
 }
 

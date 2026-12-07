@@ -23,6 +23,7 @@ tokio.workspace = true
 totem-client = { path = "../totem-client" }
 totem-core = { path = "../totem-core" }
 totem-daemon = { path = "../totem-daemon" }
+totem-matter = { path = "../totem-matter" }
 totem-protocol = { path = "../totem-protocol" }
 totem-registry = { path = "../totem-registry" }
 totem-routines = { path = "../totem-routines" }
@@ -30,8 +31,12 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+parking_lot.workspace = true
+rand_core = "0.10"
 totem-adapter-hue = { path = "../totem-adapter-hue" }
+totem-adapter-matter = { path = "../totem-adapter-matter" }
 totem-adapter-setup = { path = "../totem-adapter-setup" }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
 tempfile = "3"
 totem-adapter-flow = { path = "../totem-adapter-flow" }
 totem-server = { path = "../totem-server" }

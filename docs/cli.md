@@ -58,6 +58,8 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `totem integrations add <integration> --set <key>=<value>` | Add an integration. See [Integrations](#integrations). |
 | `totem integrations settings`, `change`, `off`, `on`, `remove <integration>` | See, change, turn off, turn on or remove one. |
 | `totem integrations apple-home` | The code that adds the hub to the Apple Home app. |
+| `totem matter parse <code>` | Inspect a Matter QR code (`MT:...`) or 11/21-digit manual pairing code offline. |
+| `totem matter add <code> --host <ip> [--port <port>]`, `list`, `share <node>`, `remove <node> --yes` | Commission, list, share (multi-admin) and remove native Matter devices. Owner only. |
 | `totem watch [--room <room>] [--limit <N>]` | What happens in your home, as it happens. Ctrl-C stops it, or `--limit` after that many lines. |
 | `totem completions <shell>` | Tab completion for bash, zsh, fish, elvish or PowerShell. |
 
@@ -353,6 +355,26 @@ Integrations that need rules, people or a cloud sign-in are set up in the config
 `totem integrations add` says so and names the guide. See
 [Add your first devices](adding-devices.md#add-one-in-the-configuration-file).
 
+### Matter
+
+When the hub runs its native Matter controller, the hub's owner can commission, list, share
+and remove Matter devices directly from the terminal. Family, guest and assistant tokens are
+refused.
+
+```sh
+totem matter parse 3497-011-2332
+totem matter add 3497-011-2332 --host 192.168.1.40 --port 5540
+totem matter list
+totem matter share 2 --timeout-secs 180
+totem matter remove 2 --yes
+```
+
+`totem matter parse` works offline without a hub and checks the pairing code, printing its
+discriminator, vendor and product ids (when carried) and discovery flags without printing the
+setup passcode. `totem matter share` opens a timed multi-admin commissioning window and prints
+a pairing code and `MT:` QR payload to paste into Apple Home, Google Home or another Matter
+controller. `totem matter remove` asks first at a terminal, or requires `--yes` in scripts.
+
 ## For scripts
 
 Add `--json` to any command for JSON on standard output, errors included:
@@ -462,6 +484,12 @@ Each option of `totem` and `totemd`, command by command. `totem <command> --help
 - `totem integrations add <name> --set <key>=<value>`, `--found <id>`, `--secret-env <key>=<variable>`, `--secret-stdin <key>`: its settings, a device the hub found, and passwords or keys from an environment variable or standard input.
 - `totem integrations change <name> --set <key>=<value>`, `--clear <key>`, `--add <list>.<setting>=<value>`, `--remove <list>.<device>`, `--secret-env <key>=<variable>`, `--secret-stdin <key>`: change, clear, add or remove settings, devices and passwords.
 - `totem integrations remove <name> --yes` removes it without asking.
+
+**Matter**
+
+- `totem matter add <code> --host <ip> --port <port>`: the device's local IPv4 or IPv6 address and Matter UDP port (5540 unless you say).
+- `totem matter share <node> --timeout-secs <seconds>`: how long the multi-admin commissioning window stays open, from 180 to 900 seconds (180 unless you say).
+- `totem matter remove <node> --yes`: remove this hub from the Matter device without asking.
 
 **Plugins**
 

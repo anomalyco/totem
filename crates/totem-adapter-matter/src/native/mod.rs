@@ -2,8 +2,19 @@
 //! UDP, and `totem-adapter-vault`.
 
 pub mod adapter;
+pub mod manage;
 pub mod project;
 pub mod vault_fabric;
+
+pub use manage::{
+    format_manual_code, matter_commission, matter_commission_schema, matter_management_schemas,
+    matter_nodes, matter_nodes_schema, matter_open_window, matter_open_window_schema,
+    matter_remove_node, matter_remove_node_schema, window_qr_payload, MatterCommissionRequest,
+    MatterCommissionResponse, MatterEndpointSummary, MatterNodeSummary, MatterNodesRequest,
+    MatterNodesResponse, MatterOpenWindowRequest, MatterOpenWindowResponse,
+    MatterRemoveNodeRequest, MatterRemoveNodeResponse, DEFAULT_MATTER_UDP_PORT,
+    DEFAULT_WINDOW_TIMEOUT_SECS,
+};
 
 pub use adapter::{
     FixedUnixClock, LocalPeerAddr, MatterClock, NativeMatterAdapter, NativeMatterConfig,
