@@ -24,8 +24,15 @@
 //!
 //! S1RK = HKDF(SharedSecret, initiatorRandom || resumptionId, "Sigma1_Resume"); MIC nonce "NCASE_SigmaS1"
 //! S2RK = HKDF(SharedSecret, initiatorRandom || newResumptionId, "Sigma2_Resume"); MIC nonce "NCASE_SigmaS2"
-//! resumed keys = HKDF(SharedSecret, initiatorRandom || newResumptionId, "SessionResumptionKeys")
+//! resumed keys = HKDF(SharedSecret, initiatorRandom || resumptionId, "SessionResumptionKeys")
 //! ```
+//!
+//! The resumed-key salt uses the id the initiator offered in `Sigma1`, not the new one
+//! `Sigma2Resume` carries (connectedhomeip `CASESession.cpp` salts it with
+//! `mResumeResumptionId`); only `S2RK` and its MIC use the new id. Each derivation is a
+//! public function ([`destination_id`], [`sigma2_key`], [`sigma3_key`], [`session_keys`],
+//! [`sigma1_resume_mic`], [`sigma2_resume_mic`], [`resumed_session_keys`]) that the state
+//! machines call, so known-answer vectors pin the paths the handshake actually runs.
 //!
 //! The private NOC key never enters this module: signing goes through the injected
 //! [`Signer`], so the key can stay in the vault (or an HSM). Ephemeral scalars, the shared
@@ -585,21 +592,119 @@ fn sigma_key(shared: &SharedSecret, salt: &[&[u8]], info: &[u8]) -> Result<Sigma
     Ok(SigmaKey::from_bytes(*okm))
 }
 
-fn session_keys(
+/// `destinationId = HMAC-SHA256(operational IPK, initiatorRandom || rootPublicKey ||
+/// fabricId (LE) || nodeId (LE))`, naming the node a `Sigma1` is for.
+pub fn destination_id(
+    ipk: &Ipk,
+    initiator_random: &Random32,
+    root_public_key: &P256Point,
+    fabric_id: FabricId,
+    node_id: NodeId,
+) -> [u8; 32] {
+    hmac_sha256(
+        ipk.expose_secret(),
+        &[
+            initiator_random,
+            root_public_key.as_bytes(),
+            &fabric_id.get().to_le_bytes(),
+            &node_id.get().to_le_bytes(),
+        ],
+    )
+}
+
+/// `S2K = HKDF(SharedSecret, IPK || responderRandom || responderEphPubKey || SHA256(Sigma1),
+/// "Sigma2")`, where `sigma1` is the exact `Sigma1` payload on the wire.
+pub fn sigma2_key(
     shared: &SharedSecret,
     ipk: &Ipk,
-    transcript_hash: &[u8; 32],
+    responder_random: &Random32,
+    responder_eph_pub_key: &P256Point,
+    sigma1: &[u8],
+) -> Result<SigmaKey, CaseError> {
+    let th1 = sha256(&[sigma1]);
+    sigma_key(
+        shared,
+        &[
+            ipk.expose_secret(),
+            responder_random,
+            responder_eph_pub_key.as_bytes(),
+            &th1,
+        ],
+        SIGMA2_INFO,
+    )
+}
+
+/// `S3K = HKDF(SharedSecret, IPK || SHA256(Sigma1 || Sigma2), "Sigma3")`.
+pub fn sigma3_key(
+    shared: &SharedSecret,
+    ipk: &Ipk,
+    sigma1: &[u8],
+    sigma2: &[u8],
+) -> Result<SigmaKey, CaseError> {
+    let th2 = sha256(&[sigma1, sigma2]);
+    sigma_key(shared, &[ipk.expose_secret(), &th2], SIGMA3_INFO)
+}
+
+/// `I2R || R2I || challenge = HKDF(SharedSecret, IPK || SHA256(Sigma1 || Sigma2 || Sigma3),
+/// "SessionKeys")` for a full handshake.
+pub fn session_keys(
+    shared: &SharedSecret,
+    ipk: &Ipk,
+    sigma1: &[u8],
+    sigma2: &[u8],
+    sigma3: &[u8],
 ) -> Result<SessionKeys, CaseError> {
-    let salt = Zeroizing::new([ipk.expose_secret().as_slice(), transcript_hash].concat());
+    let th3 = sha256(&[sigma1, sigma2, sigma3]);
+    let salt = Zeroizing::new([ipk.expose_secret().as_slice(), &th3].concat());
     SessionKeys::derive(shared.expose_secret(), &salt).ok_or(CaseError::KeyDerivation)
 }
 
-fn resumed_keys(
+/// `initiatorResumeMIC`: AES-CCM over an empty message under
+/// `S1RK = HKDF(SharedSecret, initiatorRandom || resumptionId, "Sigma1_Resume")`, nonce
+/// `NCASE_SigmaS1`. `resumption_id` is the id `Sigma1` offers.
+pub fn sigma1_resume_mic(
     shared: &SharedSecret,
     initiator_random: &Random32,
     resumption_id: &ResumptionId,
+) -> Result<[u8; MIC_LEN], CaseError> {
+    resume_mic(
+        shared,
+        initiator_random,
+        resumption_id,
+        SIGMA1_RESUME_INFO,
+        &SIGMA1_RESUME_NONCE,
+    )
+}
+
+/// `sigma2ResumeMIC`: AES-CCM over an empty message under
+/// `S2RK = HKDF(SharedSecret, initiatorRandom || newResumptionId, "Sigma2_Resume")`, nonce
+/// `NCASE_SigmaS2`. `new_resumption_id` is the fresh id `Sigma2Resume` carries.
+pub fn sigma2_resume_mic(
+    shared: &SharedSecret,
+    initiator_random: &Random32,
+    new_resumption_id: &ResumptionId,
+) -> Result<[u8; MIC_LEN], CaseError> {
+    resume_mic(
+        shared,
+        initiator_random,
+        new_resumption_id,
+        SIGMA2_RESUME_INFO,
+        &SIGMA2_RESUME_NONCE,
+    )
+}
+
+/// Keys for a resumed session: `I2R || R2I || challenge = HKDF(SharedSecret,
+/// initiatorRandom || resumptionId, "SessionResumptionKeys")`.
+///
+/// `sigma1_resumption_id` is the id the initiator offered in `Sigma1` (the old one), not the
+/// new id from `Sigma2Resume`; this is what connectedhomeip derives (`CASESession.cpp`,
+/// `mResumeResumptionId`), so any other choice fails every secured message on a real node.
+pub fn resumed_session_keys(
+    shared: &SharedSecret,
+    initiator_random: &Random32,
+    sigma1_resumption_id: &ResumptionId,
 ) -> Result<SessionKeys, CaseError> {
-    let salt = [initiator_random.as_slice(), resumption_id.as_bytes()].concat();
+    let salt = [initiator_random.as_slice(), sigma1_resumption_id.as_bytes()].concat();
     SessionKeys::derive_with_info(shared.expose_secret(), &salt, SessionKeys::RESUMPTION_INFO)
         .ok_or(CaseError::KeyDerivation)
 }
@@ -712,14 +817,12 @@ impl CaseCredentials {
 
     /// `destinationId` for a `Sigma1` from `initiator_random` aimed at `target`.
     pub fn destination_id(&self, initiator_random: &Random32, target: NodeId) -> [u8; 32] {
-        hmac_sha256(
-            self.ipk.expose_secret(),
-            &[
-                initiator_random,
-                self.rcac.public_key().as_bytes(),
-                &self.own.fabric_id.get().to_le_bytes(),
-                &target.get().to_le_bytes(),
-            ],
+        destination_id(
+            &self.ipk,
+            initiator_random,
+            self.rcac.public_key(),
+            self.own.fabric_id,
+            target,
         )
     }
 
@@ -926,12 +1029,10 @@ impl CaseInitiator {
         let resume = match &self.resumption {
             Some(record) => Some(ResumeRequest {
                 resumption_id: record.resumption_id,
-                initiator_resume_mic: resume_mic(
+                initiator_resume_mic: sigma1_resume_mic(
                     &record.shared_secret,
                     &initiator_random,
                     &record.resumption_id,
-                    SIGMA1_RESUME_INFO,
-                    &SIGMA1_RESUME_NONCE,
                 )?,
             }),
             None => None,
@@ -987,18 +1088,12 @@ impl AwaitSigma2 {
         let sigma2 = Sigma2::decode(payload)?;
         let responder_eph = &sigma2.responder_eph_pub_key;
         let shared = self.ephemeral.diffie_hellman(responder_eph)?;
-        let ipk = creds.ipk.expose_secret();
-
-        let th1 = sha256(&[&self.sigma1]);
-        let s2k = sigma_key(
+        let s2k = sigma2_key(
             &shared,
-            &[
-                ipk,
-                &sigma2.responder_random,
-                responder_eph.as_bytes(),
-                &th1,
-            ],
-            SIGMA2_INFO,
+            &creds.ipk,
+            &sigma2.responder_random,
+            responder_eph,
+            &self.sigma1,
         )?;
         let plaintext = open(&s2k, &TBE2_NONCE, &sigma2.encrypted2)?;
         let tbe2 = Tbe::decode(&plaintext, true)?;
@@ -1021,8 +1116,7 @@ impl AwaitSigma2 {
             .verify(&tbs2, &tbe2.signature)
             .map_err(|_| CaseError::BadSignature)?;
 
-        let th2 = sha256(&[&self.sigma1, payload]);
-        let s3k = sigma_key(&shared, &[ipk, &th2], SIGMA3_INFO)?;
+        let s3k = sigma3_key(&shared, &creds.ipk, &self.sigma1, payload)?;
         let tbs3 = tbs(
             &creds.noc_tlv,
             creds.icac_tlv.as_deref(),
@@ -1039,8 +1133,7 @@ impl AwaitSigma2 {
             encrypted3: seal(&s3k, &TBE3_NONCE, &tbe3.encode())?,
         }
         .encode();
-        let th3 = sha256(&[&self.sigma1, payload, &sigma3]);
-        let keys = session_keys(&shared, &creds.ipk, &th3)?;
+        let keys = session_keys(&shared, &creds.ipk, &self.sigma1, payload, &sigma3)?;
 
         let session = CaseSession {
             keys,
@@ -1083,10 +1176,11 @@ impl AwaitSigma2 {
             &SIGMA2_RESUME_NONCE,
             &resume.sigma2_resume_mic,
         )?;
-        let keys = resumed_keys(
+        // The resumed keys are salted with the id we offered in Sigma1, not the new one.
+        let keys = resumed_session_keys(
             &record.shared_secret,
             &self.initiator_random,
-            &resume.resumption_id,
+            &record.resumption_id,
         )?;
         let session = CaseSession {
             keys,
@@ -1248,7 +1342,8 @@ pub struct ResponderAwaitSigma3 {
     shared: SharedSecret,
     initiator_eph: P256Point,
     responder_eph: P256Point,
-    transcript: Vec<u8>,
+    sigma1: Vec<u8>,
+    sigma2: Vec<u8>,
     resumption_id: ResumptionId,
 }
 
@@ -1334,16 +1429,12 @@ impl CaseResponder {
             signature: signer.sign(&tbs2)?,
             resumption_id: Some(resumption_id),
         };
-        let th1 = sha256(&[payload]);
-        let s2k = sigma_key(
+        let s2k = sigma2_key(
             &shared,
-            &[
-                creds.ipk.expose_secret(),
-                &responder_random,
-                ephemeral.public_key().as_bytes(),
-                &th1,
-            ],
-            SIGMA2_INFO,
+            &creds.ipk,
+            &responder_random,
+            ephemeral.public_key(),
+            payload,
         )?;
         let sigma2 = Sigma2 {
             responder_random,
@@ -1353,7 +1444,6 @@ impl CaseResponder {
             session_parameters: self.session_parameters,
         }
         .encode();
-        let transcript = [payload, &sigma2].concat();
         let next = ResponderAwaitSigma3 {
             local_session_id: self.local_session_id,
             peer_session_id: sigma1.initiator_session_id,
@@ -1361,7 +1451,8 @@ impl CaseResponder {
             shared,
             initiator_eph: sigma1.initiator_eph_pub_key,
             responder_eph: ephemeral.public_key().clone(),
-            transcript,
+            sigma1: payload.to_vec(),
+            sigma2: sigma2.clone(),
             resumption_id,
             credentials: self.credentials,
         };
@@ -1381,14 +1472,14 @@ impl CaseResponder {
         rng: &mut R,
     ) -> Result<ResponderReply, CaseError> {
         let new_id = ResumptionId::generate(rng);
-        let mic = resume_mic(
+        let mic = sigma2_resume_mic(&record.shared_secret, &sigma1.initiator_random, &new_id)?;
+        // `record` was found by the id Sigma1 offered; the resumed keys are salted with that
+        // id, not the new one.
+        let keys = resumed_session_keys(
             &record.shared_secret,
             &sigma1.initiator_random,
-            &new_id,
-            SIGMA2_RESUME_INFO,
-            &SIGMA2_RESUME_NONCE,
+            &record.resumption_id,
         )?;
-        let keys = resumed_keys(&record.shared_secret, &sigma1.initiator_random, &new_id)?;
         let message = Sigma2Resume {
             resumption_id: new_id,
             sigma2_resume_mic: mic,
@@ -1432,12 +1523,7 @@ impl ResponderAwaitSigma3 {
     ) -> Result<(CaseSession, CaseMessage), CaseError> {
         let creds = &self.credentials;
         let sigma3 = Sigma3::decode(payload)?;
-        let th2 = sha256(&[&self.transcript]);
-        let s3k = sigma_key(
-            &self.shared,
-            &[creds.ipk.expose_secret(), &th2],
-            SIGMA3_INFO,
-        )?;
+        let s3k = sigma3_key(&self.shared, &creds.ipk, &self.sigma1, &self.sigma2)?;
         let plaintext = open(&s3k, &TBE3_NONCE, &sigma3.encrypted3)?;
         let tbe3 = Tbe::decode(&plaintext, false)?;
         let peer = creds.verify_peer(&tbe3.noc, tbe3.icac.as_deref(), at)?;
@@ -1450,8 +1536,13 @@ impl ResponderAwaitSigma3 {
         peer.public_key
             .verify(&tbs3, &tbe3.signature)
             .map_err(|_| CaseError::BadSignature)?;
-        let th3 = sha256(&[&self.transcript, payload]);
-        let keys = session_keys(&self.shared, &creds.ipk, &th3)?;
+        let keys = session_keys(
+            &self.shared,
+            &creds.ipk,
+            &self.sigma1,
+            &self.sigma2,
+            payload,
+        )?;
         let session = CaseSession {
             keys,
             local_session_id: self.local_session_id,

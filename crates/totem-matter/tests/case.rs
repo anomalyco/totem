@@ -4,18 +4,20 @@
 
 mod support;
 
-use support::{TestRng, NOW_UNIX};
+use rand_core::{TryCryptoRng, TryRng};
+use support::{hex, hex_array, TestRng, NOW_UNIX};
 use totem_matter::case::{
-    AwaitSigma2, CaseCredentials, CaseError, CaseHandshake, CaseInitiator, CaseMessage,
-    CaseResponder, CaseSession, ResponderAwaitSigma3, ResponderReply, ResumptionId,
-    ResumptionRecord, Sigma1, Sigma2,
+    destination_id, resumed_session_keys, session_keys, sigma1_resume_mic, sigma2_key,
+    sigma2_resume_mic, sigma3_key, AwaitSigma2, CaseCredentials, CaseError, CaseHandshake,
+    CaseInitiator, CaseMessage, CaseResponder, CaseSession, ResponderAwaitSigma3, ResponderReply,
+    ResumptionId, ResumptionRecord, Sigma1, Sigma2, Sigma2Resume,
 };
 use totem_matter::cert::{
     generate_rcac, issue_noc, CaseAuthTag, CertError, CertValidity, MatterCert, NocParams,
     RcacParams, VerifiedCsr,
 };
 use totem_matter::clock::UnixTime;
-use totem_matter::crypto::{CryptoError, PrivateKey};
+use totem_matter::crypto::{CryptoError, EphemeralKey, P256Point, PrivateKey};
 use totem_matter::ids::{ExchangeId, FabricId, NodeId, SecureSessionId};
 use totem_matter::message::{ProtocolHeader, ProtocolId};
 use totem_matter::secret::{compressed_fabric_id, Ipk, RootKey, SharedSecret};
@@ -937,4 +939,290 @@ fn secrets_are_redacted_in_debug_output() {
         format!("{rid:?}"),
         format!("ResumptionId({})", "ab".repeat(16))
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Known-answer vectors.
+//
+// Every test above runs this crate's initiator against this crate's responder, so a
+// derivation both sides get wrong the same way still passes. These vectors pin each
+// derivation to values computed outside this crate:
+//
+// - `destinationId` uses the example vector from the CASE section of the Matter Core
+//   specification, as connectedhomeip checks it (`TestCASESession.cpp`, `DestinationIdTest`).
+// - The others were computed independently with pyca/cryptography (OpenSSL P-256, HKDF-SHA256,
+//   AES-128-CCM) from the specification's formulas, with the resumed-key salt as
+//   connectedhomeip derives it (`CASESession.cpp`, `initiatorRandom || mResumeResumptionId`,
+//   the id from Sigma1). Inputs: ephemeral scalars `SHA256("totem-matter CASE KAT initiator
+//   ephemeral")` and `SHA256("totem-matter CASE KAT responder ephemeral")`, IPK `a0..af`,
+//   initiatorRandom `00..1f`, responderRandom `20..3f`, Sigma1 resumption id `40..4f`, new
+//   resumption id `50..5f`, and the Sigma1/2/3 byte strings below.
+// ---------------------------------------------------------------------------------------
+
+const KAT_INITIATOR_SCALAR: &str =
+    "0b55a24ab19b04100b02c04b6f6748d98071062dfb2036a6369ca9aaf29a4c19";
+const KAT_RESPONDER_SCALAR: &str =
+    "aff2a388e6a085c28dda36be2775c3c9297fd04e1ac57b759a9c5e3a9f50b01c";
+const KAT_INITIATOR_PUBLIC: &str =
+    "04ee098379ba139530449d38adb51f5403c930e289517dbfd9033a9143a7ce5fc4\
+     1b07f7a54f9b86ee3a9247fdf3ae2162a0b9ba7aa848bd4f289924a99ed5b383";
+const KAT_RESPONDER_PUBLIC: &str =
+    "049c8f2ebb2b8e9441e13b405b9dfd4a9c45d738c01a5550ae3e349a9acd3bea6b\
+     f1f47fa368903d7cf6821f3e1aa95bfe850df46d274a0604f6abbcde054127d0";
+const KAT_SHARED: &str = "fda0cce6e324946945bd47d4e13d2bd8f6f5ad1a6bdea972a09a3349010eb396";
+const KAT_SIGMA1: &str = "746f74656d204b4154205369676d613120627974657320000102030405060708";
+const KAT_SIGMA2: &str =
+    "746f74656d204b4154205369676d613220627974657320000102030405060708090a0b0c0d0e0f10";
+const KAT_SIGMA3: &str = "746f74656d204b4154205369676d6133206279746573200001020304";
+
+fn kat_shared() -> SharedSecret {
+    SharedSecret::from_bytes(hex_array(KAT_SHARED))
+}
+
+fn kat_ipk() -> Ipk {
+    Ipk::from_bytes(core::array::from_fn(|i| 0xA0 + i as u8))
+}
+
+fn kat_initiator_random() -> [u8; 32] {
+    core::array::from_fn(|i| i as u8)
+}
+
+fn kat_responder_random() -> [u8; 32] {
+    core::array::from_fn(|i| 0x20 + i as u8)
+}
+
+fn kat_sigma1_resumption_id() -> ResumptionId {
+    ResumptionId::from_bytes(core::array::from_fn(|i| 0x40 + i as u8))
+}
+
+fn kat_new_resumption_id() -> ResumptionId {
+    ResumptionId::from_bytes(core::array::from_fn(|i| 0x50 + i as u8))
+}
+
+/// `I2R || R2I || challenge` for the full-handshake vector.
+const KAT_SESSION_KEYS: [&str; 3] = [
+    "0403d0923fadc479212fe47d1b805f40",
+    "41886059671f5a22afb5bd14258b688e",
+    "08398a4a3038cd272c4eeac83091941c",
+];
+/// `I2R || R2I || challenge` for the resumption vector, salted with the Sigma1 id.
+const KAT_RESUMED_KEYS: [&str; 3] = [
+    "adaf556f1350ec7320681e6483f29b96",
+    "8a0c87fa028042e3100985e1e47fcea2",
+    "3ac239fa33c079318f5dc5b9c557cf85",
+];
+const KAT_SIGMA1_RESUME_MIC: &str = "d03e78febff1426137bc1d0ae53790b7";
+const KAT_SIGMA2_RESUME_MIC: &str = "a893cd68e39cad2b64a0aacbfa157244";
+
+fn assert_keys(keys: &totem_matter::secret::SessionKeys, expected: [&str; 3]) {
+    assert_eq!(keys.i2r().expose_secret().as_slice(), hex(expected[0]));
+    assert_eq!(keys.r2i().expose_secret().as_slice(), hex(expected[1]));
+    assert_eq!(
+        keys.attestation_challenge().expose_secret().as_slice(),
+        hex(expected[2])
+    );
+}
+
+#[test]
+fn destination_id_matches_the_specification_vector() {
+    let root = P256Point::from_uncompressed(&hex(
+        "044a9f42b1ca4840d37292bbc7f6a7e11e22200c976fc900dbc98a7a383a641cb8\
+         254a2e56d4e295a847943b4e3897c4a773e930277b4d9fbede8a052686bfacfa",
+    ))
+    .unwrap();
+    let ipk = Ipk::from_bytes(hex_array("9bc61cd9c62a2df6d64dfcaa9dc472d4"));
+    let random = hex_array("7e171231568dfa17206b3accf8faec2f4d21b580113196f47c7c4deb810a73dc");
+    let fabric = FabricId::new(0x2906_C908_D115_D362).unwrap();
+    let node = NodeId::new(0xCD55_44AA_7B13_EF14).unwrap();
+    assert_eq!(
+        destination_id(&ipk, &random, &root, fabric, node).to_vec(),
+        hex("dc35dd5fc9134cc5544538c9c3fc4297c1ec3370c839136a80e10796451d4c53")
+    );
+    let other = NodeId::new(0xCD55_44AA_7B13_EF15).unwrap();
+    assert_ne!(
+        destination_id(&ipk, &random, &root, fabric, other).to_vec(),
+        hex("dc35dd5fc9134cc5544538c9c3fc4297c1ec3370c839136a80e10796451d4c53")
+    );
+}
+
+#[test]
+fn ecdh_matches_the_vector() {
+    let a = EphemeralKey::from_bytes(&hex_array(KAT_INITIATOR_SCALAR)).unwrap();
+    let b = EphemeralKey::from_bytes(&hex_array(KAT_RESPONDER_SCALAR)).unwrap();
+    assert_eq!(
+        a.public_key().as_bytes().to_vec(),
+        hex(KAT_INITIATOR_PUBLIC)
+    );
+    assert_eq!(
+        b.public_key().as_bytes().to_vec(),
+        hex(KAT_RESPONDER_PUBLIC)
+    );
+    let ab = a.diffie_hellman(b.public_key()).unwrap();
+    let ba = b.diffie_hellman(a.public_key()).unwrap();
+    assert_eq!(ab.expose_secret().to_vec(), hex(KAT_SHARED));
+    assert_eq!(ba.expose_secret().to_vec(), hex(KAT_SHARED));
+}
+
+#[test]
+fn full_handshake_key_schedule_matches_the_vector() {
+    let shared = kat_shared();
+    let ipk = kat_ipk();
+    let responder_eph = P256Point::from_uncompressed(&hex(KAT_RESPONDER_PUBLIC)).unwrap();
+    let (s1, s2, s3) = (hex(KAT_SIGMA1), hex(KAT_SIGMA2), hex(KAT_SIGMA3));
+
+    let s2k = sigma2_key(&shared, &ipk, &kat_responder_random(), &responder_eph, &s1).unwrap();
+    assert_eq!(
+        s2k.expose_secret().to_vec(),
+        hex("cb88ddfc434c9d1daa93f51f4d432e1f")
+    );
+    let s3k = sigma3_key(&shared, &ipk, &s1, &s2).unwrap();
+    assert_eq!(
+        s3k.expose_secret().to_vec(),
+        hex("f949fec36ca676be8d833780ded86e95")
+    );
+    let keys = session_keys(&shared, &ipk, &s1, &s2, &s3).unwrap();
+    assert_keys(&keys, KAT_SESSION_KEYS);
+}
+
+#[test]
+fn resumption_key_schedule_matches_the_vector() {
+    let shared = kat_shared();
+    let random = kat_initiator_random();
+    let old_id = kat_sigma1_resumption_id();
+    let new_id = kat_new_resumption_id();
+
+    let mic1 = sigma1_resume_mic(&shared, &random, &old_id).unwrap();
+    assert_eq!(mic1.to_vec(), hex(KAT_SIGMA1_RESUME_MIC));
+    let mic2 = sigma2_resume_mic(&shared, &random, &new_id).unwrap();
+    assert_eq!(mic2.to_vec(), hex(KAT_SIGMA2_RESUME_MIC));
+
+    let keys = resumed_session_keys(&shared, &random, &old_id).unwrap();
+    assert_keys(&keys, KAT_RESUMED_KEYS);
+    // Salting with the new id (the mistake connectedhomeip would not interoperate with)
+    // gives different keys.
+    let wrong = resumed_session_keys(&shared, &random, &new_id).unwrap();
+    assert_eq!(
+        wrong.i2r().expose_secret().to_vec(),
+        hex("4a3c16b8395b768b6cdca014d5501143")
+    );
+    assert_ne!(wrong.i2r().expose_secret(), keys.i2r().expose_secret());
+}
+
+/// Hands out `script` first, then falls back to a seeded `TestRng`.
+struct ScriptedRng {
+    script: Vec<u8>,
+    then: TestRng,
+}
+
+impl ScriptedRng {
+    fn new(script: &[u8]) -> Self {
+        ScriptedRng {
+            script: script.to_vec(),
+            then: TestRng::new(0x05C4_17ED),
+        }
+    }
+}
+
+impl TryRng for ScriptedRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let take = dst.len().min(self.script.len());
+        let rest = self.script.split_off(take);
+        dst[..take].copy_from_slice(&self.script);
+        self.script = rest;
+        self.then.try_fill_bytes(&mut dst[take..])
+    }
+}
+
+impl TryCryptoRng for ScriptedRng {}
+
+/// A record as if an earlier session with the vector's shared secret had ended with the
+/// vector's Sigma1 resumption id.
+fn kat_record(peer: NodeId, cats: Vec<CaseAuthTag>) -> ResumptionRecord {
+    ResumptionRecord::from_parts(
+        kat_sigma1_resumption_id(),
+        kat_shared(),
+        peer,
+        FabricId::new(FABRIC).unwrap(),
+        cats,
+    )
+}
+
+#[test]
+fn the_initiator_resumes_with_reference_keys() {
+    let w = world(40);
+    let (await2, sigma1) = initiator(&w)
+        .with_resumption(kat_record(device_id(), vec![]))
+        .unwrap()
+        .start(&mut ScriptedRng::new(&kat_initiator_random()))
+        .unwrap();
+    let decoded = Sigma1::decode(&sigma1.payload).unwrap();
+    assert_eq!(decoded.initiator_random, kat_initiator_random());
+    let resume = decoded.resume.unwrap();
+    assert_eq!(resume.resumption_id, kat_sigma1_resumption_id());
+    assert_eq!(
+        resume.initiator_resume_mic.to_vec(),
+        hex(KAT_SIGMA1_RESUME_MIC)
+    );
+
+    // A Sigma2Resume as a reference node would send it.
+    let sigma2_resume = Sigma2Resume {
+        resumption_id: kat_new_resumption_id(),
+        sigma2_resume_mic: hex_array(KAT_SIGMA2_RESUME_MIC),
+        responder_session_id: sid(0x4444),
+        session_parameters: None,
+    }
+    .encode();
+    let (session, _status) = await2.on_sigma2_resume(&sigma2_resume).unwrap();
+    assert!(session.resumed);
+    assert_eq!(session.role, SessionRole::Initiator);
+    assert_keys(&session.keys, KAT_RESUMED_KEYS);
+    // The record now names the new id for the next resumption.
+    assert_eq!(
+        session.resumption_record.resumption_id(),
+        kat_new_resumption_id()
+    );
+}
+
+#[test]
+fn the_responder_resumes_with_reference_keys() {
+    let w = world(41);
+    let (_, sigma1) = initiator(&w)
+        .with_resumption(kat_record(device_id(), vec![]))
+        .unwrap()
+        .start(&mut ScriptedRng::new(&kat_initiator_random()))
+        .unwrap();
+    let reply = CaseResponder::new(w.device.clone(), sid(0x4444), None)
+        .with_resumption_record(kat_record(
+            NodeId::new(HUB).unwrap(),
+            vec![CaseAuthTag::new(ADMIN_CAT).unwrap()],
+        ))
+        .on_sigma1(
+            &sigma1.payload,
+            &w.device_key,
+            &mut ScriptedRng::new(kat_new_resumption_id().as_bytes()),
+        )
+        .unwrap();
+    let ResponderReply::Resumed(session, message) = reply else {
+        panic!("expected Sigma2Resume")
+    };
+    let sent = Sigma2Resume::decode(&message.payload).unwrap();
+    assert_eq!(sent.resumption_id, kat_new_resumption_id());
+    assert_eq!(sent.sigma2_resume_mic.to_vec(), hex(KAT_SIGMA2_RESUME_MIC));
+    assert!(session.resumed);
+    assert_eq!(session.role, SessionRole::Responder);
+    assert_keys(&session.keys, KAT_RESUMED_KEYS);
 }
