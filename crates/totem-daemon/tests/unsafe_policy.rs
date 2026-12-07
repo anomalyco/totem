@@ -11,24 +11,10 @@ use std::process::Command;
 
 /// Crates that deny unsafe code instead of forbidding it, and why. `deny` still fails the
 /// build on `unsafe`; it lets the named module carry an `#[allow(unsafe_code)]`.
-const DENY_INSTEAD_OF_FORBID: &[(&str, &str)] = &[
-    (
-        "crates/totem-wasm-guest-sdk/Cargo.toml",
-        "wit-bindgen expands the Component Model export shims as unsafe",
-    ),
-    (
-        "crates/totem-alloc-counter/Cargo.toml",
-        "implementing GlobalAlloc is unsafe by definition",
-    ),
-    (
-        "examples/wasm-weather-adapter/Cargo.toml",
-        "a guest adapter expands the SDK's export shims, which are unsafe",
-    ),
-    (
-        "examples/wasm-adapter-template/Cargo.toml",
-        "a guest adapter expands the SDK's export shims, which are unsafe",
-    ),
-];
+const DENY_INSTEAD_OF_FORBID: &[(&str, &str)] = &[(
+    "crates/totem-alloc-counter/Cargo.toml",
+    "implementing GlobalAlloc is unsafe by definition",
+)];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

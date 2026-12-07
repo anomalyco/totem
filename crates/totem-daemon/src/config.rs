@@ -929,6 +929,9 @@ impl DaemonConfig {
         if let Some(homekit) = self.homekit.as_mut() {
             fix(&mut homekit.pairing_store_path);
         }
+        if let Some(path) = self.mqtt.as_mut().and_then(|m| m.ca_pem_path.as_mut()) {
+            fix(path);
+        }
         if let Some(controller) = self.homekit_controller.as_mut() {
             fix(&mut controller.pairing_store_path);
         }
@@ -1403,6 +1406,20 @@ max_active_candidates = 32
                 require_non_empty(&mqtt.client_id, "mqtt.client_id")?;
                 require_non_empty(&mqtt.discovery_prefix, "mqtt.discovery_prefix")?;
                 require_path_prefix(&mqtt.owned_prefix, "mqtt.owned_prefix")?;
+                if mqtt
+                    .ca_pem_path
+                    .as_ref()
+                    .is_some_and(|path| path.as_os_str().is_empty())
+                {
+                    return Err(ConfigError::Validation(
+                        "mqtt.ca_pem_path must not be empty when set".to_string(),
+                    ));
+                }
+                if mqtt.ca_pem_path.is_some() && !mqtt.tls {
+                    return Err(ConfigError::Validation(
+                        "mqtt.ca_pem_path requires mqtt.tls = true".to_string(),
+                    ));
+                }
             }
         }
 
@@ -1586,8 +1603,22 @@ max_active_candidates = 32
         if let Some(matter) = &self.matter {
             require_url_hygiene(Some(matter.ws_url.as_str()), "matter.ws_url")?;
             if matter.enabled {
-                require_non_empty(&matter.ws_url, "matter.ws_url")?;
                 require_path_prefix(&matter.owned_prefix, "matter.owned_prefix")?;
+                match matter.mode {
+                    MatterMode::Sidecar => {
+                        require_non_empty(&matter.ws_url, "matter.ws_url")?;
+                    }
+                    MatterMode::Native => {
+                        if !self.vault.as_ref().is_some_and(|v| v.enabled) {
+                            return Err(ConfigError::Validation(
+                                "matter.mode is set to native, which needs the vault to store \
+                                 Matter keys, but the vault is turned off; set enabled = true \
+                                 under [vault], or set mode = \"sidecar\" under [matter]"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -2839,12 +2870,153 @@ fn validate_helpers_section(
         }
     }
 
+    if section.proxies.len() > totem_adapter_helpers::config::MAX_HELPERS_PER_KIND {
+        return Err(ConfigError::Validation(format!(
+            "helpers.proxies must declare at most {} proxies",
+            totem_adapter_helpers::config::MAX_HELPERS_PER_KIND
+        )));
+    }
+    for (index, proxy) in section.proxies.iter().enumerate() {
+        let field = format!("helpers.proxies[{index}]");
+        claim(&proxy.path, &format!("{field}.path"))?;
+        proxy
+            .to_proxy_config()
+            .parse()
+            .map_err(|err| ConfigError::Validation(format!("{field}: {err}")))?;
+    }
+
     if paths.is_empty() {
         return Err(ConfigError::Validation(
             "helpers must declare at least one helper when the Adapter is enabled".to_string(),
         ));
     }
-    crate::helpers_check::check_helpers(section)
+    crate::helpers_check::check_helpers(section)?;
+    if !section.proxies.is_empty() {
+        validate_helpers_proxy_cycles(section)?;
+    }
+    Ok(())
+}
+
+/// Checks the cross-helper dependency graph via `totem-adapter-helpers` so any cycle involving
+/// proxies (directly or through groups, aggregates or utility meters) is caught during both
+/// `totemd check` and startup.
+fn validate_helpers_proxy_cycles(section: &HelpersSection) -> Result<(), ConfigError> {
+    use totem_adapter_helpers::aggregate_sensor::{AggregateSensorConfig, AggregateSource};
+    use totem_adapter_helpers::counter::CounterConfig;
+    use totem_adapter_helpers::groups::{GroupConfig, GroupKind, GroupMember};
+    use totem_adapter_helpers::input_boolean::InputBooleanConfig;
+    use totem_adapter_helpers::input_number::InputNumberConfig;
+    use totem_adapter_helpers::input_select::InputSelectConfig;
+    use totem_adapter_helpers::schemas::MeterCycle;
+    use totem_adapter_helpers::timer::TimerConfig;
+    use totem_adapter_helpers::utility_meter::{MeterSource, UtilityMeterConfig};
+    use totem_adapter_helpers::HelpersConfig;
+    use totem_core::SchemaName;
+
+    let mut cfg = HelpersConfig::new(section.owned_prefix.trim())
+        .with_adapter_name(section.adapter_name.trim())
+        .with_max_clock_skew_secs(section.max_clock_skew_secs);
+
+    for helper in &section.input_booleans {
+        cfg = cfg.with_input_boolean(InputBooleanConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.initial,
+        ));
+    }
+    for helper in &section.input_numbers {
+        cfg = cfg.with_input_number(InputNumberConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.min,
+            helper.max,
+            helper.step,
+            helper.initial,
+        ));
+    }
+    for helper in &section.input_selects {
+        cfg = cfg.with_input_select(InputSelectConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.options.clone(),
+        ));
+    }
+    for helper in &section.counters {
+        cfg = cfg.with_counter(CounterConfig::new(helper.path.trim(), helper.name.trim()));
+    }
+    for helper in &section.timers {
+        cfg = cfg.with_timer(TimerConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.duration_secs,
+        ));
+    }
+    for helper in &section.groups {
+        let kind = match helper.kind.trim() {
+            "light" => GroupKind::Light,
+            "binary_sensor" => GroupKind::BinarySensor,
+            _ => GroupKind::Switch,
+        };
+        let members: Vec<GroupMember> = helper
+            .members
+            .iter()
+            .filter_map(|member| {
+                SchemaName::parse(member.state_schema.trim())
+                    .ok()
+                    .map(|schema| GroupMember::new(member.path.trim(), schema))
+            })
+            .collect();
+        cfg = cfg.with_group(GroupConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            kind,
+            members,
+        ));
+    }
+    for helper in &section.utility_meters {
+        let source = match helper.source.trim() {
+            "power_watts" => MeterSource::PowerWatts,
+            "energy" => MeterSource::Energy,
+            "power" => MeterSource::Power,
+            _ => MeterSource::EnergyKwh,
+        };
+        let cycle = match helper.cycle.trim() {
+            "weekly" => MeterCycle::Weekly,
+            "monthly" => MeterCycle::Monthly,
+            _ => MeterCycle::Daily,
+        };
+        cfg = cfg.with_utility_meter(UtilityMeterConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            helper.source_path.trim(),
+            source,
+            cycle,
+        ));
+    }
+    for helper in &section.aggregates {
+        let sources: Vec<AggregateSource> = helper
+            .sources
+            .iter()
+            .filter_map(|source| {
+                SchemaName::parse(source.schema.trim())
+                    .ok()
+                    .map(|schema| {
+                        AggregateSource::new(source.path.trim(), schema, source.field.trim())
+                    })
+            })
+            .collect();
+        cfg = cfg.with_aggregate_sensor(AggregateSensorConfig::new(
+            helper.path.trim(),
+            helper.name.trim(),
+            sources,
+        ));
+    }
+    for proxy in &section.proxies {
+        cfg = cfg.with_proxy(proxy.to_proxy_config());
+    }
+
+    totem_adapter_helpers::config::validate_dependency_graph(&cfg)
+        .map_err(|err| ConfigError::Validation(format!("helpers.proxies: {err}")))
 }
 
 fn validate_shelly_section(
@@ -5048,6 +5220,14 @@ pub struct MqttSection {
     pub owned_prefix: String,
     /// CIDR ranges the broker may resolve to.
     pub allowed_cidrs: Vec<String>,
+    /// Dial the broker over TLS (usually port 8883).
+    pub tls: bool,
+    /// Optional path to a PEM CA certificate trusted for the MQTT broker when `tls = true`.
+    pub ca_pem_path: Option<PathBuf>,
+    /// Skip Zigbee2MQTT bridge devices announced over MQTT discovery.
+    ///
+    /// When omitted, defaults to `true` if `[zigbee]` is enabled and `false` otherwise.
+    pub skip_z2m_bridge_devices: Option<bool>,
 }
 
 impl Default for MqttSection {
@@ -5062,6 +5242,9 @@ impl Default for MqttSection {
             discovery_prefix: "totem".to_string(),
             owned_prefix: "/mqtt".to_string(),
             allowed_cidrs: Vec::new(),
+            tls: false,
+            ca_pem_path: None,
+            skip_z2m_bridge_devices: None,
         }
     }
 }
@@ -5078,6 +5261,9 @@ impl fmt::Debug for MqttSection {
             .field("discovery_prefix", &self.discovery_prefix)
             .field("owned_prefix", &self.owned_prefix)
             .field("allowed_cidrs", &self.allowed_cidrs)
+            .field("tls", &self.tls)
+            .field("ca_pem_path", &self.ca_pem_path)
+            .field("skip_z2m_bridge_devices", &self.skip_z2m_bridge_devices)
             .finish()
     }
 }
@@ -5643,17 +5829,32 @@ impl Default for ZwaveSection {
     }
 }
 
-/// Matter WebSocket Adapter settings.
+/// Controller mode for the Matter integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterMode {
+    /// Connect to an external Matter WebSocket server (default).
+    #[default]
+    Sidecar,
+    /// Run Totem's built-in native Matter controller over local UDP, backed by the vault.
+    Native,
+}
+
+/// Matter Adapter settings.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct MatterSection {
     /// Whether the Adapter is started.
     pub enabled: bool,
-    /// WebSocket endpoint of the Matter controller bridge.
+    /// Controller mode: `"sidecar"` (default) or `"native"`.
+    pub mode: MatterMode,
+    /// WebSocket endpoint of the Matter controller bridge (used in `"sidecar"` mode).
     pub ws_url: String,
+    /// Optional local UDP bind address for `"native"` mode (defaults to dual-stack `[::]:0`).
+    pub bind_addr: Option<SocketAddr>,
     /// Path prefix this Adapter owns on the Totem tree.
     pub owned_prefix: String,
-    /// CIDR ranges the endpoint may resolve to.
+    /// CIDR ranges the endpoint may resolve to (used in `"sidecar"` mode).
     pub allowed_cidrs: Vec<String>,
 }
 
@@ -5661,7 +5862,9 @@ impl Default for MatterSection {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: MatterMode::Sidecar,
             ws_url: "ws://127.0.0.1:5580/ws".to_string(),
+            bind_addr: None,
             owned_prefix: "/matter".to_string(),
             allowed_cidrs: Vec::new(),
         }
@@ -6172,8 +6375,48 @@ pub struct HelperAggregate {
     pub unit: Option<String>,
 }
 
-/// Helpers Adapter settings: input helpers, virtual groups, utility meters and
-/// aggregate sensors, all mounted under one owned prefix.
+/// One virtual proxy helper mirroring a target device with optional failover and transform.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxySection {
+    /// Absolute Thing path of this proxy (must lie under `helpers.owned_prefix`).
+    pub path: String,
+    /// Optional human-readable display name.
+    pub name: Option<String>,
+    /// Primary target device path to mirror (and forward commands to unless `read_only`).
+    pub target: String,
+    /// Optional backup device path used automatically when the primary is unavailable.
+    pub fallback: Option<String>,
+    /// Non-empty list of proxied traits (for example `["switch@1"]` or `["temperature@1"]`).
+    pub traits: Vec<String>,
+    /// Optional value transform applied to proxied readings (and inverted commands).
+    pub transform: totem_adapter_helpers::proxy::ProxyTransform,
+    /// When `true`, the proxy mirrors readings only and accepts no requests.
+    pub read_only: bool,
+}
+
+impl ProxySection {
+    /// Converts this configuration section into a Helpers adapter `ProxyConfig`.
+    pub fn to_proxy_config(&self) -> totem_adapter_helpers::proxy::ProxyConfig {
+        let mut cfg = totem_adapter_helpers::proxy::ProxyConfig::new(
+            self.path.trim(),
+            self.target.trim(),
+            self.traits.iter().map(|t| t.trim().to_string()),
+        )
+        .with_transform(self.transform)
+        .with_read_only(self.read_only);
+        if let Some(name) = &self.name {
+            cfg = cfg.with_name(name.trim());
+        }
+        if let Some(fallback) = &self.fallback {
+            cfg = cfg.with_fallback(fallback.trim());
+        }
+        cfg
+    }
+}
+
+/// Helpers Adapter settings: input helpers, virtual groups, utility meters,
+/// aggregate sensors and virtual proxies, all mounted under one owned prefix.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct HelpersSection {
@@ -6201,6 +6444,8 @@ pub struct HelpersSection {
     pub utility_meters: Vec<HelperUtilityMeter>,
     /// Aggregate sensor helpers.
     pub aggregates: Vec<HelperAggregate>,
+    /// Virtual proxy helpers.
+    pub proxies: Vec<ProxySection>,
 }
 
 impl Default for HelpersSection {
@@ -6218,6 +6463,7 @@ impl Default for HelpersSection {
             groups: Vec::new(),
             utility_meters: Vec::new(),
             aggregates: Vec::new(),
+            proxies: Vec::new(),
         }
     }
 }

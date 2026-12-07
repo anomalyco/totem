@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 use totem_adapter_discovery::schemas::{discovery_found, discovery_lost};
 use totem_adapter_discovery::{DiscoveryFoundPayload, DiscoveryLostPayload};
+use totem_adapter_homekit::{SlotName, BRIDGE_PAIRINGS_SECRET_NAME};
 use totem_adapter_setup::{
     advertised, default_local_cidrs, execute_pairing, DiscoveredFlowCandidate, FlowRegistry, FlowsConfig,
     HuePairer, LutronPairer, RealHuePairer, RealLutronPairer, SetupFlowKind, SetupFlowListRequest,
@@ -1411,6 +1412,7 @@ impl Inner {
         self.forget_layout_of(id, &forgotten).await;
         managed::remove_file(&config.daemon.data_dir, id).map_err(|problem| not_kept(&config.daemon.data_dir, problem))?;
         self.forget_secrets(id, &saved.handles, &BTreeMap::new());
+        self.forget_pairing_slots(id, &config);
         let pairing_files: Vec<std::path::PathBuf> = match id {
             "homekit" => vec![config.homekit_pairing_store()],
             "homekit_controller" => config
@@ -1439,6 +1441,49 @@ impl Inner {
             id: id.to_string(),
             removed: true,
         })
+    }
+
+    /// Deletes sealed HomeKit bridge or controller pairing slots in the vault when the
+    /// corresponding integration is removed, so re-adding starts with a clean identity.
+    fn forget_pairing_slots(&self, id: &str, config: &DaemonConfig) {
+        let Some(vault) = self.vault() else {
+            return;
+        };
+        let slots: Vec<(PrincipalId, SlotName)> = match id {
+            "homekit" => {
+                let Ok(owner) = PrincipalId::new("/adapters/homekit") else {
+                    return;
+                };
+                let Ok(slot) = SlotName::parse(BRIDGE_PAIRINGS_SECRET_NAME) else {
+                    return;
+                };
+                vec![(owner, slot)]
+            }
+            "homekit_controller" => {
+                let Ok(owner) = PrincipalId::new("/adapters/homekit-controller") else {
+                    return;
+                };
+                config
+                    .all_homekit_controllers()
+                    .iter()
+                    .map(|section| {
+                        (
+                            owner.clone(),
+                            crate::homekit_setup::controller_pairing_slot_name(&section.owned_prefix),
+                        )
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        for (owner, slot) in slots {
+            if let Err(problem) = vault.delete(&owner, slot.as_str()) {
+                tracing::warn!(
+                    "Could not delete the saved pairings of {}: {problem}",
+                    display_name(id)
+                );
+            }
+        }
     }
 
     /// Forgets the names and rooms the person gave the devices at `paths`, which belonged to
@@ -2147,8 +2192,9 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             configured
         };
         let store = config.homekit_pairing_store();
+        let vault = self.inner.runtime.vault().cloned();
         let details = tokio::task::spawn_blocking(move || {
-            crate::homekit_setup::load_pairing_details(&store, &code)
+            crate::homekit_setup::load_pairing_details(&store, &code, vault.as_ref())
         })
         .await
         .map_err(internal)?
