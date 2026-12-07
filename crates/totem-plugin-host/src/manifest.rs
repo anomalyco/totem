@@ -1177,13 +1177,23 @@ fn http_transport(
         None => None,
         Some(decl) => {
             if !decl.path.starts_with('/')
-                || decl.path.contains(['#', ' ', '\t', '\r', '\n'])
+                || decl.path.contains(['?', '#', ' ', '\t', '\r', '\n'])
                 || decl.path.contains("secret://")
             {
                 return problem(format!(
-                    "[http] stream path '{}' must start with / and contain no fragment, whitespace or secret placeholder",
+                    "[http] stream path '{}' must start with / and contain no query, fragment, whitespace or secret placeholder (put query pairs in [http] query)",
                     decl.path
                 ));
+            }
+            if section.base_url.is_some() {
+                return problem(
+                    "[http] stream is not supported with [http] base_url (HTTPS push streams are not yet enabled)",
+                );
+            }
+            if matches!(auth, Some(HttpAuth::Digest { .. })) {
+                return problem(
+                    "[http] stream is not supported with digest auth; use basic, bearer or header/query secrets",
+                );
             }
             Some(StreamPlan {
                 kind: decl.kind,

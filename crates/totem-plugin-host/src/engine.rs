@@ -628,13 +628,14 @@ impl EngineCore {
                 continue;
             };
             match self.poll_wire(&entry.device) {
-                Ok(wire) => match jobs.iter_mut().find(|j| j.wire == wire) {
+                Ok(Some(wire)) => match jobs.iter_mut().find(|j| j.wire == wire) {
                     Some(job) => job.slugs.push(slug),
                     None => jobs.push(PollJob {
                         wire,
                         slugs: vec![slug],
                     }),
                 },
+                Ok(None) => {}
                 Err(message) => {
                     tracing::warn!(plugin = %self.derived.id, device = %slug, %message, "cannot read this device");
                 }
@@ -654,19 +655,25 @@ impl EngineCore {
         }
     }
 
-    fn poll_wire(&self, device: &Device) -> Result<Wire, String> {
+    fn poll_wire(&self, device: &Device) -> Result<Option<Wire>, String> {
         match self.codec.poll_request(device, &self.ctx()) {
-            Some(request) => self.to_wire(device, request),
+            Some(request) => self.to_wire(device, request).map(Some),
             None => {
                 if self.derived.is_tcp() {
                     if let Some(text) = &self.derived.poll.request {
                         return self
-                            .to_wire(device, CodecRequest::Frame(text.clone().into_bytes()));
+                            .to_wire(device, CodecRequest::Frame(text.clone().into_bytes()))
+                            .map(Some);
                     }
                 }
                 match (&self.derived.transport, &self.derived.poll.request) {
-                    (PluginTransport::Udp { .. }, Some(text)) => {
-                        self.to_wire(device, CodecRequest::Datagram(text.clone().into_bytes()))
+                    (PluginTransport::Udp { .. }, Some(text)) => self
+                        .to_wire(device, CodecRequest::Datagram(text.clone().into_bytes()))
+                        .map(Some),
+                    (PluginTransport::LanHttp { .. } | PluginTransport::CloudHttp { .. }, None)
+                        if self.derived.http.stream.is_some() =>
+                    {
+                        Ok(None)
                     }
                     _ => Err("the codec gives no poll request".to_string()),
                 }
@@ -1317,8 +1324,8 @@ impl EngineCore {
         let timeout = self.derived.request_timeout;
         for _ in 0..CONFIRM_READS {
             let wire = match self.poll_wire(device) {
-                Ok(wire) => wire,
-                Err(_) => break,
+                Ok(Some(wire)) => wire,
+                Ok(None) | Err(_) => break,
             };
             let reply = match transport.exchange(&wire, timeout).await {
                 Ok(reply) if reply.failed_status().is_none() => reply,
@@ -1931,16 +1938,27 @@ impl Adapter for PluginAdapter {
                 if active.contains(&host) {
                     continue;
                 }
-                if let Ok(Some(target)) = core.stream_target(host.as_deref()) {
-                    if self.transport.open_push_stream(
-                        target.kind,
-                        target.url,
-                        target.headers,
-                        host.clone(),
-                        push_tx.clone(),
-                        stream_shutdown.clone(),
-                    ) {
-                        active.insert(host);
+                match core.stream_target(host.as_deref()) {
+                    Ok(Some(target)) => {
+                        if self.transport.open_push_stream(
+                            target.kind,
+                            target.url,
+                            target.headers,
+                            host.clone(),
+                            push_tx.clone(),
+                            stream_shutdown.clone(),
+                        ) {
+                            active.insert(host);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        tracing::warn!(
+                            plugin = %self.derived.id,
+                            host = ?host,
+                            %message,
+                            "cannot start push stream"
+                        );
                     }
                 }
             }
@@ -2032,5 +2050,69 @@ impl Adapter for PluginAdapter {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::MemoryKv;
+    use crate::manifest::PluginManifest;
+    use crate::psychoscript::PsychoScriptCodec;
+
+    #[test]
+    fn push_only_http_stream_skips_poll_without_error() {
+        let toml = r#"
+id = "push-only"
+name = "Push Only"
+category = "sensors"
+summary = "Push-only WebSocket sensor"
+
+[http]
+port = 8080
+stream = { kind = "ws", path = "/ws" }
+
+[discovery]
+probe = "/info"
+mdns = "_push._tcp"
+
+[profiles]
+sensor = ["motion"]
+"#;
+        let script = r#"
+function identify(reply) {
+    return [{ id: "s1", name: "Sensor 1", profile: "sensor" }];
+}
+function decodeEvent(dev, raw) {
+    return { motion: true };
+}
+"#;
+        let derived = Arc::new(PluginManifest::parse(toml).unwrap().derive().unwrap());
+        let codec = PsychoScriptCodec::compile(script, &derived).unwrap();
+        let clock = Arc::new(ManualClock::new(1_000, 1));
+        let target = Target::new("Sensor 1", "192.168.1.50");
+        let mut core = EngineCore::new(
+            derived,
+            Arc::new(codec),
+            clock,
+            KvStore::open(64 * 1024, Arc::new(MemoryKv::new())),
+            vec![target.clone()],
+        )
+        .unwrap();
+        let _ = core.apply_probe(
+            Some(&target),
+            Ok(Reply::Http {
+                status: 200,
+                body: b"{}".to_vec(),
+            }),
+        );
+        let dev = core
+            .devices()
+            .into_iter()
+            .next()
+            .expect("discovered device");
+
+        assert_eq!(core.poll_wire(&dev), Ok(None));
+        assert!(core.plan_poll().is_empty());
     }
 }

@@ -9,7 +9,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use totem_adapter_vault::egress::{EgressOptions, HttpAuth, UnsetSecret};
@@ -25,6 +27,8 @@ use crate::tcp::ReconnectBackoff;
 
 /// The largest pushed event or WebSocket message accepted by the host (64 KiB).
 pub const MAX_PUSH_FRAME_BYTES: usize = 64 * 1024;
+/// RFC 6455 §5.5 maximum payload size for WebSocket control frames (Close, Ping, Pong).
+pub const MAX_WS_CONTROL_PAYLOAD_BYTES: usize = 125;
 /// The largest HTTP response header block accepted on handshake (16 KiB).
 pub const MAX_PUSH_HEADER_BYTES: usize = 16 * 1024;
 /// The first reconnect delay after a dropped or failed push stream.
@@ -33,6 +37,8 @@ pub const INITIAL_PUSH_BACKOFF: Duration = Duration::from_millis(200);
 pub const MAX_PUSH_BACKOFF: Duration = Duration::from_secs(30);
 /// How long connecting and completing the stream handshake may take.
 pub const PUSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time allowed for writing a WebSocket control frame (Pong or Close).
+pub const PUSH_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -413,7 +419,9 @@ pub async fn resolve_push_target(spec: &PushStreamSpec) -> Result<ResolvedPushTa
                 }
             }
             HttpAuth::Digest { .. } => {
-                // Digest is challenge-response; initial request carries no credentials.
+                return Err(PushError::Unsupported(
+                    "HTTP digest auth is not supported for push streams".to_string(),
+                ));
             }
         }
     }
@@ -696,35 +704,58 @@ async fn connect_and_stream_sse(
     pump_sse_body(&mut reader, chunked, host, tx, shutdown).await
 }
 
-async fn write_ws_masked_frame(
-    stream: &mut TcpStream,
+async fn write_ws_masked_frame<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     opcode: u8,
     payload: &[u8],
 ) -> Result<(), PushError> {
+    write_ws_masked_frame_with_timeout(stream, opcode, payload, PUSH_CONTROL_WRITE_TIMEOUT).await
+}
+
+async fn write_ws_masked_frame_with_timeout<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    opcode: u8,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<(), PushError> {
+    let opcode = opcode & 0x0F;
+    if opcode >= 0x8 && payload.len() > MAX_WS_CONTROL_PAYLOAD_BYTES {
+        return Err(PushError::Protocol(format!(
+            "WebSocket control frame exceeds {MAX_WS_CONTROL_PAYLOAD_BYTES} bytes"
+        )));
+    }
     if payload.len() > MAX_PUSH_FRAME_BYTES {
         return Err(PushError::FrameTooLarge);
     }
     let mask = random_mask_key();
     let mut frame = Vec::with_capacity(payload.len() + 14);
-    frame.push(0x80 | (opcode & 0x0F));
+    frame.push(0x80 | opcode);
     if payload.len() < 126 {
         frame.push(0x80 | (payload.len() as u8));
-    } else {
+    } else if payload.len() <= usize::from(u16::MAX) {
         frame.push(0x80 | 126);
         frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
     }
     frame.extend_from_slice(&mask);
     for (i, &b) in payload.iter().enumerate() {
         frame.push(b ^ mask[i % 4]);
     }
-    stream
-        .write_all(&frame)
-        .await
-        .map_err(|e| PushError::Io(e.to_string()))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| PushError::Io(e.to_string()))?;
+    tokio::time::timeout(timeout, async {
+        stream
+            .write_all(&frame)
+            .await
+            .map_err(|e| PushError::Io(e.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| PushError::Io(e.to_string()))?;
+        Ok::<(), PushError>(())
+    })
+    .await
+    .map_err(|_| PushError::Timeout)??;
     Ok(())
 }
 
@@ -751,6 +782,18 @@ async fn read_ws_frame<R: AsyncBufRead + Unpin>(
     let opcode = hdr[0] & 0x0F;
     let masked = (hdr[1] & 0x80) != 0;
     let len_code = hdr[1] & 0x7F;
+    if opcode >= 0x8 {
+        if !fin {
+            return Err(PushError::Protocol(
+                "fragmented WebSocket control frame".to_string(),
+            ));
+        }
+        if usize::from(len_code) > MAX_WS_CONTROL_PAYLOAD_BYTES {
+            return Err(PushError::Protocol(format!(
+                "WebSocket control frame exceeds {MAX_WS_CONTROL_PAYLOAD_BYTES} bytes"
+            )));
+        }
+    }
     let payload_len: usize = match len_code {
         0..=125 => usize::from(len_code),
         126 => {
@@ -798,6 +841,64 @@ async fn read_ws_frame<R: AsyncBufRead + Unpin>(
         }
     }
     Ok(Some((fin, opcode, data)))
+}
+
+#[derive(Debug, Default)]
+struct WsFragmentAssembler {
+    in_fragment: bool,
+    pending: Vec<u8>,
+}
+
+impl WsFragmentAssembler {
+    fn push(
+        &mut self,
+        fin: bool,
+        opcode: u8,
+        data: Vec<u8>,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, PushError> {
+        match opcode {
+            // Text or Binary start frame
+            0x1 | 0x2 => {
+                if self.in_fragment {
+                    return Err(PushError::Protocol(
+                        "unexpected WebSocket data frame while a fragmented message is in progress"
+                            .to_string(),
+                    ));
+                }
+                if data.len() > max_bytes {
+                    return Err(PushError::FrameTooLarge);
+                }
+                if fin {
+                    Ok(Some(data))
+                } else {
+                    self.in_fragment = true;
+                    self.pending = data;
+                    Ok(None)
+                }
+            }
+            // Continuation frame
+            0x0 => {
+                if !self.in_fragment {
+                    return Err(PushError::Protocol(
+                        "unexpected WebSocket continuation frame without a starting frame"
+                            .to_string(),
+                    ));
+                }
+                if self.pending.len().saturating_add(data.len()) > max_bytes {
+                    return Err(PushError::FrameTooLarge);
+                }
+                self.pending.extend_from_slice(&data);
+                if fin {
+                    self.in_fragment = false;
+                    Ok(Some(std::mem::take(&mut self.pending)))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 async fn connect_and_stream_ws(
@@ -867,7 +968,7 @@ async fn connect_and_stream_ws(
     }
 
     let mut delivered = 0usize;
-    let mut pending: Vec<u8> = Vec::new();
+    let mut fragments = WsFragmentAssembler::default();
     loop {
         let next = tokio::select! {
             biased;
@@ -881,34 +982,9 @@ async fn connect_and_stream_ws(
             return Ok(delivered);
         };
         match opcode {
-            // Text or Binary start frame
-            0x1 | 0x2 => {
-                if fin && pending.is_empty() {
-                    if tx
-                        .send(PushFrame {
-                            host: host.clone(),
-                            event: None,
-                            data,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        return Ok(delivered);
-                    }
-                    delivered += 1;
-                } else {
-                    pending.clear();
-                    pending.extend_from_slice(&data);
-                }
-            }
-            // Continuation frame
-            0x0 => {
-                if pending.len().saturating_add(data.len()) > MAX_PUSH_FRAME_BYTES {
-                    return Err(PushError::FrameTooLarge);
-                }
-                pending.extend_from_slice(&data);
-                if fin {
-                    let message = std::mem::take(&mut pending);
+            // Text, Binary, or Continuation frame
+            0x0..=0x2 => {
+                if let Some(message) = fragments.push(fin, opcode, data, MAX_PUSH_FRAME_BYTES)? {
                     if tx
                         .send(PushFrame {
                             host: host.clone(),
@@ -956,6 +1032,10 @@ pub fn spawn_push_stream(
                 Ok(target) => target,
                 Err(PushError::Denied(reason)) => {
                     tracing::warn!(reason = %reason, "a push stream was not allowed to connect");
+                    break;
+                }
+                Err(PushError::Unsupported(reason)) => {
+                    tracing::warn!(reason = %reason, "push stream could not start");
                     break;
                 }
                 Err(err) => {
@@ -1175,5 +1255,128 @@ mod tests {
             read_ws_frame(&mut bad_reader, MAX_PUSH_FRAME_BYTES).await,
             Err(PushError::FrameTooLarge)
         );
+    }
+
+    #[tokio::test]
+    async fn ws_control_frames_enforce_rfc6455_fin_and_125_byte_cap() {
+        use std::io::Cursor;
+
+        // Fragmented Ping (FIN = 0, opcode = 0x9) must be rejected.
+        let mut frag_ping = BufReader::new(Cursor::new(vec![0x09, 0x02, b'o', b'k']));
+        assert!(matches!(
+            read_ws_frame(&mut frag_ping, MAX_PUSH_FRAME_BYTES).await,
+            Err(PushError::Protocol(_))
+        ));
+
+        // Oversize Ping (len_code = 126, 126 bytes) must be rejected before reading extended length.
+        let mut big_ping = vec![0x89, 126, 0x00, 126];
+        big_ping.resize(4 + 126, b'a');
+        let mut big_ping_reader = BufReader::new(Cursor::new(big_ping));
+        assert!(matches!(
+            read_ws_frame(&mut big_ping_reader, MAX_PUSH_FRAME_BYTES).await,
+            Err(PushError::Protocol(_))
+        ));
+
+        // 65536-byte Ping (len_code = 127) must be rejected as a protocol error.
+        let mut huge_ping = vec![0x89, 127];
+        huge_ping.extend_from_slice(&(MAX_PUSH_FRAME_BYTES as u64).to_be_bytes());
+        let mut huge_ping_reader = BufReader::new(Cursor::new(huge_ping));
+        assert!(matches!(
+            read_ws_frame(&mut huge_ping_reader, MAX_PUSH_FRAME_BYTES).await,
+            Err(PushError::Protocol(_))
+        ));
+
+        // Valid 125-byte Ping is accepted.
+        let mut ok_ping = vec![0x89, 125];
+        ok_ping.extend_from_slice(&[b'p'; 125]);
+        let mut ok_ping_reader = BufReader::new(Cursor::new(ok_ping));
+        assert_eq!(
+            read_ws_frame(&mut ok_ping_reader, MAX_PUSH_FRAME_BYTES)
+                .await
+                .unwrap(),
+            Some((true, 0x9, vec![b'p'; 125]))
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_write_masked_frame_handles_65536_bytes_enforces_control_cap_and_times_out() {
+        use std::io::Cursor;
+
+        // Control frame > 125 bytes is rejected.
+        let mut sink = Vec::new();
+        assert!(matches!(
+            write_ws_masked_frame(&mut sink, 0xA, &[0u8; 126]).await,
+            Err(PushError::Protocol(_))
+        ));
+
+        // Data frame of exactly MAX_PUSH_FRAME_BYTES (65536) uses 64-bit length (127), no u16 truncation.
+        let payload = vec![0xAB; MAX_PUSH_FRAME_BYTES];
+        let mut wire = Vec::new();
+        write_ws_masked_frame(&mut wire, 0x2, &payload)
+            .await
+            .unwrap();
+        assert_eq!(wire[1] & 0x7F, 127);
+        let mut reader = BufReader::new(Cursor::new(wire));
+        assert_eq!(
+            read_ws_frame(&mut reader, MAX_PUSH_FRAME_BYTES)
+                .await
+                .unwrap(),
+            Some((true, 0x2, payload))
+        );
+
+        // Stalled peer triggers bounded timeout instead of hanging indefinitely.
+        let (mut writer, _stalled_reader) = tokio::io::duplex(4);
+        let err = write_ws_masked_frame_with_timeout(
+            &mut writer,
+            0xA,
+            &[b'z'; 64],
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(err, Err(PushError::Timeout));
+    }
+
+    #[test]
+    fn ws_fragment_assembler_handles_fragments_and_rejects_protocol_violations() {
+        let mut asm = WsFragmentAssembler::default();
+
+        // Single-frame message delivers immediately.
+        assert_eq!(
+            asm.push(true, 0x1, b"hello".to_vec(), 64).unwrap(),
+            Some(b"hello".to_vec())
+        );
+
+        // Multi-frame fragmented message reassembles and resets cleanly.
+        assert_eq!(asm.push(false, 0x1, b"pa".to_vec(), 64).unwrap(), None);
+        assert_eq!(asm.push(false, 0x0, b"rt".to_vec(), 64).unwrap(), None);
+        assert_eq!(
+            asm.push(true, 0x0, b"ed".to_vec(), 64).unwrap(),
+            Some(b"parted".to_vec())
+        );
+        // Subsequent single-frame message still delivers cleanly.
+        assert_eq!(
+            asm.push(true, 0x1, b"after".to_vec(), 64).unwrap(),
+            Some(b"after".to_vec())
+        );
+
+        // Empty initial fragment followed by continuation delivers cleanly.
+        assert_eq!(asm.push(false, 0x2, Vec::new(), 64).unwrap(), None);
+        assert_eq!(
+            asm.push(true, 0x0, b"bin".to_vec(), 64).unwrap(),
+            Some(b"bin".to_vec())
+        );
+
+        // Unsolicited continuation when no fragment is active is a protocol error.
+        assert!(matches!(
+            asm.push(true, 0x0, b"oops".to_vec(), 64),
+            Err(PushError::Protocol(_))
+        ));
+
+        // Interleaved data frame while fragmented message is in progress is a protocol error.
+        assert_eq!(asm.push(false, 0x1, b"start".to_vec(), 64).unwrap(), None);
+        assert!(matches!(
+            asm.push(true, 0x1, b"interleaved".to_vec(), 64),
+            Err(PushError::Protocol(_))
+        ));
     }
 }

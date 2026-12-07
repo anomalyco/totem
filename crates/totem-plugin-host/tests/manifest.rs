@@ -435,4 +435,42 @@ required = true
         "path = \"/events?k=secret://api_key\""
     ))
     .contains("stream path"));
+    assert!(
+        problem(&sse_toml.replace("path = \"/events\"", "path = \"/events?filter=button\""))
+            .contains("stream path")
+    );
+
+    // [http] stream rejected on HTTPS cloud (base_url) plugins
+    assert!(problem(&govee.replace(
+        "[http]",
+        "[http]\nstream = { kind = \"sse\", path = \"/events\" }"
+    ))
+    .contains("base_url"));
+
+    // [http] stream rejected with digest auth
+    let digest_sse = r#"
+id = "hue-digest-push"
+name = "Hue Digest Push"
+category = "lights"
+summary = "Local SSE push with digest auth"
+
+[http]
+port = 8080
+auth = { scheme = "digest", user = "admin", secret = "secret://password" }
+stream = { kind = "sse", path = "/events" }
+
+[discovery]
+probe = "/info"
+mdns = "_hue._tcp"
+
+[profiles]
+sensor = ["motion"]
+
+[[fields]]
+key = "password"
+label = "Password"
+kind = "secret"
+required = true
+"#;
+    assert!(problem(digest_sse).contains("digest"));
 }
