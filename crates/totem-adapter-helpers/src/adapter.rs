@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, HealthReport, SdkError, SdkResult};
@@ -15,8 +16,8 @@ use totem_adapter_sdk::{AdapterApp, AdapterRuntime, HealthReport, SdkError, SdkR
 use crate::config::{HelpersConfig, MAX_FANOUT_CONCURRENCY};
 use crate::store::{HelperStore, SAVE_RETRY_EVERY};
 use crate::{
-    aggregate_sensor, counter, groups, input_boolean, input_number, input_select, names, schemas,
-    timer, utility_meter,
+    aggregate_sensor, counter, groups, input_boolean, input_number, input_select, names, proxy,
+    schemas, timer, utility_meter,
 };
 
 /// Builds the Helpers adapter for `config`.
@@ -79,6 +80,7 @@ pub fn build_adapter(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
             sdk_schemas::switch_schema(),
             sdk_schemas::brightness_schema(),
             sdk_schemas::occupancy_schema(),
+            sdk_schemas::availability_schema(),
         ]);
 
     // What the helpers held before a restart; values of helpers no longer configured are
@@ -139,6 +141,15 @@ pub fn build_adapter(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
     }
     for cfg in &config.aggregate_sensors {
         builder = aggregate_sensor::install(builder, cfg)?;
+    }
+
+    let dep_graph = Arc::new(Mutex::new(proxy::DependencyGraph::from_config(&config)));
+    for cfg in &config.proxies {
+        let parsed = cfg.parse().map_err(SdkError::from)?;
+        for trait_spec in &parsed.traits {
+            builder = builder.register_schema(trait_spec.schema_descriptor());
+        }
+        builder = proxy::install_with_graph(builder, &parsed, Arc::clone(&dep_graph))?;
     }
 
     Ok(Arc::new(builder.build()?))

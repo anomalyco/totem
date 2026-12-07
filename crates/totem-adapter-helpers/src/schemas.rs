@@ -112,6 +112,11 @@ pub fn derived_aggregate() -> SchemaName {
     SchemaName::parse("derived.aggregate@1").expect("static schema valid")
 }
 
+/// Canonical schema name for `helper.proxy.repoint@1` (live repointing of a proxy's target).
+pub fn helper_proxy_repoint() -> SchemaName {
+    SchemaName::parse("helper.proxy.repoint@1").expect("static schema valid")
+}
+
 /// Schema name for `energy.kwh@1`, a utility meter source; shared, see
 /// [`totem_adapter_sdk::schemas::energy_kwh_schema`].
 pub fn energy_kwh() -> SchemaName {
@@ -452,6 +457,25 @@ pub fn derived_aggregate_schema() -> Schema {
     .with_description("Retained min/max/mean/sum aggregate over a set of numeric sensor Things")
 }
 
+/// Descriptor for `helper.proxy.repoint@1` (non-retained, `SafetyClass::Standard`).
+pub fn helper_proxy_repoint_schema() -> Schema {
+    Schema::new(
+        helper_proxy_repoint(),
+        json!({
+            "type": "object",
+            "required": ["target"],
+            "additionalProperties": false,
+            "properties": {
+                "target": { "type": "string" },
+                "fallback": { "type": "string" }
+            }
+        }),
+    )
+    .with_retained(false)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Validated request to swap a proxy helper's target path at runtime")
+}
+
 /// Descriptor for `energy.kwh@1`: the shared one every integration registers, so Helpers
 /// and a metering integration such as Shelly run side by side.
 pub fn energy_kwh_schema() -> Schema {
@@ -484,6 +508,7 @@ pub fn all_schemas() -> Vec<Schema> {
         utility_meter_schema(),
         utility_meter_request_schema(),
         derived_aggregate_schema(),
+        helper_proxy_repoint_schema(),
         energy_kwh_schema(),
         power_watts_schema(),
     ]
@@ -949,6 +974,27 @@ impl TypedSchema for AggregateState {
     }
 }
 
+/// Payload for `helper.proxy.repoint@1`: swaps a proxy's target (and optional fallback) at runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyRepointRequest {
+    /// New primary target device path.
+    pub target: String,
+    /// Optional replacement backup device path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+impl TypedSchema for ProxyRepointRequest {
+    fn schema_name() -> SchemaName {
+        helper_proxy_repoint()
+    }
+
+    fn schema_descriptor() -> Schema {
+        helper_proxy_repoint_schema()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,7 +1016,7 @@ mod tests {
     fn state_schemas_are_retained_and_request_schemas_are_not() {
         for schema in all_schemas() {
             let name = schema.name.as_str();
-            let is_request = name.ends_with(".request@1");
+            let is_request = name.ends_with(".request@1") || name == "helper.proxy.repoint@1";
             // `timer.finished@1` is a one-shot Fact: retaining it would replay a stale
             // "finished" to every future subscriber.
             let is_one_shot = name == "timer.finished@1";
