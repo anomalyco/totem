@@ -1437,6 +1437,7 @@ max_active_candidates = 32
                     require_non_empty(door_id, "aladdin.friendly_paths door id")?;
                     require_non_empty(path, "aladdin.friendly_paths path")?;
                 }
+                validate_aladdin_started(aladdin)?;
             }
             if (aladdin.enabled || !aladdin.secret_handle.trim().is_empty())
                 && !aladdin.secret_handle.starts_with(SECRET_REFERENCE_PREFIX)
@@ -4303,6 +4304,94 @@ const ENERGY_BINDING_ROLES: &[&str] = &[
     "ev_charger",
 ];
 
+/// The rules the hub applies when it mounts an enabled `[aladdin]` section, checked first so
+/// `totemd check` and startup name the setting to fix instead of failing at mount.
+fn validate_aladdin_started(aladdin: &AladdinSection) -> Result<(), ConfigError> {
+    use totem_adapter_aladdin::host::{
+        api_mode_from_config, is_valid_secret_handle, API_MODE_NAMES, MAX_CONFIRM_TIMEOUT_SECS,
+    };
+    use totem_adapter_aladdin::AladdinApiMode;
+
+    let invalid = |message: String| Err(ConfigError::Validation(message));
+    let handles = [
+        ("aladdin.secret_handle", Some(aladdin.secret_handle.trim())),
+        (
+            "aladdin.api_key_secret_handle",
+            aladdin.api_key_secret_handle.as_deref().map(str::trim).filter(|h| !h.is_empty()),
+        ),
+    ];
+    for (field, handle) in handles {
+        let Some(handle) = handle else { continue };
+        if handle.starts_with(SECRET_REFERENCE_PREFIX) && !is_valid_secret_handle(handle) {
+            return invalid(format!(
+                "{field} '{handle}' is not a name the vault can hold: after secret:// use one bare \
+                 name of letters, digits, '.', '_' and '-', like secret://aladdin_oauth"
+            ));
+        }
+    }
+
+    let Some(mode) = api_mode_from_config(&aladdin.api_mode) else {
+        let names: Vec<&str> = API_MODE_NAMES.iter().map(|(name, _)| *name).collect();
+        return invalid(format!(
+            "aladdin.api_mode '{}' is not one the hub speaks: use {}",
+            aladdin.api_mode.trim(),
+            names.join(", ")
+        ));
+    };
+
+    if aladdin.confirm_timeout_secs > MAX_CONFIRM_TIMEOUT_SECS {
+        return invalid(format!(
+            "aladdin.confirm_timeout_secs must be {MAX_CONFIRM_TIMEOUT_SECS} or less, so a door's \
+             answer arrives inside the minute the app and the totem command wait for it"
+        ));
+    }
+
+    let base = aladdin.api_base_url.trim();
+    let hosts: Vec<&str> = aladdin
+        .allowed_hosts
+        .iter()
+        .map(|host| host.trim())
+        .filter(|host| !host.is_empty())
+        .collect();
+    // With allowed_hosts the hub dials out by host name, which it does only over https.
+    if !hosts.is_empty() && !base.starts_with("https://") {
+        return invalid(format!(
+            "aladdin.api_base_url '{base}' must begin with https:// when aladdin.allowed_hosts is set"
+        ));
+    }
+    if matches!(mode, AladdinApiMode::GenieOAuth2 | AladdinApiMode::GenieMobile) {
+        let Some(host) = url::Url::parse(base)
+            .ok()
+            .and_then(|url| url.host_str().map(|host| host.trim_matches(['[', ']']).to_ascii_lowercase()))
+        else {
+            return invalid(format!(
+                "aladdin.api_base_url '{base}' is not an address the hub can read: write it like \
+                 https://api.example.com"
+            ));
+        };
+        if hosts.is_empty() {
+            // Without allowed_hosts the hub may reach only 127.0.0.1, a local test service.
+            if host != "127.0.0.1" {
+                return invalid(format!(
+                    "aladdin.allowed_hosts must list {host}, the host of aladdin.api_base_url: \
+                     without it the hub will not send the Genie sign-in anywhere. Add \
+                     allowed_hosts = [\"{host}\"]"
+                ));
+            }
+        } else if !hosts
+            .iter()
+            .any(|pattern| totem_adapter_vault::host_matches_pattern(pattern, &host))
+        {
+            return invalid(format!(
+                "aladdin.allowed_hosts [{}] does not include {host}, the host of \
+                 aladdin.api_base_url, so the hub would refuse every request. Add \"{host}\"",
+                hosts.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn require_non_empty(value: &str, field: &str) -> Result<(), ConfigError> {
     if value.trim().is_empty() {
         return Err(ConfigError::Validation(format!(
@@ -5040,7 +5129,10 @@ pub struct AladdinSection {
     pub api_mode: String,
     /// API base URL of the bridge or Genie cloud endpoint.
     pub api_base_url: String,
-    /// Vault reference holding the account secret handle.
+    /// Vault reference holding the account sign-in, `secret://<bare name>`.
+    ///
+    /// Defaults to `secret://aladdin_oauth`, the name `totemd vault seal-oauth --adapter
+    /// /adapters/aladdin --name aladdin_oauth` saves.
     pub secret_handle: String,
     /// Optional vault reference holding the vendor API key, injected as `x-api-key`.
     ///
@@ -5082,7 +5174,7 @@ impl Default for AladdinSection {
             enabled: false,
             api_mode: "legacy_rest".to_string(),
             api_base_url: String::new(),
-            secret_handle: "secret://vault/aladdin".to_string(),
+            secret_handle: totem_adapter_aladdin::host::DEFAULT_SECRET_HANDLE.to_string(),
             api_key_secret_handle: None,
             allowed_hosts: Vec::new(),
             clock_glob: "/adapters/clock/**".to_string(),
@@ -11185,7 +11277,7 @@ schema = "notification@1"
     #[test]
     fn accepts_aladdin_genie_mobile_with_both_handles_and_friendly_paths() {
         let raw = minimal_toml(
-            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://adapters/aladdin/token\"\napi_key_secret_handle = \"secret://adapters/aladdin/api-key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
+            "[vault]\nenabled = true\n[aladdin]\nenabled = true\napi_mode = \"genie_mobile\"\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://aladdin_token\"\napi_key_secret_handle = \"secret://aladdin_api_key\"\nowned_prefix = \"/home/aladdin/garage\"\ninitial_doors = [\"dev-1-1\"]\nconfirm_timeout_secs = 30\nconfirm_poll_interval_ms = 1000\nstartup_grace_secs = 20\n\n[aladdin.friendly_paths]\n\"dev-1-1\" = \"/home/aladdin/garage/garage_door\"\n",
         );
         let config = DaemonConfig::from_toml_str_with_env(&raw, |_| None)
             .expect("a complete Genie mobile section is valid");
@@ -11193,7 +11285,7 @@ schema = "notification@1"
         assert_eq!(aladdin.api_mode, "genie_mobile");
         assert_eq!(
             aladdin.api_key_secret_handle.as_deref(),
-            Some("secret://adapters/aladdin/api-key")
+            Some("secret://aladdin_api_key")
         );
         assert_eq!(aladdin.owned_prefix, "/home/aladdin/garage");
         assert_eq!(aladdin.confirm_timeout_secs, 30);
@@ -11203,6 +11295,107 @@ schema = "notification@1"
             aladdin.friendly_paths.get("dev-1-1").map(String::as_str),
             Some("/home/aladdin/garage/garage_door")
         );
+    }
+
+    /// The message `check` and the hub print for an Aladdin section, or `None` when it is valid.
+    fn aladdin_problem(body: &str) -> Option<String> {
+        let raw = minimal_toml(&format!("[vault]\nenabled = true\n[aladdin]\nenabled = true\n{body}"));
+        match DaemonConfig::from_toml_str_with_env(&raw, |_| None) {
+            Ok(_) => None,
+            Err(ConfigError::Validation(message)) => Some(message),
+            Err(other) => panic!("unexpected error for {body:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_shipped_aladdin_secret_handle_is_a_name_the_vault_can_hold() {
+        let handle = AladdinSection::default().secret_handle;
+        assert_eq!(handle, "secret://aladdin_oauth");
+        let name = handle.strip_prefix(SECRET_REFERENCE_PREFIX).expect("a secret:// handle");
+        assert!(totem_adapter_vault::is_valid_secret_name(name), "{handle}");
+        // Enabled with only an address, the shipped handle passes the same rule the hub applies.
+        assert_eq!(aladdin_problem("api_base_url = \"https://127.0.0.1:8443\"\n"), None);
+    }
+
+    #[test]
+    fn rejects_an_aladdin_secret_handle_the_vault_cannot_hold() {
+        for (body, field) in [
+            ("secret_handle = \"secret://vault/aladdin\"\n", "aladdin.secret_handle"),
+            ("secret_handle = \"secret://\"\n", "aladdin.secret_handle"),
+            ("api_key_secret_handle = \"secret://adapters/aladdin/api-key\"\n", "aladdin.api_key_secret_handle"),
+        ] {
+            let message = aladdin_problem(&format!("api_base_url = \"https://127.0.0.1:8443\"\n{body}"))
+                .unwrap_or_else(|| panic!("{body:?} must be refused"));
+            assert!(message.contains(field), "{body:?}: {message}");
+            assert!(message.contains("secret://aladdin_oauth"), "names a usable example: {message}");
+        }
+        // A section that is turned off is not started, so its handle is not checked as a name.
+        let raw = minimal_toml("[aladdin]\nenabled = false\nsecret_handle = \"secret://adapters/aladdin/cloud-token\"\n");
+        DaemonConfig::from_toml_str_with_env(&raw, |_| None).expect("a section that is off is not started");
+    }
+
+    #[test]
+    fn rejects_an_aladdin_api_mode_the_hub_does_not_speak() {
+        let message = aladdin_problem("api_mode = \"genie\"\napi_base_url = \"https://127.0.0.1:8443\"\n")
+            .expect("an unknown api_mode must be refused");
+        assert!(message.contains("aladdin.api_mode"), "{message}");
+        for mode in ["legacy_rest", "genie_oauth2", "genie_mobile"] {
+            assert!(message.contains(mode), "lists {mode}: {message}");
+        }
+        for mode in ["legacy_rest", "GENIE_MOBILE", "genie_oauth2"] {
+            assert_eq!(
+                aladdin_problem(&format!("api_mode = \"{mode}\"\napi_base_url = \"https://127.0.0.1:8443\"\n")),
+                None,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_genie_aladdin_section_must_allow_the_host_it_talks_to() {
+        for mode in ["genie_oauth2", "genie_mobile"] {
+            let base = format!("api_mode = \"{mode}\"\napi_base_url = \"https://api.genie.test/v1\"\n");
+            let missing = aladdin_problem(&base).expect("a cloud address with no allowed_hosts is refused");
+            assert!(missing.contains("aladdin.allowed_hosts"), "{missing}");
+            assert!(missing.contains("api.genie.test"), "names the host to add: {missing}");
+
+            let other = aladdin_problem(&format!("{base}allowed_hosts = [\"auth.genie.test\"]\n"))
+                .expect("allowed_hosts that leave out the address's host are refused");
+            assert!(other.contains("aladdin.allowed_hosts"), "{other}");
+            assert!(other.contains("api.genie.test"), "{other}");
+
+            assert_eq!(aladdin_problem(&format!("{base}allowed_hosts = [\"api.genie.test\"]\n")), None);
+            assert_eq!(aladdin_problem(&format!("{base}allowed_hosts = [\"*.genie.test\"]\n")), None);
+            // A loopback test endpoint is reached without allowed_hosts, as the hub does.
+            assert_eq!(
+                aladdin_problem(&format!("api_mode = \"{mode}\"\napi_base_url = \"https://127.0.0.1:8443\"\n")),
+                None
+            );
+        }
+        // An address the hub cannot read is named.
+        let unreadable = aladdin_problem("api_mode = \"genie_mobile\"\napi_base_url = \"not a url\"\nallowed_hosts = [\"api.genie.test\"]\n")
+            .expect("an unreadable address is refused");
+        assert!(unreadable.contains("aladdin.api_base_url"), "{unreadable}");
+    }
+
+    #[test]
+    fn an_aladdin_cloud_address_must_use_https() {
+        let message = aladdin_problem(
+            "api_mode = \"genie_oauth2\"\napi_base_url = \"http://api.genie.test\"\nallowed_hosts = [\"api.genie.test\"]\n",
+        )
+        .expect("plain http to a cloud host is refused");
+        assert!(message.contains("aladdin.api_base_url"), "{message}");
+        assert!(message.contains("https://"), "{message}");
+    }
+
+    #[test]
+    fn aladdin_confirmation_fits_inside_the_time_clients_wait() {
+        let base = "api_base_url = \"https://127.0.0.1:8443\"\n";
+        let message = aladdin_problem(&format!("{base}confirm_timeout_secs = 61\n"))
+            .expect("a confirmation longer than 60 seconds is refused");
+        assert!(message.contains("aladdin.confirm_timeout_secs"), "{message}");
+        assert!(message.contains("60"), "{message}");
+        assert_eq!(aladdin_problem(&format!("{base}confirm_timeout_secs = 60\n")), None);
     }
 
     #[test]

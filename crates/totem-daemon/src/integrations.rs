@@ -202,6 +202,9 @@ fn what_it_reaches(id: &str) -> Option<&'static str> {
 /// `sentence` (from [`plain_failure`]) in the words of integration `id`: a broker or a server
 /// it reaches is called what it is, never "the device".
 pub fn in_words_of(id: &str, sentence: &str) -> String {
+    if id == "aladdin" && sentence == AUTH_UNAVAILABLE_FAILURE {
+        return GENIE_SIGN_IN_FAILURE.to_string();
+    }
     let Some(noun) = what_it_reaches(id) else {
         return sentence.to_string();
     };
@@ -620,6 +623,10 @@ pub fn plain_failure(raw: &str) -> String {
 
     let lower = raw.to_ascii_lowercase();
     let known = [
+        // The hub had no sign-in it could use for the request: missing, expired, or refused
+        // when it was renewed. Nothing was sent.
+        ("auth_unavailable", AUTH_UNAVAILABLE_FAILURE),
+        ("host credential unavailable", AUTH_UNAVAILABLE_FAILURE),
         // Something answered, but with an HTTP status this kind of device never gives.
         ("unexpected status 401", "The device refused the saved sign-in"),
         ("unexpected status 403", "The device refused the saved sign-in"),
@@ -677,6 +684,15 @@ pub const ADDRESS_NOT_LOCAL_FAILURE: &str =
 /// Shown when something answered at the address, but not as the device would.
 pub const WRONG_KIND_FAILURE: &str =
     "Something answered at that address, but not the way this kind of device does. Check the address in the integration's settings";
+
+/// Shown when the hub has no sign-in it can use: it is missing, has expired, or was refused
+/// when the hub tried to renew it.
+pub const AUTH_UNAVAILABLE_FAILURE: &str =
+    "The saved sign-in is missing or has expired, so nothing was sent. Sign in again, then restart the integration";
+
+/// [`AUTH_UNAVAILABLE_FAILURE`] for Genie Aladdin Connect, whose sign-in is a Genie account.
+pub const GENIE_SIGN_IN_FAILURE: &str =
+    "The Genie sign-in expired or is missing, so nothing was sent; sign in again with totemd vault seal-oauth, as the Genie Aladdin Connect guide shows";
 
 /// Shown when a password or key an integration needs is not in the hub's vault.
 pub const MISSING_SAVED_KEY_FAILURE: &str =
@@ -1231,5 +1247,21 @@ mod tests {
         assert_eq!(human_duration(Duration::ZERO), "0s");
         assert_eq!(human_duration(Duration::from_secs(120)), "2m");
         assert_eq!(human_duration(Duration::from_secs(90)), "1m 30s");
+    }
+
+    /// A sign-in the hub cannot use (missing, expired or refused when it was renewed) says so in
+    /// plain words, and for Genie Aladdin Connect names the Genie sign-in.
+    #[test]
+    fn a_missing_or_expired_sign_in_says_to_sign_in_again() {
+        let raw = "adapter 'aladdin' failed: handler error (auth_unavailable): host credential unavailable for outbound request";
+        assert_eq!(plain_failure(raw), AUTH_UNAVAILABLE_FAILURE);
+        assert_eq!(plain_failure("auth_unavailable"), AUTH_UNAVAILABLE_FAILURE);
+        let said = named_failure("aladdin", raw, &Default::default());
+        assert_eq!(said, GENIE_SIGN_IN_FAILURE);
+        assert!(said.contains("Genie sign-in") && said.contains("sign in again"), "{said}");
+        // Another integration keeps the general sentence.
+        assert_eq!(named_failure("nest", raw, &Default::default()), AUTH_UNAVAILABLE_FAILURE);
+        assert!(!reads_internal(AUTH_UNAVAILABLE_FAILURE));
+        assert!(!reads_internal(GENIE_SIGN_IN_FAILURE));
     }
 }

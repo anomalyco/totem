@@ -75,7 +75,7 @@ checks this table against the hub's own list.
 | [Alarm panel](#alarm-panel) | `alarm` | Security | Config file | Simulated devices |
 | [Cameras](#cameras) | `camera` | Security | Form | Simulated devices |
 | [Frigate cameras](#frigate-cameras) | `frigate` | Security | Form | Simulated devices |
-| [Genie Aladdin Connect](#genie-aladdin-connect) | `aladdin` | Security | Config file | Real equipment |
+| [Genie Aladdin Connect](#genie-aladdin-connect) | `aladdin` | Security | Config file | Simulated devices |
 | [UniFi](#unifi) | `unifi` | Security | Form | Simulated devices |
 | [Bluetooth sensors](#bluetooth-sensors) | `ble` | Sensors | Form | Simulated devices |
 | [ESPHome](#esphome) | `esphome` | Sensors | Form | Simulated devices |
@@ -840,7 +840,8 @@ bridge_name = "Totem"
 ### Genie Aladdin Connect
 
 `[aladdin]`. Connects to Genie garage door openers through the Aladdin Connect cloud service.
-Run in a real home.
+Tested against simulated devices built from the published service description; it has not yet
+been run against a live Genie account.
 
 **Add it:** in the configuration file, as below. Genie Aladdin Connect needs a sign-in with your
 Genie account, which the app can't do.
@@ -855,7 +856,7 @@ reports it has finished moving before it says it is done, and asks you to confir
 enabled = true
 api_mode = "genie_mobile"
 api_base_url = "https://api.example.com"
-secret_handle = "secret://aladdin_token"
+secret_handle = "secret://aladdin_oauth"
 allowed_hosts = ["api.example.com"]
 initial_doors = ["main"]
 ```
@@ -863,17 +864,18 @@ initial_doors = ["main"]
 Save the Genie sign-in for `/adapters/aladdin`, with the token address your Genie account uses:
 
 ```sh
-totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_token --token-url <token address> --allowed-host api.example.com
+totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth --token-url <token address> --allowed-host api.example.com
 ```
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `api_mode` | `"legacy_rest"` | `"genie_mobile"` or `"genie_oauth2"` for current Genie accounts. |
 | `api_base_url` | none | The service address for your account type. |
-| `secret_handle` | none | The account sign-in from the vault. |
+| `secret_handle` | `"secret://aladdin_oauth"` | The account sign-in from the vault: `secret://` and one name of letters, digits, `.`, `_` and `-`. |
+| `allowed_hosts` | none | The service's host, matching `api_base_url`. Needed for `"genie_mobile"` and `"genie_oauth2"`; without it the hub sends the sign-in only to `127.0.0.1`. |
 | `api_key_secret_handle` | none | The service key from the vault, for `"genie_oauth2"`. |
 | `initial_doors` | none | Door IDs to show from the start: letters, digits, `-` and `_` only, like `"main"`. |
-| `confirm_timeout_secs` | `45` | How long to wait for a door to finish moving before reporting a problem. |
+| `confirm_timeout_secs` | `45` | How long to wait for a door to finish moving before reporting a problem, up to `60`. |
 
 ### Google Nest
 

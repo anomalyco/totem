@@ -169,3 +169,66 @@ fn two_integrations_that_describe_one_reading_differently_are_named() {
         assert!(out.status.success(), "the two now agree, so both start: {said}");
     }
 }
+
+/// The Genie Aladdin Connect section as the guide writes it, at a made-up cloud address.
+const GENIE: &str = "[aladdin]\nenabled = true\napi_mode = \"genie_oauth2\"\n\
+                     api_base_url = \"https://api.genie.test/v1\"\nallowed_hosts = [\"api.genie.test\"]\n";
+
+#[test]
+fn every_aladdin_misconfiguration_names_the_setting_to_fix() {
+    let home = Home::new("aladdin-fields");
+    for (extra, field) in [
+        ("secret_handle = \"secret://vault/aladdin\"\n", "[aladdin] secret_handle "),
+        ("api_key_secret_handle = \"secret://adapters/aladdin/key\"\n", "[aladdin] api_key_secret_handle "),
+        ("api_mode = \"genie\"\n", "[aladdin] api_mode "),
+        ("allowed_hosts = [\"auth.genie.test\"]\n", "[aladdin] allowed_hosts "),
+        ("confirm_timeout_secs = 90\n", "[aladdin] confirm_timeout_secs "),
+    ] {
+        // The later key wins over the guide's own value, so each case changes one setting.
+        let body = GENIE
+            .lines()
+            .filter(|line| {
+                let key = extra.split('=').next().unwrap_or_default().trim();
+                !line.starts_with(&format!("{key} "))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let config = home.config(true, &format!("{body}\n{extra}"));
+        let out = home.totemd(&config, &["check"], &[]);
+        let said = text(&out);
+        assert!(!out.status.success(), "{extra:?} must not pass check: {said}");
+        assert!(said.contains(field), "{extra:?} should name {field}: {said}");
+    }
+}
+
+#[test]
+fn the_genie_sign_in_is_found_where_seal_oauth_saves_it() {
+    let home = Home::new("aladdin-sign-in");
+    let config = home.config(true, GENIE);
+    // The shipped handle names a sign-in that is not saved yet: check says how to save it.
+    let out = home.totemd(&config, &["check"], &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{said}");
+    assert!(said.contains("secret://aladdin_oauth"), "{said}");
+    assert!(
+        said.contains("totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth"),
+        "{said}"
+    );
+
+    // Saved exactly as the guide says, check is satisfied.
+    let variable = format!("CHECK_REFRESH_{}", uuid::Uuid::now_v7().simple());
+    std::env::set_var(&variable, "a-refresh-token");
+    totem_daemon::vault_cli::seal_oauth(
+        &config,
+        "/adapters/aladdin",
+        "aladdin_oauth",
+        "https://auth.genie.test/oauth2/token",
+        &["api.genie.test".to_string()],
+        None,
+        None,
+        Some(&variable),
+    )
+    .expect("seal the Genie sign-in");
+    let out = home.totemd(&config, &["check"], &[]);
+    assert!(out.status.success(), "{}", text(&out));
+}

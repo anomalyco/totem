@@ -76,9 +76,17 @@ The first version. Totem is built from source; there are no packaged releases.
   HomeKit televisions' states are `play`, `pause` and `stop`; HomeKit doorbell rings are
   `{event, volume, muted}`; Frigate, Nest and UniFi Protect detections and rings stay in
   history; a utility meter on a power reading shows a total in `W` that is not energy.
-- Run in a real home on real equipment: Insteon, Philips Hue, Lutron Caseta, Genie Aladdin
-  Connect, Home Assistant, weather, and sunrise and sunset. The others have been tested against
-  simulated devices built from each maker's published protocol.
+- Genie Aladdin Connect: the sign-in it reads by default is `secret://aladdin_oauth`, the name
+  `totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth` saves. The old
+  default, `secret://vault/aladdin`, was a name the vault cannot hold, so the integration never
+  started. `totemd check` and the hub now name the setting to fix for a sign-in or key name the
+  vault cannot hold, an `api_mode` other than `legacy_rest`, `genie_oauth2` or
+  `genie_mobile`, `allowed_hosts` that leave out the service's host, and a
+  `confirm_timeout_secs` over 60. `totemd check` gives the `seal-oauth` command for a Genie
+  sign-in that is not saved, and an expired or missing sign-in says to sign in again.
+- Run in a real home on real equipment: Insteon, Philips Hue, Lutron Caseta, Home Assistant,
+  weather, and sunrise and sunset. The others, Genie Aladdin Connect included, have been tested
+  against simulated devices built from each maker's published protocol.
 
 ### Routines and scenes
 
