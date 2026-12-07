@@ -278,7 +278,7 @@ impl HuePairingConfig {
 }
 
 /// Returns `true` when `host` names the local machine (`localhost`, `127.0.0.0/8`, `::1`).
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let bare = host.trim_matches(['[', ']']);
     if bare.eq_ignore_ascii_case("localhost") {
         return true;

@@ -28,6 +28,7 @@ pub mod session;
 pub mod setup_uri;
 pub mod store;
 pub mod tlv8;
+pub mod vault_slot;
 
 pub use adapter::HomeKitBridgeAdapter;
 pub use client::{ClientError, ControllerIdentity, HapControllerClient};
@@ -49,6 +50,10 @@ pub use setup_uri::{
 };
 pub use store::{
     generate_pairing_id, validate_setup_code, BridgeIdentity, FilePairingStore,
-    InMemoryPairingStore, PairedController, PairingStore, PairingStoreError,
+    InMemoryPairingStore, PairedController, PairingStore, PairingStoreError, VaultPairingStore,
+};
+pub use vault_slot::{
+    MigrationOutcome, SlotName, VaultClock, VaultSlot, VaultSlotError,
+    BRIDGE_PAIRINGS_SECRET_NAME, CONTROLLER_PAIRINGS_SECRET_NAME, HOMEKIT_RADIO_PROTOCOL,
 };
 pub use tlv8::{PairingMethod, PairingPermissions, TlvError, TlvErrorCode, TlvItem, TlvList, TlvTag};

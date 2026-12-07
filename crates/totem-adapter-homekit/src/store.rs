@@ -20,6 +20,11 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::tlv8::PairingPermissions;
+use crate::vault_slot::VaultSlotError;
+
+pub mod vault;
+
+pub use vault::VaultPairingStore;
 
 /// Errors returned by `PairingStore` implementations.
 ///
@@ -56,6 +61,19 @@ pub enum PairingStoreError {
     /// short or edited by hand. The file is left as it is.
     #[error("the Apple Home pairing file is damaged. Delete it and restart the hub, then remove the bridge from the Home app and pair again")]
     Damaged,
+
+    /// The sealed pairing entry in the vault cannot be read back. It is left as it is and is
+    /// never replaced with a fresh identity.
+    #[error("the Apple Home pairing entry in the vault is damaged. Restore it from a vault backup, or delete it and pair the bridge with the Home app again")]
+    VaultDamaged,
+
+    /// The vault could not read or write the pairing entry.
+    #[error("vault error in pairing store: {0}")]
+    Vault(#[from] VaultSlotError),
+
+    /// A pairing file and the vault hold two different bridge identities. Neither was changed.
+    #[error("the Apple Home pairing file and the vault hold two different bridges; nothing was changed. Keep the one the Home app is paired with and delete the other")]
+    MigrationConflict,
 }
 
 /// Validates that `code` matches HAP setup code format `XXX-XX-XXX` (ASCII digits).
