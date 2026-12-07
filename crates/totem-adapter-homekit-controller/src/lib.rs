@@ -129,8 +129,8 @@ pub use projection::{
 };
 pub use store::{
     ControllerIdentity, ControllerPairingStore, ControllerStoreError, FileControllerStore,
-    InMemoryControllerStore, PairedAccessory, MAX_ACCESSORY_ID_LEN, MAX_LABEL_LEN,
-    MAX_PAIRED_ACCESSORIES,
+    InMemoryControllerStore, PairedAccessory, VaultControllerStore, VaultPairingStore,
+    MAX_ACCESSORY_ID_LEN, MAX_LABEL_LEN, MAX_PAIRED_ACCESSORIES,
 };
 
 /// Adapter name and bus principal segment.
