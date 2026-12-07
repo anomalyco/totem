@@ -1003,38 +1003,7 @@ impl EngineCore {
     }
 
     fn normalise(&self, trait_name: &str, payload: &Value) -> Command {
-        let mut payload = payload.clone();
-        if let Some(object) = payload.as_object_mut() {
-            match trait_name {
-                "color_temp" => {
-                    let kelvin = object.get("kelvin").and_then(Value::as_f64).or_else(|| {
-                        object
-                            .get("mireds")
-                            .and_then(Value::as_f64)
-                            .filter(|m| *m > 0.0)
-                            .map(|m| 1_000_000.0 / m)
-                    });
-                    if let Some(kelvin) = kelvin {
-                        let (low, high) = self.derived.kelvin;
-                        let clamped = kelvin.round().clamp(f64::from(low), f64::from(high)) as u32;
-                        object.insert("kelvin".to_string(), json!(clamped));
-                        object.remove("mireds");
-                    }
-                }
-                "brightness" | "cover" | "blind" => {
-                    for key in ["level", "position", "tilt"] {
-                        if let Some(v) = object.get(key).and_then(Value::as_f64) {
-                            object.insert(key.to_string(), json!(v.clamp(0.0, 1.0)));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Command {
-            trait_name: trait_name.to_string(),
-            payload,
-        }
+        normalise_command(&self.derived, trait_name, payload)
     }
 
     /// Runs one request through the codec, the device and confirm-after-write.
@@ -1214,6 +1183,43 @@ impl EngineCore {
             Some(reported) => Answer::State(reported),
         };
         (events, answer)
+    }
+}
+
+/// A request as the codec sees it: kelvin from mireds and clamped to `[ranges] kelvin`, levels
+/// and positions clamped to 0..1. The engine and `tests/replies.toml` both use it.
+pub fn normalise_command(derived: &Derived, trait_name: &str, payload: &Value) -> Command {
+    let mut payload = payload.clone();
+    if let Some(object) = payload.as_object_mut() {
+        match trait_name {
+            "color_temp" => {
+                let kelvin = object.get("kelvin").and_then(Value::as_f64).or_else(|| {
+                    object
+                        .get("mireds")
+                        .and_then(Value::as_f64)
+                        .filter(|m| *m > 0.0)
+                        .map(|m| 1_000_000.0 / m)
+                });
+                if let Some(kelvin) = kelvin {
+                    let (low, high) = derived.kelvin;
+                    let clamped = kelvin.round().clamp(f64::from(low), f64::from(high)) as u32;
+                    object.insert("kelvin".to_string(), json!(clamped));
+                    object.remove("mireds");
+                }
+            }
+            "brightness" | "cover" | "blind" => {
+                for key in ["level", "position", "tilt"] {
+                    if let Some(v) = object.get(key).and_then(Value::as_f64) {
+                        object.insert(key.to_string(), json!(v.clamp(0.0, 1.0)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Command {
+        trait_name: trait_name.to_string(),
+        payload,
     }
 }
 

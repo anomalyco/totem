@@ -131,3 +131,73 @@ impl KvStore {
         self.max_bytes
     }
 }
+
+/// A [`KvBackend`] in one JSON file, written whole and renamed into place on every change: the
+/// hub keeps each plugin's store in its data folder, so paths survive a restart.
+#[derive(Debug)]
+pub struct FileKv {
+    path: std::path::PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileKv {
+    /// The store kept at `path`.
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn read(&self) -> BTreeMap<String, Vec<u8>> {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return BTreeMap::new();
+        };
+        let raw: BTreeMap<String, String> = serde_json::from_str(&text).unwrap_or_default();
+        raw.into_iter()
+            .filter_map(|(key, hex)| {
+                let bytes = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+                    .collect::<Option<Vec<u8>>>()?;
+                Some((key, bytes))
+            })
+            .collect()
+    }
+}
+
+impl KvBackend for FileKv {
+    fn load(&self) -> BTreeMap<String, Vec<u8>> {
+        let _guard = self.lock.lock();
+        self.read()
+    }
+
+    fn save(&self, key: &str, value: Option<&[u8]>) {
+        let _guard = self.lock.lock();
+        let mut entries = self.read();
+        match value {
+            Some(value) => {
+                entries.insert(key.to_string(), value.to_vec());
+            }
+            None => {
+                entries.remove(key);
+            }
+        }
+        let raw: BTreeMap<&String, String> = entries
+            .iter()
+            .map(|(k, v)| (k, v.iter().map(|b| format!("{b:02x}")).collect()))
+            .collect();
+        let Ok(text) = serde_json::to_vec(&raw) else {
+            return;
+        };
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temporary = self.path.with_extension("json.new");
+        let written =
+            std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &self.path));
+        if let Err(err) = written {
+            tracing::warn!(file = %self.path.display(), error = %err, "could not keep a plugin's store");
+        }
+    }
+}

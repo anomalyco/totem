@@ -1,0 +1,38 @@
+# What the Shelly codec must make of real Shelly.GetStatus documents.
+
+[[identify]]
+reply = '{"sys":{"mac":"a8032ab1"},"switch:0":{"output":true,"apower":60.5,"aenergy":{"total":1234.0}},"switch:1":{"output":false},"cover:0":{"state":"stopped","current_pos":40},"input:0":{"state":false},"switch:abc":{"output":true}}'
+found = [
+  { id = "a8032ab1-switch0", profile = "metered", data = { component = "switch", id = 0 } },
+  { id = "a8032ab1-switch1", profile = "relay", data = { component = "switch", id = 1 } },
+  { id = "a8032ab1-cover0", profile = "shutter", data = { component = "cover", id = 0 } },
+]
+
+[[state]]
+profile = "metered"
+reply = '{"sys":{"mac":"a8032ab1"},"switch:0":{"output":true,"apower":60.5,"aenergy":{"total":1234.0}}}'
+facts = { switch = { on = true }, power = { watts = 60.5 }, energy = { kwh = 1.234 } }
+
+[[state]]
+profile = "shutter"
+reply = '{"sys":{"mac":"a8032ab1"},"cover:0":{"state":"opening","current_pos":40}}'
+facts = { cover = { state = "opening", position = 0.4 } }
+
+[[poll]]
+profile = "relay"
+sends = { path = "/rpc/Shelly.GetStatus" }
+
+[[command]]
+profile = "relay"
+request = { schema = "switch@1", payload = { on = true } }
+sends = { path = "/rpc/Switch.Set", query = { id = "1", on = "true" } }
+
+[[command]]
+profile = "shutter"
+request = { schema = "cover@1", payload = { position = 0.75 } }
+sends = { path = "/rpc/Cover.GoToPosition", query = { id = "0", pos = "75" } }
+
+[[command]]
+profile = "shutter"
+request = { schema = "cover@1", payload = { action = "open" } }
+sends = { path = "/rpc/Cover.Open", query = { id = "0" } }

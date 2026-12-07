@@ -1,0 +1,26 @@
+id = "shelly"
+name = "Shelly"
+category = "energy"
+summary = "Shelly Plus and Pro relays and shutters, with power metering, on your own network."
+
+[http]
+auth = { scheme = "digest", user = "admin", secret = "password" }
+
+[discovery]
+probe = "/rpc/Shelly.GetStatus"
+targets = "devices"
+every_secs = 600
+
+[poll]
+every_secs = 10
+
+[profiles]
+metered = ["switch", "power", "energy"]
+relay = ["switch"]
+shutter = ["cover", "power", "energy"]
+
+[[fields]]
+key = "password"
+label = "Password"
+kind = "secret"
+help = "Only if you turned on authentication in the Shelly app."

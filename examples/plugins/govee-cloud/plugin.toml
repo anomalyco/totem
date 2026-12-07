@@ -1,0 +1,31 @@
+id = "govee-cloud"
+name = "Govee"
+category = "lights"
+summary = "Govee lights and plugs, through Govee's cloud with your own API key."
+
+[http]
+base_url = "https://openapi.api.govee.com"
+headers = { "Govee-API-Key" = "secret://api_key" }
+
+[discovery]
+probe = "/router/api/v1/user/devices"
+every_secs = 3600
+
+[poll]
+every_secs = 60
+confirm = false
+
+[profiles]
+plug = ["switch"]
+dimmable = ["switch", "brightness"]
+color = ["switch", "brightness", "color", "color_temp"]
+
+[ranges]
+kelvin = [2000, 9000]
+
+[[fields]]
+key = "api_key"
+label = "API key"
+kind = "secret"
+required = true
+help = "In the Govee Home app: Profile, Settings, Apply for API Key. It arrives by email."
