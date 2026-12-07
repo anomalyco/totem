@@ -56,10 +56,27 @@ scope = "/**"
 Run `totemd check`, then restart the hub.
 
 A broad scope never lets Apple Home unlock a door, move a garage door or change the alarm by
-itself: those requests wait for your approval in the Totem app. One exception: when Apple Home
-is on, the hub lets it open and close the
-[Genie Aladdin Connect](integrations.md#genie-aladdin-connect) garage doors named in its
-configuration directly.
+itself: those requests wait for your approval in the Totem app. That includes
+[Genie Aladdin Connect](integrations.md#genie-aladdin-connect) garage doors, both the ones named
+in its configuration and the ones the hub finds in your account later. Apple Home shows each
+door and whether it is open or closed, and every open or close from the Home app waits for you.
+
+## Garage doors, locks and the alarm from the Home app
+
+The Home app cannot show that a change is waiting for your approval, and a garage door can take
+up to a minute to finish moving and report it. So the bridge gives these changes more time than
+a light gets: each one waits up to 90 seconds in all, for your answer and then for the device.
+
+- The bridge answers the Home app within 30 seconds. When the change is not done by then, the
+  Home app shows that it did not finish. It never shows a change as done before the device
+  reports it.
+- The change keeps waiting in the Totem app until its 90 seconds are up. Allow it there and the
+  device moves, and the Home app shows the new state when the device reports it. Deny it, or let
+  it expire, and nothing happens.
+- When you deny it, the Home app shows that it was not allowed.
+- When a garage door was told to move but did not report that it finished in time, the Home app
+  shows that the change did not finish. The door may still be moving: check it before you try
+  again.
 
 ## Pair
 

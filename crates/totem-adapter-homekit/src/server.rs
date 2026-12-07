@@ -184,6 +184,16 @@ pub const MAX_PLAINTEXT_REQUESTS_PER_CONNECTION: usize = 32;
 /// dispatching Totem Requests for ~21 minutes after the controller was removed.
 pub const DEFAULT_PUT_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default Totem request deadline, in milliseconds, for an Apple Home write to a protected
+/// device (a lock, garage door, security system or valve: every
+/// [`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical) projection).
+///
+/// Such a write may first wait for a person's approval, and a garage door then takes up to its
+/// integration's confirmation time (45 s by default for Genie Aladdin Connect) to report that it
+/// finished. The everyday 5 s budget would cut both short, so the door would be reported as
+/// failed while it was still moving.
+pub const DEFAULT_CRITICAL_REQUEST_DEADLINE_MS: u64 = 90_000;
+
 /// Minimum time between two accessory-database refreshes triggered by events from Things that
 /// are not (yet) mapped to a HAP AID.
 ///
@@ -398,6 +408,19 @@ pub struct HomeKitBridgeConfig {
     pub scope: PathGlob,
     /// Request deadline in milliseconds when translating Apple Home writes to Totem Requests.
     pub request_deadline_ms: u64,
+    /// Request deadline in milliseconds for a write to a protected device (see
+    /// [`DEFAULT_CRITICAL_REQUEST_DEADLINE_MS`]). The larger of this and
+    /// `request_deadline_ms` is used.
+    ///
+    /// Apple Home is answered within [`HomeKitBridgeConfig::put_total_timeout`] whatever this
+    /// says: when the answer is not back by then, the write is reported as timed out
+    /// (`-70408 OperationTimedOut`, never success) and the Totem request keeps its own deadline,
+    /// so an approval the owner is still being asked for stays open and a door that is moving is
+    /// still confirmed (or reported as not confirmed) by its integration.
+    pub critical_request_deadline_ms: u64,
+    /// How long one `PUT /characteristics` may take in total before every unanswered item is
+    /// reported as `-70408 OperationTimedOut` (see [`DEFAULT_PUT_TOTAL_TIMEOUT`]).
+    pub put_total_timeout: Duration,
     /// Maximum concurrent HAP-IP TCP connections accepted by the bridge.
     pub max_connections: usize,
     /// Maximum number of simultaneous connections accepted from one peer IP address.
@@ -443,6 +466,8 @@ impl Default for HomeKitBridgeConfig {
             setup_id: Some("TOTM".to_string()),
             scope: PathGlob::new("/rooms/**").expect("static default scope valid"),
             request_deadline_ms: 5_000,
+            critical_request_deadline_ms: DEFAULT_CRITICAL_REQUEST_DEADLINE_MS,
+            put_total_timeout: DEFAULT_PUT_TOTAL_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             max_connections_per_peer: DEFAULT_MAX_CONNECTIONS_PER_PEER,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
@@ -2540,8 +2565,13 @@ fn handle_resource(req: &HapHttpRequest, state: &BridgeState) -> HapHttpResponse
 ///   removed mid-request stops dispatching Totem Requests immediately and the remaining items are
 ///   answered with [`HapStatus::InsufficientPrivileges`];
 /// * every `AdapterContext::request` is bounded by the request's own overall deadline
-///   ([`DEFAULT_PUT_TOTAL_TIMEOUT`]), and the remaining items are answered with
+///   ([`HomeKitBridgeConfig::put_total_timeout`]), and the remaining items are answered with
 ///   [`HapStatus::OperationTimedOut`] once it passes;
+/// * a write to a protected device carries
+///   [`HomeKitBridgeConfig::critical_request_deadline_ms`] and runs on its own task, so the
+///   bridge giving up on its answer never withdraws an approval the owner is being asked for,
+///   nor cuts short the confirmation of a door that is already moving. Apple Home is still
+///   told the truth: `-70408` (not finished), `-70401` (refused), never success;
 /// * the caller additionally races this whole handler against `conn_cancel`.
 async fn handle_put_characteristics(
     req: &HapHttpRequest,
@@ -2568,7 +2598,7 @@ async fn handle_put_characteristics(
     let mut statuses = Vec::with_capacity(body.characteristics.len());
     let mut any_error = false;
     let mut any_write_response = false;
-    let deadline = tokio::time::Instant::now() + DEFAULT_PUT_TOTAL_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + state.config.put_total_timeout;
 
     let mut items = body.characteristics.into_iter();
     while let Some(item) = items.next() {
@@ -2593,6 +2623,8 @@ async fn handle_put_characteristics(
 
         let mut item_status = HapStatus::Success;
         let mut response_val: Option<Value> = None;
+        // A writable characteristic of a protected (`SafetyClass::Critical`) projection.
+        let mut protected = false;
 
         // 1. Handle EVENT/1.0 notification subscription toggle (`ev`).
         if let Some(ev_enabled) = item.ev {
@@ -2617,6 +2649,7 @@ async fn handle_put_characteristics(
                 // connection.
                 match state.mapper.read().requires_timed_write(item.aid, item.iid) {
                     Ok(true) => {
+                        protected = true;
                         if !state.timed_write_allows(conn_id, item.pid, Instant::now()) {
                             item_status = HapStatus::InvalidValueInRequest;
                         }
@@ -2651,12 +2684,20 @@ async fn handle_put_characteristics(
                     WriteResolution::TotemRequest(target) => {
                         // Never stamp arbitrary LAN controller writes as Origin::Human;
                         // Totem's bus stamps Origin from this adapter's PrincipalKind::Adapter.
+                        let deadline_ms = if protected {
+                            state
+                                .config
+                                .request_deadline_ms
+                                .max(state.config.critical_request_deadline_ms)
+                        } else {
+                            state.config.request_deadline_ms
+                        };
                         let req_event = Event::request(
                             target.thing_id,
                             target.path,
                             target.request_schema,
                             target.payload,
-                            state.config.request_deadline_ms,
+                            deadline_ms,
                             state.ctx.principal().clone(),
                             Origin::Adapter,
                         );
@@ -2665,13 +2706,32 @@ async fn handle_put_characteristics(
                             state.record_originator(cid, conn_id);
                         }
                         // The whole request, not just each item, is bounded by `deadline`.
-                        let req_res =
-                            tokio::time::timeout_at(deadline, state.ctx.request(req_event)).await;
+                        let req_res = if protected {
+                            // A protected device's request lives its own deadline: Apple Home
+                            // giving up on the answer must not withdraw the owner's approval
+                            // request, nor stop a moving door from being confirmed.
+                            let ctx = state.ctx.clone();
+                            let pending = tokio::spawn(async move { ctx.request(req_event).await });
+                            tokio::time::timeout_at(deadline, pending)
+                                .await
+                                .ok()
+                                .map(|joined| {
+                                    joined.unwrap_or_else(|err| {
+                                        Err(CoreError::Adapter(format!(
+                                            "the request task stopped: {err}"
+                                        )))
+                                    })
+                                })
+                        } else {
+                            tokio::time::timeout_at(deadline, state.ctx.request(req_event))
+                                .await
+                                .ok()
+                        };
                         match req_res {
-                            Err(_) => {
+                            None => {
                                 item_status = HapStatus::OperationTimedOut;
                             }
-                            Ok(Ok(reply)) => match reply.kind {
+                            Some(Ok(reply)) => match reply.kind {
                                 EventKind::Response { .. } => {
                                     if let Some(status) = error_response_status(&reply) {
                                         // The handler answered with a correlated error
@@ -2711,13 +2771,13 @@ async fn handle_put_characteristics(
                                     item_status = HapStatus::ServiceCommunicationFailure;
                                 }
                             },
-                            Ok(Err(CoreError::Denied(_))) => {
+                            Some(Err(CoreError::Denied(_))) => {
                                 item_status = HapStatus::InsufficientPrivileges;
                             }
-                            Ok(Err(CoreError::RateLimited { .. })) => {
+                            Some(Err(CoreError::RateLimited { .. })) => {
                                 item_status = HapStatus::ResourceBusy;
                             }
-                            Ok(Err(_)) => {
+                            Some(Err(_)) => {
                                 item_status = HapStatus::ServiceCommunicationFailure;
                             }
                         }
@@ -2779,6 +2839,12 @@ const VALIDATION_ERROR_CODES: &[&str] = &[
     "unsupported_schema",
 ];
 
+/// `adapter.error@1` `code` values that mean "the command was sent, but the device did not
+/// report the end state in time" (a garage door still moving at the end of its confirmation
+/// window). HAP answers these with `-70408 OperationTimedOut`: the write is not done, and it
+/// has not necessarily failed either, so the person checks the device rather than retrying.
+const NOT_CONFIRMED_ERROR_CODES: &[&str] = &["confirmation_timeout", "device_timeout", "timeout"];
+
 /// Classifies a correlated `Response` event as an error, returning the HAP status to report.
 ///
 /// A `Response` is an error when it carries the `adapter.error@1` schema family or a payload
@@ -2786,7 +2852,8 @@ const VALIDATION_ERROR_CODES: &[&str] = &[
 ///
 /// The default is [`HapStatus::ServiceCommunicationFailure`]; only a payload whose `code`
 /// names a validation failure is reported as [`HapStatus::InvalidValueInRequest`], because
-/// that is the one case where the controller's own value was at fault.
+/// that is the one case where the controller's own value was at fault, and one whose `code`
+/// says the device did not confirm in time is reported as [`HapStatus::OperationTimedOut`].
 fn error_response_status(reply: &Event) -> Option<HapStatus> {
     let schema_is_error = reply
         .schema
@@ -2804,6 +2871,8 @@ fn error_response_status(reply: &Event) -> Option<HapStatus> {
         .unwrap_or_default();
     if VALIDATION_ERROR_CODES.contains(&code) {
         Some(HapStatus::InvalidValueInRequest)
+    } else if NOT_CONFIRMED_ERROR_CODES.contains(&code) {
+        Some(HapStatus::OperationTimedOut)
     } else {
         Some(HapStatus::ServiceCommunicationFailure)
     }
@@ -4916,5 +4985,289 @@ mod tests {
             joined.is_ok(),
             "a dropped shutdown sender must stop the accept loop instead of spinning"
         );
+    }
+    // ---------------------------------------------------------------------------------
+    // Protected writes: a garage door gets the time it needs, and Apple Home the truth.
+    // ---------------------------------------------------------------------------------
+
+    /// A garage door's integration: records each request's deadline and answers only when told.
+    struct HeldGarageAdapter {
+        manifest: AdapterManifest,
+        deadlines: Arc<parking_lot::Mutex<Vec<u64>>>,
+        release: Arc<tokio::sync::Notify>,
+        ready: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl Adapter for HeldGarageAdapter {
+        fn manifest(&self) -> &AdapterManifest {
+            &self.manifest
+        }
+
+        async fn run(
+            &self,
+            ctx: AdapterContext,
+            mut shutdown: watch::Receiver<bool>,
+        ) -> Result<(), CoreError> {
+            let filter = RouteFilter::new(
+                GrantTarget::PathGlob(PathGlob::new("/rooms/**").expect("static scope valid")),
+                SchemaPattern::Exact(schema("cover@1")),
+            );
+            let sub = ctx.subscribe(filter, DeliveryClass::Latest { capacity: 8 });
+            self.ready.store(true, Ordering::SeqCst);
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    maybe_delivery = sub.recv() => {
+                        let Some(delivery) = maybe_delivery else {
+                            break;
+                        };
+                        if let EventKind::Request { deadline_ms, .. } = delivery.event.kind {
+                            self.deadlines.lock().push(deadline_ms);
+                            self.release.notified().await;
+                            let _ = ctx.emit(Event::response_to(
+                                &delivery.event,
+                                schema("cover@1"),
+                                json!({ "state": "open", "position": 1.0 }),
+                                ctx.principal().clone(),
+                                Origin::Adapter,
+                            ));
+                        }
+                        if let Some(ack) = delivery.ack {
+                            ack.ack();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn garage_owner_manifest() -> AdapterManifest {
+        let principal = PrincipalId::new("/adapters/garage-owner").expect("static principal");
+        let scope = PathGlob::new("/rooms/**").expect("static scope valid");
+        AdapterManifest {
+            name: "garage-owner".to_string(),
+            version: "0.1.0".to_string(),
+            principal: principal.clone(),
+            principal_kind: PrincipalKind::Adapter,
+            subscriber_class: SubscriberClass::Standard,
+            owned_prefix: Path::new("/adapters/garage-owner").expect("static prefix valid"),
+            is_policy_adapter: false,
+            schemas_emitted: vec![schema("cover@1")],
+            schemas_accepted: vec![schema("cover@1")],
+            bus_grants: [BusAction::Receive, BusAction::Emit]
+                .into_iter()
+                .map(|action| {
+                    Grant::new(
+                        principal.clone(),
+                        action,
+                        GrantTarget::PathGlob(scope.clone()),
+                        SchemaPattern::Any,
+                        GrantEffect::Allow,
+                        PrincipalId::root(),
+                    )
+                })
+                .collect(),
+            sandbox: Vec::new(),
+        }
+    }
+
+    /// A bridge in front of one garage door whose integration holds every request until
+    /// \`release\` is notified. The bridge waits at most \`put_total\` for an answer.
+    ///
+    /// Who may open the door is the core's decision, tested in \`totem-daemon\`
+    /// (\`tests/homekit_critical.rs\`); here the door simply lets the bridge through (a grant
+    /// pinned to it, given before it is mounted so nothing asks), to test what the bridge
+    /// itself does with a write that goes through. The door's integration and the bridge read it
+    /// through pins too, as the daemon gives them for an Aladdin door.
+    struct GarageScene {
+        h: Harness,
+        state: Arc<BridgeState>,
+        deadlines: Arc<parking_lot::Mutex<Vec<u64>>>,
+        release: Arc<tokio::sync::Notify>,
+        aid: u64,
+        iid: u64,
+    }
+
+    async fn garage_scene(put_total: Duration) -> GarageScene {
+        let h = harness().await;
+        let _ = h.bus.schemas().register(
+            Schema::new(schema("cover@1"), json!({ "type": "object" }))
+                .with_safety(totem_adapter_sdk::totem_core::SafetyClass::Critical),
+        );
+        let deadlines = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let ready = Arc::new(AtomicBool::new(false));
+        h.supervisor
+            .start_root_adapter(Arc::new(HeldGarageAdapter {
+                manifest: garage_owner_manifest(),
+                deadlines: Arc::clone(&deadlines),
+                release: Arc::clone(&release),
+                ready: Arc::clone(&ready),
+            }) as Arc<dyn Adapter>)
+            .expect("start the garage door's integration");
+        for _ in 0..400 {
+            if ready.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            ready.load(Ordering::SeqCst),
+            "the door's integration listens"
+        );
+
+        let door = Path::new("/rooms/garage/door").expect("static path valid");
+        let tid = h
+            .bus
+            .paths()
+            .register(door, vec![schema("cover@1")], vec![schema("cover@1")])
+            .expect("register the garage door");
+        let integration = garage_owner_manifest().principal;
+        let bridge = h.state.ctx.principal().clone();
+        for (who, action) in [
+            (&integration, BusAction::Receive),
+            (&integration, BusAction::Emit),
+            (&bridge, BusAction::Receive),
+            (&bridge, BusAction::Request),
+        ] {
+            h.bus
+                .grants()
+                .add_grant(Grant::new(
+                    who.clone(),
+                    action,
+                    GrantTarget::Thing(tid),
+                    SchemaPattern::Exact(schema("cover@1")),
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ))
+                .expect("pin the bridge to the door");
+        }
+
+        let config = HomeKitBridgeConfig {
+            bridge_name: "Totem Bridge".to_string(),
+            put_total_timeout: put_total,
+            ..HomeKitBridgeConfig::default()
+        };
+        let state = BridgeState::new(
+            h.state.ctx.clone(),
+            config,
+            Arc::clone(&h.store) as Arc<dyn PairingStore>,
+            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
+            ProjectionRegistry::with_builtins(),
+        );
+        state.refresh_accessories().await;
+        let (aid, iid) = state
+            .mapper
+            .read()
+            .find_characteristic(tid, crate::mapper::hap_uuid::TARGET_DOOR_STATE)
+            .expect("TargetDoorState projected");
+        h.store
+            .put_pairing(admin_controller(b"ios-iphone", 0x11))
+            .expect("pair the writing controller");
+        GarageScene {
+            h,
+            state,
+            deadlines,
+            release,
+            aid,
+            iid,
+        }
+    }
+
+    async fn open_the_door(scene: &GarageScene) -> HapHttpResponse {
+        let body = serde_json::to_vec(&json!({
+            "characteristics": [{ "aid": scene.aid, "iid": scene.iid, "value": 0 }]
+        }))
+        .expect("serialize put body");
+        handle_put_characteristics(
+            &put_request(body),
+            Uuid::now_v7(),
+            &verified_admin(b"ios-iphone"),
+            &scene.state,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_garage_door_write_gets_the_protected_deadline_not_the_everyday_one() {
+        let scene = garage_scene(DEFAULT_PUT_TOTAL_TIMEOUT).await;
+        scene.release.notify_one();
+        let resp = open_the_door(&scene).await;
+        assert_eq!(resp.status, 204, "an answered door write is accepted");
+        assert_eq!(
+            scene.deadlines.lock().clone(),
+            vec![DEFAULT_CRITICAL_REQUEST_DEADLINE_MS],
+            "the door's integration gets the protected budget, not the 5 s everyday one"
+        );
+        const { assert!(DEFAULT_CRITICAL_REQUEST_DEADLINE_MS >= 90_000) };
+    }
+
+    #[tokio::test]
+    async fn the_bridge_giving_up_reports_a_timeout_and_leaves_the_door_its_request() {
+        let scene = garage_scene(Duration::from_millis(200)).await;
+        let resp = open_the_door(&scene).await;
+        let body: Value = serde_json::from_slice(&resp.body).expect("multi-status body");
+        assert_eq!(
+            resp.status, 207,
+            "a write that has not finished is never a success"
+        );
+        assert_eq!(
+            item_status(&body),
+            HapStatus::OperationTimedOut.as_i32(),
+            "Apple Home is told the door did not finish, not that it failed or succeeded"
+        );
+        assert_eq!(
+            scene.deadlines.lock().len(),
+            1,
+            "the door got the command once"
+        );
+        assert_eq!(
+            scene.h.bus.pending_request_count(),
+            1,
+            "the door's request outlives the bridge's wait"
+        );
+
+        // The door finishes; its answer still lands on the bus.
+        scene.release.notify_one();
+        for _ in 0..400 {
+            if scene.h.bus.pending_request_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(scene.h.bus.pending_request_count(), 0, "the door answered");
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_door_is_a_timeout_not_a_failure() {
+        let h = harness().await;
+        let path = Path::new("/rooms/garage/door").expect("static path valid");
+        let tid = h
+            .bus
+            .paths()
+            .register(path.clone(), Vec::new(), Vec::new())
+            .expect("register thing");
+        for code in ["confirmation_timeout", "device_timeout", "timeout"] {
+            let reply = Event::fact(
+                tid,
+                path.clone(),
+                schema("adapter.error@1"),
+                json!({ "ok": false, "code": code }),
+                h.state.ctx.principal().clone(),
+                Origin::Adapter,
+            );
+            assert_eq!(
+                error_response_status(&reply),
+                Some(HapStatus::OperationTimedOut),
+                "{code}"
+            );
+        }
     }
 }

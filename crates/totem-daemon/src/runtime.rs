@@ -150,7 +150,7 @@ use totem_core::{
     Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, CriticalRule, EgressRule,
     EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob,
     PrincipalId, PrincipalKind, SafetyClass, SandboxCapability, SchemaName, SchemaPattern,
-    SubscriberClass, Supervisor,
+    SubscriberClass, Supervisor, ThingId,
 };
 use totem_protocol::ApiErrorResponse;
 use totem_server::{hub_view_grants, UiAssets};
@@ -3255,48 +3255,192 @@ async fn start_aladdin_adapter(
         .await
         .map_err(|err| adapter_failed("aladdin", err))?;
 
-    // Pin SafetyClass::Critical cover@1 on every operator-declared door ThingId.
-    let prefix_trimmed = aladdin.owned_prefix.trim_end_matches('/');
-    let cover_schema = SchemaName::parse("cover@1").expect("static schema is valid");
-    let root = PrincipalId::root();
-    let homekit_principal =
-        PrincipalId::new("/adapters/homekit").expect("static principal is valid");
-    for door_id in &configured_door_ids {
-        let abs = if let Some(friendly) = aladdin.friendly_paths.get(door_id) {
-            if friendly.starts_with('/') {
-                friendly.clone()
-            } else {
-                format!("{prefix_trimmed}/{}", friendly.trim_start_matches('/'))
-            }
-        } else {
-            format!("{prefix_trimmed}/doors/{door_id}")
-        };
-        if let Ok(path) = totem_core::Path::new(&abs) {
-            if let Some(tid) = supervisor.bus().paths().resolve(&path) {
-                let mut pairs: Vec<(&PrincipalId, BusAction)> = vec![
-                    (&adapter_principal, BusAction::Emit),
-                    (&adapter_principal, BusAction::Receive),
-                    (&root, BusAction::Request),
-                    (&root, BusAction::Receive),
-                ];
-                if homekit_enabled {
-                    pairs.push((&homekit_principal, BusAction::Receive));
-                    pairs.push((&homekit_principal, BusAction::Request));
-                }
-                for (principal, action) in pairs {
-                    let _ = grants.add_grant(Grant::new(
-                        principal.clone(),
-                        action,
-                        GrantTarget::Thing(tid),
-                        SchemaPattern::Exact(cover_schema.clone()),
-                        GrantEffect::Allow,
-                        root.clone(),
-                    ));
-                }
+    // Every door the integration mounts gets the same pins: the configured ones now, before
+    // start returns, and each door the account reports later as soon as the hub mounts it, so
+    // a door nobody named is protected exactly like one they did.
+    let doors = AladdinDoorPins::new(
+        Arc::clone(supervisor),
+        adapter_principal,
+        aladdin.owned_prefix.as_str(),
+        configured_door_ids
+            .iter()
+            .filter_map(|door_id| aladdin.friendly_paths.get(door_id))
+            .filter(|friendly| friendly.starts_with('/'))
+            .cloned()
+            .collect(),
+        homekit_enabled,
+    )?;
+    doors.pin_mounted(grants);
+    doors.keep_pinning(Arc::downgrade(&app));
+    Ok(())
+}
+
+/// How often the hub looks for an Aladdin door it has not pinned yet. A door appears only after
+/// a poll of the account, at most once a clock tick, so this only bounds how long a new door
+/// waits for its pins.
+const ALADDIN_DOOR_PIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The grants every Genie Aladdin Connect garage door holds, whether it was named in
+/// `initial_doors` / `friendly_paths` or found in the account later.
+///
+/// `cover@1` is `SafetyClass::Critical`, and the core turns a path-glob `Allow` into an `Ask` for
+/// a Critical Thing mounted after the grant, so each door is pinned by `ThingId`:
+///
+/// - the integration may report the door (`Emit`) and take its commands (`Receive`);
+/// - the owner reads it and asks it to move (`Receive`, `Request`);
+/// - family members keep their role's rule: every request waits for the owner's approval;
+/// - Apple Home (`/adapters/homekit`, when it is on) may read the door so the Home app shows it,
+///   and its requests hold the same `Ask` its own `protected_request_grants` declare for every
+///   protected kind, pinned to the door so no broader grant can outrank it. Apple Home never
+///   holds a pinned `Request` `Allow`: the bridge has no household role, and a pinned `Allow`
+///   would let anyone with the Home app open the garage with nobody asked.
+struct AladdinDoorPins {
+    supervisor: Arc<Supervisor>,
+    adapter: PrincipalId,
+    owned: PathGlob,
+    /// Configured doors the operator placed outside the owned prefix.
+    elsewhere: Vec<String>,
+    homekit_enabled: bool,
+    pinned: StdMutex<std::collections::HashSet<ThingId>>,
+}
+
+impl AladdinDoorPins {
+    fn new(
+        supervisor: Arc<Supervisor>,
+        adapter: PrincipalId,
+        owned_prefix: &str,
+        elsewhere: Vec<String>,
+        homekit_enabled: bool,
+    ) -> Result<Arc<Self>, DaemonError> {
+        let owned = PathGlob::new(format!("{}/**", owned_prefix.trim_end_matches('/')))
+            .map_err(|err| adapter_failed("aladdin", err))?;
+        Ok(Arc::new(Self {
+            supervisor,
+            adapter,
+            owned,
+            elsewhere,
+            homekit_enabled,
+            pinned: StdMutex::new(std::collections::HashSet::new()),
+        }))
+    }
+
+    /// Every `cover@1` Thing the integration owns right now.
+    fn doors(&self) -> Vec<ThingId> {
+        let paths = self.supervisor.bus().paths();
+        let cover = SchemaName::parse("cover@1").expect("static schema is valid");
+        let mut found: Vec<ThingId> = paths
+            .match_glob(&self.owned)
+            .into_iter()
+            .map(|(_, tid)| tid)
+            .chain(self.elsewhere.iter().filter_map(|raw| {
+                totem_core::Path::new(raw)
+                    .ok()
+                    .and_then(|path| paths.resolve(&path))
+            }))
+            .filter(|tid| {
+                paths.get(*tid).is_some_and(|record| {
+                    record.owner.as_ref() == Some(&self.adapter)
+                        && (record.schemas_emitted.contains(&cover)
+                            || record.schemas_accepted.contains(&cover))
+                })
+            })
+            .collect();
+        found.sort_unstable_by_key(|tid| tid.to_string());
+        found.dedup();
+        found
+    }
+
+    /// Pins every door mounted now that is not pinned yet.
+    fn pin_mounted(&self, grants: &GrantTable) {
+        for tid in self.doors() {
+            let fresh = self
+                .pinned
+                .lock()
+                .map(|mut pinned| pinned.insert(tid))
+                .unwrap_or(false);
+            if fresh {
+                self.pin(grants, tid);
             }
         }
     }
-    Ok(())
+
+    fn pin(&self, grants: &GrantTable, tid: ThingId) {
+        let root = PrincipalId::root();
+        let homekit = PrincipalId::new("/adapters/homekit").expect("static principal is valid");
+        let cover = SchemaName::parse("cover@1").expect("static schema is valid");
+        let exact = SchemaPattern::Exact(cover.clone());
+
+        // Nothing earlier may have left Apple Home a pinned request Allow on this door.
+        for grant in grants.list_for_principal(&homekit) {
+            if grant.action == BusAction::Request
+                && grant.effect == GrantEffect::Allow
+                && grant.target == GrantTarget::Thing(tid)
+            {
+                let _ = grants.revoke_grant(grant.id, &root);
+            }
+        }
+
+        let mut pins: Vec<(&PrincipalId, BusAction, SchemaPattern, GrantEffect)> = vec![
+            (
+                &self.adapter,
+                BusAction::Emit,
+                exact.clone(),
+                GrantEffect::Allow,
+            ),
+            (
+                &self.adapter,
+                BusAction::Receive,
+                exact.clone(),
+                GrantEffect::Allow,
+            ),
+            (&root, BusAction::Request, exact.clone(), GrantEffect::Allow),
+            (&root, BusAction::Receive, exact.clone(), GrantEffect::Allow),
+        ];
+        if self.homekit_enabled {
+            pins.push((&homekit, BusAction::Receive, exact, GrantEffect::Allow));
+            pins.push((
+                &homekit,
+                BusAction::Request,
+                SchemaPattern::Family(cover.family().to_string()),
+                GrantEffect::Ask,
+            ));
+        }
+        let held = |principal: &PrincipalId| grants.list_for_principal(principal);
+        for (principal, action, schema, effect) in pins {
+            let present = held(principal).iter().any(|grant| {
+                grant.action == action
+                    && grant.target == GrantTarget::Thing(tid)
+                    && grant.schema == schema
+                    && grant.effect == effect
+            });
+            if !present {
+                let _ = grants.add_grant(Grant::new(
+                    principal.clone(),
+                    action,
+                    GrantTarget::Thing(tid),
+                    schema,
+                    effect,
+                    root.clone(),
+                ));
+            }
+        }
+    }
+
+    /// Keeps pinning doors the account reports later, for as long as this integration runs.
+    fn keep_pinning<A: Send + Sync + 'static>(self: Arc<Self>, adapter: std::sync::Weak<A>) {
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(ALADDIN_DOOR_PIN_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if adapter.strong_count() == 0 {
+                    return;
+                }
+                let grants = Arc::clone(self.supervisor.bus().grants());
+                self.pin_mounted(&grants);
+            }
+        });
+    }
 }
 
 fn start_weather_adapter(

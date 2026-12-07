@@ -3355,8 +3355,8 @@ async fn setup_payload_uri_round_trips_and_matches_the_mdns_setup_hash() {
 }
 
 /// A garage door that was already on the hub when Apple Home was turned on is still protected:
-/// Apple Home never moves it by itself (docs/apple-home.md). Only a Thing-pinned grant (the
-/// documented Genie Aladdin Connect exception) lets the write through.
+/// Apple Home never moves it by itself (docs/apple-home.md). Only a request grant pinned to that
+/// one door lets the write through, and the hub never gives Apple Home one (it pins an `Ask`).
 #[tokio::test]
 async fn critical_write_to_a_device_older_than_the_bridge_is_refused() {
     watchdog(async {
