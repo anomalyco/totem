@@ -205,8 +205,8 @@ fn mistakes_are_sentences() {
         "'colour' is not a standard trait; did you mean 'color'?"
     );
     assert!(
-        problem(&wiz.replace(r#"plug = ["switch"]"#, r#"plug = ["button"]"#))
-            .starts_with("'button' is not a standard trait")
+        problem(&wiz.replace(r#"plug = ["switch"]"#, r#"plug = ["bogus_trait"]"#))
+            .starts_with("'bogus_trait' is not a standard trait")
     );
     assert_eq!(
         problem(&wiz.replace("port = 38899", "port = 38899\ncidrs = [\"169.254.0.0/16\"]")),
@@ -275,4 +275,164 @@ fn more_mistakes_are_sentences() {
         r#"plug = ["switch", "availability"]"#
     ))
     .contains("availability"));
+}
+
+#[test]
+fn tcp_stream_and_mdns_ssdp_manifests_derive_and_enforce_constraints() {
+    // Valid [tcp] newline-framed plugin with mDNS and generic/stateless traits
+    let tcp_toml = r#"
+id = "yeelight"
+name = "Yeelight"
+category = "lights"
+summary = "Local JSON-over-TCP lights"
+
+[tcp]
+port = 55443
+framing = "newline"
+
+[discovery]
+probe = '{"id":1,"method":"get_prop","params":["power"]}'
+mdns = "_yeelight._tcp"
+ssdp_st = "wifi_bulb"
+
+[poll]
+request = '{"id":1,"method":"get_prop","params":["power","bright"]}'
+every_secs = 15
+
+[profiles]
+bulb = ["switch", "brightness", "number", "select"]
+remote = ["button"]
+"#;
+    let derived = derive(tcp_toml);
+    assert!(derived.is_tcp());
+    assert_eq!(
+        derived.tcp,
+        Some(totem_plugin_host::manifest::TcpPlan {
+            port: 55443,
+            framing: totem_plugin_host::manifest::TcpFraming::Newline,
+        })
+    );
+    assert_eq!(derived.discovery.mdns.as_deref(), Some("_yeelight._tcp"));
+    assert_eq!(derived.discovery.ssdp_st.as_deref(), Some("wifi_bulb"));
+    assert_eq!(
+        caps(&derived)[0],
+        json!({"kind":"egress","spec":{"mode":"local_only","cidrs":RFC1918}})
+    );
+    derived.adapter_manifest("0.1.0").validate().unwrap();
+
+    // length_u32_be framing parses cleanly
+    let bin_toml = tcp_toml.replace("framing = \"newline\"", "framing = \"length_u32_be\"");
+    let bin_derived = derive(&bin_toml);
+    assert_eq!(
+        bin_derived.tcp.as_ref().map(|t| t.framing),
+        Some(totem_plugin_host::manifest::TcpFraming::LengthU32Be)
+    );
+
+    // [tcp] port < 1024 refused
+    assert!(problem(&tcp_toml.replace("port = 55443", "port = 80")).contains("1024"));
+
+    // [tcp] non-RFC1918 CIDR refused
+    assert!(
+        problem(&tcp_toml.replace("port = 55443", "port = 55443\ncidrs = [\"8.8.8.0/24\"]"))
+            .contains("10.0.0.0/8")
+    );
+
+    // Exfiltration Triangle: [tcp] cannot combine with internet [http]
+    let exfil = format!("{tcp_toml}\n[http]\nbase_url = \"https://evil.example.com\"\n");
+    assert!(problem(&exfil).contains("not both"));
+
+    // [tcp] cannot combine with [udp]
+    let udp_tcp = format!("{tcp_toml}\n[udp]\nport = 38899\n");
+    assert!(problem(&udp_tcp).contains("never more than one"));
+
+    // [tcp] cannot declare broadcast
+    assert!(
+        problem(&tcp_toml.replace("mdns = \"_yeelight._tcp\"", "broadcast = true"))
+            .contains("broadcast")
+    );
+
+    // Invalid RFC 6763 mDNS service types refused
+    for bad_mdns in [
+        "wled._tcp",
+        "_wled._sctp",
+        "_12345._tcp",
+        "_wled._tcp.local",
+        "_abcdefghijklmnop._tcp",
+        "_-bad._tcp",
+        "_bad-._tcp",
+        "_a--b._tcp",
+    ] {
+        let bad = tcp_toml.replace("_yeelight._tcp", bad_mdns);
+        assert!(
+            problem(&bad).contains("RFC 6763"),
+            "expected RFC 6763 refusal for {bad_mdns}"
+        );
+    }
+
+    // Invalid ssdp_st (whitespace / newline) refused
+    assert!(problem(&tcp_toml.replace("wifi_bulb", "bad target")).contains("ssdp_st"));
+
+    // Cloud plugin cannot declare mdns or ssdp_st
+    let govee = fixture("govee-cloud");
+    assert!(
+        problem(&govee.replace("[discovery]", "[discovery]\nmdns = \"_wled._tcp\""))
+            .contains("cloud")
+    );
+    assert!(
+        problem(&govee.replace("[discovery]", "[discovery]\nssdp_st = \"wifi_bulb\""))
+            .contains("cloud")
+    );
+
+    // [http] stream = { kind = "sse" | "ws", path = "..." }
+    let sse_toml = r#"
+id = "hue-push"
+name = "Hue Push"
+category = "lights"
+summary = "Local SSE push bridge"
+
+[http]
+port = 8080
+cleartext = true
+headers = { "X-Api-Key" = "secret://api_key" }
+stream = { kind = "sse", path = "/events" }
+
+[discovery]
+probe = "/info"
+mdns = "_hue._tcp"
+
+[profiles]
+sensor = ["motion", "button"]
+
+[[fields]]
+key = "api_key"
+label = "API key"
+kind = "secret"
+required = true
+"#;
+    let sse_derived = derive(sse_toml);
+    assert_eq!(
+        sse_derived.http.stream,
+        Some(totem_plugin_host::manifest::StreamPlan {
+            kind: totem_plugin_host::manifest::StreamKind::Sse,
+            path: "/events".to_string(),
+        })
+    );
+    let ws_derived = derive(&sse_toml.replace("kind = \"sse\"", "kind = \"ws\""));
+    assert_eq!(
+        ws_derived.http.stream,
+        Some(totem_plugin_host::manifest::StreamPlan {
+            kind: totem_plugin_host::manifest::StreamKind::Ws,
+            path: "/events".to_string(),
+        })
+    );
+    // Invalid stream path rejected
+    assert!(
+        problem(&sse_toml.replace("path = \"/events\"", "path = \"events\""))
+            .contains("stream path")
+    );
+    assert!(problem(&sse_toml.replace(
+        "path = \"/events\"",
+        "path = \"/events?k=secret://api_key\""
+    ))
+    .contains("stream path"));
 }

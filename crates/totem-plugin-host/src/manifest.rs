@@ -31,6 +31,8 @@ pub const PLUGIN_KV_BYTES: u32 = 64 * 1024;
 
 /// How long one UDP request waits for its reply.
 pub const UDP_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// How long one framed TCP request to a device on the local network waits.
+pub const TCP_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// How long one HTTP request to a device on the local network waits.
 pub const LAN_HTTP_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// How long one request to a cloud service waits.
@@ -68,6 +70,8 @@ pub struct PluginManifest {
     #[serde(default)]
     pub udp: Option<UdpSection>,
     #[serde(default)]
+    pub tcp: Option<TcpSection>,
+    #[serde(default)]
     pub http: Option<HttpSection>,
     #[serde(default)]
     pub discovery: DiscoverySection,
@@ -93,6 +97,44 @@ pub struct UdpSection {
     pub cidrs: Option<Vec<String>>,
 }
 
+/// Wire framing for a `[tcp]` plugin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpFraming {
+    /// Text or JSON lines terminated by `\n` (or `\r\n`).
+    #[default]
+    Newline,
+    /// Binary frames prefixed with a 4-byte big-endian unsigned length.
+    LengthU32Be,
+}
+
+/// `[tcp]`: a framed TCP plugin on the local network.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpSection {
+    pub port: u16,
+    #[serde(default)]
+    pub framing: TcpFraming,
+    #[serde(default)]
+    pub cidrs: Option<Vec<String>>,
+}
+
+/// The push stream protocol for `[http] stream`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    Sse,
+    Ws,
+}
+
+/// `[http] stream`: a host-owned long-lived SSE or WebSocket push stream.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamDecl {
+    pub kind: StreamKind,
+    pub path: String,
+}
+
 /// `[http]`: a cloud API (`base_url`) or HTTP devices on the local network.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,6 +153,8 @@ pub struct HttpSection {
     pub auth: Option<AuthDecl>,
     #[serde(default)]
     pub cleartext: bool,
+    #[serde(default)]
+    pub stream: Option<StreamDecl>,
 }
 
 /// `[http] auth`.
@@ -133,6 +177,10 @@ pub struct DiscoverySection {
     pub broadcast: bool,
     #[serde(default)]
     pub targets: Option<String>,
+    #[serde(default)]
+    pub mdns: Option<String>,
+    #[serde(default)]
+    pub ssdp_st: Option<String>,
     #[serde(default = "default_discovery_secs")]
     pub every_secs: u32,
 }
@@ -143,6 +191,8 @@ impl Default for DiscoverySection {
             probe: None,
             broadcast: false,
             targets: None,
+            mdns: None,
+            ssdp_st: None,
             every_secs: default_discovery_secs(),
         }
     }
@@ -291,6 +341,20 @@ pub enum Connection {
     Cloud,
 }
 
+/// Host-owned framed TCP configuration for a `[tcp]` plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcpPlan {
+    pub port: u16,
+    pub framing: TcpFraming,
+}
+
+/// Host-owned push stream configuration for `[http] stream`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamPlan {
+    pub kind: StreamKind,
+    pub path: String,
+}
+
 /// The HTTP rules the broker applies for this plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HttpPlan {
@@ -300,16 +364,22 @@ pub struct HttpPlan {
     pub query: BTreeMap<String, String>,
     pub auth: Option<HttpAuth>,
     pub cleartext: bool,
+    /// Optional host-owned SSE or WebSocket push stream.
+    pub stream: Option<StreamPlan>,
 }
 
 /// How devices are found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryPlan {
-    /// UDP: the probe datagram as text. HTTP: the GET path.
+    /// UDP/TCP: the probe frame as text. HTTP: the GET path.
     pub probe: Option<String>,
     pub broadcast: bool,
     /// The form field whose items carry a `host` to probe.
     pub targets: Option<String>,
+    /// Optional RFC 6763 mDNS service type (for example `_wled._tcp`).
+    pub mdns: Option<String>,
+    /// Optional SSDP Search Target (`ST`) value.
+    pub ssdp_st: Option<String>,
     pub every_secs: u32,
 }
 
@@ -331,6 +401,8 @@ pub struct Derived {
     pub category: String,
     pub summary: String,
     pub transport: Transport,
+    /// Set when the plugin uses `[tcp]` framed LAN connections instead of HTTP/UDP.
+    pub tcp: Option<TcpPlan>,
     /// The private ranges a LAN plugin reaches (empty for a cloud plugin).
     pub lan_cidrs: Vec<String>,
     pub capabilities: Vec<SandboxCapability>,
@@ -357,6 +429,11 @@ impl Derived {
     /// `/<id>`.
     pub fn owned_prefix(&self) -> Path {
         Path::new(format!("/{}", self.id)).expect("a checked id is a path segment")
+    }
+
+    /// Whether this plugin uses host-owned framed TCP on the local network.
+    pub fn is_tcp(&self) -> bool {
+        self.tcp.is_some()
     }
 
     /// Local or cloud.
@@ -476,6 +553,37 @@ fn is_header_name(raw: &str) -> bool {
         && raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validates an RFC 6763 DNS-SD / mDNS service type such as `_wled._tcp` or `_hap._udp`.
+pub fn is_valid_mdns_service_type(raw: &str) -> bool {
+    let mut parts = raw.split('.');
+    let (Some(service), Some(proto), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if proto != "_tcp" && proto != "_udp" {
+        return false;
+    }
+    let Some(name) = service.strip_prefix('_') else {
+        return false;
+    };
+    if name.is_empty() || name.len() > 15 {
+        return false;
+    }
+    if name.starts_with('-') || name.ends_with('-') || name.contains("--") {
+        return false;
+    }
+    let has_letter = name.bytes().any(|b| b.is_ascii_alphabetic());
+    has_letter
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Validates an SSDP Search Target (`ST`) token: non-empty printable ASCII with no whitespace
+/// or control characters.
+pub fn is_valid_ssdp_st(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 256 && raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
 }
 
 fn rfc1918_only(cidrs: &[String]) -> Result<(), ManifestProblem> {
@@ -645,13 +753,21 @@ impl PluginManifest {
             .map(|f| f.key.clone())
             .collect();
 
-        // Transport.
-        let (transport, lan_cidrs, http) = match (&self.udp, &self.http) {
-            (Some(_), Some(_)) => {
+        // Transport (Exfiltration Triangle: local UDP/TCP never stacks with HTTP/internet).
+        let (transport, tcp_plan, lan_cidrs, http) = match (&self.udp, &self.tcp, &self.http) {
+            (Some(_), None, Some(_)) => {
                 return problem("a plugin talks over [udp] or [http], not both: local datagrams never stack with web requests");
             }
-            (None, None) => return problem("a plugin needs [udp] or [http] to reach its devices"),
-            (Some(udp), None) => {
+            (None, Some(_), Some(_)) => {
+                return problem("a plugin talks over [tcp] or [http], not both: local TCP connections never stack with web requests");
+            }
+            (Some(_), Some(_), _) => {
+                return problem("a plugin talks over [udp], [tcp] or [http], never more than one");
+            }
+            (None, None, None) => {
+                return problem("a plugin needs [udp], [tcp] or [http] to reach its devices");
+            }
+            (Some(udp), None, None) => {
                 if udp.port < totem_core::MIN_UDP_LAN_PORT {
                     return problem(format!(
                         "[udp] port {} belongs to the computer's own services; a device port is 1024 or above",
@@ -661,15 +777,37 @@ impl PluginManifest {
                 let cidrs = lan_ranges(udp.cidrs.as_ref(), lan_override.as_ref())?;
                 (
                     Transport::Udp { port: udp.port },
+                    None,
                     cidrs,
                     HttpPlan::default(),
                 )
             }
-            (None, Some(section)) => {
-                http_transport(section, lan_override.as_ref(), &secret_fields)?
+            (None, Some(tcp), None) => {
+                if tcp.port < crate::tcp::MIN_TCP_LAN_PORT {
+                    return problem(format!(
+                        "[tcp] port {} belongs to the computer's own services; a device port is 1024 or above",
+                        tcp.port
+                    ));
+                }
+                let cidrs = lan_ranges(tcp.cidrs.as_ref(), lan_override.as_ref())?;
+                (
+                    Transport::LanHttp { port: tcp.port },
+                    Some(TcpPlan {
+                        port: tcp.port,
+                        framing: tcp.framing,
+                    }),
+                    cidrs,
+                    HttpPlan::default(),
+                )
+            }
+            (None, None, Some(section)) => {
+                let (transport, cidrs, http) =
+                    http_transport(section, lan_override.as_ref(), &secret_fields)?;
+                (transport, None, cidrs, http)
             }
         };
         let is_udp = matches!(transport, Transport::Udp { .. });
+        let is_tcp = tcp_plan.is_some();
         let is_cloud = matches!(transport, Transport::CloudHttp { .. });
 
         // Every secret field is sent somewhere.
@@ -688,7 +826,10 @@ impl PluginManifest {
             }
         }
 
-        self.check_discovery(is_udp, is_cloud)?;
+        self.check_discovery(is_udp, is_tcp, is_cloud)?;
+        let has_auto_discovery = self.discovery.broadcast
+            || self.discovery.mdns.is_some()
+            || self.discovery.ssdp_st.is_some();
         if let Some(targets) = &self.discovery.targets {
             match fields.iter().find(|f| &f.key == targets) {
                 Some(field) => {
@@ -706,7 +847,7 @@ impl PluginManifest {
                 None => {
                     let mut group =
                         FieldSpec::plain(targets, &capitalised(targets), FieldKind::Group);
-                    group.required = !self.discovery.broadcast;
+                    group.required = !has_auto_discovery;
                     group.items = vec![
                         FieldSpec::plain("name", "Name", FieldKind::Text),
                         FieldSpec::plain("host", "Address", FieldKind::Host),
@@ -716,7 +857,7 @@ impl PluginManifest {
             }
         }
 
-        self.check_poll(is_udp)?;
+        self.check_poll(is_udp, is_tcp)?;
         let [low, high] = self.ranges.kelvin;
         if !(1_000..=20_000).contains(&low) || !(1_000..=20_000).contains(&high) || low >= high {
             return problem(format!(
@@ -747,10 +888,14 @@ impl PluginManifest {
             &secret_fields,
             self.poll.every_secs,
         )?;
-        let request_timeout = match transport {
-            Transport::Udp { .. } => UDP_TIMEOUT,
-            Transport::LanHttp { .. } => LAN_HTTP_TIMEOUT,
-            Transport::CloudHttp { .. } => CLOUD_TIMEOUT,
+        let request_timeout = if tcp_plan.is_some() {
+            TCP_TIMEOUT
+        } else {
+            match transport {
+                Transport::Udp { .. } => UDP_TIMEOUT,
+                Transport::LanHttp { .. } => LAN_HTTP_TIMEOUT,
+                Transport::CloudHttp { .. } => CLOUD_TIMEOUT,
+            }
         };
         let polls_per_tick = MAX_POLLS_PER_TICK
             .min((TICK_BUDGET.as_millis() / request_timeout.as_millis()) as usize)
@@ -762,6 +907,7 @@ impl PluginManifest {
             category: self.category.clone(),
             summary: self.summary.trim().to_string(),
             transport,
+            tcp: tcp_plan,
             lan_cidrs,
             capabilities,
             profiles,
@@ -771,6 +917,8 @@ impl PluginManifest {
                 probe: self.discovery.probe.clone(),
                 broadcast: self.discovery.broadcast,
                 targets: self.discovery.targets.clone(),
+                mdns: self.discovery.mdns.clone(),
+                ssdp_st: self.discovery.ssdp_st.clone(),
                 every_secs: self.discovery.every_secs,
             },
             poll: PollPlan {
@@ -787,12 +935,37 @@ impl PluginManifest {
         })
     }
 
-    fn check_discovery(&self, is_udp: bool, is_cloud: bool) -> Result<(), ManifestProblem> {
+    fn check_discovery(
+        &self,
+        is_udp: bool,
+        is_tcp: bool,
+        is_cloud: bool,
+    ) -> Result<(), ManifestProblem> {
         let discovery = &self.discovery;
         if discovery.broadcast && !is_udp {
-            return problem("[discovery] broadcast is for [udp] plugins; an HTTP plugin probes typed addresses or its cloud");
+            return problem("[discovery] broadcast is for [udp] plugins; other plugins probe typed or discovered addresses");
         }
-        if !is_udp {
+        if let Some(mdns) = &discovery.mdns {
+            if is_cloud {
+                return problem("a cloud plugin cannot use [discovery] mdns; mDNS only finds devices on the local network");
+            }
+            if !is_valid_mdns_service_type(mdns) {
+                return problem(format!(
+                    "[discovery] mdns '{mdns}' is not a valid RFC 6763 service type such as _wled._tcp or _hap._udp"
+                ));
+            }
+        }
+        if let Some(ssdp_st) = &discovery.ssdp_st {
+            if is_cloud {
+                return problem("a cloud plugin cannot use [discovery] ssdp_st; SSDP only finds devices on the local network");
+            }
+            if !is_valid_ssdp_st(ssdp_st) {
+                return problem(format!(
+                    "[discovery] ssdp_st '{ssdp_st}' must be a non-empty printable ASCII search target without spaces"
+                ));
+            }
+        }
+        if !is_udp && !is_tcp {
             match &discovery.probe {
                 Some(path) if path.starts_with('/') => {}
                 Some(path) => {
@@ -811,6 +984,8 @@ impl PluginManifest {
                 discovery.every_secs
             ));
         }
+        let has_auto =
+            discovery.broadcast || discovery.mdns.is_some() || discovery.ssdp_st.is_some();
         match &discovery.targets {
             Some(_) if is_cloud => {
                 problem("a cloud plugin finds its devices through base_url; remove [discovery] targets")
@@ -818,18 +993,18 @@ impl PluginManifest {
             Some(targets) if !is_field_key(targets) => {
                 problem(format!("[discovery] targets '{targets}' is not a field key"))
             }
-            None if !is_cloud && !discovery.broadcast => problem(
-                "without [discovery] broadcast, name a [discovery] targets field so people can type their devices' addresses",
+            None if !is_cloud && !has_auto => problem(
+                "without [discovery] broadcast, mdns or ssdp_st, name a [discovery] targets field so people can type their devices' addresses",
             ),
             _ => Ok(()),
         }
     }
 
-    fn check_poll(&self, is_udp: bool) -> Result<(), ManifestProblem> {
+    fn check_poll(&self, is_udp: bool, is_tcp: bool) -> Result<(), ManifestProblem> {
         let poll = &self.poll;
-        if poll.request.is_some() && !is_udp {
+        if poll.request.is_some() && !is_udp && !is_tcp {
             return problem(
-                "[poll] request is for [udp] plugins; an HTTP codec builds its own poll",
+                "[poll] request is for [udp] or [tcp] plugins; an HTTP codec builds its own poll",
             );
         }
         if !(1..=MAX_EVERY_SECS).contains(&poll.every_secs) {
@@ -998,11 +1173,30 @@ fn http_transport(
             })
         }
     };
+    let stream = match &section.stream {
+        None => None,
+        Some(decl) => {
+            if !decl.path.starts_with('/')
+                || decl.path.contains(['#', ' ', '\t', '\r', '\n'])
+                || decl.path.contains("secret://")
+            {
+                return problem(format!(
+                    "[http] stream path '{}' must start with / and contain no fragment, whitespace or secret placeholder",
+                    decl.path
+                ));
+            }
+            Some(StreamPlan {
+                kind: decl.kind,
+                path: decl.path.clone(),
+            })
+        }
+    };
     let plan = |cleartext| HttpPlan {
         headers: section.headers.clone(),
         query: section.query.clone(),
         auth: auth.clone(),
         cleartext,
+        stream: stream.clone(),
     };
 
     if let Some(base_url) = &section.base_url {

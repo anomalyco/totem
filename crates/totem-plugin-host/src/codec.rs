@@ -140,6 +140,8 @@ impl HttpCall {
 pub enum CodecRequest {
     /// One datagram to the device (a `[udp]` plugin).
     Datagram(Vec<u8>),
+    /// One framed message to the device (a `[tcp]` plugin).
+    Frame(Vec<u8>),
     /// One HTTP call (an `[http]` plugin).
     Http(HttpCall),
 }
@@ -192,6 +194,17 @@ pub trait CodecRunner: Send + Sync + 'static {
         reply: &[u8],
         ctx: &CodecContext,
     ) -> Result<FactMap, CodecError>;
+
+    /// One pushed event frame (SSE data, WebSocket message, or unsolicited TCP frame).
+    /// Defaults to [`Self::decode_state`] so existing codecs work without changes.
+    fn decode_event(
+        &self,
+        dev: &Device,
+        frame: &[u8],
+        ctx: &CodecContext,
+    ) -> Result<FactMap, CodecError> {
+        self.decode_state(dev, frame, ctx)
+    }
 
     /// The request that carries out `cmd` on `dev`.
     fn encode_command(

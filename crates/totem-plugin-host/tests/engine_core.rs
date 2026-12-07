@@ -967,3 +967,97 @@ fn the_private_store_counts_keys_and_values() {
     assert_eq!(store.used_bytes(), 0);
     assert_eq!(store.put("", b"x"), Err(KvError::BadKey));
 }
+
+#[tokio::test]
+async fn button_presses_are_never_deduplicated_while_stateful_traits_are() {
+    use totem_plugin_host::codec::{
+        CodecContext, CodecError, CodecRequest, CodecRunner, Command, Device, FactMap, Found,
+    };
+
+    struct RemoteCodec;
+    impl CodecRunner for RemoteCodec {
+        fn identify(&self, _reply: &[u8], _ctx: &CodecContext) -> Result<Vec<Found>, CodecError> {
+            Ok(vec![Found::new("rem-1", "remote").name("Wall Remote")])
+        }
+        fn poll_request(&self, _dev: &Device, _ctx: &CodecContext) -> Option<CodecRequest> {
+            None
+        }
+        fn decode_state(
+            &self,
+            _dev: &Device,
+            reply: &[u8],
+            _ctx: &CodecContext,
+        ) -> Result<FactMap, CodecError> {
+            let v: Value =
+                serde_json::from_slice(reply).map_err(|e| CodecError::Malformed(e.to_string()))?;
+            let mut map = FactMap::new();
+            if let Some(press) = v.get("press") {
+                map.insert("button".to_string(), json!({ "press": press }));
+            }
+            if let Some(on) = v.get("on") {
+                map.insert("switch".to_string(), json!({ "on": on }));
+            }
+            Ok(map)
+        }
+        fn encode_command(
+            &self,
+            _dev: &Device,
+            _cmd: &Command,
+            _ctx: &CodecContext,
+        ) -> Result<CodecRequest, CodecError> {
+            Err(CodecError::Unsupported)
+        }
+    }
+
+    let manifest = r#"
+id = "remote-test"
+name = "Remote Test"
+category = "other"
+summary = "Stateless button test"
+
+[udp]
+port = 40001
+
+[discovery]
+probe = "hi"
+broadcast = true
+
+[poll]
+request = "state"
+every_secs = 10
+
+[profiles]
+remote = ["button", "switch"]
+"#;
+    let derived = totem_plugin_host::PluginManifest::parse(manifest)
+        .unwrap()
+        .derive()
+        .unwrap();
+    let mut engine = core(derived, Arc::new(RemoteCodec), &MemoryKv::new(), Vec::new());
+    let script = Script::new(|_| Ok(Reply::Datagram(br#"{"press":"single","on":true}"#.to_vec())))
+        .with_broadcast(|_| vec![("192.168.1.50".to_string(), b"ok".to_vec())]);
+
+    // Tick 1: discovery
+    tick(&mut engine, script.as_ref()).await;
+    // Tick 2: first identical press + switch
+    let first = tick(&mut engine, script.as_ref()).await;
+    let first_buttons = facts(&first, "button");
+    let first_switches = facts(&first, "switch");
+    assert_eq!(first_buttons.len(), 1);
+    assert_eq!(first_switches.len(), 1);
+
+    // Tick 3: second IDENTICAL press + switch -> button MUST emit again, switch MUST be deduped!
+    let second = tick(&mut engine, script.as_ref()).await;
+    let second_buttons = facts(&second, "button");
+    let second_switches = facts(&second, "switch");
+    assert_eq!(
+        second_buttons.len(),
+        1,
+        "identical button press must emit a second Fact"
+    );
+    assert_eq!(*second_buttons[0].1, json!({ "press": "single" }));
+    assert!(
+        second_switches.is_empty(),
+        "unchanged switch must remain deduplicated"
+    );
+}

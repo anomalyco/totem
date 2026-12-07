@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,8 +49,9 @@ use crate::codec::{
     CodecContext, CodecError, CodecRequest, CodecRunner, Command, Device, FactMap, Found, HttpCall,
 };
 use crate::kv::{KvBackend, KvStore};
-use crate::manifest::{Derived, Transport as PluginTransport, ADAPTER_ERROR_SCHEMA};
-use crate::traits::{standard_trait, StandardProfile};
+use crate::manifest::{Derived, StreamKind, Transport as PluginTransport, ADAPTER_ERROR_SCHEMA};
+use crate::push::PushFrame;
+use crate::traits::{is_retained_trait, standard_trait, StandardProfile};
 use crate::transport::{Reply, Transport, TransportError, Wire};
 use totem_adapter_sdk::health::ConnectionReport;
 
@@ -237,6 +238,14 @@ pub enum DiscoveryJob {
     Probe { target: Option<Target>, wire: Wire },
 }
 
+/// A host-owned push stream endpoint prepared by the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTarget {
+    pub kind: StreamKind,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
 /// One poll: a request and every device whose state it reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PollJob {
@@ -337,7 +346,9 @@ impl EngineCore {
             .codec
             .probe(&ctx)
             .or_else(|| core.derived.discovery.probe.clone().map(String::into_bytes));
-        if matches!(core.derived.transport, PluginTransport::Udp { .. }) && core.probe.is_none() {
+        if (matches!(core.derived.transport, PluginTransport::Udp { .. }) || core.derived.is_tcp())
+            && core.probe.is_none()
+        {
             return Err(EngineError(format!(
                 "{} has no way to find devices: give [discovery] probe, or a probe in the codec",
                 core.derived.name
@@ -498,46 +509,62 @@ impl EngineCore {
         let budget = self.derived.polls_per_tick;
         let mut more_targets = false;
         let derived = Arc::clone(&self.derived);
-        match &derived.transport {
-            PluginTransport::Udp { port } => {
-                let probe = self.probe.clone().unwrap_or_default();
-                if self.derived.discovery.broadcast {
-                    jobs.push(DiscoveryJob::Broadcast {
+        if let Some(tcp) = &derived.tcp {
+            let probe = self.probe.clone().unwrap_or_default();
+            let (batch, more) = self.next_targets(budget);
+            more_targets = more;
+            for target in batch {
+                jobs.push(DiscoveryJob::Probe {
+                    wire: Wire::TcpFrame {
+                        host: target.host.clone(),
+                        port: tcp.port,
                         payload: probe.clone(),
-                    });
-                }
-                let (batch, more) = self.next_targets(budget);
-                more_targets = more;
-                for target in batch {
-                    jobs.push(DiscoveryJob::Probe {
-                        wire: Wire::Datagram {
-                            host: target.host.clone(),
-                            port: *port,
-                            payload: probe.clone(),
-                        },
-                        target: Some(target),
-                    });
-                }
+                    },
+                    target: Some(target),
+                });
             }
-            PluginTransport::LanHttp { .. } => {
-                let path = self.derived.discovery.probe.clone().unwrap_or_default();
-                let (batch, more) = self.next_targets(budget);
-                more_targets = more;
-                for target in batch {
-                    if let Ok(wire) =
-                        self.http_wire(Some(&target.host), &HttpCall::get(path.clone()))
-                    {
+        } else {
+            match &derived.transport {
+                PluginTransport::Udp { port } => {
+                    let probe = self.probe.clone().unwrap_or_default();
+                    if self.derived.discovery.broadcast {
+                        jobs.push(DiscoveryJob::Broadcast {
+                            payload: probe.clone(),
+                        });
+                    }
+                    let (batch, more) = self.next_targets(budget);
+                    more_targets = more;
+                    for target in batch {
                         jobs.push(DiscoveryJob::Probe {
+                            wire: Wire::Datagram {
+                                host: target.host.clone(),
+                                port: *port,
+                                payload: probe.clone(),
+                            },
                             target: Some(target),
-                            wire,
                         });
                     }
                 }
-            }
-            PluginTransport::CloudHttp { .. } => {
-                let path = self.derived.discovery.probe.clone().unwrap_or_default();
-                if let Ok(wire) = self.http_wire(None, &HttpCall::get(path)) {
-                    jobs.push(DiscoveryJob::Probe { target: None, wire });
+                PluginTransport::LanHttp { .. } => {
+                    let path = self.derived.discovery.probe.clone().unwrap_or_default();
+                    let (batch, more) = self.next_targets(budget);
+                    more_targets = more;
+                    for target in batch {
+                        if let Ok(wire) =
+                            self.http_wire(Some(&target.host), &HttpCall::get(path.clone()))
+                        {
+                            jobs.push(DiscoveryJob::Probe {
+                                target: Some(target),
+                                wire,
+                            });
+                        }
+                    }
+                }
+                PluginTransport::CloudHttp { .. } => {
+                    let path = self.derived.discovery.probe.clone().unwrap_or_default();
+                    if let Ok(wire) = self.http_wire(None, &HttpCall::get(path)) {
+                        jobs.push(DiscoveryJob::Probe { target: None, wire });
+                    }
                 }
             }
         }
@@ -630,16 +657,42 @@ impl EngineCore {
     fn poll_wire(&self, device: &Device) -> Result<Wire, String> {
         match self.codec.poll_request(device, &self.ctx()) {
             Some(request) => self.to_wire(device, request),
-            None => match (&self.derived.transport, &self.derived.poll.request) {
-                (PluginTransport::Udp { .. }, Some(text)) => {
-                    self.to_wire(device, CodecRequest::Datagram(text.clone().into_bytes()))
+            None => {
+                if self.derived.is_tcp() {
+                    if let Some(text) = &self.derived.poll.request {
+                        return self
+                            .to_wire(device, CodecRequest::Frame(text.clone().into_bytes()));
+                    }
                 }
-                _ => Err("the codec gives no poll request".to_string()),
-            },
+                match (&self.derived.transport, &self.derived.poll.request) {
+                    (PluginTransport::Udp { .. }, Some(text)) => {
+                        self.to_wire(device, CodecRequest::Datagram(text.clone().into_bytes()))
+                    }
+                    _ => Err("the codec gives no poll request".to_string()),
+                }
+            }
         }
     }
 
     fn to_wire(&self, device: &Device, request: CodecRequest) -> Result<Wire, String> {
+        if let Some(tcp) = &self.derived.tcp {
+            return match request {
+                CodecRequest::Frame(payload) | CodecRequest::Datagram(payload) => {
+                    let host = device
+                        .host
+                        .clone()
+                        .ok_or_else(|| format!("{} has no address yet", device.name))?;
+                    Ok(Wire::TcpFrame {
+                        host,
+                        port: tcp.port,
+                        payload,
+                    })
+                }
+                CodecRequest::Http(_) => {
+                    Err("a [tcp] plugin's codec asked for an HTTP call".to_string())
+                }
+            };
+        }
         match (&self.derived.transport, request) {
             (PluginTransport::Udp { port }, CodecRequest::Datagram(payload)) => {
                 let host = device
@@ -652,17 +705,20 @@ impl EngineCore {
                     payload,
                 })
             }
-            (PluginTransport::Udp { .. }, CodecRequest::Http(_)) => {
-                Err("a [udp] plugin's codec asked for an HTTP call".to_string())
+            (PluginTransport::Udp { .. }, CodecRequest::Frame(_) | CodecRequest::Http(_)) => {
+                Err("a [udp] plugin's codec asked for a non-datagram request".to_string())
             }
-            (_, CodecRequest::Datagram(_)) => {
-                Err("an [http] plugin's codec asked for a datagram".to_string())
+            (_, CodecRequest::Datagram(_) | CodecRequest::Frame(_)) => {
+                Err("an [http] plugin's codec asked for a raw frame".to_string())
             }
             (_, CodecRequest::Http(call)) => self.http_wire(device.host.as_deref(), &call),
         }
     }
 
     fn http_wire(&self, host: Option<&str>, call: &HttpCall) -> Result<Wire, String> {
+        if self.derived.is_tcp() {
+            return Err("a [tcp] plugin has no HTTP".to_string());
+        }
         if !call.path.starts_with('/') || call.path.contains(['?', '#']) {
             return Err(format!("'{}' is not a path", call.path));
         }
@@ -707,6 +763,132 @@ impl EngineCore {
             headers,
             body: call.body.clone(),
         })
+    }
+
+    /// Builds the URL and headers (including `secret://` placeholders for the host broker)
+    /// for this plugin's `[http] stream`, if declared.
+    pub fn stream_target(&self, host: Option<&str>) -> Result<Option<StreamTarget>, String> {
+        let Some(stream) = &self.derived.http.stream else {
+            return Ok(None);
+        };
+        let wire = self.http_wire(host, &HttpCall::get(stream.path.clone()))?;
+        let Wire::Http { url, headers, .. } = wire else {
+            return Err("a push stream requires an [http] plugin".to_string());
+        };
+        Ok(Some(StreamTarget {
+            kind: stream.kind,
+            url,
+            headers,
+        }))
+    }
+
+    /// Accepts a locally discovered mDNS or SSDP endpoint and returns a ready-to-run probe job.
+    ///
+    /// Strictly enforces that:
+    /// - the plugin declared `[discovery] mdns` or `ssdp_st`,
+    /// - `ip` is a strictly local/private IPv4 address inside the plugin's declared `lan_cidrs`
+    ///   (rejecting public IPs such as `8.8.8.8`, link-local metadata IPs, and non-IPv4),
+    /// - `port` matches the plugin's declared port.
+    pub fn on_discovered_endpoint(
+        &mut self,
+        ip: IpAddr,
+        port: u16,
+    ) -> Result<DiscoveryJob, EngineError> {
+        if self.derived.discovery.mdns.is_none() && self.derived.discovery.ssdp_st.is_none() {
+            return Err(EngineError(
+                "this plugin declared no [discovery] mdns or ssdp_st".to_string(),
+            ));
+        }
+        if matches!(self.derived.transport, PluginTransport::CloudHttp { .. }) {
+            return Err(EngineError(
+                "a cloud plugin does not accept local discovered endpoints".to_string(),
+            ));
+        }
+        let IpAddr::V4(v4) = ip else {
+            return Err(EngineError(format!(
+                "{ip} is not an IPv4 address; local endpoints must use private IPv4"
+            )));
+        };
+        let local = v4.is_private() || v4.is_loopback();
+        if !local || !ipv4_in_cidrs(v4, &self.derived.lan_cidrs) {
+            return Err(EngineError(format!(
+                "{v4} is outside the local ranges this plugin may reach"
+            )));
+        }
+        let declared_port = if let Some(tcp) = &self.derived.tcp {
+            tcp.port
+        } else {
+            match self.derived.transport {
+                PluginTransport::Udp { port } | PluginTransport::LanHttp { port } => port,
+                PluginTransport::CloudHttp { .. } => unreachable!("checked above"),
+            }
+        };
+        if port == 0 || port != declared_port {
+            return Err(EngineError(format!(
+                "port {port} does not match the plugin's declared port {declared_port}"
+            )));
+        }
+        let host = v4.to_string();
+        let target = Target::new(host.clone(), host.clone());
+        if !self.targets.iter().any(|t| t.host == host) && self.targets.len() < MAX_DEVICES {
+            self.targets.push(target.clone());
+        }
+        let wire = if let Some(tcp) = &self.derived.tcp {
+            Wire::TcpFrame {
+                host,
+                port: tcp.port,
+                payload: self.probe.clone().unwrap_or_default(),
+            }
+        } else {
+            match &self.derived.transport {
+                PluginTransport::Udp { port } => Wire::Datagram {
+                    host,
+                    port: *port,
+                    payload: self.probe.clone().unwrap_or_default(),
+                },
+                PluginTransport::LanHttp { .. } => {
+                    let path = self.derived.discovery.probe.clone().unwrap_or_default();
+                    self.http_wire(Some(&host), &HttpCall::get(path))
+                        .map_err(EngineError)?
+                }
+                PluginTransport::CloudHttp { .. } => unreachable!("checked above"),
+            }
+        };
+        Ok(DiscoveryJob::Probe {
+            target: Some(target),
+            wire,
+        })
+    }
+
+    /// Handles one pushed frame (SSE event, WebSocket message, or unsolicited TCP frame) from
+    /// `host` (`None` for cloud plugins) by calling `codec.decode_event` for each matching device.
+    pub fn apply_push_frame(&mut self, host: Option<&str>, frame: &[u8]) -> Vec<EngineEvent> {
+        let slugs: Vec<String> = self
+            .order
+            .iter()
+            .filter(|slug| {
+                self.devices.get(*slug).is_some_and(|entry| match host {
+                    Some(h) => entry.device.host.as_deref() == Some(h),
+                    None => true,
+                })
+            })
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for slug in slugs {
+            let Some(device) = self.devices.get(&slug).map(|e| e.device.clone()) else {
+                continue;
+            };
+            let ctx = self.ctx();
+            match self.codec.decode_event(&device, frame, &ctx) {
+                Ok(facts) if facts.is_empty() => {}
+                Ok(facts) => events.extend(self.reported(&slug, facts)),
+                Err(err) => {
+                    tracing::debug!(plugin = %self.derived.id, device = %slug, error = %err, "a pushed update was not understood");
+                }
+            }
+        }
+        events
     }
 
     /// Takes the replies to a broadcast, by sender address.
@@ -971,6 +1153,14 @@ impl EngineCore {
         let present: BTreeSet<String> = facts.keys().cloned().collect();
         for (trait_name, payload) in facts {
             if !profile.has(&trait_name) {
+                continue;
+            }
+            if !is_retained_trait(&trait_name) {
+                events.push(EngineEvent::Fact {
+                    slug: slug.to_string(),
+                    trait_name,
+                    payload,
+                });
                 continue;
             }
             if entry.last.get(&trait_name) == Some(&payload) {
@@ -1388,6 +1578,26 @@ impl TickHandle {
     }
 }
 
+type DiscoveryInjection = (IpAddr, u16, oneshot::Sender<Result<(), EngineError>>);
+
+/// Feeds locally discovered mDNS or SSDP endpoints into a running [`PluginAdapter`].
+#[derive(Clone)]
+pub struct DiscoveryHandle(mpsc::Sender<DiscoveryInjection>);
+
+impl DiscoveryHandle {
+    /// Injects a discovered `(ip, port)` endpoint. Resolves with `Ok(())` once accepted and
+    /// probed, or `Err(EngineError)` if rejected (for example a public IP like `8.8.8.8`).
+    pub async fn on_discovered_endpoint(&self, ip: IpAddr, port: u16) -> Result<(), EngineError> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send((ip, port, tx))
+            .await
+            .map_err(|_| EngineError("the plugin is not running".to_string()))?;
+        rx.await
+            .map_err(|_| EngineError("the plugin stopped before answering".to_string()))?
+    }
+}
+
 /// A plugin, run by the host engine, as a `totem_core::Adapter`.
 pub struct PluginAdapter {
     manifest: AdapterManifest,
@@ -1398,6 +1608,7 @@ pub struct PluginAdapter {
     kv: Arc<dyn KvBackend>,
     targets: Vec<Target>,
     ticks: Ticks,
+    discovery_rx: Option<tokio::sync::Mutex<mpsc::Receiver<DiscoveryInjection>>>,
     discovery_wait: Duration,
     things: Mutex<HashMap<String, ThingId>>,
 }
@@ -1427,6 +1638,7 @@ impl PluginAdapter {
             kv,
             targets,
             ticks: Ticks::Every(every),
+            discovery_rx: None,
             discovery_wait: DISCOVERY_WAIT,
             things: Mutex::new(HashMap::new()),
         })
@@ -1449,6 +1661,13 @@ impl PluginAdapter {
         let (tx, rx) = mpsc::channel(16);
         self.ticks = Ticks::Manual(tokio::sync::Mutex::new(rx));
         (self, TickHandle(tx))
+    }
+
+    /// Returns a [`DiscoveryHandle`] for feeding matched mDNS or SSDP endpoints into this plugin.
+    pub fn with_discovery_handle(mut self) -> (Self, DiscoveryHandle) {
+        let (tx, rx) = mpsc::channel(32);
+        self.discovery_rx = Some(tokio::sync::Mutex::new(rx));
+        (self, DiscoveryHandle(tx))
     }
 
     fn path(&self, slug: &str) -> Option<Path> {
@@ -1692,6 +1911,42 @@ impl Adapter for PluginAdapter {
         self.apply(&ctx, restored);
         let health = totem_adapter_sdk::health::connection_report_for(&ctx);
 
+        let (push_tx, mut push_rx) = mpsc::channel::<PushFrame>(128);
+        let mut active_streams: BTreeSet<Option<String>> = BTreeSet::new();
+        let stream_shutdown = shutdown.clone();
+        let ensure_streams = |core: &EngineCore, active: &mut BTreeSet<Option<String>>| {
+            if self.derived.http.stream.is_none() {
+                return;
+            }
+            let hosts: BTreeSet<Option<String>> = match &self.derived.transport {
+                PluginTransport::CloudHttp { .. } => [None].into_iter().collect(),
+                _ => core
+                    .devices()
+                    .into_iter()
+                    .filter_map(|d| d.host)
+                    .map(Some)
+                    .collect(),
+            };
+            for host in hosts {
+                if active.contains(&host) {
+                    continue;
+                }
+                if let Ok(Some(target)) = core.stream_target(host.as_deref()) {
+                    if self.transport.open_push_stream(
+                        target.kind,
+                        target.url,
+                        target.headers,
+                        host.clone(),
+                        push_tx.clone(),
+                        stream_shutdown.clone(),
+                    ) {
+                        active.insert(host);
+                    }
+                }
+            }
+        };
+        ensure_streams(&core, &mut active_streams);
+
         let glob = PathGlob::new(format!("{}/**", self.manifest.owned_prefix.as_str()))?;
         let requests = ctx.subscribe(
             RouteFilter::new(GrantTarget::PathGlob(glob), SchemaPattern::Any).with_retained(false),
@@ -1709,6 +1964,10 @@ impl Adapter for PluginAdapter {
             Ticks::Manual(rx) => Some(rx.lock().await),
             Ticks::Every(_) => None,
         };
+        let mut discovered = match &self.discovery_rx {
+            Some(rx) => Some(rx.lock().await),
+            None => None,
+        };
 
         loop {
             let next_tick = async {
@@ -1724,6 +1983,15 @@ impl Adapter for PluginAdapter {
                     (None, None) => std::future::pending().await,
                 }
             };
+            let next_discovered = async {
+                match &mut discovered {
+                    Some(rx) => match rx.recv().await {
+                        Some(item) => item,
+                        None => std::future::pending().await,
+                    },
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -1735,8 +2003,28 @@ impl Adapter for PluginAdapter {
                     let Some(delivery) = delivery else { break };
                     self.serve(&ctx, &mut core, delivery).await;
                 }
+                Some(frame) = push_rx.recv() => {
+                    let events = core.apply_push_frame(frame.host.as_deref(), &frame.data);
+                    self.apply(&ctx, events);
+                }
+                (ip, port, reply) = next_discovered => {
+                    let result = match core.on_discovered_endpoint(ip, port) {
+                        Ok(DiscoveryJob::Probe { target, wire }) => {
+                            let timeout = self.derived.request_timeout;
+                            let probe_res = self.transport.exchange(&wire, timeout).await;
+                            let events = core.apply_probe(target.as_ref(), probe_res);
+                            self.apply(&ctx, events);
+                            ensure_streams(&core, &mut active_streams);
+                            Ok(())
+                        }
+                        Ok(DiscoveryJob::Broadcast { .. }) => Ok(()),
+                        Err(err) => Err(err),
+                    };
+                    let _ = reply.send(result);
+                }
                 done = next_tick => {
                     self.run_tick(&ctx, &mut core, &requests, &health).await;
+                    ensure_streams(&core, &mut active_streams);
                     if let Some(done) = done {
                         let _ = done.send(());
                     }
