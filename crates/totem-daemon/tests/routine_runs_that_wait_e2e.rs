@@ -354,3 +354,20 @@ async fn removing_a_routine_while_it_waits_says_it_was_cut_short() {
     assert_ne!(removed["cut_short"], json!(true), "{removed}");
     daemon.shutdown().await.expect("the hub stops");
 }
+
+/// A routine whose starting device is not in the hub (removed from the configuration) says so,
+/// rather than sitting on and never running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routine_whose_starting_device_is_gone_says_so() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.expect("the hub starts");
+    save(&daemon, plain("flow-gone", "/helpers/visitors", true, DESK, true)).await;
+    save(&daemon, plain("flow-here", GUEST, true, DESK, true)).await;
+    eventually("the missing device to be told", || async { last_run(&daemon, "flow-gone").await.is_some() }).await;
+    let run = last_run(&daemon, "flow-gone").await.unwrap();
+    assert_eq!(run.outcome, RunOutcome::Failed, "{run:?}");
+    assert!(run.summary.contains("/helpers/visitors"), "{}", run.summary);
+    assert!(run.summary.contains("not in the hub"), "{}", run.summary);
+    assert_eq!(last_run(&daemon, "flow-here").await, None, "a routine whose device is there says nothing");
+    daemon.shutdown().await.expect("the hub stops");
+}

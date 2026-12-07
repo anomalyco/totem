@@ -2561,6 +2561,30 @@ async fn run_flow_loop(
     }
     if sub.is_some() {
         stats.flows_listening.fetch_add(1, Ordering::Relaxed);
+        // A routine started by one device that is not in the hub (removed from the
+        // configuration, its integration gone) never runs: it says so rather than sitting on.
+        if let GrantTarget::ExactPath(path) = &spec.trigger_route.filter.target {
+            let known = ctx
+                .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
+                .ok()
+                .and_then(|token| ctx.open_session(&token).ok())
+                .and_then(|session| session.resolve_path(path))
+                .is_some();
+            if !known {
+                shared.record(
+                    &ctx,
+                    &spec,
+                    RoutineRun {
+                        outcome: RunOutcome::Failed,
+                        summary: format!(
+                            "Won't run: the device that starts it is not in the hub ({path}). Give it another device, or remove it."
+                        ),
+                        at: chrono::Utc::now(),
+                        due_at: None,
+                    },
+                );
+            }
+        }
     }
     let time_routine = timing::is_time_routine(&spec);
     let mut state = FlowRuntimeState::new();
