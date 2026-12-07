@@ -53,6 +53,10 @@ pub const DSK_PIN_LEN: usize = 5;
 /// `controller.begin_healing_network`.
 pub const REBUILD_ROUTES_MIN_SCHEMA_VERSION: u32 = 32;
 
+/// First Z-Wave JS Server schema version whose `controller.begin_inclusion` takes the
+/// `options` object (with a strategy) and that sends the S2 grant and PIN prompts.
+pub const S2_INCLUSION_MIN_SCHEMA_VERSION: u32 = 8;
+
 /// First Z-Wave JS Server schema version with `controller.cancel_secure_bootstrap_s2`.
 pub const CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION: u32 = 40;
 
@@ -531,6 +535,18 @@ pub enum ControllerError {
         /// The weak strategy.
         strategy: InclusionStrategy,
     },
+    /// The connected server is too old for this action.
+    #[error(
+        "the Z-Wave server speaks schema {schema_version}; '{action}' needs schema {needed} or later"
+    )]
+    ServerTooOld {
+        /// Refused action.
+        action: &'static str,
+        /// Negotiated schema version.
+        schema_version: u32,
+        /// Lowest schema version that supports the action.
+        needed: u32,
+    },
     /// A class the device did not ask for.
     #[error("the device did not ask for {0}, so it cannot be granted")]
     ClassNotRequested(SecurityClass),
@@ -551,6 +567,7 @@ impl ControllerError {
         match self {
             Self::IllegalTransition { .. } => "illegal_transition",
             Self::WeakSecurityNotApproved { .. } => "weak_security_not_approved",
+            Self::ServerTooOld { .. } => "server_too_old",
             Self::ClassNotRequested(_) => "class_not_requested",
             Self::DowngradeNotApproved { .. } => "downgrade_not_approved",
         }
@@ -894,6 +911,74 @@ fn route_map(
 }
 
 // ---------------------------------------------------------------------------
+// Controller state from the snapshot
+// ---------------------------------------------------------------------------
+
+/// The controller's own `inclusionState` (schema 14 and later).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServerInclusionState {
+    /// Not including or excluding.
+    #[default]
+    Idle,
+    /// Waiting for a device to include.
+    Including,
+    /// Waiting for a device to exclude.
+    Excluding,
+    /// Busy including or excluding a device; which one is not said.
+    Busy,
+    /// Listening for SmartStart devices.
+    SmartStart,
+    /// Missing or not a known code.
+    Unknown,
+}
+
+impl ServerInclusionState {
+    fn from_code(code: Option<i64>) -> Self {
+        match code {
+            Some(0) => Self::Idle,
+            Some(1) => Self::Including,
+            Some(2) => Self::Excluding,
+            Some(3) => Self::Busy,
+            Some(4) => Self::SmartStart,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// What the `start_listening` snapshot says the controller is doing, so a reconnect
+/// resumes from the server's word instead of assuming nothing is in progress.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ControllerSnapshot {
+    /// The controller's inclusion state.
+    pub inclusion: ServerInclusionState,
+    /// `true` while routes are being rebuilt (`isRebuildingRoutes`, or
+    /// `isHealNetworkActive` before schema 32).
+    pub rebuilding_routes: bool,
+}
+
+impl ControllerSnapshot {
+    /// Reads `state.controller`. Never fails: anything missing or unreadable counts as
+    /// "not in progress".
+    pub fn parse(controller: Option<&Value>) -> Self {
+        let Some(controller) = controller.and_then(Value::as_object) else {
+            return Self {
+                inclusion: ServerInclusionState::Unknown,
+                rebuilding_routes: false,
+            };
+        };
+        let flag = |key: &str| controller.get(key).and_then(Value::as_bool);
+        Self {
+            inclusion: ServerInclusionState::from_code(
+                controller.get("inclusionState").and_then(Value::as_i64),
+            ),
+            rebuilding_routes: flag("isRebuildingRoutes")
+                .or_else(|| flag("isHealNetworkActive"))
+                .unwrap_or(false),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Session state machine
 // ---------------------------------------------------------------------------
 
@@ -1066,6 +1151,27 @@ impl InclusionSession {
         }
     }
 
+    /// A session that resumes what the server's snapshot says is in progress.
+    ///
+    /// Inclusion mode resumes as `including` with the `default` strategy (the snapshot does
+    /// not say which), exclusion mode as `excluding`, and a route rebuild as
+    /// `rebuilding_routes`. `Busy` and `SmartStart` do not say what this client could stop,
+    /// so they resume as idle; the server refuses anything that does not fit.
+    pub fn resume(schema_version: u32, snapshot: ControllerSnapshot) -> Self {
+        let mut session = Self::for_schema_version(schema_version);
+        session.state = match snapshot.inclusion {
+            ServerInclusionState::Including => InclusionSessionState::Including {
+                strategy: InclusionStrategy::Default,
+            },
+            ServerInclusionState::Excluding => InclusionSessionState::Excluding,
+            _ if snapshot.rebuilding_routes => InclusionSessionState::Healing {
+                progress: BTreeMap::new(),
+            },
+            _ => InclusionSessionState::Idle,
+        };
+        session
+    }
+
     /// `true` when route rebuilding must use the pre-schema-32 command names.
     pub fn uses_legacy_route_names(&self) -> bool {
         self.schema_version < REBUILD_ROUTES_MIN_SCHEMA_VERSION
@@ -1099,6 +1205,13 @@ impl InclusionSession {
                     allow_weak_security,
                 },
             ) => {
+                if self.schema_version < S2_INCLUSION_MIN_SCHEMA_VERSION {
+                    return Err(ControllerError::ServerTooOld {
+                        action: "begin_inclusion",
+                        schema_version: self.schema_version,
+                        needed: S2_INCLUSION_MIN_SCHEMA_VERSION,
+                    });
+                }
                 if strategy.is_weak() && !allow_weak_security {
                     return Err(ControllerError::WeakSecurityNotApproved { strategy });
                 }
@@ -1838,6 +1951,93 @@ mod tests {
         );
         assert!(!old.uses_legacy_route_names());
         assert!(InclusionSession::for_schema_version(31).uses_legacy_route_names());
+    }
+
+    #[test]
+    fn servers_before_schema_8_cannot_include() {
+        let old = InclusionSession::for_schema_version(7);
+        assert_eq!(
+            old.plan(begin(InclusionStrategy::SecurityS2)),
+            Err(ControllerError::ServerTooOld {
+                action: "begin_inclusion",
+                schema_version: 7,
+                needed: 8
+            })
+        );
+        assert_eq!(
+            old.plan(begin(InclusionStrategy::Default))
+                .unwrap_err()
+                .code(),
+            "server_too_old"
+        );
+        // Exclusion and route rebuilding have no such limit.
+        assert!(old.plan(ControllerAction::BeginExclusion).is_ok());
+        assert!(old
+            .plan(ControllerAction::BeginRebuildingRoutes {
+                include_sleeping: false
+            })
+            .is_ok());
+        assert!(InclusionSession::for_schema_version(8)
+            .plan(begin(InclusionStrategy::SecurityS2))
+            .is_ok());
+    }
+
+    #[test]
+    fn a_reconnect_resumes_what_the_server_says_is_in_progress() {
+        let snapshot = |controller: Value| ControllerSnapshot::parse(Some(&controller));
+        let resumed = |controller: Value| {
+            InclusionSession::resume(MAX_SUPPORTED_SCHEMA_VERSION, snapshot(controller))
+                .state()
+                .clone()
+        };
+        assert_eq!(
+            resumed(json!({ "inclusionState": 1 })),
+            InclusionSessionState::Including {
+                strategy: InclusionStrategy::Default
+            }
+        );
+        assert_eq!(
+            resumed(json!({ "inclusionState": 2, "isRebuildingRoutes": true })),
+            InclusionSessionState::Excluding
+        );
+        assert_eq!(
+            resumed(json!({ "inclusionState": 0, "isRebuildingRoutes": true })),
+            InclusionSessionState::Healing {
+                progress: BTreeMap::new()
+            }
+        );
+        assert_eq!(
+            resumed(json!({ "isHealNetworkActive": true })),
+            InclusionSessionState::Healing {
+                progress: BTreeMap::new()
+            }
+        );
+        for idle in [
+            json!({ "inclusionState": 0 }),
+            json!({ "inclusionState": 3 }),
+            json!({ "inclusionState": 4 }),
+            json!({ "inclusionState": "including" }),
+            json!({ "isRebuildingRoutes": "yes" }),
+            json!([]),
+        ] {
+            assert_eq!(resumed(idle.clone()), InclusionSessionState::Idle, "{idle}");
+        }
+        assert_eq!(
+            ControllerSnapshot::parse(None).inclusion,
+            ServerInclusionState::Unknown
+        );
+        // The resumed session follows the same rules: stopping a resumed exclusion is legal.
+        let session = InclusionSession::resume(
+            MAX_SUPPORTED_SCHEMA_VERSION,
+            snapshot(json!({ "inclusionState": 2 })),
+        );
+        assert_eq!(
+            session
+                .plan(ControllerAction::StopExclusion)
+                .unwrap()
+                .command(),
+            &ControllerCommand::StopExclusion
+        );
     }
 
     #[test]

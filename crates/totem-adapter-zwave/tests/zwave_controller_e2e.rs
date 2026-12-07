@@ -11,6 +11,8 @@
 //!    requests never reach the server.
 //! 5. Route rebuild progress and completion, on current and older servers.
 //! 6. Malformed controller events and refused commands leave the session usable.
+//! 7. A reconnect resumes what the server's snapshot says is in progress; servers before
+//!    schema 8 refuse inclusion without a frame.
 
 use std::time::Duration;
 
@@ -779,17 +781,61 @@ async fn malformed_controller_events_and_refusals_leave_the_session_usable() {
 }
 
 #[tokio::test]
-async fn a_reconnect_resets_the_controller_session() {
+async fn a_reconnect_resumes_what_the_server_says_is_in_progress() {
     let mock = MockZwaveServer::start().await;
     let harness = start(&mock).await;
 
     ask_ok(&harness, json!({ "action": "begin_exclusion" })).await;
+    // The server is still in exclusion mode when the connection drops.
+    mock.set_controller_state(Some(
+        json!({ "inclusionState": 2, "isRebuildingRoutes": false }),
+    ));
     mock.drop_active_connections();
-    // The new connection starts with nothing in progress on this client's side.
     wait_for_sync(&mock, 2).await;
+    // While disconnected nothing is in progress on this client's side; the new connection
+    // resumes the server's exclusion mode, so it can still be stopped.
+    wait_for_status(&harness, json!({ "phase": "idle" })).await;
+    wait_for_status(&harness, json!({ "phase": "excluding" })).await;
+    let body = ask_ok(&harness, json!({ "action": "stop_exclusion" })).await;
+    assert_eq!(
+        body,
+        json!({ "phase": "idle", "last": { "kind": "exclusion_stopped" } })
+    );
+    assert_eq!(
+        command_names(&mock),
+        ["controller.begin_exclusion", "controller.stop_exclusion"]
+    );
+
+    // A server that reports nothing in progress resumes as idle.
+    mock.set_controller_state(Some(
+        json!({ "inclusionState": 0, "isRebuildingRoutes": false }),
+    ));
+    mock.drop_active_connections();
+    wait_for_sync(&mock, 3).await;
     wait_for_status(&harness, json!({ "phase": "idle" })).await;
     let body = ask_ok(&harness, json!({ "action": "begin_inclusion" })).await;
     assert_eq!(body, json!({ "phase": "including", "strategy": "default" }));
+
+    mock.shutdown();
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn servers_before_schema_8_refuse_inclusion_without_a_frame() {
+    let mock = MockZwaveServer::start().await;
+    mock.set_schema_versions(0, 7);
+    let harness = start(&mock).await;
+
+    let refused = ask_refused(
+        &harness,
+        json!({ "action": "begin_inclusion", "strategy": "security_s2" }),
+    )
+    .await;
+    assert_eq!(refused["code"], json!("server_too_old"));
+    assert!(commands(&mock).is_empty());
+    // Exclusion still works on such a server.
+    ask_ok(&harness, json!({ "action": "begin_exclusion" })).await;
+    assert_eq!(command_names(&mock), ["controller.begin_exclusion"]);
 
     mock.shutdown();
     harness.shutdown();

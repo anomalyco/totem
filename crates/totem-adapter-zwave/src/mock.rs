@@ -82,6 +82,8 @@ struct MockState {
     unknown_commands: BTreeSet<String>,
     /// Result payload for controller commands (default `{ "success": true }`).
     controller_result: Option<Value>,
+    /// `state.controller` sent with the `start_listening` snapshot, when set.
+    controller_state: Option<Value>,
 }
 
 /// Controllable handle to a running [`MockZwaveServer`].
@@ -120,6 +122,7 @@ impl MockZwaveServer {
             controller_commands: Vec::new(),
             unknown_commands: BTreeSet::new(),
             controller_result: None,
+            controller_state: None,
         }));
         let connections = Arc::new(AtomicUsize::new(0));
         let syncs = Arc::new(AtomicUsize::new(0));
@@ -240,6 +243,12 @@ impl MockZwaveServer {
     /// (`None` restores the default `{ "success": true }`).
     pub fn set_controller_result(&self, result: Option<Value>) {
         self.state.write().controller_result = result;
+    }
+
+    /// Sets the `state.controller` object sent with every later `start_listening` snapshot
+    /// (for example `{ "inclusionState": 2 }`), or removes it with `None`.
+    pub fn set_controller_state(&self, controller: Option<Value>) {
+        self.state.write().controller_state = controller;
     }
 
     /// Every controller-management command observed so far, in arrival order.
@@ -580,15 +589,28 @@ fn process_command(
             })
         }
         ClientCommand::StartListening { message_id } => {
-            let (nodes, raw_state) = {
+            let (nodes, raw_state, controller) = {
                 let state = state.read();
-                (state.nodes.clone(), state.raw_state.clone())
+                (
+                    state.nodes.clone(),
+                    state.raw_state.clone(),
+                    state.controller_state.clone(),
+                )
             };
             *listening = true;
             syncs.fetch_add(1, Ordering::SeqCst);
             let payload = match raw_state {
                 Some(raw) => json!({ "state": raw }),
-                None => json!({ "state": ZwaveState { nodes } }),
+                None => {
+                    let mut snapshot = json!({ "state": ZwaveState { nodes } });
+                    if let (Some(controller), Some(state)) = (
+                        controller,
+                        snapshot.get_mut("state").and_then(Value::as_object_mut),
+                    ) {
+                        state.insert("controller".to_string(), controller);
+                    }
+                    snapshot
+                }
             };
             ServerMessage::Result(ResultMessage {
                 message_id,

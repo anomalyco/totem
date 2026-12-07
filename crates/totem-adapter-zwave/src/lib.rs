@@ -69,9 +69,10 @@ pub use adapter::{
 };
 pub use controller::{
     ControllerAction, ControllerCommand, ControllerError, ControllerEvent, ControllerOutcome,
-    ControllerStatus, DskPin, DskPinError, InclusionSession, InclusionSessionState,
-    InclusionStrategy, PartialDsk, RouteRebuildStatus, SecurityClass, SecurityGrant,
-    REBUILD_ROUTES_MIN_SCHEMA_VERSION,
+    ControllerSnapshot, ControllerStatus, DskPin, DskPinError, InclusionSession,
+    InclusionSessionState, InclusionStrategy, PartialDsk, RouteRebuildStatus, SecurityClass,
+    SecurityGrant, ServerInclusionState, CANCEL_BOOTSTRAP_MIN_SCHEMA_VERSION,
+    REBUILD_ROUTES_MIN_SCHEMA_VERSION, S2_INCLUSION_MIN_SCHEMA_VERSION,
 };
 pub use protocol::{
     negotiate_schema_version, sanitize_path_segment, ClientCommand, HardwareFingerprint,

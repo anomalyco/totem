@@ -84,7 +84,7 @@ use totem_adapter_sdk::{
 
 use crate::controller::{
     controller_result_refused, ControllerAction, ControllerCommand, ControllerEvent,
-    InclusionSession, InclusionSessionState, UNKNOWN_COMMAND_ERROR_CODE,
+    ControllerSnapshot, InclusionSession, InclusionSessionState, UNKNOWN_COMMAND_ERROR_CODE,
 };
 use crate::protocol::{
     negotiate_schema_version, parse_server_message, sanitize_path_segment, ClientCommand,
@@ -974,7 +974,10 @@ enum PendingKind {
 
 /// A sent controller command and how to undo it if the server refuses.
 struct PendingController {
-    command: ControllerCommand,
+    /// Kept only for route-rebuild commands, which an older server may need to hear again
+    /// under their older name. Every other command (a PIN above all) is dropped, and its
+    /// memory overwritten, as soon as it is on the wire.
+    legacy_form: Option<ControllerCommand>,
     previous: InclusionSessionState,
     committed: InclusionSessionState,
     /// `true` when it went out under the pre-schema-32 route-rebuild name.
@@ -1241,7 +1244,7 @@ async fn run_session(
         "z-wave session ended before the command was sent",
     );
 
-    let (mut next_id, schema_version) =
+    let (mut next_id, schema_version, controller_snapshot) =
         match perform_handshake(&mut *conn, deps.rt, deps.topology, deps.cfg).await {
             Ok(handshake) => handshake,
             Err(err) => {
@@ -1257,8 +1260,9 @@ async fn run_session(
             }
         };
 
-    // A new connection starts with nothing in progress on this client's side.
-    let session = InclusionSession::for_schema_version(schema_version);
+    // A new connection resumes what the server says is in progress (inclusion mode,
+    // exclusion mode, a route rebuild), not what the previous connection last saw.
+    let session = InclusionSession::resume(schema_version, controller_snapshot);
     let mut live = Live {
         legacy_routes: session.uses_legacy_route_names(),
         session,
@@ -1369,7 +1373,7 @@ async fn run_session(
                         let committed = live.session.state().clone();
                         publish_status(deps.controller, &live.session);
                         PendingKind::Controller(PendingController {
-                            command: sent,
+                            legacy_form: sent.has_legacy_form().then_some(sent),
                             previous,
                             committed,
                             legacy: live.legacy_routes,
@@ -1395,7 +1399,10 @@ async fn run_session(
                         // the old way, and keep using the old names on this connection.
                         live.legacy_routes = true;
                         let message_id = alloc_id(&mut next_id);
-                        let frame = resend.controller.command.to_client_command(message_id, true);
+                        let Some(command) = resend.controller.legacy_form.as_ref() else {
+                            continue;
+                        };
+                        let frame = command.to_client_command(message_id, true);
                         let text = match serde_json::to_string(&frame) {
                             Ok(text) => text,
                             Err(err) => {
@@ -1445,7 +1452,8 @@ async fn run_session(
 }
 /// Runs `version -> initialize -> start_listening` and projects the snapshot.
 ///
-/// Returns the next free command identifier and the negotiated schema version. A
+/// Returns the next free command identifier, the negotiated schema version and what the
+/// snapshot says the controller is doing. A
 /// structurally unusable snapshot is an error: the session must not be reported as synced
 /// when nothing could be projected.
 async fn perform_handshake(
@@ -1453,7 +1461,7 @@ async fn perform_handshake(
     rt: &AdapterRuntime,
     topology: &RwLock<Topology>,
     cfg: &ZwaveConfig,
-) -> SdkResult<(u64, u32)> {
+) -> SdkResult<(u64, u32, ControllerSnapshot)> {
     let version = read_version(conn, cfg.connect_timeout.max(Duration::from_secs(1))).await?;
     let schema_version =
         negotiate_schema_version(version.min_schema_version, version.max_schema_version)
@@ -1484,12 +1492,13 @@ async fn perform_handshake(
     .await?;
 
     let state_value = result.get("state").cloned().unwrap_or(result);
+    let controller = ControllerSnapshot::parse(state_value.get("controller"));
     let state = ZwaveState::from_json(state_value).map_err(|err| {
         SdkError::Protocol(format!("z-wave state snapshot could not be parsed: {err}"))
     })?;
     apply_state(rt, topology, &state, cfg);
 
-    Ok((next_id, schema_version))
+    Ok((next_id, schema_version, controller))
 }
 
 async fn read_version(conn: &mut dyn WsConnection, timeout: Duration) -> SdkResult<VersionMessage> {
@@ -1687,7 +1696,7 @@ fn finish_controller_command(
 ) -> Option<Resend> {
     if !result.success
         && !pending.legacy
-        && pending.command.has_legacy_form()
+        && pending.legacy_form.is_some()
         && result.error_code.as_deref() == Some(UNKNOWN_COMMAND_ERROR_CODE)
     {
         tracing::info!("The Z-Wave server is older; rebuilding routes with its older command");
