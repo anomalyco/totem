@@ -15,8 +15,29 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The only runtime dependencies the core may have.
-const ALLOWED_DEPENDENCIES: &[&str] = &["thiserror"];
+/// The only runtime dependencies the core may have: `thiserror`, and vetted RustCrypto
+/// crates (MIT OR Apache-2.0) for primitives. No curve, field or cipher arithmetic is written
+/// in this crate.
+const ALLOWED_DEPENDENCIES: &[&str] = &[
+    "aes",
+    "ccm",
+    "der",
+    "ecdsa",
+    "hkdf",
+    "hmac",
+    "p256",
+    "pbkdf2",
+    "rand_core",
+    "sha2",
+    "thiserror",
+    "x509-cert",
+    "zeroize",
+];
+
+/// Dependencies whose default features reach for OS entropy (`getrandom`) or `std`; the
+/// core takes randomness only through an injected `rand_core::CryptoRng`.
+const MUST_DISABLE_DEFAULT_FEATURES: &[&str] =
+    &["ccm", "p256", "pbkdf2", "sha2", "x509-cert", "ecdsa"];
 
 /// Crates that would turn the core into something with I/O or a runtime. Checked anywhere in
 /// the manifest, so a dev, build or target-specific dependency cannot bring them in either.
@@ -79,6 +100,16 @@ const ALLOWED_USE_ROOTS: &[&str] = &[
     "super::",
     "self::",
     "thiserror",
+    "aes::",
+    "ccm::",
+    "der::",
+    "hkdf::",
+    "hmac::",
+    "p256::",
+    "rand_core::",
+    "sha2::",
+    "x509_cert::",
+    "zeroize::",
 ];
 
 /// Lints `src/lib.rs` must deny outside tests.
@@ -162,6 +193,25 @@ fn dependencies_are_exactly_the_allowlist() {
         !crate_root().join("build.rs").exists(),
         "the pure core has no build script"
     );
+}
+
+#[test]
+fn crypto_dependencies_do_not_pull_os_entropy() {
+    let text = fs::read_to_string(crate_root().join("Cargo.toml")).unwrap();
+    for name in MUST_DISABLE_DEFAULT_FEATURES {
+        let line = text
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{name} =")))
+            .unwrap_or_else(|| panic!("{name} is not a dependency"));
+        assert!(
+            line.contains("default-features = false"),
+            "{name} must disable default features (they enable getrandom or std): {line}"
+        );
+        assert!(
+            !line.contains("getrandom") && !line.contains("\"std\""),
+            "{name} must not enable getrandom or std: {line}"
+        );
+    }
 }
 
 #[test]
