@@ -30,7 +30,7 @@ CARGO_PROFILE_RELEASE_DEBUG=0 \
 CARGO_PROFILE_RELEASE_STRIP=debuginfo \
 RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
 CARGO_TARGET_DIR=$target_dir \
-    "$cargo" build --manifest-path "$ui_dir/Cargo.toml" --lib --release --target wasm32-unknown-unknown
+    "$cargo" build --locked --manifest-path "$ui_dir/Cargo.toml" --lib --release --target wasm32-unknown-unknown
 
 wasm=$target_dir/wasm32-unknown-unknown/release/totem_ui.wasm
 staging=$(mktemp -d "${TMPDIR:-/tmp}/totem-web.XXXXXX")

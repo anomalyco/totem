@@ -22,7 +22,6 @@
 # 18. Exfiltration Triangle gate        -> belt-and-braces jq re-assertion of the secret/egress invariant.
 # 19. Capability-diff gate              -> proves the diff gate runs cleanly on the signed manifest.
 # 20. Stage + upload build artifacts    -> signed manifest, bundle and verify report for 7 days.
-# 21. Attest build provenance           -> OIDC-signed, publicly verifiable statement on release.
 #
 # Nothing here needs a human reviewer: every gate is a deterministic check over bytes.
 #
@@ -53,7 +52,6 @@ on:
   push:
     branches:
       - dev
-      - main
       - 'ci/**'
     paths:
       - 'crates/totem-registry/**'
@@ -69,10 +67,8 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/verify-adapter.yml'
   workflow_dispatch:
-  release:
-    types: [published]
 
-# Least privilege: read-only by default. Only the attestation job elevates.
+# Least privilege: read-only by default.
 permissions:
   contents: read
 
@@ -125,7 +121,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Checkout with full history
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -142,7 +138,7 @@ jobs:
           cargo clippy --version
 
       - name: Cache cargo dependency sources
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -683,35 +679,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the signed manifest, bundle and verify report
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: totem-adapter-package
           path: ci-artifacts/
           if-no-files-found: error
           retention-days: 7
-
-  attest:
-    name: Attest build provenance
-    needs: verify
-    # Elevated job: it mints an OIDC token, so it must never attest code that nobody has
-    # reviewed. It runs only for release events.
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      id-token: write
-      attestations: write
-      contents: read
-    steps:
-      - name: Download the staged release documents
-        uses: actions/download-artifact@v7
-        with:
-          name: totem-adapter-package
-          path: attest-subject
-
-      - name: Attest build provenance for the bundle and signed manifest
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            attest-subject/plugin-bundle.tar
-            attest-subject/package.signed.json
