@@ -71,8 +71,13 @@
 //!
 //! [`AladdinPollState`] remembers which doors the last complete list contained. When a later
 //! successful, non-empty list no longer contains one, the poll emits [`ThingDelta::Remove`] for
-//! it, so a door removed from the account stops looking live. A failed poll, an empty list and a
-//! single-door status body never remove anything: none of them is evidence that a door is gone.
+//! it, so a door removed from the account stops looking live. A failed poll, an empty list, a
+//! single-door status body and a list with any record the codec had to skip (an invalid id, a
+//! missing door index, a device without its `doors` field) never remove anything: none of them
+//! is evidence that a door is gone.
+//!
+//! This memory lives only in the running process. A door removed from the account while the hub
+//! is down was never seen by this process, so it is not removed after a restart.
 
 use std::collections::BTreeSet;
 
@@ -202,7 +207,8 @@ pub struct GenieDoor {
     /// Optional human-readable label. Never used as an identifier.
     #[serde(default)]
     pub name: Option<String>,
-    /// Vendor status word: `open`, `closed`, `opening`, `closing` or `unknown`.
+    /// Vendor status word: `open`, `closed`, `opening`, `closing`, `timeout_opening`,
+    /// `timeout_closing` or `unknown`.
     pub status: String,
     /// Vendor link word: `connected`, `paired` or `not_config`.
     #[serde(default)]
@@ -241,7 +247,8 @@ pub struct GenieDeviceDoor {
     /// Optional human-readable label. Never used as an identifier.
     #[serde(default)]
     pub name: Option<String>,
-    /// Vendor status word: `open`, `closed`, `opening`, `closing` or `unknown`.
+    /// Vendor status word: `open`, `closed`, `opening`, `closing`, `timeout_opening`,
+    /// `timeout_closing` or `unknown`.
     #[serde(default)]
     pub status: Option<String>,
     /// Vendor link word: `connected`, `paired` or `not_config`.
@@ -264,9 +271,11 @@ pub struct GenieDevice {
     /// Device-level status, used only when a nested door omits its own.
     #[serde(default)]
     pub status: Option<String>,
-    /// Every door the device exposes.
-    #[serde(default)]
-    pub doors: Vec<GenieDeviceDoor>,
+    /// Every door the device exposes. `None` when the body omits the field, which is not the
+    /// same as an explicit empty list: a device without its door list makes the whole poll
+    /// incomplete, so no door is removed on its account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doors: Option<Vec<GenieDeviceDoor>>,
 }
 
 /// Body of the Genie Partner API device-list response.
@@ -320,9 +329,11 @@ pub struct MobileDevice {
     /// Optional human-readable label. Never used as an identifier.
     #[serde(default)]
     pub name: Option<String>,
-    /// Every door the device exposes.
-    #[serde(default)]
-    pub doors: Vec<MobileDoor>,
+    /// Every door the device exposes. `None` when the body omits the field, which is not the
+    /// same as an explicit empty list: a device without its door list makes the whole poll
+    /// incomplete, so no door is removed on its account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doors: Option<Vec<MobileDoor>>,
 }
 
 /// Body of the mobile API Gateway device-list response.
@@ -812,9 +823,9 @@ impl AladdinPollState {
     /// Folds the doors one successful poll contained into the next state.
     ///
     /// Only a complete, non-empty list removes a door: each door the previous state held that
-    /// the list no longer contains gets a [`ThingDelta::Remove`], in key order. An empty list or
-    /// a partial body (a single door) removes nothing and only adds what it saw, because neither
-    /// is evidence that a door left the account.
+    /// the list no longer contains gets a [`ThingDelta::Remove`], in key order. An empty list, a
+    /// partial body (a single door) or a list with a skipped record removes nothing and only adds
+    /// what it saw, because none of them is evidence that a door left the account.
     fn next(
         &self,
         present: BTreeSet<String>,
@@ -1201,7 +1212,7 @@ impl AladdinCodec {
                     if device.device_id != expected.device_id {
                         continue;
                     }
-                    for door in device.doors {
+                    for door in device.doors.into_iter().flatten() {
                         if door.door_number == expected.door_number {
                             return Ok(mobile_cover(&door));
                         }
@@ -1264,6 +1275,8 @@ impl PollAdapter for AladdinCodec {
         let mut deltas = Vec::new();
         let mut present = BTreeSet::new();
         // Whether this body is the whole door list, so a missing door really left the account.
+        // Any record this poll had to skip (an invalid id, a missing index, a device without its
+        // door list) clears it: an undecodable record is not evidence that its door is gone.
         let mut complete = true;
         match self.mode {
             AladdinApiMode::LegacyRest => {
@@ -1273,6 +1286,7 @@ impl PollAdapter for AladdinCodec {
                     })?;
                 for door in list.doors {
                     if validate_door_id(&door.id).is_err() {
+                        complete = false;
                         continue;
                     }
                     let key = self.thing_key_for_door(&door.id)?;
@@ -1281,8 +1295,8 @@ impl PollAdapter for AladdinCodec {
                 }
             }
             AladdinApiMode::GenieOAuth2 => {
-                let (doors, is_list) = genie_doors_from_body(body)?;
-                complete = is_list;
+                let (doors, whole_list) = genie_doors_from_body(body)?;
+                complete = whole_list;
                 for (door_ref, cover) in doors {
                     let key = self.thing_key_for_door(&door_ref.key_segment())?;
                     deltas.push(self.cover_delta(&key, &cover)?);
@@ -1296,11 +1310,17 @@ impl PollAdapter for AladdinCodec {
                     })?;
                 for device in list.devices {
                     if validate_door_id(&device.device_id).is_err() {
+                        complete = false;
                         continue;
                     }
-                    for door in device.doors {
+                    let Some(device_doors) = device.doors else {
+                        complete = false;
+                        continue;
+                    };
+                    for door in device_doors {
                         let Ok(door_ref) = DoorRef::new(device.device_id.clone(), door.door_number)
                         else {
+                            complete = false;
                             continue;
                         };
                         let key = self.thing_key_for_door(&door_ref.key_segment())?;
@@ -1486,13 +1506,16 @@ impl PollAdapter for AladdinCodec {
 ///
 /// The current vendor surface is device-oriented: `{"devices":[{"id":…,"doors":[…]}]}`. A flat
 /// `{"doors":[{…}]}` list from an earlier revision is still accepted, and so is a single door
-/// object, so a recorded fixture never has to be rewritten to keep decoding. A door with a
-/// hostile device id or an out-of-range index is skipped rather than aborting the whole list.
+/// object, so a recorded-shape fixture never has to be rewritten to keep decoding. A door with a
+/// hostile device id or an out-of-range or missing index is skipped rather than aborting the
+/// whole list.
+///
+/// The returned flag says whether the body is the whole door list. It is `true` only for a list
+/// (either shape) in which every record decoded and every device carried its `doors` field. A
+/// single door object, a list with a skipped record or a device without its door list gives
+/// `false`, because none of them is evidence that a door missing from it left the account.
 ///
 /// # Errors
-///
-/// The flag is `true` for a list (either shape) and `false` for a single door object, which is
-/// never the whole account and so never evidence that another door is gone.
 ///
 /// [`AlgebraError::Decode`] when the body is none of the accepted shapes.
 #[allow(clippy::type_complexity)]
@@ -1501,9 +1524,15 @@ fn genie_doors_from_body(
 ) -> Result<(Vec<(DoorRef, CoverPayload)>, bool), AlgebraError> {
     if let Ok(list) = serde_json::from_slice::<GenieDeviceListResponse>(body) {
         let mut doors = Vec::new();
+        let mut complete = true;
         for device in list.devices {
-            for door in device.doors {
+            let Some(device_doors) = device.doors else {
+                complete = false;
+                continue;
+            };
+            for door in device_doors {
                 let Ok(door_ref) = DoorRef::new(device.id.clone(), door.index) else {
+                    complete = false;
                     continue;
                 };
                 let status = door
@@ -1517,13 +1546,15 @@ fn genie_doors_from_body(
                 ));
             }
         }
-        return Ok((doors, true));
+        return Ok((doors, complete));
     }
 
     if let Ok(list) = serde_json::from_slice::<GenieDoorListResponse>(body) {
         let mut doors = Vec::new();
+        let mut complete = true;
         for door in list.doors {
             let Ok(door_ref) = DoorRef::new(door.device_id, door.door_number) else {
+                complete = false;
                 continue;
             };
             doors.push((
@@ -1535,7 +1566,7 @@ fn genie_doors_from_body(
                 ),
             ));
         }
-        return Ok((doors, true));
+        return Ok((doors, complete));
     }
 
     if let Ok(door) = serde_json::from_slice::<GenieDoor>(body) {
@@ -3304,5 +3335,169 @@ mod tests {
             .decode_command_response(&state, &key("doors/dev-1-1"), 200, b"")
             .expect("an accepted command decodes");
         assert_eq!(after, state);
+    }
+
+    /// Polls `first` then `second` and asserts the second removes nothing, still reports
+    /// `upserted` doors and still remembers every door the first one saw.
+    fn assert_skipped_record_removes_nothing(
+        codec: &AladdinCodec,
+        first: &[u8],
+        second: &[u8],
+        upserted: usize,
+        why: &str,
+    ) -> AladdinPollState {
+        let mode = codec.mode();
+        let (state, _) = codec.decode_poll(&NO_STATE, 200, first).expect("decodes");
+        let before: Vec<String> = state.seen_doors().map(str::to_string).collect();
+        assert_eq!(before.len(), 2, "{mode:?} {why}: baseline sees two doors");
+
+        let (state, deltas) = codec
+            .decode_poll(&state, 200, second)
+            .unwrap_or_else(|err| panic!("{mode:?} {why}: {err:?}"));
+        assert!(
+            !deltas
+                .iter()
+                .any(|delta| matches!(delta, ThingDelta::Remove { .. })),
+            "{mode:?} {why}: a skipped record removes nothing: {deltas:?}"
+        );
+        assert_eq!(upserts(&deltas).len(), upserted, "{mode:?} {why}");
+        assert_eq!(
+            state.seen_doors().map(str::to_string).collect::<Vec<_>>(),
+            before,
+            "{mode:?} {why}: every door is still remembered"
+        );
+        state
+    }
+
+    #[test]
+    fn a_partner_door_without_an_index_never_removes_a_door() {
+        let codec = AladdinCodec::genie_oauth2();
+        let both: &[u8] = br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"index":2,"status":"open"}]}]}"#;
+        for (second, why) in [
+            (
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"status":"open"}]}]}"#.as_slice(),
+                "missing index",
+            ),
+            (
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"idx":2,"status":"open"}]}]}"#.as_slice(),
+                "renamed index",
+            ),
+            (
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"index":4000,"status":"open"}]}]}"#.as_slice(),
+                "out-of-range index",
+            ),
+        ] {
+            assert_skipped_record_removes_nothing(&codec, both, second, 1, why);
+        }
+
+        // Once the list is whole again, a door that really left is still removed.
+        let state = assert_skipped_record_removes_nothing(
+            &codec,
+            both,
+            br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"},{"status":"open"}]}]}"#,
+            1,
+            "missing index",
+        );
+        let (_, deltas) = codec
+            .decode_poll(
+                &state,
+                200,
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]}]}"#,
+            )
+            .expect("decodes");
+        assert_eq!(
+            deltas.last(),
+            Some(&ThingDelta::Remove {
+                key: key("doors/dev-1-2")
+            })
+        );
+    }
+
+    #[test]
+    fn a_device_without_its_doors_field_never_removes_a_door() {
+        let partner = AladdinCodec::genie_oauth2();
+        let partner_both: &[u8] = br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"dev-2","doors":[{"index":1,"status":"open"}]}]}"#;
+        assert_skipped_record_removes_nothing(
+            &partner,
+            partner_both,
+            br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"dev-2","status":"open"}]}"#,
+            1,
+            "partner device without doors",
+        );
+
+        let mobile = AladdinCodec::genie_mobile();
+        let mobile_both: &[u8] = br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"dev-2","doors":[{"door_number":1,"door_status":1}]}]}"#;
+        assert_skipped_record_removes_nothing(
+            &mobile,
+            mobile_both,
+            br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"dev-2"}]}"#,
+            1,
+            "mobile device without doors",
+        );
+
+        // An explicit empty door list is the device saying it has no doors, so the list is
+        // still whole and the door it lost is removed.
+        for (codec, both, emptied) in [
+            (
+                partner,
+                partner_both,
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"dev-2","doors":[]}]}"#.as_slice(),
+            ),
+            (
+                mobile,
+                mobile_both,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"dev-2","doors":[]}]}"#.as_slice(),
+            ),
+        ] {
+            let (state, _) = codec.decode_poll(&NO_STATE, 200, both).expect("decodes");
+            let (_, deltas) = codec.decode_poll(&state, 200, emptied).expect("decodes");
+            assert_eq!(
+                deltas.last(),
+                Some(&ThingDelta::Remove {
+                    key: key("doors/dev-2-1")
+                }),
+                "{:?}",
+                codec.mode()
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_id_next_to_a_valid_door_never_removes_a_door() {
+        let cases: [(AladdinCodec, &[u8], &[u8], &str); 5] = [
+            (
+                AladdinCodec::new(),
+                br#"{"doors":[{"id":"bay-1","state":"closed"},{"id":"bay-2","state":"open"}]}"#,
+                br#"{"doors":[{"id":"bay-1","state":"closed"},{"id":"bad.id","state":"open"}]}"#,
+                "legacy door id",
+            ),
+            (
+                AladdinCodec::genie_oauth2(),
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"dev-2","doors":[{"index":1,"status":"open"}]}]}"#,
+                br#"{"devices":[{"id":"dev-1","doors":[{"index":1,"status":"closed"}]},{"id":"../escape","doors":[{"index":1,"status":"open"}]}]}"#,
+                "partner device id",
+            ),
+            (
+                AladdinCodec::genie_oauth2(),
+                br#"{"doors":[{"device_id":"dev-1","door_number":1,"status":"closed"},{"device_id":"dev-2","door_number":1,"status":"open"}]}"#,
+                br#"{"doors":[{"device_id":"dev-1","door_number":1,"status":"closed"},{"device_id":"bad.id","door_number":1,"status":"open"}]}"#,
+                "flat partner device id",
+            ),
+            (
+                AladdinCodec::genie_mobile(),
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"dev-2","doors":[{"door_number":1,"door_status":1}]}]}"#,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4}]},{"device_id":"bad.id","doors":[{"door_number":1,"door_status":1}]}]}"#,
+                "mobile device id",
+            ),
+            (
+                AladdinCodec::genie_mobile(),
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4},{"door_number":2,"door_status":1}]}]}"#,
+                br#"{"devices":[{"device_id":"dev-1","doors":[{"door_number":1,"door_status":4},{"door_number":0,"door_status":1}]}]}"#,
+                "mobile door number",
+            ),
+        ];
+        for (codec, both, second, why) in cases {
+            assert_skipped_record_removes_nothing(&codec, both, second, 1, why);
+        }
     }
 }
