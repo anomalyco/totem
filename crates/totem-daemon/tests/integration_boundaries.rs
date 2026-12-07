@@ -46,6 +46,12 @@ const PLATFORM: &[(&str, &str)] = &[
     ),
 ];
 
+/// Each native integration shell may depend on its own sans-IO protocol core crate, and no other.
+const OWNED_PROTOCOL_CORE: &[(&str, &str)] = &[
+    ("totem-adapter-matter", "totem-matter"),
+    ("totem-adapter-zigbee", "totem-zigbee"),
+];
+
 /// Integrations that are themselves platform, with the Totem crates each may use instead.
 const PLATFORM_ITSELF: &[(&str, &[&str], &str)] = &[
     (
@@ -277,7 +283,12 @@ fn dependency_violations(
             None if integrations.contains(dep) && !PLATFORM.iter().any(|(p, _)| p == dep) => {
                 declared.contains(dep)
             }
-            None => PLATFORM.iter().any(|(platform, _)| platform == dep),
+            None => {
+                PLATFORM.iter().any(|(platform, _)| platform == dep)
+                    || OWNED_PROTOCOL_CORE
+                        .iter()
+                        .any(|(adapter, core)| *adapter == name && *core == dep)
+            }
         };
         if !allowed {
             let why = if integrations.contains(dep) {
