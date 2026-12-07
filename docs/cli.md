@@ -463,6 +463,11 @@ Each option of `totem` and `totemd`, command by command. `totem <command> --help
 - `totem integrations change <name> --set <key>=<value>`, `--clear <key>`, `--add <list>.<setting>=<value>`, `--remove <list>.<device>`, `--secret-env <key>=<variable>`, `--secret-stdin <key>`: change, clear, add or remove settings, devices and passwords.
 - `totem integrations remove <name> --yes` removes it without asking.
 
+**Plugins**
+
+- `totem plugins install <DIR> --data-dir <PATH>`, `totem plugins list --data-dir <PATH>` and `totem plugins remove <id> --data-dir <PATH>`: the hub's data folder, whose `plugins` folder they use (the one in the hub's `totem.toml` unless you say).
+- `totem plugins install <DIR> --yes`: install an update that may reach more than the copy installed now, without asking.
+
 **`totemd`**
 
 - `totemd --config <PATH>`: the configuration file to use instead of the places `totemd` looks (every `totemd` command takes it).

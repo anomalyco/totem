@@ -16,10 +16,11 @@
 //! `encodeCommand` means the device cannot do that, and `refuse("why")` says the device said no.
 //!
 //! What the codec cannot do is the point: it has no network, no files, no environment, no
-//! `require` and no `crypto`. `Date` reads the host's time for this call and `Math.random()`
-//! is seeded by the host, so the same inputs always give the same bytes. Every call runs under
-//! [`codec_limits`]: 50 ms of CPU at a stretch, 100 ms in all, 4 MiB of heap, values 32 deep and
-//! 128 KiB of answer.
+//! `require` and no `crypto`. `Date` reads the host's time for this call, with local time in
+//! UTC whatever the host's zone, and `Math.random()` is seeded by the host, so the same inputs
+//! give the same bytes on every host. Every call runs under [`codec_limits`]: 50 ms of CPU at a
+//! stretch, 100 ms in all, 4 MiB of heap (typed arrays included), values 32 deep and 128 KiB of
+//! answer.
 
 use parking_lot::Mutex;
 use psychoscript::{
@@ -75,10 +76,59 @@ pub struct Exports {
     pub encode_command: bool,
 }
 
-// What a codec must never reach is shadowed for the whole program, and the codec runs inside a
-// function that starts on its own first line, so an error's line number is the codec's own.
-const PRELUDE: &str =
-    "const crypto = undefined, require = undefined, __codec = (function (refuse) {";
+// What a codec must never reach is shadowed for the whole program, typed-array backing stores are
+// metered against MAX_HEAP_BYTES before allocation, local Date operations are pinned to UTC, and
+// the codec runs inside a function that starts on its own first line (no newlines here), so an
+// error's line number is the codec's own.
+const PRELUDE: &str = concat!(
+    r#"const crypto = undefined, require = undefined, __HEAP = {}, __s = (() => { "#,
+    r#"let __used = 0; "#,
+    r#"const __charge = (n) => { if (typeof n === "number" && n > 0) { if (__used + n > 4194304) { const e = new RangeError("heap"); e.__totemHeap = __HEAP; throw e; } __used += n; } }; "#,
+    r#"const __AB = ArrayBuffer; "#,
+    r#"class __WrapAB { constructor(n) { __charge(Number(n)); return new __AB(n); } } "#,
+    r#"__WrapAB.isView = __AB.isView; "#,
+    r#"const __abSlice = __AB.prototype.slice; "#,
+    r#"if (typeof __abSlice === "function") __AB.prototype.slice = function (a, b) { const r = __abSlice.call(this, a, b); __charge(r.byteLength); return r; }; "#,
+    r#"const __TE = typeof TextEncoder === "function" ? TextEncoder.prototype : null; if (__TE && typeof __TE.encode === "function") { const __teEnc = __TE.encode; __TE.encode = function (s) { const r = __teEnc.call(this, s); __charge(r.byteLength); return r; }; } "#,
+    r#"const __wrapTA = (C) => { "#,
+    r#"if (typeof C !== "function") return C; "#,
+    r#"const bpe = C.BYTES_PER_ELEMENT || 1; "#,
+    r#"class T { constructor(...a) { "#,
+    r#"if (a.length > 0 && a[0] instanceof __AB) return new C(...a); "#,
+    r#"if (a.length > 0 && typeof a[0] === "number") __charge(a[0] * bpe); "#,
+    r#"else if (a.length > 0 && a[0] != null && typeof a[0].length === "number") __charge(a[0].length * bpe); "#,
+    r#"const r = new C(...a); "#,
+    r#"if (!(a.length > 0 && (typeof a[0] === "number" || (a[0] != null && typeof a[0].length === "number")))) __charge(r.byteLength); "#,
+    r#"return r; "#,
+    r#"} } "#,
+    r#"T.BYTES_PER_ELEMENT = bpe; "#,
+    r#"if (typeof C.from === "function") T.from = function (...a) { if (a[0] != null && typeof a[0].length === "number") __charge(a[0].length * bpe); const r = C.from(...a); if (!(a[0] != null && typeof a[0].length === "number")) __charge(r.byteLength); return r; }; "#,
+    r#"if (typeof C.of === "function") T.of = function (...a) { __charge(a.length * bpe); return C.of(...a); }; "#,
+    r#"for (const k of ["fromBase64", "fromHex"]) if (typeof C[k] === "function") T[k] = function (...a) { const r = C[k](...a); __charge(r.byteLength); return r; }; "#,
+    r#"const sl = C.prototype && C.prototype.slice; "#,
+    r#"if (typeof sl === "function" && !sl.__totem) { const ws = function (...a) { const r = sl.apply(this, a); __charge(r.byteLength); return r; }; ws.__totem = true; C.prototype.slice = ws; } "#,
+    r#"return T; "#,
+    r#"}; "#,
+    r#"const __Buf = typeof Buffer === "undefined" ? undefined : (() => { "#,
+    r#"const B = Buffer, W = Object.create(B); "#,
+    r#"for (const k of ["alloc", "allocUnsafe", "allocUnsafeSlow"]) if (typeof B[k] === "function") W[k] = function (n, ...r) { __charge(Number(n)); return B[k](n, ...r); }; "#,
+    r#"if (typeof B.from === "function") W.from = function (...a) { if (a[0] instanceof __AB) return B.from(...a); const r = B.from(...a); __charge(r.byteLength); return r; }; "#,
+    r#"if (typeof B.concat === "function") W.concat = function (list, total) { if (typeof total === "number") __charge(total); else if (Array.isArray(list)) { let s = 0; for (const x of list) s += x ? x.byteLength || x.length || 0 : 0; __charge(s); } return B.concat(list, total); }; "#,
+    r#"return W; "#,
+    r#"})(); "#,
+    r#"const __D = Date, __P = __D.prototype; "#,
+    r#"const __days = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"], __months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"], __p2 = (n) => (n < 10 ? "0" : "") + n; "#,
+    r#"__P.getTimezoneOffset = function () { return 0; }; "#,
+    r#"for (const k of ["FullYear","Month","Date","Day","Hours","Minutes","Seconds","Milliseconds"]) { __P["get" + k] = __P["getUTC" + k]; if (k !== "Day") __P["set" + k] = __P["setUTC" + k]; } "#,
+    r#"__P.toDateString = function () { const t = this.getTime(); if (!Number.isFinite(t)) return "Invalid Date"; const y = this.getUTCFullYear(); return __days[this.getUTCDay()] + " " + __months[this.getUTCMonth()] + " " + __p2(this.getUTCDate()) + " " + (y < 0 ? "-" + String(-y).padStart(4, "0") : String(y).padStart(4, "0")); }; "#,
+    r#"__P.toTimeString = function () { const t = this.getTime(); if (!Number.isFinite(t)) return "Invalid Date"; return __p2(this.getUTCHours()) + ":" + __p2(this.getUTCMinutes()) + ":" + __p2(this.getUTCSeconds()) + " GMT+0000 (Coordinated Universal Time)"; }; "#,
+    r#"for (const k of ["toLocaleString","toLocaleDateString","toLocaleTimeString"]) { const orig = __P[k]; if (typeof orig === "function") __P[k] = function (loc, opts) { if (opts && opts.timeZone !== undefined) return orig.call(this, loc, opts); return orig.call(this, loc, Object.assign({ timeZone: "UTC" }, opts)); }; } "#,
+    r#"const __parseDate = (s) => { const t = String(s).trim(); if (/^[+-]?\d{4,6}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(t)) return __D.parse(t + "Z"); if (!/([Zz]|[+-]\d{2}:?\d{2}|\b(GMT|UTC|UT|[ECMP][SD]T)\b)\s*$/i.test(t) && !/^[+-]?\d{4,6}(-\d{2}(-\d{2})?)?$/.test(t)) { const g = __D.parse(t + " GMT"); if (Number.isFinite(g)) return g; } return __D.parse(t); }; "#,
+    r#"class __UtcDate { constructor(...a) { if (a.length === 0) return new __D(); if (a.length === 1) { let v = a[0]; if (v instanceof __D) return new __D(v.getTime()); if (v !== null && typeof v === "object") { const p = typeof v.valueOf === "function" ? v.valueOf() : v; v = (p !== null && typeof p === "object") ? String(v) : p; } return typeof v === "string" ? new __D(__parseDate(v)) : new __D(v); } return new __D(__D.UTC(...a)); } } "#,
+    r#"__UtcDate.now = __D.now; __UtcDate.UTC = __D.UTC; __UtcDate.parse = __parseDate; "#,
+    r#"return { Date: __UtcDate, ArrayBuffer: __WrapAB, Uint8Array: __wrapTA(Uint8Array), Int8Array: __wrapTA(Int8Array), Uint8ClampedArray: __wrapTA(Uint8ClampedArray), Uint16Array: __wrapTA(Uint16Array), Int16Array: __wrapTA(Int16Array), Uint32Array: __wrapTA(Uint32Array), Int32Array: __wrapTA(Int32Array), Float16Array: __wrapTA(typeof Float16Array === "function" ? Float16Array : undefined), Float32Array: __wrapTA(Float32Array), Float64Array: __wrapTA(Float64Array), BigInt64Array: __wrapTA(typeof BigInt64Array === "function" ? BigInt64Array : undefined), BigUint64Array: __wrapTA(typeof BigUint64Array === "function" ? BigUint64Array : undefined), Buffer: __Buf }; "#,
+    r#"})(), __codec = (function (refuse, { Date, ArrayBuffer, Uint8Array, Int8Array, Uint8ClampedArray, Uint16Array, Int16Array, Uint32Array, Int32Array, Float16Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, Buffer }) {"#
+);
 
 const DISPATCH: &str = r#"
 ;return {
@@ -88,7 +138,7 @@ const DISPATCH: &str = r#"
   decodeState: typeof decodeState === "function" ? decodeState : null,
   encodeCommand: typeof encodeCommand === "function" ? encodeCommand : null,
 };
-})((why) => { const e = new Error(String(why)); e.refused = true; throw e; });
+})((why) => { const e = new Error(String(why)); e.refused = true; throw e; }, __s);
 const __hex = (u) => { let s = ""; for (const b of u) s += (b < 16 ? "0" : "") + b.toString(16); return s; };
 const __unhex = (h) => { const u = new Uint8Array(h.length >> 1); for (let i = 0; i < u.length; i++) u[i] = parseInt(h.slice(2 * i, 2 * i + 2), 16); return u; };
 const __reply = (r) => ({
@@ -119,6 +169,7 @@ try {
   }
   return { error: "malformed", message: "unknown call" };
 } catch (e) {
+  if (e && e.__totemHeap === __HEAP) return { error: "heap", message: "" };
   return { error: e && e.refused ? "refused" : "malformed", message: String(e && e.message !== undefined ? e.message : e) };
 }
 "#;
@@ -334,6 +385,11 @@ impl PsychoScriptCodec {
             }
         };
         if let Some(kind) = value.get("error").and_then(Value::as_str) {
+            if kind == "heap" {
+                return Err(CodecError::Malformed(
+                    "the codec used more than 4 MiB".to_string(),
+                ));
+            }
             let message = value
                 .get("message")
                 .and_then(Value::as_str)

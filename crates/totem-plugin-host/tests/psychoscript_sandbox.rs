@@ -116,6 +116,84 @@ fn a_codec_that_runs_away_is_stopped_with_a_sentence() {
 }
 
 #[test]
+fn typed_arrays_count_against_the_heap() {
+    let held = codec(
+        "const a = []; for (let i = 0; i < 64; i++) a.push(new Uint8Array(1 << 20)); return { lock: { locked: a.length > 0 } };",
+    );
+    let filled = codec(
+        "const a = []; while (true) { const u = new Uint8Array(8 << 20); u.fill(1); a.push(u); }",
+    );
+    let sliced = codec(
+        "const u = new Uint8Array(2 << 20); const a = u.slice(); const b = u.slice(); return { lock: { locked: a.length + b.length > 0 } };",
+    );
+    let float64 = codec(
+        "const a = []; for (let i = 0; i < 8; i++) a.push(new Float64Array(1 << 17)); return { lock: { locked: a.length > 0 } };",
+    );
+    let buffer = codec(
+        "const a = []; for (let i = 0; i < 8; i++) a.push(Buffer.alloc(1 << 20)); return { lock: { locked: a.length > 0 } };",
+    );
+    let encoded = codec(
+        "const te = new TextEncoder(); const s = \"x\".repeat(1 << 20); const a = []; for (let i = 0; i < 8; i++) a.push(te.encode(s)); return { lock: { locked: a.length > 0 } };",
+    );
+    for hog in [held, filled, sliced, float64, buffer, encoded] {
+        assert_eq!(
+            decode(&hog, b"{}"),
+            Err(CodecError::Malformed(
+                "the codec used more than 4 MiB".into()
+            ))
+        );
+    }
+}
+
+/// A codec that reads local time every way `Date` offers.
+const LOCAL_TIME: &str = "const d = new Date(1700000000000); return { lock: { locked: true, state: [new Date().getTimezoneOffset(), d.getHours(), d.getDate(), new Date(2024, 0, 1).getTime(), Date.parse(\"2024-01-01T00:00\"), d.toString(), d.toTimeString(), d.toLocaleString()].join(\" | \") } };";
+
+/// What [`LOCAL_TIME`] reads at [`CTX`]'s time, on any host.
+const LOCAL_TIME_IN_UTC: &str = "0 | 22 | 14 | 1704067200000 | 1704067200000 | 2023-11-14T22:13:20.000Z | 22:13:20 GMT+0000 (Coordinated Universal Time) | 2023-11-14T22:13:20.000Z";
+
+/// Set in the child processes of [`local_time_is_utc_whatever_the_host_s_zone`].
+const ZONE_CHILD: &str = "TOTEM_CODEC_ZONE_CHILD";
+
+#[test]
+fn local_time_is_utc_whatever_the_host_s_zone() {
+    let facts = decode(&codec(LOCAL_TIME), b"{}").unwrap();
+    assert_eq!(facts["lock"]["state"], json!(LOCAL_TIME_IN_UTC));
+    if std::env::var_os(ZONE_CHILD).is_some() {
+        // The zone really is in effect here: a runtime that does not pin it reads it.
+        let host = psychoscript::Runtime::make()
+            .execute("return new Date(1700000000000).getTimezoneOffset()")
+            .result
+            .unwrap()
+            .to_json();
+        assert_ne!(host, json!(0), "this child runs in a zone other than UTC");
+        return;
+    }
+    // The host's zone is read once per process, so each zone runs this test in its own process.
+    for zone in ["Asia/Tokyo", "America/Los_Angeles"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local_time_is_utc_whatever_the_host_s_zone",
+                "--test-threads=1",
+            ])
+            .env("TZ", zone)
+            .env(ZONE_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "under TZ={zone}:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "the child under TZ={zone} ran the test"
+        );
+    }
+}
+
+#[test]
 fn errors_refusals_and_bad_replies_say_what_happened() {
     let strict = codec("return { lock: { locked: reply.json().locked } };");
     assert!(matches!(
@@ -154,7 +232,7 @@ fn binary_replies_arrive_as_bytes_and_bytes_go_out_as_they_are() {
 function probe() { return new Uint8Array([0xd0, 0xf2, 0x81]); }
 function poll(dev) { return new Uint8Array([1, 2, 255]); }
 function identify(reply) { return [{ id: Array.from(reply.bytes).join("-"), profile: "plug" }]; }
-function decodeState(dev, reply) { return { switch: { on: reply.bytes[0] === 0xff } }; }
+function decodeState(dev, reply) { return { switch: { on: reply.bytes[0] === 0xff && ArrayBuffer.isView(reply.bytes) && ArrayBuffer.isView(new Uint8Array(1)) } }; }
 function encodeCommand(dev, cmd) { return new Uint8Array([cmd.payload.on ? 1 : 0]); }
 "#;
     let codec = PsychoScriptCodec::compile(source, &derived(KASA)).unwrap();
