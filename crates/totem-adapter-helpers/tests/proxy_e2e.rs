@@ -1105,3 +1105,519 @@ async fn inverted_switch_proxy_flips_both_facts_and_requests() {
     assert_eq!(recorded.lock()[0].payload, json!({ "on": false }));
     common::expect_fact_where(&harness, inv_sw, switch(), |p| p["on"] == json!(true)).await;
 }
+
+// ---------------------------------------------------------------------------
+// 9. Live repoint authorization: owner-only, non-LLM, protects Critical & prevents read laundering
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn repoint_requires_clean_owner_and_refuses_non_owner_family_and_assistant() {
+    let harness = TestHarness::new();
+    let sw_a = "/devices/sw/a";
+    let sw_b = "/devices/sw/b";
+    let lock_a = "/devices/lock/a";
+    let lock_b = "/devices/lock/b";
+    let proxy_sw = "/helpers/living_sw";
+    let proxy_lock = "/helpers/front_lock";
+
+    let (sw_stub, _sw_recorded, sw_principal) = target_stub(
+        "stub-auth-sw",
+        "/devices/sw",
+        &[sw_a, sw_b],
+        vec![switch(), availability()],
+        vec![switch()],
+        true,
+    )
+    .expect("sw stub builds");
+    let (lock_stub, lock_recorded, _lock_principal) = target_stub(
+        "stub-auth-lock",
+        "/devices/lock",
+        &[lock_a, lock_b],
+        vec![lock(), availability()],
+        vec![lock()],
+        false,
+    )
+    .expect("lock stub builds");
+
+    harness.mount_app(sw_stub).await.expect("sw stub mounts");
+    harness.mount_app(lock_stub).await.expect("lock stub mounts");
+
+    let app = common::helpers_app(
+        HelpersConfig::new("/helpers")
+            .with_proxy(ProxyConfig::new(proxy_sw, sw_a, ["switch@1"]))
+            .with_proxy(ProxyConfig::new(proxy_lock, lock_a, ["lock@1"])),
+    )
+    .expect("helpers builds");
+    harness
+        .bus()
+        .grants()
+        .allow_reading_new_critical(totem_core::Adapter::manifest(&*app).principal.clone());
+    common::mount_helpers(&harness, app)
+        .await
+        .expect("helpers mounts");
+
+    let grant_repoint_access = |who: &PrincipalId| {
+        for target in [proxy_sw, proxy_lock] {
+            grant_principal(
+                &harness,
+                who,
+                BusAction::Request,
+                target,
+                helper_proxy_repoint(),
+                false,
+            );
+            grant_principal(
+                &harness,
+                who,
+                BusAction::Receive,
+                target,
+                helper_proxy_repoint(),
+                false,
+            );
+            grant_principal(
+                &harness,
+                who,
+                BusAction::Receive,
+                target,
+                totem_adapter_sdk::schemas::adapter_error(),
+                false,
+            );
+        }
+    };
+
+    // 1. Family member (CriticalRule::AskFirst) must NOT repoint standard or Critical proxies.
+    let family = PrincipalId::new("/users/family_member").expect("valid principal");
+    harness
+        .register_principal(family.as_str(), PrincipalKind::Human, SubscriberClass::Standard)
+        .expect("register family");
+    harness
+        .bus()
+        .grants()
+        .set_critical_rule(family.clone(), CriticalRule::AskFirst);
+    grant_repoint_access(&family);
+    grant_principal(&harness, &family, BusAction::Receive, proxy_sw, switch(), false);
+
+    for (proxy, new_target) in [(proxy_sw, sw_b), (proxy_lock, lock_b)] {
+        let reply = harness
+            .request_as(
+                &family,
+                proxy,
+                helper_proxy_repoint(),
+                json!({ "target": new_target }),
+                3000,
+            )
+            .await
+            .expect("family repoint returns error");
+        assert_eq!(
+            reply.schema,
+            totem_adapter_sdk::schemas::adapter_error(),
+            "family repoint on {proxy} must return adapter.error@1, got {reply:?}"
+        );
+        assert_eq!(reply.payload["code"], json!("denied"));
+    }
+
+    // Verify no confused-deputy read laundering: sw_b facts are NOT mirrored to proxy_sw.
+    harness
+        .emit_as(&sw_principal, sw_b, switch(), json!({ "on": true }))
+        .expect("sw_b emits");
+    common::assert_no_fact(&harness, proxy_sw, switch(), QUIET).await;
+
+    // 2. Unprivileged non-owner human (no CriticalRule) is also denied.
+    let guest = PrincipalId::new("/users/guest").expect("valid principal");
+    harness
+        .register_principal(guest.as_str(), PrincipalKind::Human, SubscriberClass::Standard)
+        .expect("register guest");
+    grant_repoint_access(&guest);
+
+    let guest_reply = harness
+        .request_as(
+            &guest,
+            proxy_sw,
+            helper_proxy_repoint(),
+            json!({ "target": sw_b }),
+            3000,
+        )
+        .await
+        .expect("guest repoint returns error");
+    assert_eq!(
+        guest_reply.schema,
+        totem_adapter_sdk::schemas::adapter_error(),
+        "guest repoint must return adapter.error@1, got {guest_reply:?}"
+    );
+    assert_eq!(guest_reply.payload["code"], json!("denied"));
+
+    // 3. LlmAgent principal is denied even if misconfigured with CriticalRule::Owner.
+    let assistant = PrincipalId::new("/agents/repoint_bot").expect("valid principal");
+    harness
+        .register_principal(assistant.as_str(), PrincipalKind::LlmAgent, SubscriberClass::Agent)
+        .expect("register assistant");
+    harness
+        .bus()
+        .grants()
+        .set_critical_rule(assistant.clone(), CriticalRule::Owner);
+    grant_repoint_access(&assistant);
+
+    let assistant_reply = harness
+        .request_as(
+            &assistant,
+            proxy_sw,
+            helper_proxy_repoint(),
+            json!({ "target": sw_b }),
+            3000,
+        )
+        .await
+        .expect("assistant repoint returns error");
+    assert_eq!(
+        assistant_reply.schema,
+        totem_adapter_sdk::schemas::adapter_error(),
+        "assistant repoint must return adapter.error@1, got {assistant_reply:?}"
+    );
+    assert_eq!(assistant_reply.payload["code"], json!("denied"));
+
+    // 4. Owner carrying llm_derived (clean or tainted LLM chain) is denied on Critical lock proxy.
+    let owner = PrincipalId::new("/users/house_owner").expect("valid principal");
+    harness
+        .register_principal(owner.as_str(), PrincipalKind::Human, SubscriberClass::Standard)
+        .expect("register owner");
+    harness
+        .bus()
+        .grants()
+        .set_critical_rule(owner.clone(), CriticalRule::Owner);
+    grant_repoint_access(&owner);
+
+    let proxy_lock_tid = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new(proxy_lock).unwrap())
+        .expect("proxy_lock mounted");
+    let lock_b_tid = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new(lock_b).unwrap())
+        .expect("lock_b mounted");
+
+    for tainted_by_external in [false, true] {
+        let llm_event = Event::request(
+            proxy_lock_tid,
+            Path::new(proxy_lock).unwrap(),
+            helper_proxy_repoint(),
+            json!({ "target": lock_b }),
+            3000,
+            owner.clone(),
+            Origin::Human,
+        )
+        .with_provenance(Provenance {
+            origin: Origin::Human,
+            llm_derived: true,
+            tainted_by_external,
+        });
+        let reply = harness
+            .bus()
+            .request(llm_event)
+            .await
+            .expect("llm-derived repoint returns error");
+        assert_eq!(
+            reply.schema,
+            totem_adapter_sdk::schemas::adapter_error(),
+            "llm_derived (tainted={tainted_by_external}) repoint must return adapter.error@1, got {reply:?}"
+        );
+        assert_eq!(reply.payload["code"], json!("denied"));
+    }
+
+    // 5. Clean owner succeeds on both standard and Critical lock proxies.
+    let ok_sw = harness
+        .request_as(
+            &owner,
+            proxy_sw,
+            helper_proxy_repoint(),
+            json!({ "target": sw_b }),
+            3000,
+        )
+        .await
+        .expect("clean owner repoints switch proxy");
+    assert!(matches!(ok_sw.kind, EventKind::Response { .. }));
+    assert_eq!(ok_sw.payload["ok"], json!(true));
+    assert_eq!(ok_sw.payload["target"], json!(sw_b));
+
+    let ok_lock = harness
+        .request_as(
+            &owner,
+            proxy_lock,
+            helper_proxy_repoint(),
+            json!({ "target": lock_b }),
+            3000,
+        )
+        .await
+        .expect("clean owner repoints lock proxy");
+    assert!(matches!(ok_lock.kind, EventKind::Response { .. }));
+    assert_eq!(ok_lock.payload["ok"], json!(true));
+    assert_eq!(ok_lock.payload["target"], json!(lock_b));
+
+    // Subsequent owner lock command routes to lock_b (proving repoint took effect only for owner).
+    for tid in [proxy_lock_tid, lock_b_tid] {
+        harness
+            .grant(Grant::new(
+                owner.clone(),
+                BusAction::Request,
+                GrantTarget::Thing(tid),
+                SchemaPattern::Exact(lock()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .expect("owner lock request grant");
+        harness
+            .grant(Grant::new(
+                owner.clone(),
+                BusAction::Receive,
+                GrantTarget::Thing(tid),
+                SchemaPattern::Exact(lock()),
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .expect("owner lock receive grant");
+    }
+    let lock_cmd = harness
+        .request_as(&owner, proxy_lock, lock(), json!({ "locked": true }), 3000)
+        .await
+        .expect("owner lock command succeeds");
+    assert!(matches!(lock_cmd.kind, EventKind::Response { .. }));
+    let reqs = lock_recorded.lock().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].path, lock_b);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Live repoint away from a down target recovers availability@1 to "up"
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn live_repoint_away_from_down_target_recovers_availability() {
+    let harness = TestHarness::new();
+    let down_a = "/devices/down_a";
+    let healthy_b = "/devices/healthy_b";
+    let fb_primary = "/devices/fb_primary";
+    let fb_backup = "/devices/fb_backup";
+    let healthy_c = "/devices/healthy_c";
+    let proxy_single = "/helpers/single_avail";
+    let proxy_pair = "/helpers/pair_avail";
+
+    let (stub_app, _recorded, stub_principal) = target_stub(
+        "stub-repoint-avail",
+        "/devices",
+        &[down_a, healthy_b, fb_primary, fb_backup, healthy_c],
+        vec![switch(), availability()],
+        vec![switch()],
+        true,
+    )
+    .expect("stub builds");
+
+    let app = common::helpers_app(
+        HelpersConfig::new("/helpers")
+            .with_proxy(ProxyConfig::new(proxy_single, down_a, ["switch@1"]))
+            .with_proxy(
+                ProxyConfig::new(proxy_pair, fb_primary, ["switch@1"]).with_fallback(fb_backup),
+            ),
+    )
+    .expect("helpers builds");
+
+    common::mount_helpers(&harness, app)
+        .await
+        .expect("helpers mounts");
+    harness.mount_app(stub_app).await.expect("stub mounts");
+
+    // Case 1: Single-target proxy (fallback: None) goes down, then repoints to a target that
+    // never emits availability@1 -> proxy immediately recovers availability@1 to "up".
+    harness
+        .emit_as(
+            &stub_principal,
+            down_a,
+            availability(),
+            json!({ "status": "down" }),
+        )
+        .expect("down_a down");
+    common::expect_fact_where(&harness, proxy_single, availability(), |p| {
+        p["status"] == json!("down")
+    })
+    .await;
+    harness.drain_events();
+
+    let single_repoint = harness
+        .request(
+            proxy_single,
+            helper_proxy_repoint(),
+            json!({ "target": healthy_b }),
+        )
+        .await
+        .expect("single repoint succeeds");
+    assert_eq!(single_repoint.payload["ok"], json!(true));
+
+    let single_avail = common::expect_fact_where(&harness, proxy_single, availability(), |p| {
+        p["status"] == json!("up")
+    })
+    .await;
+    assert_eq!(single_avail["status"], json!("up"));
+
+    // healthy_b facts mirror cleanly without ever emitting availability@1.
+    harness
+        .emit_as(&stub_principal, healthy_b, switch(), json!({ "on": true }))
+        .expect("healthy_b emits");
+    common::expect_fact_where(&harness, proxy_single, switch(), |p| {
+        p["on"] == json!(true)
+    })
+    .await;
+
+    // Case 2: Fallback proxy where both primary and backup are down, then repointed to healthy_c
+    // (which never emits availability@1) -> proxy immediately recovers availability@1 to "up".
+    harness
+        .emit_as(
+            &stub_principal,
+            fb_primary,
+            availability(),
+            json!({ "status": "down" }),
+        )
+        .expect("fb_primary down");
+    harness
+        .emit_as(
+            &stub_principal,
+            fb_backup,
+            availability(),
+            json!({ "status": "down" }),
+        )
+        .expect("fb_backup down");
+    common::expect_fact_where(&harness, proxy_pair, availability(), |p| {
+        p["status"] == json!("down")
+    })
+    .await;
+    harness.drain_events();
+
+    let pair_repoint = harness
+        .request(
+            proxy_pair,
+            helper_proxy_repoint(),
+            json!({ "target": healthy_c }),
+        )
+        .await
+        .expect("pair repoint succeeds");
+    assert_eq!(pair_repoint.payload["ok"], json!(true));
+
+    let pair_avail = common::expect_fact_where(&harness, proxy_pair, availability(), |p| {
+        p["status"] == json!("up")
+    })
+    .await;
+    assert_eq!(pair_avail["status"], json!("up"));
+}
+
+// ---------------------------------------------------------------------------
+// 11. Concurrent repoints serialize graph, state, and observer generation atomically
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn concurrent_repoints_keep_graph_and_state_synchronized() {
+    let harness = TestHarness::new();
+    let lamp_a = "/devices/conc_a";
+    let lamp_b = "/devices/conc_b";
+    let lamp_c = "/devices/conc_c";
+    let proxy_a = "/helpers/conc_proxy_a";
+    let proxy_b = "/helpers/conc_proxy_b";
+
+    let (stub_app, _recorded, stub_principal) = target_stub(
+        "stub-conc",
+        "/devices",
+        &[lamp_a, lamp_b, lamp_c],
+        vec![switch(), availability()],
+        vec![switch()],
+        true,
+    )
+    .expect("stub builds");
+
+    let app = common::helpers_app(
+        HelpersConfig::new("/helpers")
+            .with_proxy(ProxyConfig::new(proxy_a, lamp_a, ["switch@1"]))
+            .with_proxy(ProxyConfig::new(proxy_b, lamp_b, ["switch@1"])),
+    )
+    .expect("helpers builds");
+
+    common::mount_helpers(&harness, app)
+        .await
+        .expect("helpers mounts");
+    harness.mount_app(stub_app).await.expect("stub mounts");
+
+    // Mutual concurrent cycle race: proxy_a -> proxy_b and proxy_b -> proxy_a at once.
+    // Fixed dep_graph -> state lock ordering ensures one commits and the other hits group_cycle.
+    let (r_ab, r_ba) = tokio::join!(
+        harness.request(
+            proxy_a,
+            helper_proxy_repoint(),
+            json!({ "target": proxy_b }),
+        ),
+        harness.request(
+            proxy_b,
+            helper_proxy_repoint(),
+            json!({ "target": proxy_a }),
+        ),
+    );
+    let r_ab = r_ab.expect("r_ab completes");
+    let r_ba = r_ba.expect("r_ba completes");
+    let ab_ok = r_ab.payload.get("ok") == Some(&json!(true));
+    let ba_ok = r_ba.payload.get("ok") == Some(&json!(true));
+    assert!(
+        ab_ok ^ ba_ok,
+        "exactly one side of a mutual concurrent repoint must succeed: ab={r_ab:?}, ba={r_ba:?}"
+    );
+    let rejected = if ab_ok { &r_ba } else { &r_ab };
+    assert_eq!(rejected.schema, totem_adapter_sdk::schemas::adapter_error());
+    assert_eq!(rejected.payload["code"], json!("group_cycle"));
+
+    // Concurrent repoints on the same proxy must both finish cleanly with subscriptions matching
+    // whichever target committed last, without breaking future cycle checks.
+    let target_proxy = if ab_ok { proxy_b } else { proxy_a };
+    let upstream_proxy = if ab_ok { proxy_a } else { proxy_b };
+    let (r1, r2) = tokio::join!(
+        harness.request(
+            target_proxy,
+            helper_proxy_repoint(),
+            json!({ "target": lamp_b }),
+        ),
+        harness.request(
+            target_proxy,
+            helper_proxy_repoint(),
+            json!({ "target": lamp_c }),
+        ),
+    );
+    assert_eq!(r1.expect("r1").payload["ok"], json!(true));
+    assert_eq!(r2.expect("r2").payload["ok"], json!(true));
+
+    // Cycle check against upstream_proxy must still see the intact graph.
+    let still_cyclic = harness
+        .request(
+            target_proxy,
+            helper_proxy_repoint(),
+            json!({ "target": upstream_proxy }),
+        )
+        .await
+        .expect("cycle check completes");
+    assert_eq!(
+        still_cyclic.schema,
+        totem_adapter_sdk::schemas::adapter_error()
+    );
+    assert_eq!(still_cyclic.payload["code"], json!("group_cycle"));
+
+    // Final repoint to lamp_c immediately observes lamp_c facts (proving generation tracking stayed
+    // synchronized with the observer supervisor).
+    let final_repoint = harness
+        .request(
+            target_proxy,
+            helper_proxy_repoint(),
+            json!({ "target": lamp_c }),
+        )
+        .await
+        .expect("final repoint succeeds");
+    assert_eq!(final_repoint.payload["ok"], json!(true));
+    harness
+        .emit_as(&stub_principal, lamp_c, switch(), json!({ "on": true }))
+        .expect("lamp_c emits");
+    common::expect_fact_where(&harness, target_proxy, switch(), |p| {
+        p["on"] == json!(true)
+    })
+    .await;
+}

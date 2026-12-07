@@ -32,8 +32,8 @@ use tokio::task::JoinSet;
 use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::totem_core::{
     AdapterContext, BusAction, CorrelationId, DeliveryClass, Event, EventKind, Grant,
-    GrantConstraints, GrantEffect, GrantTarget, Path, PathGlob, PrincipalId, PrincipalSession,
-    RejectionReason, Schema, SchemaName, SchemaPattern, ThingId,
+    GrantConstraints, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
+    PrincipalSession, RejectionReason, Schema, SchemaName, SchemaPattern, ThingId,
 };
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
@@ -1024,7 +1024,12 @@ impl ProxyState {
     /// Computes the proxy's effective `availability@1` status string, if one should be reported.
     fn effective_availability(&self) -> Option<&'static str> {
         match &self.fallback {
-            None => self.primary.availability.as_status_str(),
+            None => match self.primary.availability {
+                SourceAvailability::Unknown if self.last_emitted_availability.is_some() => {
+                    Some("up")
+                }
+                other => other.as_status_str(),
+            },
             Some(fb) => {
                 if self.primary.availability.is_healthy() {
                     if self.primary.availability == SourceAvailability::Up
@@ -1499,7 +1504,9 @@ async fn forward_to_active_target(
     translate_reply(&reply, &trait_spec, transform)
 }
 
-/// Handles a live `helper.proxy.repoint@1` Request, re-checking acyclicity before committing.
+/// Handles a live `helper.proxy.repoint@1` Request, requiring clean owner authority and
+/// atomically checking acyclicity, committing slots, updating availability, and advancing the
+/// observer generation under a fixed `dep_graph -> state` lock order.
 async fn handle_repoint(
     req: RequestContext<()>,
     proxy_path: Path,
@@ -1509,46 +1516,61 @@ async fn handle_repoint(
     mut applied_rx: watch::Receiver<u64>,
     payload: schemas::ProxyRepointRequest,
 ) -> SdkResult<HandlerResponse> {
+    if !req.runtime.ctx().acts_as_owner(req.emitter()) {
+        return Err(SdkError::handler(
+            "denied",
+            "only an owner may repoint a proxy helper",
+        ));
+    }
+    if req.event.provenance.llm_derived || req.event.provenance.origin == Origin::LlmDerived {
+        return Err(SdkError::handler(
+            "denied",
+            "assistant-derived requests may not repoint a proxy helper",
+        ));
+    }
+
     let new_target = parse_path(&payload.target).map_err(SdkError::from)?;
     let requested_fallback = match &payload.fallback {
         Some(raw) => Some(parse_path(raw).map_err(SdkError::from)?),
         None => None,
     };
 
-    // Determine effective fallback (keep existing when omitted).
-    let effective_fallback = {
-        let guard = state.lock();
-        match requested_fallback {
+    let thing = req.runtime.thing(proxy_path.as_str());
+
+    // Hold dep_graph then state together (fixed lock order; state never acquires dep_graph) so
+    // concurrent repoints cannot desynchronize the dependency graph, slot state, or generation.
+    let (effective_fallback, next_gen) = {
+        let mut graph = dep_graph.lock();
+        let mut guard = state.lock();
+
+        // Determine effective fallback (keep existing when omitted).
+        let effective_fallback = match requested_fallback {
             Some(fb) => Some(fb),
             None => guard.fallback.as_ref().map(|s| s.path.clone()),
+        };
+
+        if new_target == proxy_path {
+            return Err(HelpersError::GroupCycle(format!(
+                "proxy '{}' cannot target itself",
+                proxy_path
+            ))
+            .into());
         }
-    };
+        if effective_fallback.as_ref() == Some(&proxy_path) {
+            return Err(HelpersError::GroupCycle(format!(
+                "proxy '{}' cannot use itself as fallback",
+                proxy_path
+            ))
+            .into());
+        }
+        if effective_fallback.as_ref() == Some(&new_target) {
+            return Err(HelpersError::Config(format!(
+                "proxy '{}' fallback cannot equal target '{}'",
+                proxy_path, new_target
+            ))
+            .into());
+        }
 
-    if new_target == proxy_path {
-        return Err(HelpersError::GroupCycle(format!(
-            "proxy '{}' cannot target itself",
-            proxy_path
-        ))
-        .into());
-    }
-    if effective_fallback.as_ref() == Some(&proxy_path) {
-        return Err(HelpersError::GroupCycle(format!(
-            "proxy '{}' cannot use itself as fallback",
-            proxy_path
-        ))
-        .into());
-    }
-    if effective_fallback.as_ref() == Some(&new_target) {
-        return Err(HelpersError::Config(format!(
-            "proxy '{}' fallback cannot equal target '{}'",
-            proxy_path, new_target
-        ))
-        .into());
-    }
-
-    // Atomically check and commit the updated dependency graph under the shared graph mutex.
-    {
-        let mut graph = dep_graph.lock();
         graph
             .try_repoint(
                 proxy_path.as_str(),
@@ -1556,11 +1578,7 @@ async fn handle_repoint(
                 effective_fallback.as_ref().map(Path::as_str),
             )
             .map_err(SdkError::from)?;
-    }
 
-    // Commit the new source slot(s) under the proxy mutex.
-    {
-        let mut guard = state.lock();
         if guard.primary.path != new_target {
             guard.primary = SourceSlot::new(new_target.clone());
         }
@@ -1575,12 +1593,18 @@ async fn handle_repoint(
                 guard.fallback = None;
             }
         }
-    }
 
-    // Signal observer supervisor and wait until the new observer subscriptions are active.
-    let next_gen = repoint_tx.borrow().saturating_add(1);
-    let _ = repoint_tx.send(next_gen);
+        if let Some(thing) = &thing {
+            emit_availability_if_changed(&mut guard, thing, &req.event);
+        }
 
+        let next_gen = repoint_tx.borrow().saturating_add(1);
+        let _ = repoint_tx.send(next_gen);
+
+        (effective_fallback, next_gen)
+    };
+
+    // Wait outside both locks until the observer supervisor has subscribed to the new routes.
     let mut shutdown = req.runtime.shutdown();
     tokio::select! {
         _ = applied_rx.wait_for(|&g| g >= next_gen) => {}
@@ -1940,5 +1964,19 @@ mod tests {
         assert!(graph
             .try_repoint("/helpers/b", "/devices/other", None)
             .is_ok());
+    }
+
+    #[test]
+    fn effective_availability_recovers_to_up_after_repoint_without_fallback() {
+        let mut state = ProxyState::new(Path::new("/devices/a").unwrap(), None);
+        assert_eq!(state.effective_availability(), None);
+
+        state.primary.availability = SourceAvailability::Down;
+        assert_eq!(state.effective_availability(), Some("down"));
+        state.last_emitted_availability = Some("down");
+
+        // Repointing replaces primary with a fresh Unknown slot; availability must recover to "up".
+        state.primary = SourceSlot::new(Path::new("/devices/b").unwrap());
+        assert_eq!(state.effective_availability(), Some("up"));
     }
 }
