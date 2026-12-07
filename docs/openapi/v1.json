@@ -2361,6 +2361,110 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "description": "Datagrams to devices on the local network, sent by the host on the adapter's behalf:\nonly to addresses inside `cidrs` (private IPv4: RFC 1918 or loopback), only to `ports`\n(each 1024 or above), and to the broadcast address only when `broadcast` is set. It\nnever stacks with internet egress (decision 0015).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "udp_lan"
+                ],
+                "type": "string"
+              },
+              "spec": {
+                "description": "Datagrams to devices on the local network, sent by the host on the adapter's behalf:\nonly to addresses inside `cidrs` (private IPv4: RFC 1918 or loopback), only to `ports`\n(each 1024 or above), and to the broadcast address only when `broadcast` is set. It\nnever stacks with internet egress (decision 0015).",
+                "properties": {
+                  "broadcast": {
+                    "type": "boolean"
+                  },
+                  "cidrs": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "ports": {
+                    "items": {
+                      "format": "int32",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "cidrs",
+                  "ports",
+                  "broadcast"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "spec",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The host wakes the adapter no more often than every `min_interval_ms` (1000 at least).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "timer"
+                ],
+                "type": "string"
+              },
+              "spec": {
+                "description": "The host wakes the adapter no more often than every `min_interval_ms` (1000 at least).",
+                "properties": {
+                  "min_interval_ms": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "min_interval_ms"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "spec",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A private key-value store the host keeps for the adapter, holding at most `max_bytes`\nof keys and values together (1 byte to 16 MiB).",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "kv"
+                ],
+                "type": "string"
+              },
+              "spec": {
+                "description": "A private key-value store the host keeps for the adapter, holding at most `max_bytes`\nof keys and values together (1 byte to 16 MiB).",
+                "properties": {
+                  "max_bytes": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "max_bytes"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "spec",
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       },

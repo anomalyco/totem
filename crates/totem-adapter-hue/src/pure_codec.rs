@@ -20,8 +20,16 @@ use totem_adapter_sdk::{BrightnessState, ColorTempState, SdkError, SwitchState};
 
 use crate::clip::{
     color_temp_to_mirek, extract_state_facts, hue_brightness_to_level, level_to_hue_brightness,
-    short_id_suffix, slugify_segment, ClipColorTemperature, ClipDevice, ClipDimming,
-    ClipEventContainer, ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipRoom,
+    mirek_to_color_temp_state, short_id_suffix, slugify_segment, ClipColor, ClipColorTemperature,
+    ClipDevice, ClipDimming, ClipEventContainer, ClipEventItem, ClipLight, ClipLightUpdate,
+    ClipMirekSchema, ClipOn, ClipRoom, ClipSceneUpdate,
+};
+use crate::color::{hs_to_xy, xy_to_hs, ColorGamut, HueSaturation, Mirek};
+use crate::readings::{
+    battery_reading, button_press, color_reading, contact_reading, illuminance_reading,
+    motion_reading, parse_gamut, parse_xy, scene_active, temperature_reading, BatteryReading,
+    ButtonNumber, ButtonPress, ColorReading, ContactReading, IlluminanceReading, MotionReading,
+    TemperatureCelsius,
 };
 
 /// Path segment used for an individual CLIP v2 `light` resource.
@@ -32,6 +40,20 @@ const GROUPED_LIGHT_RTYPE: &str = "grouped_light";
 const DEVICE_RTYPE: &str = "device";
 /// Path segment used for a CLIP v2 `room` resource.
 const ROOM_RTYPE: &str = "room";
+/// CLIP v2 `motion` service.
+const MOTION_RTYPE: &str = "motion";
+/// CLIP v2 `temperature` service.
+const TEMPERATURE_RTYPE: &str = "temperature";
+/// CLIP v2 `light_level` service.
+const LIGHT_LEVEL_RTYPE: &str = "light_level";
+/// CLIP v2 `device_power` service.
+const DEVICE_POWER_RTYPE: &str = "device_power";
+/// CLIP v2 `button` service.
+const BUTTON_RTYPE: &str = "button";
+/// CLIP v2 `contact` service.
+const CONTACT_RTYPE: &str = "contact";
+/// CLIP v2 `scene` resource.
+const SCENE_RTYPE: &str = "scene";
 /// CLIP v2 event container type carrying a partial or full resource update.
 const EVENT_UPDATE: &str = "update";
 /// CLIP v2 event container type carrying a newly created resource.
@@ -42,10 +64,16 @@ const EVENT_DELETE: &str = "delete";
 const LIGHTS_SEGMENT: &str = "lights";
 /// Directory segment under the owned prefix that holds rooms.
 const ROOMS_SEGMENT: &str = "rooms";
+/// Directory segment under the owned prefix that holds sensors, remotes and switches.
+const SENSORS_SEGMENT: &str = "sensors";
+/// Directory segment under the owned prefix that holds bridge scenes.
+const SCENES_SEGMENT: &str = "scenes";
 /// Error code returned when a request targets a path with no mounted Hue resource.
 const CODE_NOT_FOUND: &str = "resource_not_found";
 /// Error code returned when the mounted resource cannot do what the request asks for.
 const CODE_UNSUPPORTED: &str = "unsupported_capability";
+/// Error code returned when a `color@1` request is off the colour scale or incomplete.
+const CODE_INVALID_COLOR: &str = "invalid_color";
 
 /// Upper bound on how many CLIP v2 resources of one collection (`device`, `room`, `light`)
 /// this projection tracks. Resources beyond it are skipped, in bridge order.
@@ -61,11 +89,33 @@ pub const MAX_NAME_LEN: usize = 128;
 /// bookkeeping without bound. Once this many ids have been given a path, a *new* id is skipped;
 /// an id that already has a remembered path is still mounted.
 pub const MAX_TOTAL_ALLOCATED_PATHS: usize = 16_384;
+/// The CLIP v2 collections read after lights for sensors, buttons and scenes, in the order
+/// the shell fetches them.
+pub const SERVICE_COLLECTIONS: [&str; 7] = [
+    MOTION_RTYPE,
+    CONTACT_RTYPE,
+    TEMPERATURE_RTYPE,
+    LIGHT_LEVEL_RTYPE,
+    DEVICE_POWER_RTYPE,
+    BUTTON_RTYPE,
+    SCENE_RTYPE,
+];
+
+/// Upper bound on how many sensor and button services one device may carry.
+///
+/// A Hue dimmer has four buttons and a battery; a motion sensor has four services. Anything
+/// past this is skipped in bridge order, so a hostile device cannot grow one Thing's
+/// bookkeeping without bound.
+pub const MAX_SERVICES_PER_DEVICE: usize = 16;
 
 /// Namespaced key prefix under which the path allocated to a light is remembered.
 const LIGHT_PATH_KEY: &str = "light";
 /// Namespaced key prefix under which the path allocated to a room is remembered.
 const ROOM_PATH_KEY: &str = "room";
+/// Namespaced key prefix under which the path allocated to a sensor device is remembered.
+const SENSOR_PATH_KEY: &str = "sensor";
+/// Namespaced key prefix under which the path allocated to a scene is remembered.
+const SCENE_PATH_KEY: &str = "scene";
 
 /// Returns `true` when `id` is safe to record, to mount and to interpolate into a `PUT` path.
 ///
@@ -108,6 +158,32 @@ pub enum HueSchema {
     Brightness,
     /// `color_temp@1`.
     ColorTemp,
+    /// `color@1`.
+    Color,
+    /// `motion@1`.
+    Motion,
+    /// `contact@1`.
+    Contact,
+    /// `temperature@1`.
+    Temperature,
+    /// `illuminance@1`.
+    Illuminance,
+    /// `battery@1`.
+    Battery,
+    /// `button@1`.
+    Button,
+}
+
+impl HueSchema {
+    /// Whether a Thing publishing this schema also takes requests for it.
+    ///
+    /// Sensor readings and button presses are reported, never commanded.
+    pub fn is_controllable(self) -> bool {
+        matches!(
+            self,
+            Self::Switch | Self::Brightness | Self::ColorTemp | Self::Color
+        )
+    }
 }
 
 /// One normalized Totem fact the shell should publish on a mounted Thing.
@@ -119,6 +195,20 @@ pub enum HueFact {
     Brightness(BrightnessState),
     /// `color_temp@1` payload.
     ColorTemp(ColorTempState),
+    /// `color@1` payload.
+    Color(ColorReading),
+    /// `motion@1` payload.
+    Motion(MotionReading),
+    /// `contact@1` payload.
+    Contact(ContactReading),
+    /// `temperature@1` payload.
+    Temperature(TemperatureCelsius),
+    /// `illuminance@1` payload.
+    Illuminance(IlluminanceReading),
+    /// `battery@1` payload.
+    Battery(BatteryReading),
+    /// `button@1` payload.
+    Button(ButtonPress),
 }
 
 /// CLIP v2 resource collection an outbound `PUT` targets.
@@ -128,6 +218,8 @@ pub enum HueResourceType {
     Light,
     /// `/clip/v2/resource/grouped_light/{id}`.
     GroupedLight,
+    /// `/clip/v2/resource/scene/{id}`.
+    Scene,
 }
 
 impl HueResourceType {
@@ -136,6 +228,7 @@ impl HueResourceType {
         match self {
             Self::Light => LIGHT_RTYPE,
             Self::GroupedLight => GROUPED_LIGHT_RTYPE,
+            Self::Scene => SCENE_RTYPE,
         }
     }
 }
@@ -165,6 +258,13 @@ pub enum HueEffect {
         resource_id: String,
         /// Request body.
         update: ClipLightUpdate,
+    },
+    /// `PUT /clip/v2/resource/scene/{id}` against the bridge.
+    PutScene {
+        /// CLIP v2 scene id.
+        resource_id: String,
+        /// Request body.
+        update: ClipSceneUpdate,
     },
     /// The request succeeded; the shell confirms with this fact.
     Confirmed {
@@ -220,6 +320,22 @@ pub enum HueInput {
         /// Desired colour temperature in mireds, when the caller supplied one.
         mireds: Option<u32>,
     },
+    /// An outbound `color@1` request; a missing value keeps the light's last known one.
+    ColorRequest {
+        /// Totem path the request targets.
+        path: String,
+        /// Desired hue in degrees.
+        hue: Option<f64>,
+        /// Desired saturation, `0.0..=1.0`.
+        saturation: Option<f64>,
+    },
+    /// Sensor, button and scene resources from
+    /// `GET /clip/v2/resource/{motion,temperature,light_level,device_power,button,contact,scene}`,
+    /// applied after [`HueInput::Discovered`] so their devices and rooms are already known.
+    DiscoveredServices {
+        /// Resources in bridge order, of any of those types.
+        resources: Vec<ClipEventItem>,
+    },
     /// Drops whatever target is mapped at `path`, exactly as a `delete` for that path would.
     ///
     /// The shell reports a failed mount this way, so the reducer stops believing the resource
@@ -237,6 +353,95 @@ enum HueTarget {
     Light(String),
     /// A CLIP v2 room, by resource id.
     Room(String),
+    /// A device carrying sensor or button services, by device id.
+    SensorDevice(String),
+    /// A CLIP v2 scene, by resource id.
+    Scene(String),
+}
+
+/// Which sensor or button service a CLIP v2 resource is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceKind {
+    Motion,
+    Contact,
+    Temperature,
+    LightLevel,
+    DevicePower,
+    Button,
+}
+
+impl ServiceKind {
+    fn from_rtype(rtype: &str) -> Option<Self> {
+        match rtype {
+            MOTION_RTYPE => Some(Self::Motion),
+            CONTACT_RTYPE => Some(Self::Contact),
+            TEMPERATURE_RTYPE => Some(Self::Temperature),
+            LIGHT_LEVEL_RTYPE => Some(Self::LightLevel),
+            DEVICE_POWER_RTYPE => Some(Self::DevicePower),
+            BUTTON_RTYPE => Some(Self::Button),
+            _ => None,
+        }
+    }
+
+    fn schema(self) -> HueSchema {
+        match self {
+            Self::Motion => HueSchema::Motion,
+            Self::Contact => HueSchema::Contact,
+            Self::Temperature => HueSchema::Temperature,
+            Self::LightLevel => HueSchema::Illuminance,
+            Self::DevicePower => HueSchema::Battery,
+            Self::Button => HueSchema::Button,
+        }
+    }
+
+    /// Canonical schema order on a sensor Thing, so a device's schema list is stable.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Motion => 0,
+            Self::Contact => 1,
+            Self::Temperature => 2,
+            Self::LightLevel => 3,
+            Self::DevicePower => 4,
+            Self::Button => 5,
+        }
+    }
+}
+
+/// One mounted sensor or button service.
+#[derive(Debug, Clone)]
+struct HueService {
+    device_id: String,
+    kind: ServiceKind,
+    button: Option<ButtonNumber>,
+}
+
+/// One device mounted as a sensor Thing.
+#[derive(Debug, Clone)]
+struct HueSensorDevice {
+    path: String,
+    schemas: Vec<HueSchema>,
+}
+
+/// One mounted bridge scene.
+#[derive(Debug, Clone)]
+struct HueScene {
+    path: String,
+}
+
+/// What a colour-capable light can show and what it showed last.
+#[derive(Debug, Clone, Copy)]
+struct LightColor {
+    gamut: Option<ColorGamut>,
+    last: Option<HueSaturation>,
+}
+
+impl LightColor {
+    fn from_clip(color: &ClipColor) -> Self {
+        Self {
+            gamut: parse_gamut(color),
+            last: color.xy.and_then(parse_xy).map(xy_to_hs),
+        }
+    }
 }
 
 /// One mounted CLIP v2 light.
@@ -247,6 +452,7 @@ struct HueLight {
     room_id: Option<String>,
     dimmable: bool,
     color_temp_bounds: Option<ClipMirekSchema>,
+    color: Option<LightColor>,
     /// Schemas the Thing at `path` publishes, kept so a re-discovery can re-mount it.
     schemas: Vec<HueSchema>,
 }
@@ -279,6 +485,12 @@ pub struct HueState {
     next_path_counters: BTreeMap<String, u64>,
     /// Path handed out per resource id, kept across deletes so a re-mount is stable.
     remembered_paths: BTreeMap<String, String>,
+    /// Devices mounted as sensor Things, by device id.
+    sensor_devices: BTreeMap<String, HueSensorDevice>,
+    /// Sensor and button services, by service id.
+    services: BTreeMap<String, HueService>,
+    /// Bridge scenes, by scene id.
+    scenes: BTreeMap<String, HueScene>,
 }
 
 impl HueState {
@@ -295,7 +507,27 @@ impl HueState {
             used_paths: BTreeSet::new(),
             next_path_counters: BTreeMap::new(),
             remembered_paths: BTreeMap::new(),
+            sensor_devices: BTreeMap::new(),
+            services: BTreeMap::new(),
+            scenes: BTreeMap::new(),
         }
+    }
+
+    /// Returns the path a device's sensor Thing was allocated, if it is still mounted.
+    pub fn sensor_path(&self, device_id: &str) -> Option<&str> {
+        self.sensor_devices
+            .get(device_id)
+            .map(|device| device.path.as_str())
+    }
+
+    /// Returns the path a scene was allocated, if it is still mounted.
+    pub fn scene_path(&self, scene_id: &str) -> Option<&str> {
+        self.scenes.get(scene_id).map(|scene| scene.path.as_str())
+    }
+
+    /// Number of sensor and button services currently tracked.
+    pub fn service_count(&self) -> usize {
+        self.services.len()
     }
 
     /// Returns the Totem path prefix this state mounts everything under.
@@ -439,6 +671,7 @@ impl HueState {
         room: ClipRoom,
         has_dimming: bool,
         has_color_temp: bool,
+        has_color: bool,
         effects: &mut Vec<HueEffect>,
     ) {
         if !is_valid_resource_id(&room.id) {
@@ -471,6 +704,9 @@ impl HueState {
         }
         if has_color_temp {
             schemas.push(HueSchema::ColorTemp);
+        }
+        if has_color {
+            schemas.push(HueSchema::Color);
         }
 
         let path = match self.recalled_path(ROOM_PATH_KEY, &room.id) {
@@ -572,6 +808,7 @@ impl HueState {
         let color_temp_bounds = light
             .color_temperature
             .map(|state| state.mirek_schema.unwrap_or_default());
+        let color = light.color.as_ref().map(LightColor::from_clip);
 
         let mut schemas = vec![HueSchema::Switch];
         if dimmable {
@@ -579,6 +816,9 @@ impl HueState {
         }
         if color_temp_bounds.is_some() {
             schemas.push(HueSchema::ColorTemp);
+        }
+        if color.is_some() {
+            schemas.push(HueSchema::Color);
         }
 
         effects.push(HueEffect::MountThing {
@@ -595,10 +835,293 @@ impl HueState {
                 room_id,
                 dimmable,
                 color_temp_bounds,
+                color,
                 schemas,
             },
         );
         Some(path)
+    }
+
+    /// Remembers the last colour a light reported, so a partial `color@1` request can keep
+    /// the half it does not set.
+    fn note_light_color(&mut self, light_id: &str, color: Option<&ClipColor>) {
+        let Some(seen) = color.and_then(|c| c.xy).and_then(parse_xy).map(xy_to_hs) else {
+            return;
+        };
+        if let Some(known) = self
+            .lights
+            .get_mut(light_id)
+            .and_then(|light| light.color.as_mut())
+        {
+            known.last = Some(seen);
+        }
+    }
+
+    /// Allocates (or recalls) the path for a brand-new id under `parent`, honouring the
+    /// cumulative path ceiling. `None` when a new id would exceed it.
+    fn path_for_new(&mut self, kind: &str, id: &str, parent: &str, name: &str) -> Option<String> {
+        if let Some(remembered) = self.recalled_path(kind, id) {
+            self.used_paths.insert(remembered.clone());
+            return Some(remembered);
+        }
+        if self.remembered_paths.len() >= MAX_TOTAL_ALLOCATED_PATHS {
+            return None;
+        }
+        let allocated = self.allocate_path(parent, name, id);
+        self.remember_path(kind, id, &allocated);
+        Some(allocated)
+    }
+
+    /// Mounts every sensor and button service in `items`, one Thing per owning device.
+    ///
+    /// Services are grouped by their owner device in first-seen order. A device that is
+    /// already mounted is re-mounted with its original schemas, and a new service is only
+    /// attached to it when that schema is already part of the Thing (a mounted Thing's schema
+    /// list cannot grow). Returns the `(path, item)` pairs whose current state should be
+    /// published.
+    fn mount_services<'a>(
+        &mut self,
+        items: &[&'a ClipEventItem],
+        effects: &mut Vec<HueEffect>,
+    ) -> Vec<(String, &'a ClipEventItem)> {
+        let mut order: Vec<String> = Vec::new();
+        let mut grouped: BTreeMap<String, Vec<(&'a ClipEventItem, ServiceKind)>> = BTreeMap::new();
+        for item in items.iter().copied() {
+            if !is_valid_resource_id(&item.id) {
+                continue;
+            }
+            let Some(kind) = ServiceKind::from_rtype(&item.rtype) else {
+                continue;
+            };
+            let Some(owner) = item.owner.as_ref() else {
+                continue;
+            };
+            if owner.rtype != DEVICE_RTYPE || !is_valid_resource_id(&owner.rid) {
+                continue;
+            }
+            let members = grouped.entry(owner.rid.clone()).or_default();
+            if members.is_empty() {
+                order.push(owner.rid.clone());
+            }
+            if members.len() < MAX_SERVICES_PER_DEVICE {
+                members.push((item, kind));
+            }
+        }
+
+        let mut publish = Vec::new();
+        for device_id in order {
+            let Some(members) = grouped.remove(&device_id) else {
+                continue;
+            };
+            let Some(path) = self.mount_sensor_device(&device_id, &members, effects) else {
+                continue;
+            };
+            let accepted = self
+                .sensor_devices
+                .get(&device_id)
+                .map(|device| device.schemas.clone())
+                .unwrap_or_default();
+            for (item, kind) in members {
+                if !accepted.contains(&kind.schema()) {
+                    continue;
+                }
+                let already_owned = self
+                    .services
+                    .get(&item.id)
+                    .is_some_and(|service| service.device_id == device_id);
+                if !already_owned {
+                    if self.services.len() >= MAX_TRACKED_RESOURCES {
+                        continue;
+                    }
+                    let on_device = self
+                        .services
+                        .values()
+                        .filter(|service| service.device_id == device_id)
+                        .count();
+                    if on_device >= MAX_SERVICES_PER_DEVICE {
+                        continue;
+                    }
+                }
+                let button = item
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.control_id)
+                    .and_then(ButtonNumber::new)
+                    .or_else(|| self.services.get(&item.id).and_then(|known| known.button));
+                self.services.insert(
+                    item.id.clone(),
+                    HueService {
+                        device_id: device_id.clone(),
+                        kind,
+                        button,
+                    },
+                );
+                publish.push((path.clone(), item));
+            }
+        }
+        publish
+    }
+
+    /// Mounts (or re-mounts) the sensor Thing for `device_id`, returning its path.
+    fn mount_sensor_device(
+        &mut self,
+        device_id: &str,
+        members: &[(&ClipEventItem, ServiceKind)],
+        effects: &mut Vec<HueEffect>,
+    ) -> Option<String> {
+        if let Some(existing) = self.sensor_devices.get(device_id) {
+            effects.push(HueEffect::MountThing {
+                path: existing.path.clone(),
+                schemas: existing.schemas.clone(),
+            });
+            return Some(existing.path.clone());
+        }
+        if self.sensor_devices.len() >= MAX_TRACKED_RESOURCES {
+            return None;
+        }
+        let mut kinds: Vec<ServiceKind> = members.iter().map(|(_, kind)| *kind).collect();
+        kinds.sort_by_key(|kind| kind.rank());
+        kinds.dedup();
+        if kinds.is_empty() {
+            return None;
+        }
+        let schemas: Vec<HueSchema> = kinds.into_iter().map(ServiceKind::schema).collect();
+
+        let name = self
+            .devices
+            .get(device_id)
+            .map(|device| device.metadata.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| device_id.to_string());
+        let parent = format!("{}/{SENSORS_SEGMENT}", self.owned_prefix);
+        let path = self.path_for_new(SENSOR_PATH_KEY, device_id, &parent, &name)?;
+        effects.push(HueEffect::MountThing {
+            path: path.clone(),
+            schemas: schemas.clone(),
+        });
+        self.targets_by_path
+            .insert(path.clone(), HueTarget::SensorDevice(device_id.to_string()));
+        self.sensor_devices.insert(
+            device_id.to_string(),
+            HueSensorDevice {
+                path: path.clone(),
+                schemas,
+            },
+        );
+        Some(path)
+    }
+
+    /// Mounts (or re-mounts) one bridge scene, returning its path.
+    fn mount_scene(&mut self, item: &ClipEventItem, effects: &mut Vec<HueEffect>) -> Option<String> {
+        if !is_valid_resource_id(&item.id) {
+            return None;
+        }
+        if let Some(existing) = self.scenes.get(&item.id) {
+            effects.push(HueEffect::MountThing {
+                path: existing.path.clone(),
+                schemas: vec![HueSchema::Switch],
+            });
+            return Some(existing.path.clone());
+        }
+        if self.scenes.len() >= MAX_TRACKED_RESOURCES {
+            return None;
+        }
+        let scene_name = item
+            .metadata
+            .as_ref()
+            .map(|meta| meta.name.clone())
+            .unwrap_or_default();
+        // A scene is named after its room too ("Living Room Relax"), since every room has its
+        // own "Relax".
+        let room_slug = item
+            .group
+            .as_ref()
+            .filter(|group| group.rtype == ROOM_RTYPE)
+            .and_then(|group| self.rooms.get(&group.rid))
+            .and_then(|room| room.path.rsplit('/').next())
+            .map(str::to_string);
+        let name = match room_slug {
+            Some(room) => format!("{room} {scene_name}"),
+            None => scene_name,
+        };
+        let parent = format!("{}/{SCENES_SEGMENT}", self.owned_prefix);
+        let path = self.path_for_new(SCENE_PATH_KEY, &item.id, &parent, &name)?;
+        effects.push(HueEffect::MountThing {
+            path: path.clone(),
+            schemas: vec![HueSchema::Switch],
+        });
+        self.targets_by_path
+            .insert(path.clone(), HueTarget::Scene(item.id.clone()));
+        self.scenes
+            .insert(item.id.clone(), HueScene { path: path.clone() });
+        Some(path)
+    }
+
+    fn remove_service(&mut self, service_id: &str) {
+        let Some(removed) = self.services.remove(service_id) else {
+            return;
+        };
+        let still_used = self
+            .services
+            .values()
+            .any(|service| service.device_id == removed.device_id);
+        if !still_used {
+            self.remove_sensor_device(&removed.device_id);
+        }
+    }
+
+    fn remove_sensor_device(&mut self, device_id: &str) {
+        if let Some(device) = self.sensor_devices.remove(device_id) {
+            self.targets_by_path.remove(device.path.as_str());
+        }
+        self.services
+            .retain(|_, service| service.device_id != device_id);
+    }
+
+    fn remove_scene(&mut self, scene_id: &str) {
+        if let Some(scene) = self.scenes.remove(scene_id) {
+            self.targets_by_path.remove(scene.path.as_str());
+        }
+    }
+
+    fn reduce_discovered_services(&mut self, resources: Vec<ClipEventItem>) -> Vec<HueEffect> {
+        let mut effects = Vec::new();
+        let resources = capped_valid(resources, |item| item.id.as_str());
+        let services: Vec<&ClipEventItem> = resources
+            .iter()
+            .filter(|item| ServiceKind::from_rtype(&item.rtype).is_some())
+            .collect();
+        let publish = self.mount_services(&services, &mut effects);
+        for (path, item) in publish {
+            // A press is a moment: the last press a bridge remembers is not news at start-up.
+            push_service_fact(&mut effects, &path, item, None, false);
+        }
+        for item in resources.iter().filter(|item| item.rtype == SCENE_RTYPE) {
+            if let Some(path) = self.mount_scene(item, &mut effects) {
+                push_scene_fact(&mut effects, &path, item);
+            }
+        }
+        effects
+    }
+
+    /// Publishes one SSE `update` for a sensor, button or scene resource.
+    fn update_service(&self, item: &ClipEventItem, effects: &mut Vec<HueEffect>) {
+        if item.rtype == SCENE_RTYPE {
+            if let Some(scene) = self.scenes.get(&item.id) {
+                push_scene_fact(effects, &scene.path, item);
+            }
+            return;
+        }
+        let Some(service) = self.services.get(&item.id) else {
+            return;
+        };
+        if ServiceKind::from_rtype(&item.rtype) != Some(service.kind) {
+            return;
+        }
+        let Some(device) = self.sensor_devices.get(&service.device_id) else {
+            return;
+        };
+        push_service_fact(effects, &device.path, item, service.button, true);
     }
 
     fn remove_light(&mut self, light_id: &str) {
@@ -641,6 +1164,8 @@ impl HueState {
         match self.targets_by_path.get(path).cloned() {
             Some(HueTarget::Light(light_id)) => self.remove_light(&light_id),
             Some(HueTarget::Room(room_id)) => self.remove_room(&room_id),
+            Some(HueTarget::SensorDevice(device_id)) => self.remove_sensor_device(&device_id),
+            Some(HueTarget::Scene(scene_id)) => self.remove_scene(&scene_id),
             None => {}
         }
     }
@@ -678,6 +1203,7 @@ impl HueState {
         for room in rooms {
             let mut has_dimming = false;
             let mut has_color_temp = false;
+            let mut has_color = false;
             for child in room.children.iter().take(MAX_TRACKED_RESOURCES) {
                 if child.rtype == DEVICE_RTYPE {
                     if let Some(members) = device_lights.get(child.rid.as_str()) {
@@ -685,6 +1211,7 @@ impl HueState {
                         has_color_temp |= members
                             .iter()
                             .any(|light| light.color_temperature.is_some());
+                        has_color |= members.iter().any(|light| light.color.is_some());
                     }
                 }
             }
@@ -696,7 +1223,7 @@ impl HueState {
                     effects.push(effect);
                 }
             } else {
-                self.mount_room(room, has_dimming, has_color_temp, &mut effects);
+                self.mount_room(room, has_dimming, has_color_temp, has_color, &mut effects);
             }
         }
 
@@ -709,12 +1236,18 @@ impl HueState {
                         effects.push(effect);
                     }
                 }
-                pending.push((path, light.on, light.dimming, light.color_temperature));
+                pending.push((
+                    path,
+                    light.on,
+                    light.dimming,
+                    light.color_temperature,
+                    light.color.clone(),
+                ));
             }
         }
 
-        for (path, on, dimming, color_temp) in pending {
-            push_state_facts(&mut effects, &path, on, dimming, color_temp);
+        for (path, on, dimming, color_temp, color) in pending {
+            push_state_facts(&mut effects, &path, on, dimming, color_temp, color.as_ref());
         }
 
         effects
@@ -727,6 +1260,9 @@ impl HueState {
             match container.event_type.as_str() {
                 EVENT_UPDATE => {
                     for item in container.data {
+                        if item.rtype == LIGHT_RTYPE {
+                            self.note_light_color(&item.id, item.color.as_ref());
+                        }
                         let path = match item.rtype.as_str() {
                             LIGHT_RTYPE => {
                                 self.lights.get(&item.id).map(|light| light.path.clone())
@@ -736,7 +1272,10 @@ impl HueState {
                                 .get(&item.id)
                                 .and_then(|room_id| self.rooms.get(room_id))
                                 .map(|room| room.path.clone()),
-                            _ => None,
+                            _ => {
+                                self.update_service(&item, &mut effects);
+                                None
+                            }
                         };
                         if let Some(path) = path {
                             push_state_facts(
@@ -745,6 +1284,7 @@ impl HueState {
                                 item.on,
                                 item.dimming,
                                 item.color_temperature,
+                                item.color.as_ref(),
                             );
                         }
                     }
@@ -763,15 +1303,34 @@ impl HueState {
                             }
                             ROOM_RTYPE => {
                                 let room = item.into_clip_room();
-                                self.mount_room(room, false, false, &mut effects);
+                                self.mount_room(room, false, false, false, &mut effects);
                             }
                             LIGHT_RTYPE => {
                                 let light = item.into_clip_light();
                                 let on = light.on;
                                 let dimming = light.dimming;
                                 let color_temp = light.color_temperature;
+                                let color = light.color.clone();
                                 if let Some(path) = self.mount_light(&light, &mut effects) {
-                                    push_state_facts(&mut effects, &path, on, dimming, color_temp);
+                                    push_state_facts(
+                                        &mut effects,
+                                        &path,
+                                        on,
+                                        dimming,
+                                        color_temp,
+                                        color.as_ref(),
+                                    );
+                                }
+                            }
+                            SCENE_RTYPE => {
+                                if let Some(path) = self.mount_scene(&item, &mut effects) {
+                                    push_scene_fact(&mut effects, &path, &item);
+                                }
+                            }
+                            other if ServiceKind::from_rtype(other).is_some() => {
+                                let publish = self.mount_services(&[&item], &mut effects);
+                                for (path, added) in publish {
+                                    push_service_fact(&mut effects, &path, added, None, false);
                                 }
                             }
                             _ => {}
@@ -784,6 +1343,11 @@ impl HueState {
                         match rtype.as_str() {
                             LIGHT_RTYPE => self.remove_light(&item.id),
                             ROOM_RTYPE => self.remove_room(&item.id),
+                            SCENE_RTYPE => self.remove_scene(&item.id),
+                            DEVICE_RTYPE => self.remove_sensor_device(&item.id),
+                            other if ServiceKind::from_rtype(other).is_some() => {
+                                self.remove_service(&item.id);
+                            }
                             _ => {}
                         }
                     }
@@ -803,6 +1367,7 @@ type PendingFacts = (
     Option<ClipOn>,
     Option<ClipDimming>,
     Option<ClipColorTemperature>,
+    Option<ClipColor>,
 );
 
 /// Resolved control plan for one outbound request.
@@ -817,6 +1382,17 @@ enum PlannedTarget {
     RoomGrouped { grouped_light_id: String },
     /// A room without a `grouped_light` service, fanned out over its mounted member lights.
     RoomLights(Vec<HueLight>),
+    /// A bridge scene, by id.
+    Scene { id: String },
+    /// A sensor or remote: it reports, it cannot be commanded.
+    Sensor,
+}
+
+fn unsupported_target(path: &str, what: &str) -> HueEffect {
+    reject(
+        CODE_UNSUPPORTED,
+        format!("the Hue resource at '{path}' cannot take {what} requests"),
+    )
 }
 
 fn reject(code: &str, message: String) -> HueEffect {
@@ -842,8 +1418,15 @@ fn push_state_facts(
     on: Option<ClipOn>,
     dimming: Option<ClipDimming>,
     color_temp: Option<ClipColorTemperature>,
+    color: Option<&ClipColor>,
 ) {
-    let (switch, brightness, temperature) = extract_state_facts(on, dimming, color_temp);
+    let (switch, brightness, _) = extract_state_facts(on, dimming, None);
+    // A reported mirek is parsed, not trusted: only a value inside the CLIP v2 range becomes a
+    // colour-temperature fact.
+    let temperature = color_temp
+        .and_then(|block| block.active_mirek())
+        .and_then(Mirek::new)
+        .map(|mirek| mirek_to_color_temp_state(mirek.get()));
     if let Some(state) = switch {
         effects.push(HueEffect::EmitFact {
             path: path.to_string(),
@@ -860,6 +1443,80 @@ fn push_state_facts(
         effects.push(HueEffect::EmitFact {
             path: path.to_string(),
             fact: HueFact::ColorTemp(state),
+        });
+    }
+    if let Some(reading) = color.and_then(color_reading) {
+        effects.push(HueEffect::EmitFact {
+            path: path.to_string(),
+            fact: HueFact::Color(reading),
+        });
+    }
+}
+
+/// Publishes whatever reading one sensor or button resource carries.
+///
+/// `presses` is `false` for a snapshot (discovery or `add`): a button's remembered last
+/// event is history, not a new press.
+fn push_service_fact(
+    effects: &mut Vec<HueEffect>,
+    path: &str,
+    item: &ClipEventItem,
+    button: Option<ButtonNumber>,
+    presses: bool,
+) {
+    let Some(kind) = ServiceKind::from_rtype(&item.rtype) else {
+        return;
+    };
+    let fact = match kind {
+        ServiceKind::Motion => item.motion.as_ref().and_then(motion_reading).map(HueFact::Motion),
+        ServiceKind::Contact => item
+            .contact_report
+            .as_ref()
+            .and_then(contact_reading)
+            .map(HueFact::Contact),
+        ServiceKind::Temperature => item
+            .temperature
+            .as_ref()
+            .and_then(temperature_reading)
+            .map(HueFact::Temperature),
+        ServiceKind::LightLevel => item
+            .light
+            .as_ref()
+            .and_then(illuminance_reading)
+            .map(HueFact::Illuminance),
+        ServiceKind::DevicePower => item
+            .power_state
+            .as_ref()
+            .and_then(battery_reading)
+            .map(HueFact::Battery),
+        ServiceKind::Button if presses => {
+            let number = item
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.control_id)
+                .and_then(ButtonNumber::new)
+                .or(button);
+            item.button
+                .as_ref()
+                .and_then(|block| button_press(block, number))
+                .map(HueFact::Button)
+        }
+        ServiceKind::Button => None,
+    };
+    if let Some(fact) = fact {
+        effects.push(HueEffect::EmitFact {
+            path: path.to_string(),
+            fact,
+        });
+    }
+}
+
+/// Publishes a scene's active state as `switch@1`.
+fn push_scene_fact(effects: &mut Vec<HueEffect>, path: &str, item: &ClipEventItem) {
+    if let Some(on) = item.status.as_ref().and_then(scene_active) {
+        effects.push(HueEffect::EmitFact {
+            path: path.to_string(),
+            fact: HueFact::Switch(SwitchState { on }),
         });
     }
 }
@@ -899,6 +1556,19 @@ fn plan_target(state: &HueState, path: &str) -> Result<PlannedTarget, HueEffect>
                 None => Ok(PlannedTarget::RoomLights(state.room_member_lights(room_id))),
             }
         }
+        HueTarget::Scene(scene_id) => {
+            if state.scenes.contains_key(scene_id) {
+                Ok(PlannedTarget::Scene {
+                    id: scene_id.clone(),
+                })
+            } else {
+                Err(reject(
+                    CODE_NOT_FOUND,
+                    format!("Hue scene '{scene_id}' is no longer mounted"),
+                ))
+            }
+        }
+        HueTarget::SensorDevice(_) => Ok(PlannedTarget::Sensor),
     }
 }
 
@@ -929,6 +1599,22 @@ fn plan_switch(state: &HueState, path: &str, on: bool) -> Vec<HueEffect> {
                 });
             }
         }
+        PlannedTarget::Scene { id } => {
+            // A scene is recalled; it has no "off". Turning its room off is what undoes it.
+            if !on {
+                return vec![reject(
+                    CODE_UNSUPPORTED,
+                    format!(
+                        "the Hue scene at '{path}' can only be turned on; turn its room off instead"
+                    ),
+                )];
+            }
+            effects.push(HueEffect::PutScene {
+                resource_id: id,
+                update: ClipSceneUpdate::recall_active(),
+            });
+        }
+        PlannedTarget::Sensor => return vec![unsupported_target(path, "switch@1")],
     }
     effects.push(HueEffect::Confirmed {
         fact: HueFact::Switch(SwitchState { on }),
@@ -982,6 +1668,9 @@ fn plan_brightness(state: &HueState, path: &str, level: f64) -> Vec<HueEffect> {
                     update: update.clone(),
                 });
             }
+        }
+        PlannedTarget::Scene { .. } | PlannedTarget::Sensor => {
+            return vec![unsupported_target(path, "brightness@1")];
         }
     }
     effects.push(HueEffect::Confirmed {
@@ -1094,6 +1783,150 @@ fn plan_color_temp(
                 )],
             }
         }
+        PlannedTarget::Scene { .. } | PlannedTarget::Sensor => {
+            vec![unsupported_target(path, "color_temp@1")]
+        }
+    }
+}
+
+/// Fills in the half of a `color@1` request the caller left out from the last known colour,
+/// then parses the pair onto the colour scale.
+fn requested_color(
+    path: &str,
+    hue: Option<f64>,
+    saturation: Option<f64>,
+    last: Option<HueSaturation>,
+) -> Result<HueSaturation, HueEffect> {
+    let hue = hue.or(last.map(HueSaturation::hue));
+    let saturation = saturation.or(last.map(HueSaturation::saturation));
+    let (Some(hue), Some(saturation)) = (hue, saturation) else {
+        return Err(reject(
+            CODE_INVALID_COLOR,
+            format!("a color@1 request for '{path}' needs both hue and saturation"),
+        ));
+    };
+    HueSaturation::new(hue, saturation).ok_or_else(|| {
+        reject(
+            CODE_INVALID_COLOR,
+            format!(
+                "color@1 hue {hue} must be within [0, 360] and saturation {saturation} within [0, 1]"
+            ),
+        )
+    })
+}
+
+/// The `xy` a light is sent for `color`, clamped into what its gamut can show, and the
+/// colour it will actually show.
+fn color_for_light(color: HueSaturation, gamut: Option<ColorGamut>) -> (f64, f64, HueSaturation) {
+    let wanted = hs_to_xy(color);
+    let shown = match gamut {
+        Some(gamut) if !gamut.contains(wanted) => gamut.clamp(wanted),
+        _ => wanted,
+    }
+    .rounded();
+    let confirmed = match gamut {
+        Some(gamut) if !gamut.contains(wanted) => xy_to_hs(shown),
+        _ => color,
+    };
+    (shown.x(), shown.y(), confirmed)
+}
+
+fn plan_color(
+    state: &HueState,
+    path: &str,
+    hue: Option<f64>,
+    saturation: Option<f64>,
+) -> Vec<HueEffect> {
+    let target = match plan_target(state, path) {
+        Ok(target) => target,
+        Err(rejected) => return vec![rejected],
+    };
+    match target {
+        PlannedTarget::Light { id, .. } => {
+            let Some(light_color) = state.lights.get(&id).and_then(|light| light.color) else {
+                return vec![reject(
+                    CODE_UNSUPPORTED,
+                    format!("light at '{path}' does not support color"),
+                )];
+            };
+            let color = match requested_color(path, hue, saturation, light_color.last) {
+                Ok(color) => color,
+                Err(rejected) => return vec![rejected],
+            };
+            let (x, y, confirmed) = color_for_light(color, light_color.gamut);
+            vec![
+                HueEffect::PutClip {
+                    resource_type: HueResourceType::Light,
+                    resource_id: id,
+                    update: ClipLightUpdate::color_xy(x, y),
+                },
+                HueEffect::Confirmed {
+                    fact: HueFact::Color(ColorReading::from(confirmed)),
+                },
+            ]
+        }
+        PlannedTarget::RoomGrouped { grouped_light_id } => {
+            let room_has_color = state
+                .rooms
+                .values()
+                .find(|room| room.grouped_light_id.as_deref() == Some(grouped_light_id.as_str()))
+                .is_some_and(|room| room.schemas.contains(&HueSchema::Color));
+            if !room_has_color {
+                return vec![reject(
+                    CODE_UNSUPPORTED,
+                    format!("room at '{path}' has no color capable lights"),
+                )];
+            }
+            let color = match requested_color(path, hue, saturation, None) {
+                Ok(color) => color,
+                Err(rejected) => return vec![rejected],
+            };
+            // Each member light clamps to its own gamut on the bridge.
+            let (x, y, confirmed) = color_for_light(color, None);
+            vec![
+                HueEffect::PutClip {
+                    resource_type: HueResourceType::GroupedLight,
+                    resource_id: grouped_light_id,
+                    update: ClipLightUpdate::color_xy(x, y),
+                },
+                HueEffect::Confirmed {
+                    fact: HueFact::Color(ColorReading::from(confirmed)),
+                },
+            ]
+        }
+        PlannedTarget::RoomLights(lights) => {
+            let capable: Vec<(String, LightColor)> = lights
+                .into_iter()
+                .filter_map(|light| light.color.map(|color| (light.id, color)))
+                .collect();
+            if capable.is_empty() {
+                return vec![reject(
+                    CODE_UNSUPPORTED,
+                    format!("room at '{path}' has no color capable lights"),
+                )];
+            }
+            // Validated once before any effect, so a bad request never half-applies.
+            let color = match requested_color(path, hue, saturation, None) {
+                Ok(color) => color,
+                Err(rejected) => return vec![rejected],
+            };
+            let mut effects = Vec::with_capacity(capable.len().saturating_add(1));
+            for (id, light_color) in capable {
+                let (x, y, _) = color_for_light(color, light_color.gamut);
+                effects.push(HueEffect::PutClip {
+                    resource_type: HueResourceType::Light,
+                    resource_id: id,
+                    update: ClipLightUpdate::color_xy(x, y),
+                });
+            }
+            effects.push(HueEffect::Confirmed {
+                fact: HueFact::Color(ColorReading::from(color)),
+            });
+            effects
+        }
+        PlannedTarget::Scene { .. } | PlannedTarget::Sensor => {
+            vec![unsupported_target(path, "color@1")]
+        }
     }
 }
 
@@ -1112,6 +1945,12 @@ fn apply(state: &mut HueState, input: HueInput) -> Vec<HueEffect> {
             kelvin,
             mireds,
         } => plan_color_temp(state, &path, kelvin, mireds),
+        HueInput::ColorRequest {
+            path,
+            hue,
+            saturation,
+        } => plan_color(state, &path, hue, saturation),
+        HueInput::DiscoveredServices { resources } => state.reduce_discovered_services(resources),
         HueInput::Forget { path } => {
             state.forget_path(&path);
             Vec::new()
@@ -1176,10 +2015,12 @@ mod tests {
             metadata: crate::clip::ClipMetadata {
                 name: name.to_string(),
                 archetype: None,
+                ..Default::default()
             },
             on: Some(ClipOn { on: true }),
             dimming: None,
             color_temperature: None,
+            ..Default::default()
         }
     }
 
@@ -1189,6 +2030,7 @@ mod tests {
             metadata: crate::clip::ClipMetadata {
                 name: name.to_string(),
                 archetype: None,
+                ..Default::default()
             },
             services: light_id
                 .map(|rid| vec![ref_of(rid, "light")])
@@ -1202,6 +2044,7 @@ mod tests {
             metadata: crate::clip::ClipMetadata {
                 name: name.to_string(),
                 archetype: None,
+                ..Default::default()
             },
             children: children.iter().map(|rid| ref_of(rid, "device")).collect(),
             services: grouped
@@ -1304,6 +2147,7 @@ mod tests {
                     on: None,
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 }],
             }],
         });
@@ -1348,6 +2192,7 @@ mod tests {
                     on: None,
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 }],
             }],
         });
@@ -1400,6 +2245,7 @@ mod tests {
                     on: None,
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 }],
             }],
         });
@@ -1882,12 +2728,14 @@ mod tests {
                         metadata: Some(crate::clip::ClipMetadata {
                             name: "Lamp".to_string(),
                             archetype: None,
+                            ..Default::default()
                         }),
                         children: Vec::new(),
                         services: Vec::new(),
                         on: Some(ClipOn { on: true }),
                         dimming: None,
                         color_temperature: None,
+                        ..Default::default()
                     }],
                 }],
             });
@@ -1912,6 +2760,7 @@ mod tests {
                         on: None,
                         dimming: None,
                         color_temperature: None,
+                        ..Default::default()
                     }],
                 }],
             });
@@ -1952,6 +2801,7 @@ mod tests {
                     on: None,
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 }],
             }],
         });
@@ -1969,15 +2819,697 @@ mod tests {
                     metadata: Some(crate::clip::ClipMetadata {
                         name: "A".to_string(),
                         archetype: None,
+                        ..Default::default()
                     }),
                     children: Vec::new(),
                     services: Vec::new(),
                     on: Some(ClipOn { on: true }),
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 }],
             }],
         });
         assert_eq!(mounted_paths(&effects), vec!["/hue/lights/a".to_string()]);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Colour, sensors, buttons and scenes
+    // -----------------------------------------------------------------------------------
+
+    fn clip_item(value: serde_json::Value) -> ClipEventItem {
+        serde_json::from_value(value).expect("test item must decode")
+    }
+
+    fn facts_at(effects: &[HueEffect], at: &str) -> Vec<HueFact> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                HueEffect::EmitFact { path, fact } if path == at => Some(fact.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn schemas_at(effects: &[HueEffect], at: &str) -> Option<Vec<HueSchema>> {
+        effects.iter().find_map(|effect| match effect {
+            HueEffect::MountThing { path, schemas } if path == at => Some(schemas.clone()),
+            _ => None,
+        })
+    }
+
+    fn sensor_devices() -> Vec<ClipDevice> {
+        vec![
+            device("dev-motion", "Hall Sensor", None),
+            device("dev-dimmer", "Bedside Dimmer", None),
+        ]
+    }
+
+    fn sensor_resources() -> Vec<ClipEventItem> {
+        let owner = |device: &str| serde_json::json!({ "rid": device, "rtype": "device" });
+        let mut items = vec![
+            clip_item(serde_json::json!({
+                "id": "svc-motion", "type": "motion", "owner": owner("dev-motion"),
+                "motion": { "motion": false, "motion_valid": true,
+                            "motion_report": { "changed": "2026-01-01T00:00:00Z", "motion": true } }
+            })),
+            clip_item(serde_json::json!({
+                "id": "svc-temp", "type": "temperature", "owner": owner("dev-motion"),
+                "temperature": { "temperature": 21.5, "temperature_valid": true }
+            })),
+            clip_item(serde_json::json!({
+                "id": "svc-lux", "type": "light_level", "owner": owner("dev-motion"),
+                "light": { "light_level": 20001, "light_level_valid": true }
+            })),
+            clip_item(serde_json::json!({
+                "id": "svc-power-motion", "type": "device_power", "owner": owner("dev-motion"),
+                "power_state": { "battery_state": "normal", "battery_level": 80 }
+            })),
+            clip_item(serde_json::json!({
+                "id": "svc-power-dimmer", "type": "device_power", "owner": owner("dev-dimmer"),
+                "power_state": { "battery_state": "low", "battery_level": 9 }
+            })),
+        ];
+        for control_id in 1..=4u32 {
+            items.push(clip_item(serde_json::json!({
+                "id": format!("svc-button-{control_id}"), "type": "button",
+                "owner": owner("dev-dimmer"),
+                "metadata": { "control_id": control_id },
+                "button": { "last_event": "short_release",
+                            "button_report": { "updated": "2026-01-01T00:00:00Z",
+                                               "event": "short_release" } }
+            })));
+        }
+        items
+    }
+
+    fn sensor_reducer() -> (HueReducer, Vec<HueEffect>) {
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: sensor_devices(),
+            rooms: vec![],
+            lights: vec![],
+        });
+        let effects = reducer.reduce(HueInput::DiscoveredServices {
+            resources: sensor_resources(),
+        });
+        (reducer, effects)
+    }
+
+    #[test]
+    fn sensors_mount_one_thing_per_device_with_standard_schemas() {
+        let (reducer, effects) = sensor_reducer();
+        assert_eq!(
+            schemas_at(&effects, "/hue/sensors/hall-sensor"),
+            Some(vec![
+                HueSchema::Motion,
+                HueSchema::Temperature,
+                HueSchema::Illuminance,
+                HueSchema::Battery
+            ])
+        );
+        assert_eq!(
+            schemas_at(&effects, "/hue/sensors/bedside-dimmer"),
+            Some(vec![HueSchema::Battery, HueSchema::Button])
+        );
+        assert!(!HueSchema::Motion.is_controllable());
+        assert!(!HueSchema::Button.is_controllable());
+        assert!(HueSchema::Color.is_controllable());
+
+        assert_eq!(
+            facts_at(&effects, "/hue/sensors/hall-sensor"),
+            vec![
+                HueFact::Motion(MotionReading { detected: true }),
+                HueFact::Temperature(TemperatureCelsius { celsius: 21.5 }),
+                HueFact::Illuminance(IlluminanceReading { lux: 100.0 }),
+                HueFact::Battery(BatteryReading {
+                    level: Some(80.0),
+                    low: Some(false)
+                }),
+            ]
+        );
+        // A remote's last remembered press is history, not a press: only the battery shows.
+        assert_eq!(
+            facts_at(&effects, "/hue/sensors/bedside-dimmer"),
+            vec![HueFact::Battery(BatteryReading {
+                level: Some(9.0),
+                low: Some(true)
+            })]
+        );
+        assert_eq!(reducer.state().service_count(), 9);
+        assert_eq!(
+            reducer.state().sensor_path("dev-dimmer"),
+            Some("/hue/sensors/bedside-dimmer")
+        );
+    }
+
+    #[test]
+    fn sse_updates_publish_sensor_readings_and_button_presses() {
+        let (mut reducer, _) = sensor_reducer();
+        let frame = r#"[{"id":"evt-1","type":"update","data":[
+            {"id":"svc-motion","type":"motion","owner":{"rid":"dev-motion","rtype":"device"},
+             "motion":{"motion":false,"motion_valid":true,"motion_report":{"changed":"x","motion":false}}},
+            {"id":"svc-temp","type":"temperature","temperature":{"temperature":19.04,"temperature_valid":true}},
+            {"id":"svc-lux","type":"light_level","light":{"light_level":0,"light_level_valid":true}},
+            {"id":"svc-button-2","type":"button","button":{"last_event":"initial_press","button_report":{"updated":"x","event":"initial_press"}}},
+            {"id":"svc-button-2","type":"button","button":{"last_event":"short_release","button_report":{"updated":"x","event":"short_release"}}},
+            {"id":"svc-button-4","type":"button","button":{"button_report":{"updated":"x","event":"long_press"}}},
+            {"id":"svc-power-dimmer","type":"device_power","power_state":{"battery_state":"critical","battery_level":2}}
+        ]}]"#;
+        let containers = decode_sse_frame(frame).expect("frame decodes");
+        let effects = reducer.reduce(HueInput::SseFrame { containers });
+        assert_eq!(
+            facts_at(&effects, "/hue/sensors/hall-sensor"),
+            vec![
+                HueFact::Motion(MotionReading { detected: false }),
+                HueFact::Temperature(TemperatureCelsius { celsius: 19.04 }),
+                HueFact::Illuminance(IlluminanceReading { lux: 0.0 }),
+            ]
+        );
+        assert_eq!(
+            facts_at(&effects, "/hue/sensors/bedside-dimmer"),
+            vec![
+                HueFact::Button(ButtonPress {
+                    action: "press".to_string(),
+                    button: Some(2)
+                }),
+                HueFact::Button(ButtonPress {
+                    action: "long_press".to_string(),
+                    button: Some(4)
+                }),
+                HueFact::Battery(BatteryReading {
+                    level: Some(2.0),
+                    low: Some(true)
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn sensor_and_button_bookkeeping_is_bounded() {
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: vec![device("dev-busy", "Busy Remote", None)],
+            rooms: vec![],
+            lights: vec![],
+        });
+        let mut resources = Vec::new();
+        for index in 0..40u32 {
+            resources.push(clip_item(serde_json::json!({
+                "id": format!("busy-button-{index}"), "type": "button",
+                "owner": { "rid": "dev-busy", "rtype": "device" },
+                "metadata": { "control_id": index * 100 }
+            })));
+        }
+        // An owner that is not a device, a missing owner and an unusable id are all skipped.
+        resources.push(clip_item(serde_json::json!({
+            "id": "orphan", "type": "motion", "owner": { "rid": "room-1", "rtype": "room" }
+        })));
+        resources.push(clip_item(serde_json::json!({ "id": "ownerless", "type": "motion" })));
+        resources.push(clip_item(serde_json::json!({
+            "id": "../escape", "type": "motion", "owner": { "rid": "dev-busy", "rtype": "device" }
+        })));
+        let effects = reducer.reduce(HueInput::DiscoveredServices { resources });
+        assert_eq!(reducer.state().service_count(), MAX_SERVICES_PER_DEVICE);
+        assert_eq!(
+            mounted_paths(&effects),
+            vec!["/hue/sensors/busy-remote".to_string()]
+        );
+
+        // Button 0 and buttons above 255 carry no button number; button 1 (control_id 100)
+        // keeps its own.
+        let press = |id: &str| {
+            decode_sse_frame(&format!(
+                r#"[{{"type":"update","data":[{{"id":"{id}","type":"button","button":{{"button_report":{{"event":"short_release"}}}}}}]}}]"#
+            ))
+            .expect("frame decodes")
+        };
+        let zero = reducer.reduce(HueInput::SseFrame {
+            containers: press("busy-button-0"),
+        });
+        assert_eq!(
+            facts_at(&zero, "/hue/sensors/busy-remote"),
+            vec![HueFact::Button(ButtonPress {
+                action: "press".to_string(),
+                button: None
+            })]
+        );
+        let first = reducer.reduce(HueInput::SseFrame {
+            containers: press("busy-button-1"),
+        });
+        assert_eq!(
+            facts_at(&first, "/hue/sensors/busy-remote"),
+            vec![HueFact::Button(ButtonPress {
+                action: "press".to_string(),
+                button: Some(100)
+            })]
+        );
+        let untracked = reducer.reduce(HueInput::SseFrame {
+            containers: press("busy-button-39"),
+        });
+        assert!(untracked.is_empty());
+    }
+
+    #[test]
+    fn sensors_take_no_commands_and_unmount_with_their_last_service() {
+        let (mut reducer, _) = sensor_reducer();
+        let path = "/hue/sensors/bedside-dimmer".to_string();
+        for effects in [
+            reducer.reduce(HueInput::SwitchRequest {
+                path: path.clone(),
+                on: true,
+            }),
+            reducer.reduce(HueInput::BrightnessRequest {
+                path: path.clone(),
+                level: 0.5,
+            }),
+            reducer.reduce(HueInput::ColorRequest {
+                path: path.clone(),
+                hue: Some(10.0),
+                saturation: Some(0.5),
+            }),
+        ] {
+            assert_eq!(
+                rejection(&effects).map(|(code, _)| code),
+                Some(CODE_UNSUPPORTED.to_string())
+            );
+        }
+
+        let mut deletes = vec![clip_item(serde_json::json!({
+            "id": "svc-power-dimmer", "type": "device_power"
+        }))];
+        for control_id in 1..=4u32 {
+            deletes.push(clip_item(serde_json::json!({
+                "id": format!("svc-button-{control_id}"), "type": "button"
+            })));
+        }
+        reducer.reduce(HueInput::SseFrame {
+            containers: vec![ClipEventContainer {
+                id: None,
+                event_type: "delete".to_string(),
+                data: deletes,
+            }],
+        });
+        assert_eq!(reducer.state().sensor_path("dev-dimmer"), None);
+        assert!(!reducer.state().mounted_paths().contains(&path.as_str()));
+
+        // Deleting the device drops every service it carried.
+        reducer.reduce(HueInput::SseFrame {
+            containers: vec![ClipEventContainer {
+                id: None,
+                event_type: "delete".to_string(),
+                data: vec![clip_item(serde_json::json!({ "id": "dev-motion", "type": "device" }))],
+            }],
+        });
+        assert_eq!(reducer.state().sensor_path("dev-motion"), None);
+        assert_eq!(reducer.state().service_count(), 0);
+    }
+
+    #[test]
+    fn sse_add_mounts_a_new_sensor_device() {
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: vec![device("dev-door", "Front Door", None)],
+            rooms: vec![],
+            lights: vec![],
+        });
+        let frame = r#"[{"type":"add","data":[{"id":"svc-contact","type":"contact",
+            "owner":{"rid":"dev-door","rtype":"device"},
+            "contact_report":{"changed":"x","state":"no_contact"}}]}]"#;
+        let effects = reducer.reduce(HueInput::SseFrame {
+            containers: decode_sse_frame(frame).expect("frame decodes"),
+        });
+        assert_eq!(
+            schemas_at(&effects, "/hue/sensors/front-door"),
+            Some(vec![HueSchema::Contact])
+        );
+        assert_eq!(
+            facts_at(&effects, "/hue/sensors/front-door"),
+            vec![HueFact::Contact(ContactReading {
+                open: true,
+                contact: false
+            })]
+        );
+    }
+
+    fn scene_reducer() -> (HueReducer, Vec<HueEffect>) {
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: vec![device("dev-1", "Lamp", Some("lamp-1"))],
+            rooms: vec![room("room-1", "Living Room", &["dev-1"], Some("gl-1"))],
+            lights: vec![light("lamp-1", "Lamp", Some("dev-1"))],
+        });
+        let effects = reducer.reduce(HueInput::DiscoveredServices {
+            resources: vec![
+                clip_item(serde_json::json!({
+                    "id": "scene-relax", "type": "scene",
+                    "metadata": { "name": "Relax" },
+                    "group": { "rid": "room-1", "rtype": "room" },
+                    "status": { "active": "inactive" }
+                })),
+                clip_item(serde_json::json!({
+                    "id": "scene-zone", "type": "scene",
+                    "metadata": { "name": "Movie Night" },
+                    "group": { "rid": "zone-9", "rtype": "zone" },
+                    "status": { "active": "static" }
+                })),
+            ],
+        });
+        (reducer, effects)
+    }
+
+    #[test]
+    fn scenes_mount_under_their_room_names_and_report_activity() {
+        let (reducer, effects) = scene_reducer();
+        assert_eq!(
+            schemas_at(&effects, "/hue/scenes/living-room-relax"),
+            Some(vec![HueSchema::Switch])
+        );
+        assert_eq!(
+            facts_at(&effects, "/hue/scenes/living-room-relax"),
+            vec![HueFact::Switch(SwitchState { on: false })]
+        );
+        assert_eq!(
+            facts_at(&effects, "/hue/scenes/movie-night"),
+            vec![HueFact::Switch(SwitchState { on: true })]
+        );
+        assert_eq!(
+            reducer.state().scene_path("scene-relax"),
+            Some("/hue/scenes/living-room-relax")
+        );
+    }
+
+    #[test]
+    fn switching_a_scene_on_recalls_it_and_off_is_refused() {
+        let (mut reducer, _) = scene_reducer();
+        let on = reducer.reduce(HueInput::SwitchRequest {
+            path: "/hue/scenes/living-room-relax".to_string(),
+            on: true,
+        });
+        assert_eq!(
+            on,
+            vec![
+                HueEffect::PutScene {
+                    resource_id: "scene-relax".to_string(),
+                    update: ClipSceneUpdate::recall_active(),
+                },
+                HueEffect::Confirmed {
+                    fact: HueFact::Switch(SwitchState { on: true })
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(ClipSceneUpdate::recall_active()).unwrap(),
+            serde_json::json!({ "recall": { "action": "active" } })
+        );
+        assert_eq!(HueResourceType::Scene.as_path_segment(), "scene");
+
+        let off = reducer.reduce(HueInput::SwitchRequest {
+            path: "/hue/scenes/living-room-relax".to_string(),
+            on: false,
+        });
+        assert_eq!(
+            rejection(&off).map(|(code, _)| code),
+            Some(CODE_UNSUPPORTED.to_string())
+        );
+        let dim = reducer.reduce(HueInput::BrightnessRequest {
+            path: "/hue/scenes/living-room-relax".to_string(),
+            level: 0.5,
+        });
+        assert_eq!(
+            rejection(&dim).map(|(code, _)| code),
+            Some(CODE_UNSUPPORTED.to_string())
+        );
+
+        // A status change arrives as a switch fact; a deleted scene can no longer be recalled.
+        let frame = r#"[{"type":"update","data":[{"id":"scene-relax","type":"scene","status":{"active":"dynamic_palette"}}]},
+                        {"type":"delete","data":[{"id":"scene-relax","type":"scene"}]}]"#;
+        let effects = reducer.reduce(HueInput::SseFrame {
+            containers: decode_sse_frame(frame).expect("frame decodes"),
+        });
+        assert_eq!(
+            facts_at(&effects, "/hue/scenes/living-room-relax"),
+            vec![HueFact::Switch(SwitchState { on: true })]
+        );
+        let gone = reducer.reduce(HueInput::SwitchRequest {
+            path: "/hue/scenes/living-room-relax".to_string(),
+            on: true,
+        });
+        assert_eq!(
+            rejection(&gone).map(|(code, _)| code),
+            Some(CODE_NOT_FOUND.to_string())
+        );
+    }
+
+    fn color_light(id: &str, name: &str, gamut: &str) -> ClipLight {
+        let mut lamp = light(id, name, None);
+        lamp.dimming = Some(ClipDimming {
+            brightness: 50.0,
+            min_dim_level: None,
+        });
+        lamp.color = Some(
+            serde_json::from_value(serde_json::json!({
+                "xy": { "x": 0.4573, "y": 0.41 },
+                "gamut_type": gamut
+            }))
+            .expect("color decodes"),
+        );
+        lamp
+    }
+
+    fn put_xy(effects: &[HueEffect]) -> Vec<(f64, f64)> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                HueEffect::PutClip { update, .. } => update.color.map(|c| (c.xy.x, c.xy.y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn color_lights_mount_color_and_report_hue_and_saturation() {
+        let mut reducer = HueReducer::new("/hue");
+        let effects = reducer.reduce(HueInput::Discovered {
+            devices: vec![],
+            rooms: vec![],
+            lights: vec![color_light("lamp-rgb", "Strip", "C")],
+        });
+        assert_eq!(
+            schemas_at(&effects, "/hue/lights/strip"),
+            Some(vec![
+                HueSchema::Switch,
+                HueSchema::Brightness,
+                HueSchema::Color
+            ])
+        );
+        let facts = facts_at(&effects, "/hue/lights/strip");
+        let Some(HueFact::Color(reading)) = facts.last() else {
+            panic!("a colour fact must follow the light's state: {facts:?}");
+        };
+        assert!(reading.hue > 20.0 && reading.hue < 50.0, "{reading:?}");
+        assert!(reading.saturation > 0.3 && reading.saturation < 0.9, "{reading:?}");
+    }
+
+    #[test]
+    fn color_requests_put_xy_clamped_to_the_light_gamut() {
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: vec![],
+            rooms: vec![],
+            lights: vec![
+                color_light("lamp-b", "Old Bulb", "B"),
+                light("lamp-plain", "Plain", None),
+            ],
+        });
+
+        // Orange is inside gamut B: the request is confirmed as asked.
+        let orange = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/lights/old-bulb".to_string(),
+            hue: Some(30.0),
+            saturation: Some(0.6),
+        });
+        assert_eq!(put_ids(&orange), vec!["lamp-b".to_string()]);
+        let (x, y) = put_xy(&orange)[0];
+        assert!(ColorGamut::gamut_b().contains(crate::color::CieXy::new(x, y).unwrap()));
+        assert_eq!(
+            orange.last(),
+            Some(&HueEffect::Confirmed {
+                fact: HueFact::Color(ColorReading {
+                    hue: 30.0,
+                    saturation: 0.6
+                })
+            })
+        );
+
+        // Pure green is outside gamut B: the bridge is sent the nearest colour it can show,
+        // and that is what the caller is told.
+        let green = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/lights/old-bulb".to_string(),
+            hue: Some(120.0),
+            saturation: Some(1.0),
+        });
+        let (x, y) = put_xy(&green)[0];
+        let sent = crate::color::CieXy::new(x, y).unwrap();
+        assert!(ColorGamut::gamut_b().contains(ColorGamut::gamut_b().clamp(sent)));
+        let Some(HueEffect::Confirmed {
+            fact: HueFact::Color(shown),
+        }) = green.last()
+        else {
+            panic!("green must be confirmed: {green:?}");
+        };
+        let asked = ColorReading {
+            hue: 120.0,
+            saturation: 1.0,
+        };
+        assert!(shown != &asked, "an out-of-gamut colour must be confirmed as shown");
+
+        // A partial request keeps the light's last known saturation.
+        let hue_only = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/lights/old-bulb".to_string(),
+            hue: Some(200.0),
+            saturation: None,
+        });
+        assert_eq!(put_ids(&hue_only).len(), 1);
+
+        // Off-scale values are rejected before any PUT.
+        for (hue, saturation) in [(Some(10.0), Some(1.5)), (Some(-1.0), Some(0.5)), (Some(f64::NAN), Some(0.5))] {
+            let bad = reducer.reduce(HueInput::ColorRequest {
+                path: "/hue/lights/old-bulb".to_string(),
+                hue,
+                saturation,
+            });
+            assert!(put_ids(&bad).is_empty());
+            assert_eq!(
+                rejection(&bad).map(|(code, _)| code),
+                Some(CODE_INVALID_COLOR.to_string())
+            );
+        }
+
+        let plain = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/lights/plain".to_string(),
+            hue: Some(10.0),
+            saturation: Some(0.5),
+        });
+        assert_eq!(
+            rejection(&plain).map(|(code, _)| code),
+            Some(CODE_UNSUPPORTED.to_string())
+        );
+    }
+
+    #[test]
+    fn room_color_goes_to_the_grouped_light_or_fans_out() {
+        let mut lamp = color_light("lamp-1", "Lamp", "C");
+        lamp.owner = Some(ref_of("dev-1", "device"));
+        let mut reducer = HueReducer::new("/hue");
+        let effects = reducer.reduce(HueInput::Discovered {
+            devices: vec![device("dev-1", "Lamp", Some("lamp-1"))],
+            rooms: vec![room("room-1", "Den", &["dev-1"], Some("gl-1"))],
+            lights: vec![lamp.clone()],
+        });
+        assert!(schemas_at(&effects, "/hue/rooms/den")
+            .is_some_and(|schemas| schemas.contains(&HueSchema::Color)));
+        let grouped = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/rooms/den".to_string(),
+            hue: Some(240.0),
+            saturation: Some(1.0),
+        });
+        assert!(matches!(
+            grouped.first(),
+            Some(HueEffect::PutClip {
+                resource_type: HueResourceType::GroupedLight,
+                ..
+            })
+        ));
+        // A room has no last colour of its own, so it needs both halves.
+        let partial = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/rooms/den".to_string(),
+            hue: Some(240.0),
+            saturation: None,
+        });
+        assert_eq!(
+            rejection(&partial).map(|(code, _)| code),
+            Some(CODE_INVALID_COLOR.to_string())
+        );
+
+        let mut fan = HueReducer::new("/hue");
+        fan.reduce(HueInput::Discovered {
+            devices: vec![device("dev-1", "Lamp", Some("lamp-1"))],
+            rooms: vec![room("room-1", "Den", &["dev-1"], None)],
+            lights: vec![lamp],
+        });
+        let fanned = fan.reduce(HueInput::ColorRequest {
+            path: "/hue/rooms/den".to_string(),
+            hue: Some(240.0),
+            saturation: Some(1.0),
+        });
+        assert_eq!(put_ids(&fanned), vec!["lamp-1".to_string()]);
+    }
+
+    #[test]
+    fn out_of_range_mirek_readings_are_dropped() {
+        let mut reducer = HueReducer::new("/hue");
+        let mut warm = light("lamp-warm", "Warm", None);
+        warm.color_temperature = Some(ClipColorTemperature {
+            mirek: Some(600),
+            mirek_valid: Some(true),
+            mirek_schema: None,
+        });
+        let mut fine = light("lamp-fine", "Fine", None);
+        fine.color_temperature = Some(ClipColorTemperature {
+            mirek: Some(250),
+            mirek_valid: Some(true),
+            mirek_schema: None,
+        });
+        let effects = reducer.reduce(HueInput::Discovered {
+            devices: vec![],
+            rooms: vec![],
+            lights: vec![warm, fine],
+        });
+        assert!(!facts_at(&effects, "/hue/lights/warm")
+            .iter()
+            .any(|fact| matches!(fact, HueFact::ColorTemp(_))));
+        assert!(facts_at(&effects, "/hue/lights/fine").contains(&HueFact::ColorTemp(
+            ColorTempState {
+                kelvin: 4000,
+                mireds: Some(250)
+            }
+        )));
+    }
+
+    #[test]
+    fn hostile_clip_json_costs_only_the_bad_blocks() {
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: sensor_devices(),
+            rooms: vec![],
+            lights: vec![color_light("lamp-rgb", "Strip", "C")],
+        });
+        reducer.reduce(HueInput::DiscoveredServices {
+            resources: sensor_resources(),
+        });
+        let frame = r#"[{"type":"update","data":[
+            {"id":"svc-temp","type":"temperature","temperature":"hot"},
+            {"id":"svc-motion","type":"motion","motion":{"motion":"yes","motion_report":[1,2]}},
+            {"id":"svc-lux","type":"light_level","light":{"light_level":-5}},
+            {"id":"svc-power-motion","type":"device_power","power_state":[true]},
+            {"id":"svc-button-1","type":"button","metadata":{"control_id":"one"},"button":{"button_report":{"event":7}}},
+            {"id":"svc-temp","type":"motion","motion":{"motion":true}},
+            {"id":"lamp-rgb","type":"light","color":{"xy":{"x":"a","y":0.3}}},
+            {"id":"lamp-rgb","type":"light","color":{"xy":{"x":7.0,"y":0.3}}},
+            {"id":"lamp-rgb","type":"light","on":{"on":false}}
+        ]}]"#;
+        let containers = decode_sse_frame(frame).expect("malformed blocks must not fail the frame");
+        let effects = reducer.reduce(HueInput::SseFrame { containers });
+        assert_eq!(
+            effects,
+            vec![HueEffect::EmitFact {
+                path: "/hue/lights/strip".to_string(),
+                fact: HueFact::Switch(SwitchState { on: false }),
+            }]
+        );
+        // A frame that is not CLIP v2 at all is still refused as a whole.
+        assert!(decode_sse_frame(r#"{"data":[]}"#).is_err());
+        assert!(decode_sse_frame(r#"[{"type":"update","data":[{"type":"light"}]}]"#).is_err());
     }
 }

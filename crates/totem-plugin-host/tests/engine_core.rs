@@ -1,0 +1,969 @@
+//! The engine, step by step: no bus, no sockets, no clock but a manual one. Each test drives
+//! ticks and commands by hand against fake devices behind a scripted transport.
+
+mod support;
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use support::*;
+use totem_core::SchemaName;
+use totem_plugin_host::codec::CodecRunner;
+use totem_plugin_host::engine::{
+    codes, Answer, DiscoveryJob, EngineCore, EngineEvent, ManualClock, Target, TickPlan,
+    DEVICES_KEY,
+};
+use totem_plugin_host::kv::{KvError, KvStore, MemoryKv};
+use totem_plugin_host::manifest::Derived;
+use totem_plugin_host::transport::{Reply, Transport, TransportError, Wire};
+
+fn core(
+    derived: Derived,
+    codec: Arc<dyn CodecRunner>,
+    kv: &MemoryKv,
+    targets: Vec<Target>,
+) -> EngineCore {
+    EngineCore::new(
+        Arc::new(derived),
+        codec,
+        Arc::new(ManualClock::new(1_700_000_000_000, 7)),
+        KvStore::open(65_536, Arc::new(kv.clone())),
+        targets,
+    )
+    .expect("the engine starts")
+}
+
+/// One tick, as the adapter runs it (without requests arriving in between).
+async fn tick(core: &mut EngineCore, transport: &dyn Transport) -> Vec<EngineEvent> {
+    let mut events = Vec::new();
+    match core.plan_tick() {
+        TickPlan::Idle => {}
+        TickPlan::Discovery(jobs) => {
+            for job in jobs {
+                match job {
+                    DiscoveryJob::Broadcast { payload } => {
+                        let result = transport
+                            .broadcast(38899, &payload, std::time::Duration::ZERO)
+                            .await;
+                        events.extend(core.apply_broadcast(result));
+                    }
+                    DiscoveryJob::Probe { target, wire } => {
+                        let result = transport.exchange(&wire, std::time::Duration::ZERO).await;
+                        events.extend(core.apply_probe(target.as_ref(), result));
+                    }
+                }
+            }
+        }
+        TickPlan::Poll(jobs) => {
+            for job in jobs {
+                let result = transport
+                    .exchange(&job.wire, std::time::Duration::ZERO)
+                    .await;
+                events.extend(core.apply_poll(&job, result));
+            }
+        }
+    }
+    events
+}
+
+fn facts<'a>(events: &'a [EngineEvent], trait_name: &str) -> Vec<(&'a str, &'a Value)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Fact {
+                slug,
+                trait_name: t,
+                payload,
+            } if t == trait_name => Some((slug.as_str(), payload)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn mounts(events: &[EngineEvent]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Mount { slug, profile, .. } => Some((slug.clone(), profile.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn schema(name: &str) -> SchemaName {
+    SchemaName::parse(name).unwrap()
+}
+
+type WizLab = Arc<Mutex<HashMap<String, FakeWiz>>>;
+
+const COLOR_MAC: &str = "a8bb50000001";
+const PLUG_MAC: &str = "a8bb50000002";
+
+fn wiz_lab() -> (WizLab, Arc<Script>) {
+    let lab: WizLab = Arc::new(Mutex::new(HashMap::new()));
+    lab.lock().insert(
+        "192.168.1.10".into(),
+        FakeWiz::new(COLOR_MAC, "ESP01_SHRGB_03"),
+    );
+    lab.lock().insert(
+        "192.168.1.11".into(),
+        FakeWiz::new(PLUG_MAC, "ESP10_SOCKET_06"),
+    );
+    let (answers, everyone) = (Arc::clone(&lab), Arc::clone(&lab));
+    let script = Script::new(move |wire| match wire {
+        Wire::Datagram { host, payload, .. } => {
+            match answers.lock().get_mut(host).and_then(|d| d.answer(payload)) {
+                Some(reply) => Ok(Reply::Datagram(reply)),
+                None => Err(TransportError::Timeout),
+            }
+        }
+        other => panic!("a WiZ plugin sent {other:?}"),
+    })
+    .with_broadcast(move |_| {
+        everyone
+            .lock()
+            .iter()
+            .map(|(host, device)| (host.clone(), device.config()))
+            .collect()
+    });
+    (lab, script)
+}
+
+fn wiz_core(kv: &MemoryKv) -> (EngineCore, Arc<WizCodec>) {
+    let codec = Arc::new(WizCodec::default());
+    (
+        core(derive_local("wiz", &[]), codec.clone(), kv, Vec::new()),
+        codec,
+    )
+}
+
+#[tokio::test]
+async fn discovery_mounts_each_profile_and_only_changes_are_published() {
+    let (lab, script) = wiz_lab();
+    let (mut engine, _) = wiz_core(&MemoryKv::new());
+
+    let found = tick(&mut engine, script.as_ref()).await;
+    let mut mounted = mounts(&found);
+    mounted.sort();
+    assert_eq!(
+        mounted,
+        vec![
+            (COLOR_MAC.to_string(), "color".to_string()),
+            (PLUG_MAC.to_string(), "plug".to_string())
+        ]
+    );
+    assert_eq!(facts(&found, "name").len(), 2);
+
+    let first = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(facts(&first, "availability").len(), 2, "both come up");
+    assert_eq!(facts(&first, "switch").len(), 2);
+    assert_eq!(
+        facts(&first, "brightness"),
+        vec![(COLOR_MAC, &json!({"level": 0.5}))],
+        "a plug has no brightness"
+    );
+    assert_eq!(
+        facts(&first, "color_temp"),
+        vec![(COLOR_MAC, &json!({"kelvin": 2700}))]
+    );
+
+    assert!(
+        tick(&mut engine, script.as_ref()).await.is_empty(),
+        "nothing changed, nothing published"
+    );
+
+    lab.lock().get_mut("192.168.1.10").unwrap().on = true;
+    let changed = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert_eq!(
+        facts(&changed, "switch"),
+        vec![(COLOR_MAC, &json!({"on": true}))]
+    );
+}
+
+#[tokio::test]
+async fn going_white_then_back_to_the_same_colour_publishes_the_colour_again() {
+    let (lab, script) = wiz_lab();
+    let (mut engine, _) = wiz_core(&MemoryKv::new());
+    tick(&mut engine, script.as_ref()).await;
+    let bulb = |f: &dyn Fn(&mut FakeWiz)| f(lab.lock().get_mut("192.168.1.10").unwrap());
+
+    bulb(&|b| b.rgb = Some([255, 0, 0]));
+    let red = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(
+        facts(&red, "color"),
+        vec![(COLOR_MAC, &json!({"hue": 0.0, "saturation": 1.0}))]
+    );
+
+    bulb(&|b| b.rgb = None);
+    let white = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(
+        facts(&white, "color_temp"),
+        vec![(COLOR_MAC, &json!({"kelvin": 2700}))]
+    );
+
+    bulb(&|b| b.rgb = Some([255, 0, 0]));
+    let red_again = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(
+        facts(&red_again, "color"),
+        vec![(COLOR_MAC, &json!({"hue": 0.0, "saturation": 1.0}))],
+        "the same red is the light's mode again"
+    );
+}
+
+#[tokio::test]
+async fn a_new_address_is_followed_not_mounted_twice() {
+    let (lab, script) = wiz_lab();
+    let (mut engine, _) = wiz_core(&MemoryKv::new());
+    tick(&mut engine, script.as_ref()).await;
+    let moved = lab.lock().remove("192.168.1.10").unwrap();
+    lab.lock().insert("192.168.1.20".into(), moved);
+
+    engine.set_targets(Vec::new()); // look again at the next tick
+    let again = tick(&mut engine, script.as_ref()).await;
+    assert!(mounts(&again).is_empty(), "{again:?}");
+    let color = engine
+        .devices()
+        .into_iter()
+        .find(|d| d.id == COLOR_MAC)
+        .unwrap();
+    assert_eq!(color.host.as_deref(), Some("192.168.1.20"));
+    script.take_sent();
+    tick(&mut engine, script.as_ref()).await;
+    assert!(script
+        .take_sent()
+        .iter()
+        .any(|w| matches!(w, Wire::Datagram { host, .. } if host == "192.168.1.20")));
+}
+
+#[tokio::test]
+async fn a_silent_device_is_skipped_then_down_after_stale_after_misses_then_up_once() {
+    let (lab, script) = wiz_lab();
+    let (mut engine, _) = wiz_core(&MemoryKv::new());
+    lab.lock().remove("192.168.1.11");
+    tick(&mut engine, script.as_ref()).await;
+    tick(&mut engine, script.as_ref()).await; // up
+    let bulb = lab.lock().remove("192.168.1.10").unwrap();
+
+    let mut ticks = 0;
+    let mut down = Vec::new();
+    script.take_sent();
+    while down.is_empty() && ticks < 40 {
+        ticks += 1;
+        let events = tick(&mut engine, script.as_ref()).await;
+        down = facts(&events, "availability")
+            .into_iter()
+            .map(|(s, p)| (s.to_string(), p.clone()))
+            .collect();
+    }
+    assert_eq!(
+        down,
+        vec![(COLOR_MAC.to_string(), json!({"status": "down"}))]
+    );
+    let polls = script.take_sent().len();
+    assert_eq!(polls, 3, "three misses (stale_after = 3)");
+    assert!(
+        ticks > polls,
+        "backoff skipped ticks: {ticks} ticks, {polls} polls"
+    );
+
+    lab.lock().insert("192.168.1.10".into(), bulb);
+    let mut ups = 0;
+    for _ in 0..40 {
+        let events = tick(&mut engine, script.as_ref()).await;
+        ups += facts(&events, "availability")
+            .iter()
+            .filter(|(_, p)| p["status"] == "up")
+            .count();
+    }
+    assert_eq!(ups, 1, "up once, at the first answer");
+}
+
+#[tokio::test]
+async fn kasas_binary_probe_comes_from_the_codec_and_its_replies_are_decrypted() {
+    let lab = Arc::new(Mutex::new(FakeKasa {
+        id: "8006ABCD".into(),
+        alias: "Kettle".into(),
+        on: true,
+        metered: true,
+    }));
+    let (answers, hello) = (Arc::clone(&lab), Arc::clone(&lab));
+    let script = Script::new(move |wire| match wire {
+        Wire::Datagram { payload, .. } => {
+            Ok(Reply::Datagram(answers.lock().answer(payload).unwrap()))
+        }
+        other => panic!("{other:?}"),
+    })
+    .with_broadcast(move |probe| {
+        vec![("192.168.1.40".into(), hello.lock().answer(probe).unwrap())]
+    });
+    let mut engine = core(
+        derive_local("kasa", &[]),
+        Arc::new(KasaCodec),
+        &MemoryKv::new(),
+        Vec::new(),
+    );
+
+    let found = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(
+        script.broadcasts.lock()[0],
+        kasa_encrypt(br#"{"system":{"get_sysinfo":{}}}"#)
+    );
+    assert_eq!(
+        mounts(&found),
+        vec![("d-8006abcd".to_string(), "metered".to_string())]
+    );
+    assert_eq!(
+        facts(&found, "name"),
+        vec![("d-8006abcd", &json!({"name": "Kettle"}))]
+    );
+
+    let state = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(
+        facts(&state, "power"),
+        vec![("d-8006abcd", &json!({"watts": 12.5}))]
+    );
+    assert_eq!(
+        facts(&state, "energy"),
+        vec![("d-8006abcd", &json!({"kwh": 1.5}))]
+    );
+
+    let (_, answer) = engine
+        .command(
+            script.as_ref(),
+            "d-8006abcd",
+            &schema("switch@1"),
+            &json!({"on": false}),
+        )
+        .await;
+    assert_eq!(answer, Answer::State(json!({"on": false})));
+    assert!(!lab.lock().on);
+}
+
+type ShellyLab = Arc<Mutex<FakeShelly>>;
+
+fn shelly_script(lab: &ShellyLab) -> Arc<Script> {
+    let lab = Arc::clone(lab);
+    Script::new(move |wire| {
+        let (path, query) = http_parts(wire);
+        let method = path.trim_start_matches("/rpc/");
+        ok_json(&lab.lock().rpc(method, &query))
+    })
+}
+
+#[tokio::test]
+async fn identical_polls_in_one_tick_are_sent_once() {
+    let lab: ShellyLab = Arc::new(Mutex::new(FakeShelly::new("a8032ab1")));
+    let script = shelly_script(&lab);
+    let mut engine = core(
+        derive_local("shelly", &[]),
+        Arc::new(ShellyCodec),
+        &MemoryKv::new(),
+        vec![Target::new("Hall", "192.168.1.30")],
+    );
+    let found = tick(&mut engine, script.as_ref()).await;
+    let mut mounted = mounts(&found);
+    mounted.sort();
+    assert_eq!(
+        mounted,
+        vec![
+            ("a8032ab1-cover0".to_string(), "shutter".to_string()),
+            ("a8032ab1-switch0".to_string(), "metered".to_string()),
+            ("a8032ab1-switch1".to_string(), "metered".to_string()),
+        ]
+    );
+    let mut names: Vec<String> = facts(&found, "name")
+        .iter()
+        .map(|(_, p)| p["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["Hall", "Hall 2", "Hall 3"]);
+
+    script.take_sent();
+    let state = tick(&mut engine, script.as_ref()).await;
+    let sent = script.take_sent();
+    assert_eq!(
+        sent.len(),
+        1,
+        "one Shelly.GetStatus for three Things: {sent:?}"
+    );
+    assert_eq!(http_parts(&sent[0]).0, "/rpc/Shelly.GetStatus");
+    let Wire::Http { url, .. } = &sent[0] else {
+        unreachable!()
+    };
+    assert!(
+        url.starts_with("http://192.168.1.30/rpc/"),
+        "port 80 is the default: {url}"
+    );
+    assert_eq!(facts(&state, "switch").len(), 2);
+    assert_eq!(
+        facts(&state, "cover"),
+        vec![(
+            "a8032ab1-cover0",
+            &json!({"state": "closed", "position": 0.0})
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_cover_that_starts_opening_is_confirmed_and_followed_until_it_settles() {
+    let lab: ShellyLab = Arc::new(Mutex::new(FakeShelly::new("a8032ab1")));
+    let script = shelly_script(&lab);
+    let mut engine = core(
+        derive_local("shelly", &[]),
+        Arc::new(ShellyCodec),
+        &MemoryKv::new(),
+        vec![Target::new("Hall", "192.168.1.30")],
+    );
+    tick(&mut engine, script.as_ref()).await;
+    tick(&mut engine, script.as_ref()).await;
+
+    let (events, answer) = engine
+        .command(
+            script.as_ref(),
+            "a8032ab1-cover0",
+            &schema("cover@1"),
+            &json!({"position": 1.0}),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        Answer::State(json!({"state": "opening", "position": 0.0}))
+    );
+    assert_eq!(
+        facts(&events, "cover"),
+        vec![(
+            "a8032ab1-cover0",
+            &json!({"state": "opening", "position": 0.0})
+        )]
+    );
+
+    lab.lock().settle();
+    let settled = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(
+        facts(&settled, "cover"),
+        vec![(
+            "a8032ab1-cover0",
+            &json!({"state": "open", "position": 1.0})
+        )]
+    );
+
+    let (_, switched) = engine
+        .command(
+            script.as_ref(),
+            "a8032ab1-switch1",
+            &schema("switch@1"),
+            &json!({"on": true}),
+        )
+        .await;
+    assert_eq!(switched, Answer::State(json!({"on": true})));
+    assert_eq!(lab.lock().outputs, [false, true]);
+}
+
+fn nuki(jammed: bool) -> (Arc<Mutex<FakeNuki>>, Arc<Script>) {
+    let lab = Arc::new(Mutex::new(FakeNuki {
+        locks: vec![(11, "Front".into(), 3, 80), (12, "Back".into(), 1, 55)],
+        jammed,
+    }));
+    let bridge = Arc::clone(&lab);
+    let script = Script::new(move |wire| {
+        let (path, query) = http_parts(wire);
+        match path.as_str() {
+            "/list" => ok_json(&bridge.lock().list()),
+            "/lockAction" => {
+                let id = query["nukiId"].parse().unwrap();
+                let action = query["action"].parse().unwrap();
+                ok_json(&bridge.lock().lock_action(id, action))
+            }
+            other => panic!("{other}"),
+        }
+    });
+    (lab, script)
+}
+
+#[tokio::test]
+async fn one_list_reads_every_lock_and_the_token_stays_a_placeholder() {
+    let (_, script) = nuki(false);
+    let mut engine = core(
+        derive_local("nuki", &[]),
+        Arc::new(NukiCodec),
+        &MemoryKv::new(),
+        vec![Target::new("Bridge", "192.168.1.50")],
+    );
+    let found = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(mounts(&found).len(), 2);
+    let names: Vec<&Value> = facts(&found, "name").into_iter().map(|(_, p)| p).collect();
+    assert_eq!(
+        names,
+        vec![&json!({"name": "Front"}), &json!({"name": "Back"})],
+        "several locks keep their own names"
+    );
+    script.take_sent();
+    let state = tick(&mut engine, script.as_ref()).await;
+    let sent = script.take_sent();
+    assert_eq!(sent.len(), 1, "/list once for two locks");
+    let (path, query) = http_parts(&sent[0]);
+    assert_eq!(path, "/list");
+    assert_eq!(
+        query["token"], "secret://token",
+        "the engine never holds the token"
+    );
+    let Wire::Http { url, .. } = &sent[0] else {
+        unreachable!()
+    };
+    assert!(url.starts_with("http://192.168.1.50:8080/list?"), "{url}");
+    assert_eq!(facts(&state, "lock").len(), 2);
+    assert_eq!(facts(&state, "battery").len(), 2);
+}
+
+#[tokio::test]
+async fn a_lock_that_does_not_move_is_not_confirmed() {
+    let (lab, script) = nuki(true);
+    let mut engine = core(
+        derive_local("nuki", &[]),
+        Arc::new(NukiCodec),
+        &MemoryKv::new(),
+        vec![Target::new("Bridge", "192.168.1.50")],
+    );
+    tick(&mut engine, script.as_ref()).await;
+    let (_, answer) = engine
+        .command(
+            script.as_ref(),
+            "nuki-11",
+            &schema("lock@1"),
+            &json!({"locked": true}),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        Answer::Refused {
+            code: codes::NOT_CONFIRMED,
+            message: "Front did not start moving".into()
+        }
+    );
+
+    lab.lock().jammed = false;
+    let (_, answer) = engine
+        .command(
+            script.as_ref(),
+            "nuki-11",
+            &schema("lock@1"),
+            &json!({"locked": true}),
+        )
+        .await;
+    assert_eq!(
+        answer,
+        Answer::State(json!({"locked": true, "state": "locked"}))
+    );
+}
+
+#[tokio::test]
+async fn confirm_answers_with_the_devices_own_read_back() {
+    let (lab, script) = wiz_lab();
+    let (mut engine, _) = wiz_core(&MemoryKv::new());
+    tick(&mut engine, script.as_ref()).await;
+    script.take_sent();
+
+    let (_, half) = engine
+        .command(
+            script.as_ref(),
+            COLOR_MAC,
+            &schema("brightness@1"),
+            &json!({"level": 0.5}),
+        )
+        .await;
+    assert_eq!(half, Answer::State(json!({"level": 0.5})));
+    assert_eq!(script.take_sent().len(), 2, "the write and one read-back");
+
+    // WiZ floors dimming at 10%: the answer is what the bulb did.
+    let (_, floor) = engine
+        .command(
+            script.as_ref(),
+            COLOR_MAC,
+            &schema("brightness@1"),
+            &json!({"level": 0.05}),
+        )
+        .await;
+    assert_eq!(floor, Answer::State(json!({"level": 0.1})));
+    assert_eq!(lab.lock()["192.168.1.10"].dimming, 10);
+
+    // Colour temperature is clamped to [ranges] kelvin before the codec sees it.
+    let (_, warm) = engine
+        .command(
+            script.as_ref(),
+            COLOR_MAC,
+            &schema("color_temp@1"),
+            &json!({"kelvin": 9000}),
+        )
+        .await;
+    assert_eq!(warm, Answer::State(json!({"kelvin": 6500})));
+}
+
+#[tokio::test]
+async fn a_stale_reply_before_the_real_one_cannot_confirm_a_write() {
+    let lab: WizLab = Arc::new(Mutex::new(HashMap::new()));
+    lab.lock().insert(
+        "192.168.1.10".into(),
+        FakeWiz::new(COLOR_MAC, "ESP01_SHRGB_03"),
+    );
+    let stale: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+    let (answers, late, everyone) = (Arc::clone(&lab), Arc::clone(&stale), Arc::clone(&lab));
+    let script = Script::new(move |wire| {
+        let Wire::Datagram { host, payload, .. } = wire else {
+            unreachable!()
+        };
+        let mut lab = answers.lock();
+        let device = lab.get_mut(host).unwrap();
+        if payload.windows(8).any(|w| w == b"setPilot") {
+            // The reply to a poll sent before this write is still on its way.
+            *late.lock() = Some(device.pilot());
+        } else if let Some(old) = late.lock().take() {
+            return Ok(Reply::Datagram(old));
+        }
+        Ok(Reply::Datagram(device.answer(payload).unwrap()))
+    })
+    .with_broadcast(move |_| {
+        everyone
+            .lock()
+            .iter()
+            .map(|(h, d)| (h.clone(), d.config()))
+            .collect()
+    });
+    let (mut engine, _) = wiz_core(&MemoryKv::new());
+    tick(&mut engine, script.as_ref()).await;
+    script.take_sent();
+
+    let (events, answer) = engine
+        .command(
+            script.as_ref(),
+            COLOR_MAC,
+            &schema("switch@1"),
+            &json!({"on": true}),
+        )
+        .await;
+    assert_eq!(answer, Answer::State(json!({"on": true})));
+    assert_eq!(
+        script.take_sent().len(),
+        3,
+        "the write, the stale read, the real read"
+    );
+    let switches = facts(&events, "switch");
+    assert_eq!(switches.last().unwrap().1, &json!({"on": true}));
+}
+
+#[tokio::test]
+async fn a_cloud_without_confirm_answers_from_the_command_and_the_key_stays_a_placeholder() {
+    let devices = json!({"data": [
+        {"sku": "H6008", "device": "AA:BB:CC:DD", "deviceName": "Desk", "capabilities": [{"instance": "powerSwitch"}, {"instance": "brightness"}]},
+        {"sku": "H5080", "device": "11:22", "deviceName": "Fan plug", "capabilities": [{"instance": "powerSwitch"}]},
+    ]});
+    let script = Script::new(move |wire| {
+        let (path, _) = http_parts(wire);
+        match path.as_str() {
+            "/router/api/v1/user/devices" => ok_json(&devices),
+            "/router/api/v1/device/control" => ok_json(&json!({"code": 200})),
+            "/router/api/v1/device/state" => ok_json(&json!({"payload": {"capabilities": [
+                {"instance": "powerSwitch", "state": {"value": 0}},
+                {"instance": "online", "state": {"value": false}},
+            ]}})),
+            other => panic!("{other}"),
+        }
+    });
+    let derived = totem_plugin_host::manifest::PluginManifest::parse(&fixture("govee-cloud"))
+        .unwrap()
+        .derive()
+        .unwrap();
+    let mut engine = core(derived, Arc::new(GoveeCodec), &MemoryKv::new(), Vec::new());
+    let found = tick(&mut engine, script.as_ref()).await;
+    let mut mounted = mounts(&found);
+    mounted.sort();
+    assert_eq!(
+        mounted,
+        vec![
+            ("aa-bb-cc-dd".to_string(), "dimmable".to_string()),
+            ("d-11-22".to_string(), "plug".to_string())
+        ]
+    );
+    for wire in script.take_sent() {
+        let Wire::Http { url, headers, .. } = wire else {
+            unreachable!()
+        };
+        assert!(
+            url.starts_with("https://openapi.api.govee.com/router/api/v1/"),
+            "{url}"
+        );
+        assert!(headers.contains(&("Govee-API-Key".to_string(), "secret://api_key".to_string())));
+    }
+
+    let state = tick(&mut engine, script.as_ref()).await;
+    assert_eq!(
+        facts(&state, "availability"),
+        vec![
+            ("aa-bb-cc-dd", &json!({"status": "down"})),
+            ("d-11-22", &json!({"status": "down"}))
+        ],
+        "the cloud answered, and says the lights are offline"
+    );
+
+    script.take_sent();
+    let (_, answer) = engine
+        .command(
+            script.as_ref(),
+            "aa-bb-cc-dd",
+            &schema("brightness@1"),
+            &json!({"level": 0.3}),
+        )
+        .await;
+    assert_eq!(answer, Answer::State(json!({"level": 0.3})));
+    let sent = script.take_sent();
+    assert_eq!(sent.len(), 1, "no read-back with confirm off");
+    let Wire::Http {
+        body: Some(body), ..
+    } = &sent[0]
+    else {
+        unreachable!()
+    };
+    let body: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(body["payload"]["capability"]["value"], json!(30.0));
+    // Seeds count up from the manual clock's 7, one per codec call: the same run, the same id.
+    assert_eq!(
+        body["requestId"],
+        json!("c13"),
+        "the codec's seed comes from the host's clock"
+    );
+}
+
+#[tokio::test]
+async fn a_request_outside_the_profile_never_reaches_the_codec() {
+    let (_, script) = wiz_lab();
+    let (mut engine, codec) = wiz_core(&MemoryKv::new());
+    tick(&mut engine, script.as_ref()).await;
+    script.take_sent();
+    let (_, answer) = engine
+        .command(
+            script.as_ref(),
+            PLUG_MAC,
+            &schema("brightness@1"),
+            &json!({"level": 0.5}),
+        )
+        .await;
+    assert!(
+        matches!(
+            answer,
+            Answer::Refused {
+                code: codes::UNSUPPORTED_CAPABILITY,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    assert_eq!(codec.encodes.load(Ordering::SeqCst), 0);
+    assert!(script.take_sent().is_empty());
+    let (_, nobody) = engine
+        .command(
+            script.as_ref(),
+            "nobody",
+            &schema("switch@1"),
+            &json!({"on": true}),
+        )
+        .await;
+    assert!(matches!(
+        nobody,
+        Answer::Refused {
+            code: codes::DEVICE_UNREACHABLE,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn every_refusal_has_its_code() {
+    let (lab, script) = wiz_lab();
+    let (mut engine, _) = wiz_core(&MemoryKv::new());
+    tick(&mut engine, script.as_ref()).await;
+    let gone = lab.lock().remove("192.168.1.10").unwrap();
+    script.take_sent();
+    let (_, unreachable) = engine
+        .command(
+            script.as_ref(),
+            COLOR_MAC,
+            &schema("switch@1"),
+            &json!({"on": true}),
+        )
+        .await;
+    assert_eq!(
+        unreachable,
+        Answer::Refused {
+            code: codes::DEVICE_UNREACHABLE,
+            message: format!("{COLOR_MAC} did not answer")
+        }
+    );
+    assert_eq!(
+        script.take_sent().len(),
+        2,
+        "sent once more: commands are absolute"
+    );
+    lab.lock().insert("192.168.1.10".into(), gone);
+
+    // Written, but never reports its state.
+    let mute = Script::new(|wire| {
+        let Wire::Datagram { payload, .. } = wire else {
+            unreachable!()
+        };
+        if payload.windows(8).any(|w| w == b"setPilot") {
+            Ok(Reply::Datagram(
+                br#"{"method":"setPilot","result":{"success":true}}"#.to_vec(),
+            ))
+        } else {
+            Err(TransportError::Timeout)
+        }
+    });
+    let (_, timeout) = engine
+        .command(
+            mute.as_ref(),
+            COLOR_MAC,
+            &schema("switch@1"),
+            &json!({"on": true}),
+        )
+        .await;
+    assert!(
+        matches!(
+            timeout,
+            Answer::Refused {
+                code: codes::DEVICE_TIMEOUT,
+                ..
+            }
+        ),
+        "{timeout:?}"
+    );
+
+    let garbage = Script::new(|_| Ok(Reply::Datagram(b"not json".to_vec())));
+    let (_, protocol) = engine
+        .command(
+            garbage.as_ref(),
+            COLOR_MAC,
+            &schema("switch@1"),
+            &json!({"on": true}),
+        )
+        .await;
+    assert!(
+        matches!(
+            protocol,
+            Answer::Refused {
+                code: codes::PROTOCOL_ERROR,
+                ..
+            }
+        ),
+        "{protocol:?}"
+    );
+
+    let lab: ShellyLab = Arc::new(Mutex::new(FakeShelly::new("a8032ab1")));
+    let open = shelly_script(&lab);
+    let mut shelly = core(
+        derive_local("shelly", &[]),
+        Arc::new(ShellyCodec),
+        &MemoryKv::new(),
+        vec![Target::new("Hall", "192.168.1.30")],
+    );
+    tick(&mut shelly, open.as_ref()).await;
+    let locked = Script::new(|_| {
+        Ok(Reply::Http {
+            status: 401,
+            body: Vec::new(),
+        })
+    });
+    let (_, refused) = shelly
+        .command(
+            locked.as_ref(),
+            "a8032ab1-switch0",
+            &schema("switch@1"),
+            &json!({"on": true}),
+        )
+        .await;
+    assert_eq!(
+        refused,
+        Answer::Refused {
+            code: codes::DEVICE_REFUSED,
+            message: "Hall 2 asks for a password; add it in the integration's settings".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn paths_survive_a_restart_through_the_private_store() {
+    let kv = MemoryKv::new();
+    let (_, script) = wiz_lab();
+    let (mut first, _) = wiz_core(&kv);
+    tick(&mut first, script.as_ref()).await;
+    let used = first.kv().used_bytes();
+    let stored = first.kv().get(DEVICES_KEY).unwrap().len();
+    assert_eq!(
+        used,
+        DEVICES_KEY.len() + stored,
+        "keys count toward the bound"
+    );
+    drop(first);
+
+    let (mut second, _) = wiz_core(&kv);
+    let restored = second.restore();
+    let mut mounted = mounts(&restored);
+    mounted.sort();
+    assert_eq!(
+        mounted,
+        vec![
+            (COLOR_MAC.to_string(), "color".to_string()),
+            (PLUG_MAC.to_string(), "plug".to_string())
+        ],
+        "mounted before any reply"
+    );
+}
+
+#[tokio::test]
+async fn slugs_are_path_safe_and_never_collide() {
+    let lab: WizLab = Arc::new(Mutex::new(HashMap::new()));
+    lab.lock().insert(
+        "192.168.1.10".into(),
+        FakeWiz::new("AA:BB:CC", "ESP01_SHRGB_03"),
+    );
+    lab.lock().insert(
+        "192.168.1.11".into(),
+        FakeWiz::new("aa-bb-cc", "ESP10_SOCKET_06"),
+    );
+    let everyone = Arc::clone(&lab);
+    let script = Script::new(|_| Err(TransportError::Timeout)).with_broadcast(move |_| {
+        let lab = everyone.lock();
+        let mut all: Vec<(String, Vec<u8>)> =
+            lab.iter().map(|(h, d)| (h.clone(), d.config())).collect();
+        all.sort();
+        all
+    });
+    let (mut engine, _) = wiz_core(&MemoryKv::new());
+    let found = tick(&mut engine, script.as_ref()).await;
+    let slugs: Vec<String> = mounts(&found).into_iter().map(|(s, _)| s).collect();
+    assert_eq!(
+        slugs,
+        vec!["aa-bb-cc".to_string(), "aa-bb-cc-2".to_string()]
+    );
+}
+
+#[test]
+fn the_private_store_counts_keys_and_values() {
+    let mut store = KvStore::open(16, Arc::new(MemoryKv::new()));
+    store.put("abcd", b"12345678").unwrap();
+    assert_eq!(store.used_bytes(), 12);
+    assert_eq!(
+        store.put("efgh", b"1"),
+        Err(KvError::Full {
+            max_bytes: 16,
+            needed: 17
+        })
+    );
+    store.put("abcd", b"1234567890").unwrap();
+    assert_eq!(store.used_bytes(), 14);
+    store.delete("abcd");
+    assert_eq!(store.used_bytes(), 0);
+    assert_eq!(store.put("", b"x"), Err(KvError::BadKey));
+}
