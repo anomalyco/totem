@@ -1,4 +1,4 @@
-//! `totem plugins` end to end: the real binary on the five example plugins and on broken
+//! `totem plugins` end to end: the real binary on the seven example plugins and on broken
 //! copies of them. Offline: no hub, no network.
 
 use std::fs;
@@ -7,7 +7,15 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-const EXAMPLES: [&str; 5] = ["wiz", "shelly", "govee-cloud", "kasa", "nuki"];
+const EXAMPLES: [&str; 7] = [
+    "wiz",
+    "shelly",
+    "govee-cloud",
+    "kasa",
+    "nuki",
+    "yeelight",
+    "somfy-tahoma",
+];
 
 fn example(id: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -76,6 +84,12 @@ fn every_example_passes_test_with_its_capabilities_lint_and_replay() {
             printed.contains("Each device is read every"),
             "{id}: {printed}"
         );
+        if id == "yeelight" {
+            assert!(
+                printed.contains("TCP port 55443"),
+                "yeelight should report TCP port 55443: {printed}"
+            );
+        }
 
         let output = totem(&["--json", "plugins", "test", s(&dir)]);
         assert!(output.status.success(), "{id}: {}", text(&output));
@@ -91,6 +105,13 @@ fn every_example_passes_test_with_its_capabilities_lint_and_replay() {
             "{id}: {document}"
         );
         assert!(!document["capabilities"].as_array().unwrap().is_empty());
+        if id == "yeelight" {
+            let reaches = document["reaches"].as_str().unwrap_or_default();
+            assert!(
+                reaches.contains("TCP port 55443"),
+                "yeelight json reaches should report TCP port 55443: {document}"
+            );
+        }
     }
 }
 

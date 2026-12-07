@@ -1,0 +1,76 @@
+# What the Yeelight codec must make of real TCP JSON-RPC lines. `totem plugins test` replays these.
+
+[[identify]]
+reply = '{"id":1,"result":["on","80","4000","16711680","1","Desk lamp"]}'
+found = [{ id = "yeelight-desk-lamp", profile = "color", name = "Desk lamp" }]
+
+[[identify]]
+reply = '{"id":1,"result":["off","50","3200","","2","Kitchen"]}'
+found = [{ id = "yeelight-kitchen", profile = "tunable", name = "Kitchen" }]
+
+[[identify]]
+reply = '{"id":1,"result":["on","40","","","",""]}'
+found = [{ id = "yeelight-mono", profile = "mono" }]
+
+# A command acknowledgement is not a get_prop discovery reply.
+[[identify]]
+reply = '{"id":2,"result":["ok"]}'
+found = []
+
+# RGB mode (color_mode = "1"): unpacks packed RGB and omits color_temp.
+[[state]]
+profile = "color"
+reply = '{"id":1,"result":["on","80","4000","16711680","1","Desk lamp"]}'
+facts = { switch = { on = true }, brightness = { level = 0.8 }, color = { hue = 0.0, saturation = 1.0, r = 255, g = 0, b = 0 } }
+
+# Colour temperature mode (color_mode = "2"): reports kelvin and omits RGB.
+[[state]]
+profile = "tunable"
+reply = '{"id":1,"result":["off","50","3200","","2","Kitchen"]}'
+facts = { switch = { on = false }, brightness = { level = 0.5 }, color_temp = { kelvin = 3200 } }
+
+# Mono bulb: power and brightness only.
+[[state]]
+profile = "mono"
+reply = '{"id":1,"result":["on","40","","","",""]}'
+facts = { switch = { on = true }, brightness = { level = 0.4 } }
+
+# A late set_* acknowledgement carries no state facts: the hub reads again.
+[[state]]
+profile = "color"
+reply = '{"id":2,"result":["ok"]}'
+none = true
+
+[[command]]
+profile = "color"
+request = { schema = "switch@1", payload = { on = true } }
+sends = '{"id":2,"method":"set_power","params":["on","smooth",300]}'
+
+[[command]]
+profile = "mono"
+request = { schema = "switch@1", payload = { on = false } }
+sends = '{"id":2,"method":"set_power","params":["off","smooth",300]}'
+
+# Yeelight brightness starts at 1%: 0% clamps to 1.
+[[command]]
+profile = "color"
+request = { schema = "brightness@1", payload = { level = 0.0 } }
+sends = '{"id":3,"method":"set_bright","params":[1,"smooth",300]}'
+
+# The hub clamps kelvin to [ranges] kelvin (1700..6500) before the codec sees it.
+[[command]]
+profile = "tunable"
+request = { schema = "color_temp@1", payload = { kelvin = 9000 } }
+sends = '{"id":4,"method":"set_ct_abx","params":[6500,"smooth",300]}'
+
+# Pure green (0, 255, 0) packs to 0*65536 + 255*256 + 0 = 65280.
+[[command]]
+profile = "color"
+request = { schema = "color@1", payload = { hue = 120.0, saturation = 1.0 } }
+sends = '{"id":5,"method":"set_rgb","params":[65280,"smooth",300]}'
+
+# Direct RGB triple (18, 52, 86) packs to 18*65536 + 52*256 + 86 = 1193046.
+[[command]]
+profile = "color"
+request = { schema = "color@1", payload = { r = 18, g = 52, b = 86 } }
+sends = '{"id":5,"method":"set_rgb","params":[1193046,"smooth",300]}'
