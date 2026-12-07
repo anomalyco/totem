@@ -9,6 +9,7 @@
 //! same time, and state lives in a local variable rather than a lock. `tokio::select!` only
 //! chooses *which* input to process next; each input is folded to completion before the next.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,8 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use crate::pure::{
-    AlgebraError, CommandVerification, HttpSpec, PollAdapter, VerificationAttempt, VerificationStep,
+    AlgebraError, CommandVerification, HttpSpec, PollAdapter, ThingDelta, ThingKey,
+    VerificationAttempt, VerificationStep,
 };
 use totem_adapter_vault::{EgressBroker, EgressRequest, EgressResponse, VaultError};
 use totem_core::{
@@ -26,7 +28,7 @@ use totem_core::{
 };
 
 use super::bindings::{HostBindings, PollSchedule};
-use crate::health::{publish_health_quietly, HealthTracker};
+use crate::health::{publish_health_quietly, HealthReport, HealthTracker};
 use super::diff::{key_from_path, DiffEngine};
 use super::egress::{build_egress_request as build_request, BaseUrl};
 use super::error::RuntimeError;
@@ -80,11 +82,21 @@ impl<A: PollAdapter> PollInterpreter<A> {
             PollSchedule::ClockBus { clock_glob } => Some(clock_glob.as_str()),
             PollSchedule::Interval { .. } | PollSchedule::ManualOnly => None,
         };
+        // Stale detection publishes `availability@1` on the adapter's own Things, so the
+        // manifest may emit (and register) it whenever detection is on.
+        let mut manifest_schemas = bindings.schemas.clone();
+        if bindings.stale_after_polls.is_some()
+            && !manifest_schemas
+                .iter()
+                .any(|schema| schema.name == crate::schemas::availability())
+        {
+            manifest_schemas.push(crate::schemas::availability_schema());
+        }
         let manifest = build_manifest(ManifestSpec {
             name: &bindings.name,
             version: &bindings.version,
             owned_prefix: &bindings.owned_prefix,
-            schemas: &bindings.schemas,
+            schemas: &manifest_schemas,
             command_schema: bindings.command_schema.as_ref(),
             auth: Some(&bindings.auth),
             additional_auth: &bindings.additional_auth,
@@ -214,11 +226,14 @@ impl<A: PollAdapter> PollInterpreter<A> {
         // health is reported separately: once per change, never once per poll. The hub
         // tells people in plain words; each failed poll is only a debug line here.
         let mut health = HealthTracker::new(&self.bindings.name);
+        // Which owned Things each successful poll observed, so one that silently drops out of
+        // the answer stops looking live.
+        let mut liveness = self.bindings.stale_after_polls.map(Liveness::new);
 
         let mut first_poll_failed = false;
         if self.bindings.poll_on_start {
             let polled = self
-                .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, None)
+                .poll_once(&ctx, &mut state, &mut diff, &mut liveness, &mut shutdown, None)
                 .await;
             first_poll_failed = polled.is_err();
             if let Err(err) = &polled {
@@ -228,7 +243,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                     "initial poll failed"
                 );
             }
-            note_poll(&ctx, &mut health, &polled);
+            note_poll(&ctx, &mut health, liveness.as_ref(), &polled);
         }
 
         let mut ticker = match &self.bindings.schedule {
@@ -279,7 +294,14 @@ impl<A: PollAdapter> PollInterpreter<A> {
                         break;
                     };
                     let polled = self
-                        .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, Some(&delivery.event))
+                        .poll_once(
+                            &ctx,
+                            &mut state,
+                            &mut diff,
+                            &mut liveness,
+                            &mut shutdown,
+                            Some(&delivery.event),
+                        )
                         .await;
                     if let Err(err) = &polled {
                         tracing::debug!(
@@ -288,14 +310,14 @@ impl<A: PollAdapter> PollInterpreter<A> {
                             "clock-driven poll failed"
                         );
                     }
-                    note_poll(&ctx, &mut health, &polled);
+                    note_poll(&ctx, &mut health, liveness.as_ref(), &polled);
                     if let Some(ack) = delivery.ack {
                         ack.ack();
                     }
                 }
                 _ = tick_optional(&mut ticker) => {
                     let polled = self
-                        .poll_once(&ctx, &mut state, &mut diff, &mut shutdown, None)
+                        .poll_once(&ctx, &mut state, &mut diff, &mut liveness, &mut shutdown, None)
                         .await;
                     if let Err(err) = &polled {
                         tracing::debug!(
@@ -304,7 +326,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
                             "interval poll failed"
                         );
                     }
-                    note_poll(&ctx, &mut health, &polled);
+                    note_poll(&ctx, &mut health, liveness.as_ref(), &polled);
                     retry.after_poll(ticker.as_mut(), polled.is_err());
                 }
             }
@@ -324,6 +346,27 @@ impl<A: PollAdapter> PollInterpreter<A> {
         // SafetyClass::Standard; the host must pass the full descriptor via `with_schema`.
         crate::definitions::register_definitions(ctx, [adapter_ack_schema(), adapter_error_schema()])?;
 
+        // `availability@1` for stale detection, unless the adapter declared it itself. A hub
+        // that will not take it only loses the per-Thing availability, never the adapter: the
+        // degraded health still names what went missing.
+        if self.bindings.stale_after_polls.is_some()
+            && !self
+                .bindings
+                .schemas
+                .iter()
+                .any(|schema| schema.name == crate::schemas::availability())
+        {
+            if let Err(err) =
+                crate::definitions::register_definition(ctx, crate::schemas::availability_schema())
+            {
+                tracing::debug!(
+                    adapter = %self.bindings.name,
+                    error = %err,
+                    "could not register availability@1 for stale detection"
+                );
+            }
+        }
+
         Ok(())
     }
 
@@ -332,6 +375,7 @@ impl<A: PollAdapter> PollInterpreter<A> {
         ctx: &AdapterContext,
         state: &mut A::State,
         diff: &mut DiffEngine,
+        liveness: &mut Option<Liveness>,
         shutdown: &mut watch::Receiver<bool>,
         trigger: Option<&Event>,
     ) -> Result<(), RuntimeError> {
@@ -350,6 +394,8 @@ impl<A: PollAdapter> PollInterpreter<A> {
             res = self.egress.execute(&self.manifest, request) => res?,
             _ = shutdown.changed() => return Ok(()),
         };
+        // When the answer arrived: the moment every Thing in it was last seen.
+        let answered_ms = monotonic_utc_now().timestamp_millis();
         let EgressResponse { status, body, .. } = response;
 
         let (next, deltas) = self.adapter.decode_poll(state, status, &body)?;
@@ -371,7 +417,50 @@ impl<A: PollAdapter> PollInterpreter<A> {
         if report.errors.is_empty() {
             *state = next;
         }
+
+        // The poll succeeded: every Thing in its answer was observed, whether or not its fact
+        // was new. Only a Thing that is mounted counts, so one whose delta failed to apply is
+        // not judged.
+        if let Some(liveness) = liveness.as_mut() {
+            let changes = liveness.observe(&deltas, |key| diff.is_active(key), answered_ms);
+            for change in changes {
+                self.publish_availability(ctx, diff, &change, trigger);
+            }
+        }
         Ok(())
+    }
+
+    /// Publishes one Thing's `availability@1` change; a failure is logged, never fatal.
+    fn publish_availability(
+        &self,
+        ctx: &AdapterContext,
+        diff: &DiffEngine,
+        change: &AvailabilityChange,
+        trigger: Option<&Event>,
+    ) {
+        let (key, payload) = match change {
+            AvailabilityChange::Up(key) => (key, json!({ "status": "up" })),
+            AvailabilityChange::Stale { key, last_seen_ms } => (
+                key,
+                json!({ "status": "stale", "last_seen_ms": last_seen_ms }),
+            ),
+        };
+        if let Err(err) = diff.emit_host_fact(
+            ctx,
+            key,
+            crate::schemas::availability(),
+            payload,
+            &self.principal,
+            self.bindings.origin,
+            trigger,
+        ) {
+            tracing::debug!(
+                adapter = %self.bindings.name,
+                thing = %key,
+                error = %err,
+                "could not publish availability"
+            );
+        }
     }
 
     async fn handle_command(
@@ -745,11 +834,22 @@ impl<A: PollAdapter> Adapter for PollInterpreter<A> {
     }
 }
 
-/// Awaits the next delivery, or never resolves when the interpreter has no such route.
-/// Publishes the connection's health when a poll changed it.
-fn note_poll(ctx: &AdapterContext, health: &mut HealthTracker, polled: &Result<(), RuntimeError>) {
+/// Publishes the connection's health when a poll changed it: `degraded`, naming them, while a
+/// successful poll leaves some Things stale.
+fn note_poll(
+    ctx: &AdapterContext,
+    health: &mut HealthTracker,
+    liveness: Option<&Liveness>,
+    polled: &Result<(), RuntimeError>,
+) {
     let report = match polled {
-        Ok(()) => health.succeeded(),
+        Ok(()) => match liveness.and_then(Liveness::stale_reason) {
+            Some(reason) => {
+                let adapter = ctx.manifest().name.clone();
+                health.record(HealthReport::degraded(adapter, reason))
+            }
+            None => health.succeeded(),
+        },
         Err(err) => health.failed(err.to_string()),
     };
     if let Some(report) = report {
@@ -757,10 +857,140 @@ fn note_poll(ctx: &AdapterContext, health: &mut HealthTracker, polled: &Result<(
     }
 }
 
+/// Awaits the next delivery, or never resolves when the interpreter has no such route.
 async fn recv_optional(sub: Option<&Subscription>) -> Option<totem_core::Delivery> {
     match sub {
         Some(sub) => sub.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Most stale Things named in one health reason; the rest are counted.
+const MAX_NAMED_STALE: usize = 5;
+
+/// What a poll changed about one Thing's availability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AvailabilityChange {
+    /// Observed again, or for the first time this run.
+    Up(ThingKey),
+    /// Missing from enough successful polls in a row; last observed at `last_seen_ms`.
+    Stale { key: ThingKey, last_seen_ms: i64 },
+}
+
+/// The last successful poll that observed a Thing.
+#[derive(Debug, Clone, Copy)]
+struct Sighting {
+    /// Number of the successful poll, counting from 1.
+    poll: u64,
+    /// Unix milliseconds of that poll.
+    at_ms: i64,
+}
+
+/// Tracks, per owned Thing, which successful poll last observed it (pure: no clock, no bus).
+///
+/// A Thing is judged only once a successful poll has *observed* it: an `Upsert` at its key.
+/// From then on an `Upsert` or an `Emit` at the key observes it again. Freshness is per
+/// observation, never per emitted fact, so a device whose unchanged state is deduplicated is
+/// still live. A `Remove` stops judging the Thing: it is gone, not stale.
+#[derive(Debug)]
+struct Liveness {
+    /// Successful polls in a row a Thing may be missing from.
+    after: u64,
+    /// Successful polls so far.
+    polls: u64,
+    /// Things being judged, with their last sighting.
+    seen: BTreeMap<ThingKey, Sighting>,
+    /// What was last published for each Thing: `true` for up, `false` for stale.
+    published: BTreeMap<ThingKey, bool>,
+}
+
+impl Liveness {
+    fn new(after: u32) -> Self {
+        Self {
+            after: u64::from(after.max(1)),
+            polls: 0,
+            seen: BTreeMap::new(),
+            published: BTreeMap::new(),
+        }
+    }
+
+    /// Folds one successful poll's `deltas` in, observed at `now_ms`. `mounted` says whether
+    /// a key is a live, mounted Thing after the deltas applied. Returns what changed, in order.
+    fn observe(
+        &mut self,
+        deltas: &[ThingDelta],
+        mounted: impl Fn(&ThingKey) -> bool,
+        now_ms: i64,
+    ) -> Vec<AvailabilityChange> {
+        self.polls = self.polls.saturating_add(1);
+        let sighting = Sighting {
+            poll: self.polls,
+            at_ms: now_ms,
+        };
+        let mut changes = Vec::new();
+        for delta in deltas {
+            let key = match delta {
+                ThingDelta::Upsert { key, .. } => key,
+                ThingDelta::Emit { key, .. } if self.seen.contains_key(key) => key,
+                ThingDelta::Emit { .. } => continue,
+                ThingDelta::Remove { key } => {
+                    self.seen.remove(key);
+                    continue;
+                }
+            };
+            if !mounted(key) {
+                continue;
+            }
+            self.seen.insert(key.clone(), sighting);
+            if self.published.get(key) != Some(&true) {
+                self.published.insert(key.clone(), true);
+                changes.push(AvailabilityChange::Up(key.clone()));
+            }
+        }
+        for (key, last) in &self.seen {
+            let missed = self.polls.saturating_sub(last.poll);
+            if missed >= self.after && self.published.get(key) != Some(&false) {
+                self.published.insert(key.clone(), false);
+                changes.push(AvailabilityChange::Stale {
+                    key: key.clone(),
+                    last_seen_ms: last.at_ms,
+                });
+            }
+        }
+        changes
+    }
+
+    /// Why the adapter is degraded, naming the stale Things, or `None` when none is.
+    fn stale_reason(&self) -> Option<String> {
+        let stale: Vec<&ThingKey> = self
+            .seen
+            .keys()
+            .filter(|key| self.published.get(*key) == Some(&false))
+            .collect();
+        if stale.is_empty() {
+            return None;
+        }
+        let mut names: Vec<&str> = stale
+            .iter()
+            .take(MAX_NAMED_STALE)
+            .map(|key| key.as_str())
+            .collect();
+        let more = stale.len().saturating_sub(MAX_NAMED_STALE);
+        let more = (more > 0).then(|| format!("and {more} more"));
+        if let Some(more) = more.as_deref() {
+            names.push(more);
+        }
+        let devices = if stale.len() == 1 { "device" } else { "devices" };
+        let polls = if self.after == 1 {
+            "the last poll".to_string()
+        } else {
+            format!("the last {} polls", self.after)
+        };
+        Some(format!(
+            "{} {devices} not reported in {polls}: {}",
+            stale.len(),
+            names.join(", ")
+        ))
     }
 }
 
@@ -1634,6 +1864,123 @@ mod verification_tests {
         assert!(
             PollInterpreter::new(VerifyingPoller, duplicate, broker).is_err(),
             "a second credential must never silently replace the first"
+        );
+    }
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use serde_json::json;
+
+    use super::{AvailabilityChange, Liveness};
+    use crate::pure::{SchemaTag, ThingDelta, ThingKey};
+
+    fn key(raw: &str) -> ThingKey {
+        ThingKey::new(raw).expect("key")
+    }
+
+    fn upsert(raw: &str) -> ThingDelta {
+        ThingDelta::Upsert {
+            key: key(raw),
+            schemas: vec![SchemaTag::new("door.state@1").expect("tag")],
+            state: json!({ "open": false }),
+        }
+    }
+
+    fn emit(raw: &str) -> ThingDelta {
+        ThingDelta::Emit {
+            key: key(raw),
+            schema: SchemaTag::new("bell.ring@1").expect("tag"),
+            payload: json!({}),
+        }
+    }
+
+    fn all(_: &ThingKey) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_thing_is_up_when_first_seen_and_stale_after_n_successful_misses() {
+        let mut live = Liveness::new(3);
+        assert_eq!(
+            live.observe(&[upsert("doors/a"), upsert("doors/b")], all, 10),
+            vec![
+                AvailabilityChange::Up(key("doors/a")),
+                AvailabilityChange::Up(key("doors/b")),
+            ]
+        );
+        assert!(live.observe(&[upsert("doors/a")], all, 20).is_empty());
+        assert!(live.observe(&[upsert("doors/a")], all, 30).is_empty());
+        assert_eq!(live.stale_reason(), None);
+        assert_eq!(
+            live.observe(&[upsert("doors/a")], all, 40),
+            vec![AvailabilityChange::Stale {
+                key: key("doors/b"),
+                last_seen_ms: 10
+            }]
+        );
+        assert_eq!(
+            live.stale_reason().as_deref(),
+            Some("1 device not reported in the last 3 polls: doors/b")
+        );
+        // Stale is said once, not on every poll.
+        assert!(live.observe(&[upsert("doors/a")], all, 50).is_empty());
+        assert_eq!(
+            live.observe(&[upsert("doors/a"), upsert("doors/b")], all, 60),
+            vec![AvailabilityChange::Up(key("doors/b"))]
+        );
+        assert_eq!(live.stale_reason(), None);
+    }
+
+    #[test]
+    fn an_emit_alone_never_starts_judging_a_key_but_refreshes_one_already_judged() {
+        let mut live = Liveness::new(1);
+        assert!(live.observe(&[emit("bell")], all, 1).is_empty());
+        assert!(live.observe(&[], all, 2).is_empty(), "the bell is never stale");
+        live.observe(&[upsert("doors/a")], all, 3);
+        assert!(live.observe(&[emit("doors/a")], all, 4).is_empty());
+        assert_eq!(live.stale_reason(), None);
+    }
+
+    #[test]
+    fn a_removed_thing_is_gone_not_stale_and_an_unmounted_one_is_not_judged() {
+        let mut live = Liveness::new(1);
+        live.observe(&[upsert("doors/a")], all, 1);
+        assert!(live
+            .observe(&[ThingDelta::Remove { key: key("doors/a") }], all, 2)
+            .is_empty());
+        assert!(live.observe(&[], all, 3).is_empty());
+        // A key whose delta did not mount is not judged at all.
+        assert!(live.observe(&[upsert("doors/x")], |_| false, 4).is_empty());
+        assert!(live.observe(&[], all, 5).is_empty());
+        assert_eq!(live.stale_reason(), None);
+    }
+
+    #[test]
+    fn a_thing_stale_before_it_was_removed_comes_back_up() {
+        let mut live = Liveness::new(1);
+        live.observe(&[upsert("doors/a")], all, 1);
+        assert_eq!(live.observe(&[], all, 2).len(), 1);
+        live.observe(&[ThingDelta::Remove { key: key("doors/a") }], all, 3);
+        assert_eq!(
+            live.observe(&[upsert("doors/a")], all, 4),
+            vec![AvailabilityChange::Up(key("doors/a"))]
+        );
+    }
+
+    #[test]
+    fn many_stale_things_are_counted_and_the_first_few_named() {
+        let mut live = Liveness::new(2);
+        let doors: Vec<ThingDelta> = (0..7).map(|i| upsert(&format!("doors/d{i}"))).collect();
+        live.observe(&doors, all, 1);
+        live.observe(&[], all, 2);
+        assert_eq!(live.observe(&[], all, 3).len(), 7);
+        assert_eq!(
+            live.stale_reason().as_deref(),
+            Some(
+                "7 devices not reported in the last 2 polls: doors/d0, doors/d1, doors/d2, \
+                 doors/d3, doors/d4, and 2 more"
+            )
         );
     }
 }

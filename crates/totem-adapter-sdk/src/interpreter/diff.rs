@@ -210,6 +210,38 @@ impl DiffEngine {
         }
     }
 
+    /// Emits one `schema` fact on the tracked Thing at `key`, outside any delta.
+    ///
+    /// Used for facts the host states about a Thing rather than the adapter (its
+    /// availability), so the schema is not checked against the adapter's declared ones. A key
+    /// that was never mounted is refused: there is no Thing to say anything about.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_host_fact(
+        &self,
+        ctx: &AdapterContext,
+        key: &ThingKey,
+        schema: SchemaName,
+        payload: Value,
+        emitter: &PrincipalId,
+        origin: Origin,
+        parent: Option<&Event>,
+    ) -> Result<EventId, RuntimeError> {
+        let tracked = self.things.get(key).ok_or_else(|| {
+            RuntimeError::invalid_binding(format!("thing '{key}' is not mounted"))
+        })?;
+        let event = make_event(
+            parent,
+            None,
+            tracked.thing_id,
+            tracked.path.clone(),
+            schema,
+            payload,
+            emitter,
+            origin,
+        );
+        Ok(ctx.emit(event)?)
+    }
+
     /// Marks `key` inactive and forgets every snapshot it had.
     pub(crate) fn remove_key(&mut self, key: &ThingKey) {
         if let Some(thing) = self.things.get_mut(key) {
