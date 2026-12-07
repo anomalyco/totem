@@ -17,6 +17,17 @@
 //!   emitting causally linked Facts and correlated Responses.
 //! - Link-button pairing (`POST /api`) that polls the local bridge under a hard deadline,
 //!   honours shutdown, and returns [`HueCredentials`] whose `Debug` output redacts both keys.
+//! - Colour: CLIP v2 `color.xy` and `color.gamut` read as `color@1` hue and saturation, and
+//!   `color@1` requests sent as an `xy` clamped into the light's gamut
+//!   ([`color`] holds the parsed `CieXy`, `ColorGamut`, `HueSaturation` and `Mirek` types).
+//! - Sensors and remotes: `motion`, `contact`, `temperature`, `light_level`, `device_power` and
+//!   `button` services mounted as one Thing per device under `<prefix>/sensors/<device>`,
+//!   publishing the standard `motion@1`, `contact@1`, `temperature@1`, `illuminance@1`,
+//!   `battery@1` and `button@1` schemas ([`readings`] parses each block).
+//! - Scenes: bridge scenes mounted at `<prefix>/scenes/<room>-<scene>` as `switch@1`; switching
+//!   one on recalls it with `PUT /clip/v2/resource/scene/<id>`.
+//! - Transport: [`transport`] refuses an unpinned `https` LAN bridge and cleartext `http` to the
+//!   LAN unless explicitly opted into; TLS verification is never turned off.
 //!
 //! # Pure functional core + imperative shell
 //!
@@ -39,7 +50,35 @@
 
 pub mod adapter;
 pub mod clip;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )
+)]
+pub mod color;
 pub mod pairing;
+pub mod payloads;
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )
+)]
+pub mod readings;
+pub mod transport;
 #[cfg_attr(
     not(test),
     deny(

@@ -26,6 +26,8 @@ const PURE_ALLOWED_USE_ROOTS: &[&str] = &[
     "super",
     "self",
     "crate::clip",
+    "crate::color",
+    "crate::readings",
     "serde",
     "serde_json",
     "std::collections",
@@ -241,6 +243,16 @@ const PURE_DENIED_LINTS: &[&str] = &[
     "clippy::indexing_slicing",
     "clippy::arithmetic_side_effects",
 ];
+
+/// The other pure modules the core may lean on: colour science and sensor readings.
+///
+/// They are held to the same rules as the core's production code (no effects, no panics,
+/// panic-freedom lints denied on their module declarations) and may import only from
+/// [`SUPPORT_ALLOWED_USE_ROOTS`].
+const PURE_SUPPORT_MODULES: &[&str] = &["src/color.rs", "src/readings.rs"];
+
+/// The complete set of `use` roots permitted in [`PURE_SUPPORT_MODULES`] production code.
+const SUPPORT_ALLOWED_USE_ROOTS: &[&str] = &["super", "crate::clip", "crate::color", "serde"];
 
 /// Personal absolute path prefixes that must never appear in this public repository.
 ///
@@ -565,6 +577,58 @@ fn clip_imports_only_from_the_allowlist() {
 }
 
 #[test]
+fn pure_support_modules_have_no_effects_and_cannot_panic() {
+    for module in PURE_SUPPORT_MODULES {
+        let source = read(module);
+        let lines = production_code_lines(&source);
+        assert!(!lines.is_empty(), "{module} must have production code");
+        assert_absent(module, &lines, CLIP_FORBIDDEN);
+        assert_absent(module, &lines, PURE_PANIC_FORBIDDEN);
+        for forbidden in ["totem_core", "SchemaName", "HttpClient", "ThingHandle"] {
+            assert_absent(module, &lines, &[forbidden]);
+        }
+        for (line, stmt) in use_statements(&source) {
+            assert!(
+                root_allowed(&stmt, SUPPORT_ALLOWED_USE_ROOTS),
+                "{module}:{line} imports `{stmt}`, outside {SUPPORT_ALLOWED_USE_ROOTS:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lib_rs_denies_panicking_lints_on_the_pure_support_modules() {
+    let source = read("src/lib.rs");
+    let flattened = source.split_whitespace().collect::<Vec<&str>>().join(" ");
+    for module in ["color", "readings"] {
+        let declaration = format!("pub mod {module};");
+        let at = flattened
+            .find(&declaration)
+            .unwrap_or_else(|| panic!("src/lib.rs must declare {declaration}"));
+        let window = &flattened[at.saturating_sub(400)..at];
+        let start = window
+            .rfind("#[cfg_attr(")
+            .unwrap_or_else(|| panic!("{declaration} must carry a #[cfg_attr(...)]"));
+        let attribute = &window[start..];
+        assert!(attribute.contains("not(test)"), "{attribute}");
+        for lint in PURE_DENIED_LINTS {
+            assert!(
+                attribute.contains(lint),
+                "src/lib.rs must deny {lint} on {declaration}: {attribute}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shell_registers_only_standard_sdk_schemas() {
+    for module in ["src/adapter.rs", "src/payloads.rs"] {
+        let source = read(module);
+        assert_absent(module, &production_code_lines(&source), &["Schema::new", "json!"]);
+    }
+}
+
+#[test]
 fn pure_codec_is_substantial() {
     let source = read("src/pure_codec.rs");
     let lines = production_code_lines(&source);
@@ -676,6 +740,7 @@ fn meta(name: &str) -> ClipMetadata {
     ClipMetadata {
         name: name.to_string(),
         archetype: None,
+        ..Default::default()
     }
 }
 
@@ -730,6 +795,7 @@ fn light(
             min_dim_level: None,
         }),
         color_temperature,
+        ..Default::default()
     }
 }
 
@@ -744,6 +810,7 @@ fn item(id: &str, rtype: &str) -> ClipEventItem {
         on: None,
         dimming: None,
         color_temperature: None,
+        ..Default::default()
     }
 }
 
@@ -1126,6 +1193,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     on: Some(ClipOn { on: false }),
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 },
             },
             HueEffect::Confirmed {
@@ -1140,6 +1208,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     on: Some(ClipOn { on: false }),
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 },
             },
             HueEffect::PutClip {
@@ -1149,6 +1218,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     on: Some(ClipOn { on: false }),
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 },
             },
             HueEffect::PutClip {
@@ -1158,6 +1228,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     on: Some(ClipOn { on: false }),
                     dimming: None,
                     color_temperature: None,
+                    ..Default::default()
                 },
             },
             HueEffect::Confirmed {
@@ -1176,6 +1247,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     on: None,
                     dimming: Some(ClipDimmingUpdate { brightness: 50.0 }),
                     color_temperature: None,
+                    ..Default::default()
                 },
             },
             HueEffect::PutClip {
@@ -1185,6 +1257,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     on: None,
                     dimming: Some(ClipDimmingUpdate { brightness: 50.0 }),
                     color_temperature: None,
+                    ..Default::default()
                 },
             },
             HueEffect::Confirmed {
@@ -1207,6 +1280,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     on: None,
                     dimming: None,
                     color_temperature: Some(ClipColorTempUpdate { mirek: 250 }),
+                    ..Default::default()
                 },
             },
             HueEffect::Confirmed {
@@ -1229,6 +1303,7 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     on: None,
                     dimming: None,
                     color_temperature: Some(ClipColorTempUpdate { mirek: 333 }),
+                    ..Default::default()
                 },
             },
             HueEffect::Confirmed {

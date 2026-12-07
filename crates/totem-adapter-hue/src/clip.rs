@@ -62,6 +62,13 @@ pub struct ClipMetadata {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archetype: Option<String>,
+    /// Which button of a multi-button remote a CLIP v2 `button` resource is, counting from 1.
+    #[serde(
+        default,
+        deserialize_with = "lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub control_id: Option<u32>,
 }
 
 /// CLIP v2 `on` capability/state block.
@@ -128,7 +135,7 @@ pub struct ClipColorTempUpdate {
 }
 
 /// CLIP v2 `light` resource returned by `GET /clip/v2/resource/light`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClipLight {
     pub id: String,
     #[serde(default)]
@@ -141,6 +148,9 @@ pub struct ClipLight {
     pub dimming: Option<ClipDimming>,
     #[serde(default)]
     pub color_temperature: Option<ClipColorTemperature>,
+    /// CIE `xy` colour and gamut, on colour-capable lights only.
+    #[serde(default, deserialize_with = "lenient")]
+    pub color: Option<ClipColor>,
 }
 
 /// CLIP v2 `room` resource returned by `GET /clip/v2/resource/room`.
@@ -174,6 +184,8 @@ pub struct ClipLightUpdate {
     pub dimming: Option<ClipDimmingUpdate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color_temperature: Option<ClipColorTempUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ClipColorUpdate>,
 }
 
 impl ClipLightUpdate {
@@ -199,6 +211,39 @@ impl ClipLightUpdate {
             ..Self::default()
         }
     }
+
+    /// `{"color":{"xy":{"x":..,"y":..}}}`.
+    pub fn color_xy(x: f64, y: f64) -> Self {
+        Self {
+            color: Some(ClipColorUpdate {
+                xy: ClipXy { x, y },
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+/// Outbound CLIP v2 `PUT /clip/v2/resource/scene/{id}` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipSceneUpdate {
+    pub recall: ClipSceneRecall,
+}
+
+/// The `recall` block of a scene `PUT`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipSceneRecall {
+    pub action: String,
+}
+
+impl ClipSceneUpdate {
+    /// `{"recall":{"action":"active"}}`: recall the scene as saved.
+    pub fn recall_active() -> Self {
+        Self {
+            recall: ClipSceneRecall {
+                action: "active".to_string(),
+            },
+        }
+    }
 }
 
 /// Single event container inside a CLIP v2 SSE `data:` JSON array.
@@ -213,7 +258,11 @@ pub struct ClipEventContainer {
 }
 
 /// Partial or full resource update item carried inside [`ClipEventContainer::data`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The same shape reads one item of any `GET /clip/v2/resource/<type>` collection, so sensor,
+/// button and scene discovery decode into it too. Every block added for those services is
+/// read leniently: a malformed block reads as absent instead of failing the whole frame.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClipEventItem {
     pub id: String,
     #[serde(rename = "type")]
@@ -232,6 +281,33 @@ pub struct ClipEventItem {
     pub dimming: Option<ClipDimming>,
     #[serde(default)]
     pub color_temperature: Option<ClipColorTemperature>,
+    /// `light` / `grouped_light` colour.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub color: Option<ClipColor>,
+    /// `motion` service state.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub motion: Option<ClipMotion>,
+    /// `temperature` service state.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<ClipTemperature>,
+    /// `light_level` service state (the CLIP v2 key is `light`).
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub light: Option<ClipLightLevel>,
+    /// `device_power` service state.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub power_state: Option<ClipPowerState>,
+    /// `button` service state.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub button: Option<ClipButton>,
+    /// `contact` service state.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub contact_report: Option<ClipContactReport>,
+    /// `scene` status.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub status: Option<ClipSceneStatus>,
+    /// `scene` group (the room or zone the scene belongs to).
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub group: Option<ClipResourceRef>,
 }
 
 impl ClipEventItem {
@@ -244,6 +320,7 @@ impl ClipEventItem {
             on: self.on,
             dimming: self.dimming,
             color_temperature: self.color_temperature,
+            color: self.color,
         }
     }
 
@@ -256,6 +333,150 @@ impl ClipEventItem {
             services: self.services,
         }
     }
+}
+
+/// A raw CIE 1931 `xy` point as a bridge sends it (not yet checked; see `crate::color::CieXy`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipXy {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A raw colour gamut triangle as a bridge sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipGamut {
+    pub red: ClipXy,
+    pub green: ClipXy,
+    pub blue: ClipXy,
+}
+
+/// CLIP v2 `color` block on a `light` or `grouped_light`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClipColor {
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub xy: Option<ClipXy>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub gamut: Option<ClipGamut>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub gamut_type: Option<String>,
+}
+
+/// CLIP v2 `color` control payload for `PUT` requests.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipColorUpdate {
+    pub xy: ClipXy,
+}
+
+/// CLIP v2 `motion` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClipMotion {
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub motion: Option<bool>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub motion_valid: Option<bool>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub motion_report: Option<ClipMotionReport>,
+}
+
+/// CLIP v2 `motion_report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipMotionReport {
+    pub motion: bool,
+}
+
+/// CLIP v2 `temperature` block (degrees Celsius).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ClipTemperature {
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub temperature_valid: Option<bool>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub temperature_report: Option<ClipTemperatureReport>,
+}
+
+/// CLIP v2 `temperature_report`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipTemperatureReport {
+    pub temperature: f64,
+}
+
+/// CLIP v2 `light` block of a `light_level` service (`10000 * log10(lux) + 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClipLightLevel {
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub light_level: Option<u32>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub light_level_valid: Option<bool>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub light_level_report: Option<ClipLightLevelReport>,
+}
+
+/// CLIP v2 `light_level_report`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipLightLevelReport {
+    pub light_level: u32,
+}
+
+/// CLIP v2 `power_state` block of a `device_power` service.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClipPowerState {
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub battery_state: Option<String>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub battery_level: Option<u32>,
+}
+
+/// CLIP v2 `button` block.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClipButton {
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<String>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub button_report: Option<ClipButtonReport>,
+}
+
+/// CLIP v2 `button_report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipButtonReport {
+    pub event: String,
+}
+
+/// CLIP v2 `contact_report` of a `contact` service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipContactReport {
+    pub state: String,
+}
+
+/// CLIP v2 scene `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClipSceneStatus {
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+}
+
+/// One field value that either parsed or did not; the second arm swallows anything.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Lenient<T> {
+    Valid(T),
+    Invalid(serde::de::IgnoredAny),
+}
+
+/// Reads an optional block, treating a malformed one as absent.
+///
+/// A bridge is untrusted input: one bad sensor block must not cost every other update in the
+/// same SSE frame, so a value of the wrong shape becomes `None` instead of an error.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let parsed = Option::<Lenient<T>>::deserialize(deserializer)?;
+    Ok(match parsed {
+        Some(Lenient::Valid(value)) => Some(value),
+        Some(Lenient::Invalid(_)) | None => None,
+    })
 }
 
 /// Converts Hue CLIP v2 brightness (`0.0..=100.0`) to normalized Totem `brightness@1` (`0.0..=1.0`).
