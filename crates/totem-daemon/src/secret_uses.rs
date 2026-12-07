@@ -32,11 +32,33 @@ pub struct SecretUse {
     pub name: String,
     /// The device's address, when the setting belongs to one device.
     pub host: Option<String>,
+    /// How the secret is saved: as a password, key or token, or as an OAuth sign-in.
+    pub saved_as: SavedAs,
+}
+
+/// How a secret is saved in the vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SavedAs {
+    /// `totemd vault seal-secret`, with the kind the setting's name implies.
+    #[default]
+    Secret,
+    /// `totemd vault seal-secret --kind bearer-token`.
+    BearerToken,
+    /// `totemd vault seal-oauth`: a sign-in the hub renews itself.
+    OAuth,
 }
 
 impl SecretUse {
     /// The command that saves this secret where the hub reads it.
     pub fn seal_command(&self) -> String {
+        if self.saved_as == SavedAs::OAuth {
+            return format!(
+                "totemd vault seal-oauth --adapter {} --name {} --token-url <token address> --allowed-host {}",
+                self.owner,
+                self.name,
+                self.host.as_deref().filter(|host| !host.is_empty()).unwrap_or("<service address>")
+            );
+        }
         format!(
             "totemd vault seal-secret --adapter {} --name {} --kind {} --allowed-host {}",
             self.owner,
@@ -49,6 +71,9 @@ impl SecretUse {
     /// The `--kind` of secret the setting holds: an application or API key, a token, or a
     /// password (a device's local key and certificates are saved as one too).
     fn kind(&self) -> &'static str {
+        if self.saved_as == SavedAs::BearerToken {
+            return "bearer-token";
+        }
         let setting = self.setting.to_ascii_lowercase();
         if setting.contains("application_key") || setting.contains("api_key") {
             "api-key"
@@ -89,6 +114,19 @@ struct Collector(Vec<SecretUse>);
 impl Collector {
     /// A value the integration's own part reads from the vault as `/adapters/<adapter>`.
     fn flat(&mut self, section: &'static str, setting: String, value: Option<&str>, adapter: &str, host: Option<&str>) {
+        self.flat_as(section, setting, value, adapter, host, SavedAs::Secret);
+    }
+
+    /// [`Self::flat`], saved as `saved_as` says.
+    fn flat_as(
+        &mut self,
+        section: &'static str,
+        setting: String,
+        value: Option<&str>,
+        adapter: &str,
+        host: Option<&str>,
+        saved_as: SavedAs,
+    ) {
         let Some(handle) = value.map(str::trim).filter(|v| v.starts_with("secret://")) else {
             return;
         };
@@ -100,6 +138,7 @@ impl Collector {
             owner: format!("/adapters/{}", adapter.trim()),
             name,
             host: host.map(str::to_string),
+            saved_as,
         });
     }
 
@@ -116,6 +155,7 @@ impl Collector {
             owner,
             name,
             host: None,
+            saved_as: SavedAs::Secret,
         });
     }
 }
@@ -163,8 +203,20 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
         c.hub("zigbee", "password", s.password.as_deref(), "/adapters/zigbee");
     }
     if let Some(s) = on!(aladdin) {
-        c.flat("aladdin", "secret_handle".into(), Some(&s.secret_handle), "aladdin", None);
-        c.flat("aladdin", "api_key_secret_handle".into(), s.api_key_secret_handle.as_deref(), "aladdin", None);
+        use totem_adapter_aladdin::host::{api_mode_from_config, ADAPTER_NAME};
+        use totem_adapter_aladdin::AladdinApiMode;
+        // The adapter runs as /adapters/aladdin and reads each handle under its bare name; the
+        // Genie modes read the sign-in `totemd vault seal-oauth` saves, the placeholder REST
+        // surface a plain token.
+        let host = url::Url::parse(s.api_base_url.trim())
+            .ok()
+            .and_then(|url| url.host_str().map(|host| host.trim_matches(['[', ']']).to_string()));
+        let sign_in = match api_mode_from_config(&s.api_mode) {
+            Some(AladdinApiMode::GenieOAuth2 | AladdinApiMode::GenieMobile) => SavedAs::OAuth,
+            _ => SavedAs::BearerToken,
+        };
+        c.flat_as("aladdin", "secret_handle".into(), Some(&s.secret_handle), ADAPTER_NAME, host.as_deref(), sign_in);
+        c.flat("aladdin", "api_key_secret_handle".into(), s.api_key_secret_handle.as_deref(), ADAPTER_NAME, host.as_deref());
     }
     if let Some(s) = on!(notify) {
         for channel in &s.channels {
@@ -183,6 +235,7 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
                     owner,
                     name,
                     host: None,
+                    saved_as: SavedAs::Secret,
                 });
             }
         }
@@ -338,6 +391,7 @@ mod tests {
             owner: "/adapters/hue".to_string(),
             name: "hue-key".to_string(),
             host: Some("192.168.1.11".to_string()),
+            saved_as: SavedAs::Secret,
         };
         assert_eq!(
             api_key.seal_command(),
@@ -372,6 +426,49 @@ mod tests {
         let (problem, fix) = explain(missing[0].0, &missing[0].1);
         assert!(problem.contains("saved for /adapters/tuya, but the hub reads it as /adapters/fan"), "{problem}");
         assert!(fix.contains("--adapter /adapters/fan"), "{fix}");
+    }
+
+    /// The Genie sign-in is read as `/adapters/aladdin` under its bare name, and saved with
+    /// `totemd vault seal-oauth`, the command the Genie Aladdin Connect guide gives.
+    #[test]
+    fn the_genie_sign_in_is_read_as_aladdin_under_its_bare_name() {
+        let config = config(
+            "[aladdin]\nenabled = true\napi_mode = \"genie_oauth2\"\napi_base_url = \"https://api.genie.test/v1\"\n\
+             api_key_secret_handle = \"secret://genie_api_key\"\nallowed_hosts = [\"api.genie.test\"]\n",
+        );
+        let uses = secret_uses(&config);
+        assert_eq!(uses.len(), 2, "{uses:?}");
+        let sign_in = &uses[0];
+        assert_eq!((sign_in.owner.as_str(), sign_in.name.as_str()), ("/adapters/aladdin", "aladdin_oauth"));
+        assert_eq!(
+            sign_in.seal_command(),
+            "totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth --token-url <token address> --allowed-host api.genie.test"
+        );
+        let key = &uses[1];
+        assert_eq!((key.owner.as_str(), key.name.as_str()), ("/adapters/aladdin", "genie_api_key"));
+        assert_eq!(
+            key.seal_command(),
+            "totemd vault seal-secret --adapter /adapters/aladdin --name genie_api_key --kind api-key --allowed-host api.genie.test"
+        );
+        // Saved where `seal-oauth --adapter /adapters/aladdin --name aladdin_oauth` puts it, it is found.
+        let saved = vec![
+            ("/adapters/aladdin".to_string(), "aladdin_oauth".to_string()),
+            ("/adapters/aladdin".to_string(), "genie_api_key".to_string()),
+        ];
+        assert!(not_found(&uses, &saved).is_empty());
+    }
+
+    /// The placeholder REST surface takes a plain token, saved with `seal-secret`.
+    #[test]
+    fn the_legacy_aladdin_token_is_saved_as_a_token() {
+        let config = config("[aladdin]\nenabled = true\napi_base_url = \"https://127.0.0.1:8443\"\nsecret_handle = \"secret://aladdin_token\"\n");
+        let uses = secret_uses(&config);
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert_eq!((uses[0].owner.as_str(), uses[0].name.as_str()), ("/adapters/aladdin", "aladdin_token"));
+        assert_eq!(
+            uses[0].seal_command(),
+            "totemd vault seal-secret --adapter /adapters/aladdin --name aladdin_token --kind bearer-token --allowed-host 127.0.0.1"
+        );
     }
 
     #[test]

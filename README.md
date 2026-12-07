@@ -96,7 +96,7 @@ All 53 integrations, with what each needs and a working configuration example, a
 
 ## Status
 
-Totem is at version 0.1.0. These integrations have run in a real home on real equipment: Philips Hue, Lutron Caseta, Insteon, Genie Aladdin Connect, Home Assistant import, weather, and sunrise and sunset. Every other integration has been tested only against simulated devices built from the maker's published protocol; please open an issue if something misbehaves with real hardware. Release notes are in [CHANGELOG.md](CHANGELOG.md).
+Totem is at version 0.1.0. These integrations have run in a real home on real equipment: Philips Hue, Lutron Caseta, Insteon, Home Assistant import, weather, and sunrise and sunset. Every other integration has been tested only against simulated devices built from the maker's published protocol; please open an issue if something misbehaves with real hardware. Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Using it
 

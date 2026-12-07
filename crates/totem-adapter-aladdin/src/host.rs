@@ -34,6 +34,13 @@
 //! mode — paths, request body field and status words — follows the vendor's published partner
 //! documentation.
 //!
+//! # Not yet run against a live account
+//!
+//! Neither Genie mode has been exercised against a live Genie account. Every test in this crate
+//! runs against a loopback mock built from the vendor's published documents, so the wire shape,
+//! the status words and the vendor's behaviour on a repeated command are unverified until a
+//! recorded run against real equipment says otherwise.
+//!
 //! # The API mode is not carried by the bindings
 //!
 //! [`AladdinConfig::into_host_bindings`] returns [`HostBindings`] alone, and [`HostBindings`] has
@@ -81,6 +88,55 @@ pub const GENIE_API_HOST_PATTERN: &str = "*.aladdinconnect.example.com";
 /// with the real token origin. The real Genie base URL, and the token endpoint it implies, are
 /// documented by the vendor.
 pub const GENIE_TOKEN_HOST_PATTERN: &str = "*.auth.example.com";
+
+/// The adapter's name. Its vault owner is `/adapters/aladdin`.
+pub const ADAPTER_NAME: &str = "aladdin";
+
+/// The vault handle a configuration uses when it names none.
+///
+/// It is the Genie sign-in saved with
+/// `totemd vault seal-oauth --adapter /adapters/aladdin --name aladdin_oauth`: a bare name the
+/// vault can hold, so the shipped default is one the mount accepts.
+pub const DEFAULT_SECRET_HANDLE: &str = "secret://aladdin_oauth";
+
+/// The longest confirmation a configuration may ask for, in seconds.
+///
+/// The app, the `totem` command and the assistant wait about a minute for a door's answer, so a
+/// longer confirmation would be cut off by the client and reported as a failure while the door
+/// is still moving.
+pub const MAX_CONFIRM_TIMEOUT_SECS: u64 = 60;
+
+/// The words a configuration's `api_mode` may use, with the mode each selects.
+pub const API_MODE_NAMES: [(&str, AladdinApiMode); 3] = [
+    ("legacy_rest", AladdinApiMode::LegacyRest),
+    ("genie_oauth2", AladdinApiMode::GenieOAuth2),
+    ("genie_mobile", AladdinApiMode::GenieMobile),
+];
+
+/// The mode a configuration's `api_mode` word selects, ignoring case and surrounding space.
+///
+/// An empty word is the default, [`AladdinApiMode::LegacyRest`]; an unknown word is `None`.
+#[must_use]
+pub fn api_mode_from_config(value: &str) -> Option<AladdinApiMode> {
+    let value = value.trim().to_ascii_lowercase();
+    if value.is_empty() {
+        return Some(AladdinApiMode::LegacyRest);
+    }
+    API_MODE_NAMES
+        .iter()
+        .find(|(name, _)| *name == value)
+        .map(|(_, mode)| *mode)
+}
+
+/// Whether `handle` is a `secret://` reference whose bare name the vault can hold.
+///
+/// This is the rule the mount applies, so a configuration check can apply it first.
+#[must_use]
+pub fn is_valid_secret_handle(handle: &str) -> bool {
+    handle
+        .strip_prefix("secret://")
+        .is_some_and(is_valid_secret_name)
+}
 
 /// Runs the pure codec with host-owned bindings and egress, in the legacy REST mode.
 ///
@@ -611,7 +667,7 @@ pub fn build_aladdin_adapter(
     build_aladdin_adapter_with_broker(config, broker)
 }
 
-const DEFAULT_NAME: &str = "aladdin";
+const DEFAULT_NAME: &str = ADAPTER_NAME;
 const DEFAULT_OWNED_PREFIX: &str = "/aladdin";
 const DEFAULT_CLOCK_GLOB: &str = "/adapters/clock/**";
 
@@ -629,4 +685,45 @@ fn validate_secret_handle(handle: &str) -> Result<(), RuntimeError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_secret_handle_is_one_the_mount_accepts() {
+        assert!(is_valid_secret_handle(DEFAULT_SECRET_HANDLE));
+        assert!(validate_secret_handle(DEFAULT_SECRET_HANDLE).is_ok());
+        let config = AladdinConfig::new(
+            "https://127.0.0.1:8443",
+            DEFAULT_SECRET_HANDLE,
+            EgressRule::LocalOnly {
+                cidrs: vec!["127.0.0.1/32".to_string()],
+            },
+        );
+        assert!(config.is_ok(), "{config:?}");
+    }
+
+    #[test]
+    fn a_path_shaped_or_raw_handle_is_not_valid() {
+        for handle in [
+            "secret://vault/aladdin",
+            "secret://adapters/aladdin/oauth",
+            "secret://",
+            "raw-token",
+        ] {
+            assert!(!is_valid_secret_handle(handle), "{handle}");
+            assert!(validate_secret_handle(handle).is_err(), "{handle}");
+        }
+    }
+
+    #[test]
+    fn api_mode_words_select_the_three_modes() {
+        assert_eq!(api_mode_from_config(""), Some(AladdinApiMode::LegacyRest));
+        assert_eq!(api_mode_from_config("legacy_rest"), Some(AladdinApiMode::LegacyRest));
+        assert_eq!(api_mode_from_config(" Genie_OAuth2 "), Some(AladdinApiMode::GenieOAuth2));
+        assert_eq!(api_mode_from_config("genie_mobile"), Some(AladdinApiMode::GenieMobile));
+        assert_eq!(api_mode_from_config("genie"), None);
+    }
 }
