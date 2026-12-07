@@ -2389,6 +2389,16 @@ impl Parser<'_> {
         self.ask_with(question, Vec::new());
     }
 
+    /// Records a refusal whose way forward names the device again: said whole, as long as two
+    /// phrases, so the suggestion is never cut off.
+    fn refuse_with_way_forward(&mut self, refusal: String) {
+        let refusal = clip(&refusal, 2 * MAX_PHRASE_CHARS);
+        if !self.questions.contains(&refusal) {
+            self.questions.push(refusal);
+            self.choices.push(Vec::new());
+        }
+    }
+
     /// Records a question together with the answers that settle it.
     fn ask_with(&mut self, question: String, choices: Vec<ParsedChoice>) {
         let clipped = clip(&question, MAX_PHRASE_CHARS);
@@ -3301,7 +3311,7 @@ impl Parser<'_> {
         let whole = self.whole_number(t, at + len);
         let change = match (said, whole) {
             (Said::Finishes, _) => {
-                self.ask(format!(
+                self.refuse_with_way_forward(format!(
                     "I can't start a routine when {label} finishes yet. Start it at a time, or when a device turns on or off."
                 ));
                 return Some(t.len());
@@ -3312,7 +3322,7 @@ impl Parser<'_> {
                 } else {
                     format!("use \"only if {label} is ...\" with another trigger")
                 };
-                self.ask(format!("I can't start a routine when {label} changes yet: {instead}."));
+                self.refuse_with_way_forward(format!("I can't start a routine when {label} changes yet: {instead}."));
                 return Some(t.len());
             }
             _ if !counter && !number => return None,

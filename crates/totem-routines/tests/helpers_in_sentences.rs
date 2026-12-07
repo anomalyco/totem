@@ -125,6 +125,9 @@ fn what_the_engine_cannot_start_a_routine_with_is_refused_in_one_sentence() {
         assert_eq!(out.unresolved.len(), 1, "{sentence}: {:?}", out.unresolved);
         assert!(out.unresolved[0].contains(words), "{sentence}: {:?}", out.unresolved);
         assert!(!out.unresolved[0].contains("Which device"), "{sentence}: {:?}", out.unresolved);
+        // The suggestion is said whole, never cut off mid-word.
+        assert!(out.unresolved[0].ends_with('.'), "{sentence}: {:?}", out.unresolved);
+        assert!(!out.unresolved[0].contains('\u{2026}'), "{sentence}: {:?}", out.unresolved);
     }
 }
 
