@@ -10,6 +10,8 @@ description = "Totem integration for Zigbee devices through Zigbee2MQTT."
 # `interpreter` (the SDK default) is required for the canonical `adapter.ack@1` /
 # `adapter.error@1` response descriptors this adapter answers commands with.
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
+totem-zigbee = { path = "../totem-zigbee" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

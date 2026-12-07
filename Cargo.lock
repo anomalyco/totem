@@ -4700,6 +4700,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "totem-adapter-sdk",
+ "totem-adapter-vault",
+ "totem-zigbee",
  "tracing",
 ]
 

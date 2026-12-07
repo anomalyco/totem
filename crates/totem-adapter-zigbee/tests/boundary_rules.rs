@@ -17,21 +17,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The pure modules, which may import nothing outside the allowlist.
-const PURE_MODULES: &[&str] = &["src/codec.rs", "src/zcl.rs"];
+const PURE_MODULES: &[&str] = &["src/codec.rs", "src/zcl.rs", "src/native/project.rs"];
 
 /// The complete set of `use` roots permitted in the pure modules' production code.
 ///
 /// `std::collections` and `std::fmt` are allowed because grouping values and rendering an
-/// error message are pure; everything that could reach a clock, a socket, a lock, a task or the
-/// host runtime is not.
+/// error message are pure; `totem_zigbee` is itself verified sans-IO by its own boundary rules.
+/// Everything that could reach a clock, a socket, a lock, a task or the host runtime is not.
 const PURE_ALLOWED_USE_ROOTS: &[&str] = &[
     "super",
     "self",
+    "crate::codec",
     "serde",
     "serde_json",
     "std::collections",
     "std::fmt",
     "totem_adapter_sdk::pure",
+    "totem_zigbee",
 ];
 
 /// Tokens forbidden anywhere in the pure modules.
@@ -128,11 +130,20 @@ const CRATE_FORBIDDEN: &[&str] = &[
 /// Everything else would be a new external crate in the workspace graph.
 const ALLOWED_DEPENDENCIES: &[&str] = &[
     "totem-adapter-sdk",
+    "totem-adapter-vault",
+    "totem-zigbee",
     "async-trait",
     "serde",
     "serde_json",
     "tokio",
     "tracing",
+];
+
+/// Workspace path dependencies allowed in Cargo.toml.
+const ALLOWED_PATH_DEPENDENCIES: &[&str] = &[
+    "totem-adapter-sdk",
+    "totem-adapter-vault",
+    "totem-zigbee",
 ];
 
 fn crate_root() -> PathBuf {
@@ -352,10 +363,11 @@ fn dependencies_hold_only_workspace_crates_and_the_sdk_by_path() {
             ALLOWED_DEPENDENCIES.contains(&name),
             "Cargo.toml [dependencies] must not declare {name:?}:\n{block}"
         );
-        if name == "totem-adapter-sdk" {
+        if ALLOWED_PATH_DEPENDENCIES.contains(&name) {
+            let expected_path = format!("path = \"../{name}\"");
             assert!(
-                trimmed.contains("path = \"../totem-adapter-sdk\""),
-                "the SDK must be reached by path: {trimmed}"
+                trimmed.contains(&expected_path),
+                "{name} must be reached by local path: {trimmed}"
             );
         } else {
             assert!(
