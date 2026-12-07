@@ -41,3 +41,25 @@ impl Instant {
         self.0.saturating_sub(earlier.0)
     }
 }
+
+/// A reading of calendar time, in seconds since the Unix epoch, that the caller passes in.
+///
+/// Certificate validity is checked against this value and nothing else: the core never
+/// reads a wall clock. The shell supplies its best real time (or a last-known-good time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnixTime(u64);
+
+impl UnixTime {
+    /// `2000-01-01T00:00:00Z`, the Matter epoch, in Unix seconds.
+    pub const MATTER_EPOCH: UnixTime = UnixTime(946_684_800);
+
+    /// The time `seconds` after the Unix epoch.
+    pub const fn from_unix_seconds(seconds: u64) -> Self {
+        UnixTime(seconds)
+    }
+
+    /// Seconds since the Unix epoch.
+    pub const fn as_unix_seconds(self) -> u64 {
+        self.0
+    }
+}

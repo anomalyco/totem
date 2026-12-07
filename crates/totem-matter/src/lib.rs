@@ -22,6 +22,20 @@
 //! * [`mrp`]: section 4.12 Message Reliability Protocol as a step function over a fake clock.
 //! * [`onboarding`]: QR (`MT:` base38) and manual pairing codes with the Verhoeff check digit.
 //! * [`discovery`]: `_matterc._udp` TXT records and `_matter._tcp` instance names.
+//! * [`crypto`]: typed wrappers over the vetted RustCrypto primitives (points, signatures,
+//!   private keys) and the [`crypto::Signer`] seam.
+//! * [`secret`]: zeroizing key newtypes and the session, fabric and IPK key derivations.
+//! * [`secured`]: section 4.7 AES-128-CCM secured messages, send counters, replay window.
+//! * [`status`]: Appendix D status reports.
+//! * [`spake2p`]: SPAKE2+ (P256-SHA256-HKDF-HMAC) composed from `p256`, `sha2`, `hmac`, `hkdf`.
+//! * [`pase`]: section 4.14.1 PASE prover typestate machine, and a verifier for tests.
+//! * [`x509`]: the ECDSA P-256 X.509 DER subset Matter certificates map onto.
+//! * [`cert`]: Matter TLV operational certificates, X.509 conversion, chain validation, and
+//!   the fabric CA (RCAC generation, NOC issuance from a verified CSR).
+//! * [`attest`]: device attestation, DAC to PAI to PAA.
+//!
+//! Cryptography comes only from RustCrypto crates. Nothing here implements curve, field or
+//! cipher arithmetic; the protocol code only composes primitives.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -35,12 +49,21 @@
     )
 )]
 
+pub mod attest;
+pub mod cert;
 pub mod clock;
+pub mod crypto;
 pub mod discovery;
 pub mod ids;
 pub mod message;
 pub mod mrp;
 pub mod onboarding;
+pub mod pase;
+pub mod secret;
 pub mod secure_channel;
+pub mod secured;
+pub mod spake2p;
+pub mod status;
 pub mod tlv;
 mod wire;
+pub mod x509;
