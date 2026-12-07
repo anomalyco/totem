@@ -592,6 +592,8 @@ struct DueRun {
 /// the stored Scenes (for `ActivateScene`).
 #[derive(Clone)]
 struct FlowShared {
+    /// The engine's own context, to tell which reported states still belong to a Thing.
+    ctx: AdapterContext,
     states: Arc<parking_lot::Mutex<SceneStateCache>>,
     scenes: Arc<parking_lot::Mutex<SceneStore>>,
     /// The home's time zone.
@@ -616,8 +618,25 @@ impl FlowShared {
         if spec.conditions.is_empty() {
             return None;
         }
+        self.forget_gone_states();
         let states = self.states.lock();
         conditions::first_unmet_condition_in(&spec.conditions, trigger, timing::time_of(trigger), &*states, &self.zone)
+    }
+
+    /// Forgets what Things no longer in the hub last reported: a condition on a device (or the
+    /// sun) whose integration was removed has no reading, rather than its last one.
+    fn forget_gone_states(&self) {
+        let Some(session) = self
+            .ctx
+            .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
+            .ok()
+            .and_then(|token| self.ctx.open_session(&token).ok())
+        else {
+            return;
+        };
+        self.states
+            .lock()
+            .forget_unless(|path, thing| session.resolve_path(path) == Some(thing));
     }
 
     /// Whether the hub has finished starting.
@@ -3644,6 +3663,7 @@ impl Adapter for FlowEngineAdapter {
             None => None,
         };
         let shared = FlowShared {
+            ctx: ctx.clone(),
             states: Arc::clone(&self.scene_cache),
             scenes: Arc::clone(&self.scene_store),
             zone: self.config.zone,

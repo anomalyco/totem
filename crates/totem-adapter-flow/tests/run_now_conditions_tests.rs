@@ -858,6 +858,11 @@ async fn a_missing_reading_is_reported_as_missing_not_as_false() {
         assert!(Instant::now() < deadline, "the sun report was never read: {checked:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // The sun leaves the hub (its integration removed): its last report is no reading any more.
+    let ctx = home.ctx.lock().clone().expect("home is running");
+    ctx.unmount_owned(&p("/home/sun")).expect("the sun was the home's");
+    let checked = run_now(&bus, "dark-lamp", true).await;
+    assert_eq!(checked.not_run, Some(FlowNotRun::ReadingMissing { condition: 0 }), "{checked:?}");
     assert!(home.received_at("/home/den/lamp").is_empty());
     supervisor.shutdown_all();
 }

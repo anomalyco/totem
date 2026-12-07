@@ -524,6 +524,13 @@ impl SceneStateCache {
         self.blocked_schemas.contains(schema)
     }
 
+    /// Forgets every state `mounted` says no longer belongs to a Thing in the hub (given the
+    /// path and the Thing that reported it): a device removed, or its integration, is no
+    /// reading any more.
+    pub fn forget_unless(&mut self, mut mounted: impl FnMut(&Path, ThingId) -> bool) {
+        self.entries.retain(|_, state| mounted(&state.path, state.thing_id));
+    }
+
     /// Records the latest Fact payload per `(path, schema)` together with its provenance.
     /// Non-Fact events are ignored. Payloads larger than
     /// [`MAX_SCENE_ENTRY_PAYLOAD_BYTES`] are skipped.
