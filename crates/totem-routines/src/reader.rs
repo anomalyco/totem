@@ -1660,13 +1660,18 @@ fn extract_days(chars: &mut [char]) -> Option<u8> {
         (leads || joins(after) || near_day(i.checked_sub(1)) || near_day(Some(i + 1))).then_some(day)
     };
     let day_of = |i: usize| day_at(i);
-    // Only a dash (with or without spaces) between two words: `Mon-Fri`, or an en dash between full day names.
+    // Only a dash (with or without spaces) between two words: `Mon-Fri`, an en dash between
+    // full day names, or any other dash a keyboard or an editor puts there (two hyphens, a
+    // non-breaking hyphen, a minus sign).
     let dash_between = |i: usize| -> bool {
         let (Some(left), Some(right)) = (spans.get(i), spans.get(i + 1)) else {
             return false;
         };
         let between: String = chars[left.1..right.0].iter().filter(|c| !c.is_whitespace()).collect();
-        matches!(between.as_str(), "-" | "\u{2013}" | "\u{2014}")
+        matches!(
+            between.as_str(),
+            "-" | "--" | "\u{2010}" | "\u{2011}" | "\u{2012}" | "\u{2013}" | "\u{2014}" | "\u{2015}" | "\u{2212}"
+        )
     };
     // Character ranges to blank besides the words: the dash of a range.
     let mut dashes: Vec<(usize, usize)> = Vec::new();
@@ -6370,6 +6375,13 @@ mod tests {
             "At 7 am Mon - Fri, turn on Living Ceiling",
             "At 7 am Monday\u{2013}Friday, turn on Living Ceiling",
             "At 7 am on Mon-Fri, turn on Living Ceiling",
+            // Every dash a keyboard or an editor puts between two days is the same range.
+            "At 7 am Mon--Fri, turn on Living Ceiling",
+            "At 7 am Mon\u{2010}Fri, turn on Living Ceiling",
+            "At 7 am Mon\u{2011}Fri, turn on Living Ceiling",
+            "At 7 am Mon\u{2012}Fri, turn on Living Ceiling",
+            "At 7 am Mon\u{2014}Fri, turn on Living Ceiling",
+            "At 7 am Mon \u{2212} Fri, turn on Living Ceiling",
         ] {
             let hyphen = parse(sentence, &things);
             assert_eq!(hyphen.unresolved, Vec::<String>::new(), "{sentence}");
