@@ -6,7 +6,7 @@
 //! anywhere), small, and UTF-8; the manifest must derive and the codec must compile and define
 //! what the manifest needs.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::manifest::{Derived, PluginManifest};
@@ -63,28 +63,70 @@ pub fn plain_dir(path: &Path) -> Result<(), PluginProblem> {
     Ok(())
 }
 
-/// Reads `dir/name` as UTF-8 text of at most `max` bytes, refusing a symbolic link.
+/// Reads `dir/name` as UTF-8 text of at most `max` bytes, refusing a symbolic link anywhere
+/// along `name` and refusing any path component that leaves `dir`.
 pub fn read_plain_file(dir: &Path, name: &str, max: u64) -> Result<String, PluginProblem> {
-    let path = dir.join(name);
-    let meta = std::fs::symlink_metadata(&path)
-        .map_err(|_| PluginProblem(format!("the plugin has no {name}")))?;
-    if meta.file_type().is_symlink() {
-        return Err(PluginProblem(format!(
-            "{name} is a symbolic link; a plugin's files must be plain files"
-        )));
+    read_optional_plain_file(dir, name, max)?
+        .ok_or_else(|| PluginProblem(format!("the plugin has no {name}")))
+}
+
+/// Like [`read_plain_file`], returning `Ok(None)` when `dir/name` (or an intermediate folder)
+/// does not exist, while still refusing symbolic links, traversal, non-files, oversize files
+/// and non-UTF-8 text.
+pub fn read_optional_plain_file(
+    dir: &Path,
+    name: &str,
+    max: u64,
+) -> Result<Option<String>, PluginProblem> {
+    let mut parts = Vec::new();
+    for component in Path::new(name).components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            _ => {
+                return Err(PluginProblem(format!(
+                    "{name} is not a plain relative path inside the plugin folder"
+                )))
+            }
+        }
     }
-    if !meta.is_file() {
+    if parts.is_empty() {
         return Err(PluginProblem(format!("{name} is not a file")));
     }
-    if meta.len() > max {
-        return Err(PluginProblem(format!(
-            "{name} is larger than {} KiB",
-            max / 1024
-        )));
+    let mut path = dir.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        path.push(part);
+        let is_last = i + 1 == parts.len();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(PluginProblem(format!("{name} could not be read: {err}")));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(PluginProblem(format!(
+                "{name} is a symbolic link; a plugin's files must be plain files"
+            )));
+        }
+        if is_last {
+            if !meta.is_file() {
+                return Err(PluginProblem(format!("{name} is not a file")));
+            }
+            if meta.len() > max {
+                return Err(PluginProblem(format!(
+                    "{name} is larger than {} KiB",
+                    max / 1024
+                )));
+            }
+        } else if !meta.is_dir() {
+            return Err(PluginProblem(format!("{name} is not a file")));
+        }
     }
     let bytes = std::fs::read(&path)
         .map_err(|err| PluginProblem(format!("{name} could not be read: {err}")))?;
-    String::from_utf8(bytes).map_err(|_| PluginProblem(format!("{name} is not UTF-8 text")))
+    let text =
+        String::from_utf8(bytes).map_err(|_| PluginProblem(format!("{name} is not UTF-8 text")))?;
+    Ok(Some(text))
 }
 
 /// Reads a plugin folder's two files and parses the manifest.
@@ -119,4 +161,41 @@ pub fn load_plugin(dir: &Path, lan_ranges: Option<&[&str]>) -> Result<LoadedPlug
         derived,
         codec: Arc::new(codec),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_plain_file_rejects_traversal_and_absolute_paths() {
+        let dir = std::env::temp_dir().join(format!("totem-pkg-traversal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("plugin.toml"), "ok").unwrap();
+
+        assert!(read_plain_file(&dir, "../plugin.toml", 1024).is_err());
+        assert!(read_plain_file(&dir, "tests/../plugin.toml", 1024).is_err());
+        assert!(read_plain_file(&dir, "/etc/passwd", 1024).is_err());
+        assert!(read_plain_file(&dir, "", 1024).is_err());
+        assert_eq!(
+            read_optional_plain_file(&dir, "tests/replies.toml", 1024).unwrap(),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("replies.toml"), "secret").unwrap();
+            std::fs::remove_dir_all(dir.join("tests")).unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("tests")).unwrap();
+            let err = read_plain_file(&dir, "tests/replies.toml", 1024).unwrap_err();
+            assert!(err.to_string().contains("symbolic link"), "{err}");
+            let err = read_optional_plain_file(&dir, "tests/replies.toml", 1024).unwrap_err();
+            assert!(err.to_string().contains("symbolic link"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

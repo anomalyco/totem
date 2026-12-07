@@ -145,11 +145,11 @@ fn typed_arrays_count_against_the_heap() {
     }
 }
 
-/// A codec that reads local time every way `Date` offers.
-const LOCAL_TIME: &str = "const d = new Date(1700000000000); return { lock: { locked: true, state: [new Date().getTimezoneOffset(), d.getHours(), d.getDate(), new Date(2024, 0, 1).getTime(), Date.parse(\"2024-01-01T00:00\"), d.toString(), d.toTimeString(), d.toLocaleString()].join(\" | \") } };";
+/// A codec that reads local time every way `Date` offers, including via `.constructor` and `Date()`.
+const LOCAL_TIME: &str = "const d = new Date(1700000000000); const RawD = new Date().constructor; return { lock: { locked: true, state: [new Date().getTimezoneOffset(), d.getHours(), d.getDate(), new Date(2024, 0, 1).getTime(), new RawD(2024, 0, 1).getTime(), Date.parse(\"2024-01-01T00:00\"), Date(), d.toString(), d.toTimeString(), d.toLocaleString()].join(\" | \") } };";
 
 /// What [`LOCAL_TIME`] reads at [`CTX`]'s time, on any host.
-const LOCAL_TIME_IN_UTC: &str = "0 | 22 | 14 | 1704067200000 | 1704067200000 | 2023-11-14T22:13:20.000Z | 22:13:20 GMT+0000 (Coordinated Universal Time) | 2023-11-14T22:13:20.000Z";
+const LOCAL_TIME_IN_UTC: &str = "0 | 22 | 14 | 1704067200000 | 1704067200000 | 1704067200000 | 2023-11-14T22:13:20.000Z | 2023-11-14T22:13:20.000Z | 22:13:20 GMT+0000 (Coordinated Universal Time) | 2023-11-14T22:13:20.000Z";
 
 /// Set in the child processes of [`local_time_is_utc_whatever_the_host_s_zone`].
 const ZONE_CHILD: &str = "TOTEM_CODEC_ZONE_CHILD";
@@ -283,5 +283,99 @@ fn a_codec_that_cannot_serve_its_manifest_is_refused_in_one_sentence() {
     assert_eq!(
         err.to_string(),
         "give [discovery] probe in plugin.toml, or function probe() in codec.js"
+    );
+}
+
+#[test]
+fn heap_limit_cannot_be_bypassed_via_constructor_structured_clone_toctou_or_breakout() {
+    let cases = [
+        // .constructor escape on TypedArray
+        "const Raw = new Uint8Array(0).constructor; const a = []; for (let i = 0; i < 8; i++) a.push(new Raw(8 << 20)); return { lock: { locked: a.length > 0 } };",
+        // .constructor escape on ArrayBuffer
+        "const RawAB = new ArrayBuffer(0).constructor; const b = new RawAB(64 << 20); return { lock: { locked: b.byteLength > 0 } };",
+        // .buffer.constructor escape
+        "const RawAB = new Uint8Array(1).buffer.constructor; const b = new RawAB(32 << 20); return { lock: { locked: b.byteLength > 0 } };",
+        // .constructor escape on Buffer
+        "const RawBuf = Buffer.alloc(1).constructor; const b = RawBuf.alloc(8 << 20); return { lock: { locked: b.byteLength > 0 } };",
+        // structuredClone bypass on TypedArray
+        "const u = new Uint8Array(2 << 20); const a = structuredClone(u); const b = structuredClone(u); return { lock: { locked: a.length + b.length > 0 } };",
+        // structuredClone bypass on ArrayBuffer
+        "const ab = new ArrayBuffer(2 << 20); const a = structuredClone(ab); const b = structuredClone(ab); return { lock: { locked: a.byteLength + b.byteLength > 0 } };",
+        // structuredClone bypass on DataView
+        "const dv = new DataView(new ArrayBuffer(2 << 20)); const a = structuredClone(dv); const b = structuredClone(dv); return { lock: { locked: a.byteLength + b.byteLength > 0 } };",
+        // TypedArray prototype allocating methods
+        "const u = new Uint8Array(2 << 20); const a = u.toReversed(); const b = u.toSorted(); return { lock: { locked: a.length + b.length > 0 } };",
+        "const u = new Uint8Array(2 << 20); const a = u.with(0, 1); const b = u.map((x) => x); return { lock: { locked: a.length + b.length > 0 } };",
+        "const big = new Uint8Array((4 << 20) - 16); const small = new Uint8Array(16); const a = small.filter(() => true); return { lock: { locked: big.length + a.length > 0 } };",
+        // Spoofed byteLength / length own properties on TypedArray
+        "const u = new Uint8Array(2 << 20); Object.defineProperty(u, \"byteLength\", { value: 0 }); Object.defineProperty(u, \"length\", { value: 0 }); const a = u.slice(); const b = u.slice(); return { lock: { locked: a.length + b.length > 0 } };",
+    ];
+    for body in cases {
+        let c = codec(body);
+        assert_eq!(
+            decode(&c, b"{}"),
+            Err(CodecError::Malformed(
+                "the codec used more than 4 MiB".into()
+            )),
+            "bypass must be rejected: {body}"
+        );
+    }
+
+    // TOCTOU: valueOf() is evaluated once, so the coerced value is both charged and allocated.
+    let toctou = codec(
+        "let c = 0; const ab = new ArrayBuffer({ valueOf() { return c++ === 0 ? 1 : (64 << 20); } }); let d = 0; const buf = Buffer.alloc({ valueOf() { return d++ === 0 ? 2 : (64 << 20); } }); return { lock: { locked: ab.byteLength === 1 && buf.byteLength === 2 && c === 1 && d === 1 } };",
+    );
+    assert_eq!(
+        decode(&toctou, b"{}").unwrap(),
+        json!({ "lock": { "locked": true } })
+    );
+
+    // IIFE breakout attempts fail at compile time.
+    let breakouts = [
+        "function identify() { return []; } function poll() { return \"/x\"; } function decodeState() { return null; } function encodeCommand() { return null; }\nreturn {}; })(() => {}, __s); const Raw = Uint8Array; (function () {",
+        "function identify() { return []; } function poll() { return \"/x\"; } function decodeState() { return null; } function encodeCommand() { return null; }\nreturn {}; })(() => {}); const RawD = Date; (function () {",
+    ];
+    for src in breakouts {
+        assert!(
+            PsychoScriptCodec::compile(src, &derived(NUKI)).is_err(),
+            "IIFE breakout must not compile: {src}"
+        );
+    }
+}
+
+#[test]
+fn wrappers_preserve_instanceof_and_date_without_new() {
+    let check = codec(concat!(
+        "const u = new Uint8Array(1);",
+        "const ab = new ArrayBuffer(1);",
+        "const d = new Date(1700000000000);",
+        "const dNoParens = new Date;",
+        "const b = Buffer.from(\"hi\");",
+        "const C = Uint8Array;",
+        "const dv = new DataView(new ArrayBuffer(4));",
+        "const dateStr = Date();",
+        "const ok = [",
+        "  u instanceof Uint8Array,",
+        "  reply.bytes instanceof Uint8Array,",
+        "  reply.bytes instanceof C,",
+        "  ab instanceof ArrayBuffer,",
+        "  d instanceof Date,",
+        "  dNoParens instanceof Date,",
+        "  b instanceof Buffer,",
+        "  b instanceof Uint8Array,",
+        "  dv instanceof DataView,",
+        "  u.constructor === Uint8Array,",
+        "  ab.constructor === ArrayBuffer,",
+        "  u.buffer.constructor === ArrayBuffer,",
+        "  d.constructor === Date,",
+        "  b.constructor === Buffer,",
+        "  dateStr === \"2023-11-14T22:13:20.000Z\",",
+        "].every(Boolean);",
+        "return { lock: { locked: ok, state: dateStr } };",
+    ));
+    let facts = decode(&check, b"{}").unwrap();
+    assert_eq!(
+        facts,
+        json!({ "lock": { "locked": true, "state": "2023-11-14T22:13:20.000Z" } })
     );
 }

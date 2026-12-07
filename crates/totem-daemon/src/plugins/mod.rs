@@ -160,7 +160,34 @@ impl Plugins {
     /// Loads every plugin folder not loaded yet. `set_up` says whether the built-in integration
     /// of an id is set up. A loaded plugin stays as it was until the hub restarts.
     pub fn scan(&self, set_up: &dyn Fn(&str) -> bool) {
-        let Ok(entries) = std::fs::read_dir(self.folder()) else {
+        let folder = self.folder();
+        match std::fs::symlink_metadata(&folder) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                tracing::warn!(
+                    path = %folder.display(),
+                    "The plugins folder is a symbolic link; no plugins were loaded"
+                );
+                return;
+            }
+            Ok(meta) if !meta.is_dir() => {
+                tracing::warn!(
+                    path = %folder.display(),
+                    "The plugins path is not a folder; no plugins were loaded"
+                );
+                return;
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!(
+                    path = %folder.display(),
+                    error = %err,
+                    "The plugins folder could not be read; no plugins were loaded"
+                );
+                return;
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(&folder) else {
             return;
         };
         let mut names: Vec<String> = entries

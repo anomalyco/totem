@@ -18,7 +18,7 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use totem_daemon::plugins::host::manifest::{Derived, FieldKind, Transport};
 use totem_daemon::plugins::host::package::{
-    load_plugin, plain_dir, read_plain_file, LoadedPlugin, CODEC_FILE, MANIFEST_FILE,
+    load_plugin, plain_dir, read_optional_plain_file, LoadedPlugin, CODEC_FILE, MANIFEST_FILE,
     MAX_REPLIES_BYTES, REPLIES_FILE,
 };
 use totem_daemon::plugins::host::replies::{lint, replay, Replies};
@@ -177,16 +177,13 @@ fn load(dir: &Path) -> Result<LoadedPlugin, Problem> {
 pub fn test<W: Write>(dir: &Path, json: bool, out: &mut W) -> Result<(), Problem> {
     let loaded = load(dir)?;
     let derived = &loaded.derived;
-    let replies = match std::fs::symlink_metadata(dir.join(REPLIES_FILE)) {
-        Ok(_) => {
-            let text = read_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES)
-                .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?;
-            Some(
-                Replies::parse(&text)
-                    .map_err(|e| Problem::failed("replies_refused", sentence(&e)))?,
-            )
-        }
-        Err(_) => None,
+    let replies = match read_optional_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES)
+        .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?
+    {
+        Some(text) => Some(
+            Replies::parse(&text).map_err(|e| Problem::failed("replies_refused", sentence(&e)))?,
+        ),
+        None => None,
     };
     let empty = Replies {
         now_ms: totem_daemon::plugins::host::replies::DEFAULT_NOW_MS,
@@ -467,7 +464,17 @@ pub fn install<W: Write>(
     if let Some(problem) = totem_daemon::plugins::id_problem(&derived.id, false) {
         return Err(Problem::failed("plugin_refused", sentence(&problem)));
     }
+    let replies_text = read_optional_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES)
+        .map_err(|e| Problem::failed("plugin_refused", sentence(&e.to_string())))?;
     let folder = data.join(PLUGINS_DIR);
+    if std::fs::symlink_metadata(&folder).is_ok() {
+        plain_dir(&folder).map_err(|e| {
+            Problem::failed(
+                "not_installed",
+                sentence(&format!("{e}; remove it by hand first")),
+            )
+        })?;
+    }
     let target = folder.join(&derived.id);
     let installed = match std::fs::symlink_metadata(&target) {
         Ok(_) => {
@@ -527,10 +534,18 @@ pub fn install<W: Write>(
     let result = (|| {
         copy_plain(&dir.join(MANIFEST_FILE), &staging.join(MANIFEST_FILE))?;
         copy_plain(&dir.join(CODEC_FILE), &staging.join(CODEC_FILE))?;
-        if read_plain_file(dir, REPLIES_FILE, MAX_REPLIES_BYTES).is_ok() {
+        if let Some(text) = &replies_text {
             std::fs::create_dir_all(staging.join("tests"))
                 .map_err(|e| Problem::failed("not_installed", e.to_string()))?;
-            copy_plain(&dir.join(REPLIES_FILE), &staging.join(REPLIES_FILE))?;
+            std::fs::write(staging.join(REPLIES_FILE), text.as_bytes()).map_err(|e| {
+                Problem::failed(
+                    "not_installed",
+                    format!(
+                        "Couldn't copy {} into the hub's plugins folder: {e}.",
+                        dir.join(REPLIES_FILE).display()
+                    ),
+                )
+            })?;
         }
         // What was copied must load exactly as the source did.
         load_plugin(&staging, None)

@@ -543,3 +543,19 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
 
     daemon.shutdown().await.expect("the hub stops");
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_plugins_root_is_refused_fail_closed() {
+    let dir = TempDir::new();
+    let outside = dir.0.join("outside");
+    install(&outside, "wiz", "port = 38899", "port = 38899");
+    std::os::unix::fs::symlink(outside.join("plugins"), dir.0.join("plugins")).unwrap();
+
+    let plugins = totem_daemon::plugins::Plugins::new(&dir.0, None);
+    plugins.scan(&|_| false);
+    assert!(
+        plugins.all().is_empty(),
+        "a symlinked plugins root must load no plugins"
+    );
+}

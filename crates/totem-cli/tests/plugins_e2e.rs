@@ -246,6 +246,32 @@ fn install_refuses_what_the_hub_would_refuse_in_the_same_words() {
             text(&installed)
         );
         assert_eq!(installed.status.code(), Some(1));
+
+        // A symlinked intermediate directory (`tests -> /outside/dir`) is refused by both test and install.
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::copy(
+            example("wiz").join("tests/replies.toml"),
+            outside.join("replies.toml"),
+        )
+        .unwrap();
+        let dir = copy("wiz", &tmp.path().join("g"), None);
+        fs::remove_dir_all(dir.join("tests")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("tests")).unwrap();
+        let tested = totem(&["plugins", "test", s(&dir)]);
+        assert_eq!(tested.status.code(), Some(1), "{}", text(&tested));
+        assert!(
+            text(&tested).contains("tests/replies.toml is a symbolic link"),
+            "{}",
+            text(&tested)
+        );
+        let installed = totem(&["plugins", "install", s(&dir), "--data-dir", s(&data)]);
+        assert_eq!(installed.status.code(), Some(1), "{}", text(&installed));
+        assert!(
+            text(&installed).contains("tests/replies.toml is a symbolic link"),
+            "{}",
+            text(&installed)
+        );
     }
     assert!(
         !data.join("plugins/nuki").exists() && !data.join("plugins/wiz").exists(),
