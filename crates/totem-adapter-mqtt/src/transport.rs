@@ -1,5 +1,12 @@
 //! Pluggable MQTT transport abstraction with a real `rumqttc` client and a
 //! deterministic in-memory mock broker for testing.
+//!
+//! # TLS
+//!
+//! [`RumqttcConfig::with_tls`] dials the broker over TLS with `rustls` and the `ring`
+//! provider (never `aws-lc-rs`). Given the broker's CA certificate, only that CA is trusted;
+//! without one, the computer's trusted certificates are. A TLS setup that cannot be built
+//! never falls back to plain TCP: the transport reports itself disconnected with the reason.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -98,6 +105,8 @@ pub enum MqttTransportError {
     Publish { topic: String, reason: String },
     #[error("mqtt transport disconnected")]
     Disconnected,
+    #[error("MQTT TLS setup failed: {0}")]
+    Tls(String),
 }
 
 /// Pluggable async MQTT client transport trait.
@@ -164,7 +173,7 @@ pub fn mqtt_topic_matches_spec(filter: &str, topic: &str) -> bool {
 }
 
 /// Configuration for the real `rumqttc` MQTT client transport.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RumqttcConfig {
     pub client_id: String,
     pub host: String,
@@ -174,6 +183,29 @@ pub struct RumqttcConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub channel_capacity: usize,
+    /// Dial the broker over TLS (usually port 8883).
+    pub tls: bool,
+    /// The broker's CA certificate (PEM). With TLS on, only this CA is trusted; without it,
+    /// the computer's trusted certificates are.
+    pub ca_pem: Option<String>,
+}
+
+impl std::fmt::Debug for RumqttcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the password: configs end up in logs.
+        f.debug_struct("RumqttcConfig")
+            .field("client_id", &self.client_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("keep_alive_secs", &self.keep_alive_secs)
+            .field("clean_session", &self.clean_session)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("channel_capacity", &self.channel_capacity)
+            .field("tls", &self.tls)
+            .field("ca_pem_set", &self.ca_pem.is_some())
+            .finish()
+    }
 }
 
 impl RumqttcConfig {
@@ -187,7 +219,16 @@ impl RumqttcConfig {
             username: None,
             password: None,
             channel_capacity: 256,
+            tls: false,
+            ca_pem: None,
         }
+    }
+
+    /// Dials the broker over TLS, trusting only `ca_pem` when given.
+    pub fn with_tls(mut self, ca_pem: Option<String>) -> Self {
+        self.tls = true;
+        self.ca_pem = ca_pem;
+        self
     }
 
     pub fn with_credentials(
@@ -201,6 +242,61 @@ impl RumqttcConfig {
     }
 }
 
+type RustlsClientConfig = rumqttc::tokio_rustls::rustls::ClientConfig;
+
+/// Builds the TLS client configuration for an MQTT broker, on `rustls` with the `ring`
+/// provider.
+///
+/// With `ca_pem`, only the certificates in it are trusted (a broker with its own CA, as most
+/// home brokers have). Without it, the computer's trusted certificates are.
+pub fn tls_client_config(
+    ca_pem: Option<&str>,
+) -> Result<Arc<RustlsClientConfig>, MqttTransportError> {
+    use rumqttc::tokio_rustls::rustls;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+
+    let Some(pem) = ca_pem else {
+        return platform_tls_config();
+    };
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|e| MqttTransportError::Tls(format!("the CA certificate could not be read: {e}")))?;
+    if certs.is_empty() {
+        return Err(MqttTransportError::Tls(
+            "the CA certificate PEM holds no certificate".to_string(),
+        ));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in certs {
+        roots
+            .add(cert)
+            .map_err(|e| MqttTransportError::Tls(format!("the CA certificate is not usable: {e}")))?;
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| MqttTransportError::Tls(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// The computer's trusted certificates, as `rumqttc` loads them. Its loader panics on a
+/// platform store it cannot read; that is reported as an error instead.
+fn platform_tls_config() -> Result<Arc<RustlsClientConfig>, MqttTransportError> {
+    match std::panic::catch_unwind(rumqttc::TlsConfiguration::default) {
+        Ok(rumqttc::TlsConfiguration::Rustls(config)) => Ok(config),
+        Ok(_) => Err(MqttTransportError::Tls(
+            "the computer's trusted certificates are not available".to_string(),
+        )),
+        Err(_) => Err(MqttTransportError::Tls(
+            "the computer's trusted certificates could not be loaded; give the broker's CA certificate"
+                .to_string(),
+        )),
+    }
+}
+
 /// Production MQTT client transport backed by `rumqttc::AsyncClient`.
 pub struct RumqttcTransport {
     client: rumqttc::AsyncClient,
@@ -210,17 +306,50 @@ pub struct RumqttcTransport {
 
 impl RumqttcTransport {
     /// Creates a `RumqttcTransport` and starts its background network event loop.
+    ///
+    /// With TLS on and a TLS setup that cannot be built, nothing is dialled (never plain TCP):
+    /// the transport reports itself disconnected with the reason, and every subscribe and
+    /// publish fails.
     pub fn connect(config: RumqttcConfig) -> Self {
+        let tls = config
+            .tls
+            .then(|| tls_client_config(config.ca_pem.as_deref()));
         let mut opts = rumqttc::MqttOptions::new(config.client_id, config.host, config.port);
         opts.set_keep_alive(Duration::from_secs(config.keep_alive_secs.max(5)));
         opts.set_clean_session(config.clean_session);
         if let (Some(user), Some(pass)) = (config.username, config.password) {
             opts.set_credentials(user, pass);
         }
+        let tls_failure = match tls {
+            Some(Ok(tls_config)) => {
+                opts.set_transport(rumqttc::Transport::Tls(
+                    rumqttc::TlsConfiguration::Rustls(tls_config),
+                ));
+                None
+            }
+            Some(Err(err)) => Some(err.to_string()),
+            None => None,
+        };
 
         let cap = config.channel_capacity.max(16);
         let (client, mut eventloop) = rumqttc::AsyncClient::new(opts, cap);
         let (tx, rx) = mpsc::channel(cap);
+
+        if let Some(reason) = tls_failure {
+            // Dropping the event loop makes every request fail at once instead of queueing.
+            drop(eventloop);
+            let _ = tx.try_send(MqttTransportEvent::Disconnected { reason });
+            let eventloop_task = tokio::spawn(async move {
+                // Keep the event stream open so the adapter keeps reporting why.
+                let _keep_open = tx;
+                std::future::pending::<()>().await;
+            });
+            return Self {
+                client,
+                events_rx: Mutex::new(rx),
+                eventloop_task,
+            };
+        }
 
         let eventloop_task = tokio::spawn(async move {
             loop {
@@ -568,6 +697,55 @@ impl MqttTransport for MockMqttTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A self-signed P-256 CA certificate made only for these tests (its key was discarded).
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBejCCAR+gAwIBAgIJAJng0BuOO1JUMAoGCCqGSM49BAMCMB8xHTAbBgNVBAMM
+FFRvdGVtIFRlc3QgQnJva2VyIENBMCAXDTI2MTIwNzEyNTg0OFoYDzIxMjYxMTEz
+MTI1ODQ4WjAfMR0wGwYDVQQDDBRUb3RlbSBUZXN0IEJyb2tlciBDQTBZMBMGByqG
+SM49AgEGCCqGSM49AwEHA0IABJWtwhLMWVTFR4g3112NpsxxcAlR8wmYRmFpl/n+
+75B6CBNlcIF6H6ElFFmz4rRjbEoKDMpP271EGvH9jFQn76CjQjBAMA8GA1UdEwEB
+/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMB0GA1UdDgQWBBSEb2XJ9ONzUvE3HWRY
+cAWTgPBJHDAKBggqhkjOPQQDAgNJADBGAiEA0MTtAxdespd5oA2ual4fm3gm6WcU
+0LZsMxueWQTVRaoCIQDnss++LasJoh0R4AFoDYCiuyDYRuavRQP/MwZyeSmOvQ==
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn tls_trusts_a_given_ca_and_refuses_an_unreadable_one() {
+        assert!(tls_client_config(Some(TEST_CA_PEM)).is_ok());
+        let garbage = tls_client_config(Some("-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----\n"));
+        assert!(matches!(garbage, Err(MqttTransportError::Tls(_))));
+        let empty = tls_client_config(Some("no certificate here"));
+        assert!(matches!(empty, Err(MqttTransportError::Tls(_))));
+    }
+
+    #[test]
+    fn tls_is_off_by_default_and_the_password_never_prints() {
+        let plain = RumqttcConfig::new("c", "broker", 1883).with_credentials("u", "hunter2");
+        assert!(!plain.tls);
+        assert!(!format!("{plain:?}").contains("hunter2"));
+        let secure = plain.with_tls(Some(TEST_CA_PEM.to_string()));
+        assert!(secure.tls);
+        assert!(secure.ca_pem.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_tls_setup_that_cannot_be_built_never_dials_and_says_why() {
+        let config = RumqttcConfig::new("c", "192.0.2.1", 8883).with_tls(Some("bad".to_string()));
+        let transport = RumqttcTransport::connect(config);
+        let event = tokio::time::timeout(Duration::from_secs(2), transport.next_event())
+            .await
+            .expect("an event")
+            .expect("the stream stays open");
+        match event {
+            MqttTransportEvent::Disconnected { reason } => {
+                assert!(reason.contains("TLS"), "{reason}");
+            }
+            other => panic!("expected a disconnect, got {other:?}"),
+        }
+        assert!(transport.subscribe("a/b", QoS::AtLeastOnce).await.is_err());
+    }
 
     #[test]
     fn wildcard_matching_follows_mqtt_spec() {

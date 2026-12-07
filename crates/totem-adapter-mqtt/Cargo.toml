@@ -11,11 +11,11 @@ totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 parking_lot = { workspace = true }
-# Plain TCP today: `RumqttcTransport` dials `host:port` over TCP and nothing in this crate uses
-# rumqttc's TLS stack. Keeping rumqttc on its no-default-features build stops its legacy
-# `rustls-webpki 0.102` / `rustls-native-certs` (and, through `use-rustls`, `aws-lc-rs`) from
-# entering the workspace graph at all.
-rumqttc = { version = "0.25", default-features = false }
+# TLS through rumqttc's `use-rustls-no-provider`, the same feature `totem-daemon` already
+# enables: rustls comes with only the `ring` provider (the workspace's rustls), and never
+# `use-rustls`, which would pull `aws-lc-rs` into the graph. The crate reaches rustls through
+# `rumqttc::tokio_rustls`, so it adds no dependency of its own.
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
