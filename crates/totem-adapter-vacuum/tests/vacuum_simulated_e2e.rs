@@ -1108,3 +1108,49 @@ async fn a_command_reply_older_than_a_poll_never_undoes_what_the_poll_taught() {
         "the battery is at 40, yet after the poll it was published as {levels:?}"
     );
 }
+
+/// A poll starts while a fan speed command is in flight and observes the pre-command speed
+/// (`medium`) alongside a newer battery reading (`40`) before the command's reply (`max`,
+/// battery `87`) arrives. The command's reply must still publish `max` for the commanded robot
+/// without overwriting the newer battery level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_overlapping_poll_with_pre_command_speed_never_drops_the_command_reply() {
+    let fixture = boot_polled(Duration::from_secs(2)).await;
+    let (harness, robot) = (&fixture.harness, &fixture.robot);
+    let start_up = fact(harness, "/vacuum/robot/battery", battery()).await;
+    assert_eq!(start_up.payload["level"], json!(87));
+    harness.drain_events();
+
+    robot.hold.arm(HoldTarget::CommandReply);
+    let held = harness.request(ROBOT_PATH, vacuum(), set_fan_speed("max"));
+    let poll_then_release = async {
+        robot.hold.reached(HoldStage::Holding).await;
+        // Simulate an overlapping poll that read the robot before the command changed fan speed,
+        // while the battery also dropped to 40.
+        robot.set_attribute("FanSpeedStateAttribute", "value", json!("medium"));
+        robot.set_attribute("BatteryStateAttribute", "level", json!(40));
+        let polled = harness
+            .next_fact_matching("/vacuum/robot/battery", battery(), Duration::from_secs(10))
+            .await
+            .expect("the overlapping poll completes and publishes the lower battery");
+        assert_eq!(polled.payload["level"], json!(40));
+        // Restore the robot's post-command fan speed before releasing so any subsequent poll
+        // reflects the confirmed state.
+        robot.set_attribute("FanSpeedStateAttribute", "value", json!("max"));
+        robot.hold.release();
+    };
+    let (held, ()) = tokio::join!(held, poll_then_release);
+    held.expect("the held command is answered");
+
+    let updated = fact(harness, ROBOT_PATH, vacuum()).await;
+    assert_eq!(
+        updated.payload["fan_speed"],
+        json!("max"),
+        "an overlapping poll must not cause the command's confirmed fan speed to be dropped"
+    );
+    let levels = queued_battery_levels(harness).await;
+    assert!(
+        levels.iter().all(|level| *level == json!(40)),
+        "the battery is at 40, yet after the command reply it was published as {levels:?}"
+    );
+}

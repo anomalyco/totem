@@ -50,12 +50,15 @@
 //! before a command but that arrives after its reply cannot be told from a later change.
 //!
 //! The codec's own state (status, battery, fan speed, segments) is folded from poll answers,
-//! MQTT messages and REST command replies. A document is folded in, and its deltas applied, only
-//! when it is not older than the one the state was last folded from: a poll answer counts from
-//! when it was asked for, an MQTT message from when it arrived, a command reply from when the
-//! command went out. The fold reads and writes the state under one lock, so nothing learned
-//! while a command was awaiting its reply is lost, and a command that brings back no document
-//! leaves the state alone.
+//! MQTT messages and REST command replies. Each thing's fields are folded in, and its delta
+//! applied, only when the document is not older than the one that thing was last folded from: a
+//! poll answer counts from when it was asked for, an MQTT message from when it arrived, a command
+//! reply from when the command went out. An overlapping poll started while a command is in flight
+//! may still describe the robot before the command took effect, so the command's own reply wins
+//! for the commanded thing while never overwriting a newer poll's reading for another thing such
+//! as the battery. The fence check and fold share one lock, so nothing learned while a command
+//! was awaiting its reply is lost, and a command that brings back no document leaves the state
+//! alone.
 //!
 //! # Provenance
 //!
@@ -365,8 +368,129 @@ struct ShellState {
     /// The last payload emitted per `(thing key, schema tag)`, so an unchanged reading is not
     /// re-emitted.
     snapshots: BTreeMap<(String, String), Value>,
-    /// When the document `codec_state` was last folded from was asked for, received or sent.
-    folded_as_of: Option<Document>,
+    /// Orders REST reads and commands per Thing; see the module documentation.
+    fence: StateFence,
+    /// When the document each thing's fields in `codec_state` were last folded from was asked
+    /// for, received or sent.
+    folded_as_of: BTreeMap<String, Document>,
+}
+
+impl ShellState {
+    /// Folds one poll answer per thing, applying only keys still current in the fence and not
+    /// older than the document each key was last folded from.
+    fn fold_read(
+        &mut self,
+        stamp: FenceStamp,
+        decode: impl FnOnce(&VacuumState) -> Result<(VacuumState, Vec<ThingDelta>), AlgebraError>,
+    ) -> Result<Vec<ThingDelta>, AlgebraError> {
+        let (next, deltas) = decode(&self.codec_state)?;
+        let doc = Document::Read(stamp);
+        let mut accepted = Vec::with_capacity(deltas.len());
+        for delta in deltas {
+            let key = delta.key().as_str();
+            if self.fence.is_current(key, stamp)
+                && doc.is_not_older_than(self.folded_as_of.get(key).copied(), false)
+            {
+                merge_thing_state(&mut self.codec_state, &next, key);
+                self.folded_as_of.insert(key.to_string(), doc);
+                accepted.push(delta);
+            }
+        }
+        Ok(accepted)
+    }
+
+    /// Folds one REST command reply per thing.
+    ///
+    /// For `target` (the commanded thing), an overlapping read at `stamp` may have observed the
+    /// robot before the command took effect, so the command's reply still folds when `publish` is
+    /// true and no later read or command has folded. For any other thing in the same state
+    /// document (such as the battery), a read at `stamp` left after the command went out and wins
+    /// over this reply.
+    fn fold_command_reply(
+        &mut self,
+        stamp: FenceStamp,
+        target: &str,
+        publish: bool,
+        decode: impl FnOnce(&VacuumState) -> Result<(VacuumState, Vec<ThingDelta>), AlgebraError>,
+    ) -> Result<Vec<ThingDelta>, AlgebraError> {
+        let (next, deltas) = decode(&self.codec_state)?;
+        let doc = Document::Command(stamp);
+        let mut accepted = Vec::with_capacity(deltas.len());
+        for delta in deltas {
+            let key = delta.key().as_str();
+            let is_target = key == target;
+            let current = if is_target {
+                publish
+            } else {
+                self.fence.is_current(key, stamp)
+            };
+            if current && doc.is_not_older_than(self.folded_as_of.get(key).copied(), is_target) {
+                merge_thing_state(&mut self.codec_state, &next, key);
+                self.folded_as_of.insert(key.to_string(), doc);
+                accepted.push(delta);
+            }
+        }
+        Ok(accepted)
+    }
+
+    /// Folds one inbound MQTT message, stamping only the things whose state changed as of arrival.
+    fn fold_mqtt(
+        &mut self,
+        decode: impl FnOnce(&VacuumState) -> Result<(VacuumState, Vec<ThingDelta>), AlgebraError>,
+    ) -> Result<Vec<ThingDelta>, AlgebraError> {
+        let stamp = self.fence.read_started();
+        let doc = Document::Read(stamp);
+        let (next, deltas) = decode(&self.codec_state)?;
+        let robot_changed = self.codec_state.status != next.status
+            || self.codec_state.fan_speed != next.fan_speed
+            || self.codec_state.error_code != next.error_code
+            || self.codec_state.segments != next.segments
+            || self.codec_state.segments_known != next.segments_known
+            || self.codec_state.presets != next.presets
+            || self.codec_state.presets_known != next.presets_known;
+        let battery_changed = self.codec_state.battery_level != next.battery_level
+            || self.codec_state.charging != next.charging;
+        self.codec_state = next;
+        if robot_changed {
+            self.folded_as_of.insert(ROBOT_KEY.to_string(), doc);
+        }
+        if battery_changed {
+            self.folded_as_of.insert(BATTERY_KEY.to_string(), doc);
+        }
+        Ok(deltas)
+    }
+
+    /// Folds a capability document directly without stamping per-thing readings.
+    fn fold_unstamped(
+        &mut self,
+        decode: impl FnOnce(&VacuumState) -> Result<(VacuumState, Vec<ThingDelta>), AlgebraError>,
+    ) -> Result<Vec<ThingDelta>, AlgebraError> {
+        let (next, deltas) = decode(&self.codec_state)?;
+        self.codec_state = next;
+        Ok(deltas)
+    }
+}
+
+/// Copies the fields owned by `key` from `next` into `target`.
+fn merge_thing_state(target: &mut VacuumState, next: &VacuumState, key: &str) {
+    match key {
+        ROBOT_KEY => {
+            target.status = next.status;
+            target.fan_speed = next.fan_speed.clone();
+            target.error_code = next.error_code.clone();
+            target.segments = next.segments.clone();
+            target.segments_known = next.segments_known;
+            target.presets = next.presets.clone();
+            target.presets_known = next.presets_known;
+            target.synced |= next.synced;
+        }
+        BATTERY_KEY => {
+            target.battery_level = next.battery_level;
+            target.charging = next.charging;
+            target.synced |= next.synced;
+        }
+        _ => {}
+    }
 }
 
 /// Where a state document came from, and when, in the order the fence keeps.
@@ -380,15 +504,26 @@ enum Document {
 }
 
 impl Document {
-    /// Whether this document may be folded over state last folded from `folded`.
+    /// Whether this document may be folded over a thing's state last folded from `folded`.
     ///
-    /// A read that left after a command went out may describe the robot after it, so a read at
-    /// the command's own stamp is newer and a command reply at a read's stamp is not.
-    fn is_not_older_than(self, folded: Option<Document>) -> bool {
+    /// For the thing a command targeted (`is_command_target`), an overlapping read stamped while
+    /// the command was in flight carries the same stamp and may describe the robot before the
+    /// command took effect, so `Command(this)` still folds over `Read(that)` when `this >= that`
+    /// (a read started after the command settled has a strictly greater stamp). For any other
+    /// thing carried in the same state document, a read at the command's own stamp left after the
+    /// command went out and is newer, so `Command(this)` folds over `Read(that)` only when
+    /// `this > that`.
+    fn is_not_older_than(self, folded: Option<Document>, is_command_target: bool) -> bool {
         match (self, folded) {
             (_, None) => true,
             (Self::Read(this), Some(Self::Read(that) | Self::Command(that))) => this >= that,
-            (Self::Command(this), Some(Self::Read(that))) => this > that,
+            (Self::Command(this), Some(Self::Read(that))) => {
+                if is_command_target {
+                    this >= that
+                } else {
+                    this > that
+                }
+            }
             (Self::Command(this), Some(Self::Command(that))) => this >= that,
         }
     }
@@ -402,8 +537,6 @@ pub struct VacuumShared {
     mqtt: Option<Arc<dyn VacuumMqttBridge>>,
     topic_base: Option<MqttTopicBase>,
     shell: Mutex<ShellState>,
-    /// Orders REST reads and commands per Thing; see the module documentation.
-    fence: Mutex<StateFence>,
 }
 
 impl VacuumShared {
@@ -423,28 +556,6 @@ impl VacuumShared {
     #[must_use]
     pub fn codec_state(&self) -> VacuumState {
         self.shell.lock().codec_state.clone()
-    }
-
-    /// Folds one document into the codec's state, reading and writing it under one lock, and
-    /// returns its deltas, or `None` when it is older than the document the state was last
-    /// folded from (always folded when `document` is `None`); see the module documentation.
-    fn fold_document(
-        &self,
-        document: Option<Document>,
-        decode: impl FnOnce(&VacuumState) -> Result<(VacuumState, Vec<ThingDelta>), AlgebraError>,
-    ) -> Result<Option<Vec<ThingDelta>>, AlgebraError> {
-        let mut shell = self.shell.lock();
-        if let Some(document) = document {
-            if !document.is_not_older_than(shell.folded_as_of) {
-                return Ok(None);
-            }
-        }
-        let (next, deltas) = decode(&shell.codec_state)?;
-        shell.codec_state = next;
-        if let Some(document) = document {
-            shell.folded_as_of = Some(document);
-        }
-        Ok(Some(deltas))
     }
 
     /// Whether `key` is currently mounted and therefore commandable.
@@ -567,7 +678,6 @@ pub fn build_vacuum_adapter_with_mqtt(
         mqtt,
         topic_base,
         shell: Mutex::new(shell),
-        fence: Mutex::new(StateFence::new()),
     };
 
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
@@ -728,27 +838,34 @@ async fn handle_command(
             Some(bytes) => Some(serde_json::from_slice(bytes)?),
             None => None,
         };
-        let stamp = shared.fence.lock().command_started(key.as_str());
+        let stamp = shared.shell.lock().fence.command_started(key.as_str());
         let fetched = fetch(shared, method, &url, body.as_ref()).await;
-        // False when a newer command to this Thing went out meanwhile: its reply, not this one,
-        // describes the robot now.
-        let publish = shared.fence.lock().command_settled(key.as_str(), stamp);
-        fenced = Some((stamp, publish));
-        let bytes = match fetched? {
-            Fetched::Body(bytes) => bytes,
-            Fetched::Status(status) => return Err(device_status_error(shared, &state, &key, status)),
+        // Settle the command and fold any state reply under one lock, so no read or newer
+        // command can slip between the fence transition and the state fold.
+        let (publish, folded) = {
+            let mut shell = shared.shell.lock();
+            // False when a newer command to this Thing went out meanwhile: its reply, not this
+            // one, describes the robot now.
+            let publish = shell.fence.command_settled(key.as_str(), stamp);
+            let bytes = match fetched {
+                Ok(Fetched::Body(bytes)) => bytes,
+                Ok(Fetched::Status(status)) => {
+                    return Err(device_status_error(shared, &shell.codec_state, &key, status));
+                }
+                Err(err) => return Err(err),
+            };
+            let folded = shell
+                .fold_command_reply(stamp, key.as_str(), publish, |current| {
+                    let (next, produced, _payload) = shared
+                        .codec
+                        .decode_command_response(current, &key, 200, &bytes)?;
+                    Ok((next, produced))
+                })
+                .map_err(algebra_error)?;
+            (publish, folded)
         };
-        // `None`: a newer poll answer, message or reply was folded in while this command was
-        // in flight, and this reply is older than it.
-        deltas = shared
-            .fold_document(Some(Document::Command(stamp)), |current| {
-                let (next, produced, _payload) = shared
-                    .codec
-                    .decode_command_response(current, &key, 200, &bytes)?;
-                Ok((next, produced))
-            })
-            .map_err(algebra_error)?
-            .unwrap_or_default();
+        fenced = Some((stamp, publish));
+        deltas = folded;
     }
 
     if shared.config.command_transport.uses_mqtt() {
@@ -772,12 +889,16 @@ async fn handle_command(
     }
 
     match fenced {
-        Some((stamp, publish)) => apply_fenced(&req.runtime, &deltas, |delta_key| {
-            if *delta_key == key {
+        Some((stamp, publish)) => apply_fenced(&req.runtime, &deltas, |shell, delta_key| {
+            let is_target = *delta_key == key;
+            let current = if is_target {
                 publish
             } else {
-                shared.fence.lock().is_current(delta_key.as_str(), stamp)
-            }
+                shell.fence.is_current(delta_key.as_str(), stamp)
+            };
+            current
+                && Document::Command(stamp)
+                    .is_not_older_than(shell.folded_as_of.get(delta_key.as_str()).copied(), is_target)
         }),
         None => apply_deltas(&req.runtime, &deltas),
     }
@@ -812,7 +933,7 @@ async fn poll_state(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
     let shared = rt.state();
     let url = shared.url_for(&shared.codec.poll_spec())?;
     // Taken before the read goes out: a command sent after this makes its answer stale.
-    let stamp = shared.fence.lock().read_started();
+    let stamp = shared.shell.lock().fence.read_started();
     let fetched = fetch(shared, Method::GET, &url, None::<&Value>).await?;
 
     let bytes = match fetched {
@@ -824,16 +945,18 @@ async fn poll_state(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
             }));
         }
     };
-    let Some(deltas) = shared
-        .fold_document(Some(Document::Read(stamp)), |current| {
+    let deltas = shared
+        .shell
+        .lock()
+        .fold_read(stamp, |current| {
             shared.codec.decode_state(current, 200, &bytes)
         })
-        .map_err(algebra_error)?
-    else {
-        return Ok(());
-    };
-    let fence = &shared.fence;
-    apply_fenced(rt, &deltas, |key| fence.lock().is_current(key.as_str(), stamp));
+        .map_err(algebra_error)?;
+    apply_fenced(rt, &deltas, |shell, key| {
+        shell.fence.is_current(key.as_str(), stamp)
+            && Document::Read(stamp)
+                .is_not_older_than(shell.folded_as_of.get(key.as_str()).copied(), false)
+    });
     Ok(())
 }
 
@@ -846,22 +969,22 @@ async fn sync_capabilities(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
 
     let fan_url = shared.url_for(&shared.codec.fan_speed_capability_spec())?;
     if let Fetched::Body(bytes) = fetch(shared, Method::GET, &fan_url, None::<&Value>).await? {
-        match shared.fold_document(None, |current| {
+        match shared.shell.lock().fold_unstamped(|current| {
             shared.codec.decode_fan_speed_capability(current, 200, &bytes)
         }) {
-            Ok(deltas) => apply_deltas(rt, &deltas.unwrap_or_default()),
+            Ok(deltas) => apply_deltas(rt, &deltas),
             Err(err) => warn!(error = %err, "The robot vacuum's fan speeds could not be read"),
         }
     }
 
     let segments_url = shared.url_for(&shared.codec.map_segmentation_capability_spec())?;
     if let Fetched::Body(bytes) = fetch(shared, Method::GET, &segments_url, None::<&Value>).await? {
-        match shared.fold_document(None, |current| {
+        match shared.shell.lock().fold_unstamped(|current| {
             shared
                 .codec
                 .decode_map_segmentation_capability(current, 200, &bytes)
         }) {
-            Ok(deltas) => apply_deltas(rt, &deltas.unwrap_or_default()),
+            Ok(deltas) => apply_deltas(rt, &deltas),
             Err(err) => warn!(error = %err, "The robot vacuum's room cleaning could not be read"),
         }
     }
@@ -873,7 +996,12 @@ async fn sync_capabilities(rt: &AdapterRuntime<VacuumShared>) -> SdkResult<()> {
 async fn run_loop(rt: AdapterRuntime<VacuumShared>) -> SdkResult<()> {
     let shared = rt.state();
     let mut shutdown = rt.shutdown();
-    let mut ticker = tokio::time::interval(shared.config.poll_interval);
+    // The adapter read the robot as it started, so the first poll here waits one interval: an
+    // immediate one could race the first commands.
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + shared.config.poll_interval,
+        shared.config.poll_interval,
+    );
 
     loop {
         tokio::select! {
@@ -891,19 +1019,16 @@ async fn run_loop(rt: AdapterRuntime<VacuumShared>) -> SdkResult<()> {
                 match message {
                     Some(message) => {
                         if let Some(base) = shared.topic_base() {
-                            // A message is the robot's word as of when it arrived.
-                            let stamp = shared.fence.lock().read_started();
-                            let folded =
-                                shared.fold_document(Some(Document::Read(stamp)), |current| {
-                                    shared.codec.decode_mqtt_message(
-                                        current,
-                                        base,
-                                        &message.topic,
-                                        &message.payload,
-                                    )
-                                });
+                            let folded = shared.shell.lock().fold_mqtt(|current| {
+                                shared.codec.decode_mqtt_message(
+                                    current,
+                                    base,
+                                    &message.topic,
+                                    &message.payload,
+                                )
+                            });
                             match folded {
-                                Ok(deltas) => apply_deltas(&rt, &deltas.unwrap_or_default()),
+                                Ok(deltas) => apply_deltas(&rt, &deltas),
                                 Err(err) => warn!(error = %err, "Valetudo MQTT message rejected"),
                             }
                         }
@@ -933,34 +1058,32 @@ async fn next_mqtt_message(shared: &VacuumShared) -> Option<MqttMessage> {
     }
 }
 
-/// Applies the deltas for which `current` holds; a removal is always applied.
+/// Applies the deltas for which `current` holds under the shell lock; a removal is always
+/// applied.
 fn apply_fenced(
     rt: &AdapterRuntime<VacuumShared>,
     deltas: &[ThingDelta],
-    current: impl Fn(&ThingKey) -> bool,
+    current: impl Fn(&ShellState, &ThingKey) -> bool,
 ) {
-    let fresh: Vec<ThingDelta> = deltas
-        .iter()
-        .filter(|delta| matches!(delta, ThingDelta::Remove { .. }) || current(delta.key()))
-        .cloned()
-        .collect();
-    if fresh.len() < deltas.len() {
-        tracing::debug!("dropping deltas older than a command");
-    }
-    apply_deltas(rt, &fresh);
-}
-
-/// Applies a batch of deltas, reporting per-delta failures without abandoning the batch.
-fn apply_deltas(rt: &AdapterRuntime<VacuumShared>, deltas: &[ThingDelta]) {
     for delta in deltas {
-        if let Err(err) = apply_one(rt, delta) {
+        if let Err(err) = apply_one_if(rt, delta, &current) {
             warn!(error = %err, key = %delta.key(), "Valetudo delta apply failed; continuing");
         }
     }
 }
 
-/// Applies one delta: mount the thing, then emit only when its payload changed.
-fn apply_one(rt: &AdapterRuntime<VacuumShared>, delta: &ThingDelta) -> SdkResult<()> {
+/// Applies a batch of deltas, reporting per-delta failures without abandoning the batch.
+fn apply_deltas(rt: &AdapterRuntime<VacuumShared>, deltas: &[ThingDelta]) {
+    apply_fenced(rt, deltas, |_, _| true);
+}
+
+/// Applies one delta: mount the thing, check `current` under the shell lock, then emit only when
+/// its payload changed.
+fn apply_one_if(
+    rt: &AdapterRuntime<VacuumShared>,
+    delta: &ThingDelta,
+    current: &impl Fn(&ShellState, &ThingKey) -> bool,
+) -> SdkResult<()> {
     let shared = rt.state();
     match delta {
         ThingDelta::Upsert {
@@ -978,6 +1101,10 @@ fn apply_one(rt: &AdapterRuntime<VacuumShared>, delta: &ThingDelta) -> SdkResult
             let snapshot = (key.as_str().to_string(), primary.as_str().to_string());
             let changed = {
                 let mut shell = shared.shell.lock();
+                if !current(&shell, key) {
+                    tracing::debug!(key = %key, "dropping delta older than a command");
+                    return Ok(());
+                }
                 shell.active.insert(key.as_str().to_string());
                 match shell.snapshots.get(&snapshot) {
                     Some(previous) if previous == state => false,
@@ -1003,7 +1130,14 @@ fn apply_one(rt: &AdapterRuntime<VacuumShared>, delta: &ThingDelta) -> SdkResult
                 vec![schema_name(schema)?],
                 accepted_for(key),
             )?;
-            shared.shell.lock().active.insert(key.as_str().to_string());
+            {
+                let mut shell = shared.shell.lock();
+                if !current(&shell, key) {
+                    tracing::debug!(key = %key, "dropping delta older than a command");
+                    return Ok(());
+                }
+                shell.active.insert(key.as_str().to_string());
+            }
             handle.emit(schema_name(schema)?, payload.clone())?;
             Ok(())
         }
@@ -1260,5 +1394,64 @@ mod tests {
         let mut spec = adapter.shared().codec.poll_spec();
         spec.query.push(("x".to_string(), "1".to_string()));
         assert!(adapter.shared().url_for(&spec).is_err());
+    }
+
+    #[test]
+    fn an_overlapping_poll_does_not_drop_the_commanded_things_reply_or_lose_sibling_updates() {
+        let codec = VacuumCodec::new();
+        let mut shell = ShellState::default();
+        let robot_key = ThingKey::new(ROBOT_KEY).expect("valid key");
+
+        let initial = br#"{"attributes":[
+            {"__class":"StatusStateAttribute","value":"docked","flag":"none"},
+            {"__class":"BatteryStateAttribute","level":87,"flag":"charging"},
+            {"__class":"FanSpeedStateAttribute","value":"medium"}
+        ]}"#;
+        let poll0 = shell.fence.read_started();
+        shell
+            .fold_read(poll0, |current| codec.decode_state(current, 200, initial))
+            .expect("initial poll folds");
+
+        // Command starts on "robot"; an overlapping poll starts at the same stamp and observes
+        // the pre-command fan speed ("medium") alongside a newer battery level (40).
+        let cmd_stamp = shell.fence.command_started(ROBOT_KEY);
+        let overlap_poll = shell.fence.read_started();
+        let overlap_doc = br#"{"attributes":[
+            {"__class":"StatusStateAttribute","value":"docked","flag":"none"},
+            {"__class":"BatteryStateAttribute","level":40,"flag":"charging"},
+            {"__class":"FanSpeedStateAttribute","value":"medium"}
+        ]}"#;
+        let poll_deltas = shell
+            .fold_read(overlap_poll, |current| {
+                codec.decode_state(current, 200, overlap_doc)
+            })
+            .expect("overlapping poll folds");
+        assert_eq!(poll_deltas.len(), 2);
+
+        // Command settles with its confirmed "max" fan speed and older battery (87).
+        let publish = shell.fence.command_settled(ROBOT_KEY, cmd_stamp);
+        assert!(publish);
+        let cmd_reply = br#"{"attributes":[
+            {"__class":"StatusStateAttribute","value":"docked","flag":"none"},
+            {"__class":"BatteryStateAttribute","level":87,"flag":"charging"},
+            {"__class":"FanSpeedStateAttribute","value":"max"}
+        ]}"#;
+        let cmd_deltas = shell
+            .fold_command_reply(cmd_stamp, ROBOT_KEY, publish, |current| {
+                let (next, produced, _) =
+                    codec.decode_command_response(current, &robot_key, 200, cmd_reply)?;
+                Ok((next, produced))
+            })
+            .expect("command reply folds");
+
+        // The commanded thing ("robot") folds and emits "max", while the sibling ("robot/battery")
+        // keeps the overlapping poll's newer reading (40).
+        let keys: Vec<&str> = cmd_deltas.iter().map(|d| d.key().as_str()).collect();
+        assert_eq!(keys, vec![ROBOT_KEY]);
+        assert_eq!(
+            shell.codec_state.fan_speed.as_ref().map(|p| p.as_str()),
+            Some("max")
+        );
+        assert_eq!(shell.codec_state.battery_level, Some(40));
     }
 }
