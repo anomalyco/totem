@@ -12,12 +12,15 @@ use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
 use p256::ecdsa::{DerSignature, Signature, SigningKey, VerifyingKey};
+use p256::elliptic_curve::point::AffineCoordinates;
 use p256::elliptic_curve::sec1::ToSec1Point;
-use p256::elliptic_curve::Generate;
-use p256::{ProjectivePoint, PublicKey, SecretKey};
+use p256::elliptic_curve::{Generate, Group};
+use p256::{FieldBytes, NonZeroScalar, ProjectivePoint, PublicKey, SecretKey};
 use rand_core::CryptoRng;
 use sha2::{Digest, Sha256};
 use zeroize::ZeroizeOnDrop;
+
+use crate::secret::SharedSecret;
 
 /// HMAC-SHA-256.
 pub(crate) type HmacSha256 = Hmac<Sha256>;
@@ -250,6 +253,68 @@ impl Signer for PrivateKey {
             .try_sign(message)
             .map_err(|_| CryptoError::SigningFailed)?;
         Ok(EcdsaSignature(signature))
+    }
+}
+
+/// An ephemeral P-256 key for one ECDH exchange (CASE). The scalar is wiped on drop and
+/// `Debug` prints only the public half.
+pub struct EphemeralKey {
+    scalar: NonZeroScalar,
+    public: P256Point,
+}
+
+impl EphemeralKey {
+    /// A fresh key from the injected random source.
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Result<Self, CryptoError> {
+        Self::from_scalar(<NonZeroScalar as Generate>::generate_from_rng(rng))
+    }
+
+    /// A key from a given 32-byte big-endian scalar (fixtures and known-answer tests).
+    pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, CryptoError> {
+        let scalar =
+            Option::<NonZeroScalar>::from(NonZeroScalar::from_repr(FieldBytes::from(*bytes)))
+                .ok_or(CryptoError::InvalidPrivateKey)?;
+        Self::from_scalar(scalar)
+    }
+
+    fn from_scalar(scalar: NonZeroScalar) -> Result<Self, CryptoError> {
+        let point = core::ops::Mul::mul(ProjectivePoint::GENERATOR, &*scalar);
+        let public = P256Point::from_projective(&point).ok_or(CryptoError::InvalidPrivateKey)?;
+        Ok(EphemeralKey { scalar, public })
+    }
+
+    /// The public half, sent to the peer.
+    pub fn public_key(&self) -> &P256Point {
+        &self.public
+    }
+
+    /// ECDH with the peer's (already validated) public key: the x-coordinate of
+    /// `scalar * peer`. The identity is refused.
+    pub fn diffie_hellman(&self, peer: &P256Point) -> Result<SharedSecret, CryptoError> {
+        let shared =
+            zeroize::Zeroizing::new(core::ops::Mul::mul(peer.to_projective(), &*self.scalar));
+        if bool::from(shared.is_identity()) {
+            return Err(CryptoError::InvalidPoint);
+        }
+        let x: zeroize::Zeroizing<[u8; 32]> =
+            zeroize::Zeroizing::new(shared.to_affine().x().into());
+        Ok(SharedSecret::from_bytes(*x))
+    }
+}
+
+impl Drop for EphemeralKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.scalar);
+    }
+}
+
+impl ZeroizeOnDrop for EphemeralKey {}
+
+impl fmt::Debug for EphemeralKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EphemeralKey")
+            .field("public", &self.public)
+            .finish_non_exhaustive()
     }
 }
 

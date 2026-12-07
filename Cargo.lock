@@ -5122,6 +5122,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "totem-zigbee"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
