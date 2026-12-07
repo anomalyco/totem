@@ -114,7 +114,27 @@ fn pick_device<'a>(devices: &'a [Device], words: &[String], verb: &str) -> Resul
         Found::Many(list) => {
             let labels: Vec<String> = find::telling_labels(&list);
             // Devices with the same name in the same place can only be told apart by path.
-            let message = if labels.iter().all(|label| label.starts_with('/')) {
+            let same_name_and_place = list
+                .iter()
+                .all(|device| device.name == list[0].name && device.room == list[0].room);
+            let message = if labels.iter().all(|label| label.starts_with('/')) && !same_name_and_place {
+                // Told apart only by path, yet not the same name in the same place (a name with
+                // a slash, like the label of a device in a room): each is told as it is.
+                let each: Vec<String> = list
+                    .iter()
+                    .map(|device| {
+                        let place = device.room.as_deref().map_or_else(|| "no room".to_owned(), str::to_owned);
+                        format!("{} in {place} ({})", device.name, device.path)
+                    })
+                    .collect();
+                format!(
+                    "\"{query}\" could be {}: {}. Say which one by its path, for example: totem {verb} \"{}\". \
+                     To tell them apart for good, give one another name with `totem devices rename`.",
+                    text::count(list.len(), "device", "devices"),
+                    each.join(", "),
+                    labels[0]
+                )
+            } else if labels.iter().all(|label| label.starts_with('/')) {
                 let place = match list[0].room.as_deref() {
                     Some(room) => format!("in {room}"),
                     None => "in no room".to_owned(),
@@ -2480,6 +2500,23 @@ mod tests {
         assert!(said.contains("could be /helpers/lamp, Kitchen/Lamp"), "{said}");
         let found = pick_device(&devices, &["Kitchen/Lamp".to_string()], "on").expect("one");
         assert_eq!(found.path.as_str(), "/home/kitchen/lamp");
+    }
+
+    /// "Room/Name" is the device Name in the room Room and also a device whose own name is
+    /// "Room/Name", in no room: the answer tells each as it is, never as two devices called Name.
+    #[test]
+    fn a_name_with_a_slash_and_a_device_in_that_room_are_each_told_as_they_are() {
+        let mut in_room = lamp("/helpers/counter", Some("Room"));
+        in_room.name = "Name".to_owned();
+        let mut slashed = lamp("/helpers/room-name", None);
+        slashed.name = "Room/Name".to_owned();
+        let devices = vec![in_room, slashed];
+        let problem = pick_device(&devices, &["Room/Name".to_string()], "off").expect_err("ambiguous");
+        let said = problem.message;
+        assert!(!said.contains("devices called Name, all in Room"), "{said}");
+        assert!(said.contains("Name in Room (/helpers/counter)"), "{said}");
+        assert!(said.contains("Room/Name in no room (/helpers/room-name)"), "{said}");
+        assert!(said.contains("totem off \"/helpers/counter\""), "{said}");
     }
 
     /// Two devices with one name, both in no room: the command lists them by path, says the
