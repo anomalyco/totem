@@ -1,0 +1,2055 @@
+//! Pure cluster <-> standard Totem trait projection for Matter endpoints, including bridged
+//! child endpoints.
+//!
+//! Every schema descriptor comes directly from [`totem_adapter_sdk::schemas`] so Critical
+//! safety classes (`lock@1`, `cover@1`) are never downgraded.
+//!
+//! # Safety invariants
+//! - `DoorLock` (`0x0101`) endpoints accept ONLY `lock@1` (`SafetyClass::Critical`), never a
+//!   Standard actuation schema, and never emit optimistic Facts.
+//! - `WindowCovering` (`0x0102`) endpoints accept ONLY `cover@1` (`SafetyClass::Critical`),
+//!   never a Standard actuation schema, and never emit optimistic Facts.
+//! - `BooleanState` (`0x0045`) endpoints project `contact@1` or `leak@1` ONLY when the
+//!   endpoint's `Descriptor::DeviceTypeList` explicitly declares Contact Sensor (`0x0015`) or
+//!   Water Leak Detector (`0x0043`); unknown device types fail closed (mount nothing).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use totem_adapter_sdk::schemas::{
+    self, BrightnessState, ColorTempState, CoverState, SwitchState, ThermostatState, TypedSchema,
+};
+use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
+use totem_adapter_sdk::{SdkError, SdkResult};
+use totem_matter::clusters::basic_information::{self, BasicInformationAttribute};
+use totem_matter::clusters::boolean_state::{
+    self, BooleanStateAttribute, DEVICE_TYPE_CONTACT_SENSOR, DEVICE_TYPE_WATER_LEAK_DETECTOR,
+};
+use totem_matter::clusters::bridged_device_basic_information::{
+    self, BridgedDeviceBasicInformationAttribute,
+};
+use totem_matter::clusters::color_control::{
+    self, ColorControlAttribute, ColorCoordinate, ColorMode, Hue, Mireds, MoveToColor,
+    MoveToColorTemperature, MoveToHueAndSaturation, Saturation, FEATURE_COLOR_TEMPERATURE,
+    FEATURE_HUE_SATURATION, FEATURE_XY,
+};
+use totem_matter::clusters::descriptor::{self, DescriptorAttribute, DeviceType};
+use totem_matter::clusters::door_lock::{self, DoorLockAttribute, LockDoor, UnlockDoor};
+use totem_matter::clusters::global;
+use totem_matter::clusters::level_control::{
+    self, Level, LevelControlAttribute, MoveToLevelFields, MoveToLevelWithOnOff,
+};
+use totem_matter::clusters::occupancy_sensing::{self, OccupancySensingAttribute};
+use totem_matter::clusters::on_off::{self, OnOffAttribute};
+use totem_matter::clusters::power_source::{
+    self, BatChargeLevel, BatChargeState, PowerSourceAttribute,
+};
+use totem_matter::clusters::relative_humidity_measurement::{self, RelativeHumidityAttribute};
+use totem_matter::clusters::temperature_measurement::{self, TemperatureMeasurementAttribute};
+use totem_matter::clusters::thermostat::{self, SystemMode, ThermostatAttribute};
+use totem_matter::clusters::window_covering::{
+    self, DownOrClose, GoToLiftPercentage, GoToTiltPercentage, Movement, StopMotion, UpOrOpen,
+    WindowCoveringAttribute,
+};
+use totem_matter::clusters::{ClusterAttribute, Percent100ths, Temperature};
+use totem_matter::controller::NodeCommand;
+use totem_matter::im::{AttributeId, ClusterId, ConcreteAttributePath, EndpointId};
+use totem_matter::tlv::TlvValue;
+
+use crate::schemas::LockState;
+
+/// Matter device type id for an Aggregator endpoint (`0x000E`).
+pub const DEVICE_TYPE_AGGREGATOR: u32 = 0x000E;
+/// Matter device type id for a Bridged Node endpoint (`0x0013`).
+pub const DEVICE_TYPE_BRIDGED_NODE: u32 = 0x0013;
+
+/// Typed payload for `color@1` (`totem_adapter_sdk::schemas::color_schema()`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ColorState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b: Option<u8>,
+}
+
+impl TypedSchema for ColorState {
+    fn schema_name() -> SchemaName {
+        schemas::color()
+    }
+
+    fn schema_descriptor() -> Schema {
+        schemas::color_schema()
+    }
+}
+
+/// Typed payload for `availability@1` (`totem_adapter_sdk::schemas::availability_schema()`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailabilityState {
+    pub status: String,
+}
+
+impl AvailabilityState {
+    /// Device or bridged child is answering.
+    pub fn up() -> Self {
+        Self {
+            status: "up".to_string(),
+        }
+    }
+
+    /// Device or bridged child is unreachable.
+    pub fn down() -> Self {
+        Self {
+            status: "down".to_string(),
+        }
+    }
+
+    /// Builds an availability payload from a reachability boolean.
+    pub fn from_reachable(reachable: bool) -> Self {
+        if reachable {
+            Self::up()
+        } else {
+            Self::down()
+        }
+    }
+}
+
+impl TypedSchema for AvailabilityState {
+    fn schema_name() -> SchemaName {
+        schemas::availability()
+    }
+
+    fn schema_descriptor() -> Schema {
+        schemas::availability_schema()
+    }
+}
+
+/// Returns every canonical [`totem_adapter_sdk::schemas`] descriptor used by the native Matter
+/// adapter, preserving every `SafetyClass::Critical` classification verbatim.
+pub fn native_matter_schemas() -> Vec<Schema> {
+    vec![
+        schemas::switch_schema(),
+        schemas::brightness_schema(),
+        schemas::color_schema(),
+        schemas::color_temp_schema(),
+        schemas::lock_schema(),
+        schemas::cover_schema(),
+        schemas::thermostat_schema(),
+        schemas::temperature_schema(),
+        schemas::humidity_schema(),
+        schemas::occupancy_schema(),
+        schemas::contact_schema(),
+        schemas::leak_schema(),
+        schemas::battery_schema(),
+        schemas::availability_schema(),
+        schemas::adapter_error_schema(),
+    ]
+}
+
+/// Returns `true` when `schema` is a `SafetyClass::Critical` trait that must never emit
+/// optimistic Facts on Request acceptance.
+pub fn is_critical_schema(schema: &SchemaName) -> bool {
+    *schema == schemas::lock() || *schema == schemas::cover()
+}
+
+/// Describes one projected Matter endpoint Thing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndpointProjection {
+    pub endpoint_id: EndpointId,
+    /// If this endpoint is a bridged child listed in an aggregator or bridged-node `PartsList`,
+    /// its parent endpoint id.
+    pub parent_endpoint: Option<EndpointId>,
+    /// True when this endpoint is a bridged child (either via `BridgedDeviceBasicInformation`
+    /// or via a parent `BridgedNode`/`Aggregator` endpoint).
+    pub bridged: bool,
+    /// Human-readable label from `BridgedDeviceBasicInformation` or `BasicInformation`, if known.
+    pub name: Option<String>,
+    /// Effective clusters projected on this endpoint (after Critical isolation).
+    pub clusters: BTreeSet<ClusterId>,
+    /// Schemas emitted as Facts by this Thing.
+    pub emitted: Vec<SchemaName>,
+    /// Schemas accepted as Requests by this Thing.
+    pub accepted: Vec<SchemaName>,
+    /// Effective availability (`node_reachable && bridged_reachable`).
+    pub available: bool,
+    /// ColorControl feature map if reported.
+    pub color_feature_map: Option<u32>,
+    /// Cached ColorControl hue (`0..=254`) if known.
+    pub cached_hue: Option<u8>,
+    /// Cached ColorControl saturation (`0..=254`) if known.
+    pub cached_saturation: Option<u8>,
+    /// Cached Thermostat system mode if known.
+    pub cached_thermostat_mode: Option<SystemMode>,
+    /// Cached Thermostat local temperature in C if known.
+    pub cached_thermostat_local_c: Option<f64>,
+    /// Cached Thermostat heating setpoint in C if known.
+    pub cached_thermostat_heat_c: Option<f64>,
+    /// Cached Thermostat cooling setpoint in C if known.
+    pub cached_thermostat_cool_c: Option<f64>,
+}
+
+impl EndpointProjection {
+    /// Returns `true` if the endpoint exposes `cluster` in its projected cluster set.
+    pub fn has_cluster(&self, cluster: ClusterId) -> bool {
+        self.clusters.contains(&cluster)
+    }
+
+    /// Returns `true` if this endpoint carries a Critical actuator (`DoorLock` or `WindowCovering`).
+    pub fn is_critical_actuator(&self) -> bool {
+        self.clusters.contains(&door_lock::ID) || self.clusters.contains(&window_covering::ID)
+    }
+
+    /// Fails closed if a caller tries to actuate a Critical endpoint with an unapproved schema.
+    pub fn check_actuation_allowed(&self, schema: &SchemaName) -> SdkResult<()> {
+        if self.clusters.contains(&door_lock::ID) && *schema != schemas::lock() {
+            return Err(SdkError::handler(
+                "critical_lock_schema_required",
+                format!(
+                    "DoorLock endpoint refuses non-lock schema '{}'; use lock@1 (SafetyClass::Critical)",
+                    schema.as_str()
+                ),
+            ));
+        }
+        if self.clusters.contains(&window_covering::ID) && *schema != schemas::cover() {
+            return Err(SdkError::handler(
+                "critical_cover_schema_required",
+                format!(
+                    "WindowCovering endpoint refuses non-cover schema '{}'; use cover@1 (SafetyClass::Critical)",
+                    schema.as_str()
+                ),
+            ));
+        }
+        if !self.accepted.contains(schema) {
+            return Err(SdkError::handler(
+                "unsupported_schema",
+                format!(
+                    "endpoint {} does not accept schema '{}'",
+                    self.endpoint_id.get(),
+                    schema.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Output produced by [`NodeProjectionState::apply_report`].
+#[derive(Debug, Clone, Default)]
+pub struct ProjectionDelta {
+    /// Endpoints whose mount spec should be created or refreshed.
+    pub mounts: Vec<EndpointProjection>,
+    /// Authoritative Facts to emit on the corresponding endpoint Things.
+    pub facts: Vec<(EndpointId, SchemaName, Value)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct EndpointRawState {
+    device_types: Vec<DeviceType>,
+    server_list: BTreeSet<ClusterId>,
+    parts_list: Vec<EndpointId>,
+    observed_clusters: BTreeSet<ClusterId>,
+    attrs: BTreeMap<(ClusterId, AttributeId), TlvValue>,
+    bridged_label: Option<String>,
+    bridged_product_name: Option<String>,
+    bridged_reachable: Option<bool>,
+}
+
+impl EndpointRawState {
+    fn all_clusters(&self) -> BTreeSet<ClusterId> {
+        let mut set = self.server_list.clone();
+        set.extend(self.observed_clusters.iter().copied());
+        set
+    }
+
+    fn has_device_type(&self, id: u32) -> bool {
+        self.device_types.iter().any(|dt| dt.device_type == id)
+    }
+
+    fn is_bridge_container(&self) -> bool {
+        self.has_device_type(DEVICE_TYPE_AGGREGATOR)
+            || self.has_device_type(DEVICE_TYPE_BRIDGED_NODE)
+    }
+
+    fn attr(&self, cluster: ClusterId, attr: AttributeId) -> Option<&TlvValue> {
+        self.attrs.get(&(cluster, attr))
+    }
+
+    fn color_feature_map(&self) -> Option<u32> {
+        self.attr(color_control::ID, global::FEATURE_MAP)
+            .and_then(TlvValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+    }
+
+    fn color_supports_temp(&self) -> bool {
+        if let Some(fm) = self.color_feature_map() {
+            (fm & FEATURE_COLOR_TEMPERATURE) != 0
+        } else {
+            // If feature map has not arrived yet, project color_temp when its attribute is
+            // present or when no hue/xy attributes have claimed color-only.
+            self.attr(color_control::ID, color_control::COLOR_TEMPERATURE_MIREDS)
+                .is_some()
+                || (self.attr(color_control::ID, color_control::CURRENT_HUE).is_none()
+                    && self.attr(color_control::ID, color_control::CURRENT_X).is_none())
+        }
+    }
+
+    fn color_supports_hs_or_xy(&self) -> bool {
+        if let Some(fm) = self.color_feature_map() {
+            (fm & (FEATURE_HUE_SATURATION | FEATURE_XY)) != 0
+        } else {
+            self.attr(color_control::ID, color_control::CURRENT_HUE)
+                .is_some()
+                || self
+                    .attr(color_control::ID, color_control::CURRENT_SATURATION)
+                    .is_some()
+                || self.attr(color_control::ID, color_control::CURRENT_X).is_some()
+                || self.attr(color_control::ID, color_control::CURRENT_Y).is_some()
+        }
+    }
+
+    fn has_battery_attributes(&self) -> bool {
+        self.attr(power_source::ID, power_source::BAT_PERCENT_REMAINING)
+            .is_some()
+            || self
+                .attr(power_source::ID, power_source::BAT_CHARGE_LEVEL)
+                .is_some()
+            || self
+                .attr(power_source::ID, power_source::BAT_REPLACEMENT_NEEDED)
+                .is_some()
+            || self
+                .attr(power_source::ID, power_source::BAT_CHARGE_STATE)
+                .is_some()
+            || self
+                .attr(power_source::ID, power_source::BAT_TIME_REMAINING)
+                .is_some()
+    }
+}
+
+/// Per-node attribute cache and pure trait projector.
+#[derive(Debug, Clone)]
+pub struct NodeProjectionState {
+    node_reachable: bool,
+    root_label: Option<String>,
+    root_product_name: Option<String>,
+    endpoints: BTreeMap<EndpointId, EndpointRawState>,
+    mounted: BTreeMap<EndpointId, (Vec<SchemaName>, Vec<SchemaName>)>,
+    emitted_once: BTreeMap<EndpointId, BTreeSet<SchemaName>>,
+}
+
+impl Default for NodeProjectionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NodeProjectionState {
+    /// Creates an empty projection state for a node (initially reachable once subscribed).
+    pub fn new() -> Self {
+        Self {
+            node_reachable: true,
+            root_label: None,
+            root_product_name: None,
+            endpoints: BTreeMap::new(),
+            mounted: BTreeMap::new(),
+            emitted_once: BTreeMap::new(),
+        }
+    }
+
+    /// Returns whether the node itself currently has a live operational session.
+    pub fn node_reachable(&self) -> bool {
+        self.node_reachable
+    }
+
+    /// Updates node-level reachability and returns `availability@1` Facts for every mounted
+    /// endpoint whose effective availability changed or needs reporting.
+    pub fn set_node_reachable(&mut self, reachable: bool) -> Vec<(EndpointId, SchemaName, Value)> {
+        self.node_reachable = reachable;
+        let mut facts = Vec::new();
+        let mounted_ids: Vec<EndpointId> = self.mounted.keys().copied().collect();
+        for ep_id in mounted_ids {
+            if let Some(spec) = self.project_endpoint(ep_id) {
+                if spec.emitted.contains(&schemas::availability()) {
+                    facts.push((
+                        ep_id,
+                        schemas::availability(),
+                        json!({ "status": if spec.available { "up" } else { "down" } }),
+                    ));
+                }
+            }
+        }
+        facts
+    }
+
+    /// Returns the current projection for `endpoint_id`, if it mounts a Totem Thing.
+    pub fn project_endpoint(&self, endpoint_id: EndpointId) -> Option<EndpointProjection> {
+        if endpoint_id.get() == 0 {
+            return None;
+        }
+        let raw = self.endpoints.get(&endpoint_id)?;
+        let all_clusters = raw.all_clusters();
+
+        // Critical isolation:
+        // - DoorLock endpoints accept ONLY `lock@1`.
+        // - WindowCovering endpoints (without DoorLock) accept ONLY `cover@1`.
+        let (clusters, emitted, accepted) = compute_endpoint_schemas(raw, &all_clusters);
+        if emitted.is_empty() && accepted.is_empty() {
+            return None;
+        }
+
+        let parent_endpoint = self.parent_of(endpoint_id);
+        let bridged = parent_endpoint.is_some()
+            || all_clusters.contains(&bridged_device_basic_information::ID)
+            || raw.has_device_type(DEVICE_TYPE_BRIDGED_NODE);
+
+        let bridged_reachable = raw.bridged_reachable.or_else(|| {
+            parent_endpoint
+                .and_then(|p| self.endpoints.get(&p))
+                .and_then(|p| p.bridged_reachable)
+        });
+        let available = self.node_reachable && bridged_reachable.unwrap_or(true);
+
+        let name = raw
+            .bridged_label
+            .clone()
+            .or_else(|| raw.bridged_product_name.clone())
+            .or_else(|| {
+                if !bridged {
+                    self.root_label
+                        .clone()
+                        .or_else(|| self.root_product_name.clone())
+                } else {
+                    None
+                }
+            });
+
+        let cached_hue = raw
+            .attr(color_control::ID, color_control::CURRENT_HUE)
+            .and_then(TlvValue::as_u64)
+            .and_then(|v| u8::try_from(v).ok());
+        let cached_saturation = raw
+            .attr(color_control::ID, color_control::CURRENT_SATURATION)
+            .and_then(TlvValue::as_u64)
+            .and_then(|v| u8::try_from(v).ok());
+
+        let cached_thermostat_mode = raw
+            .attr(thermostat::ID, thermostat::SYSTEM_MODE)
+            .and_then(TlvValue::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .and_then(SystemMode::from_raw);
+        let cached_thermostat_local_c = raw
+            .attr(thermostat::ID, thermostat::LOCAL_TEMPERATURE)
+            .and_then(decode_temp_c);
+        let cached_thermostat_heat_c = raw
+            .attr(thermostat::ID, thermostat::OCCUPIED_HEATING_SETPOINT)
+            .and_then(decode_temp_c);
+        let cached_thermostat_cool_c = raw
+            .attr(thermostat::ID, thermostat::OCCUPIED_COOLING_SETPOINT)
+            .and_then(decode_temp_c);
+
+        Some(EndpointProjection {
+            endpoint_id,
+            parent_endpoint,
+            bridged,
+            name,
+            clusters,
+            emitted,
+            accepted,
+            available,
+            color_feature_map: raw.color_feature_map(),
+            cached_hue,
+            cached_saturation,
+            cached_thermostat_mode,
+            cached_thermostat_local_c,
+            cached_thermostat_heat_c,
+            cached_thermostat_cool_c,
+        })
+    }
+
+    /// Returns all currently mountable endpoint projections for this node.
+    pub fn projected_endpoints(&self) -> Vec<EndpointProjection> {
+        self.endpoints
+            .keys()
+            .copied()
+            .filter_map(|ep| self.project_endpoint(ep))
+            .collect()
+    }
+
+    /// Applies one Matter attribute report and returns any new/updated endpoint mounts and
+    /// authoritative Totem Facts.
+    pub fn apply_report(&mut self, path: ConcreteAttributePath, value: TlvValue) -> ProjectionDelta {
+        let mut delta = ProjectionDelta::default();
+        let ep = path.endpoint;
+        let cluster = path.cluster;
+        let attr = path.attribute;
+
+        // Root endpoint BasicInformation metadata.
+        if ep.get() == 0 && cluster == basic_information::ID {
+            if let Ok(Some(decoded)) = BasicInformationAttribute::decode(attr, &value) {
+                match decoded {
+                    BasicInformationAttribute::NodeLabel(label) if !label.as_str().is_empty() => {
+                        self.root_label = Some(label.as_str().to_string());
+                    }
+                    BasicInformationAttribute::ProductName(name) if !name.as_str().is_empty() => {
+                        self.root_product_name = Some(name.as_str().to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Update endpoint raw state.
+        let mut bridged_reachability_changed = false;
+        let mut descriptor_changed = false;
+        {
+            let entry = self.endpoints.entry(ep).or_default();
+            entry.observed_clusters.insert(cluster);
+            entry.attrs.insert((cluster, attr), value.clone());
+
+            if cluster == descriptor::ID {
+                if let Ok(Some(decoded)) = DescriptorAttribute::decode(attr, &value) {
+                    descriptor_changed = true;
+                    match decoded {
+                        DescriptorAttribute::DeviceTypeList(types) => {
+                            entry.device_types = types;
+                        }
+                        DescriptorAttribute::ServerList(servers) => {
+                            entry.server_list = servers.into_iter().collect();
+                        }
+                        DescriptorAttribute::PartsList(parts) => {
+                            entry.parts_list = parts;
+                        }
+                        DescriptorAttribute::ClientList(_) => {}
+                    }
+                }
+            } else if cluster == bridged_device_basic_information::ID {
+                if let Ok(Some(decoded)) =
+                    BridgedDeviceBasicInformationAttribute::decode(attr, &value)
+                {
+                    match decoded {
+                        BridgedDeviceBasicInformationAttribute::NodeLabel(label)
+                            if !label.as_str().is_empty() =>
+                        {
+                            entry.bridged_label = Some(label.as_str().to_string());
+                        }
+                        BridgedDeviceBasicInformationAttribute::ProductName(name)
+                            if !name.as_str().is_empty() =>
+                        {
+                            entry.bridged_product_name = Some(name.as_str().to_string());
+                        }
+                        BridgedDeviceBasicInformationAttribute::Reachable(r)
+                            if entry.bridged_reachable != Some(r) =>
+                        {
+                            entry.bridged_reachable = Some(r);
+                            bridged_reachability_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // If a bridged container's Reachable changed, propagate availability to its children.
+        if bridged_reachability_changed {
+            let children = self.children_of(ep);
+            for child in children {
+                self.maybe_record_mount(child, &mut delta);
+                if let Some(spec) = self.project_endpoint(child) {
+                    if spec.emitted.contains(&schemas::availability()) {
+                        delta.facts.push((
+                            child,
+                            schemas::availability(),
+                            json!({ "status": if spec.available { "up" } else { "down" } }),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // If a parent's PartsList changed, refresh mount metadata on its children.
+        if descriptor_changed && ep.get() > 0 {
+            let children = self.children_of(ep);
+            for child in children {
+                self.maybe_record_mount(child, &mut delta);
+            }
+        }
+
+        if ep.get() == 0 {
+            return delta;
+        }
+
+        let newly_mounted = self.maybe_record_mount(ep, &mut delta);
+        let Some(spec) = self.project_endpoint(ep) else {
+            return delta;
+        };
+
+        if newly_mounted && spec.emitted.contains(&schemas::availability()) {
+            delta.facts.push((
+                ep,
+                schemas::availability(),
+                json!({ "status": if spec.available { "up" } else { "down" } }),
+            ));
+        }
+
+        if bridged_reachability_changed
+            && !newly_mounted
+            && spec.emitted.contains(&schemas::availability())
+        {
+            delta.facts.push((
+                ep,
+                schemas::availability(),
+                json!({ "status": if spec.available { "up" } else { "down" } }),
+            ));
+        }
+
+        // If Descriptor arrived AFTER an application attribute (for example BooleanState
+        // waiting on DeviceTypeList), emit snapshots only for schemas that have not yet been
+        // emitted for this endpoint, avoiding spurious duplicate priming facts.
+        if newly_mounted || descriptor_changed {
+            let mut to_emit = Vec::new();
+            if let Some(raw) = self.endpoints.get(&ep) {
+                let already = self.emitted_once.get(&ep);
+                for c in &spec.clusters {
+                    if let Some(facts) = project_cluster_facts(raw, &spec, *c) {
+                        for (schema, payload) in facts {
+                            let seen = already.is_some_and(|set| set.contains(&schema));
+                            if !seen
+                                && !delta
+                                    .facts
+                                    .iter()
+                                    .any(|(e, s, _)| *e == ep && *s == schema)
+                            {
+                                to_emit.push((schema, payload));
+                            }
+                        }
+                    }
+                }
+            }
+            let seen_set = self.emitted_once.entry(ep).or_default();
+            for (schema, payload) in to_emit {
+                seen_set.insert(schema.clone());
+                delta.facts.push((ep, schema, payload));
+            }
+            if cluster == descriptor::ID {
+                return delta;
+            }
+        }
+
+        // Emit projected Fact(s) for the updated application cluster, strictly respecting the
+        // endpoint's projected cluster set (so e.g. OnOff on a DoorLock never emits switch@1).
+        if spec.clusters.contains(&cluster) {
+            let mut to_emit = Vec::new();
+            if let Some(raw) = self.endpoints.get(&ep) {
+                if let Some(facts) = project_cluster_facts(raw, &spec, cluster) {
+                    for (schema, payload) in facts {
+                        if !delta
+                            .facts
+                            .iter()
+                            .any(|(e, s, _)| *e == ep && *s == schema)
+                        {
+                            to_emit.push((schema, payload));
+                        }
+                    }
+                }
+            }
+            let seen_set = self.emitted_once.entry(ep).or_default();
+            for (schema, payload) in to_emit {
+                seen_set.insert(schema.clone());
+                delta.facts.push((ep, schema, payload));
+            }
+        }
+
+        delta
+    }
+
+    fn parent_of(&self, child: EndpointId) -> Option<EndpointId> {
+        for (ep_id, raw) in &self.endpoints {
+            if ep_id.get() == 0 || *ep_id == child {
+                continue;
+            }
+            if raw.is_bridge_container() && raw.parts_list.contains(&child) {
+                return Some(*ep_id);
+            }
+        }
+        None
+    }
+
+    fn children_of(&self, parent: EndpointId) -> Vec<EndpointId> {
+        self.endpoints
+            .get(&parent)
+            .filter(|raw| raw.is_bridge_container())
+            .map(|raw| raw.parts_list.clone())
+            .unwrap_or_default()
+    }
+
+    fn maybe_record_mount(&mut self, ep: EndpointId, delta: &mut ProjectionDelta) -> bool {
+        let Some(spec) = self.project_endpoint(ep) else {
+            return false;
+        };
+        let key = (spec.emitted.clone(), spec.accepted.clone());
+        let changed = self.mounted.get(&ep) != Some(&key);
+        if changed {
+            self.mounted.insert(ep, key);
+            delta.mounts.push(spec);
+        }
+        changed
+    }
+}
+
+fn compute_endpoint_schemas(
+    raw: &EndpointRawState,
+    all_clusters: &BTreeSet<ClusterId>,
+) -> (BTreeSet<ClusterId>, Vec<SchemaName>, Vec<SchemaName>) {
+    // Critical isolation: a DoorLock endpoint accepts ONLY lock@1 and emits ONLY lock@1
+    // (plus availability@1 for reachability monitoring). No Standard actuation schema can
+    // ever be accepted on a DoorLock endpoint.
+    if all_clusters.contains(&door_lock::ID) {
+        let mut clusters = BTreeSet::from([door_lock::ID]);
+        let mut emitted = BTreeSet::from([schemas::lock(), schemas::availability()]);
+        if all_clusters.contains(&power_source::ID) && raw.has_battery_attributes() {
+            clusters.insert(power_source::ID);
+            emitted.insert(schemas::battery());
+        }
+        return (
+            clusters,
+            emitted.into_iter().collect(),
+            vec![schemas::lock()],
+        );
+    }
+
+    // Critical isolation: a WindowCovering endpoint accepts ONLY cover@1 (SafetyClass::Critical).
+    if all_clusters.contains(&window_covering::ID) {
+        let mut clusters = BTreeSet::from([window_covering::ID]);
+        let mut emitted = BTreeSet::from([schemas::cover(), schemas::availability()]);
+        if all_clusters.contains(&power_source::ID) && raw.has_battery_attributes() {
+            clusters.insert(power_source::ID);
+            emitted.insert(schemas::battery());
+        }
+        return (
+            clusters,
+            emitted.into_iter().collect(),
+            vec![schemas::cover()],
+        );
+    }
+
+    let mut clusters = BTreeSet::new();
+    let mut emitted = BTreeSet::new();
+    let mut accepted = BTreeSet::new();
+
+    for &cluster in all_clusters {
+        if cluster == on_off::ID {
+            clusters.insert(cluster);
+            emitted.insert(schemas::switch());
+            accepted.insert(schemas::switch());
+        } else if cluster == level_control::ID {
+            clusters.insert(cluster);
+            emitted.insert(schemas::brightness());
+            accepted.insert(schemas::brightness());
+        } else if cluster == color_control::ID {
+            let mut projected_any = false;
+            if raw.color_supports_temp() {
+                emitted.insert(schemas::color_temp());
+                accepted.insert(schemas::color_temp());
+                projected_any = true;
+            }
+            if raw.color_supports_hs_or_xy() {
+                emitted.insert(schemas::color());
+                accepted.insert(schemas::color());
+                projected_any = true;
+            }
+            if projected_any {
+                clusters.insert(cluster);
+            }
+        } else if cluster == thermostat::ID {
+            clusters.insert(cluster);
+            emitted.insert(schemas::thermostat());
+            accepted.insert(schemas::thermostat());
+        } else if cluster == temperature_measurement::ID {
+            clusters.insert(cluster);
+            emitted.insert(schemas::temperature());
+        } else if cluster == relative_humidity_measurement::ID {
+            clusters.insert(cluster);
+            emitted.insert(schemas::humidity());
+        } else if cluster == occupancy_sensing::ID {
+            clusters.insert(cluster);
+            emitted.insert(schemas::occupancy());
+        } else if cluster == boolean_state::ID {
+            // Fail closed: BooleanState projects ONLY when DeviceType explicitly names
+            // Contact Sensor (0x0015) or Water Leak Detector (0x0043).
+            if raw.has_device_type(DEVICE_TYPE_CONTACT_SENSOR) {
+                clusters.insert(cluster);
+                emitted.insert(schemas::contact());
+            } else if raw.has_device_type(DEVICE_TYPE_WATER_LEAK_DETECTOR) {
+                clusters.insert(cluster);
+                emitted.insert(schemas::leak());
+            }
+        } else if cluster == power_source::ID && raw.has_battery_attributes() {
+            clusters.insert(cluster);
+            emitted.insert(schemas::battery());
+        }
+    }
+
+    if !clusters.is_empty() {
+        emitted.insert(schemas::availability());
+    }
+
+    (
+        clusters,
+        emitted.into_iter().collect(),
+        accepted.into_iter().collect(),
+    )
+}
+
+fn project_cluster_facts(
+    raw: &EndpointRawState,
+    spec: &EndpointProjection,
+    cluster: ClusterId,
+) -> Option<Vec<(SchemaName, Value)>> {
+    if cluster == on_off::ID {
+        let v = raw.attr(on_off::ID, on_off::ON_OFF)?;
+        if let Ok(Some(OnOffAttribute::OnOff(on))) = OnOffAttribute::decode(on_off::ON_OFF, v) {
+            return Some(vec![(schemas::switch(), json!({ "on": on }))]);
+        }
+        return None;
+    }
+
+    if cluster == level_control::ID {
+        let v = raw.attr(level_control::ID, level_control::CURRENT_LEVEL)?;
+        if let Ok(Some(LevelControlAttribute::CurrentLevel(Some(level)))) =
+            LevelControlAttribute::decode(level_control::CURRENT_LEVEL, v)
+        {
+            let normalized = (f64::from(level.get()) / 254.0).clamp(0.0, 1.0);
+            let rounded = (normalized * 1000.0).round() / 1000.0;
+            return Some(vec![(schemas::brightness(), json!({ "level": rounded }))]);
+        }
+        return None;
+    }
+
+    if cluster == color_control::ID {
+        let mut out = Vec::new();
+        if spec.emitted.contains(&schemas::color_temp()) {
+            if let Some(v) = raw.attr(color_control::ID, color_control::COLOR_TEMPERATURE_MIREDS) {
+                if let Ok(Some(ColorControlAttribute::ColorTemperatureMireds(mireds))) =
+                    ColorControlAttribute::decode(color_control::COLOR_TEMPERATURE_MIREDS, v)
+                {
+                    let m = u32::from(mireds);
+                    if let Some(raw_k) = (1_000_000u32 + m / 2).checked_div(m) {
+                        let kelvin = raw_k.clamp(1000, 20000);
+                        let mut obj = Map::new();
+                        obj.insert("kelvin".to_string(), json!(kelvin));
+                        if (50..=1000).contains(&m) {
+                            obj.insert("mireds".to_string(), json!(m));
+                        }
+                        out.push((schemas::color_temp(), Value::Object(obj)));
+                    }
+                }
+            }
+        }
+        if spec.emitted.contains(&schemas::color()) {
+            if let Some(color_payload) = project_color_payload(raw) {
+                out.push((schemas::color(), color_payload));
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+
+    if cluster == door_lock::ID {
+        let v = raw.attr(door_lock::ID, door_lock::LOCK_STATE)?;
+        if let Ok(Some(DoorLockAttribute::LockState(Some(state)))) =
+            DoorLockAttribute::decode(door_lock::LOCK_STATE, v)
+        {
+            let (locked, label) = match state {
+                door_lock::LockState::Locked => (true, "locked"),
+                door_lock::LockState::Unlocked => (false, "unlocked"),
+                door_lock::LockState::NotFullyLocked => (false, "not_fully_locked"),
+                door_lock::LockState::Unlatched => (false, "unlatched"),
+            };
+            return Some(vec![(
+                schemas::lock(),
+                json!({ "locked": locked, "state": label }),
+            )]);
+        }
+        return None;
+    }
+
+    if cluster == window_covering::ID {
+        return project_window_covering(raw).map(|v| vec![(schemas::cover(), v)]);
+    }
+
+    if cluster == thermostat::ID {
+        return project_thermostat(raw).map(|v| vec![(schemas::thermostat(), v)]);
+    }
+
+    if cluster == temperature_measurement::ID {
+        let v = raw.attr(
+            temperature_measurement::ID,
+            temperature_measurement::MEASURED_VALUE,
+        )?;
+        if let Ok(Some(TemperatureMeasurementAttribute::MeasuredValue(Some(temp)))) =
+            TemperatureMeasurementAttribute::decode(temperature_measurement::MEASURED_VALUE, v)
+        {
+            let celsius = f64::from(temp.get()) / 100.0;
+            return Some(vec![(
+                schemas::temperature(),
+                json!({ "celsius": celsius, "unit": "C" }),
+            )]);
+        }
+        return None;
+    }
+
+    if cluster == relative_humidity_measurement::ID {
+        let v = raw.attr(
+            relative_humidity_measurement::ID,
+            relative_humidity_measurement::MEASURED_VALUE,
+        )?;
+        if let Ok(Some(RelativeHumidityAttribute::MeasuredValue(Some(pct)))) =
+            RelativeHumidityAttribute::decode(relative_humidity_measurement::MEASURED_VALUE, v)
+        {
+            let percent = (f64::from(pct.get()) / 100.0).clamp(0.0, 100.0);
+            return Some(vec![(schemas::humidity(), json!({ "percent": percent }))]);
+        }
+        return None;
+    }
+
+    if cluster == occupancy_sensing::ID {
+        let v = raw.attr(occupancy_sensing::ID, occupancy_sensing::OCCUPANCY)?;
+        if let Ok(Some(OccupancySensingAttribute::Occupancy(occ))) =
+            OccupancySensingAttribute::decode(occupancy_sensing::OCCUPANCY, v)
+        {
+            return Some(vec![(
+                schemas::occupancy(),
+                json!({ "occupied": occ.occupied() }),
+            )]);
+        }
+        return None;
+    }
+
+    if cluster == boolean_state::ID {
+        let v = raw.attr(boolean_state::ID, boolean_state::STATE_VALUE)?;
+        if let Ok(Some(BooleanStateAttribute::StateValue(state_val))) =
+            BooleanStateAttribute::decode(boolean_state::STATE_VALUE, v)
+        {
+            if raw.has_device_type(DEVICE_TYPE_CONTACT_SENSOR) {
+                // Matter Contact Sensor: true = closed/contact, false = open.
+                return Some(vec![(
+                    schemas::contact(),
+                    json!({ "open": !state_val, "contact": state_val }),
+                )]);
+            }
+            if raw.has_device_type(DEVICE_TYPE_WATER_LEAK_DETECTOR) {
+                return Some(vec![(schemas::leak(), json!({ "detected": state_val }))]);
+            }
+        }
+        return None;
+    }
+
+    if cluster == power_source::ID {
+        return project_battery(raw).map(|v| vec![(schemas::battery(), v)]);
+    }
+
+    None
+}
+
+fn project_color_payload(raw: &EndpointRawState) -> Option<Value> {
+    let mode = raw
+        .attr(color_control::ID, color_control::COLOR_MODE)
+        .and_then(|v| ColorControlAttribute::decode(color_control::COLOR_MODE, v).ok().flatten())
+        .and_then(|a| match a {
+            ColorControlAttribute::ColorMode(m) => Some(m),
+            _ => None,
+        });
+
+    let hs_pair = || -> Option<(f64, f64)> {
+        let hue_v = raw.attr(color_control::ID, color_control::CURRENT_HUE)?;
+        let sat_v = raw.attr(color_control::ID, color_control::CURRENT_SATURATION)?;
+        let Ok(Some(ColorControlAttribute::CurrentHue(h))) =
+            ColorControlAttribute::decode(color_control::CURRENT_HUE, hue_v)
+        else {
+            return None;
+        };
+        let Ok(Some(ColorControlAttribute::CurrentSaturation(s))) =
+            ColorControlAttribute::decode(color_control::CURRENT_SATURATION, sat_v)
+        else {
+            return None;
+        };
+        let hue_deg = ((f64::from(h.get()) / 254.0) * 360.0).clamp(0.0, 360.0);
+        let sat = (f64::from(s.get()) / 254.0).clamp(0.0, 1.0);
+        Some((
+            (hue_deg * 100.0).round() / 100.0,
+            (sat * 1000.0).round() / 1000.0,
+        ))
+    };
+
+    let xy_pair = || -> Option<(f64, f64)> {
+        let x_v = raw.attr(color_control::ID, color_control::CURRENT_X)?;
+        let y_v = raw.attr(color_control::ID, color_control::CURRENT_Y)?;
+        let Ok(Some(ColorControlAttribute::CurrentX(cx))) =
+            ColorControlAttribute::decode(color_control::CURRENT_X, x_v)
+        else {
+            return None;
+        };
+        let Ok(Some(ColorControlAttribute::CurrentY(cy))) =
+            ColorControlAttribute::decode(color_control::CURRENT_Y, y_v)
+        else {
+            return None;
+        };
+        let x = f64::from(cx.get()) / 65536.0;
+        let y = f64::from(cy.get()) / 65536.0;
+        let (h, s) = cie_xy_to_hsv(x, y)?;
+        Some(((h * 100.0).round() / 100.0, (s * 1000.0).round() / 1000.0))
+    };
+
+    let (hue, saturation) = match mode {
+        Some(ColorMode::Xy) => xy_pair().or_else(hs_pair)?,
+        Some(ColorMode::HueSaturation) | None => hs_pair().or_else(xy_pair)?,
+        Some(ColorMode::Temperature) => hs_pair().or_else(xy_pair)?,
+    };
+
+    Some(json!({ "hue": hue, "saturation": saturation }))
+}
+
+fn project_window_covering(raw: &EndpointRawState) -> Option<Value> {
+    let lift_position = raw
+        .attr(
+            window_covering::ID,
+            window_covering::CURRENT_POSITION_LIFT_PERCENT_100THS,
+        )
+        .and_then(|v| {
+            WindowCoveringAttribute::decode(
+                window_covering::CURRENT_POSITION_LIFT_PERCENT_100THS,
+                v,
+            )
+            .ok()
+            .flatten()
+        })
+        .and_then(|a| match a {
+            WindowCoveringAttribute::CurrentPositionLiftPercent100ths(Some(p)) => {
+                // Matter WindowCovering: 0 = fully open, 10000 = fully closed.
+                // Totem cover@1: 1.0 = fully open, 0.0 = fully closed.
+                Some((f64::from(10_000u16.saturating_sub(p.get())) / 10_000.0).clamp(0.0, 1.0))
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            raw.attr(
+                window_covering::ID,
+                window_covering::CURRENT_POSITION_LIFT_PERCENTAGE,
+            )
+            .and_then(|v| {
+                WindowCoveringAttribute::decode(
+                    window_covering::CURRENT_POSITION_LIFT_PERCENTAGE,
+                    v,
+                )
+                .ok()
+                .flatten()
+            })
+            .and_then(|a| match a {
+                WindowCoveringAttribute::CurrentPositionLiftPercentage(Some(p)) => {
+                    Some((f64::from(100u8.saturating_sub(p.get())) / 100.0).clamp(0.0, 1.0))
+                }
+                _ => None,
+            })
+        });
+
+    let tilt_position = raw
+        .attr(
+            window_covering::ID,
+            window_covering::CURRENT_POSITION_TILT_PERCENT_100THS,
+        )
+        .and_then(|v| {
+            WindowCoveringAttribute::decode(
+                window_covering::CURRENT_POSITION_TILT_PERCENT_100THS,
+                v,
+            )
+            .ok()
+            .flatten()
+        })
+        .and_then(|a| match a {
+            WindowCoveringAttribute::CurrentPositionTiltPercent100ths(Some(p)) => {
+                Some((f64::from(10_000u16.saturating_sub(p.get())) / 10_000.0).clamp(0.0, 1.0))
+            }
+            _ => None,
+        });
+
+    let movement = raw
+        .attr(window_covering::ID, window_covering::OPERATIONAL_STATUS)
+        .and_then(|v| {
+            WindowCoveringAttribute::decode(window_covering::OPERATIONAL_STATUS, v)
+                .ok()
+                .flatten()
+        })
+        .and_then(|a| match a {
+            WindowCoveringAttribute::OperationalStatus(bits) => {
+                Movement::from_operational_status(bits)
+            }
+            _ => None,
+        });
+
+    if lift_position.is_none() && tilt_position.is_none() && movement.is_none() {
+        return None;
+    }
+
+    let mut obj = Map::new();
+    if let Some(pos) = lift_position {
+        obj.insert("position".to_string(), json!(pos));
+    }
+    if let Some(tilt) = tilt_position {
+        obj.insert("tilt".to_string(), json!(tilt));
+    }
+    if let Some(mv) = movement {
+        let action = match mv {
+            Movement::Opening => "opening",
+            Movement::Closing => "closing",
+            Movement::Stopped => "idle",
+        };
+        obj.insert("action".to_string(), json!(action));
+    }
+    let state = match (lift_position, movement) {
+        (Some(p), _) if p <= 0.0 => Some("closed"),
+        (Some(p), _) if p >= 1.0 => Some("open"),
+        (_, Some(Movement::Closing)) => Some("closing"),
+        (_, Some(Movement::Opening)) => Some("opening"),
+        (Some(_), _) => Some("open"),
+        _ => None,
+    };
+    if let Some(state) = state {
+        obj.insert("state".to_string(), json!(state));
+    }
+    Some(Value::Object(obj))
+}
+
+fn project_thermostat(raw: &EndpointRawState) -> Option<Value> {
+    let mut obj = Map::new();
+    if let Some(c) = raw
+        .attr(thermostat::ID, thermostat::LOCAL_TEMPERATURE)
+        .and_then(decode_temp_c)
+    {
+        obj.insert("current_celsius".to_string(), json!(c));
+    }
+
+    let mode = raw
+        .attr(thermostat::ID, thermostat::SYSTEM_MODE)
+        .and_then(|v| {
+            ThermostatAttribute::decode(thermostat::SYSTEM_MODE, v)
+                .ok()
+                .flatten()
+        })
+        .and_then(|a| match a {
+            ThermostatAttribute::SystemMode(m) => Some(m),
+            _ => None,
+        });
+
+    let heating = raw
+        .attr(thermostat::ID, thermostat::OCCUPIED_HEATING_SETPOINT)
+        .and_then(decode_temp_c);
+    let cooling = raw
+        .attr(thermostat::ID, thermostat::OCCUPIED_COOLING_SETPOINT)
+        .and_then(decode_temp_c);
+
+    let target = match mode {
+        Some(SystemMode::Cool | SystemMode::Precooling) => cooling.or(heating),
+        _ => heating.or(cooling),
+    };
+    if let Some(t) = target {
+        obj.insert("target_celsius".to_string(), json!(t));
+    }
+    if let Some(m) = mode {
+        obj.insert("mode".to_string(), json!(system_mode_name(m)));
+    }
+    if let Some(running) = raw
+        .attr(thermostat::ID, thermostat::THERMOSTAT_RUNNING_MODE)
+        .and_then(|v| {
+            ThermostatAttribute::decode(thermostat::THERMOSTAT_RUNNING_MODE, v)
+                .ok()
+                .flatten()
+        })
+        .and_then(|a| match a {
+            ThermostatAttribute::ThermostatRunningMode(m) => Some(m),
+            _ => None,
+        })
+    {
+        let action = match running {
+            SystemMode::Heat | SystemMode::EmergencyHeat => "heating",
+            SystemMode::Cool | SystemMode::Precooling => "cooling",
+            SystemMode::Off => "idle",
+            SystemMode::FanOnly => "fan",
+            SystemMode::Dry => "drying",
+            SystemMode::Auto | SystemMode::Sleep => "idle",
+        };
+        obj.insert("hvac_action".to_string(), json!(action));
+    }
+
+    (!obj.is_empty()).then_some(Value::Object(obj))
+}
+
+fn project_battery(raw: &EndpointRawState) -> Option<Value> {
+    let mut obj = Map::new();
+    if let Some(v) = raw.attr(power_source::ID, power_source::BAT_PERCENT_REMAINING) {
+        if let Ok(Some(PowerSourceAttribute::BatPercentRemaining(Some(hp)))) =
+            PowerSourceAttribute::decode(power_source::BAT_PERCENT_REMAINING, v)
+        {
+            let pct = (f64::from(hp.get()) / 2.0).clamp(0.0, 100.0);
+            obj.insert("level".to_string(), json!(pct));
+            obj.insert("percent".to_string(), json!(pct));
+        }
+    }
+    if let Some(v) = raw.attr(power_source::ID, power_source::BAT_CHARGE_LEVEL) {
+        if let Ok(Some(PowerSourceAttribute::BatChargeLevel(level))) =
+            PowerSourceAttribute::decode(power_source::BAT_CHARGE_LEVEL, v)
+        {
+            let low = matches!(level, BatChargeLevel::Warning | BatChargeLevel::Critical);
+            obj.insert("low".to_string(), json!(low));
+        }
+    }
+    if let Some(v) = raw.attr(power_source::ID, power_source::BAT_REPLACEMENT_NEEDED) {
+        if let Ok(Some(PowerSourceAttribute::BatReplacementNeeded(replace))) =
+            PowerSourceAttribute::decode(power_source::BAT_REPLACEMENT_NEEDED, v)
+        {
+            obj.insert("replace".to_string(), json!(replace));
+        }
+    }
+    if let Some(v) = raw.attr(power_source::ID, power_source::BAT_CHARGE_STATE) {
+        if let Ok(Some(PowerSourceAttribute::BatChargeState(state))) =
+            PowerSourceAttribute::decode(power_source::BAT_CHARGE_STATE, v)
+        {
+            match state {
+                BatChargeState::IsCharging => {
+                    obj.insert("charging".to_string(), json!(true));
+                }
+                BatChargeState::IsAtFullCharge | BatChargeState::IsNotCharging => {
+                    obj.insert("charging".to_string(), json!(false));
+                }
+                BatChargeState::Unknown => {}
+            }
+        }
+    }
+    if let Some(v) = raw.attr(power_source::ID, power_source::BAT_TIME_REMAINING) {
+        if let Ok(Some(PowerSourceAttribute::BatTimeRemaining(Some(secs)))) =
+            PowerSourceAttribute::decode(power_source::BAT_TIME_REMAINING, v)
+        {
+            obj.insert("runtime_secs".to_string(), json!(secs));
+        }
+    }
+    (!obj.is_empty()).then_some(Value::Object(obj))
+}
+
+fn decode_temp_c(v: &TlvValue) -> Option<f64> {
+    let raw = v.as_i64()?;
+    let raw_i16 = i16::try_from(raw).ok()?;
+    let temp = Temperature::new(raw_i16)?;
+    Some(f64::from(temp.get()) / 100.0)
+}
+
+/// Maps a Matter thermostat [`SystemMode`] to Totem's `thermostat@1` mode string.
+pub fn system_mode_name(mode: SystemMode) -> &'static str {
+    match mode {
+        SystemMode::Off => "off",
+        SystemMode::Auto => "auto",
+        SystemMode::Cool => "cool",
+        SystemMode::Heat => "heat",
+        SystemMode::EmergencyHeat => "emergency_heat",
+        SystemMode::Precooling => "precooling",
+        SystemMode::FanOnly => "fan_only",
+        SystemMode::Dry => "dry",
+        SystemMode::Sleep => "sleep",
+    }
+}
+
+/// Parses a Totem `thermostat@1` mode string into a Matter [`SystemMode`].
+pub fn parse_system_mode(mode: &str) -> Option<SystemMode> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(SystemMode::Off),
+        "auto" => Some(SystemMode::Auto),
+        "cool" => Some(SystemMode::Cool),
+        "heat" => Some(SystemMode::Heat),
+        "emergency_heat" => Some(SystemMode::EmergencyHeat),
+        "precooling" => Some(SystemMode::Precooling),
+        "fan_only" => Some(SystemMode::FanOnly),
+        "dry" => Some(SystemMode::Dry),
+        "sleep" => Some(SystemMode::Sleep),
+        _ => None,
+    }
+}
+
+// ---- Request -> Matter NodeCommand translations -------------------------------------------
+
+/// Translates a `switch@1` Request into a Matter `On` or `Off` Invoke command.
+pub fn switch_request_to_command(
+    endpoint: EndpointId,
+    desired: &SwitchState,
+) -> SdkResult<NodeCommand> {
+    let cmd = if desired.on {
+        NodeCommand::invoke(endpoint, &on_off::On)
+    } else {
+        NodeCommand::invoke(endpoint, &on_off::Off)
+    };
+    cmd.map_err(|e| SdkError::handler("matter_encode", e.to_string()))
+}
+
+/// Translates a `brightness@1` Request into a Matter `MoveToLevelWithOnOff` Invoke command.
+pub fn brightness_request_to_command(
+    endpoint: EndpointId,
+    desired: &BrightnessState,
+) -> SdkResult<(NodeCommand, BrightnessState)> {
+    if !desired.level.is_finite() || !(0.0..=1.0).contains(&desired.level) {
+        return Err(SdkError::handler(
+            "invalid_level",
+            format!(
+                "brightness level must be finite and in 0.0..=1.0, got {}",
+                desired.level
+            ),
+        ));
+    }
+    let raw = (desired.level * 254.0).round().clamp(0.0, 254.0) as u8;
+    let level = Level::new(raw)
+        .ok_or_else(|| SdkError::handler("invalid_level", "level out of Matter range"))?;
+    let cmd = NodeCommand::invoke(
+        endpoint,
+        &MoveToLevelWithOnOff(MoveToLevelFields {
+            level,
+            transition_time: Some(0),
+            options_mask: 0,
+            options_override: 0,
+        }),
+    )
+    .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?;
+    let confirmed = BrightnessState {
+        level: ((f64::from(raw) / 254.0) * 1000.0).round() / 1000.0,
+    };
+    Ok((cmd, confirmed))
+}
+
+/// Translates a `color_temp@1` Request into a Matter `MoveToColorTemperature` Invoke command.
+pub fn color_temp_request_to_command(
+    endpoint: EndpointId,
+    desired: &ColorTempState,
+) -> SdkResult<(NodeCommand, ColorTempState)> {
+    if !(1000..=20000).contains(&desired.kelvin) {
+        return Err(SdkError::handler(
+            "invalid_kelvin",
+            format!(
+                "color temperature kelvin must be in 1000..=20000, got {}",
+                desired.kelvin
+            ),
+        ));
+    }
+    let mireds_u16 = ((1_000_000.0 / f64::from(desired.kelvin)).round() as u32).clamp(50, 1000)
+        as u16;
+    let mireds = Mireds::new(mireds_u16)
+        .ok_or_else(|| SdkError::handler("invalid_mireds", "mireds out of Matter range"))?;
+    let cmd = NodeCommand::invoke(
+        endpoint,
+        &MoveToColorTemperature {
+            color_temperature_mireds: mireds,
+            transition_time: 0,
+            options_mask: 0,
+            options_override: 0,
+        },
+    )
+    .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?;
+    let confirmed = ColorTempState {
+        kelvin: desired.kelvin,
+        mireds: Some(u32::from(mireds_u16)),
+    };
+    Ok((cmd, confirmed))
+}
+
+/// Translates a `color@1` Request into `MoveToHueAndSaturation` or `MoveToColor` (CIE xy).
+pub fn color_request_to_command(
+    endpoint: EndpointId,
+    desired: &ColorState,
+    spec: &EndpointProjection,
+) -> SdkResult<(NodeCommand, ColorState)> {
+    if desired.hue.is_none() && desired.saturation.is_none() {
+        return Err(SdkError::handler(
+            "invalid_color",
+            "color@1 request must provide hue and/or saturation",
+        ));
+    }
+    let hue = match desired.hue {
+        Some(h) => {
+            if !h.is_finite() || !(0.0..=360.0).contains(&h) {
+                return Err(SdkError::handler(
+                    "invalid_hue",
+                    format!("hue must be finite and in 0.0..=360.0, got {h}"),
+                ));
+            }
+            h
+        }
+        None => spec
+            .cached_hue
+            .map(|h| (f64::from(h) / 254.0) * 360.0)
+            .unwrap_or(0.0),
+    };
+    let saturation = match desired.saturation {
+        Some(s) => {
+            if !s.is_finite() || !(0.0..=1.0).contains(&s) {
+                return Err(SdkError::handler(
+                    "invalid_saturation",
+                    format!("saturation must be finite and in 0.0..=1.0, got {s}"),
+                ));
+            }
+            s
+        }
+        None => spec
+            .cached_saturation
+            .map(|s| f64::from(s) / 254.0)
+            .unwrap_or(1.0),
+    };
+
+    let xy_only = spec
+        .color_feature_map
+        .is_some_and(|fm| (fm & FEATURE_HUE_SATURATION) == 0 && (fm & FEATURE_XY) != 0);
+
+    let cmd = if xy_only {
+        let (x, y) = hsv_to_cie_xy(hue, saturation);
+        let cx = ColorCoordinate::new((x * 65536.0).round().clamp(0.0, 65279.0) as u16)
+            .ok_or_else(|| SdkError::handler("invalid_color", "CIE x out of range"))?;
+        let cy = ColorCoordinate::new((y * 65536.0).round().clamp(0.0, 65279.0) as u16)
+            .ok_or_else(|| SdkError::handler("invalid_color", "CIE y out of range"))?;
+        NodeCommand::invoke(
+            endpoint,
+            &MoveToColor {
+                color_x: cx,
+                color_y: cy,
+                transition_time: 0,
+                options_mask: 0,
+                options_override: 0,
+            },
+        )
+    } else {
+        let raw_h = ((hue % 360.0) / 360.0 * 254.0).round().clamp(0.0, 254.0) as u8;
+        let raw_s = (saturation * 254.0).round().clamp(0.0, 254.0) as u8;
+        let mh = Hue::new(raw_h)
+            .ok_or_else(|| SdkError::handler("invalid_hue", "hue out of Matter range"))?;
+        let ms = Saturation::new(raw_s).ok_or_else(|| {
+            SdkError::handler("invalid_saturation", "saturation out of Matter range")
+        })?;
+        NodeCommand::invoke(
+            endpoint,
+            &MoveToHueAndSaturation {
+                hue: mh,
+                saturation: ms,
+                transition_time: 0,
+                options_mask: 0,
+                options_override: 0,
+            },
+        )
+    }
+    .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?;
+
+    let confirmed = ColorState {
+        hue: Some((hue * 100.0).round() / 100.0),
+        saturation: Some((saturation * 1000.0).round() / 1000.0),
+        r: None,
+        g: None,
+        b: None,
+    };
+    Ok((cmd, confirmed))
+}
+
+/// Validates and translates a `lock@1` Request (`SafetyClass::Critical`) into a mandatory
+/// timed Matter `LockDoor` or `UnlockDoor` Invoke command.
+pub fn lock_request_to_command(
+    endpoint: EndpointId,
+    desired: &LockState,
+) -> SdkResult<(NodeCommand, LockState)> {
+    if let Some(state) = desired.state.as_deref() {
+        let normalized = state.trim().to_ascii_lowercase();
+        let expects_unlocked = match normalized.as_str() {
+            "locked" => false,
+            "unlocked" | "not_fully_locked" | "unlatched" => true,
+            _ => {
+                return Err(SdkError::handler(
+                    "invalid_lock_state",
+                    format!("unsupported lock state '{state}'"),
+                ));
+            }
+        };
+        if expects_unlocked == desired.locked {
+            return Err(SdkError::handler(
+                "contradictory_lock_state",
+                format!(
+                    "lock payload locked={} contradicts state '{state}'",
+                    desired.locked
+                ),
+            ));
+        }
+    }
+
+    // `LockDoor::TIMED` and `UnlockDoor::TIMED` are both `true`, so `NodeCommand::invoke`
+    // always emits a timed interaction.
+    let cmd = if desired.locked {
+        NodeCommand::invoke(endpoint, &LockDoor::default())
+    } else {
+        NodeCommand::invoke(endpoint, &UnlockDoor::default())
+    }
+    .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?;
+
+    let acknowledged = if desired.locked {
+        LockState::locked()
+    } else {
+        LockState::unlocked()
+    };
+    Ok((cmd, acknowledged))
+}
+
+/// Validates and translates a `cover@1` Request (`SafetyClass::Critical`) into Matter
+/// `WindowCovering` commands.
+pub fn cover_request_to_commands(
+    endpoint: EndpointId,
+    desired: &CoverState,
+) -> SdkResult<(Vec<NodeCommand>, CoverState)> {
+    let mut commands = Vec::new();
+    let mut ack = CoverState::default();
+
+    if let Some(action) = desired.action.as_deref() {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "open" => {
+                commands.push(
+                    NodeCommand::invoke(endpoint, &UpOrOpen)
+                        .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?,
+                );
+                ack.action = Some("open".to_string());
+                ack.position = Some(1.0);
+                ack.state = Some("open".to_string());
+                return Ok((commands, ack));
+            }
+            "close" => {
+                commands.push(
+                    NodeCommand::invoke(endpoint, &DownOrClose)
+                        .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?,
+                );
+                ack.action = Some("close".to_string());
+                ack.position = Some(0.0);
+                ack.state = Some("closed".to_string());
+                return Ok((commands, ack));
+            }
+            "stop" => {
+                commands.push(
+                    NodeCommand::invoke(endpoint, &StopMotion)
+                        .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?,
+                );
+                ack.action = Some("stop".to_string());
+                return Ok((commands, ack));
+            }
+            "idle" => {}
+            other => {
+                return Err(SdkError::handler(
+                    "unsupported_cover_action",
+                    format!("unsupported cover action '{other}'"),
+                ));
+            }
+        }
+    }
+
+    if let Some(pos) = desired.position {
+        if !pos.is_finite() || !(0.0..=1.0).contains(&pos) {
+            return Err(SdkError::handler(
+                "invalid_cover_position",
+                format!("cover position must be finite and in 0.0..=1.0, got {pos}"),
+            ));
+        }
+        // Invert Totem (1.0 = open, 0.0 = closed) to Matter (0 = open, 10000 = closed).
+        let raw = ((1.0 - pos) * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
+        let pct = Percent100ths::new(raw)
+            .ok_or_else(|| SdkError::handler("invalid_cover_position", "position out of range"))?;
+        commands.push(
+            NodeCommand::invoke(
+                endpoint,
+                &GoToLiftPercentage {
+                    lift_percent_100ths: pct,
+                },
+            )
+            .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?,
+        );
+        ack.position = Some(pos);
+    }
+
+    if let Some(tilt) = desired.tilt {
+        if !tilt.is_finite() || !(0.0..=1.0).contains(&tilt) {
+            return Err(SdkError::handler(
+                "invalid_cover_tilt",
+                format!("cover tilt must be finite and in 0.0..=1.0, got {tilt}"),
+            ));
+        }
+        let raw = ((1.0 - tilt) * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
+        let pct = Percent100ths::new(raw)
+            .ok_or_else(|| SdkError::handler("invalid_cover_tilt", "tilt out of range"))?;
+        commands.push(
+            NodeCommand::invoke(
+                endpoint,
+                &GoToTiltPercentage {
+                    tilt_percent_100ths: pct,
+                },
+            )
+            .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?,
+        );
+        ack.tilt = Some(tilt);
+    }
+
+    if commands.is_empty() {
+        match desired.state.as_deref() {
+            Some("open") => {
+                commands.push(
+                    NodeCommand::invoke(endpoint, &UpOrOpen)
+                        .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?,
+                );
+                ack.state = Some("open".to_string());
+                ack.position = Some(1.0);
+            }
+            Some("closed") => {
+                commands.push(
+                    NodeCommand::invoke(endpoint, &DownOrClose)
+                        .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?,
+                );
+                ack.state = Some("closed".to_string());
+                ack.position = Some(0.0);
+            }
+            _ => {
+                return Err(SdkError::handler(
+                    "invalid_cover_request",
+                    "cover@1 request requires position, tilt, state, or action",
+                ));
+            }
+        }
+    }
+
+    Ok((commands, ack))
+}
+
+/// Validates and translates a `thermostat@1` Request into Matter `Write` attribute commands.
+pub fn thermostat_request_to_commands(
+    endpoint: EndpointId,
+    desired: &ThermostatState,
+    spec: &EndpointProjection,
+) -> SdkResult<(Vec<NodeCommand>, ThermostatState)> {
+    let requested_mode = match desired.mode.as_deref() {
+        Some(raw) => Some(parse_system_mode(raw).ok_or_else(|| {
+            SdkError::handler("invalid_mode", format!("unsupported thermostat mode '{raw}'"))
+        })?),
+        None => None,
+    };
+
+    let requested_target = match desired.target_celsius {
+        Some(target) => {
+            if !target.is_finite() || !(-50.0..=100.0).contains(&target) {
+                return Err(SdkError::handler(
+                    "invalid_setpoint",
+                    format!("target_celsius must be finite and in -50.0..=100.0, got {target}"),
+                ));
+            }
+            let raw_hundredths = (target * 100.0).round() as i16;
+            let temp = Temperature::new(raw_hundredths).ok_or_else(|| {
+                SdkError::handler("invalid_setpoint", "setpoint out of Matter temperature range")
+            })?;
+            Some((temp, target))
+        }
+        None => None,
+    };
+
+    if requested_mode.is_none() && requested_target.is_none() {
+        return Err(SdkError::handler(
+            "empty_request",
+            "thermostat@1 request must include mode and/or target_celsius",
+        ));
+    }
+
+    let effective_mode = requested_mode.or(spec.cached_thermostat_mode);
+    let mut commands = Vec::new();
+    if let Some(mode) = requested_mode {
+        commands.push(NodeCommand::write(
+            endpoint,
+            &ThermostatAttribute::SystemMode(mode),
+        ));
+    }
+    if let Some((temp, _)) = requested_target {
+        let attr = if matches!(effective_mode, Some(SystemMode::Cool | SystemMode::Precooling)) {
+            ThermostatAttribute::OccupiedCoolingSetpoint(temp)
+        } else {
+            ThermostatAttribute::OccupiedHeatingSetpoint(temp)
+        };
+        commands.push(NodeCommand::write(endpoint, &attr));
+    }
+
+    let state = ThermostatState {
+        mode: effective_mode.map(|m| system_mode_name(m).to_string()),
+        target_celsius: requested_target
+            .map(|(_, c)| c)
+            .or(spec.cached_thermostat_heat_c)
+            .or(spec.cached_thermostat_cool_c),
+        current_celsius: spec.cached_thermostat_local_c,
+        hvac_action: None,
+    };
+
+    Ok((commands, state))
+}
+
+// ---- Colour space helpers (CIE 1931 xy <-> HSV) -------------------------------------------
+
+fn cie_xy_to_hsv(x: f64, y: f64) -> Option<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite() || y <= 1e-6 || x < 0.0 || x + y > 1.0 + 1e-6 {
+        return None;
+    }
+    let big_y = 1.0;
+    let big_x = (big_y / y) * x;
+    let big_z = (big_y / y) * (1.0 - x - y).max(0.0);
+
+    // Wide-gamut / sRGB D65 XYZ -> linear RGB matrix.
+    let mut r = 3.2406 * big_x - 1.5372 * big_y - 0.4986 * big_z;
+    let mut g = -0.9689 * big_x + 1.8758 * big_y + 0.0415 * big_z;
+    let mut b = 0.0557 * big_x - 0.2040 * big_y + 1.0570 * big_z;
+    r = r.max(0.0);
+    g = g.max(0.0);
+    b = b.max(0.0);
+    let max_c = r.max(g).max(b);
+    if max_c <= 1e-9 {
+        return Some((0.0, 0.0));
+    }
+    r /= max_c;
+    g /= max_c;
+    b /= max_c;
+    let min_c = r.min(g).min(b);
+    let delta = 1.0 - min_c;
+    let sat = delta.clamp(0.0, 1.0);
+    let hue = if delta <= 1e-9 {
+        0.0
+    } else if (r - 1.0).abs() <= 1e-9 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (g - 1.0).abs() <= 1e-9 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    Some((hue.rem_euclid(360.0), sat))
+}
+
+fn hsv_to_cie_xy(hue_deg: f64, sat: f64) -> (f64, f64) {
+    let h = hue_deg.rem_euclid(360.0) / 60.0;
+    let s = sat.clamp(0.0, 1.0);
+    let c = s;
+    let x_tmp = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let m = 1.0 - c;
+    let (r, g, b) = if h < 1.0 {
+        (c + m, x_tmp + m, m)
+    } else if h < 2.0 {
+        (x_tmp + m, c + m, m)
+    } else if h < 3.0 {
+        (m, c + m, x_tmp + m)
+    } else if h < 4.0 {
+        (m, x_tmp + m, c + m)
+    } else if h < 5.0 {
+        (x_tmp + m, m, c + m)
+    } else {
+        (c + m, m, x_tmp + m)
+    };
+    // Linearize approximate sRGB and convert to CIE XYZ (D65).
+    let lin = |u: f64| u.powf(2.2);
+    let (rl, gl, bl) = (lin(r), lin(g), lin(b));
+    let big_x = 0.4124 * rl + 0.3576 * gl + 0.1805 * bl;
+    let big_y = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+    let big_z = 0.0193 * rl + 0.1192 * gl + 0.9505 * bl;
+    let sum = big_x + big_y + big_z;
+    if sum <= 1e-9 {
+        (0.3127, 0.3290)
+    } else {
+        ((big_x / sum).clamp(0.0, 1.0), (big_y / sum).clamp(0.0, 1.0))
+    }
+}
+
+/// Verifies at runtime (used in tests and startup sanity checks) that all Critical schema
+/// descriptors from [`native_matter_schemas`] retain [`SafetyClass::Critical`].
+pub fn assert_critical_safety_preserved() -> bool {
+    let list = native_matter_schemas();
+    let lock_ok = list
+        .iter()
+        .find(|s| s.name == schemas::lock())
+        .is_some_and(|s| s.safety == SafetyClass::Critical);
+    let cover_ok = list
+        .iter()
+        .find(|s| s.name == schemas::cover())
+        .is_some_and(|s| s.safety == SafetyClass::Critical);
+    lock_ok && cover_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use totem_matter::clusters::ClusterCommand;
+    use totem_matter::tlv::TlvStructure;
+
+    fn at(ep: u16, cluster: ClusterId, attr: AttributeId) -> ConcreteAttributePath {
+        ConcreteAttributePath {
+            endpoint: EndpointId::new(ep),
+            cluster,
+            attribute: attr,
+        }
+    }
+
+    fn device_type_tlv(dt: u32) -> TlvValue {
+        TlvValue::Structure(
+            TlvStructure::new()
+                .with_context(0, TlvValue::UInt(u64::from(dt)))
+                .unwrap()
+                .with_context(1, TlvValue::UInt(1))
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn critical_schemas_never_downgraded() {
+        assert!(assert_critical_safety_preserved());
+        assert!(is_critical_schema(&schemas::lock()));
+        assert!(is_critical_schema(&schemas::cover()));
+        assert!(!is_critical_schema(&schemas::switch()));
+    }
+
+    #[test]
+    fn projects_all_standard_traits_and_critical_isolation() {
+        let mut node = NodeProjectionState::new();
+
+        // Ep 1: full color + CT + dimmable light.
+        let _ = node.apply_report(
+            at(1, color_control::ID, global::FEATURE_MAP),
+            TlvValue::UInt(u64::from(
+                FEATURE_HUE_SATURATION | FEATURE_COLOR_TEMPERATURE,
+            )),
+        );
+        let d_on = node.apply_report(at(1, on_off::ID, on_off::ON_OFF), TlvValue::Bool(true));
+        assert!(d_on
+            .facts
+            .iter()
+            .any(|(ep, s, v)| *ep == EndpointId::new(1)
+                && *s == schemas::switch()
+                && *v == json!({ "on": true })));
+
+        let d_lvl = node.apply_report(
+            at(1, level_control::ID, level_control::CURRENT_LEVEL),
+            TlvValue::UInt(127),
+        );
+        assert!(d_lvl
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::brightness() && *v == json!({ "level": 0.5 })));
+
+        let d_ct = node.apply_report(
+            at(1, color_control::ID, color_control::COLOR_TEMPERATURE_MIREDS),
+            TlvValue::UInt(250),
+        );
+        assert!(d_ct.facts.iter().any(|(_, s, v)| *s == schemas::color_temp()
+            && v["kelvin"] == 4000
+            && v["mireds"] == 250));
+
+        let _ = node.apply_report(
+            at(1, color_control::ID, color_control::CURRENT_HUE),
+            TlvValue::UInt(127),
+        );
+        let d_col = node.apply_report(
+            at(1, color_control::ID, color_control::CURRENT_SATURATION),
+            TlvValue::UInt(254),
+        );
+        assert!(d_col.facts.iter().any(|(_, s, v)| {
+            *s == schemas::color()
+                && (v["hue"].as_f64().unwrap() - 180.0).abs() < 0.1
+                && (v["saturation"].as_f64().unwrap() - 1.0).abs() < 0.01
+        }));
+
+        // Ep 2: DoorLock with OnOff also present -> MUST accept ONLY lock@1!
+        let _ = node.apply_report(
+            at(2, descriptor::ID, descriptor::SERVER_LIST),
+            TlvValue::Array(vec![
+                TlvValue::UInt(u64::from(door_lock::ID.get())),
+                TlvValue::UInt(u64::from(on_off::ID.get())),
+            ]),
+        );
+        let d_lock = node.apply_report(
+            at(2, door_lock::ID, door_lock::LOCK_STATE),
+            TlvValue::UInt(1),
+        );
+        assert!(d_lock.facts.iter().any(|(_, s, v)| *s == schemas::lock()
+            && *v == json!({ "locked": true, "state": "locked" })));
+        let lock_spec = node.project_endpoint(EndpointId::new(2)).unwrap();
+        assert_eq!(lock_spec.accepted, vec![schemas::lock()]);
+        assert!(lock_spec.check_actuation_allowed(&schemas::switch()).is_err());
+        assert!(lock_spec.check_actuation_allowed(&schemas::lock()).is_ok());
+
+        // Ep 3: WindowCovering (Critical) with OnOff also present -> MUST accept ONLY cover@1!
+        let _ = node.apply_report(
+            at(3, descriptor::ID, descriptor::SERVER_LIST),
+            TlvValue::Array(vec![
+                TlvValue::UInt(u64::from(window_covering::ID.get())),
+                TlvValue::UInt(u64::from(on_off::ID.get())),
+            ]),
+        );
+        let d_cov = node.apply_report(
+            at(
+                3,
+                window_covering::ID,
+                window_covering::CURRENT_POSITION_LIFT_PERCENT_100THS,
+            ),
+            TlvValue::UInt(2500),
+        );
+        assert!(d_cov.facts.iter().any(|(_, s, v)| *s == schemas::cover()
+            && v["position"] == 0.75
+            && v["state"] == "open"));
+        let cover_spec = node.project_endpoint(EndpointId::new(3)).unwrap();
+        assert_eq!(cover_spec.accepted, vec![schemas::cover()]);
+        assert!(cover_spec.check_actuation_allowed(&schemas::switch()).is_err());
+
+        // Ep 4: Thermostat + Temperature + Humidity + Occupancy + Battery
+        let _ = node.apply_report(
+            at(4, thermostat::ID, thermostat::SYSTEM_MODE),
+            TlvValue::UInt(4), // Heat
+        );
+        let _ = node.apply_report(
+            at(4, thermostat::ID, thermostat::OCCUPIED_HEATING_SETPOINT),
+            TlvValue::Int(2150),
+        );
+        let d_th = node.apply_report(
+            at(4, thermostat::ID, thermostat::LOCAL_TEMPERATURE),
+            TlvValue::Int(2000),
+        );
+        assert!(d_th.facts.iter().any(|(_, s, v)| *s == schemas::thermostat()
+            && v["mode"] == "heat"
+            && v["target_celsius"] == 21.5
+            && v["current_celsius"] == 20.0));
+
+        let d_temp = node.apply_report(
+            at(4, temperature_measurement::ID, temperature_measurement::MEASURED_VALUE),
+            TlvValue::Int(2234),
+        );
+        assert!(d_temp
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::temperature() && v["celsius"] == 22.34));
+
+        let d_hum = node.apply_report(
+            at(
+                4,
+                relative_humidity_measurement::ID,
+                relative_humidity_measurement::MEASURED_VALUE,
+            ),
+            TlvValue::UInt(4850),
+        );
+        assert!(d_hum
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::humidity() && v["percent"] == 48.5));
+
+        let d_occ = node.apply_report(
+            at(4, occupancy_sensing::ID, occupancy_sensing::OCCUPANCY),
+            TlvValue::UInt(1),
+        );
+        assert!(d_occ
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::occupancy() && v["occupied"] == true));
+
+        let d_bat = node.apply_report(
+            at(4, power_source::ID, power_source::BAT_PERCENT_REMAINING),
+            TlvValue::UInt(150),
+        );
+        assert!(d_bat
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::battery() && v["level"] == 75.0));
+
+        // Ep 5: Contact Sensor (BooleanState + Contact Sensor device type)
+        let _ = node.apply_report(
+            at(5, descriptor::ID, descriptor::DEVICE_TYPE_LIST),
+            TlvValue::Array(vec![device_type_tlv(DEVICE_TYPE_CONTACT_SENSOR)]),
+        );
+        let d_contact = node.apply_report(
+            at(5, boolean_state::ID, boolean_state::STATE_VALUE),
+            TlvValue::Bool(false),
+        );
+        assert!(d_contact
+            .facts
+            .iter()
+            .any(|(_, s, v)| *s == schemas::contact()
+                && *v == json!({ "open": true, "contact": false })));
+
+        // Ep 6: BooleanState with unknown device type -> mounts nothing (fail-closed)
+        let _ = node.apply_report(
+            at(6, boolean_state::ID, boolean_state::STATE_VALUE),
+            TlvValue::Bool(true),
+        );
+        assert!(node.project_endpoint(EndpointId::new(6)).is_none());
+    }
+
+    #[test]
+    fn bridged_child_endpoints_inherit_parent_and_bridged_availability() {
+        let mut node = NodeProjectionState::new();
+
+        // Ep 1 is an Aggregator / Bridged Node with PartsList = [2].
+        let _ = node.apply_report(
+            at(1, descriptor::ID, descriptor::DEVICE_TYPE_LIST),
+            TlvValue::Array(vec![device_type_tlv(DEVICE_TYPE_BRIDGED_NODE)]),
+        );
+        let _ = node.apply_report(
+            at(1, descriptor::ID, descriptor::PARTS_LIST),
+            TlvValue::Array(vec![TlvValue::UInt(2)]),
+        );
+        let _ = node.apply_report(
+            at(2, bridged_device_basic_information::ID, bridged_device_basic_information::NODE_LABEL),
+            TlvValue::Utf8("Porch Lamp".to_string()),
+        );
+        let _ = node.apply_report(at(2, on_off::ID, on_off::ON_OFF), TlvValue::Bool(false));
+
+        let child = node.project_endpoint(EndpointId::new(2)).unwrap();
+        assert!(child.bridged);
+        assert_eq!(child.parent_endpoint, Some(EndpointId::new(1)));
+        assert_eq!(child.name.as_deref(), Some("Porch Lamp"));
+        assert!(child.available);
+
+        // Parent bridged node goes unreachable -> child availability becomes down.
+        let delta = node.apply_report(
+            at(1, bridged_device_basic_information::ID, bridged_device_basic_information::REACHABLE),
+            TlvValue::Bool(false),
+        );
+        assert!(delta.facts.iter().any(|(ep, s, v)| {
+            *ep == EndpointId::new(2)
+                && *s == schemas::availability()
+                && *v == json!({ "status": "down" })
+        }));
+        assert!(!node.project_endpoint(EndpointId::new(2)).unwrap().available);
+    }
+
+    #[test]
+    fn lock_command_is_always_timed_and_rejects_contradictory_state() {
+        let ep = EndpointId::new(2);
+        let (cmd, ack) = lock_request_to_command(ep, &LockState::unlocked()).unwrap();
+        assert!(!ack.locked);
+        assert!(matches!(cmd, NodeCommand::Invoke { timed: true, .. }));
+
+        let bad = LockState {
+            locked: true,
+            state: Some("unlocked".to_string()),
+        };
+        assert!(lock_request_to_command(ep, &bad).is_err());
+    }
+
+    #[test]
+    fn cover_position_inverts_matter_hundredths_cleanly() {
+        let ep = EndpointId::new(3);
+        let (cmds, _) = cover_request_to_commands(
+            ep,
+            &CoverState {
+                position: Some(0.25),
+                ..CoverState::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cmds.len(), 1);
+        let NodeCommand::Invoke { command, .. } = &cmds[0] else {
+            panic!("expected Invoke");
+        };
+        let decoded = GoToLiftPercentage::from_command_data(command).unwrap();
+        assert_eq!(decoded.lift_percent_100ths.get(), 7500);
+    }
+}

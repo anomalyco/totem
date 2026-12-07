@@ -33,8 +33,11 @@
 //! - Node/endpoint/Thing/attribute counts are capped by [`MatterConfig`], and the
 //!   attribute cache is a fixed allowlist of ten scalar projections.
 
+#![forbid(unsafe_code)]
+
 pub mod adapter;
 pub mod mock;
+pub mod native;
 pub mod protocol;
 pub mod schemas;
 pub mod transport;
@@ -58,6 +61,11 @@ pub use protocol::{
     DEFAULT_MAX_ATTRIBUTES_PER_NODE,
 };
 pub use schemas::{lock, lock_schema, matter_schemas, LockState};
+pub use native::{
+    FixedUnixClock, LocalPeerAddr, MatterClock, NativeMatterAdapter, NativeMatterConfig,
+    NativeMatterError, NativeMatterHandle, OpenedWindow, SystemMatterClock, VaultFabricError,
+    VaultFabricStore,
+};
 pub use transport::{
     parse_ws_endpoint, TungsteniteTransport, WsConnection, WsEndpoint, WsTransport,
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_MATTER_PORT, DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_SEND_TIMEOUT,

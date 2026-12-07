@@ -1,0 +1,794 @@
+//! End-to-end loopback UDP tests for the native Matter 1.4 controller shell
+//! (`NativeMatterAdapter` + `VaultFabricStore` + `totem-matter` sans-IO core).
+//!
+//! Drives a real `SimulatedNode` over a real `127.0.0.1:0` `tokio::net::UdpSocket`:
+//! PASE -> Commissioning (Attestation, CSR, NOC) -> CASE -> Wildcard Subscribe ->
+//! OnOff + Critical DoorLock (mandatory TimedInvoke, never optimistic) ->
+//! Multi-admin OpenCommissioningWindow -> Restart from VaultStore & CASE Sigma2Resume ->
+//! RemoveFabric, plus fail-closed non-local IP rejection and tampered attestation tests.
+//!
+//! No real wall-clock reads appear anywhere in this test suite.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use rand_core::{TryCryptoRng, TryRng};
+use serde_json::json;
+use tokio::net::UdpSocket;
+use tokio::sync::Notify;
+use totem_adapter_matter::native::project::assert_critical_safety_preserved;
+use totem_adapter_matter::native::vault_fabric::{matter_radio_kind, VaultFabricStore};
+use totem_adapter_matter::{
+    lock, FixedUnixClock, NativeMatterAdapter, NativeMatterConfig, NativeMatterError,
+};
+use totem_adapter_sdk::schemas;
+use totem_adapter_sdk::totem_core::{
+    Adapter, BusAction, EventKind, Path, PrincipalId, SafetyClass, SchemaPattern,
+};
+use totem_adapter_sdk::TestHarness;
+use totem_adapter_vault::{BackupKdfParams, BackupScope, VaultStore};
+use totem_matter::attest::{AttestationError, PaaTrustStore};
+use totem_matter::clock::{Instant as MatterInstant, UnixTime};
+use totem_matter::clusters::administrator_commissioning::CommissioningTimeout;
+use totem_matter::clusters::{
+    basic_information, bridged_device_basic_information, color_control, door_lock, level_control,
+    on_off, temperature_measurement, window_covering,
+};
+use totem_matter::controller::ControllerError;
+use totem_matter::ids::{ProductId, VendorId};
+use totem_matter::im::{AttributeId, ClusterId, ConcreteAttributePath, EndpointId};
+use totem_matter::onboarding::{Discriminator, ManualPairingCode, OnboardingPayload, Passcode};
+use totem_matter::sim::{SimCluster, SimConfig, SimEndpoint, SimInvocation, SimulatedNode};
+use totem_matter::tlv::TlvValue;
+
+/// Fixed calendar timestamp (2026-12-07T00:00:00Z). Never reads wall clock.
+const FIXED_UNIX_SECS: u64 = 1_796_601_600;
+const PASSCODE: u32 = 2020_2021;
+const DISCRIMINATOR: u16 = 3840;
+const WAIT: Duration = Duration::from_secs(5);
+
+const EP_LIGHT: EndpointId = EndpointId::new(1);
+const EP_LOCK: EndpointId = EndpointId::new(2);
+const EP_COVER: EndpointId = EndpointId::new(3);
+const EP_BRIDGED_SENSOR: EndpointId = EndpointId::new(4);
+
+fn fixed_unix() -> UnixTime {
+    UnixTime::from_unix_seconds(FIXED_UNIX_SECS)
+}
+
+fn fixed_clock() -> Arc<FixedUnixClock> {
+    Arc::new(FixedUnixClock::new(fixed_unix()))
+}
+
+/// Deterministic test PRNG (xorshift64*, never for production).
+struct DetRng(u64);
+
+impl DetRng {
+    fn new(seed: u64) -> Self {
+        Self(seed | 1)
+    }
+
+    fn next_word(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+impl TryRng for DetRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok((self.next_word() >> 32) as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.next_word())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        for chunk in dst.chunks_mut(8) {
+            let bytes = self.next_word().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for DetRng {}
+
+fn sim_cluster(id: ClusterId, attributes: Vec<(u32, TlvValue)>) -> SimCluster {
+    SimCluster {
+        id,
+        attributes: attributes
+            .into_iter()
+            .map(|(a, v)| (AttributeId::new(a), v))
+            .collect(),
+    }
+}
+
+fn default_sim_config() -> SimConfig {
+    let u = TlvValue::UInt;
+    SimConfig {
+        passcode: Passcode::new(PASSCODE).unwrap(),
+        discriminator: Discriminator::new(DISCRIMINATOR).unwrap(),
+        vendor_id: VendorId::new(0xFFF1),
+        product_id: ProductId::new(0x8000),
+        now: fixed_unix(),
+        endpoints: vec![
+            SimEndpoint {
+                id: EP_LIGHT,
+                device_types: vec![0x010D],
+                clusters: vec![
+                    sim_cluster(on_off::ID, vec![(0x0000, TlvValue::Bool(false))]),
+                    sim_cluster(level_control::ID, vec![(0x0000, u(127))]),
+                    sim_cluster(
+                        color_control::ID,
+                        vec![
+                            (0x0000, u(0)),
+                            (0x0001, u(0)),
+                            (0x0007, u(370)),
+                            (0x0008, u(2)),
+                        ],
+                    ),
+                ],
+            },
+            SimEndpoint {
+                id: EP_LOCK,
+                device_types: vec![0x000A],
+                clusters: vec![sim_cluster(door_lock::ID, vec![(0x0000, u(1))])],
+            },
+            SimEndpoint {
+                id: EP_COVER,
+                device_types: vec![0x0202],
+                clusters: vec![sim_cluster(
+                    window_covering::ID,
+                    vec![(0x000A, u(0)), (0x000E, u(0))],
+                )],
+            },
+            SimEndpoint {
+                id: EP_BRIDGED_SENSOR,
+                device_types: vec![0x0302, 0x0013],
+                clusters: vec![
+                    sim_cluster(
+                        bridged_device_basic_information::ID,
+                        vec![
+                            (0x0005, TlvValue::Utf8("Porch Sensor".to_string())),
+                            (0x0011, TlvValue::Bool(true)),
+                        ],
+                    ),
+                    sim_cluster(
+                        temperature_measurement::ID,
+                        vec![(0x0000, TlvValue::Int(2150))],
+                    ),
+                ],
+            },
+        ],
+    }
+}
+
+fn manual_payload(passcode: u32, discriminator: u16) -> OnboardingPayload {
+    OnboardingPayload::Manual(ManualPairingCode {
+        discriminator: Discriminator::new(discriminator).unwrap().short(),
+        passcode: Passcode::new(passcode).unwrap(),
+        vendor_product: None,
+    })
+}
+
+/// Real loopback UDP wrapper around [`SimulatedNode`] bound on `127.0.0.1:0`.
+struct UdpSimNode {
+    addr: SocketAddr,
+    paa_der: Vec<u8>,
+    inner: Arc<Mutex<SimulatedNode>>,
+    reports_paused: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl UdpSimNode {
+    async fn spawn(seed: u64, mut node: SimulatedNode) -> Self {
+        let paa_der = node.paa_der().to_vec();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        // Ensure deterministic origin without reading wall clock.
+        let origin = tokio::time::Instant::now();
+        let _ = &mut node;
+        let inner = Arc::new(Mutex::new(node));
+        let reports_paused = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+
+        let task_inner = Arc::clone(&inner);
+        let task_paused = Arc::clone(&reports_paused);
+        let task_wake = Arc::clone(&wake);
+
+        let task = tokio::spawn(async move {
+            let mut rng = DetRng::new(seed ^ 0xA5A5_5A5A);
+            let mut buf = vec![0u8; 4096];
+            let mut last_peer: Option<SocketAddr> = None;
+
+            loop {
+                let next_sleep = {
+                    let guard = task_inner.lock();
+                    if task_paused.load(Ordering::Relaxed) {
+                        Duration::from_millis(25)
+                    } else {
+                        let now_ms = u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        match guard.next_deadline() {
+                            Some(at) => {
+                                Duration::from_millis(at.as_millis().saturating_sub(now_ms))
+                            }
+                            None => Duration::from_millis(50),
+                        }
+                    }
+                };
+
+                tokio::select! {
+                    recv = socket.recv_from(&mut buf) => {
+                        let Ok((len, peer)) = recv else {
+                            break;
+                        };
+                        last_peer = Some(peer);
+                        let now = MatterInstant::from_millis(
+                            u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        );
+                        let replies = {
+                            let mut guard = task_inner.lock();
+                            let mut out = guard.receive(now, &buf[..len], &mut rng);
+                            if !task_paused.load(Ordering::Relaxed)
+                                && guard.next_deadline() == Some(MatterInstant::ZERO)
+                            {
+                                out.extend(guard.tick(now, &mut rng));
+                            }
+                            out
+                        };
+                        for pkt in replies {
+                            let _ = socket.send_to(&pkt, peer).await;
+                        }
+                    }
+                    () = tokio::time::sleep(next_sleep) => {
+                        if task_paused.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if let Some(peer) = last_peer {
+                            let now = MatterInstant::from_millis(
+                                u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            );
+                            let out = {
+                                let mut guard = task_inner.lock();
+                                guard.tick(now, &mut rng)
+                            };
+                            for pkt in out {
+                                let _ = socket.send_to(&pkt, peer).await;
+                            }
+                        }
+                    }
+                    () = task_wake.notified() => {
+                        if task_paused.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if let Some(peer) = last_peer {
+                            let now = MatterInstant::from_millis(
+                                u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            );
+                            let out = {
+                                let mut guard = task_inner.lock();
+                                guard.tick(now, &mut rng)
+                            };
+                            for pkt in out {
+                                let _ = socket.send_to(&pkt, peer).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            addr,
+            paa_der,
+            inner,
+            reports_paused,
+            wake,
+            task,
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    fn trust_store(&self) -> PaaTrustStore {
+        let mut store = PaaTrustStore::new();
+        store.add_der(&self.paa_der).unwrap();
+        store
+    }
+
+    fn pause_reports(&self, paused: bool) {
+        self.reports_paused.store(paused, Ordering::Relaxed);
+        if !paused {
+            self.wake.notify_one();
+        }
+    }
+
+    fn invocations(&self) -> Vec<SimInvocation> {
+        self.inner.lock().invocations().to_vec()
+    }
+
+    fn resumptions(&self) -> usize {
+        self.inner.lock().resumptions()
+    }
+
+    fn is_commissioned(&self) -> bool {
+        self.inner.lock().is_commissioned()
+    }
+
+    fn fail_safe_armed(&self) -> bool {
+        self.inner.lock().fail_safe_armed()
+    }
+
+    fn window_open(&self) -> bool {
+        self.inner.lock().window_open()
+    }
+
+    fn reboot(&self) {
+        self.inner.lock().reboot();
+    }
+}
+
+impl Drop for UdpSimNode {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn wait_for_path(harness: &TestHarness, path: &str) {
+    let target = Path::new(path).unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while harness.bus().paths().resolve(&target).is_none() {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("path '{path}' was not mounted within {WAIT:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_subscribed(adapter: &NativeMatterAdapter, node: totem_matter::ids::NodeId) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !adapter.is_subscribed(node) {
+        if tokio::time::Instant::now() >= deadline {
+            panic!("node {node} did not subscribe within {WAIT:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn pin_critical_lock_grants(harness: &TestHarness, adapter_principal: &PrincipalId, path: &str) {
+    harness
+        .pin_adapter_critical_thing(adapter_principal, path, lock())
+        .unwrap();
+    harness
+        .pin_path(
+            &PrincipalId::root(),
+            BusAction::Request,
+            path,
+            SchemaPattern::Exact(lock()),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn commission_toggle_critical_lock_restart_and_case_resumption_over_real_udp() {
+    assert!(assert_critical_safety_preserved());
+
+    let mut rng = DetRng::new(7);
+    let sim_node = SimulatedNode::new(default_sim_config(), &mut rng).unwrap();
+    let sim = UdpSimNode::spawn(7, sim_node).await;
+
+    let vault = Arc::new(VaultStore::in_memory());
+    let config = NativeMatterConfig::new("/matter", sim.trust_store())
+        .with_clock(fixed_clock())
+        .with_request_timeout(Duration::from_secs(4))
+        .with_commission_timeout(Duration::from_secs(8));
+
+    let harness = TestHarness::new();
+    let adapter = NativeMatterAdapter::new(config.clone(), Arc::clone(&vault)).unwrap();
+    let adapter_principal = adapter.principal();
+    let _handle1 = harness.mount_app(adapter.app()).await.unwrap();
+    assert!(adapter.local_addr().is_some());
+
+    // Commission over real loopback UDP (dual-stack socket -> 127.0.0.1:<sim_port>).
+    let node_id = adapter
+        .commission(manual_payload(PASSCODE, DISCRIMINATOR), sim.addr())
+        .await
+        .expect("PASE -> Attestation -> CSR -> NOC -> CASE -> CommissioningComplete");
+    assert!(sim.is_commissioned());
+    assert!(!sim.fail_safe_armed());
+    wait_for_subscribed(&adapter, node_id).await;
+
+    // Verify VaultStore persisted the 5 fabric entries + 1 node record as RadioKey(matter),
+    // and that a RadioKeysOnly encrypted backup preserves all 6 entries.
+    let vault_meta = vault.list_metadata(Some(&adapter_principal)).unwrap();
+    assert_eq!(vault_meta.len(), 6);
+    for meta in &vault_meta {
+        assert_eq!(meta.kind, matter_radio_kind());
+        assert!(meta.allowed_hosts.is_empty());
+    }
+    let backup = vault
+        .export_encrypted_backup_with_params(
+            b"e2e-backup-pass",
+            BackupScope::RadioKeysOnly,
+            BackupKdfParams {
+                memory_kib: 1024,
+                iterations: 1,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+    let backup_target = Arc::new(VaultStore::in_memory());
+    let import_report = backup_target
+        .import_encrypted_backup(&backup, b"e2e-backup-pass")
+        .unwrap();
+    assert_eq!(import_report.radio_keys_imported, 6);
+    let restored_fabric_store = VaultFabricStore::new(backup_target, adapter_principal.clone());
+    assert!(restored_fabric_store.load_fabric().unwrap().is_some());
+    assert_eq!(restored_fabric_store.load_nodes().unwrap().len(), 1);
+
+    let light_path = config.endpoint_path(node_id, EP_LIGHT);
+    let lock_path = config.endpoint_path(node_id, EP_LOCK);
+    let cover_path = config.endpoint_path(node_id, EP_COVER);
+    let sensor_path = config.endpoint_path(node_id, EP_BRIDGED_SENSOR);
+
+    // Priming reports mount all endpoints and deliver initial Facts.
+    let initial_switch = harness
+        .next_fact_matching(&light_path, schemas::switch(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(initial_switch.payload, json!({ "on": false }));
+
+    let initial_temp = harness
+        .next_fact_matching(&sensor_path, schemas::temperature(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(initial_temp.payload["celsius"], 21.5);
+    assert!(
+        adapter
+            .handle()
+            .endpoint_projection(node_id, EP_BRIDGED_SENSOR)
+            .unwrap()
+            .bridged
+    );
+
+    // Toggle OnOff through Totem bus Request -> authoritative subscription Fact.
+    let on_resp = harness
+        .request(&light_path, schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(on_resp.schema, schemas::switch());
+    assert_eq!(on_resp.payload, json!({ "on": true }));
+
+    let on_fact = harness
+        .next_fact_matching(&light_path, schemas::switch(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(on_fact.payload, json!({ "on": true }));
+
+    // Verify Critical DoorLock & WindowCovering safety descriptors and isolation.
+    wait_for_path(&harness, &lock_path).await;
+    wait_for_path(&harness, &cover_path).await;
+    assert_eq!(
+        harness
+            .bus()
+            .schemas()
+            .get(&schemas::lock())
+            .unwrap()
+            .safety,
+        SafetyClass::Critical
+    );
+    assert_eq!(
+        harness
+            .bus()
+            .schemas()
+            .get(&schemas::cover())
+            .unwrap()
+            .safety,
+        SafetyClass::Critical
+    );
+    let lock_proj = adapter
+        .handle()
+        .endpoint_projection(node_id, EP_LOCK)
+        .unwrap();
+    assert_eq!(lock_proj.accepted, vec![schemas::lock()]);
+
+    // Standard switch@1 Request on the Critical DoorLock endpoint must fail closed.
+    let bypass = harness
+        .request(&lock_path, schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(bypass.schema, schemas::adapter_error());
+
+    // Pin Critical lock@1 grants and test mandatory TimedInvoke + zero optimistic Facts.
+    pin_critical_lock_grants(&harness, &adapter_principal, &lock_path);
+    harness.drain_events();
+
+    // Contradictory lock payload rejected before touching UDP.
+    let bad_lock = harness
+        .request(
+            &lock_path,
+            lock(),
+            json!({ "locked": false, "state": "locked" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_lock.schema, schemas::adapter_error());
+    assert_eq!(bad_lock.payload["code"], "contradictory_lock_state");
+    assert!(sim
+        .invocations()
+        .iter()
+        .all(|i| i.path.cluster != door_lock::ID));
+
+    // UnlockDoor: must travel as TimedInvoke and emit Fact only from subscription report.
+    let unlock_resp = harness
+        .request(&lock_path, lock(), json!({ "locked": false }))
+        .await
+        .unwrap();
+    assert_eq!(unlock_resp.schema, lock());
+    assert_eq!(unlock_resp.payload["locked"], false);
+
+    let lock_invocations: Vec<_> = sim
+        .invocations()
+        .into_iter()
+        .filter(|i| i.path.cluster == door_lock::ID)
+        .collect();
+    assert_eq!(lock_invocations.len(), 1);
+    assert!(
+        lock_invocations[0].timed,
+        "DoorLock UnlockDoor MUST be sent as a Matter TimedInvoke"
+    );
+
+    let unlock_fact = loop {
+        let ev = harness
+            .next_event_matching(&lock_path, lock(), WAIT)
+            .await
+            .unwrap();
+        if ev.kind == EventKind::Fact {
+            assert_ne!(
+                ev.causality.caused_by, unlock_resp.causality.caused_by,
+                "Critical lock must never emit an optimistic Fact caused by the Request"
+            );
+            break ev;
+        }
+    };
+    assert_eq!(unlock_fact.payload["locked"], false);
+    assert_eq!(unlock_fact.payload["state"], "unlocked");
+
+    // Pause subscription reports from the simulated node and send LockDoor:
+    // proves definitively that NO optimistic lock@1 Fact is emitted on invoke success.
+    harness.drain_events();
+    sim.pause_reports(true);
+    let lock_resp = harness
+        .request(&lock_path, lock(), json!({ "locked": true }))
+        .await
+        .unwrap();
+    assert_eq!(lock_resp.schema, lock());
+    assert_eq!(lock_resp.payload["locked"], true);
+
+    let premature = harness
+        .next_fact_matching(&lock_path, lock(), Duration::from_millis(150))
+        .await;
+    assert!(
+        premature.is_err(),
+        "Critical lock@1 must NEVER emit an optimistic Fact before device report arrives"
+    );
+
+    // Unpause reports -> real Matter ReportData arrives and emits authoritative locked Fact.
+    sim.pause_reports(false);
+    let locked_fact = harness
+        .next_fact_matching(&lock_path, lock(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(locked_fact.payload["locked"], true);
+    assert_eq!(locked_fact.payload["state"], "locked");
+
+    // Open a multi-admin commissioning window (always timed).
+    let window = adapter
+        .open_commissioning_window(node_id, CommissioningTimeout::new(180).unwrap())
+        .await
+        .unwrap();
+    assert!(sim.window_open());
+    let reparsed = ManualPairingCode::parse(&window.manual_code.digits()).unwrap();
+    assert_eq!(reparsed.passcode, window.manual_code.passcode);
+    assert_eq!(reparsed.discriminator, window.discriminator.short());
+    assert!(sim
+        .invocations()
+        .iter()
+        .any(|i| i.path.cluster.get() == 0x003C && i.timed));
+
+    // ---- Restart from the same VaultStore & reconnect via CASE Sigma2Resume ----
+    harness.shutdown();
+    drop(adapter);
+    drop(harness);
+
+    // Power-cycle the simulated node: sessions/subscriptions lost, fabric & resumption kept.
+    sim.reboot();
+    let resumptions_before = sim.resumptions();
+
+    let harness2 = TestHarness::new();
+    let adapter2 = NativeMatterAdapter::new(config.clone(), Arc::clone(&vault)).unwrap();
+    let _handle2 = harness2.mount_app(adapter2.app()).await.unwrap();
+
+    // Wait for CASE resumption + wildcard resubscription to finish automatically.
+    wait_for_subscribed(&adapter2, node_id).await;
+    assert_eq!(
+        sim.resumptions(),
+        resumptions_before + 1,
+        "restarted adapter must reconnect via CASE Sigma2Resume"
+    );
+    assert!(adapter2.is_reachable(node_id));
+
+    // Priming report on the resumed session delivers the persisted OnOff = true state.
+    let resumed_switch = harness2
+        .next_fact_matching(&light_path, schemas::switch(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(resumed_switch.payload, json!({ "on": true }));
+
+    // Toggle light off over the resumed CASE session.
+    let off_resp = harness2
+        .request(&light_path, schemas::switch(), json!({ "on": false }))
+        .await
+        .unwrap();
+    assert_eq!(off_resp.payload, json!({ "on": false }));
+    let off_fact = harness2
+        .next_fact_matching(&light_path, schemas::switch(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(off_fact.payload, json!({ "on": false }));
+
+    // Remove fabric from node and verify vault cleanup.
+    adapter2.remove_node(node_id).await.unwrap();
+    assert!(!sim.is_commissioned());
+    let store_after = VaultFabricStore::new(Arc::clone(&vault), adapter2.principal());
+    assert!(store_after.load_nodes().unwrap().is_empty());
+
+    harness2.shutdown();
+}
+
+#[tokio::test]
+async fn non_local_peer_addresses_are_rejected_fail_closed() {
+    let vault = Arc::new(VaultStore::in_memory());
+    let config = NativeMatterConfig::new("/matter", PaaTrustStore::new())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock());
+    let harness = TestHarness::new();
+    let adapter = NativeMatterAdapter::new(config, vault).unwrap();
+    let _handle = harness.mount_app(adapter.app()).await.unwrap();
+
+    let forbidden = [
+        "8.8.8.8:5540",
+        "1.1.1.1:5540",
+        "169.254.169.254:5540",
+        "[2001:4860:4860::8888]:5540",
+        "[fd00:ec2::254]:5540",
+        "[::ffff:8.8.8.8]:5540",
+        "127.0.0.1:0",
+    ];
+    for raw in forbidden {
+        let addr: SocketAddr = raw.parse().unwrap();
+        let err = adapter
+            .commission(manual_payload(PASSCODE, DISCRIMINATOR), addr)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, NativeMatterError::NonLocalAddress(_)),
+            "expected NonLocalAddress for {raw}, got {err:?}"
+        );
+    }
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn tampered_attestation_fails_closed_over_real_udp() {
+    // Case A: Untrusted PAA (empty trust store) fails closed and rolls back fail-safe.
+    let mut rng = DetRng::new(29);
+    let untrusted_sim =
+        UdpSimNode::spawn(29, SimulatedNode::new(default_sim_config(), &mut rng).unwrap()).await;
+
+    let vault_a = Arc::new(VaultStore::in_memory());
+    let config_a = NativeMatterConfig::new("/matter", PaaTrustStore::new())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock())
+        .with_commission_timeout(Duration::from_secs(6));
+    let harness_a = TestHarness::new();
+    let adapter_a = NativeMatterAdapter::new(config_a, Arc::clone(&vault_a)).unwrap();
+    let _handle_a = harness_a.mount_app(adapter_a.app()).await.unwrap();
+
+    let err_a = adapter_a
+        .commission(manual_payload(PASSCODE, DISCRIMINATOR), untrusted_sim.addr())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_a,
+            NativeMatterError::Controller(ControllerError::Attestation(
+                AttestationError::UntrustedPaa
+            ))
+        ),
+        "expected UntrustedPaa, got {err_a:?}"
+    );
+    assert!(!untrusted_sim.fail_safe_armed());
+    assert!(!untrusted_sim.is_commissioned());
+    assert!(VaultFabricStore::new(vault_a, adapter_a.principal())
+        .load_nodes()
+        .unwrap()
+        .is_empty());
+    harness_a.shutdown();
+
+    // Case B: Trusted PAA, but BasicInformation ProductId disagrees with DAC (tampered identity).
+    let mut tampered_node = SimulatedNode::new(default_sim_config(), &mut rng).unwrap();
+    tampered_node.set_attribute(
+        ConcreteAttributePath {
+            endpoint: EndpointId::new(0),
+            cluster: basic_information::ID,
+            attribute: basic_information::PRODUCT_ID,
+        },
+        TlvValue::UInt(0x9999),
+    );
+    let tampered_sim = UdpSimNode::spawn(31, tampered_node).await;
+
+    let vault_b = Arc::new(VaultStore::in_memory());
+    let config_b = NativeMatterConfig::new("/matter", tampered_sim.trust_store())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock())
+        .with_commission_timeout(Duration::from_secs(6));
+    let harness_b = TestHarness::new();
+    let adapter_b = NativeMatterAdapter::new(config_b, Arc::clone(&vault_b)).unwrap();
+    let _handle_b = harness_b.mount_app(adapter_b.app()).await.unwrap();
+
+    let err_b = adapter_b
+        .commission(manual_payload(PASSCODE, DISCRIMINATOR), tampered_sim.addr())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_b,
+            NativeMatterError::Controller(ControllerError::Attestation(
+                AttestationError::ReportedProductIdMismatch {
+                    dac: 0x8000,
+                    reported: 0x9999,
+                }
+            ))
+        ),
+        "expected ReportedProductIdMismatch, got {err_b:?}"
+    );
+    assert!(!tampered_sim.fail_safe_armed());
+    assert!(!tampered_sim.is_commissioned());
+    assert!(VaultFabricStore::new(vault_b, adapter_b.principal())
+        .load_nodes()
+        .unwrap()
+        .is_empty());
+    harness_b.shutdown();
+}
+
+#[tokio::test]
+async fn mounts_directly_via_totem_core_adapter_trait() {
+    let vault = Arc::new(VaultStore::in_memory());
+    let config = NativeMatterConfig::new("/matter", PaaTrustStore::new())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock());
+    let harness = TestHarness::new();
+    let adapter = Arc::new(NativeMatterAdapter::new(config, vault).unwrap());
+    let _handle = harness
+        .mount_adapter(Arc::clone(&adapter) as Arc<dyn Adapter>)
+        .await
+        .unwrap();
+    adapter.wait_ready().await.unwrap();
+    assert!(adapter.local_addr().is_some());
+    harness.shutdown();
+}
