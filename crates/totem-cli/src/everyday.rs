@@ -776,7 +776,7 @@ async fn run_action<W: Write, E: Write>(
     // to say it has; a script is not kept waiting.
     if let Some(progress) = progress.filter(|progress| !progress.arrived()) {
         if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-            let ended = wait_to_get_there(hub, device, &asked, std::time::Duration::from_secs(wait_secs.min(MAX_WAIT_TO_GET_THERE_SECS))).await;
+            let ended = wait_to_get_there(hub, device, &asked, std::time::Duration::from_millis(deadline_ms.min(MAX_WAIT_TO_GET_THERE_SECS * 1000))).await;
             let words = match ended {
                 Some(there) => there.words(&device.name),
                 None => progress.still_words(&device.name),
