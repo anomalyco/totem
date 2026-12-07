@@ -12,6 +12,9 @@
 //! | [`level_control`] | `0x0008` | brightness |
 //! | [`color_control`] | `0x0300` | hue and saturation, CIE xy, colour temperature |
 //!
+//! The everyday and safety-critical home clusters (door locks, window coverings, thermostats,
+//! sensors, power sources and bridged devices) live in [`home`] and are re-exported here.
+//!
 //! Commands implement [`ClusterCommand`]: a typed payload, its cluster and command ids,
 //! whether it must travel in a timed interaction, and the TLV fields both ways. Attribute
 //! values implement [`ClusterAttribute`]: decoding an attribute id the codec does not model
@@ -2617,3 +2620,11 @@ pub mod color_control {
         }
     }
 }
+
+pub mod home;
+
+pub use self::home::{
+    boolean_state, bridged_device_basic_information, door_lock, occupancy_sensing, power_source,
+    relative_humidity_measurement, temperature_measurement, thermostat, window_covering,
+    HalfPercent, Percent, Percent100ths, Temperature,
+};

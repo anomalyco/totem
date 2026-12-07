@@ -92,6 +92,7 @@
 
 pub mod adapter;
 pub mod codec;
+pub mod native;
 pub mod schemas;
 pub mod transport;
 pub mod zcl;
@@ -127,6 +128,12 @@ pub use schemas::{
 pub use transport::{
     ChannelTransport, ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError,
     DEFAULT_CHANNEL_CAPACITY,
+};
+pub use native::{
+    CoordinatorStatus, DeclaredNativeDevice, NativeByteStream, NativeProjector,
+    NativeZigbeeAdapter, NativeZigbeeConfig, NativeZigbeeShared, NetworkReadyInfo,
+    NetworkSlotName, StoredNetwork, VaultNetworkError, VaultNetworkStore,
+    DEFAULT_NETWORK_SECRET_NAME, ZIGBEE_RADIO_PROTOCOL,
 };
 pub use zcl::{
     attribute_field, decode_cluster_frame, ias_zone_fields, reports_to_fields, IasZoneKind,
