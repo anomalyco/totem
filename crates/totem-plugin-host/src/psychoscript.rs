@@ -85,6 +85,7 @@ pub struct Exports {
     pub identify: bool,
     pub poll: bool,
     pub decode_state: bool,
+    pub decode_event: bool,
     pub encode_command: bool,
 }
 
@@ -201,6 +202,7 @@ const DISPATCH_HEAD: &str = r#"
   identify: typeof identify === "function" ? identify : null,
   poll: typeof poll === "function" ? poll : null,
   decodeState: typeof decodeState === "function" ? decodeState : null,
+  decodeEvent: typeof decodeEvent === "function" ? decodeEvent : null,
   encodeCommand: typeof encodeCommand === "function" ? encodeCommand : null,
 };
 })((why) => { const e = new Error(String(why)); e.refused = true; throw e; });
@@ -232,6 +234,7 @@ try {
     case "identify": { const r = __codec.identify(__reply(__call.reply)); return { ok: r == null ? [] : Array.isArray(r) ? r : [r] }; }
     case "poll": return { ok: __wire(__codec.poll(__call.dev)) };
     case "decodeState": return { ok: __codec.decodeState(__call.dev, __reply(__call.reply)) ?? null };
+    case "decodeEvent": return { ok: __codec.decodeEvent(__call.dev, __reply(__call.reply)) ?? null };
     case "encodeCommand": return { ok: __wire(__codec.encodeCommand(__call.dev, __call.cmd)) };
   }
   return { error: "malformed", message: "unknown call" };
@@ -394,12 +397,25 @@ fn compile_problem(diagnostic: Diagnostic, source: &str, prelude_len: usize) -> 
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireMode {
+    Datagram,
+    TcpFrame,
+    Http,
+}
+
+impl WireMode {
+    fn is_bytes(self) -> bool {
+        matches!(self, Self::Datagram | Self::TcpFrame)
+    }
+}
+
 /// A `codec.js` compiled once, ready for the engine.
 pub struct PsychoScriptCodec {
     runtime: Runtime,
     compiled: Compiled,
     exports: Exports,
-    udp: bool,
+    wire_mode: WireMode,
     test_clock: Mutex<Option<TestClock>>,
 }
 
@@ -407,7 +423,7 @@ impl std::fmt::Debug for PsychoScriptCodec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PsychoScriptCodec")
             .field("exports", &self.exports)
-            .field("udp", &self.udp)
+            .field("wire_mode", &self.wire_mode)
             .finish()
     }
 }
@@ -490,11 +506,18 @@ impl PsychoScriptCodec {
         let compiled = runtime
             .compile(&program)
             .map_err(|diagnostic| compile_problem(diagnostic, source, prelude.len()))?;
+        let wire_mode = if derived.is_tcp() {
+            WireMode::TcpFrame
+        } else if matches!(derived.transport, Transport::Udp { .. }) {
+            WireMode::Datagram
+        } else {
+            WireMode::Http
+        };
         let mut codec = Self {
             runtime,
             compiled,
             exports: Exports::default(),
-            udp: matches!(derived.transport, Transport::Udp { .. }),
+            wire_mode,
             test_clock: Mutex::new(None),
         };
         let ctx = CodecContext {
@@ -514,6 +537,7 @@ impl PsychoScriptCodec {
             identify: has("identify"),
             poll: has("poll"),
             decode_state: has("decodeState"),
+            decode_event: has("decodeEvent"),
             encode_command: has("encodeCommand"),
         };
         codec.check_exports(derived)?;
@@ -532,8 +556,9 @@ impl PsychoScriptCodec {
             self.exports.identify,
             "codec.js needs function identify(reply): it says which devices a discovery reply describes",
         )?;
+        let has_stream = derived.http.stream.is_some();
         need(
-            self.exports.decode_state,
+            self.exports.decode_state || (has_stream && self.exports.decode_event),
             "codec.js needs function decodeState(dev, reply): it turns a reply into facts",
         )?;
         if derived.controls_devices {
@@ -542,7 +567,7 @@ impl PsychoScriptCodec {
                 "codec.js needs function encodeCommand(dev, cmd): a profile in plugin.toml takes requests",
             )?;
         }
-        if self.udp {
+        if self.wire_mode.is_bytes() {
             need(
                 self.exports.probe || derived.discovery.probe.is_some(),
                 "give [discovery] probe in plugin.toml, or function probe() in codec.js",
@@ -551,7 +576,7 @@ impl PsychoScriptCodec {
                 self.exports.poll || derived.poll.request.is_some(),
                 "give [poll] request in plugin.toml, or function poll(dev) in codec.js",
             )?;
-        } else {
+        } else if !has_stream {
             need(
                 self.exports.poll,
                 "codec.js needs function poll(dev): an [http] plugin builds its own poll request",
@@ -578,7 +603,7 @@ impl PsychoScriptCodec {
         ctx: &CodecContext,
     ) -> Result<Value, CodecError> {
         args.insert("op".to_string(), Value::String(op.to_string()));
-        args.insert("udp".to_string(), Value::Bool(self.udp));
+        args.insert("udp".to_string(), Value::Bool(self.wire_mode.is_bytes()));
         let options = ProgramOptions::new()
             .bindings([("__call", Data::from_json(&Value::Object(args)))])
             .random_seed(ctx.random_seed);
@@ -631,13 +656,17 @@ impl PsychoScriptCodec {
         if value.is_null() {
             return Ok(None);
         }
+        let wrap_bytes = |bytes: Vec<u8>| match self.wire_mode {
+            WireMode::TcpFrame => CodecRequest::Frame(bytes),
+            _ => CodecRequest::Datagram(bytes),
+        };
         if let Some(hex) = value.get("hex").and_then(Value::as_str) {
             return unhex(hex)
-                .map(|bytes| Some(CodecRequest::Datagram(bytes)))
-                .ok_or_else(|| malformed("the codec's datagram is not bytes"));
+                .map(|bytes| Some(wrap_bytes(bytes)))
+                .ok_or_else(|| malformed("the codec's frame is not bytes"));
         }
         if let Some(text) = value.get("text").and_then(Value::as_str) {
-            return Ok(Some(CodecRequest::Datagram(text.as_bytes().to_vec())));
+            return Ok(Some(wrap_bytes(text.as_bytes().to_vec())));
         }
         let http = value
             .get("http")
@@ -718,7 +747,7 @@ impl CodecRunner for PsychoScriptCodec {
             .call("probe", Map::new(), ctx)
             .and_then(|v| self.request(v))
         {
-            Ok(Some(CodecRequest::Datagram(bytes))) => Some(bytes),
+            Ok(Some(CodecRequest::Datagram(bytes) | CodecRequest::Frame(bytes))) => Some(bytes),
             Ok(_) => None,
             Err(err) => {
                 tracing::warn!(error = %err, "the codec's probe failed");
@@ -760,6 +789,9 @@ impl CodecRunner for PsychoScriptCodec {
         reply: &[u8],
         ctx: &CodecContext,
     ) -> Result<FactMap, CodecError> {
+        if !self.exports.decode_state {
+            return Ok(FactMap::new());
+        }
         let mut args = Map::new();
         args.insert("dev".to_string(), Self::device(dev));
         args.insert("reply".to_string(), reply_value(reply));
@@ -767,6 +799,25 @@ impl CodecRunner for PsychoScriptCodec {
             Value::Null => Ok(FactMap::new()),
             Value::Object(map) => Ok(map.into_iter().filter(|(_, v)| !v.is_null()).collect()),
             _ => Err(malformed("decodeState must give an object of facts")),
+        }
+    }
+
+    fn decode_event(
+        &self,
+        dev: &Device,
+        frame: &[u8],
+        ctx: &CodecContext,
+    ) -> Result<FactMap, CodecError> {
+        if !self.exports.decode_event {
+            return self.decode_state(dev, frame, ctx);
+        }
+        let mut args = Map::new();
+        args.insert("dev".to_string(), Self::device(dev));
+        args.insert("reply".to_string(), reply_value(frame));
+        match self.call("decodeEvent", args, ctx)? {
+            Value::Null => Ok(FactMap::new()),
+            Value::Object(map) => Ok(map.into_iter().filter(|(_, v)| !v.is_null()).collect()),
+            _ => Err(malformed("decodeEvent must give an object of facts")),
         }
     }
 

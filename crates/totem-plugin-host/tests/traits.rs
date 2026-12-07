@@ -50,13 +50,29 @@ fn a_typo_suggests_the_standard_trait() {
 }
 
 #[test]
-fn button_is_not_a_standard_trait() {
-    let profile = DeviceProfile::new("remote", ["button"]).unwrap();
-    assert_eq!(
-        refused(&profile),
-        "'button' is not a standard trait yet: a press is a moment, and a polled device cannot report one"
-    );
-    assert!(standard_trait("button").is_none());
+fn generic_and_stateless_traits_are_supported() {
+    let profile = DeviceProfile::new("panel", ["number", "select", "button"]).unwrap();
+    validate_profile(&profile).unwrap();
+
+    let number = standard_trait("number").expect("number trait exists");
+    assert!(number.accepts_requests);
+    assert!(!number.actuates);
+
+    let select = standard_trait("select").expect("select trait exists");
+    assert!(select.accepts_requests);
+    assert!(!select.actuates);
+
+    let button = standard_trait("button").expect("button trait exists");
+    assert!(!button.accepts_requests);
+    assert!(!button.actuates);
+
+    assert!(!totem_plugin_host::traits::is_retained_trait("button"));
+    assert!(totem_plugin_host::traits::is_retained_trait("number"));
+    assert!(totem_plugin_host::traits::is_retained_trait("select"));
+    assert!(totem_plugin_host::traits::is_retained_trait("switch"));
+
+    assert_eq!(names(&profile.accepts()), vec!["number@1", "select@1"]);
+    assert!(!profile.actuates());
 }
 
 #[test]

@@ -430,10 +430,12 @@ impl<'a> Replay<'a> {
 
 fn describe(request: &CodecRequest) -> String {
     match request {
-        CodecRequest::Datagram(bytes) => match std::str::from_utf8(bytes) {
-            Ok(text) => format!("'{text}'"),
-            Err(_) => format!("hex {}", hex(bytes)),
-        },
+        CodecRequest::Datagram(bytes) | CodecRequest::Frame(bytes) => {
+            match std::str::from_utf8(bytes) {
+                Ok(text) => format!("'{text}'"),
+                Err(_) => format!("hex {}", hex(bytes)),
+            }
+        }
         CodecRequest::Http(call) => describe_http(call),
     }
 }
@@ -460,12 +462,18 @@ fn compare_sends(
     let differ = |want: String| Err(format!("sent {}, expected {want}", describe(request)));
     match (request, sends, sends_hex) {
         (_, None, None) => Ok(()),
-        (CodecRequest::Datagram(bytes), None, Some(want)) => match unhex(want) {
-            Some(want_bytes) if &want_bytes == bytes => Ok(()),
-            Some(want_bytes) => differ(format!("hex {}", hex(&want_bytes))),
-            None => Err("sends_hex is not hex".to_string()),
-        },
-        (CodecRequest::Datagram(bytes), Some(Sends::Text(want)), None) => {
+        (CodecRequest::Datagram(bytes) | CodecRequest::Frame(bytes), None, Some(want)) => {
+            match unhex(want) {
+                Some(want_bytes) if &want_bytes == bytes => Ok(()),
+                Some(want_bytes) => differ(format!("hex {}", hex(&want_bytes))),
+                None => Err("sends_hex is not hex".to_string()),
+            }
+        }
+        (
+            CodecRequest::Datagram(bytes) | CodecRequest::Frame(bytes),
+            Some(Sends::Text(want)),
+            None,
+        ) => {
             if bytes == want.as_bytes() {
                 Ok(())
             } else {

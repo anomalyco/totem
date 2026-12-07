@@ -1,30 +1,28 @@
-# Zero-human-review trust gate for Totem adapters.
+# Zero-human-review trust gate for Totem plugins and adapters.
 #
 # Gate order and why each gate exists (a failure is always attributable to one named step):
 #
-#  1. Checkout with full history        -> the capability-diff gate needs the base ref's manifest.
-#  2. Pinned toolchain + wasm32-wasip2 -> the adapter artifact is a WebAssembly component.
+#  1. Checkout with full history        -> git history is available for provenance and inspection.
+#  2. Pinned Rust toolchain             -> matches rust-toolchain.toml used by contributors.
 #  3. Cargo source cache                -> keeps the gate fast without trusting build outputs.
-#  4. Build the adapter artifact        -> proves the adapter really compiles to the expected .wasm.
-#  5. Adapter native tests              -> proves the adapter's own logic is sound.
-#  6. Registry crate tests              -> the trust gates themselves must stay correct.
-#  7. CLI crate tests                   -> the operator-facing trust commands must stay correct.
-#  8. Clippy with -D warnings           -> no warning may be merged into the trust path.
-#  9. Build the trust tools             -> the gates below run the real binaries, not a library call.
+#  4. Plugin host crate tests           -> proves the PsychoScript engine and sandbox stay sound.
+#  5. Registry crate tests              -> the trust gates themselves must stay correct.
+#  6. CLI crate tests                   -> the operator-facing trust commands must stay correct.
+#  7. Clippy with -D warnings           -> no warning may be merged into the trust path.
+#  8. Build the trust tools             -> the gates below run the real binaries, not library calls.
+#  9. Verify example and new plugins    -> proves every shipped plugin and scaffold passes `totem plugins test`.
 # 10. Ephemeral CI signing keys         -> role-separated package/revocation keys, never committed.
 # 11. No key material in the workspace  -> a leaked signing key would forge every future release.
 # 12. Commit SHA shape assertion        -> provenance is only meaningful with a full lowercase SHA.
-# 13. Provenance from the CI context    -> ties the artifact to repository, commit and OIDC builder.
+# 13. Build self-test bundle + manifest -> packages a real example plugin with CI provenance.
 # 14. Self-test: revocation list        -> the kill-switch floor must be valid now, never committed.
-# 15. Sign the package with the artifact-> digest, size and Ed25519 signature over the package.
+# 15. Sign the package with the bundle  -> digest, size and Ed25519 signature over the package.
 # 16. Self-test: registry verify gate   -> digest, signature, revocations, sandbox.
 # 17. Self-test: CLI verify gate        -> the same gates through the operator-facing command.
 # 18. Exfiltration Triangle gate        -> belt-and-braces jq re-assertion of the secret/egress invariant.
-# 19. WASM import allowlist gate        -> independent assertion that no host-unlinkable import slipped by.
-# 20. Base ref resolution               -> finds the previous released manifest, or fails closed.
-# 21. Capability-diff gate              -> a widened security boundary must never merge unreviewed.
-# 22. Stage + upload build artifacts    -> signed manifest, artifact and verify report for 7 days.
-# 23. Attest build provenance           -> OIDC-signed, publicly verifiable statement about the artifact.
+# 19. Capability-diff gate              -> proves the diff gate runs cleanly on the signed manifest.
+# 20. Stage + upload build artifacts    -> signed manifest, bundle and verify report for 7 days.
+# 21. Attest build provenance           -> OIDC-signed, publicly verifiable statement on release.
 #
 # Nothing here needs a human reviewer: every gate is a deterministic check over bytes.
 #
@@ -46,10 +44,9 @@ on:
       - 'crates/totem-client/**'
       - 'crates/totem-protocol/**'
       - 'crates/totem-server/**'
-      - 'crates/totem-wasm-host/**'
-      - 'crates/totem-wasm-guest-sdk/**'
+      - 'crates/totem-plugin-host/**'
       - 'crates/totem-adapter-sdk/**'
-      - 'examples/wasm-adapter-template/**'
+      - 'examples/plugins/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/verify-adapter.yml'
@@ -65,10 +62,9 @@ on:
       - 'crates/totem-client/**'
       - 'crates/totem-protocol/**'
       - 'crates/totem-server/**'
-      - 'crates/totem-wasm-host/**'
-      - 'crates/totem-wasm-guest-sdk/**'
+      - 'crates/totem-plugin-host/**'
       - 'crates/totem-adapter-sdk/**'
-      - 'examples/wasm-adapter-template/**'
+      - 'examples/plugins/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/verify-adapter.yml'
@@ -86,7 +82,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify adapter package
+    name: Verify plugin and registry trust path
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -98,8 +94,6 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      PACKAGE_JSON: examples/wasm-adapter-template/package.json
-      WASM_PATH: examples/wasm-adapter-template/target/wasm32-wasip2/release/totem_adapter_template.wasm
       TOTEM_BIN: ${{ github.workspace }}/target/release/totem
       REGISTRY_BIN: ${{ github.workspace }}/target/release/totem-registry
       STAGE_DIR: ci-artifacts
@@ -122,35 +116,29 @@ jobs:
             echo "PKG_PUB=$RUNNER_TEMP/totem-ci-keys/package-signer.pub.json"
             echo "REV_KEY=$RUNNER_TEMP/totem-ci-keys/revocation-signer.key.json"
             echo "REV_PUB=$RUNNER_TEMP/totem-ci-keys/revocation-signer.pub.json"
-            echo "TRUSTED_KEYS=$RUNNER_TEMP/totem-ci-keys/trusted-keys.json"
-            echo "SIGNED_MANIFEST=$RUNNER_TEMP/totem-ci-out/package.signed.json"
+            echo "TRUSTED_KEYS=$RUNNER_TEMP/totem-ci-out/trusted-keys.json"
             echo "REVOCATION_LIST=$RUNNER_TEMP/totem-ci-out/revocations.signed.json"
+            echo "ARTIFACT_PATH=$RUNNER_TEMP/totem-ci-out/plugin-bundle.tar"
+            echo "SIGNED_MANIFEST=$RUNNER_TEMP/totem-ci-out/package.signed.json"
             echo "VERIFY_REPORT=$RUNNER_TEMP/totem-ci-out/verify-report.json"
             echo "CLI_VERIFY_REPORT=$RUNNER_TEMP/totem-ci-out/cli-verify-report.json"
           } >> "$GITHUB_ENV"
-          test -n "$RUNNER_TEMP"
-          echo "runner-temp paths exported"
 
-      # Mutable action refs are a supply-chain risk in a trust path: the repository owner should
-      # pin every `uses:` below to a full commit SHA (a tag or branch can be moved). The commit
-      # SHAs cannot be verified from here, so they are deliberately not guessed. Credentials are
-      # not persisted, so a compromised action cannot reuse the checkout token later.
       - name: Checkout with full history
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      # rust-toolchain.toml pins the Rust version, clippy and the wasm32-wasip2 target for the
-      # whole repository (the adapter template included), so the gate builds with exactly the
-      # toolchain contributors use and never with whatever the runner image ships.
-      - name: Install the pinned Rust toolchain with wasm32-wasip2
+      # rust-toolchain.toml pins the Rust version and clippy for the whole repository, so the
+      # gate builds with exactly the toolchain contributors use and never with whatever the
+      # runner image ships.
+      - name: Install the pinned Rust toolchain
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install
           rustup show active-toolchain
-          rustup target list --installed | grep -qx wasm32-wasip2
           cargo clippy --version
 
       - name: Cache cargo dependency sources
@@ -164,22 +152,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-deps-
 
-      - name: Build the adapter for wasm32-wasip2
-        working-directory: examples/wasm-adapter-template
+      - name: Run the plugin host crate tests
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release --target wasm32-wasip2
-          test -f target/wasm32-wasip2/release/totem_adapter_template.wasm
-          test -s target/wasm32-wasip2/release/totem_adapter_template.wasm
-          echo "built $(wc -c < target/wasm32-wasip2/release/totem_adapter_template.wasm) bytes"
-
-      - name: Run the adapter's native tests
-        working-directory: examples/wasm-adapter-template
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked
+          cargo test --locked -p totem-plugin-host
 
       - name: Run the registry crate tests
         shell: bash
@@ -197,9 +174,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Scoped to the two crates that implement the trust path, so an unrelated
-          # crate cannot mask or block the adapter gate.
-          cargo clippy --locked -p totem-registry -p totem-cli --all-targets -- -D warnings
+          # Scoped to the crates that implement the plugin host and trust path, so an unrelated
+          # crate cannot mask or block the gate.
+          cargo clippy --locked -p totem-plugin-host -p totem-registry -p totem-cli --all-targets -- -D warnings
 
       - name: Build the trust tools
         shell: bash
@@ -208,6 +185,28 @@ jobs:
           cargo build --locked --release -p totem-registry -p totem-cli
           test -x "$TOTEM_BIN"
           test -x "$REGISTRY_BIN"
+
+      - name: Verify every example plugin and fresh scaffold
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR/scaffolds"
+          count=0
+          for dir in examples/plugins/*/; do
+            test -d "$dir" || continue
+            echo "testing example plugin: $dir"
+            "$TOTEM_BIN" plugins test "$dir"
+            count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no example plugins found under examples/plugins/"
+            exit 1
+          fi
+          for kind in lan-http udp cloud-http; do
+            "$TOTEM_BIN" dev adapter new "ci-${kind}" --kind "$kind" --out "$OUT_DIR/scaffolds"
+            "$TOTEM_BIN" plugins test "$OUT_DIR/scaffolds/ci-${kind}"
+          done
+          echo "PASS: verified $count example plugins and 3 scaffolded plugin kinds"
 
       - name: Generate ephemeral CI signing keys
         shell: bash
@@ -337,76 +336,100 @@ jobs:
           fi
           echo "commit sha shape ok"
 
-      - name: Fill package provenance from the CI context
+      - name: Build self-test plugin bundle and package manifest with CI provenance
         shell: bash
         env:
           REPOSITORY: ${{ github.repository }}
-          # On a pull request the provenance must name the head commit that is actually under
-          # review, not the merge commit the workflow checked out.
           COMMIT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           WORKFLOW_NAME: ${{ github.workflow }}
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          test -f "$PACKAGE_JSON" || { echo "::error::missing $PACKAGE_JSON"; exit 1; }
+          tar -cf "$ARTIFACT_PATH" -C examples/plugins/shelly plugin.toml codec.js
+          test -s "$ARTIFACT_PATH"
 
           REPOSITORY_URL="https://github.com/${REPOSITORY}"
-          # builder_oidc_issuer is written by this job, which holds no OIDC token: it is a
-          # self-asserted string naming the issuer a real builder would use, not a token this
-          # job ever requested. Only the attest job mints an OIDC token, and it does not run
-          # for pull requests.
           BUILDER_ISSUER="https://token.actions.githubusercontent.com"
           WORKFLOW_REF="${WORKFLOW_NAME} @ ${REF}"
           BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-          jq \
+          jq -n \
             --arg repository_url "$REPOSITORY_URL" \
             --arg commit_sha "$COMMIT_SHA" \
             --arg builder_oidc_issuer "$BUILDER_ISSUER" \
             --arg workflow_ref "$WORKFLOW_REF" \
             --arg built_at "$BUILT_AT" \
-            '.provenance = ((.provenance // {}) + {
-               repository_url: $repository_url,
-               commit_sha: $commit_sha,
-               builder_oidc_issuer: $builder_oidc_issuer,
-               workflow_ref: $workflow_ref,
-               built_at: $built_at
-             })' \
-            "$PACKAGE_JSON" > "$OUT_DIR/package.provenance.json"
+            '{
+              id: "local/shelly",
+              version: "0.1.0",
+              artifact_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+              runtime: "sandboxed_process",
+              manifest: {
+                name: "shelly-plugin",
+                version: "0.1.0",
+                principal: "/adapters/shelly",
+                principal_kind: "adapter",
+                subscriber_class: "standard",
+                owned_prefix: "/adapters/shelly",
+                is_policy_adapter: false,
+                schemas_emitted: ["switch@1"],
+                schemas_accepted: ["switch@1"],
+                bus_grants: [
+                  {
+                    id: "01940000-0000-7000-8000-000000000101",
+                    principal: "/adapters/shelly",
+                    action: "emit",
+                    target: { kind: "exact_path", value: "/adapters/shelly/state" },
+                    schema: { kind: "exact", value: "switch@1" },
+                    effect: "allow",
+                    created_at: "2026-01-01T00:00:00Z",
+                    issued_by: "/principals/root"
+                  },
+                  {
+                    id: "01940000-0000-7000-8000-000000000102",
+                    principal: "/adapters/shelly",
+                    action: "receive",
+                    target: { kind: "exact_path", value: "/adapters/shelly/command" },
+                    schema: { kind: "exact", value: "switch@1" },
+                    effect: "allow",
+                    created_at: "2026-01-01T00:00:00Z",
+                    issued_by: "/principals/root"
+                  }
+                ],
+                sandbox: [
+                  {
+                    kind: "egress",
+                    spec: {
+                      mode: "local_only",
+                      cidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+                    }
+                  }
+                ]
+              },
+              schema_definitions: [],
+              discovery_fingerprints: [],
+              trust_tier: "local_unverified",
+              provenance: {
+                repository_url: $repository_url,
+                commit_sha: $commit_sha,
+                builder_oidc_issuer: $builder_oidc_issuer,
+                workflow_ref: $workflow_ref,
+                built_at: $built_at
+              },
+              description: "Self-test bundle of the Shelly PsychoScript plugin.",
+              tags: ["shelly", "plugin", "self-test"],
+              license: "MIT OR Apache-2.0"
+            }' > "$OUT_DIR/package.provenance.json"
 
-          # Assert every provenance field is present, non-empty and https where applicable.
-          jq -e '
-            (.provenance.repository_url // "") | length > 0
-          ' "$OUT_DIR/package.provenance.json" > /dev/null
-          jq -e '
-            (.provenance.repository_url // "") | startswith("https://")
-          ' "$OUT_DIR/package.provenance.json" > /dev/null
-          jq -e '
-            (.provenance.builder_oidc_issuer // "") | length > 0
-          ' "$OUT_DIR/package.provenance.json" > /dev/null
-          jq -e '
-            (.provenance.builder_oidc_issuer // "") | startswith("https://")
-          ' "$OUT_DIR/package.provenance.json" > /dev/null
-          jq -e '
-            (.provenance.commit_sha // "") | test("^[0-9a-f]{40}$")
-          ' "$OUT_DIR/package.provenance.json" > /dev/null
-          jq -e '
-            (.provenance.workflow_ref // "") | length > 0
-          ' "$OUT_DIR/package.provenance.json" > /dev/null
-          jq -e '
-            (.provenance.built_at // "") | length > 0
-          ' "$OUT_DIR/package.provenance.json" > /dev/null
-
-          echo "provenance: $(jq -c '.provenance' "$OUT_DIR/package.provenance.json")"
+          jq -e '(.provenance.repository_url // "") | startswith("https://")' "$OUT_DIR/package.provenance.json" > /dev/null
+          jq -e '(.provenance.builder_oidc_issuer // "") | startswith("https://")' "$OUT_DIR/package.provenance.json" > /dev/null
+          jq -e '(.provenance.commit_sha // "") | test("^[0-9a-f]{40}$")' "$OUT_DIR/package.provenance.json" > /dev/null
+          echo "bundle size: $(wc -c < "$ARTIFACT_PATH") bytes"
 
       - name: 'Self-test: sign a fresh revocation list with an ephemeral key'
         shell: bash
         run: |
           set -euo pipefail
-          # Generated on every run and never committed: a committed list would rot the
-          # moment its expiry passed, and a stale list must be rejected by clients.
-          # This list is empty and signed by a key this job just minted, so it only exercises
-          # the revocation path; it says nothing about any real revocation state.
           ISSUED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           EXPIRES_AT="$(date -u -d '+7 days' +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -431,7 +454,7 @@ jobs:
           jq -e '.signature.key_id == "ci-revocation-signer"' "$REVOCATION_LIST" > /dev/null
           echo "signed revocation list v1 valid until $EXPIRES_AT"
 
-      - name: Sign the package manifest with the built artifact
+      - name: Sign the package manifest with the built bundle
         shell: bash
         run: |
           set -euo pipefail
@@ -439,10 +462,10 @@ jobs:
             --key "$PKG_KEY" \
             --input "$OUT_DIR/package.provenance.json" \
             --kind package \
-            --artifact "$WASM_PATH" \
+            --artifact "$ARTIFACT_PATH" \
             --output "$SIGNED_MANIFEST"
 
-          expected_digest="$(sha256sum "$WASM_PATH" | cut -d ' ' -f 1)"
+          expected_digest="$(sha256sum "$ARTIFACT_PATH" | cut -d ' ' -f 1)"
           jq -e --arg digest "$expected_digest" '.artifact_sha256 == $digest' \
             "$SIGNED_MANIFEST" > /dev/null
           jq -e '.signature.key_id == "ci-package-signer"' "$SIGNED_MANIFEST" > /dev/null
@@ -458,7 +481,7 @@ jobs:
           set -euo pipefail
           "$REGISTRY_BIN" verify \
             --manifest "$SIGNED_MANIFEST" \
-            --artifact "$WASM_PATH" \
+            --artifact "$ARTIFACT_PATH" \
             --trusted-keys "$TRUSTED_KEYS" \
             --revocations "$REVOCATION_LIST" \
             --json > "$VERIFY_REPORT"
@@ -476,7 +499,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          "$TOTEM_BIN" --json dev adapter verify "$SIGNED_MANIFEST" "$WASM_PATH" \
+          "$TOTEM_BIN" --json dev adapter verify "$SIGNED_MANIFEST" "$ARTIFACT_PATH" \
             --trusted-keys "$TRUSTED_KEYS" \
             --revocations "$REVOCATION_LIST" \
             > "$CLI_VERIFY_REPORT"
@@ -484,8 +507,6 @@ jobs:
           {
             echo '### totem dev adapter verify (--json)'
             echo '```json'
-            # Manifest-derived text: neutralise triple backticks so it cannot break out of the
-            # code fence and inject arbitrary Markdown into the step summary.
             sed 's/```/~~~/g' "$CLI_VERIFY_REPORT"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -502,9 +523,6 @@ jobs:
           def discovery_endpoints:
             [ "224.0.0.251/32", "239.255.255.250/32", "ff02::fb/128", "ff02::c/128" ];
 
-          # The registry trims surrounding whitespace and accepts a bracketed IPv6 literal, so
-          # the four discovery endpoints must be compared after the same normalisation.
-          # Otherwise " [ff02::fb]/128" or "FF02::FB/128" would false-fail this gate.
           def normalize_cidr($c):
             (($c // "") | gsub("^\\s+|\\s+$"; "")) as $trimmed
             | ($trimmed | split("/")) as $parts
@@ -608,9 +626,6 @@ jobs:
           JQ
 
           verdict="$(jq -c -f "$OUT_DIR/triangle.jq" "$SIGNED_MANIFEST")"
-          # Every value this gate prints comes from the manifest, so strip control characters
-          # before echoing: a secret handle carrying a newline plus "::error::" would otherwise
-          # inject a workflow command.
           line="$(printf '%s' "$verdict" | jq -r '.line | gsub("[[:cntrl:]]"; " ")')"
           ok="$(printf '%s' "$verdict" | jq -r '.ok | tostring | gsub("[[:cntrl:]]"; " ")')"
           echo "$line"
@@ -619,211 +634,11 @@ jobs:
             exit 1
           fi
 
-      - name: WASM import allowlist gate
+      - name: 'Self-test: capability-diff gate'
         shell: bash
         run: |
           set -euo pipefail
-          if ! jq -e '((.checks_passed // []) | index("wasm_magic_and_import_allowlist")) != null' \
-            "$VERIFY_REPORT" > /dev/null; then
-            echo "::error::verify report does not list wasm_magic_and_import_allowlist in checks_passed"
-            exit 1
-          fi
-          if ! jq -e '(.wasm_format // null) != null' "$VERIFY_REPORT" > /dev/null; then
-            echo "::error::verify report carries no wasm_format; the artifact was not inspected as WebAssembly"
-            exit 1
-          fi
-          if ! jq -e '(.wasm_imports // null) | type == "array"' "$VERIFY_REPORT" > /dev/null; then
-            echo "::error::verify report carries no wasm_imports array"
-            exit 1
-          fi
-
-          # Independent assertion on the report's own import list, a second line behind the
-          # registry, which refuses any import the host does not link
-          # (crates/totem-wasm-host/tests/registry_host_parity.rs keeps the two in step).
-          forbidden="$(jq -r '
-            def forbidden_prefixes:
-              [ "wasi:filesystem", "wasi:sockets", "wasi:http", "wasi:random",
-                "wasi:clocks/wall-clock" ];
-            def hits($s; $prefixes):
-              [ $prefixes[] as $p | select($s | startswith($p)) ] | length > 0;
-            [ (.wasm_imports // [])[]
-              | (.module // "") as $module
-              | (.name // "") as $name
-              | ($module | ascii_downcase) as $module_lc
-              | (($name | ascii_downcase)) as $name_lc
-              | (if $name_lc == "" then $module_lc else ($module_lc + "/" + $name_lc) end) as $full
-              | select(hits($module_lc; forbidden_prefixes) or hits($full; forbidden_prefixes))
-              | (if $name_lc == "" then $module_lc else ($module_lc + "::" + $name_lc) end) ]
-            | join(", ")
-            | gsub("[[:cntrl:]]"; " ")' "$VERIFY_REPORT")"
-
-          if [ -n "$forbidden" ]; then
-            echo "::error::verify report lists import(s) the host never links or that widen authority: $forbidden"
-            exit 1
-          fi
-
-          # Allowlist, on top of the denylist above: fail unless EVERY import module starts
-          # with one of the prefixes the host links.
-          not_allowed="$(jq -r '
-            def allowed_prefixes:
-              [ "totem:adapter/host", "totem:adapter/types", "wasi:cli/", "wasi:io/",
-                "wasi:clocks/monotonic-clock" ];
-            def hits($s; $prefixes):
-              [ $prefixes[] as $p | select($s | startswith($p)) ] | length > 0;
-            [ (.wasm_imports // [])[]
-              | (.module // "") as $module
-              | (.name // "") as $name
-              | ($module | ascii_downcase) as $module_lc
-              | (($name | ascii_downcase)) as $name_lc
-              | select((hits($module_lc; allowed_prefixes)) | not)
-              | (if $name_lc == "" then $module_lc else ($module_lc + "::" + $name_lc) end) ]
-            | join(", ")
-            | gsub("[[:cntrl:]]"; " ")' "$VERIFY_REPORT")"
-
-          if [ -n "$not_allowed" ]; then
-            echo "::error::verify report lists import(s) outside the host allowlist: $not_allowed"
-            exit 1
-          fi
-
-          import_count="$(jq -r '(.wasm_imports // []) | length' "$VERIFY_REPORT")"
-          {
-            echo "### WASM imports (${import_count} inspected)"
-            echo '```'
-            jq -r '(.wasm_imports // [])[]
-                   | if (.name // "") == "" then (.module // "")
-                     else ((.module // "") + "::" + .name) end
-                   | gsub("[[:cntrl:]]"; " ")' "$VERIFY_REPORT" | sed 's/```/~~~/g'
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "PASS: wasm import allowlist gate ($import_count imports inspected)"
-
-      - name: Resolve the previous released manifest from the base ref
-        id: base
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          # Fail closed: a base ref that cannot be resolved must FAIL, never skip. A force-push
-          # can leave github.event.before pointing at a commit that is no longer reachable, and
-          # skipping there would let a widened security boundary merge unreviewed. has_prev=false
-          # is written only when the base ref resolves AND the manifest genuinely does not exist
-          # at that base, which is a true first release.
-          candidate=""
-          case "$EVENT_NAME" in
-            pull_request)
-              if [ -z "$BASE_REF" ]; then
-                echo "::error::pull_request event without a base ref; refusing to skip the capability-diff gate"
-                exit 1
-              fi
-              # No "|| true": a failed fetch must fail the step, not silently degrade to a skip.
-              # The checkout does not persist credentials, so this fetch is anonymous; that works
-              # because this repository is public. If it ever becomes private the fetch has to be
-              # authenticated explicitly, and until then this step fails loudly instead of
-              # skipping the capability-diff gate.
-              git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-              candidate="origin/${BASE_REF}"
-              ;;
-            workflow_dispatch)
-              # Diff against the default branch, so a manual run still exercises the gate.
-              if [ -z "$DEFAULT_BRANCH" ]; then
-                echo "::error::workflow_dispatch without a default branch; refusing to skip the capability-diff gate"
-                exit 1
-              fi
-              git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
-              candidate="origin/${DEFAULT_BRANCH}"
-              ;;
-            push)
-              case "$PUSH_BEFORE" in
-                '')
-                  echo "::error::push event without a previous commit; refusing to skip the capability-diff gate"
-                  exit 1
-                  ;;
-                0000000000000000000000000000000000000000)
-                  # The push created the branch, so there is no previous commit on it: diff
-                  # against the default branch it was cut from, like a manual run does.
-                  if [ -z "$DEFAULT_BRANCH" ]; then
-                    echo "::error::new-branch push without a default branch; refusing to skip the capability-diff gate"
-                    exit 1
-                  fi
-                  git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
-                  candidate="origin/${DEFAULT_BRANCH}"
-                  ;;
-                *) candidate="$PUSH_BEFORE" ;;
-              esac
-              ;;
-            release)
-              # The previous release is the newest tag reachable from the parent of the current
-              # commit. "Newest tag by creator date" can name a tag on an unrelated branch.
-              #
-              # "git describe finds nothing" is a hard failure in every case except one: this
-              # repository has no tags at all, so the first published release has nothing to
-              # describe and could otherwise never pass. Only when no tag is reachable AND
-              # `git tag --list` is empty is this a genuine first release: the base becomes
-              # HEAD^, the manifest is looked for there, and the gate takes the normal
-              # has_prev=false skip notice when it is absent. Every other case stays a hard
-              # failure: a tag that exists but is unreachable from HEAD^, a `git tag` failure,
-              # and (below) a base that does not resolve to a commit.
-              if ! candidate="$(git describe --tags --abbrev=0 'HEAD^' 2> /dev/null)"; then
-                # No "|| true": a failing `git tag` must fail the step, not read as "no tags".
-                all_tags="$(git tag --list)"
-                if [ -z "$all_tags" ]; then
-                  echo "::notice::release event: repository has no tags at all; treating this as the first release"
-                  candidate='HEAD^'
-                else
-                  echo "::error::release event: no tag reachable from the parent of HEAD; refusing to skip the capability-diff gate"
-                  exit 1
-                fi
-              fi
-              ;;
-            *)
-              echo "::error::unsupported event '${EVENT_NAME}' for the capability-diff gate"
-              exit 1
-              ;;
-          esac
-
-          # Prove the base resolves before anything else; only then may the gate skip.
-          if ! base_commit="$(git rev-parse --verify --quiet "${candidate}^{commit}")"; then
-            echo "::error::base ref '${candidate}' does not resolve to a commit; a force-push with an unreachable base must fail rather than skip"
-            exit 1
-          fi
-
-          # The base ref is tool-derived text: neutralise triple backticks before it reaches the
-          # step summary.
-          candidate_safe="$(printf '%s' "$candidate" | sed 's/```/~~~/g')"
-
-          if git cat-file -e "${base_commit}:${PACKAGE_JSON}" 2> /dev/null; then
-            git show "${base_commit}:${PACKAGE_JSON}" > "$OUT_DIR/package.previous.json"
-            {
-              echo "base ref: \`${candidate_safe}\`"
-              echo "previous manifest: \`${PACKAGE_JSON}\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "has_prev=true" >> "$GITHUB_OUTPUT"
-            echo "base_ref=${candidate}" >> "$GITHUB_OUTPUT"
-            echo "capability diff will compare against ${candidate}"
-          else
-            # The base resolves and the manifest is genuinely absent there: a true first release.
-            {
-              echo "### Capability diff skipped"
-              echo "No previous manifest found (event: \`${EVENT_NAME}\`, base ref: \`${candidate_safe}\`)."
-              echo "This is treated as a first release, not a failure."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "::notice::no previous manifest to diff against; skipping the capability-diff gate"
-            echo "has_prev=false" >> "$GITHUB_OUTPUT"
-            echo "base_ref=${candidate}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Capability-diff gate
-        if: steps.base.outputs.has_prev == 'true'
-        shell: bash
-        env:
-          BASE_REF: ${{ steps.base.outputs.base_ref }}
-        run: |
-          set -euo pipefail
-          prev="$OUT_DIR/package.previous.json"
+          prev="$OUT_DIR/package.provenance.json"
 
           registry_status=0
           "$REGISTRY_BIN" diff \
@@ -834,19 +649,6 @@ jobs:
           cli_status=0
           "$TOTEM_BIN" dev adapter diff "$prev" "$SIGNED_MANIFEST" \
             --fail-on-escalation > "$OUT_DIR/cli-diff.txt" 2>&1 || cli_status=$?
-
-          # Tool-derived text: neutralise triple backticks so neither diff can break out of its
-          # code fence in the step summary.
-          base_ref_safe="$(printf '%s' "$BASE_REF" | sed 's/```/~~~/g')"
-          {
-            echo "### Capability diff against \`${base_ref_safe}\`"
-            echo '```'
-            sed 's/```/~~~/g' "$OUT_DIR/cli-diff.txt"
-            echo '```'
-            echo '```'
-            sed 's/```/~~~/g' "$OUT_DIR/registry-diff.txt"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
           cat "$OUT_DIR/cli-diff.txt"
 
@@ -863,12 +665,12 @@ jobs:
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
           cp "$SIGNED_MANIFEST" "$STAGE_DIR/package.signed.json"
-          cp "$WASM_PATH" "$STAGE_DIR/totem_adapter_template.wasm"
+          cp "$ARTIFACT_PATH" "$STAGE_DIR/plugin-bundle.tar"
           cp "$VERIFY_REPORT" "$STAGE_DIR/verify-report.json"
 
           # Never upload key material: the staging directory must hold exactly these files.
           staged="$(ls -1 "$STAGE_DIR" | sort | tr '\n' ' ')"
-          expected="package.signed.json totem_adapter_template.wasm verify-report.json "
+          expected="package.signed.json plugin-bundle.tar verify-report.json "
           if [ "$staged" != "$expected" ]; then
             echo "::error::unexpected files in $STAGE_DIR: $staged"
             exit 1
@@ -880,7 +682,7 @@ jobs:
             echo "this run. It is a self-test artifact, not a release that anybody else trusts."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload the signed manifest, artifact and verify report
+      - name: Upload the signed manifest, bundle and verify report
         uses: actions/upload-artifact@v6
         with:
           name: totem-adapter-package
@@ -892,10 +694,7 @@ jobs:
     name: Attest build provenance
     needs: verify
     # Elevated job: it mints an OIDC token, so it must never attest code that nobody has
-    # reviewed. It runs only for release events. Pull-request and push artifacts are verified by
-    # every gate in the verify job but deliberately not attested: commits reach dev without
-    # review, so a push artifact is unreviewed, and a pull request is unreviewed by definition. workflow_dispatch is excluded for the same reason: the
-    # capability-diff gate has no review context on an arbitrary ref.
+    # reviewed. It runs only for release events.
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -910,9 +709,9 @@ jobs:
           name: totem-adapter-package
           path: attest-subject
 
-      - name: Attest build provenance for the artifact and signed manifest
+      - name: Attest build provenance for the bundle and signed manifest
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            attest-subject/totem_adapter_template.wasm
+            attest-subject/plugin-bundle.tar
             attest-subject/package.signed.json

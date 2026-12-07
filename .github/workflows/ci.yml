@@ -62,8 +62,7 @@ jobs:
         run: .github/scripts/free-disk-space.sh
 
       - name: Install the pinned Rust toolchain
-        # Reads rust-toolchain.toml: the channel, clippy, rustfmt and both wasm targets
-        # (wasm32-wasip2 is needed by the WebAssembly host end-to-end tests).
+        # Reads rust-toolchain.toml: the channel, clippy, rustfmt and the web app wasm target.
         run: |
           rustup toolchain install
           rustup show active-toolchain

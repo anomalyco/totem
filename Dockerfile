@@ -28,7 +28,6 @@ WORKDIR /build
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY examples ./examples
-COPY wit ./wit
 
 RUN cargo build --release --locked -p totem-daemon -p totem-cli \
     && strip target/release/totemd target/release/totem

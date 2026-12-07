@@ -72,7 +72,7 @@ interrupted.
   by `crates/totem-plugin-host/tests/` against fakes of five real integrations.
 - A plugin can only do what a manifest can say. A protocol that needs something the engine does
   not offer (push, TCP, OAuth) waits for the engine to learn it.
-- `totem-wasm-host`, `totem-wasm-guest-sdk` and `wit/` stay for now and are removed separately
-  once codecs run on PsychoScript.
+- The earlier server-side WASM plugin crates (`totem-wasm-host`, `totem-wasm-guest-sdk` and
+  `wit/`) were removed once codecs moved to PsychoScript.
 - New capability kinds mean every exhaustive `match` on `SandboxCapability` needs an arm; the one
   in `totem-media-proxy` now ignores kinds it does not use.

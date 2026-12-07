@@ -72,10 +72,12 @@ use totem_adapter_helpers::utility_meter::{MeterSource, UtilityMeterConfig};
 use totem_adapter_helpers::{build_adapter as build_helpers_adapter, HelpersConfig};
 use totem_adapter_homekit::{
     Advertiser, FilePairingStore, HomeKitBridgeAdapter, HomeKitBridgeConfig, InMemoryAdvertiser,
-    MdnsSdAdvertiser, PairingStore, UdpMdnsAdvertiser,
+    MdnsSdAdvertiser, MigrationOutcome, PairingStore, SlotName, UdpMdnsAdvertiser,
+    VaultPairingStore, VaultSlot, BRIDGE_PAIRINGS_SECRET_NAME,
 };
 use totem_adapter_homekit_controller::{
-    FileControllerStore, HomeKitControllerAdapter, HomeKitControllerConfig,
+    mdns_observation_channel, ControllerPairingStore, FileControllerStore,
+    HomeKitControllerAdapter, HomeKitControllerConfig, MdnsObservation, VaultControllerStore,
 };
 use totem_adapter_http::{
     HttpAdapter, PayloadMapping, PollTargetConfig, UnifiedHttpConfig, WebhookEndpointConfig,
@@ -88,7 +90,9 @@ use totem_adapter_insteon::{InsteonAdapter, InsteonConfig, SerialPortTransport};
 use totem_adapter_irrigation::{build_irrigation_adapter_with_vault, IrrigationConfig};
 use totem_adapter_lifx::{LifxAdapter, LifxAdapterConfig};
 use totem_adapter_lutron::{build_lutron_tls_adapter, leap_tls_config, LutronConfig};
-use totem_adapter_matter::{build_matter_adapter, MatterConfig};
+use totem_adapter_matter::{
+    build_matter_adapter, MatterConfig, NativeMatterAdapter, NativeMatterConfig,
+};
 use totem_adapter_media::{
     build_media_http_adapter, HttpJsonMediaTransport, HttpMediaAuth, MediaConfig, MediaEgress,
 };
@@ -147,10 +151,10 @@ use totem_adapter_zigbee::{
 };
 use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
-    Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, CriticalRule, EgressRule,
-    EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob,
-    PrincipalId, PrincipalKind, SafetyClass, SandboxCapability, SchemaName, SchemaPattern,
-    SubscriberClass, Supervisor, ThingId,
+    Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, CriticalRule, DeliveryClass,
+    EgressRule, EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob,
+    PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, SandboxCapability, SchemaName,
+    SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 use totem_protocol::ApiErrorResponse;
 use totem_server::{hub_view_grants, UiAssets};
@@ -258,6 +262,8 @@ pub struct RunningDaemon {
     /// Starts the routines once every integration had its first attempt, for a hub that
     /// answers at once; ends with the hub.
     _routines_opener: Option<AbortOnDrop>,
+    /// Forwards mDNS `_hap._tcp` discovery sightings to running HomeKit controllers; ends with the hub.
+    _homekit_mdns_bridge: AbortOnDrop,
 }
 
 impl RunningDaemon {
@@ -528,6 +534,8 @@ struct IntegrationContext {
     started: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
     /// The plugins installed in the data folder.
     plugins: Arc<crate::plugins::Plugins>,
+    /// Active HomeKit controller mDNS refresh sinks fed from LAN discovery events.
+    homekit_mdns_sinks: Arc<StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>>,
 }
 
 impl IntegrationContext {
@@ -1103,7 +1111,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                 "/adapters/homekit",
                 &homekit.setup_code,
             )?;
-            start_homekit_adapter(supervisor, grants, &homekit)
+            start_homekit_adapter(supervisor, grants, &homekit, vault)
         }
         "homekit_controller" => {
             for controller in config.all_homekit_controllers() {
@@ -1124,6 +1132,8 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                     grants,
                     &controller,
                     config.daemon.camera_event_history(),
+                    vault,
+                    &ctx.homekit_mdns_sinks,
                 )?;
             }
             Ok(())
@@ -1139,7 +1149,8 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                     password,
                 )?);
             }
-            start_mqtt_adapter(supervisor, grants, &mqtt)
+            let zigbee_enabled = config.zigbee.as_ref().is_some_and(|zigbee| zigbee.enabled);
+            start_mqtt_adapter(supervisor, grants, &mqtt, zigbee_enabled).await
         }
         "esphome" => {
             let mut esphome = section!(esphome).clone();
@@ -1154,7 +1165,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
             start_esphome_adapter(supervisor, grants, &esphome)
         }
         "zwave" => start_zwave_adapter(supervisor, grants, section!(zwave)),
-        "matter" => start_matter_adapter(supervisor, grants, section!(matter)),
+        "matter" => start_matter_adapter(supervisor, grants, section!(matter), vault).await,
         "aladdin" => {
             start_aladdin_adapter(
                 supervisor,
@@ -1721,6 +1732,13 @@ impl DaemonRuntime {
         if !plugins.all().is_empty() {
             crate::plugins::schemas::register(&bus)?;
         }
+        let homekit_mdns_sinks: Arc<
+            StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>,
+        > = Arc::new(StdMutex::new(Vec::new()));
+        let homekit_mdns_bridge = AbortOnDrop(spawn_homekit_mdns_bridge(
+            Arc::clone(&bus),
+            Arc::clone(&homekit_mdns_sinks),
+        ));
         let context = Arc::new(IntegrationContext {
             plugins,
             supervisor: Arc::clone(&supervisor),
@@ -1732,6 +1750,7 @@ impl DaemonRuntime {
             config_store: config_store.clone(),
             clock_driver: clock_driver.clone(),
             started: Arc::clone(&started_principals),
+            homekit_mdns_sinks,
         });
         let start_fn: StartFn = {
             let context = Arc::clone(&context);
@@ -1937,6 +1956,7 @@ impl DaemonRuntime {
             _vault_key_task: vault_key_task,
             routines_started,
             _routines_opener: routines_opener,
+            _homekit_mdns_bridge: homekit_mdns_bridge,
             _hub_lock: hub_lock,
         })
     }
@@ -2600,6 +2620,7 @@ fn start_homekit_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     homekit: &crate::config::HomeKitSection,
+    vault: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
     // Take the port before anything else, so a port another program holds is reported by this
     // start attempt (the integration shows it at once) instead of a moment after it was shown
@@ -2627,10 +2648,44 @@ fn start_homekit_adapter(
     } else {
         homekit.setup_code.clone()
     };
-    let pairing_store =
-        FilePairingStore::load_or_create(&homekit.pairing_store_path, None, setup_code)
+    let pairing_store: Arc<dyn PairingStore> = if let Some(vault_store) = vault {
+        let owner = PrincipalId::new("/adapters/homekit")?;
+        let slot_name = SlotName::parse(BRIDGE_PAIRINGS_SECRET_NAME)
             .map_err(|err| adapter_failed("homekit", err))?;
-    let pairing_store: Arc<dyn PairingStore> = Arc::new(pairing_store);
+        let slot = VaultSlot::new(Arc::clone(vault_store), owner, slot_name);
+        let (store, outcome) = VaultPairingStore::migrate_from_file_if_present(
+            slot,
+            &homekit.pairing_store_path,
+            None,
+            setup_code,
+        )
+        .map_err(|err| adapter_failed("homekit", err))?;
+        match outcome {
+            MigrationOutcome::Migrated {
+                pairings,
+                file_removed,
+            } => {
+                tracing::info!(
+                    pairings,
+                    file_removed,
+                    "Moved Apple Home pairings into the vault"
+                );
+            }
+            MigrationOutcome::StaleFileRemoved { file_removed } => {
+                tracing::info!(
+                    file_removed,
+                    "Removed old Apple Home pairing file after vault migration"
+                );
+            }
+            MigrationOutcome::Created | MigrationOutcome::AlreadyInVault => {}
+        }
+        Arc::new(store)
+    } else {
+        let store =
+            FilePairingStore::load_or_create(&homekit.pairing_store_path, None, setup_code)
+                .map_err(|err| adapter_failed("homekit", err))?;
+        Arc::new(store)
+    };
 
     let advertiser: Arc<dyn Advertiser> = if homekit.advertise_mdns {
         match MdnsSdAdvertiser::new() {
@@ -2656,11 +2711,60 @@ fn start_homekit_adapter(
     Ok(())
 }
 
+fn spawn_homekit_mdns_bridge(
+    bus: Arc<EventBus>,
+    sinks: Arc<StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>>,
+) -> tokio::task::JoinHandle<()> {
+    let route = Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(totem_adapter_discovery::schemas::discovery_found()),
+        ),
+        DeliveryClass::Latest { capacity: 64 },
+    );
+    let subscription = bus.subscribe(route);
+    tokio::spawn(async move {
+        while let Some(delivery) = subscription.recv().await {
+            if let Some(ack) = delivery.ack {
+                ack.ack();
+            }
+            let Ok(found) = serde_json::from_value::<
+                totem_adapter_discovery::DiscoveryFoundPayload,
+            >(delivery.event.payload.clone()) else {
+                continue;
+            };
+            if found.transport != totem_adapter_discovery::DiscoveryTransport::Mdns {
+                continue;
+            }
+            if !found
+                .service_type
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+                .starts_with("_hap._tcp")
+            {
+                continue;
+            }
+            let txt: Vec<(String, String)> = found.properties.into_iter().collect();
+            let observation = MdnsObservation::new(txt, found.addresses, found.port);
+            if let Ok(mut guard) = sinks.lock() {
+                guard.retain(|tx| !tx.is_closed());
+                for tx in guard.iter() {
+                    let _ = tx.try_send(observation.clone());
+                }
+            }
+        }
+    })
+}
+
 fn start_homekit_controller_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     controller: &crate::config::HomeKitControllerSection,
     event_history: totem_adapter_sdk::schemas::CameraEventHistory,
+    vault: Option<&Arc<VaultStore>>,
+    mdns_sinks: &Arc<StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>>,
 ) -> Result<(), DaemonError> {
     let target = controller.target.ok_or_else(|| {
         adapter_failed(
@@ -2669,18 +2773,51 @@ fn start_homekit_controller_adapter(
         )
     })?;
 
-    if let Some(parent) = controller
-        .pairing_store_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        ensure_private_dir(parent)?;
-    }
-    let store = FileControllerStore::load_or_create(
-        &controller.pairing_store_path,
-        controller.controller_id.as_bytes(),
-    )
-    .map_err(|err| adapter_failed("homekit-controller", err))?;
+    let store: Arc<dyn ControllerPairingStore> = if let Some(vault_store) = vault {
+        let owner = PrincipalId::new("/adapters/homekit-controller")?;
+        let slot_name = crate::homekit_setup::controller_pairing_slot_name(&controller.owned_prefix);
+        let slot = VaultSlot::new(Arc::clone(vault_store), owner, slot_name);
+        let (store, outcome) = VaultControllerStore::migrate_from_file_if_present(
+            slot,
+            &controller.pairing_store_path,
+            controller.controller_id.as_bytes(),
+        )
+        .map_err(|err| adapter_failed("homekit-controller", err))?;
+        match outcome {
+            MigrationOutcome::Migrated {
+                pairings,
+                file_removed,
+            } => {
+                tracing::info!(
+                    pairings,
+                    file_removed,
+                    "Moved HomeKit accessory pairings into the vault"
+                );
+            }
+            MigrationOutcome::StaleFileRemoved { file_removed } => {
+                tracing::info!(
+                    file_removed,
+                    "Removed old HomeKit accessory pairing file after vault migration"
+                );
+            }
+            MigrationOutcome::Created | MigrationOutcome::AlreadyInVault => {}
+        }
+        Arc::new(store)
+    } else {
+        if let Some(parent) = controller
+            .pairing_store_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            ensure_private_dir(parent)?;
+        }
+        let store = FileControllerStore::load_or_create(
+            &controller.pairing_store_path,
+            controller.controller_id.as_bytes(),
+        )
+        .map_err(|err| adapter_failed("homekit-controller", err))?;
+        Arc::new(store)
+    };
 
     let mut config = HomeKitControllerConfig::new(target)
         .with_event_history(event_history)
@@ -2695,9 +2832,14 @@ fn start_homekit_controller_adapter(
         config = config.with_setup_code(setup_code.to_string());
     }
 
-    let adapter = HomeKitControllerAdapter::build(config, Arc::new(store))
+    let (mdns_tx, mdns_rx) = mdns_observation_channel();
+    let adapter = HomeKitControllerAdapter::build_with_mdns(config, store, mdns_rx)
         .map_err(|err| adapter_failed("homekit-controller", err))?;
     start_guarded_root_adapter(supervisor, grants, adapter.app() as Arc<dyn Adapter>)?;
+    if let Ok(mut guard) = mdns_sinks.lock() {
+        guard.retain(|tx| !tx.is_closed());
+        guard.push(mdns_tx);
+    }
     Ok(())
 }
 
@@ -2865,18 +3007,53 @@ fn start_zwave_adapter(
     Ok(())
 }
 
-fn start_matter_adapter(
+async fn start_matter_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     matter: &crate::config::MatterSection,
+    vault_store: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
-    let mut config = MatterConfig::new(matter.ws_url.clone(), matter.owned_prefix.clone());
-    if !matter.allowed_cidrs.is_empty() {
-        config = config.with_egress_cidrs(matter.allowed_cidrs.clone());
+    match matter.mode {
+        crate::config::MatterMode::Sidecar => {
+            let mut config =
+                MatterConfig::new(matter.ws_url.clone(), matter.owned_prefix.clone());
+            if !matter.allowed_cidrs.is_empty() {
+                config = config.with_egress_cidrs(matter.allowed_cidrs.clone());
+            }
+            let app = build_matter_adapter(config).map_err(|err| adapter_failed("matter", err))?;
+            start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
+            Ok(())
+        }
+        crate::config::MatterMode::Native => {
+            let vault = vault_store.ok_or_else(|| {
+                adapter_failed(
+                    "matter",
+                    "native Matter needs the vault to be turned on; set enabled = true under [vault]",
+                )
+            })?;
+            let mut config =
+                NativeMatterConfig::new(matter.owned_prefix.clone(), Default::default());
+            if let Some(bind_addr) = matter.bind_addr {
+                config = config.with_bind_addr(bind_addr);
+            }
+            let adapter = NativeMatterAdapter::new(config, Arc::clone(vault))
+                .map_err(|err| adapter_failed("matter", err))?;
+            let app = adapter.app();
+            let principal = start_guarded_root_adapter(
+                supervisor,
+                grants,
+                Arc::clone(&app) as Arc<dyn Adapter>,
+            )?;
+            wait_adapter_ready(
+                supervisor,
+                &principal,
+                async { adapter.wait_ready().await.map_err(CoreError::from) },
+                "matter",
+            )
+            .await?;
+            Ok(())
+        }
     }
-    let app = build_matter_adapter(config).map_err(|err| adapter_failed("matter", err))?;
-    start_guarded_root_adapter(supervisor, grants, app as Arc<dyn Adapter>)?;
-    Ok(())
 }
 
 fn start_notify_adapter(
@@ -3171,15 +3348,33 @@ fn start_energy_adapter(
     Ok(())
 }
 
-fn start_mqtt_adapter(
+async fn start_mqtt_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     mqtt: &crate::config::MqttSection,
+    zigbee_enabled: bool,
 ) -> Result<(), DaemonError> {
     let mut transport_config =
         RumqttcConfig::new(mqtt.client_id.clone(), mqtt.host.clone(), mqtt.port);
     if let (Some(username), Some(password)) = (mqtt.username.clone(), mqtt.password.clone()) {
         transport_config = transport_config.with_credentials(username, password);
+    }
+    if mqtt.tls {
+        let ca_pem = if let Some(path) = mqtt.ca_pem_path.as_ref() {
+            let bytes = read_configured_file("mqtt.ca_pem_path", path).await?;
+            let pem = String::from_utf8(bytes).map_err(|err| {
+                adapter_failed(
+                    "mqtt",
+                    format!("mqtt.ca_pem_path is not valid UTF-8 PEM: {err}"),
+                )
+            })?;
+            totem_adapter_mqtt::tls_client_config(Some(&pem))
+                .map_err(|err| adapter_failed("mqtt", err))?;
+            Some(pem)
+        } else {
+            None
+        };
+        transport_config = transport_config.with_tls(ca_pem);
     }
     let transport: Arc<dyn MqttTransport> = Arc::new(RumqttcTransport::connect(transport_config));
 
@@ -3190,10 +3385,12 @@ fn start_mqtt_adapter(
             cidrs: mqtt.allowed_cidrs.clone(),
         }
     };
+    let skip_z2m_bridge_devices = mqtt.skip_z2m_bridge_devices.unwrap_or(zigbee_enabled);
     let config = MqttAdapterConfig {
         owned_prefix: TotemPath::new(&mqtt.owned_prefix)?,
         discovery_prefix: mqtt.discovery_prefix.clone(),
         egress,
+        skip_z2m_bridge_devices,
         ..MqttAdapterConfig::default()
     };
     let adapter = MqttAdapter::new(config, transport);
@@ -3834,6 +4031,9 @@ async fn start_helpers_adapter(
             entry = entry.with_unit(unit);
         }
         config = config.with_aggregate_sensor(entry);
+    }
+    for proxy in &section.proxies {
+        config = config.with_proxy(proxy.to_proxy_config());
     }
 
     let app = build_helpers_adapter(config).map_err(|err| adapter_failed("helpers", err))?;

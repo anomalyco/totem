@@ -17,12 +17,28 @@ pub fn hub() -> TestHarness {
         schemas::battery_schema(),
         schemas::power_schema(),
         schemas::energy_schema(),
+        schemas::motion_schema(),
         schemas::availability_schema(),
         Schema::new(
             SchemaName::parse("name@1").unwrap(),
             json!({ "type": "object", "required": ["name"] }),
         )
         .with_retained(true),
+        Schema::new(
+            SchemaName::parse("number@1").unwrap(),
+            json!({ "type": "object", "required": ["value"] }),
+        )
+        .with_retained(true),
+        Schema::new(
+            SchemaName::parse("select@1").unwrap(),
+            json!({ "type": "object", "required": ["option"] }),
+        )
+        .with_retained(true),
+        Schema::new(
+            SchemaName::parse("button@1").unwrap(),
+            json!({ "type": "object", "required": ["press"] }),
+        )
+        .with_retained(false),
     ];
     all.extend(schemas::common_schemas());
     for schema in all {

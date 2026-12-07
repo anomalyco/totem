@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,16 +49,17 @@ use crate::codec::{
     CodecContext, CodecError, CodecRequest, CodecRunner, Command, Device, FactMap, Found, HttpCall,
 };
 use crate::kv::{KvBackend, KvStore};
-use crate::manifest::{Derived, Transport as PluginTransport, ADAPTER_ERROR_SCHEMA};
-use crate::traits::{standard_trait, StandardProfile};
+use crate::manifest::{Derived, StreamKind, Transport as PluginTransport, ADAPTER_ERROR_SCHEMA};
+use crate::push::PushFrame;
+use crate::traits::{is_retained_trait, standard_trait, StandardProfile};
 use crate::transport::{Reply, Transport, TransportError, Wire};
-use totem_adapter_sdk::health::ConnectionReport;
+use totem_adapter_sdk::health::{HealthReport, HealthStatus, HealthTracker};
 
 /// The stable codes a refused request carries.
 pub mod codes {
-    /// The device did not answer the write, even once resent.
+    /// The device could not be reached before sending the write.
     pub const DEVICE_UNREACHABLE: &str = "device_unreachable";
-    /// The write went through but the device never reported its state.
+    /// The write timed out after being sent, or the device never reported its state.
     pub const DEVICE_TIMEOUT: &str = "device_timeout";
     /// The device or its cloud said no (an HTTP error, a refusal in the reply).
     pub const DEVICE_REFUSED: &str = "device_refused";
@@ -74,6 +75,8 @@ pub mod codes {
 pub const CONFIRM_READS: usize = 2;
 /// Reads a moving device gets at the front of later ticks until it settles.
 pub const SETTLE_READS: u32 = 10;
+/// Successful polls an unconfirmed write's causal link waits for before expiring.
+const UNCONFIRMED_CAUSE_READS: u32 = 3;
 /// The longest a missing device is skipped.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How long a broadcast collects replies.
@@ -84,6 +87,8 @@ pub const DEVICES_KEY: &str = "devices.v1";
 pub const MAX_DEVICES: usize = 256;
 /// The longest slug.
 pub const MAX_SLUG_LEN: usize = 48;
+/// Consecutive script/decode failures before the plugin reports degraded health.
+pub const CODEC_FAILURE_THRESHOLD: u32 = 2;
 const MAX_MESSAGE_CHARS: usize = 120;
 
 /// The hub's time and chance, as a codec sees them.
@@ -237,6 +242,14 @@ pub enum DiscoveryJob {
     Probe { target: Option<Target>, wire: Wire },
 }
 
+/// A host-owned push stream endpoint prepared by the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTarget {
+    pub kind: StreamKind,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
 /// One poll: a request and every device whose state it reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PollJob {
@@ -304,6 +317,8 @@ pub struct EngineCore {
     target_cursor: usize,
     probe: Option<Vec<u8>>,
     warned_profiles: BTreeSet<String>,
+    codec_failures: u32,
+    codec_degraded_reason: Option<String>,
 }
 
 impl EngineCore {
@@ -331,13 +346,17 @@ impl EngineCore {
             target_cursor: 0,
             probe: None,
             warned_profiles: BTreeSet::new(),
+            codec_failures: 0,
+            codec_degraded_reason: None,
         };
         let ctx = core.ctx();
         core.probe = core
             .codec
             .probe(&ctx)
             .or_else(|| core.derived.discovery.probe.clone().map(String::into_bytes));
-        if matches!(core.derived.transport, PluginTransport::Udp { .. }) && core.probe.is_none() {
+        if (matches!(core.derived.transport, PluginTransport::Udp { .. }) || core.derived.is_tcp())
+            && core.probe.is_none()
+        {
             return Err(EngineError(format!(
                 "{} has no way to find devices: give [discovery] probe, or a probe in the codec",
                 core.derived.name
@@ -382,6 +401,71 @@ impl EngineCore {
     /// The private store.
     pub fn kv(&self) -> &KvStore {
         &self.kv
+    }
+
+    /// How many consecutive script calls failed or timed out without a success in between.
+    pub fn codec_failures(&self) -> u32 {
+        self.codec_failures
+    }
+
+    /// Plain-language reason while the plugin is degraded due to repeated script failures.
+    pub fn codec_degraded_reason(&self) -> Option<&str> {
+        self.codec_degraded_reason.as_deref()
+    }
+
+    pub(crate) fn is_settling(&self, slug: &str, trait_name: &str) -> bool {
+        self.devices
+            .get(slug)
+            .and_then(|entry| entry.settle.as_ref())
+            .is_some_and(|settle| settle.trait_name == trait_name)
+    }
+
+    pub(crate) fn last_trait_value(&self, slug: &str, trait_name: &str) -> Option<&Value> {
+        self.devices
+            .get(slug)
+            .and_then(|entry| entry.last.get(trait_name))
+    }
+
+    pub(crate) fn device_misses(&self, slug: &str) -> u32 {
+        self.devices.get(slug).map_or(0, |entry| entry.misses)
+    }
+
+    pub(crate) fn is_deferred(&self, slug: &str) -> bool {
+        self.front.iter().any(|s| s == slug)
+    }
+
+    fn record_codec_success(&mut self) {
+        self.codec_failures = 0;
+        if self.codec_degraded_reason.take().is_some() {
+            tracing::info!(
+                plugin = %self.derived.id,
+                "The {} plugin is reading device replies again",
+                self.derived.name
+            );
+        }
+    }
+
+    fn record_codec_failure(&mut self, err: &CodecError) {
+        self.codec_failures = self.codec_failures.saturating_add(1);
+        if self.codec_failures < CODEC_FAILURE_THRESHOLD {
+            return;
+        }
+        let detail = plain_codec_detail(err);
+        let reason = format!(
+            "The {} plugin failed repeatedly: {detail}",
+            self.derived.name
+        );
+        let changed = self.codec_degraded_reason.as_deref() != Some(reason.as_str());
+        self.codec_degraded_reason = Some(reason);
+        if changed {
+            tracing::warn!(
+                plugin = %self.derived.id,
+                failures = self.codec_failures,
+                error = %err,
+                "The {} plugin failed repeatedly: {detail}",
+                self.derived.name
+            );
+        }
     }
 
     /// Mounts every device remembered in the store, before any reply.
@@ -498,46 +582,62 @@ impl EngineCore {
         let budget = self.derived.polls_per_tick;
         let mut more_targets = false;
         let derived = Arc::clone(&self.derived);
-        match &derived.transport {
-            PluginTransport::Udp { port } => {
-                let probe = self.probe.clone().unwrap_or_default();
-                if self.derived.discovery.broadcast {
-                    jobs.push(DiscoveryJob::Broadcast {
+        if let Some(tcp) = &derived.tcp {
+            let probe = self.probe.clone().unwrap_or_default();
+            let (batch, more) = self.next_targets(budget);
+            more_targets = more;
+            for target in batch {
+                jobs.push(DiscoveryJob::Probe {
+                    wire: Wire::TcpFrame {
+                        host: target.host.clone(),
+                        port: tcp.port,
                         payload: probe.clone(),
-                    });
-                }
-                let (batch, more) = self.next_targets(budget);
-                more_targets = more;
-                for target in batch {
-                    jobs.push(DiscoveryJob::Probe {
-                        wire: Wire::Datagram {
-                            host: target.host.clone(),
-                            port: *port,
-                            payload: probe.clone(),
-                        },
-                        target: Some(target),
-                    });
-                }
+                    },
+                    target: Some(target),
+                });
             }
-            PluginTransport::LanHttp { .. } => {
-                let path = self.derived.discovery.probe.clone().unwrap_or_default();
-                let (batch, more) = self.next_targets(budget);
-                more_targets = more;
-                for target in batch {
-                    if let Ok(wire) =
-                        self.http_wire(Some(&target.host), &HttpCall::get(path.clone()))
-                    {
+        } else {
+            match &derived.transport {
+                PluginTransport::Udp { port } => {
+                    let probe = self.probe.clone().unwrap_or_default();
+                    if self.derived.discovery.broadcast {
+                        jobs.push(DiscoveryJob::Broadcast {
+                            payload: probe.clone(),
+                        });
+                    }
+                    let (batch, more) = self.next_targets(budget);
+                    more_targets = more;
+                    for target in batch {
                         jobs.push(DiscoveryJob::Probe {
+                            wire: Wire::Datagram {
+                                host: target.host.clone(),
+                                port: *port,
+                                payload: probe.clone(),
+                            },
                             target: Some(target),
-                            wire,
                         });
                     }
                 }
-            }
-            PluginTransport::CloudHttp { .. } => {
-                let path = self.derived.discovery.probe.clone().unwrap_or_default();
-                if let Ok(wire) = self.http_wire(None, &HttpCall::get(path)) {
-                    jobs.push(DiscoveryJob::Probe { target: None, wire });
+                PluginTransport::LanHttp { .. } => {
+                    let path = self.derived.discovery.probe.clone().unwrap_or_default();
+                    let (batch, more) = self.next_targets(budget);
+                    more_targets = more;
+                    for target in batch {
+                        if let Ok(wire) =
+                            self.http_wire(Some(&target.host), &HttpCall::get(path.clone()))
+                        {
+                            jobs.push(DiscoveryJob::Probe {
+                                target: Some(target),
+                                wire,
+                            });
+                        }
+                    }
+                }
+                PluginTransport::CloudHttp { .. } => {
+                    let path = self.derived.discovery.probe.clone().unwrap_or_default();
+                    if let Ok(wire) = self.http_wire(None, &HttpCall::get(path)) {
+                        jobs.push(DiscoveryJob::Probe { target: None, wire });
+                    }
                 }
             }
         }
@@ -601,13 +701,14 @@ impl EngineCore {
                 continue;
             };
             match self.poll_wire(&entry.device) {
-                Ok(wire) => match jobs.iter_mut().find(|j| j.wire == wire) {
+                Ok(Some(wire)) => match jobs.iter_mut().find(|j| j.wire == wire) {
                     Some(job) => job.slugs.push(slug),
                     None => jobs.push(PollJob {
                         wire,
                         slugs: vec![slug],
                     }),
                 },
+                Ok(None) => {}
                 Err(message) => {
                     tracing::warn!(plugin = %self.derived.id, device = %slug, %message, "cannot read this device");
                 }
@@ -627,19 +728,51 @@ impl EngineCore {
         }
     }
 
-    fn poll_wire(&self, device: &Device) -> Result<Wire, String> {
+    fn poll_wire(&self, device: &Device) -> Result<Option<Wire>, String> {
         match self.codec.poll_request(device, &self.ctx()) {
-            Some(request) => self.to_wire(device, request),
-            None => match (&self.derived.transport, &self.derived.poll.request) {
-                (PluginTransport::Udp { .. }, Some(text)) => {
-                    self.to_wire(device, CodecRequest::Datagram(text.clone().into_bytes()))
+            Some(request) => self.to_wire(device, request).map(Some),
+            None => {
+                if self.derived.is_tcp() {
+                    if let Some(text) = &self.derived.poll.request {
+                        return self
+                            .to_wire(device, CodecRequest::Frame(text.clone().into_bytes()))
+                            .map(Some);
+                    }
                 }
-                _ => Err("the codec gives no poll request".to_string()),
-            },
+                match (&self.derived.transport, &self.derived.poll.request) {
+                    (PluginTransport::Udp { .. }, Some(text)) => self
+                        .to_wire(device, CodecRequest::Datagram(text.clone().into_bytes()))
+                        .map(Some),
+                    (PluginTransport::LanHttp { .. } | PluginTransport::CloudHttp { .. }, None)
+                        if self.derived.http.stream.is_some() =>
+                    {
+                        Ok(None)
+                    }
+                    _ => Err("the codec gives no poll request".to_string()),
+                }
+            }
         }
     }
 
     fn to_wire(&self, device: &Device, request: CodecRequest) -> Result<Wire, String> {
+        if let Some(tcp) = &self.derived.tcp {
+            return match request {
+                CodecRequest::Frame(payload) | CodecRequest::Datagram(payload) => {
+                    let host = device
+                        .host
+                        .clone()
+                        .ok_or_else(|| format!("{} has no address yet", device.name))?;
+                    Ok(Wire::TcpFrame {
+                        host,
+                        port: tcp.port,
+                        payload,
+                    })
+                }
+                CodecRequest::Http(_) => {
+                    Err("a [tcp] plugin's codec asked for an HTTP call".to_string())
+                }
+            };
+        }
         match (&self.derived.transport, request) {
             (PluginTransport::Udp { port }, CodecRequest::Datagram(payload)) => {
                 let host = device
@@ -652,17 +785,20 @@ impl EngineCore {
                     payload,
                 })
             }
-            (PluginTransport::Udp { .. }, CodecRequest::Http(_)) => {
-                Err("a [udp] plugin's codec asked for an HTTP call".to_string())
+            (PluginTransport::Udp { .. }, CodecRequest::Frame(_) | CodecRequest::Http(_)) => {
+                Err("a [udp] plugin's codec asked for a non-datagram request".to_string())
             }
-            (_, CodecRequest::Datagram(_)) => {
-                Err("an [http] plugin's codec asked for a datagram".to_string())
+            (_, CodecRequest::Datagram(_) | CodecRequest::Frame(_)) => {
+                Err("an [http] plugin's codec asked for a raw frame".to_string())
             }
             (_, CodecRequest::Http(call)) => self.http_wire(device.host.as_deref(), &call),
         }
     }
 
     fn http_wire(&self, host: Option<&str>, call: &HttpCall) -> Result<Wire, String> {
+        if self.derived.is_tcp() {
+            return Err("a [tcp] plugin has no HTTP".to_string());
+        }
         if !call.path.starts_with('/') || call.path.contains(['?', '#']) {
             return Err(format!("'{}' is not a path", call.path));
         }
@@ -709,6 +845,138 @@ impl EngineCore {
         })
     }
 
+    /// Builds the URL and headers (including `secret://` placeholders for the host broker)
+    /// for this plugin's `[http] stream`, if declared.
+    pub fn stream_target(&self, host: Option<&str>) -> Result<Option<StreamTarget>, String> {
+        let Some(stream) = &self.derived.http.stream else {
+            return Ok(None);
+        };
+        let wire = self.http_wire(host, &HttpCall::get(stream.path.clone()))?;
+        let Wire::Http { url, headers, .. } = wire else {
+            return Err("a push stream requires an [http] plugin".to_string());
+        };
+        Ok(Some(StreamTarget {
+            kind: stream.kind,
+            url,
+            headers,
+        }))
+    }
+
+    /// Accepts a locally discovered mDNS or SSDP endpoint and returns a ready-to-run probe job.
+    ///
+    /// Strictly enforces that:
+    /// - the plugin declared `[discovery] mdns` or `ssdp_st`,
+    /// - `ip` is a strictly local/private IPv4 address inside the plugin's declared `lan_cidrs`
+    ///   (rejecting public IPs such as `8.8.8.8`, link-local metadata IPs, and non-IPv4),
+    /// - `port` matches the plugin's declared port.
+    pub fn on_discovered_endpoint(
+        &mut self,
+        ip: IpAddr,
+        port: u16,
+    ) -> Result<DiscoveryJob, EngineError> {
+        if self.derived.discovery.mdns.is_none() && self.derived.discovery.ssdp_st.is_none() {
+            return Err(EngineError(
+                "this plugin declared no [discovery] mdns or ssdp_st".to_string(),
+            ));
+        }
+        if matches!(self.derived.transport, PluginTransport::CloudHttp { .. }) {
+            return Err(EngineError(
+                "a cloud plugin does not accept local discovered endpoints".to_string(),
+            ));
+        }
+        let IpAddr::V4(v4) = ip else {
+            return Err(EngineError(format!(
+                "{ip} is not an IPv4 address; local endpoints must use private IPv4"
+            )));
+        };
+        let local = v4.is_private() || v4.is_loopback();
+        if !local || !ipv4_in_cidrs(v4, &self.derived.lan_cidrs) {
+            return Err(EngineError(format!(
+                "{v4} is outside the local ranges this plugin may reach"
+            )));
+        }
+        let declared_port = if let Some(tcp) = &self.derived.tcp {
+            tcp.port
+        } else {
+            match self.derived.transport {
+                PluginTransport::Udp { port } | PluginTransport::LanHttp { port } => port,
+                PluginTransport::CloudHttp { .. } => unreachable!("checked above"),
+            }
+        };
+        if port == 0 || port != declared_port {
+            return Err(EngineError(format!(
+                "port {port} does not match the plugin's declared port {declared_port}"
+            )));
+        }
+        let host = v4.to_string();
+        let target = Target::new(host.clone(), host.clone());
+        if !self.targets.iter().any(|t| t.host == host) && self.targets.len() < MAX_DEVICES {
+            self.targets.push(target.clone());
+        }
+        let wire = if let Some(tcp) = &self.derived.tcp {
+            Wire::TcpFrame {
+                host,
+                port: tcp.port,
+                payload: self.probe.clone().unwrap_or_default(),
+            }
+        } else {
+            match &self.derived.transport {
+                PluginTransport::Udp { port } => Wire::Datagram {
+                    host,
+                    port: *port,
+                    payload: self.probe.clone().unwrap_or_default(),
+                },
+                PluginTransport::LanHttp { .. } => {
+                    let path = self.derived.discovery.probe.clone().unwrap_or_default();
+                    self.http_wire(Some(&host), &HttpCall::get(path))
+                        .map_err(EngineError)?
+                }
+                PluginTransport::CloudHttp { .. } => unreachable!("checked above"),
+            }
+        };
+        Ok(DiscoveryJob::Probe {
+            target: Some(target),
+            wire,
+        })
+    }
+
+    /// Handles one pushed frame (SSE event, WebSocket message, or unsolicited TCP frame) from
+    /// `host` (`None` for cloud plugins) by calling `codec.decode_event` for each matching device.
+    pub fn apply_push_frame(&mut self, host: Option<&str>, frame: &[u8]) -> Vec<EngineEvent> {
+        let slugs: Vec<String> = self
+            .order
+            .iter()
+            .filter(|slug| {
+                self.devices.get(*slug).is_some_and(|entry| match host {
+                    Some(h) => entry.device.host.as_deref() == Some(h),
+                    None => true,
+                })
+            })
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for slug in slugs {
+            let Some(device) = self.devices.get(&slug).map(|e| e.device.clone()) else {
+                continue;
+            };
+            let ctx = self.ctx();
+            match self.codec.decode_event(&device, frame, &ctx) {
+                Ok(facts) if facts.is_empty() => {
+                    self.record_codec_success();
+                }
+                Ok(facts) => {
+                    self.record_codec_success();
+                    events.extend(self.reported(&slug, facts));
+                }
+                Err(err) => {
+                    tracing::debug!(plugin = %self.derived.id, device = %slug, error = %err, "a pushed update was not understood");
+                    self.record_codec_failure(&err);
+                }
+            }
+        }
+        events
+    }
+
     /// Takes the replies to a broadcast, by sender address.
     pub fn apply_broadcast(
         &mut self,
@@ -726,12 +994,14 @@ impl EngineCore {
             let ctx = self.ctx();
             match self.codec.identify(&bytes, &ctx) {
                 Ok(found) => {
+                    self.record_codec_success();
                     for item in found {
                         events.extend(self.record_found(item, Some(host.clone()), None));
                     }
                 }
                 Err(err) => {
                     tracing::debug!(plugin = %self.derived.id, %host, error = %err, "a discovery reply was not understood");
+                    self.record_codec_failure(&err);
                 }
             }
         }
@@ -757,9 +1027,19 @@ impl EngineCore {
         };
         let ctx = self.ctx();
         let found = match self.codec.identify(reply.body(), &ctx) {
-            Ok(found) => found,
+            Ok(found) => {
+                self.record_codec_success();
+                found
+            }
             Err(err) => {
-                tracing::warn!(plugin = %self.derived.id, error = %err, "a discovery reply was not understood");
+                let detail = plain_codec_detail(&err);
+                tracing::warn!(
+                    plugin = %self.derived.id,
+                    error = %err,
+                    "The {} plugin could not read a discovery reply: {detail}",
+                    self.derived.name
+                );
+                self.record_codec_failure(&err);
                 return Vec::new();
             }
         };
@@ -875,14 +1155,19 @@ impl EngineCore {
                     let ctx = self.ctx();
                     match self.codec.decode_state(&device, reply.body(), &ctx) {
                         Ok(facts) if facts.is_empty() => {
+                            self.record_codec_success();
                             // Not a state reply (a late acknowledgement): read again first.
                             if !self.front.contains(slug) {
                                 self.front.push_back(slug.clone());
                             }
                         }
-                        Ok(facts) => events.extend(self.reported(slug, facts)),
+                        Ok(facts) => {
+                            self.record_codec_success();
+                            events.extend(self.reported(slug, facts));
+                        }
                         Err(err) => {
                             tracing::debug!(plugin = %self.derived.id, device = %slug, error = %err, "a state reply was not understood");
+                            self.record_codec_failure(&err);
                             events.extend(self.missed(slug));
                         }
                     }
@@ -973,6 +1258,14 @@ impl EngineCore {
             if !profile.has(&trait_name) {
                 continue;
             }
+            if !is_retained_trait(&trait_name) {
+                events.push(EngineEvent::Fact {
+                    slug: slug.to_string(),
+                    trait_name,
+                    payload,
+                });
+                continue;
+            }
             if entry.last.get(&trait_name) == Some(&payload) {
                 continue;
             }
@@ -1048,7 +1341,10 @@ impl EngineCore {
         let command = self.normalise(&trait_name, payload);
         let ctx = self.ctx();
         let request = match self.codec.encode_command(&device, &command, &ctx) {
-            Ok(request) => request,
+            Ok(request) => {
+                self.record_codec_success();
+                request
+            }
             Err(CodecError::Unsupported) => {
                 return (
                     Vec::new(),
@@ -1059,6 +1355,7 @@ impl EngineCore {
                 );
             }
             Err(CodecError::Malformed(m)) => {
+                self.record_codec_failure(&CodecError::Malformed(m.clone()));
                 return (Vec::new(), Answer::refused(codes::PROTOCOL_ERROR, m));
             }
             Err(CodecError::Refused(m)) => {
@@ -1077,8 +1374,13 @@ impl EngineCore {
         let timeout = self.derived.request_timeout;
         // Commands are absolute, so one resend is safe.
         let mut sent = transport.exchange(&wire, timeout).await;
-        if sent.is_err() {
+        let mut timed_out = matches!(sent, Err(TransportError::Timeout));
+        if matches!(
+            sent,
+            Err(TransportError::Timeout | TransportError::Unreachable(_))
+        ) {
             sent = transport.exchange(&wire, timeout).await;
+            timed_out |= matches!(sent, Err(TransportError::Timeout));
         }
         match sent {
             Err(TransportError::Denied(message)) => {
@@ -1087,7 +1389,25 @@ impl EngineCore {
                     Answer::refused(codes::DEVICE_UNREACHABLE, message),
                 );
             }
-            Err(_) => {
+            Err(TransportError::Timeout) => {
+                return (
+                    Vec::new(),
+                    Answer::refused(
+                        codes::DEVICE_TIMEOUT,
+                        format!("{name} did not answer in time"),
+                    ),
+                );
+            }
+            Err(TransportError::Unreachable(_)) if timed_out => {
+                return (
+                    Vec::new(),
+                    Answer::refused(
+                        codes::DEVICE_TIMEOUT,
+                        format!("{name} did not answer in time"),
+                    ),
+                );
+            }
+            Err(TransportError::Unreachable(_)) => {
                 return (
                     Vec::new(),
                     Answer::refused(codes::DEVICE_UNREACHABLE, format!("{name} did not answer")),
@@ -1127,8 +1447,8 @@ impl EngineCore {
         let timeout = self.derived.request_timeout;
         for _ in 0..CONFIRM_READS {
             let wire = match self.poll_wire(device) {
-                Ok(wire) => wire,
-                Err(_) => break,
+                Ok(Some(wire)) => wire,
+                Ok(None) | Err(_) => break,
             };
             let reply = match transport.exchange(&wire, timeout).await {
                 Ok(reply) if reply.failed_status().is_none() => reply,
@@ -1136,8 +1456,12 @@ impl EngineCore {
             };
             let ctx = self.ctx();
             let facts = match self.codec.decode_state(device, reply.body(), &ctx) {
-                Ok(facts) => facts,
+                Ok(facts) => {
+                    self.record_codec_success();
+                    facts
+                }
                 Err(err) => {
+                    self.record_codec_failure(&err);
                     return (
                         events,
                         Answer::refused(codes::PROTOCOL_ERROR, err.to_string()),
@@ -1189,6 +1513,125 @@ impl EngineCore {
         };
         (events, answer)
     }
+}
+
+fn plain_codec_detail(err: &CodecError) -> String {
+    match err {
+        CodecError::Unsupported => "does not support that action".to_string(),
+        CodecError::Refused(msg) => plain_reason_text(msg, "the device refused the request"),
+        CodecError::Malformed(msg) => plain_reason_text(msg, "could not read device replies"),
+    }
+}
+
+fn plain_reason_text(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.');
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find("took longer than") {
+        let rest = trimmed[idx..].trim();
+        if !rest.is_empty() && !has_internal_jargon(rest) {
+            return rest.to_string();
+        }
+        return "took too long to finish".to_string();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "took too long to finish".to_string();
+    }
+    if let Some(idx) = lower.find("used more than") {
+        let rest = trimmed[idx..].trim();
+        if !rest.is_empty() && !has_internal_jargon(rest) {
+            return rest.to_string();
+        }
+        return "used too much memory".to_string();
+    }
+    if let Some(idx) = lower.find("larger than") {
+        let rest = trimmed[idx..].trim();
+        if !rest.is_empty() && !has_internal_jargon(rest) {
+            return format!("answer was {rest}");
+        }
+        return "answer was too large".to_string();
+    }
+    if lower.contains("was stopped") {
+        return "was stopped".to_string();
+    }
+    if trimmed.is_empty() || has_internal_jargon(trimmed) {
+        return fallback.to_string();
+    }
+    trimmed.chars().take(MAX_MESSAGE_CHARS).collect()
+}
+
+fn has_internal_jargon(text: &str) -> bool {
+    const SHAPES: &[&str] = &[
+        "secret://",
+        "secret handle",
+        "vault handle",
+        "some(",
+        "{",
+        "}",
+        "::",
+        "deserializ",
+        "@1",
+    ];
+    const WORDS: &[&str] = &[
+        "adapter",
+        "adapters",
+        "manifest",
+        "exfiltration",
+        "egress",
+        "principal",
+        "principals",
+        "grant",
+        "grants",
+        "schema",
+        "schemas",
+        "bus",
+        "eventbus",
+        "owned_prefix",
+        "sandbox",
+        "capability",
+        "capabilities",
+        "thing",
+        "things",
+        "flow",
+        "flows",
+        "diagnostic",
+        "handle",
+        "codec",
+        "reducer",
+        "fact",
+        "facts",
+        "cidr",
+        "cidrs",
+        "transport",
+        "payload",
+        "payloads",
+        "emit",
+        "emits",
+        "emitted",
+        "emission",
+        "mount",
+        "mounted",
+        "mounting",
+        "interpreter",
+        "httpspec",
+        "serde",
+        "kernel",
+        "supervisor",
+        "daemon",
+        "localonly",
+        "unwrap",
+        "panicked",
+        "path",
+        "paths",
+        "glob",
+        "invariant",
+        "timeout",
+        "timed",
+    ];
+    let lower = text.to_ascii_lowercase();
+    SHAPES.iter().any(|shape| lower.contains(shape))
+        || lower
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| WORDS.contains(&word))
 }
 
 /// A request as the codec sees it: kelvin from mireds and clamped to `[ranges] kelvin`, levels
@@ -1388,6 +1831,240 @@ impl TickHandle {
     }
 }
 
+type DiscoveryInjection = (IpAddr, u16, oneshot::Sender<Result<(), EngineError>>);
+
+/// Feeds locally discovered mDNS or SSDP endpoints into a running [`PluginAdapter`].
+#[derive(Clone)]
+pub struct DiscoveryHandle(mpsc::Sender<DiscoveryInjection>);
+
+impl DiscoveryHandle {
+    /// Injects a discovered `(ip, port)` endpoint. Resolves with `Ok(())` once accepted and
+    /// probed, or `Err(EngineError)` if rejected (for example a public IP like `8.8.8.8`).
+    pub async fn on_discovered_endpoint(&self, ip: IpAddr, port: u16) -> Result<(), EngineError> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send((ip, port, tx))
+            .await
+            .map_err(|_| EngineError("the plugin is not running".to_string()))?;
+        rx.await
+            .map_err(|_| EngineError("the plugin stopped before answering".to_string()))?
+    }
+}
+
+#[derive(Clone)]
+enum PendingCauseKind {
+    /// An unconfirmed write (`confirm = false`, or a dispatched write that timed out before
+    /// confirming) waiting for a subsequent poll or push observation to report the new state.
+    Unconfirmed {
+        target: Value,
+        observations_left: u32,
+    },
+    /// A confirmed moving actuating trait being followed until `EngineCore` finishes settling.
+    Settling,
+}
+
+#[derive(Clone)]
+struct PendingCause {
+    request: Event,
+    seq: u64,
+    kind: PendingCauseKind,
+}
+
+/// Tracks originating `Request` events whose resulting `Fact`s arrive on a later poll or push
+/// frame (such as `confirm = false` plugins and settling actuating traits), so provenance and
+/// causality propagate via `Event::derived_from` instead of being laundered into fresh facts.
+#[derive(Default)]
+struct PendingCauses {
+    next_seq: u64,
+    by_trait: HashMap<(String, String), PendingCause>,
+}
+
+impl PendingCauses {
+    #[allow(clippy::too_many_arguments)]
+    fn record_after_command(
+        &mut self,
+        core: &EngineCore,
+        confirm: bool,
+        slug: &str,
+        trait_name: &str,
+        target: Value,
+        answer: &Answer,
+        request: &Event,
+    ) {
+        let key = (slug.to_string(), trait_name.to_string());
+        if core.is_settling(slug, trait_name) {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.by_trait.insert(
+                key,
+                PendingCause {
+                    request: request.clone(),
+                    seq: self.next_seq,
+                    kind: PendingCauseKind::Settling,
+                },
+            );
+            return;
+        }
+        match answer {
+            Answer::State(reported) if !confirm => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.by_trait.insert(
+                    key,
+                    PendingCause {
+                        request: request.clone(),
+                        seq: self.next_seq,
+                        kind: PendingCauseKind::Unconfirmed {
+                            target: reported.clone(),
+                            observations_left: UNCONFIRMED_CAUSE_READS,
+                        },
+                    },
+                );
+            }
+            Answer::State(reported) if !matches_request(&target, reported) => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.by_trait.insert(
+                    key,
+                    PendingCause {
+                        request: request.clone(),
+                        seq: self.next_seq,
+                        kind: PendingCauseKind::Unconfirmed {
+                            target,
+                            observations_left: UNCONFIRMED_CAUSE_READS,
+                        },
+                    },
+                );
+            }
+            Answer::State(_) => {
+                self.by_trait.remove(&key);
+            }
+            Answer::Refused {
+                code: codes::DEVICE_TIMEOUT | codes::NOT_CONFIRMED,
+                ..
+            } => {
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.by_trait.insert(
+                    key,
+                    PendingCause {
+                        request: request.clone(),
+                        seq: self.next_seq,
+                        kind: PendingCauseKind::Unconfirmed {
+                            target,
+                            observations_left: UNCONFIRMED_CAUSE_READS,
+                        },
+                    },
+                );
+            }
+            Answer::Refused { .. } => {}
+        }
+    }
+
+    fn cause_for(&self, slug: &str, trait_name: &str) -> Option<&Event> {
+        if matches!(trait_name, "availability" | "name") {
+            return None;
+        }
+        if let Some(entry) = self
+            .by_trait
+            .get(&(slug.to_string(), trait_name.to_string()))
+        {
+            return Some(&entry.request);
+        }
+        // Side-effect traits observed in the same device state update (for example, setting
+        // brightness on an off light also turns switch on) inherit the pending cause on that
+        // device, preferring LLM-derived and externally tainted causes.
+        self.by_trait
+            .iter()
+            .filter(|((s, _), _)| s == slug)
+            .map(|(_, entry)| entry)
+            .max_by_key(|entry| {
+                let p = &entry.request.provenance;
+                (p.llm_derived, p.tainted_by_external, entry.seq)
+            })
+            .map(|entry| &entry.request)
+    }
+
+    fn remove_device(&mut self, slug: &str) {
+        self.by_trait.retain(|(s, _), _| s != slug);
+    }
+
+    fn finish_poll(
+        &mut self,
+        core: &EngineCore,
+        polled_slugs: &[String],
+        poll_ok: bool,
+        events: &[EngineEvent],
+    ) {
+        self.by_trait.retain(|(slug, trait_name), entry| {
+            if !polled_slugs.iter().any(|s| s == slug) {
+                return true;
+            }
+            match &mut entry.kind {
+                PendingCauseKind::Settling => core.is_settling(slug, trait_name),
+                PendingCauseKind::Unconfirmed {
+                    target,
+                    observations_left,
+                } => {
+                    let matched_emitted = events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            EngineEvent::Fact {
+                                slug: s,
+                                trait_name: t,
+                                payload,
+                            } if s == slug && t == trait_name && matches_request(target, payload)
+                        )
+                    });
+                    if matched_emitted {
+                        return false;
+                    }
+                    if poll_ok && core.device_misses(slug) == 0 && !core.is_deferred(slug) {
+                        if core
+                            .last_trait_value(slug, trait_name)
+                            .is_some_and(|v| matches_request(target, v))
+                        {
+                            return false;
+                        }
+                        *observations_left = observations_left.saturating_sub(1);
+                        return *observations_left > 0;
+                    }
+                    true
+                }
+            }
+        });
+    }
+
+    fn finish_push(&mut self, core: &EngineCore, events: &[EngineEvent]) {
+        self.by_trait
+            .retain(|(slug, trait_name), entry| match &mut entry.kind {
+                PendingCauseKind::Settling => core.is_settling(slug, trait_name),
+                PendingCauseKind::Unconfirmed {
+                    target,
+                    observations_left,
+                } => {
+                    let mut saw_trait = false;
+                    for ev in events {
+                        if let EngineEvent::Fact {
+                            slug: s,
+                            trait_name: t,
+                            payload,
+                        } = ev
+                        {
+                            if s == slug && t == trait_name {
+                                if matches_request(target, payload) {
+                                    return false;
+                                }
+                                saw_trait = true;
+                            }
+                        }
+                    }
+                    if saw_trait {
+                        *observations_left = observations_left.saturating_sub(1);
+                        return *observations_left > 0;
+                    }
+                    true
+                }
+            });
+    }
+}
+
 /// A plugin, run by the host engine, as a `totem_core::Adapter`.
 pub struct PluginAdapter {
     manifest: AdapterManifest,
@@ -1398,6 +2075,7 @@ pub struct PluginAdapter {
     kv: Arc<dyn KvBackend>,
     targets: Vec<Target>,
     ticks: Ticks,
+    discovery_rx: Option<tokio::sync::Mutex<mpsc::Receiver<DiscoveryInjection>>>,
     discovery_wait: Duration,
     things: Mutex<HashMap<String, ThingId>>,
 }
@@ -1427,6 +2105,7 @@ impl PluginAdapter {
             kv,
             targets,
             ticks: Ticks::Every(every),
+            discovery_rx: None,
             discovery_wait: DISCOVERY_WAIT,
             things: Mutex::new(HashMap::new()),
         })
@@ -1451,6 +2130,13 @@ impl PluginAdapter {
         (self, TickHandle(tx))
     }
 
+    /// Returns a [`DiscoveryHandle`] for feeding matched mDNS or SSDP endpoints into this plugin.
+    pub fn with_discovery_handle(mut self) -> (Self, DiscoveryHandle) {
+        let (tx, rx) = mpsc::channel(32);
+        self.discovery_rx = Some(tokio::sync::Mutex::new(rx));
+        (self, DiscoveryHandle(tx))
+    }
+
     fn path(&self, slug: &str) -> Option<Path> {
         Path::new(format!("{}/{slug}", self.manifest.owned_prefix.as_str())).ok()
     }
@@ -1466,12 +2152,18 @@ impl PluginAdapter {
             .unwrap_or(0)
     }
 
-    fn apply(&self, ctx: &AdapterContext, events: Vec<EngineEvent>) {
+    fn apply(
+        &self,
+        ctx: &AdapterContext,
+        events: &[EngineEvent],
+        cause: Option<&Event>,
+        pending_causes: &mut PendingCauses,
+    ) {
         for event in events {
             match event {
                 EngineEvent::Mount { slug, profile, .. } => {
                     let (Some(path), Some(profile)) =
-                        (self.path(&slug), self.derived.profiles.get(&profile))
+                        (self.path(slug), self.derived.profiles.get(profile))
                     else {
                         continue;
                     };
@@ -1481,7 +2173,7 @@ impl PluginAdapter {
                     );
                     match ctx.register_thing(path.clone(), emits, profile.accepts()) {
                         Ok(thing) => {
-                            self.things.lock().insert(slug, thing);
+                            self.things.lock().insert(slug.clone(), thing);
                         }
                         Err(err) => {
                             tracing::warn!(%path, error = %err, "could not add a plugin's device to the hub");
@@ -1489,31 +2181,46 @@ impl PluginAdapter {
                     }
                 }
                 EngineEvent::Unmount { slug } => {
-                    if let Some(path) = self.path(&slug) {
+                    if let Some(path) = self.path(slug) {
                         let _ = ctx.unmount_owned(&path);
                     }
-                    self.things.lock().remove(&slug);
+                    self.things.lock().remove(slug);
+                    pending_causes.remove_device(slug);
                 }
                 EngineEvent::Fact {
                     slug,
                     trait_name,
                     payload,
                 } => {
-                    let thing = self.things.lock().get(&slug).copied();
-                    let (Some(thing), Some(path)) = (thing, self.path(&slug)) else {
+                    let thing = self.things.lock().get(slug).copied();
+                    let (Some(thing), Some(path)) = (thing, self.path(slug)) else {
                         continue;
                     };
                     let Ok(schema) = SchemaName::parse(format!("{trait_name}@1")) else {
                         continue;
                     };
-                    let fact = Event::fact(
-                        thing,
-                        path.clone(),
-                        schema,
-                        payload,
-                        self.manifest.principal.clone(),
-                        Origin::Adapter,
-                    );
+                    let effective_cause =
+                        cause.or_else(|| pending_causes.cause_for(slug, trait_name));
+                    let fact = match effective_cause {
+                        Some(request) => Event::derived_from(
+                            request,
+                            thing,
+                            path.clone(),
+                            schema,
+                            payload.clone(),
+                            EventKind::Fact,
+                            self.manifest.principal.clone(),
+                            Origin::Adapter,
+                        ),
+                        None => Event::fact(
+                            thing,
+                            path.clone(),
+                            schema,
+                            payload.clone(),
+                            self.manifest.principal.clone(),
+                            Origin::Adapter,
+                        ),
+                    };
                     if let Err(err) = ctx.emit(fact) {
                         tracing::debug!(%path, error = %err, "a plugin's fact was not published");
                     }
@@ -1522,10 +2229,41 @@ impl PluginAdapter {
         }
     }
 
+    fn sync_health(
+        &self,
+        ctx: &AdapterContext,
+        health: &mut HealthTracker,
+        core: &EngineCore,
+        network_outcome: Option<Result<(), String>>,
+    ) {
+        let report = match (network_outcome, core.codec_degraded_reason()) {
+            (Some(Err(reason)), _) => {
+                HealthReport::disconnected(self.manifest.name.clone(), reason)
+            }
+            (_, Some(reason)) => HealthReport::degraded(self.manifest.name.clone(), reason),
+            (Some(Ok(())), None) => HealthReport::running(self.manifest.name.clone()),
+            (None, None) => {
+                if health
+                    .last()
+                    .is_some_and(|last| last.status == HealthStatus::Degraded)
+                {
+                    HealthReport::running(self.manifest.name.clone())
+                } else {
+                    return;
+                }
+            }
+        };
+        if let Some(report) = health.record(report) {
+            totem_adapter_sdk::health::publish_health_quietly(ctx, &report);
+        }
+    }
+
     async fn serve(
         &self,
         ctx: &AdapterContext,
         core: &mut EngineCore,
+        health: &mut HealthTracker,
+        pending_causes: &mut PendingCauses,
         delivery: totem_core::Delivery,
     ) {
         let event = delivery.event;
@@ -1537,15 +2275,12 @@ impl PluginAdapter {
                 .strip_prefix(&prefix)
                 .filter(|s| !s.is_empty() && !s.contains('/'))
                 .map(str::to_string);
-            let (events, answer) = match slug {
+            let trait_name = event.schema.family().to_string();
+            let target = normalise_command(&self.derived, &trait_name, &event.payload).payload;
+            let (events, answer) = match slug.as_deref() {
                 Some(slug) => {
-                    core.command(
-                        self.transport.as_ref(),
-                        &slug,
-                        &event.schema,
-                        &event.payload,
-                    )
-                    .await
+                    core.command(self.transport.as_ref(), slug, &event.schema, &event.payload)
+                        .await
                 }
                 None => (
                     Vec::new(),
@@ -1555,7 +2290,19 @@ impl PluginAdapter {
                     ),
                 ),
             };
-            self.apply(ctx, events);
+            self.apply(ctx, &events, Some(&event), pending_causes);
+            if let Some(slug) = slug.as_deref() {
+                pending_causes.record_after_command(
+                    core,
+                    self.derived.poll.confirm,
+                    slug,
+                    &trait_name,
+                    target,
+                    &answer,
+                    &event,
+                );
+            }
+            self.sync_health(ctx, health, core, None);
             let (schema, payload) = match answer {
                 Answer::State(payload) => (event.schema.clone(), payload),
                 Answer::Refused { code, message } => (
@@ -1584,7 +2331,8 @@ impl PluginAdapter {
         ctx: &AdapterContext,
         core: &mut EngineCore,
         requests: &Subscription,
-        health: &ConnectionReport,
+        health: &mut HealthTracker,
+        pending_causes: &mut PendingCauses,
     ) {
         let timeout = self.derived.request_timeout;
         // Whether anything the plugin reaches answered this tick, for its connection health.
@@ -1606,7 +2354,7 @@ impl PluginAdapter {
                             };
                             tokio::select! {
                                 biased;
-                                Some(delivery) = requests.recv() => self.serve(ctx, core, delivery).await,
+                                Some(delivery) = requests.recv() => self.serve(ctx, core, health, pending_causes, delivery).await,
                                 result = self.transport.broadcast(port, &payload, self.discovery_wait) => {
                                     match &result {
                                         Ok(replies) if !replies.is_empty() => outcome(Ok(None)),
@@ -1614,18 +2362,18 @@ impl PluginAdapter {
                                         Err(err) => outcome(Err(err)),
                                     }
                                     let events = core.apply_broadcast(result);
-                                    self.apply(ctx, events);
+                                    self.apply(ctx, &events, None, pending_causes);
                                 }
                             }
                         }
                         DiscoveryJob::Probe { target, wire } => {
                             tokio::select! {
                                 biased;
-                                Some(delivery) = requests.recv() => self.serve(ctx, core, delivery).await,
+                                Some(delivery) = requests.recv() => self.serve(ctx, core, health, pending_causes, delivery).await,
                                 result = self.transport.exchange(&wire, timeout) => {
                                     outcome(result.as_ref().map(Reply::failed_status));
                                     let events = core.apply_probe(target.as_ref(), result);
-                                    self.apply(ctx, events);
+                                    self.apply(ctx, &events, None, pending_causes);
                                 }
                             }
                         }
@@ -1645,7 +2393,7 @@ impl PluginAdapter {
                         Some(delivery) = requests.recv() => {
                             // A request never waits behind a poll: this poll is dropped and
                             // its devices are read first next tick.
-                            self.serve(ctx, core, delivery).await;
+                            self.serve(ctx, core, health, pending_causes, delivery).await;
                             core.defer(std::slice::from_ref(job));
                         }
                         result = self.transport.exchange(&job.wire, timeout) => {
@@ -1653,18 +2401,19 @@ impl PluginAdapter {
                                 timeouts += 1;
                             }
                             outcome(result.as_ref().map(Reply::failed_status));
+                            let poll_ok = result
+                                .as_ref()
+                                .is_ok_and(|reply| reply.failed_status().is_none());
                             let events = core.apply_poll(job, result);
-                            self.apply(ctx, events);
+                            self.apply(ctx, &events, None, pending_causes);
+                            pending_causes.finish_poll(core, &job.slugs, poll_ok, &events);
                         }
                     }
                 }
             }
         }
-        if heard {
-            health(Ok(()));
-        } else if let Some(reason) = missed {
-            health(Err(reason));
-        }
+        let network_outcome = if heard { Some(Ok(())) } else { missed.map(Err) };
+        self.sync_health(ctx, health, core, network_outcome);
     }
 }
 
@@ -1688,9 +2437,57 @@ impl Adapter for PluginAdapter {
             self.targets.clone(),
         )
         .map_err(|e| CoreError::Adapter(e.to_string()))?;
+        let mut pending_causes = PendingCauses::default();
         let restored = core.restore();
-        self.apply(&ctx, restored);
-        let health = totem_adapter_sdk::health::connection_report_for(&ctx);
+        self.apply(&ctx, &restored, None, &mut pending_causes);
+        let mut health = HealthTracker::new(self.manifest.name.clone());
+
+        let (push_tx, mut push_rx) = mpsc::channel::<PushFrame>(128);
+        let mut active_streams: BTreeSet<Option<String>> = BTreeSet::new();
+        let stream_shutdown = shutdown.clone();
+        let ensure_streams = |core: &EngineCore, active: &mut BTreeSet<Option<String>>| {
+            if self.derived.http.stream.is_none() {
+                return;
+            }
+            let hosts: BTreeSet<Option<String>> = match &self.derived.transport {
+                PluginTransport::CloudHttp { .. } => [None].into_iter().collect(),
+                _ => core
+                    .devices()
+                    .into_iter()
+                    .filter_map(|d| d.host)
+                    .map(Some)
+                    .collect(),
+            };
+            for host in hosts {
+                if active.contains(&host) {
+                    continue;
+                }
+                match core.stream_target(host.as_deref()) {
+                    Ok(Some(target)) => {
+                        if self.transport.open_push_stream(
+                            target.kind,
+                            target.url,
+                            target.headers,
+                            host.clone(),
+                            push_tx.clone(),
+                            stream_shutdown.clone(),
+                        ) {
+                            active.insert(host);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        tracing::warn!(
+                            plugin = %self.derived.id,
+                            host = ?host,
+                            %message,
+                            "cannot start push stream"
+                        );
+                    }
+                }
+            }
+        };
+        ensure_streams(&core, &mut active_streams);
 
         let glob = PathGlob::new(format!("{}/**", self.manifest.owned_prefix.as_str()))?;
         let requests = ctx.subscribe(
@@ -1709,6 +2506,10 @@ impl Adapter for PluginAdapter {
             Ticks::Manual(rx) => Some(rx.lock().await),
             Ticks::Every(_) => None,
         };
+        let mut discovered = match &self.discovery_rx {
+            Some(rx) => Some(rx.lock().await),
+            None => None,
+        };
 
         loop {
             let next_tick = async {
@@ -1724,6 +2525,15 @@ impl Adapter for PluginAdapter {
                     (None, None) => std::future::pending().await,
                 }
             };
+            let next_discovered = async {
+                match &mut discovered {
+                    Some(rx) => match rx.recv().await {
+                        Some(item) => item,
+                        None => std::future::pending().await,
+                    },
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 changed = shutdown.changed() => {
@@ -1733,10 +2543,33 @@ impl Adapter for PluginAdapter {
                 }
                 delivery = requests.recv() => {
                     let Some(delivery) = delivery else { break };
-                    self.serve(&ctx, &mut core, delivery).await;
+                    self.serve(&ctx, &mut core, &mut health, &mut pending_causes, delivery).await;
+                }
+                Some(frame) = push_rx.recv() => {
+                    let events = core.apply_push_frame(frame.host.as_deref(), &frame.data);
+                    self.apply(&ctx, &events, None, &mut pending_causes);
+                    pending_causes.finish_push(&core, &events);
+                    self.sync_health(&ctx, &mut health, &core, None);
+                }
+                (ip, port, reply) = next_discovered => {
+                    let result = match core.on_discovered_endpoint(ip, port) {
+                        Ok(DiscoveryJob::Probe { target, wire }) => {
+                            let timeout = self.derived.request_timeout;
+                            let probe_res = self.transport.exchange(&wire, timeout).await;
+                            let events = core.apply_probe(target.as_ref(), probe_res);
+                            self.apply(&ctx, &events, None, &mut pending_causes);
+                            self.sync_health(&ctx, &mut health, &core, None);
+                            ensure_streams(&core, &mut active_streams);
+                            Ok(())
+                        }
+                        Ok(DiscoveryJob::Broadcast { .. }) => Ok(()),
+                        Err(err) => Err(err),
+                    };
+                    let _ = reply.send(result);
                 }
                 done = next_tick => {
-                    self.run_tick(&ctx, &mut core, &requests, &health).await;
+                    self.run_tick(&ctx, &mut core, &requests, &mut health, &mut pending_causes).await;
+                    ensure_streams(&core, &mut active_streams);
                     if let Some(done) = done {
                         let _ = done.send(());
                     }
@@ -1744,5 +2577,69 @@ impl Adapter for PluginAdapter {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::MemoryKv;
+    use crate::manifest::PluginManifest;
+    use crate::psychoscript::PsychoScriptCodec;
+
+    #[test]
+    fn push_only_http_stream_skips_poll_without_error() {
+        let toml = r#"
+id = "push-only"
+name = "Push Only"
+category = "sensors"
+summary = "Push-only WebSocket sensor"
+
+[http]
+port = 8080
+stream = { kind = "ws", path = "/ws" }
+
+[discovery]
+probe = "/info"
+mdns = "_push._tcp"
+
+[profiles]
+sensor = ["motion"]
+"#;
+        let script = r#"
+function identify(reply) {
+    return [{ id: "s1", name: "Sensor 1", profile: "sensor" }];
+}
+function decodeEvent(dev, raw) {
+    return { motion: true };
+}
+"#;
+        let derived = Arc::new(PluginManifest::parse(toml).unwrap().derive().unwrap());
+        let codec = PsychoScriptCodec::compile(script, &derived).unwrap();
+        let clock = Arc::new(ManualClock::new(1_000, 1));
+        let target = Target::new("Sensor 1", "192.168.1.50");
+        let mut core = EngineCore::new(
+            derived,
+            Arc::new(codec),
+            clock,
+            KvStore::open(64 * 1024, Arc::new(MemoryKv::new())),
+            vec![target.clone()],
+        )
+        .unwrap();
+        let _ = core.apply_probe(
+            Some(&target),
+            Ok(Reply::Http {
+                status: 200,
+                body: b"{}".to_vec(),
+            }),
+        );
+        let dev = core
+            .devices()
+            .into_iter()
+            .next()
+            .expect("discovered device");
+
+        assert_eq!(core.poll_wire(&dev), Ok(None));
+        assert!(core.plan_poll().is_empty());
     }
 }

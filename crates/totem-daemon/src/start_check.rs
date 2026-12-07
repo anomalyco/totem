@@ -106,8 +106,18 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
                 sdk::switch_schema(),
                 sdk::brightness_schema(),
                 sdk::occupancy_schema(),
+                sdk::availability_schema(),
                 totem_adapter_helpers::names::name_schema(),
             ]);
+            if let Some(helpers) = config.helpers.as_ref() {
+                for proxy in &helpers.proxies {
+                    if let Ok(parsed) = proxy.to_proxy_config().parse() {
+                        for trait_spec in parsed.traits {
+                            all.push(trait_spec.schema_descriptor());
+                        }
+                    }
+                }
+            }
             all
         }
         "homekit" => Vec::new(),
@@ -154,7 +164,12 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "hvac" => totem_adapter_hvac::adapter::hvac_schemas(),
         "irrigation" => totem_adapter_irrigation::adapter::irrigation_schemas(),
         "lifx" => totem_adapter_lifx::schemas::lifx_schemas(),
-        "matter" => totem_adapter_matter::schemas::matter_schemas(),
+        "matter" => match config.matter.as_ref().map(|matter| matter.mode) {
+            Some(crate::config::MatterMode::Native) => {
+                totem_adapter_matter::native::native_matter_schemas()
+            }
+            _ => totem_adapter_matter::schemas::matter_schemas(),
+        },
         "media" => {
             let mut all = one(totem_adapter_media::media_player_schema());
             all.extend(one(totem_adapter_media::media_status_schema()));

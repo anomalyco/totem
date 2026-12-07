@@ -673,6 +673,9 @@ allowed_cidrs = ["192.168.1.20/32"]
 | `password` | none | Password: `"${VARIABLE}"` or `"secret://<name>"` saved for `/adapters/mqtt`. A password needs a `username`. |
 | `discovery_prefix` | `"totem"` | The topic devices announce themselves under. |
 | `client_id` | `"totem-daemon"` | The name the hub uses on the MQTT server. |
+| `tls` | `false` | Set to `true` to connect to the MQTT server over TLS (usually port `8883`). |
+| `ca_pem_path` | none | Path to a PEM CA certificate file to trust when `tls = true`. When omitted, the system trust store is used. |
+| `skip_z2m_bridge_devices` | `true` when `[zigbee]` is enabled, otherwise `false` | Skip devices announced by Zigbee2MQTT over MQTT discovery so they are not mounted twice when `[zigbee]` is also enabled. |
 
 If the MQTT server cannot be reached, Settings and `totem integrations` show MQTT as
 **Retrying** with the reason, such as `Could not connect: that address cannot be reached from
@@ -734,16 +737,19 @@ allowed_cidrs = ["127.0.0.1/32"]
 
 ### Matter
 
-`[matter]`. Connects to Matter devices through a Matter server (python-matter-server or
-matterjs-server) running next to the hub.
+`[matter]`. Connects to Matter devices either through a Matter server (python-matter-server or
+matterjs-server) running next to the hub (`mode = "sidecar"`, the default), or directly over local
+UDP using the hub's built-in Matter controller (`mode = "native"`).
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Matter**. It asks
 for the Matter server's address and port. The configuration file below is the alternative.
 
-**You need:** the Matter server running, with your devices already commissioned to it.
+**You need:** for `"sidecar"` mode, a Matter server running with your devices already commissioned
+to it. For `"native"` mode, `[vault]` turned on (`enabled = true`) so Matter fabric keys are sealed
+in the vault.
 
 **Devices that appear:** lights with on and off, brightness and color temperature, locks,
-and more as the Matter server reports them.
+thermostats, sensors and more as Matter devices report them.
 
 ```toml
 [matter]
@@ -754,7 +760,9 @@ allowed_cidrs = ["127.0.0.1/32"]
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `ws_url` | `"ws://127.0.0.1:5580/ws"` | The Matter server's address. |
+| `mode` | `"sidecar"` | `"sidecar"` connects to an external Matter server at `ws_url`; `"native"` runs the hub's built-in Matter controller backed by the vault (requires `[vault]` with `enabled = true`). |
+| `ws_url` | `"ws://127.0.0.1:5580/ws"` | The Matter server's address (used in `"sidecar"` mode). |
+| `bind_addr` | `"[::]:0"` | Optional local UDP bind address for `"native"` mode. |
 
 ### ESPHome
 
@@ -812,7 +820,10 @@ only. To add more accessories, use `[[homekit_controllers]]` entries with the sa
 | --- | --- | --- |
 | `target` | none | The accessory's address and port. |
 | `setup_code` | none | The setup code: `"${VARIABLE}"` or `"secret://<name>"`. |
-| `pairing_store_path` | `<data_dir>/homekit-controller-pairings.json` | Where the pairing is kept. Back it up. |
+| `pairing_store_path` | `<data_dir>/homekit-controller-pairings.json` | Where the pairing is kept when `[vault]` is off. When `[vault]` is on, pairings are sealed in the vault and any existing file here is moved into the vault automatically. |
+
+When `[discovery]` is enabled, `_hap._tcp` announcements automatically refresh accessory
+configuration updates (`c#`) and local address moves.
 
 ### Apple Home
 
@@ -828,6 +839,9 @@ configuration file below is the alternative.
 **Devices that appear:** in Apple Home, every Totem device the bridge knows how to show. Set
 `scope` to offer fewer. Unlocking a door, moving a garage door or changing the alarm from Apple
 Home waits for your approval in the Totem app; see [Apple Home](apple-home.md).
+
+When `[vault]` is enabled, bridge keys and paired controllers are sealed in the vault and any
+existing `homekit-pairings.json` file is moved into the vault automatically.
 
 ```toml
 [homekit]
@@ -1741,6 +1755,12 @@ state_schema = "switch@1"
 [[helpers.groups.members]]
 path = "/helpers/porch-light"
 state_schema = "switch@1"
+
+[[helpers.proxies]]
+path = "/helpers/porch-proxy"
+name = "Porch proxy"
+target = "/helpers/guest-mode"
+traits = ["switch@1"]
 ```
 
 | Setting | Default | What it does |
@@ -1749,6 +1769,7 @@ state_schema = "switch@1"
 | `counters`, `timers` | none | Counters with `step`, and timers with `duration_secs`. |
 | `groups` | none | A `kind` (`light`, `switch` or `binary_sensor`) and its `members`, each a `path` and the `state_schema` it reports (`switch@1` for a switch). |
 | `utility_meters`, `aggregates` | none | Daily, weekly or monthly totals, and sums or averages of other readings. |
+| `proxies` | none | Virtual proxies that mirror a `target` device (with optional `fallback`, `traits`, `read_only`, and `transform` such as `{ kind = "invert" }` for boolean traits or `{ kind = "linear", scale = 1.0, offset = -0.5 }` for numeric sensors). |
 
 Each helper's `path` must start with `/helpers/`.
 

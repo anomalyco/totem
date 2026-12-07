@@ -949,13 +949,19 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
     // Nothing is created for a bridge that is not added or is turned off: the code only
     // means something once the bridge runs.
     homekit_setup::check_added(section, from_app, &path).map_err(CliError::Runtime)?;
+    let vault = if config.vault.as_ref().is_some_and(|section| section.enabled) {
+        Some(std::sync::Arc::new(
+            totem_daemon::vault_cli::open_vault_for(&config)?,
+        ))
+    } else {
+        None
+    };
     let configured = section
         .map(|hk| hk.setup_code.trim().to_string())
         .unwrap_or_default();
     let configured = if totem_daemon::config::is_vault_handle(&configured) {
-        let vault = totem_daemon::vault_cli::open_vault_for(&config)?;
         totem_daemon::runtime::resolve_config_secret(
-            Some(&std::sync::Arc::new(vault)),
+            vault.as_ref(),
             "homekit.setup_code",
             "/adapters/homekit",
             &configured,
@@ -963,9 +969,12 @@ fn run_homekit(flag: Option<&Path>) -> CliResult {
     } else {
         configured
     };
-    let details =
-        homekit_setup::load_pairing_details(&config.homekit_pairing_store(), &configured)
-            .map_err(CliError::Runtime)?;
+    let details = homekit_setup::load_pairing_details(
+        &config.homekit_pairing_store(),
+        &configured,
+        vault.as_ref(),
+    )
+    .map_err(CliError::Runtime)?;
     if details.locked {
         return Err(CliError::Runtime(homekit_setup::LOCKED.to_string()));
     }

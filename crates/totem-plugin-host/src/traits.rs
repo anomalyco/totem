@@ -8,8 +8,8 @@
 
 use totem_core::{CoreError, DeviceProfile, ManifestError, SchemaName, StandardTrait, TraitSpec};
 
-/// The 24 standard traits: name, whether it takes requests, whether a request moves something
-/// physical and takes time.
+/// The 24 hub-registered standard traits: name, whether it takes requests, whether a request
+/// moves something physical and takes time. Kept exact for hub descriptor table parity.
 pub const STANDARD_TRAITS: &[TraitSpec] = &[
     TraitSpec::new("switch", true, false),
     TraitSpec::new("brightness", true, false),
@@ -37,19 +37,66 @@ pub const STANDARD_TRAITS: &[TraitSpec] = &[
     TraitSpec::new("battery", false, false),
 ];
 
-/// Traits a plugin cannot name yet, and why.
-pub const NOT_YET: &[(&str, &str)] = &[(
-    "button",
-    "a press is a moment, and a polled device cannot report one",
-)];
+/// Generic and stateless plugin traits beyond the 24 fixed hub device traits:
+/// - `number`: generic writable numeric parameter (accepts requests, non-actuating).
+/// - `select`: generic writable discrete choice (accepts requests, non-actuating).
+/// - `button`: stateless momentary press event (read-only, non-retained, never deduplicated).
+pub const EXTENDED_TRAITS: &[TraitSpec] = &[
+    TraitSpec::new("number", true, false),
+    TraitSpec::new("select", true, false),
+    TraitSpec::new("button", false, false),
+];
 
-/// The standard trait called `name`.
-pub fn standard_trait(name: &str) -> Option<&'static TraitSpec> {
-    totem_core::trait_spec(STANDARD_TRAITS, name)
+/// Every trait a plugin profile may declare: [`STANDARD_TRAITS`] plus [`EXTENDED_TRAITS`].
+pub const ALL_TRAITS: &[TraitSpec] = &[
+    TraitSpec::new("switch", true, false),
+    TraitSpec::new("brightness", true, false),
+    TraitSpec::new("color", true, false),
+    TraitSpec::new("color_temp", true, false),
+    TraitSpec::new("fan", true, false),
+    TraitSpec::new("blind", true, true),
+    TraitSpec::new("cover", true, true),
+    TraitSpec::new("lock", true, true),
+    TraitSpec::new("valve", true, true),
+    TraitSpec::new("thermostat", true, false),
+    TraitSpec::new("security_system", true, true),
+    TraitSpec::new("media_player", true, false),
+    TraitSpec::new("temperature", false, false),
+    TraitSpec::new("humidity", false, false),
+    TraitSpec::new("occupancy", false, false),
+    TraitSpec::new("motion", false, false),
+    TraitSpec::new("contact", false, false),
+    TraitSpec::new("illuminance", false, false),
+    TraitSpec::new("leak", false, false),
+    TraitSpec::new("smoke", false, false),
+    TraitSpec::new("co", false, false),
+    TraitSpec::new("power", false, false),
+    TraitSpec::new("energy", false, false),
+    TraitSpec::new("battery", false, false),
+    TraitSpec::new("number", true, false),
+    TraitSpec::new("select", true, false),
+    TraitSpec::new("button", false, false),
+];
+
+/// Traits whose facts are momentary events rather than retained state: never cached for
+/// deduplication, so two consecutive identical events both emit Facts.
+pub const STATELESS_TRAITS: &[&str] = &["button"];
+
+/// Traits a plugin cannot name yet, and why.
+pub const NOT_YET: &[(&str, &str)] = &[];
+
+/// Whether `name` is a retained state trait (`false` for stateless events like `button`).
+pub fn is_retained_trait(name: &str) -> bool {
+    !STATELESS_TRAITS.contains(&name)
 }
 
-/// Checks `profile` against the standard traits: every trait standard (with a "did you
-/// mean"), none of the host's own (`availability`, `name`), none of those not allowed yet.
+/// The trait spec called `name` across all supported plugin traits.
+pub fn standard_trait(name: &str) -> Option<&'static TraitSpec> {
+    totem_core::trait_spec(ALL_TRAITS, name)
+}
+
+/// Checks `profile` against the supported traits: every trait known (with a "did you mean"),
+/// none of the host's own (`availability`, `name`), none of those not allowed yet.
 pub fn validate_profile(profile: &DeviceProfile) -> Result<(), CoreError> {
     profile.validate()?;
     for item in &profile.traits {
@@ -59,10 +106,10 @@ pub fn validate_profile(profile: &DeviceProfile) -> Result<(), CoreError> {
             )));
         }
     }
-    profile.validate_against(STANDARD_TRAITS)
+    profile.validate_against(ALL_TRAITS)
 }
 
-/// A profile read against the standard traits.
+/// A profile read against the supported traits.
 pub trait StandardProfile {
     /// The traits that take requests.
     fn accepts(&self) -> Vec<SchemaName>;
@@ -74,14 +121,14 @@ pub trait StandardProfile {
 
 impl StandardProfile for DeviceProfile {
     fn accepts(&self) -> Vec<SchemaName> {
-        self.accepts_in(STANDARD_TRAITS)
+        self.accepts_in(ALL_TRAITS)
     }
 
     fn actuating_traits(&self) -> Vec<&StandardTrait> {
-        self.actuating_in(STANDARD_TRAITS).collect()
+        self.actuating_in(ALL_TRAITS).collect()
     }
 
     fn actuates(&self) -> bool {
-        self.actuates_in(STANDARD_TRAITS)
+        self.actuates_in(ALL_TRAITS)
     }
 }
