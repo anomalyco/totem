@@ -427,6 +427,19 @@ impl MrpEngine {
         }
     }
 
+    /// Ends `exchange` on this side. An acknowledgement still owed on it is returned at once as
+    /// a standalone ack frame, since no later message on the exchange will carry it.
+    pub fn flush_ack(&mut self, exchange: ExchangeKey) -> Option<MrpFrame> {
+        let owed = self.acks.remove(&exchange)?;
+        Some(self.standalone_ack(exchange, owed.counter))
+    }
+
+    /// Stops retransmitting every reliable message on `exchange` (the application gave up
+    /// on it, for example after a timeout).
+    pub fn abandon(&mut self, exchange: ExchangeKey) {
+        self.pending.retain(|_, p| p.exchange != exchange);
+    }
+
     /// Feeds one input and returns what to do.
     pub fn step(&mut self, input: MrpInput) -> Result<Vec<MrpAction>, MrpError> {
         match input {

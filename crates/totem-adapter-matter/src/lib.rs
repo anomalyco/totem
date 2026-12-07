@@ -33,8 +33,11 @@
 //! - Node/endpoint/Thing/attribute counts are capped by [`MatterConfig`], and the
 //!   attribute cache is a fixed allowlist of ten scalar projections.
 
+#![forbid(unsafe_code)]
+
 pub mod adapter;
 pub mod mock;
+pub mod native;
 pub mod protocol;
 pub mod schemas;
 pub mod transport;
@@ -46,6 +49,11 @@ pub use adapter::{
     PROJECTED_ATTRIBUTES,
 };
 pub use mock::{CapturedCommand, CapturedWrite, MatterMockServer};
+pub use native::{
+    FixedUnixClock, LocalPeerAddr, MatterClock, NativeMatterAdapter, NativeMatterConfig,
+    NativeMatterError, NativeMatterHandle, OpenedWindow, SystemMatterClock, VaultFabricError,
+    VaultFabricStore,
+};
 pub use protocol::{
     device_command_frame, extract_node_id, extract_nodes, extract_nodes_with_limit,
     is_allowed_device_command, is_supported_cluster, parse_attribute_update, parse_incoming,

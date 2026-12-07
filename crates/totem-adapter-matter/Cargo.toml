@@ -8,12 +8,17 @@ description = "Totem integration for Matter devices through a Matter server."
 
 [dependencies]
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
+totem-adapter-vault = { path = "../totem-adapter-vault" }
+totem-matter = { path = "../totem-matter" }
 async-trait.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 parking_lot.workspace = true
+rand_core = "0.10"
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = "0.6"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

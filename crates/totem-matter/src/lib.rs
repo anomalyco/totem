@@ -37,7 +37,14 @@
 //!   for tests.
 //! * [`im`]: chapter 8 and 10 Interaction Model messages, chunked report assembly and the
 //!   data-version guard.
-//! * [`clusters`]: typed ids and payload codecs for the infrastructure and lighting clusters.
+//! * [`clusters`]: typed ids and payload codecs for the infrastructure and lighting clusters,
+//!   and (in [`clusters::home`]) door locks, window coverings, thermostats, sensors, power
+//!   sources and bridged devices.
+//! * [`link`]: MRP over one session, unsecured (handshakes) or secured (AES-CCM).
+//! * [`controller`]: the controller as one sans-IO reducer: commissioning, CASE with
+//!   resumption, subscriptions, invoke, write, timed interactions, multi-admin windows and
+//!   fabric removal.
+//! * [`sim`]: a simulated node, so the controller is always exercised against a real peer.
 //!
 //! Cryptography comes only from RustCrypto crates. Nothing here implements curve, field or
 //! cipher arithmetic; the protocol code only composes primitives.
@@ -59,10 +66,12 @@ pub mod case;
 pub mod cert;
 pub mod clock;
 pub mod clusters;
+pub mod controller;
 pub mod crypto;
 pub mod discovery;
 pub mod ids;
 pub mod im;
+pub mod link;
 pub mod message;
 pub mod mrp;
 pub mod onboarding;
@@ -70,6 +79,7 @@ pub mod pase;
 pub mod secret;
 pub mod secure_channel;
 pub mod secured;
+pub mod sim;
 pub mod spake2p;
 pub mod status;
 pub mod tlv;
