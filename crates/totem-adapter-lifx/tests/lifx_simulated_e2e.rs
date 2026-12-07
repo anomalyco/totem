@@ -431,6 +431,12 @@ async fn discovery_mounts_the_device_and_publishes_its_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_switch_request_is_confirmed_by_the_device_reply() {
     let (harness, _adapter, device) = boot().await;
+    // Wait for discovery's initial switch fact before draining so it cannot race the switch-off fact.
+    let initial = harness
+        .next_fact_matching(DEVICE_PATH, switch(), Duration::from_secs(3))
+        .await
+        .expect("the initial switch fact");
+    assert_eq!(initial.payload["on"], json!(true));
     harness.drain_events();
 
     let response = harness
