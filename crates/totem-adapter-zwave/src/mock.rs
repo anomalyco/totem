@@ -7,8 +7,14 @@
 //! the written value back into its snapshot, and can force-drop connections so reconnect
 //! and resync behaviour is exercised for real.
 //!
+//! It also answers the controller-management commands (`controller.begin_inclusion`,
+//! `controller.grant_security_classes`, `controller.validate_dsk_and_enter_pin`, exclusion
+//! and route rebuilding), records each frame exactly as received, and lets a test push the
+//! controller events a real server sends during inclusion, exclusion and route rebuilding.
+//!
 //! The mock never panics on malformed input: unknown frames are ignored.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -16,7 +22,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::accept_async;
@@ -39,6 +45,34 @@ pub struct RecordedSetValue {
     pub value: Value,
 }
 
+/// One controller-management command observed by [`MockZwaveServer`], as received.
+///
+/// This is test tooling: `frame` holds the raw frame, including a DSK PIN when the command
+/// carries one, so a test can check exactly what reached the server. `Debug` leaves the
+/// PIN out, so a failed assertion or a log line never prints it.
+#[derive(Clone, PartialEq)]
+pub struct RecordedControllerCommand {
+    pub message_id: u64,
+    /// Command name, e.g. `controller.begin_inclusion`.
+    pub command: String,
+    /// The whole frame.
+    pub frame: Value,
+}
+
+impl std::fmt::Debug for RecordedControllerCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut frame = self.frame.clone();
+        if let Some(pin) = frame.get_mut("pin") {
+            *pin = Value::from("<redacted>");
+        }
+        f.debug_struct("RecordedControllerCommand")
+            .field("message_id", &self.message_id)
+            .field("command", &self.command)
+            .field("frame", &frame)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 struct MockState {
     driver_version: String,
@@ -57,6 +91,14 @@ struct MockState {
     /// Whether a write to a `targetValue` is followed by a `value updated` event for the
     /// matching `currentValue`, the way a node reports the state it reached.
     echo_current_value: bool,
+    /// Every controller-management command, in arrival order.
+    controller_commands: Vec<RecordedControllerCommand>,
+    /// Controller commands answered with `errorCode: "unknown_command"`.
+    unknown_commands: BTreeSet<String>,
+    /// Result payload for controller commands (default `{ "success": true }`).
+    controller_result: Option<Value>,
+    /// `state.controller` sent with the `start_listening` snapshot, when set.
+    controller_state: Option<Value>,
 }
 
 /// Controllable handle to a running [`MockZwaveServer`].
@@ -92,6 +134,10 @@ impl MockZwaveServer {
             echo_current_value: false,
             listen_delay: Duration::ZERO,
             reject_initialize: false,
+            controller_commands: Vec::new(),
+            unknown_commands: BTreeSet::new(),
+            controller_result: None,
+            controller_state: None,
         }));
         let connections = Arc::new(AtomicUsize::new(0));
         let syncs = Arc::new(AtomicUsize::new(0));
@@ -199,6 +245,99 @@ impl MockZwaveServer {
         self.state.write().reject_initialize = reject;
     }
 
+    /// Makes the mock answer controller command `command` (e.g.
+    /// `controller.begin_rebuilding_routes`) as an unknown command, like an older server.
+    pub fn set_unknown_command(&self, command: &str) {
+        self.state
+            .write()
+            .unknown_commands
+            .insert(command.to_string());
+    }
+
+    /// Makes the mock answer every controller command with this `result` payload
+    /// (`None` restores the default `{ "success": true }`).
+    pub fn set_controller_result(&self, result: Option<Value>) {
+        self.state.write().controller_result = result;
+    }
+
+    /// Sets the `state.controller` object sent with every later `start_listening` snapshot
+    /// (for example `{ "inclusionState": 2 }`), or removes it with `None`.
+    pub fn set_controller_state(&self, controller: Option<Value>) {
+        self.state.write().controller_state = controller;
+    }
+
+    /// Every controller-management command observed so far, in arrival order.
+    pub fn recorded_controller_commands(&self) -> Vec<RecordedControllerCommand> {
+        self.state.read().controller_commands.clone()
+    }
+
+    /// Pushes a controller event (`source: "controller"`) the way a real server sends it:
+    /// the keys of `fields` (an object) sit at the event's top level, not inside `args`.
+    pub fn push_controller_event(&self, event: &str, fields: Value) {
+        let fields = match fields {
+            Value::Object(fields) => fields,
+            _ => Map::new(),
+        };
+        let frame = ServerMessage::Event(EventMessage {
+            event: ZwaveEvent {
+                source: Some("controller".to_string()),
+                event: event.to_string(),
+                node_id: None,
+                args: None,
+                fields,
+            },
+        });
+        self.broadcast(frame);
+    }
+
+    /// Adds `node` to the snapshot and pushes `node added` the way a real server does.
+    pub fn push_node_added(&self, node: ZwaveNode, low_security: bool) {
+        let raw = serde_json::to_value(&node).unwrap_or(Value::Null);
+        self.upsert_node(node);
+        self.push_controller_event(
+            "node added",
+            json!({ "node": raw, "result": { "lowSecurity": low_security } }),
+        );
+    }
+
+    /// Replaces `node` in the snapshot and pushes its `ready` event (interview finished).
+    pub fn push_node_ready(&self, node: ZwaveNode) {
+        let node_id = node.node_id;
+        let raw = serde_json::to_value(&node).unwrap_or(Value::Null);
+        self.upsert_node(node);
+        let frame = ServerMessage::Event(EventMessage {
+            event: ZwaveEvent {
+                source: Some("node".to_string()),
+                event: "ready".to_string(),
+                node_id: Some(node_id),
+                args: None,
+                fields: Map::from_iter([("nodeState".to_string(), raw)]),
+            },
+        });
+        self.broadcast(frame);
+    }
+
+    /// Drops a node and pushes `node removed` in the real server's shape
+    /// (`{ "node": { "nodeId": .. }, "reason": 0 }`).
+    pub fn push_node_excluded(&self, node_id: u16) {
+        self.state
+            .write()
+            .nodes
+            .retain(|node| node.node_id != node_id);
+        self.push_controller_event(
+            "node removed",
+            json!({ "node": { "nodeId": node_id }, "reason": 0 }),
+        );
+    }
+
+    fn upsert_node(&self, node: ZwaveNode) {
+        let mut state = self.state.write();
+        state
+            .nodes
+            .retain(|existing| existing.node_id != node.node_id);
+        state.nodes.push(node);
+    }
+
     /// Number of accepted WebSocket connections so far.
     pub fn connection_count(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
@@ -244,6 +383,7 @@ impl MockZwaveServer {
                 source: Some("node".to_string()),
                 event: "value updated".to_string(),
                 node_id: Some(node_id),
+                fields: Map::new(),
                 args: Some(json!({
                     "commandClass": value_id.command_class,
                     "endpoint": value_id.endpoint,
@@ -267,6 +407,7 @@ impl MockZwaveServer {
                 source: Some("controller".to_string()),
                 event: "node removed".to_string(),
                 node_id: None,
+                fields: Map::new(),
                 args: Some(json!({ "nodeId": node_id, "reason": 1 })),
             },
         });
@@ -287,6 +428,7 @@ impl MockZwaveServer {
                 source: Some("node".to_string()),
                 event: "notification".to_string(),
                 node_id: Some(node_id),
+                fields: Map::new(),
                 args: Some(json!({
                     "commandClass": 113,
                     "endpoint": 0,
@@ -395,6 +537,7 @@ async fn handle_connection(
                                         source: Some("node".to_string()),
                                         event: "value updated".to_string(),
                                         node_id: Some(*node_id),
+                                        fields: Map::new(),
                                         args: Some(json!({
                                             "commandClass": value_id.command_class,
                                             "endpoint": value_id.endpoint,
@@ -461,15 +604,28 @@ fn process_command(
             })
         }
         ClientCommand::StartListening { message_id } => {
-            let (nodes, raw_state) = {
+            let (nodes, raw_state, controller) = {
                 let state = state.read();
-                (state.nodes.clone(), state.raw_state.clone())
+                (
+                    state.nodes.clone(),
+                    state.raw_state.clone(),
+                    state.controller_state.clone(),
+                )
             };
             *listening = true;
             syncs.fetch_add(1, Ordering::SeqCst);
             let payload = match raw_state {
                 Some(raw) => json!({ "state": raw }),
-                None => json!({ "state": ZwaveState { nodes } }),
+                None => {
+                    let mut snapshot = json!({ "state": ZwaveState { nodes } });
+                    if let (Some(controller), Some(state)) = (
+                        controller,
+                        snapshot.get_mut("state").and_then(Value::as_object_mut),
+                    ) {
+                        state.insert("controller".to_string(), controller);
+                    }
+                    snapshot
+                }
             };
             ServerMessage::Result(ResultMessage {
                 message_id,
@@ -522,6 +678,43 @@ fn process_command(
                 message_id,
                 success: true,
                 result,
+                error_code: None,
+                message: None,
+            })
+        }
+        controller => {
+            let message_id = controller.message_id();
+            let frame = serde_json::to_value(&controller).unwrap_or(Value::Null);
+            let command = frame
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let (unknown, result) = {
+                let mut state = state.write();
+                state.controller_commands.push(RecordedControllerCommand {
+                    message_id,
+                    command: command.clone(),
+                    frame,
+                });
+                (
+                    state.unknown_commands.contains(&command),
+                    state.controller_result.clone(),
+                )
+            };
+            if unknown {
+                return ServerMessage::Result(ResultMessage {
+                    message_id,
+                    success: false,
+                    result: None,
+                    error_code: Some("unknown_command".to_string()),
+                    message: Some(format!("unknown command {command}")),
+                });
+            }
+            ServerMessage::Result(ResultMessage {
+                message_id,
+                success: true,
+                result: Some(result.unwrap_or_else(|| json!({ "success": true }))),
                 error_code: None,
                 message: None,
             })

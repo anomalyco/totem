@@ -1,0 +1,15 @@
+[package]
+name = "totem-zigbee"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room, sans-IO Zigbee coordinator core: Silicon Labs ASHv2 framing, EZSP v8 to v14 host frames, ZDO interview and ZCL framing with the core home clusters."
+
+# Pure bytes <-> typed values. No async runtime, no serial port, no sockets, no clock:
+# `tests/boundary_rules.rs` holds this list to exactly what is below.
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

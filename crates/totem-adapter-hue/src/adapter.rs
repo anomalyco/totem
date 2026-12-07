@@ -12,16 +12,20 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 use tokio::sync::watch;
-use totem_adapter_sdk::schemas::{self, BrightnessState, ColorTempState, SwitchState};
+use totem_adapter_sdk::schemas::{
+    self, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
+};
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, EgressPolicy, HandlerResponse, HttpClient, HttpClientConfig,
     RequestContext, SdkError, SdkResult, SseConfig, SseEvent, ThingHandle,
 };
 use totem_adapter_sdk::totem_core::SchemaName;
 
-use crate::clip::{ClipDevice, ClipLight, ClipResourceRef, ClipResponse, ClipRoom};
+use crate::clip::{ClipDevice, ClipEventItem, ClipLight, ClipResourceRef, ClipResponse, ClipRoom};
+use crate::payloads::{self, ColorRequest};
 use crate::pure_codec;
 use crate::pure_codec::{HueEffect, HueFact, HueInput, HueReducer, HueResourceType, HueSchema};
+use crate::transport::{parse_bridge_transport, BridgeTransport};
 
 /// Default HTTP header name used by Philips Hue CLIP v2 bridges for application authentication.
 pub const HUE_APP_KEY_HEADER: &str = "hue-application-key";
@@ -65,6 +69,9 @@ pub struct HueAdapterConfig {
     pub pinned_ca_pem: Option<Vec<u8>>,
     pub sse_initial_backoff: Duration,
     pub sse_max_backoff: Duration,
+    /// Permits cleartext `http://` to a non-loopback bridge. Off by default: the application
+    /// key would cross the network unencrypted.
+    pub allow_insecure_http: bool,
 }
 
 impl fmt::Debug for HueAdapterConfig {
@@ -77,6 +84,7 @@ impl fmt::Debug for HueAdapterConfig {
             .field("secret_mode", &self.secret_mode)
             .field("allowed_cidrs", &self.allowed_cidrs)
             .field("pinned_ca_pem_set", &self.pinned_ca_pem.is_some())
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -97,6 +105,7 @@ impl HueAdapterConfig {
             pinned_ca_pem: None,
             sse_initial_backoff: Duration::from_millis(100),
             sse_max_backoff: Duration::from_secs(30),
+            allow_insecure_http: false,
         }
     }
 
@@ -135,6 +144,15 @@ impl HueAdapterConfig {
         self.sse_max_backoff = max;
         self
     }
+
+    /// Explicitly permits cleartext `http://` to a non-loopback bridge host.
+    ///
+    /// This never relaxes `https` verification: an `https` LAN bridge still needs its
+    /// certificate pinned.
+    pub fn with_allow_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
+    }
 }
 
 /// Shared effect state: the pure reducer plus the transport it drives.
@@ -152,6 +170,7 @@ struct HueShell {
 pub struct HueAdapter {
     app: Arc<AdapterApp>,
     discovered_rx: watch::Receiver<bool>,
+    transport: BridgeTransport,
 }
 
 impl HueAdapter {
@@ -167,6 +186,11 @@ impl HueAdapter {
                 "hue bridge base_url must not be empty".to_string(),
             ));
         }
+        let transport = parse_bridge_transport(
+            &config.base_url,
+            config.pinned_ca_pem.is_some(),
+            config.allow_insecure_http,
+        )?;
 
         let mut http_cfg =
             HttpClientConfig::new(EgressPolicy::local_only(config.allowed_cidrs.clone()))
@@ -202,6 +226,15 @@ impl HueAdapter {
             HueSecretMode::DirectLocal { handle } => builder.secret_direct_local(handle),
             HueSecretMode::Opaque { handle } => builder.secret_opaque(handle),
         };
+        // Every schema is a shared standard definition; sensor readings are emitted only.
+        builder = builder.register_schemas(payloads::hue_schemas()).emit_schemas([
+            schemas::motion(),
+            schemas::contact(),
+            schemas::temperature(),
+            schemas::illuminance(),
+            schemas::battery(),
+            schemas::button(),
+        ]);
 
         // Register switch@1 outbound Request handler.
         {
@@ -239,6 +272,19 @@ impl HueAdapter {
             )?;
         }
 
+        // Register color@1 outbound Request handler.
+        {
+            let shell = Arc::clone(&shell);
+            builder = builder.on_request::<ColorRequest, _, _>(
+                &request_glob,
+                schemas::color(),
+                move |req, desired| {
+                    let shell = Arc::clone(&shell);
+                    async move { handle_color_request(req, desired, &shell).await }
+                },
+            )?;
+        }
+
         // Background task: discover initial resources, emit initial Facts, then stream live SSE.
         let sse_initial = config.sse_initial_backoff;
         let sse_max = config.sse_max_backoff;
@@ -253,7 +299,13 @@ impl HueAdapter {
         Ok(Self {
             app: Arc::new(app),
             discovered_rx,
+            transport,
         })
+    }
+
+    /// How this adapter reaches its bridge, as decided when it was built.
+    pub fn transport(&self) -> BridgeTransport {
+        self.transport
     }
 
     /// Returns the underlying runnable [`AdapterApp`] for mounting on a supervisor or `TestHarness`.
@@ -283,6 +335,13 @@ fn schema_name(schema: HueSchema) -> SchemaName {
         HueSchema::Switch => schemas::switch(),
         HueSchema::Brightness => schemas::brightness(),
         HueSchema::ColorTemp => schemas::color_temp(),
+        HueSchema::Color => schemas::color(),
+        HueSchema::Motion => schemas::motion(),
+        HueSchema::Contact => schemas::contact(),
+        HueSchema::Temperature => schemas::temperature(),
+        HueSchema::Illuminance => schemas::illuminance(),
+        HueSchema::Battery => schemas::battery(),
+        HueSchema::Button => schemas::button(),
     }
 }
 
@@ -291,6 +350,17 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
         HueFact::Switch(state) => handle.emit_typed(state),
         HueFact::Brightness(state) => handle.emit_typed(state),
         HueFact::ColorTemp(state) => handle.emit_typed(state),
+        HueFact::Color(reading) => handle.emit_typed(reading),
+        HueFact::Motion(reading) => handle.emit_typed(reading),
+        HueFact::Contact(reading) => handle.emit_typed(reading),
+        HueFact::Temperature(reading) => handle.emit_typed(&TemperatureReading {
+            celsius: reading.celsius,
+            raw_value: None,
+            unit: None,
+        }),
+        HueFact::Illuminance(reading) => handle.emit_typed(reading),
+        HueFact::Battery(reading) => handle.emit_typed(reading),
+        HueFact::Button(press) => handle.emit_typed(press),
     };
     if let Err(err) = outcome {
         tracing::warn!(path = %path, error = %err, "Could not publish a Hue change");
@@ -311,6 +381,14 @@ fn confirm(req: &RequestContext, fact: &HueFact) -> SdkResult<HandlerResponse> {
             let _ = req.emit_typed_fact_caused_by(state);
             HandlerResponse::typed(state)
         }
+        HueFact::Color(reading) => {
+            let _ = req.emit_typed_fact_caused_by(reading);
+            HandlerResponse::typed(reading)
+        }
+        // Readings are never the answer to a request; the reducer only confirms commands.
+        other => Err(SdkError::Protocol(format!(
+            "hue reducer confirmed a request with a reading: {other:?}"
+        ))),
     }
 }
 
@@ -324,6 +402,21 @@ async fn put_clip_update(
     let url = format!(
         "{base_url}/clip/v2/resource/{}/{resource_id}",
         resource_type.as_path_segment()
+    );
+    let resp: ClipResponse<ClipResourceRef> = http.put_json(&url, update).await?;
+    let _ = resp.into_data()?;
+    Ok(())
+}
+
+async fn put_scene_recall(
+    http: &HttpClient,
+    base_url: &str,
+    resource_id: &str,
+    update: &crate::clip::ClipSceneUpdate,
+) -> SdkResult<()> {
+    let url = format!(
+        "{base_url}/clip/v2/resource/{}/{resource_id}",
+        HueResourceType::Scene.as_path_segment()
     );
     let resp: ClipResponse<ClipResourceRef> = http.put_json(&url, update).await?;
     let _ = resp.into_data()?;
@@ -347,11 +440,17 @@ async fn apply_effects(
     for effect in effects {
         match effect {
             HueEffect::MountThing { path, schemas } => {
+                let accepted = schemas
+                    .iter()
+                    .copied()
+                    .filter(|schema| schema.is_controllable())
+                    .map(schema_name)
+                    .collect::<Vec<SchemaName>>();
                 let emitted = schemas
                     .into_iter()
                     .map(schema_name)
                     .collect::<Vec<SchemaName>>();
-                if let Err(err) = rt.mount_thing(&path, emitted.clone(), emitted) {
+                if let Err(err) = rt.mount_thing(&path, emitted, accepted) {
                     tracing::warn!(
                         path = %path,
                         error = %err,
@@ -382,6 +481,12 @@ async fn apply_effects(
                     &update,
                 )
                 .await?;
+            }
+            HueEffect::PutScene {
+                resource_id,
+                update,
+            } => {
+                put_scene_recall(&shell.http, &shell.base_url, &resource_id, &update).await?;
             }
             HueEffect::Confirmed { fact } => {
                 let Some(req) = req else {
@@ -459,6 +564,28 @@ async fn discover_initial_resources(rt: &AdapterRuntime, shell: &HueShell) -> Sd
         },
     );
     let _ = apply_effects(shell, rt, None, effects).await?;
+
+    // Sensors, buttons and scenes are best effort: a bridge without one of these collections
+    // (older firmware, or simply no sensors) must not stop its lights from working.
+    let mut resources: Vec<ClipEventItem> = Vec::new();
+    for collection in pure_codec::SERVICE_COLLECTIONS {
+        let url = format!("{}/clip/v2/resource/{collection}", shell.base_url);
+        match shell
+            .http
+            .get_json::<ClipResponse<ClipEventItem>>(&url)
+            .await
+            .and_then(ClipResponse::into_data)
+        {
+            Ok(items) => resources.extend(items),
+            Err(err) => tracing::warn!(
+                collection = %collection,
+                error = %err,
+                "Could not read this kind of Hue resource; skipping it"
+            ),
+        }
+    }
+    let effects = reduce_input(shell, HueInput::DiscoveredServices { resources });
+    let _ = apply_effects(shell, rt, None, effects).await?;
     Ok(())
 }
 
@@ -534,6 +661,27 @@ async fn handle_color_temp_request(
         Some(response) => Ok(response),
         None => Err(SdkError::Protocol(
             "hue color_temp request produced no confirmation".to_string(),
+        )),
+    }
+}
+
+async fn handle_color_request(
+    req: RequestContext,
+    desired: ColorRequest,
+    shell: &HueShell,
+) -> SdkResult<HandlerResponse> {
+    let effects = reduce_input(
+        shell,
+        HueInput::ColorRequest {
+            path: req.path().as_str().to_string(),
+            hue: desired.hue,
+            saturation: desired.saturation,
+        },
+    );
+    match apply_effects(shell, &req.runtime, Some(&req), effects).await? {
+        Some(response) => Ok(response),
+        None => Err(SdkError::Protocol(
+            "hue color request produced no confirmation".to_string(),
         )),
     }
 }

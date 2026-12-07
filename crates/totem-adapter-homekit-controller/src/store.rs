@@ -27,6 +27,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use totem_adapter_homekit::vault_slot::VaultSlotError;
+
+pub mod vault;
+
+pub use vault::{VaultControllerStore, VaultPairingStore};
+
 /// Hard cap on how many accessory pairings this Controller will remember.
 pub const MAX_PAIRED_ACCESSORIES: usize = 64;
 
@@ -62,6 +68,24 @@ pub enum ControllerStoreError {
 
     #[error("controller store file contains a structurally invalid identity")]
     InvalidIdentity,
+
+    /// The sealed controller entry in the vault cannot be read back. It is left as it is
+    /// and is never replaced with a fresh identity.
+    #[error("the HomeKit controller entry in the vault is damaged; restore it from a vault backup, or delete it and pair the accessories again")]
+    VaultDamaged,
+
+    /// The controller pairing file being moved into the vault cannot be read back. It is
+    /// left as it is and nothing is sealed from it.
+    #[error("the HomeKit controller pairing file is damaged; it was left as it is and nothing was moved into the vault")]
+    FileDamaged,
+
+    /// The vault could not read or write the controller entry.
+    #[error("vault error in controller store: {0}")]
+    Vault(#[from] VaultSlotError),
+
+    /// A controller pairing file and the vault hold two different controller identities.
+    #[error("the HomeKit controller pairing file and the vault hold two different controller identities; nothing was changed")]
+    MigrationConflict,
 }
 
 /// Long-term identity of *this* HomeKit Controller (the Totem adapter).

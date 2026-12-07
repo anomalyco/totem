@@ -4,12 +4,28 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Clean-room, sans-IO Matter 1.4 wire primitives: TLV, message framing, MRP, onboarding payloads and DNS-SD records."
+description = "Clean-room, sans-IO Matter 1.4 wire primitives: TLV, message framing, MRP, onboarding payloads, DNS-SD records, secured messages, PASE, CASE, the fabric certificate chain, the Interaction Model and core cluster codecs."
 
 # Pure bytes <-> typed values. No async runtime, no sockets, no clock, no filesystem:
 # `tests/boundary_rules.rs` holds this list to exactly what is below.
+#
+# Cryptography comes only from vetted RustCrypto crates (MIT OR Apache-2.0), in the same
+# generation `snow` already brings into the lockfile (p256 0.14, sha2 0.11, hmac/hkdf 0.13).
+# Totem composes protocols from them; it implements no curve, field or cipher arithmetic.
 [dependencies]
+aes = "0.9"
+ccm = { version = "0.6", default-features = false, features = ["alloc"] }
+der = { version = "0.8", features = ["alloc", "derive", "oid"] }
+ecdsa = { version = "0.17", default-features = false, features = ["der"] }
+hkdf = "0.13"
+hmac = "0.13"
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa", "alloc"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+rand_core = "0.10"
+sha2 = { version = "0.11", default-features = false }
 thiserror.workspace = true
+x509-cert = { version = "0.3", default-features = false }
+zeroize = { version = "1.9", features = ["derive"] }
 
 [lints]
 workspace = true

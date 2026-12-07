@@ -80,6 +80,7 @@
 //! because the loop itself performs the work.
 
 pub mod hap_client;
+pub mod mdns_refresh;
 pub mod mdns_watcher;
 pub mod projection;
 pub mod store;
@@ -108,6 +109,10 @@ pub use hap_client::{
     MAX_PAIRING_RECORDS, MAX_READ_BUF_BYTES, MAX_SUBSCRIPTIONS_PER_REQUEST, PAIRING_PUBLIC_KEY_LEN,
     PLAINTEXT_EXCHANGE_TIMEOUT, REQUEST_TIMEOUT,
 };
+pub use mdns_refresh::{
+    mdns_observation_channel, HapAdvertisement, LocalEndpoint, MdnsObservation, MdnsRefresh,
+    MdnsRefreshError, MAX_ADVERTISED_ADDRESSES, MDNS_OBSERVATION_CHANNEL_CAPACITY,
+};
 pub use mdns_watcher::{
     encode_txt_rdata, parse_txt_pairs, parse_txt_rdata, split_txt_rdata, ConfigChange,
     ConfigNumberWatcher, HapTxtRecord, MdnsError, HAP_MDNS_SERVICE_TYPE, MAX_CONFIG_NUMBER,
@@ -129,8 +134,8 @@ pub use projection::{
 };
 pub use store::{
     ControllerIdentity, ControllerPairingStore, ControllerStoreError, FileControllerStore,
-    InMemoryControllerStore, PairedAccessory, MAX_ACCESSORY_ID_LEN, MAX_LABEL_LEN,
-    MAX_PAIRED_ACCESSORIES,
+    InMemoryControllerStore, PairedAccessory, VaultControllerStore, VaultPairingStore,
+    MAX_ACCESSORY_ID_LEN, MAX_LABEL_LEN, MAX_PAIRED_ACCESSORIES,
 };
 
 /// Adapter name and bus principal segment.
@@ -318,6 +323,8 @@ struct ControllerShared {
     mounted: Mutex<MountRegistry>,
     /// Bounded, pure `c#` tracker fed by `_hap._tcp` advertisements.
     mdns: Mutex<ConfigNumberWatcher>,
+    /// Dial target followed from mDNS, and the host's mDNS feed ([`mdns_refresh`]).
+    refresh: mdns_refresh::RefreshState,
 }
 
 /// Every Thing path this Controller instance has ever mounted, plus the hard cap.
@@ -520,6 +527,14 @@ impl HomeKitControllerAdapter {
         config: HomeKitControllerConfig,
         store: Arc<dyn ControllerPairingStore>,
     ) -> SdkResult<Self> {
+        Self::build_inner(config, store, None)
+    }
+
+    fn build_inner(
+        config: HomeKitControllerConfig,
+        store: Arc<dyn ControllerPairingStore>,
+        mdns_feed: Option<tokio::sync::mpsc::Receiver<MdnsObservation>>,
+    ) -> SdkResult<Self> {
         let owned_prefix = Path::new(config.owned_prefix.as_str())?;
         let handler_glob = if owned_prefix.as_str() == "/" {
             "/**".to_string()
@@ -532,6 +547,7 @@ impl HomeKitControllerAdapter {
         let mut config = config;
         let setup_code = config.setup_code.take();
         let max_total_mounted_things = config.max_total_mounted_things;
+        let refresh = mdns_refresh::RefreshState::new(config.target, mdns_feed);
         let shared = Arc::new(ControllerShared {
             config: Arc::new(config),
             owned_prefix,
@@ -542,6 +558,7 @@ impl HomeKitControllerAdapter {
             reverify: ReverifyChannel::new(),
             mounted: Mutex::new(MountRegistry::new(max_total_mounted_things)),
             mdns: Mutex::new(ConfigNumberWatcher::new()),
+            refresh,
         });
 
         let mut builder = AdapterApp::builder(ADAPTER_NAME, shared.config.owned_prefix.as_str())?
@@ -600,7 +617,7 @@ impl HomeKitControllerAdapter {
         let runner_shared = Arc::clone(&shared);
         builder = builder.on_run(move |runtime| {
             let shared = Arc::clone(&runner_shared);
-            async move { run_controller(runtime, shared).await }
+            async move { mdns_refresh::run_with_feed(runtime, shared).await }
         });
 
         Ok(Self {
@@ -1168,7 +1185,7 @@ async fn synchronize(
     shared: &Arc<ControllerShared>,
 ) -> Result<Arc<ActiveSession>, ControllerError> {
     let client = HapClient::connect(
-        shared.config.target,
+        shared.refresh.current_target(),
         local_only_policy(),
         shared.store.identity(),
     )
@@ -1223,19 +1240,20 @@ async fn reverify_session(
     shared: &Arc<ControllerShared>,
 ) -> Result<Arc<ActiveSession>, ControllerError> {
     let accessory = shared.verify_only_accessory()?;
-    check_target(&local_only_policy(), shared.config.target)?;
+    // A newly advertised address is tried first and only becomes the target once a
+    // session verified against the pinned LTPK is mounted there (see `mdns_refresh`).
+    let dial = mdns_refresh::DialAttempt::start(&shared.refresh);
+    check_target(&local_only_policy(), dial.addr())?;
 
-    let client = HapClient::connect(
-        shared.config.target,
-        local_only_policy(),
-        shared.store.identity(),
-    )
-    .await?;
+    let client = HapClient::connect(dial.addr(), local_only_policy(), shared.store.identity())
+        .await?;
     client
         .pair_verify(&accessory.accessory_id, &accessory.ltpk)
         .await?;
 
-    mount_and_subscribe(runtime, shared, client).await
+    let active = mount_and_subscribe(runtime, shared, client).await?;
+    dial.verified();
+    Ok(active)
 }
 
 /// Reads `GET /accessories`, projects it, mounts the Things and subscribes to pushes.
@@ -1403,6 +1421,7 @@ mod tests {
         let mut config = config;
         let setup_code = config.setup_code.take();
         let max_total_mounted_things = config.max_total_mounted_things;
+        let target = config.target;
         let (synced, _receiver) = watch::channel(false);
         Arc::new(ControllerShared {
             config: Arc::new(config),
@@ -1414,6 +1433,7 @@ mod tests {
             reverify: ReverifyChannel::new(),
             mounted: Mutex::new(MountRegistry::new(max_total_mounted_things)),
             mdns: Mutex::new(ConfigNumberWatcher::new()),
+            refresh: mdns_refresh::RefreshState::new(target, None),
         })
     }
 

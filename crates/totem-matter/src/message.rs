@@ -209,16 +209,39 @@ impl MessageHeader {
         Ok((header, r.rest()))
     }
 
+    /// The security flags octet this header encodes to: session type, the C flag and the MX
+    /// flag. The P (privacy) flag is never set, since obfuscated headers are not produced.
+    /// Secured messages bind this octet into their nonce.
+    pub fn security_flags(&self) -> u8 {
+        let mut security = match self.addressing {
+            Addressing::Unicast { .. } => SESSION_TYPE_UNICAST,
+            Addressing::Group { .. } => SESSION_TYPE_GROUP,
+        };
+        if self.control {
+            security |= SEC_FLAG_CONTROL;
+        }
+        if self.extensions.is_some() {
+            security |= SEC_FLAG_EXTENSIONS;
+        }
+        security
+    }
+
+    /// Encodes the header into a new buffer.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode(&mut out);
+        out
+    }
+
     /// Encodes the header, appending to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
-        let (session_id, session_type, source, dest_flag) = match self.addressing {
+        let (session_id, source, dest_flag) = match self.addressing {
             Addressing::Unicast {
                 session_id,
                 source,
                 destination,
             } => (
                 session_id,
-                SESSION_TYPE_UNICAST,
                 source,
                 if destination.is_some() {
                     MSG_DSIZ_NODE
@@ -228,19 +251,13 @@ impl MessageHeader {
             ),
             Addressing::Group {
                 session_id, source, ..
-            } => (session_id, SESSION_TYPE_GROUP, Some(source), MSG_DSIZ_GROUP),
+            } => (session_id, Some(source), MSG_DSIZ_GROUP),
         };
         let mut flags = dest_flag;
         if source.is_some() {
             flags |= MSG_FLAG_SOURCE;
         }
-        let mut security = session_type;
-        if self.control {
-            security |= SEC_FLAG_CONTROL;
-        }
-        if self.extensions.is_some() {
-            security |= SEC_FLAG_EXTENSIONS;
-        }
+        let security = self.security_flags();
         out.push(flags);
         out.extend_from_slice(&session_id.get().to_le_bytes());
         out.push(security);

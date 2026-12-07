@@ -2,12 +2,15 @@
 //!
 //! Standard reusable schemas (`switch@1`, `brightness@1`, `temperature@1`, `humidity@1`,
 //! `occupancy@1`, `thermostat@1`) come from [`totem_adapter_sdk::schemas`] so Flows written
-//! against any other Adapter keep working. Only the three Z-Wave-specific shapes are
-//! declared here.
+//! against any other Adapter keep working. Only the Z-Wave-specific shapes are declared
+//! here.
 //!
-//! `lock@1` is deliberately declared [`SafetyClass::Critical`] — the same descriptor the
-//! Home Assistant bridge speaks — so `totem-core` never lets a lock be actuated through a
+//! `lock@1` is deliberately declared [`SafetyClass::Critical`] (the same descriptor the
+//! Home Assistant bridge speaks), so `totem-core` never lets a lock be actuated through a
 //! Standard schema or without a pinned grant.
+//!
+//! `zwave.controller@1` (adding and removing devices, rebuilding routes) is also
+//! [`SafetyClass::Critical`], and ephemeral because a request can carry a device PIN.
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,6 +32,17 @@ pub fn zwave_notification() -> SchemaName {
     SchemaName::parse("zwave.notification@1").expect("static schema valid")
 }
 
+/// Canonical schema name for `zwave.controller@1`: requests that add or remove devices and
+/// rebuild routes ([`SafetyClass::Critical`], ephemeral).
+pub fn zwave_controller() -> SchemaName {
+    SchemaName::parse("zwave.controller@1").expect("static schema valid")
+}
+
+/// Canonical schema name for `zwave.controller_status@1`: where adding, removing or
+/// re-routing devices stands.
+pub fn zwave_controller_status() -> SchemaName {
+    SchemaName::parse("zwave.controller_status@1").expect("static schema valid")
+}
 /// Descriptor for `lock@1` (retained, **`SafetyClass::Critical`**).
 pub fn lock_schema() -> Schema {
     totem_adapter_sdk::schemas::lock_schema()
@@ -76,20 +90,100 @@ pub fn zwave_notification_schema() -> Schema {
     .with_description("Z-Wave Notification Command Class push")
 }
 
+/// Descriptor for `zwave.controller@1` (**`SafetyClass::Critical`**, ephemeral, not retained).
+///
+/// Adding a device decides which keys it gets, and removing one can take a door lock off
+/// the network, so every request needs a pinned grant or a person's approval, and tainted
+/// LLM callers are refused. The request can carry the device PIN, so the schema is
+/// ephemeral: Storage and Agent subscribers never receive it.
+pub fn zwave_controller_schema() -> Schema {
+    Schema::new(
+        zwave_controller(),
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "enum": [
+                        "begin_inclusion", "stop_inclusion", "grant_security_classes",
+                        "enter_dsk_pin", "begin_exclusion", "stop_exclusion",
+                        "begin_rebuilding_routes", "stop_rebuilding_routes"
+                    ]
+                },
+                "strategy": { "enum": ["default", "security_s2", "security_s0", "insecure"] },
+                "allow_weak_security": { "type": "boolean" },
+                "classes": {
+                    "type": "array",
+                    "items": {
+                        "enum": ["s2_unauthenticated", "s2_authenticated", "s2_access_control", "s0_legacy"]
+                    }
+                },
+                "allow_downgrade": { "type": "boolean" },
+                "pin": { "type": "string", "pattern": "^[0-9]{5}$" },
+                "include_sleeping": { "type": "boolean" }
+            }
+        }),
+    )
+    .with_retained(false)
+    .with_ephemeral(true)
+    .with_safety(SafetyClass::Critical)
+    .with_description(
+        "Add or remove Z-Wave devices (approving S2 security and entering the device PIN) and rebuild routes",
+    )
+}
+
+/// Descriptor for `zwave.controller_status@1` (retained, `SafetyClass::Standard`).
+///
+/// Never carries a PIN or a key: only the phase, the security classes a device asked for,
+/// the public part of its DSK, route progress and how the last operation ended.
+pub fn zwave_controller_status_schema() -> Schema {
+    Schema::new(
+        zwave_controller_status(),
+        json!({
+            "type": "object",
+            "required": ["phase"],
+            "properties": {
+                "phase": {
+                    "enum": [
+                        "idle", "including", "awaiting_grant", "awaiting_dsk_pin",
+                        "bootstrapping", "excluding", "rebuilding_routes"
+                    ]
+                },
+                "strategy": { "type": "string" },
+                "requested_classes": { "type": "array", "items": { "type": "string" } },
+                "client_side_auth": { "type": "boolean" },
+                "partial_dsk": { "type": "string" },
+                "route_progress": { "type": "object" },
+                "last": { "type": "object" }
+            }
+        }),
+    )
+    .with_retained(true)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Where adding, removing or re-routing Z-Wave devices stands")
+}
+
 /// Returns every Z-Wave-specific schema descriptor declared by this Adapter.
 pub fn zwave_schemas() -> Vec<Schema> {
     vec![
         lock_schema(),
         zwave_sensor_schema(),
         zwave_notification_schema(),
+        zwave_controller_schema(),
+        zwave_controller_status_schema(),
     ]
 }
 
 /// Returns the [`SchemaName`]s of every Z-Wave-specific schema this Adapter speaks.
 pub fn zwave_schema_names() -> Vec<SchemaName> {
-    vec![lock(), zwave_sensor(), zwave_notification()]
+    vec![
+        lock(),
+        zwave_sensor(),
+        zwave_notification(),
+        zwave_controller(),
+        zwave_controller_status(),
+    ]
 }
-
 /// Payload for `lock@1` (`SafetyClass::Critical`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockState {
@@ -193,6 +287,20 @@ mod tests {
     fn lock_payload_requires_locked() {
         let payload = serde_json::to_value(LockState::confirmed(false)).unwrap();
         assert_eq!(payload, json!({ "locked": false, "state": "unlocked" }));
+    }
+
+    #[test]
+    fn controller_requests_are_critical_and_never_stored() {
+        let schema = zwave_controller_schema();
+        assert_eq!(schema.name, zwave_controller());
+        assert_eq!(schema.safety, SafetyClass::Critical);
+        assert!(schema.ephemeral, "a request can carry the device PIN");
+        assert!(!schema.retained);
+
+        let status = zwave_controller_status_schema();
+        assert_eq!(status.safety, SafetyClass::Standard);
+        assert!(status.retained && !status.ephemeral);
+        assert_eq!(zwave_schemas().len(), zwave_schema_names().len());
     }
 
     #[test]

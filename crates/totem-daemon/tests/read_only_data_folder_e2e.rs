@@ -33,32 +33,48 @@ impl Hub {
             .stderr(Stdio::piped())
             .spawn()
             .expect("start totemd");
-        let mut stderr = BufReader::new(child.stderr.take().expect("stderr"));
-        let mut seen = String::new();
-        // Ready once it has said where it answers and that the helpers work.
-        let mut url = None;
-        loop {
-            let mut line = String::new();
-            if stderr.read_line(&mut line).expect("read the hub's output") == 0 {
-                let _ = child.kill();
-                panic!("the hub stopped before it was running:\n{seen}");
-            }
-            seen.push_str(&line);
-            if let Some(at) = line.find("http://127.0.0.1:").filter(|_| url.is_none()) {
-                url = Some(line[at..].trim().to_string());
-            }
-            if url.is_some() && line.contains("Helpers is working") {
-                break;
-            }
-        }
-        let url = url.expect("an address");
-        // Keep reading, so the hub never blocks on a full pipe and a test can wait for a line.
+        let stderr = BufReader::new(child.stderr.take().expect("stderr"));
+        // Read stderr on a background thread from the start so both startup and later checks
+        // have bounded waits and the pipe can never fill and block the hub.
         let (send, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in stderr.lines().map_while(Result::ok) {
                 let _ = send.send(line);
             }
         });
+        let mut seen = String::new();
+        // Ready once it has said both where it answers and that the helpers work, in either order.
+        let mut url = None;
+        let mut helpers_ready = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while url.is_none() || !helpers_ready {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                let _ = child.kill();
+                panic!("the hub did not become ready within 30s:\n{seen}");
+            }
+            match lines.recv_timeout(remaining) {
+                Ok(line) => {
+                    seen.push_str(&line);
+                    seen.push('\n');
+                    if let Some(at) = line.find("http://127.0.0.1:").filter(|_| url.is_none()) {
+                        url = Some(line[at..].trim().to_string());
+                    }
+                    if line.contains("Helpers is working") {
+                        helpers_ready = true;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = child.kill();
+                    panic!("the hub stopped before it was running:\n{seen}");
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    panic!("the hub did not become ready within 30s:\n{seen}");
+                }
+            }
+        }
+        let url = url.expect("an address");
         Self { child, url, lines }
     }
 
@@ -76,12 +92,25 @@ impl Hub {
     fn stop(mut self) {
         let status = Command::new("kill").arg("-TERM").arg(self.child.id().to_string()).status().expect("kill");
         assert!(status.success());
-        let exit = self.child.wait().expect("the hub exits");
-        assert!(exit.success(), "the hub stopped cleanly: {exit:?}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(exit) = self.child.try_wait().expect("poll hub exit") {
+                assert!(exit.success(), "the hub stopped cleanly: {exit:?}");
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hub did not exit within 30s of SIGTERM"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
 
     async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("http client");
         let mut request = client.request(method, format!("{}{path}", self.url)).bearer_auth(TOKEN);
         if let Some(body) = body {
             request = request.json(&body);
