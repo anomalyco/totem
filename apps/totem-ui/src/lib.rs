@@ -1387,6 +1387,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stuck_garage_door_offers_close_as_well_as_open() {
+        let door = "/home/garage/main-door";
+        let stuck = [
+            serde_json::json!({ "state": "open_timeout", "fault": "open_timeout" }),
+            serde_json::json!({ "state": "closed_timeout", "fault": "closed_timeout" }),
+            serde_json::json!({ "state": "stopped", "position": 0.4 }),
+            serde_json::json!({ "state": "closing", "position": 0.5, "obstruction": true }),
+            serde_json::json!({ "state": "closed", "position": 0.0, "fault": "device reported fault code 2" }),
+        ];
+        for report in stuck {
+            let mut rt = make_runtime(true);
+            rt.state.selected_room = Some("garage".to_owned());
+            rt.state.values.insert((door.to_owned(), "cover@1".to_owned()), report.clone());
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            let open = rt.presented(&format!("cover-btn-open-{door}")).map(|r| r.0);
+            let close = rt.presented(&format!("cover-btn-close-{door}")).map(|r| r.0);
+            let (Some(open), Some(close)) = (open, close) else {
+                panic!("a stuck door must offer both Open and Close: {report}");
+            };
+            assert!(open[2] >= 60.0 && close[2] >= 60.0, "neither action may be clipped: {open:?} {close:?}");
+            assert!(
+                close[0] + close[2] - open[0] <= 184.5,
+                "both actions must fit the control slot: {open:?} {close:?}"
+            );
+            // Close arms the same two-step confirmation, aimed at closed.
+            click(&mut rt, &format!("cover-btn-close-{door}"));
+            let armed = rt.state.cover_confirm.as_ref().expect("the confirm strip arms");
+            assert!(armed.target_position.abs() < f32::EPSILON, "{report}");
+        }
+    }
+
+    #[test]
     fn garage_door_control_is_one_status_badge_and_two_step_open_button() {
         let mut rt = make_runtime(true);
         rt.state.selected_room = Some("garage".to_owned());
@@ -1403,17 +1436,16 @@ mod tests {
             "the live status badge must render in the control slot"
         );
 
-        // The longest status ("Obstructed") and the button must still fit the 184 pt control
-        // slot: clipping either one would hide a safety fact or the action.
+        // The longest status beside one action ("Closing") and the button must still fit the
+        // 184 pt control slot: clipping either one would hide a safety fact or the action.
         rt.state.values.insert(
             (
                 "/home/garage/main-door".to_owned(),
                 "cover@1".to_owned(),
             ),
             serde_json::json!({
-                "position": 0.0,
-                "state": "closed",
-                "obstruction": true
+                "position": 0.5,
+                "state": "closing"
             }),
         );
         rt.invalidate();

@@ -34,8 +34,9 @@ use totem_client::home::control::{self, Action, ArmMode, Count, Setting, TimerCo
 use totem_client::home::find::{self, Found};
 use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
+use totem_protocol::answer::{device_answer_words, SlowChange};
 use totem_protocol::{
-    Device, Event, EventId, EventKind, EventStreamQuery, GrantAskPayload,
+    Device, DeviceKind, Event, EventId, EventKind, EventStreamQuery, GrantAskPayload,
     IntegrationState, Path, PrincipalId, RejectionReason, RequestResponse, SchemaName,
     StreamControl, SubmitRequestBody,
 };
@@ -57,7 +58,9 @@ const MAX_CLAIMED_ASK_IDS: usize = 1024;
 /// How long `totem_send_request` waits for the SSE `connected` frame naming our principal
 /// before falling back to `GET /v1/grants`.
 const ASK_WATCHER_PRINCIPAL_TIMEOUT: Duration = Duration::from_millis(500);
-/// How long `control_device` waits for the device, or for a person to approve the change.
+/// How long `control_device` waits for an ordinary device. A lock, door, valve or the alarm
+/// gets [`totem_protocol::deadlines::approval_and_confirm_ms`]: it may wait for a person's
+/// approval, and then for the device to confirm it.
 const CONTROL_DEADLINE_MS: u64 = 60_000;
 
 /// Where routines and scenes are managed.
@@ -998,8 +1001,9 @@ impl McpServer {
         ) else {
             return JsonRpcResponse::ok(id, worker_stopped());
         };
+        let deadline_ms = totem_protocol::deadlines::default_deadline_ms(device.kind, CONTROL_DEADLINE_MS);
         let sent = self
-            .send_watching(path, schema, plan.payload.clone(), CONTROL_DEADLINE_MS, None)
+            .send_watching(path, schema, plan.payload.clone(), deadline_ms, None)
             .await;
         let device_json = json!({ "id": device.id, "name": device.name, "room": device.room });
         // A group answers for each of its devices: say which did it and which did not.
@@ -1011,6 +1015,11 @@ impl McpServer {
         };
         let helper_refusal = match &sent {
             Sent::Reply(reply) => control::helper_refusal(&device.name, &plan, &reply.outcome.payload),
+            _ => None,
+        };
+        // A door's or lock's own answer: one it sent and did not see finish may still be moving.
+        let door_words = match &sent {
+            Sent::Reply(reply) => device_answer_words(&reply.outcome.payload, &device.name, device.kind),
             _ => None,
         };
         let result = match sent {
@@ -1030,12 +1039,15 @@ impl McpServer {
                 "message": helper_refusal.unwrap_or_default(),
                 "device": device_json,
             })),
+            Sent::Reply(_) if door_words.is_some() => {
+                let (status, message) = door_words.unwrap_or_default();
+                tool_error(&json!({ "status": status, "message": message, "device": device_json }))
+            }
             Sent::Reply(reply) => match &reply.outcome.kind {
-                EventKind::Rejection { reason, .. } => tool_error(&json!({
-                    "status": rejection_status(reason),
-                    "message": rejection_message(reason, &plan.doing),
-                    "device": device_json,
-                })),
+                EventKind::Rejection { reason, .. } => {
+                    let (status, message) = control_rejection(reason, &plan.doing, &device.name, device.kind);
+                    tool_error(&json!({ "status": status, "message": message, "device": device_json }))
+                }
                 EventKind::Response { .. } if plan.is_toggle() => {
                     match (
                         control::toggle_refusal(&device.name, &reply.outcome.payload),
@@ -1809,6 +1821,16 @@ fn rejection_status(reason: &RejectionReason) -> &'static str {
     }
 }
 
+/// Why the hub said no to a device change: a door or lock the hub stopped waiting for was
+/// already sent the change (an approval would have been answered as pending), so it may still
+/// be moving rather than "not done".
+fn control_rejection(reason: &RejectionReason, what: &str, name: &str, kind: DeviceKind) -> (&'static str, String) {
+    match (reason, SlowChange::of(kind)) {
+        (RejectionReason::Timeout, Some(slow)) => ("not_confirmed", slow.may_still_be_going(name)),
+        _ => (rejection_status(reason), rejection_message(reason, what)),
+    }
+}
+
 /// Why the hub said no, as a plain sentence about `what` (for example "Unlocking Front Door").
 fn rejection_message(reason: &RejectionReason, what: &str) -> String {
     match reason {
@@ -1919,6 +1941,28 @@ fn tool_client_err(err: &ClientError, url: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_door_the_hub_stopped_waiting_for_may_still_be_moving() {
+        use super::{control_rejection, DeviceKind, RejectionReason};
+        assert_eq!(
+            control_rejection(&RejectionReason::Timeout, "Opening Garage Door", "Garage Door", DeviceKind::GarageDoor),
+            ("not_confirmed", "Garage Door may still be moving. Check it before trying again.".to_owned())
+        );
+        assert_eq!(
+            control_rejection(&RejectionReason::Timeout, "Unlocking Front Door", "Front Door", DeviceKind::Lock),
+            ("not_confirmed", "Front Door may still be changing. Check it before trying again.".to_owned())
+        );
+        // A lamp keeps the ordinary words, and a refusal is still a refusal.
+        assert_eq!(
+            control_rejection(&RejectionReason::Timeout, "Turning on Lamp", "Lamp", DeviceKind::Light).0,
+            "timeout"
+        );
+        assert_eq!(
+            control_rejection(&RejectionReason::NoRoute, "Opening Garage Door", "Garage Door", DeviceKind::GarageDoor).0,
+            "no_route"
+        );
+    }
+
     use super::*;
 
     #[test]

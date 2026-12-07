@@ -207,9 +207,11 @@ pub enum RoomsCommand {
 /// How long a command waits for a device to answer.
 #[derive(Debug, Args)]
 pub struct WaitArgs {
-    /// Seconds to wait for the device to answer, or for someone to approve the change
-    #[arg(long, value_name = "SECONDS", default_value_t = 60)]
-    pub wait: u64,
+    /// Seconds to wait for the device to answer, or for someone to approve the change [default:
+    /// 60, or 300 for a lock, garage door, cover, valve or the alarm, which may wait for
+    /// approval and then for the device to confirm it]
+    #[arg(long, value_name = "SECONDS")]
+    pub wait: Option<u64>,
 
     /// Send a change to a lock, garage door or the alarm without asking to confirm it first
     /// (for scripts)
