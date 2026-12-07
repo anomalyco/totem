@@ -124,6 +124,15 @@ fn resolves(tree: &Tree, file: &str, path: &str) -> bool {
     if join(folder, path).is_some_and(|joined| tree.contains(&joined)) {
         return true;
     }
+    // GitHub Actions local action references (`uses: ./.github/...`) resolve from the
+    // repository root rather than relative to `.github/workflows/`.
+    if file.starts_with(".github/workflows/") {
+        if let Some(from_root) = path.strip_prefix("./") {
+            if join("", from_root).is_some_and(|joined| tree.contains(&joined)) {
+                return true;
+            }
+        }
+    }
     !path.starts_with("./")
         && !path.starts_with("../")
         && join("", path).is_some_and(|joined| tree.contains(&joined))

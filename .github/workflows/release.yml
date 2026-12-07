@@ -1,0 +1,740 @@
+name: Release
+
+# Builds, verifies, attests, and publishes Totem from one exact commit on dev
+# (docs/releasing.md). Building is separated from publishing:
+#
+# - Build and verification jobs (build-web, build-linux-*, build-macos-*,
+#   build-docker-*, verify-tarball) run repository code with no environment,
+#   no secrets, and no id-token. Each uploads its output through
+#   .github/release/upload and exports the SHA256SUMS digest.
+# - Attestation and publish jobs (attest, publish-ghcr, publish-release-service,
+#   github) run in environment: release (dev branch only), sparse-checkout only
+#   .github/release/ (plus docs/releases/ for release notes) with
+#   persist-credentials: false, verify every artifact digest before use, and
+#   treat downloaded artifacts strictly as data.
+#
+# Channels (.github/release/plan.sh):
+# - check  (workflow_dispatch default): full build, smoke tests, attestation,
+#          dry-run GHCR and release-service checks, plus a throwaway
+#          v0.0.0-test-<run> tag push and delete. Publishes nothing.
+# - dev    (push to dev, ignoring docs and Markdown, or manual dispatch): publishes
+#          0.0.0-dev-<run> to GHCR and https://anoma.ly/release (dev channel).
+# - beta   (manual dispatch from dev): publishes <X.Y.Z-beta.N> to GHCR and
+#          https://anoma.ly/release (beta channel), then tags v<version> last
+#          and publishes a GitHub prerelease.
+# - stable (manual dispatch from dev): publishes <X.Y.Z> to GHCR and
+#          https://anoma.ly/release (stable channel), then tags v<version> last
+#          and publishes the Latest GitHub Release.
+#
+# Tags trigger nothing. Every job checks out github.sha and plan.sh asserts
+# HEAD == GITHUB_SHA.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel: check (dry run), dev, beta, or stable."
+        type: choice
+        options: [check, dev, beta, stable]
+        default: check
+      version:
+        description: "Optional prerelease version for beta (for example 0.1.0-beta.1)."
+        type: string
+        required: false
+  push:
+    branches: [dev]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'dev' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '10'
+
+jobs:
+  plan:
+    name: Plan
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      channel: ${{ steps.plan.outputs.channel }}
+      release-channel: ${{ steps.plan.outputs.release-channel }}
+      release-version: ${{ steps.plan.outputs.release-version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      dry-run: ${{ steps.plan.outputs.dry-run }}
+      service: ${{ steps.plan.outputs.service }}
+      notes-url: ${{ steps.plan.outputs.notes-url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /Cargo.toml
+            /apps/totem-ui/Cargo.toml
+            /docs/releases/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: plan
+        run: SHA=$(git rev-parse HEAD) bash .github/release/plan.sh
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'dev' }}
+          INPUT_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
+          GH_TOKEN: ${{ github.token }}
+
+  # ---- Unprivileged build jobs: repository code; no environment, secrets, or id-token ----
+
+  build-web:
+    name: Build web UI
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: release-web
+          workspaces: apps/totem-ui -> target/web
+      - name: Install wasm-bindgen matching apps/totem-ui/Cargo.lock
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3; exit }' apps/totem-ui/Cargo.lock)
+          if [ "$(wasm-bindgen --version 2>/dev/null || true)" != "wasm-bindgen $version" ]; then
+            cargo install wasm-bindgen-cli --version "$version" --locked --force
+          fi
+          wasm-bindgen --version
+      - name: Build web bundle
+        run: apps/totem-ui/web/build.sh "$RUNNER_TEMP/totem-web"
+      - name: Verify web bundle contents
+        run: |
+          out="$RUNNER_TEMP/totem-web"
+          for f in index.html app.js app_bg.wasm icon.png; do
+            test -s "$out/$f" || { echo "::error::missing $f in web bundle"; exit 1; }
+          done
+          shopt -s nullglob
+          fonts=("$out"/Inter-*.ttf)
+          [ "${#fonts[@]}" -gt 0 ] || { echo "::error::missing Inter-*.ttf fonts in web bundle"; exit 1; }
+          grep -q '<title>Totem</title>' "$out/index.html"
+          ls -la "$out"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-web
+          path: ${{ runner.temp }}/totem-web
+
+  build-linux-x64:
+    name: Build linux-x64
+    needs: [plan, build-web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Free disk space
+        run: .github/scripts/free-disk-space.sh
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: release-linux-x64
+      - name: Download web bundle
+        uses: ./.github/release/download
+        with:
+          pattern: build-web
+          digests: build-web=${{ needs.build-web.outputs.digest }}
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked -p totem-daemon -p totem-cli -p totem-mcp
+          strip target/release/totemd target/release/totem target/release/totem-mcp
+          target/release/totemd --version
+          target/release/totem --version
+          target/release/totem-mcp --version
+      - name: Package release tarball
+        run: |
+          scripts/package-release.sh "$TOTEM_VERSION" linux-x64 \
+            target/release "$RUNNER_TEMP/in/build-web" "$RUNNER_TEMP/out"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-linux-x64
+          path: ${{ runner.temp }}/out
+
+  build-linux-arm64:
+    name: Build linux-arm64
+    needs: [plan, build-web]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: release-linux-arm64
+      - name: Download web bundle
+        uses: ./.github/release/download
+        with:
+          pattern: build-web
+          digests: build-web=${{ needs.build-web.outputs.digest }}
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked -p totem-daemon -p totem-cli -p totem-mcp
+          strip target/release/totemd target/release/totem target/release/totem-mcp
+          target/release/totemd --version
+          target/release/totem --version
+          target/release/totem-mcp --version
+      - name: Package release tarball
+        run: |
+          scripts/package-release.sh "$TOTEM_VERSION" linux-arm64 \
+            target/release "$RUNNER_TEMP/in/build-web" "$RUNNER_TEMP/out"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-linux-arm64
+          path: ${{ runner.temp }}/out
+
+  build-macos-arm64:
+    name: Build macos-arm64
+    needs: [plan, build-web]
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: release-macos-arm64
+      - name: Download web bundle
+        uses: ./.github/release/download
+        with:
+          pattern: build-web
+          digests: build-web=${{ needs.build-web.outputs.digest }}
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin \
+            -p totem-daemon -p totem-cli -p totem-mcp
+          strip target/aarch64-apple-darwin/release/totemd \
+            target/aarch64-apple-darwin/release/totem \
+            target/aarch64-apple-darwin/release/totem-mcp
+          target/aarch64-apple-darwin/release/totemd --version
+          target/aarch64-apple-darwin/release/totem --version
+          target/aarch64-apple-darwin/release/totem-mcp --version
+      - name: Package release tarball
+        run: |
+          scripts/package-release.sh "$TOTEM_VERSION" macos-arm64 \
+            target/aarch64-apple-darwin/release "$RUNNER_TEMP/in/build-web" "$RUNNER_TEMP/out"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-macos-arm64
+          path: ${{ runner.temp }}/out
+
+  build-macos-x64:
+    name: Build macos-x64
+    needs: [plan, build-web]
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-apple-darwin
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: release-macos-x64
+      - name: Download web bundle
+        uses: ./.github/release/download
+        with:
+          pattern: build-web
+          digests: build-web=${{ needs.build-web.outputs.digest }}
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked --target x86_64-apple-darwin \
+            -p totem-daemon -p totem-cli -p totem-mcp
+          strip target/x86_64-apple-darwin/release/totemd \
+            target/x86_64-apple-darwin/release/totem \
+            target/x86_64-apple-darwin/release/totem-mcp
+          for bin in totemd totem totem-mcp; do
+            file "target/x86_64-apple-darwin/release/$bin" | grep -q 'x86_64' || {
+              echo "::error::$bin is not x86_64"; exit 1;
+            }
+          done
+      - name: Package release tarball
+        run: |
+          scripts/package-release.sh "$TOTEM_VERSION" macos-x64 \
+            target/x86_64-apple-darwin/release "$RUNNER_TEMP/in/build-web" "$RUNNER_TEMP/out"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-macos-x64
+          path: ${{ runner.temp }}/out
+
+  build-docker-amd64:
+    name: Build container linux/amd64
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Free disk space
+        run: .github/scripts/free-disk-space.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build OCI archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/oci" "$RUNNER_TEMP/buildx-cache"
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "VERSION=$TOTEM_VERSION" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --cache-to "type=local,dest=$RUNNER_TEMP/buildx-cache,mode=max" \
+            --output "type=oci,dest=$RUNNER_TEMP/oci/totem-oci-linux-amd64.tar" \
+            .
+      - name: Smoke-test container
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "VERSION=$TOTEM_VERSION" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --cache-from "type=local,src=$RUNNER_TEMP/buildx-cache" \
+            --load \
+            -t totem:smoke-amd64 \
+            .
+          docker run -d --name totem -p 127.0.0.1:8787:8787 totem:smoke-amd64
+          .github/scripts/check-docker.sh totem
+          docker exec totem totem-mcp --version
+          docker rm -f totem
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-oci-linux-amd64
+          path: ${{ runner.temp }}/oci
+
+  build-docker-arm64:
+    name: Build container linux/arm64
+    needs: plan
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build OCI archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/oci" "$RUNNER_TEMP/buildx-cache"
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "VERSION=$TOTEM_VERSION" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --cache-to "type=local,dest=$RUNNER_TEMP/buildx-cache,mode=max" \
+            --output "type=oci,dest=$RUNNER_TEMP/oci/totem-oci-linux-arm64.tar" \
+            .
+      - name: Smoke-test container
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "VERSION=$TOTEM_VERSION" \
+            --build-arg "REVISION=$GITHUB_SHA" \
+            --cache-from "type=local,src=$RUNNER_TEMP/buildx-cache" \
+            --load \
+            -t totem:smoke-arm64 \
+            .
+          docker run -d --name totem -p 127.0.0.1:8787:8787 totem:smoke-arm64
+          .github/scripts/check-docker.sh totem
+          docker exec totem totem-mcp --version
+          docker rm -f totem
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-oci-linux-arm64
+          path: ${{ runner.temp }}/oci
+
+  verify-tarball:
+    name: Smoke-test unpacked tarball
+    needs: [plan, build-linux-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.github/release/download
+        with:
+          pattern: build-linux-x64
+          digests: build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+      - name: Unpack and run totemd from release layout
+        run: |
+          work=$(mktemp -d)
+          hub_pid=
+          cleanup() {
+            if [ -n "$hub_pid" ]; then kill "$hub_pid" 2>/dev/null || true; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+
+          tarball="$RUNNER_TEMP/in/build-linux-x64/totem-${TOTEM_VERSION}-linux-x64.tar.gz"
+          tar -xzf "$tarball" -C "$work"
+          root="$work/totem-${TOTEM_VERSION}-linux-x64"
+
+          [ ! -e "$root/bin/totem-server" ] || { echo "::error::stray totem-server binary in tarball"; exit 1; }
+          for f in bin/totemd bin/totem bin/totem-mcp share/totem/ui/index.html deploy/install.sh LICENSE-APACHE LICENSE-MIT; do
+            [ -e "$root/$f" ] || { echo "::error::missing $f in unpacked tarball"; exit 1; }
+          done
+
+          "$root/bin/totemd" --version
+          "$root/bin/totem" --version
+          "$root/bin/totem-mcp" --version
+
+          mkdir -p "$work/data"
+          cat > "$work/totem.toml" <<TOML
+          [daemon]
+          bus_id = "home"
+          bind_addr = "127.0.0.1:18787"
+          data_dir = "$work/data"
+          state_db = "$work/data/state.db"
+          log_level = "info"
+          TOML
+
+          "$root/bin/totemd" check --config "$work/totem.toml"
+          "$root/bin/totemd" run --config "$work/totem.toml" > "$work/hub.log" 2>&1 &
+          hub_pid=$!
+
+          up=
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18787/v1/health > "$work/health.json" 2>/dev/null; then
+              up=1
+              break
+            fi
+            kill -0 "$hub_pid" 2>/dev/null || break
+            sleep 0.5
+          done
+          if [ -z "$up" ]; then
+            cat "$work/hub.log"
+            echo "::error::totemd from unpacked tarball did not answer /v1/health"
+            exit 1
+          fi
+          jq -e '.status == "ok"' "$work/health.json" > /dev/null
+          page=$(curl -fsS http://127.0.0.1:18787/)
+          grep -q '<title>Totem</title>' <<< "$page"
+          echo "Verified unpacked tarball serves /v1/health and ../share/totem/ui"
+
+  # ---- Isolated release-environment jobs: sparse-checkout .github/release/ only ----
+
+  attest:
+    name: Attest build provenance
+    needs:
+      - plan
+      - build-linux-x64
+      - build-linux-arm64
+      - build-macos-arm64
+      - build-macos-x64
+      - build-docker-amd64
+      - build-docker-arm64
+      - verify-tarball
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - &checkout-release
+        name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download and verify all build artifacts
+        uses: ./.github/release/download
+        with:
+          pattern: "{build-linux-*,build-macos-*,build-oci-linux-*}"
+          digests: >-
+            build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+            build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
+            build-macos-arm64=${{ needs.build-macos-arm64.outputs.digest }}
+            build-macos-x64=${{ needs.build-macos-x64.outputs.digest }}
+            build-oci-linux-amd64=${{ needs.build-docker-amd64.outputs.digest }}
+            build-oci-linux-arm64=${{ needs.build-docker-arm64.outputs.digest }}
+      - name: Build attestation subject list
+        run: |
+          sums=(
+            "$RUNNER_TEMP/in/build-linux-x64/SHA256SUMS"
+            "$RUNNER_TEMP/in/build-linux-arm64/SHA256SUMS"
+            "$RUNNER_TEMP/in/build-macos-arm64/SHA256SUMS"
+            "$RUNNER_TEMP/in/build-macos-x64/SHA256SUMS"
+            "$RUNNER_TEMP/in/build-oci-linux-amd64/SHA256SUMS"
+            "$RUNNER_TEMP/in/build-oci-linux-arm64/SHA256SUMS"
+          )
+          awk '!seen[substr($0, 67)]++' "${sums[@]}" > "$RUNNER_TEMP/subjects.txt"
+          cat "$RUNNER_TEMP/subjects.txt"
+      - id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/subjects.txt
+      - name: Stage attestation bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/attestation"
+          cp "$BUNDLE" "$RUNNER_TEMP/attestation/attestation.sigstore.json"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: attestation
+          path: ${{ runner.temp }}/attestation
+
+  publish-ghcr:
+    name: Publish multi-arch GHCR image
+    needs: [plan, build-docker-amd64, build-docker-arm64, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - *checkout-release
+      - name: Download and verify OCI archives
+        uses: ./.github/release/download
+        with:
+          pattern: "build-oci-linux-*"
+          digests: >-
+            build-oci-linux-amd64=${{ needs.build-docker-amd64.outputs.digest }}
+            build-oci-linux-arm64=${{ needs.build-docker-arm64.outputs.digest }}
+      - id: publish
+        name: Assemble and publish multi-arch image
+        run: bash .github/release/publish-ghcr.sh "$RUNNER_TEMP/in"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          SHA: ${{ github.sha }}
+          TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+          TOTEM_CHANNEL: ${{ needs.plan.outputs.channel }}
+          TOTEM_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
+      - name: Attest published multi-arch container image
+        if: needs.plan.outputs.dry-run != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.image }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          push-to-registry: true
+
+  publish-release-service:
+    name: Publish to anoma.ly/release
+    needs: [plan, build-linux-x64, build-linux-arm64, build-macos-arm64, build-macos-x64, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    steps:
+      - *checkout-release
+      - name: Download and verify release tarballs
+        uses: ./.github/release/download
+        with:
+          pattern: "{build-linux-*,build-macos-*}"
+          digests: >-
+            build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+            build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
+            build-macos-arm64=${{ needs.build-macos-arm64.outputs.digest }}
+            build-macos-x64=${{ needs.build-macos-x64.outputs.digest }}
+      - name: Assemble release tarballs
+        run: bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
+        env:
+          TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      - name: Publish via OIDC
+        run: bash .github/release/release-service.sh publish "$RUNNER_TEMP/dist" "$NOTES_URL"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.service }}
+          TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+          TOTEM_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+          TOTEM_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
+          NOTES_URL: ${{ needs.plan.outputs.notes-url }}
+
+  github:
+    name: Tag and GitHub Release
+    needs:
+      - plan
+      - build-linux-x64
+      - build-linux-arm64
+      - build-macos-arm64
+      - build-macos-x64
+      - attest
+      - publish-ghcr
+      - publish-release-service
+    if: >-
+      ${{ !cancelled()
+      && needs.publish-ghcr.result == 'success'
+      && needs.publish-release-service.result == 'success'
+      && (needs.plan.outputs.channel == 'check'
+          || needs.plan.outputs.channel == 'beta'
+          || needs.plan.outputs.channel == 'stable') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      attestations: read
+    env:
+      SHA: ${{ github.sha }}
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      TOTEM_RELEASE_COMMIT: ${{ github.sha }}
+      TOTEM_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      TOTEM_RELEASE_SOURCE: ${{ github.workspace }}
+      TOTEM_PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      TOTEM_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
+    steps:
+      - name: Check out release scripts and notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /docs/releases/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Tag release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOTEM_RELEASE_TAG_TEST: ${{ needs.plan.outputs.channel == 'check' && '1' || '' }}
+        run: bash .github/release/tag-release.sh
+      - name: Download and verify tarballs and attestation
+        if: needs.plan.outputs.channel != 'check'
+        uses: ./.github/release/download
+        with:
+          pattern: "{build-linux-*,build-macos-*,attestation}"
+          digests: >-
+            build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
+            build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
+            build-macos-arm64=${{ needs.build-macos-arm64.outputs.digest }}
+            build-macos-x64=${{ needs.build-macos-x64.outputs.digest }}
+            attestation=${{ needs.attest.outputs.digest }}
+      - name: Assemble release tarballs
+        if: needs.plan.outputs.channel != 'check'
+        run: bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
+      - name: Publish GitHub Release
+        if: needs.plan.outputs.channel != 'check'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/release/publish-github-release.sh "$RUNNER_TEMP/dist" "$RUNNER_TEMP/in/attestation"
