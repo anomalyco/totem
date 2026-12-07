@@ -64,6 +64,16 @@ secret_bytes!(
     Ipk,
     16
 );
+secret_bytes!(
+    /// The CASE ECDH shared secret: the x-coordinate of the shared P-256 point.
+    SharedSecret,
+    32
+);
+secret_bytes!(
+    /// A CASE handshake key: `S2K`, `S3K`, `S1RK` or `S2RK`.
+    SigmaKey,
+    16
+);
 
 /// The keys a secure session (PASE or CASE) derives: `I2RKey || R2IKey ||
 /// AttestationChallenge = HKDF-SHA256(secret, salt, "SessionKeys", 48)`.
@@ -78,10 +88,19 @@ impl SessionKeys {
     /// The HKDF info string for session keys.
     pub const INFO: &'static [u8] = b"SessionKeys";
 
+    /// The HKDF info string for keys of a resumed CASE session.
+    pub const RESUMPTION_INFO: &'static [u8] = b"SessionResumptionKeys";
+
     /// Derives the three keys from a shared secret and salt (empty for PASE).
     pub fn derive(secret: &[u8], salt: &[u8]) -> Option<Self> {
+        Self::derive_with_info(secret, salt, Self::INFO)
+    }
+
+    /// Derives the three keys with an explicit HKDF info string ([`Self::INFO`] for a new
+    /// session, [`Self::RESUMPTION_INFO`] for a resumed one).
+    pub fn derive_with_info(secret: &[u8], salt: &[u8], info: &[u8]) -> Option<Self> {
         let mut okm = zeroize::Zeroizing::new([0u8; 48]);
-        if !hkdf_sha256(salt, secret, Self::INFO, okm.as_mut()) {
+        if !hkdf_sha256(salt, secret, info, okm.as_mut()) {
             return None;
         }
         let (i2r, rest) = okm.split_first_chunk::<16>()?;
