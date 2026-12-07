@@ -34,6 +34,7 @@ use totem_core::{
 use totem_plugin_host::engine::{PluginAdapter, Target};
 use totem_plugin_host::manifest::{Derived, FieldKind as PluginFieldKind, FieldSpec, Transport};
 use totem_plugin_host::package::load_plugin;
+use totem_plugin_host::tcp::{TcpLanBroker, TcpLanPolicy};
 use totem_plugin_host::transport::HostTransport;
 use totem_plugin_host::udp::{UdpLanBroker, UdpLanPolicy};
 use totem_plugin_host::{FileKv, PsychoScriptCodec};
@@ -177,7 +178,10 @@ impl Plugins {
                 return;
             }
             Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.check_missing_saved();
+                return;
+            }
             Err(err) => {
                 tracing::warn!(
                     path = %folder.display(),
@@ -224,6 +228,57 @@ impl Plugins {
                         refused.insert(name, sentence);
                     }
                 }
+            }
+        }
+        self.check_missing_saved();
+    }
+
+    /// Plugin ids that have saved settings in `<data_dir>/plugin-settings/<id>.json`.
+    pub fn saved_ids(&self) -> Vec<String> {
+        let dir = self.data_dir.join(SETTINGS_DIR);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    return None;
+                }
+                let id = name.strip_suffix(".json")?;
+                (!id.is_empty()).then(|| id.to_string())
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn check_missing_saved(&self) {
+        let folder = self.folder();
+        for id in self.saved_ids() {
+            if self
+                .loaded
+                .read()
+                .map(|l| l.contains_key(&id))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if std::fs::symlink_metadata(folder.join(&id)).is_ok() {
+                continue;
+            }
+            let sentence = format!("added, but its plugin folder is missing: install {id} again");
+            let known = self.refused.read().ok().and_then(|r| r.get(&id).cloned());
+            if known.as_deref() != Some(sentence.as_str()) {
+                tracing::warn!(
+                    plugin = %id,
+                    "the saved plugin {id} was not loaded because its folder is missing"
+                );
+            }
+            if let Ok(mut refused) = self.refused.write() {
+                refused.insert(id, sentence);
             }
         }
     }
@@ -644,34 +699,39 @@ pub async fn build(
         )
     })?;
     let targets = Target::from_settings(derived, &Value::Object(settings.values.clone()));
-    let transport = match &derived.transport {
-        Transport::Udp { .. } => {
-            let policy = UdpLanPolicy::from_capabilities(&derived.capabilities)
-                .map_err(|e| e.to_string())?;
-            let bind = plugins.network().map_or(Ipv4Addr::UNSPECIFIED, |n| n.bind);
-            let mut broker = UdpLanBroker::bind_on(policy, bind)
-                .await
-                .map_err(|e| e.to_string())?;
-            if let Some(network) = plugins.network() {
-                broker = broker
-                    .with_broadcast_address(network.broadcast)
+    let transport = if derived.tcp.is_some() {
+        let policy = TcpLanPolicy::from_derived(derived).map_err(|e| e.to_string())?;
+        HostTransport::tcp(Arc::new(TcpLanBroker::new(policy)))
+    } else {
+        match &derived.transport {
+            Transport::Udp { .. } => {
+                let policy = UdpLanPolicy::from_capabilities(&derived.capabilities)
                     .map_err(|e| e.to_string())?;
+                let bind = plugins.network().map_or(Ipv4Addr::UNSPECIFIED, |n| n.bind);
+                let mut broker = UdpLanBroker::bind_on(policy, bind)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(network) = plugins.network() {
+                    broker = broker
+                        .with_broadcast_address(network.broadcast)
+                        .map_err(|e| e.to_string())?;
+                }
+                HostTransport::udp(Arc::new(broker))
             }
-            HostTransport::udp(Arc::new(broker))
-        }
-        Transport::LanHttp { .. } | Transport::CloudHttp { .. } => {
-            if !derived.secret_fields.is_empty() && vault.is_none() {
-                return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in totem.toml", derived.name));
+            Transport::LanHttp { .. } | Transport::CloudHttp { .. } => {
+                if !derived.secret_fields.is_empty() && vault.is_none() {
+                    return Err(format!("{} keeps a secret, and the hub's vault is turned off; turn on [vault] in totem.toml", derived.name));
+                }
+                let broker = match vault {
+                    Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
+                    None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
+                };
+                HostTransport::http(
+                    Arc::new(broker),
+                    derived.adapter_manifest(env!("CARGO_PKG_VERSION")),
+                    derived.egress_options(),
+                )
             }
-            let broker = match vault {
-                Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
-                None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
-            };
-            HostTransport::http(
-                Arc::new(broker),
-                derived.adapter_manifest(env!("CARGO_PKG_VERSION")),
-                derived.egress_options(),
-            )
         }
     };
     let adapter = PluginAdapter::new(

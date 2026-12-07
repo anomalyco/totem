@@ -439,3 +439,139 @@ fn question_mark_in_plugin_error_never_gets_a_trailing_dot() {
     assert!(err.contains("did you mean 'color'?"), "{err}");
     assert!(!err.contains("?."), "must not double punctuation: {err}");
 }
+
+#[test]
+fn tcp_plugin_test_reports_tcp_port_not_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("tcp-strip");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("plugin.toml"),
+        r#"
+id = "tcp-strip"
+name = "TCP Strip"
+category = "lights"
+summary = "Newline JSON-over-TCP strip"
+
+[tcp]
+port = 18919
+framing = "newline"
+
+[discovery]
+probe = '{"id":0,"method":"identify"}'
+targets = "strips"
+
+[poll]
+every_secs = 30
+
+[profiles]
+bulb = ["switch"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("codec.js"),
+        r#"
+function identify(reply) {
+  const m = reply.json();
+  return [{ id: m.id, profile: "bulb", name: m.name }];
+}
+function poll(dev) {
+  return { id: 1, method: "get_state" };
+}
+function decodeState(dev, reply) {
+  const m = reply.json();
+  return { switch: { on: !!m.on } };
+}
+function encodeCommand(dev, cmd) {
+  if (cmd.trait === "switch") {
+    return { id: 2, method: "set_power", params: { on: !!cmd.payload.on } };
+  }
+  return null;
+}
+"#,
+    )
+    .unwrap();
+
+    let out = totem(&["plugins", "test", s(&dir)]);
+    let printed = text(&out);
+    assert!(out.status.success(), "{printed}");
+    assert!(
+        printed.contains("Reaches TCP port 18919 on your own network"),
+        "expected TCP port wording, got: {printed}"
+    );
+    assert!(
+        !printed.contains("HTTP port"),
+        "must not describe a [tcp] plugin as HTTP port: {printed}"
+    );
+
+    let out_json = totem(&["--json", "plugins", "test", s(&dir)]);
+    assert!(out_json.status.success(), "{}", text(&out_json));
+    let doc: Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    let reaches = doc["reaches"].as_str().unwrap_or_default();
+    assert!(reaches.contains("TCP port 18919"), "{doc}");
+    assert!(!reaches.contains("HTTP port"), "{doc}");
+}
+
+#[test]
+fn list_reports_added_plugin_whose_folder_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+
+    // Install nuki normally, and leave saved settings for wiz whose plugins/wiz folder is missing.
+    let installed = totem(&[
+        "plugins",
+        "install",
+        s(&example("nuki")),
+        "--data-dir",
+        s(&data),
+    ]);
+    assert!(installed.status.success(), "{}", text(&installed));
+    fs::create_dir_all(data.join("plugin-settings")).unwrap();
+    fs::write(
+        data.join("plugin-settings/wiz.json"),
+        r#"{"enabled":true,"values":{},"secrets":[]}"#,
+    )
+    .unwrap();
+
+    let listed = totem(&["plugins", "list", "--data-dir", s(&data)]);
+    assert!(listed.status.success(), "{}", text(&listed));
+    let words = text(&listed);
+    assert!(
+        words.contains("wiz  not loaded: Added, but its plugin folder is missing: install wiz again."),
+        "expected missing-folder problem line for wiz, got: {words}"
+    );
+    assert!(words.contains("nuki  Nuki"), "{words}");
+
+    let listed_json = totem(&["--json", "plugins", "list", "--data-dir", s(&data)]);
+    assert!(listed_json.status.success(), "{}", text(&listed_json));
+    let doc: Value = serde_json::from_slice(&listed_json.stdout).unwrap();
+    let plugins = doc["plugins"].as_array().unwrap();
+    let wiz = plugins
+        .iter()
+        .find(|row| row["id"] == "wiz")
+        .expect("wiz row present in --json list");
+    assert_eq!(wiz["added"], Value::from(true), "{wiz}");
+    assert_eq!(
+        wiz["problem"],
+        Value::from("added, but its plugin folder is missing: install wiz again"),
+        "{wiz}"
+    );
+
+    // Also works when the plugins/ directory itself is absent and only plugin-settings/wiz.json exists.
+    let data2 = tmp.path().join("data-only-settings");
+    fs::create_dir_all(data2.join("plugin-settings")).unwrap();
+    fs::write(
+        data2.join("plugin-settings/wiz.json"),
+        r#"{"enabled":true,"values":{},"secrets":[]}"#,
+    )
+    .unwrap();
+    let listed2 = totem(&["plugins", "list", "--data-dir", s(&data2)]);
+    assert!(listed2.status.success(), "{}", text(&listed2));
+    let words2 = text(&listed2);
+    assert!(
+        words2.contains("wiz  not loaded: Added, but its plugin folder is missing: install wiz again."),
+        "expected missing-folder line even without plugins/ dir, got: {words2}"
+    );
+}
+

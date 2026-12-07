@@ -11,12 +11,13 @@
 //!   the installed copy may not (asking for `--yes`), and puts it in place in one step.
 //! - `totem plugins list` and `totem plugins remove ID` read and change the hub's plugins folder.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
-use totem_daemon::plugins::host::manifest::{Derived, FieldKind, Transport};
+use totem_daemon::plugins::host::manifest::{Derived, FieldKind, TcpFraming, Transport};
 use totem_daemon::plugins::host::package::{
     load_plugin, plain_dir, read_optional_plain_file, LoadedPlugin, CODEC_FILE, MANIFEST_FILE,
     MAX_REPLIES_BYTES, REPLIES_FILE,
@@ -132,6 +133,16 @@ fn capability_lines(derived: &Derived) -> Vec<String> {
 }
 
 fn transport_words(derived: &Derived) -> String {
+    if let Some(tcp) = &derived.tcp {
+        let framing = match tcp.framing {
+            TcpFraming::Newline => "newline",
+            TcpFraming::LengthU32Be => "length-prefixed",
+        };
+        return format!(
+            "TCP port {} on your own network ({framing} framing)",
+            tcp.port
+        );
+    }
     match &derived.transport {
         Transport::Udp { port } => format!("UDP port {port} on your own network"),
         Transport::LanHttp { port } => format!("HTTP port {port} on your own network"),
@@ -615,7 +626,7 @@ pub fn install<W: Write>(
 /// `totem plugins list`.
 pub fn list<W: Write>(data: &Path, json: bool, out: &mut W) -> Result<(), Problem> {
     let folder = data.join(PLUGINS_DIR);
-    let mut names: Vec<String> = std::fs::read_dir(&folder)
+    let installed_names: BTreeSet<String> = std::fs::read_dir(&folder)
         .map(|entries| {
             entries
                 .flatten()
@@ -624,13 +635,22 @@ pub fn list<W: Write>(data: &Path, json: bool, out: &mut W) -> Result<(), Proble
                 .collect()
         })
         .unwrap_or_default();
-    names.sort();
+    let saved_names: BTreeSet<String> = totem_daemon::plugins::Plugins::new(data, None)
+        .saved_ids()
+        .into_iter()
+        .collect();
+    let all_names: BTreeSet<String> = installed_names.union(&saved_names).cloned().collect();
     let mut rows = Vec::new();
-    for name in &names {
-        let added = data
-            .join(SETTINGS_DIR)
-            .join(format!("{name}.json"))
-            .exists();
+    for name in &all_names {
+        let added = saved_names.contains(name);
+        if !installed_names.contains(name) {
+            rows.push(json!({
+                "id": name,
+                "added": true,
+                "problem": format!("added, but its plugin folder is missing: install {name} again"),
+            }));
+            continue;
+        }
         match load_plugin(&folder.join(name), None) {
             Ok(loaded) if loaded.derived.id == *name => {
                 if let Some(problem) = totem_daemon::plugins::id_problem(&loaded.derived.id, false) {
@@ -744,7 +764,35 @@ pub fn remove<W: Write>(id: &str, data: &Path, json: bool, out: &mut W) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::sentence;
+    use super::{sentence, transport_words};
+
+    #[test]
+    fn transport_words_describes_tcp_port_not_http() {
+        let manifest = r#"
+id = "tcp-strip"
+name = "TCP Strip"
+category = "lights"
+summary = "Newline JSON-over-TCP strip"
+
+[tcp]
+port = 18919
+framing = "newline"
+
+[discovery]
+probe = '{"id":0,"method":"identify"}'
+targets = "strips"
+
+[profiles]
+bulb = ["switch"]
+"#;
+        let derived = totem_daemon::plugins::host::PluginManifest::parse(manifest)
+            .unwrap()
+            .derive()
+            .unwrap();
+        let words = transport_words(&derived);
+        assert!(words.contains("TCP port 18919 on your own network"), "{words}");
+        assert!(!words.contains("HTTP port"), "{words}");
+    }
 
     #[test]
     fn sentence_keeps_question_and_exclamation_marks() {

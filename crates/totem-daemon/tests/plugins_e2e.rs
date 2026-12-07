@@ -559,3 +559,490 @@ fn symlinked_plugins_root_is_refused_fail_closed() {
         "a symlinked plugins root must load no plugins"
     );
 }
+
+/// A mock newline-framed JSON-over-TCP device on loopback.
+async fn fake_tcp_strip(on: Arc<Mutex<bool>>) -> u16 {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let on = Arc::clone(&on);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                        break;
+                    };
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let reply = match req["method"].as_str() {
+                        Some("identify") => json!({ "id": "strip-1", "name": "TCP Strip" }),
+                        Some("get_state") => json!({ "id": id, "on": *on.lock().unwrap() }),
+                        Some("set_power") => {
+                            if let Some(state) = req["params"]["on"].as_bool() {
+                                *on.lock().unwrap() = state;
+                            }
+                            json!({ "id": id, "ok": true })
+                        }
+                        _ => json!({ "id": id, "error": "unknown" }),
+                    };
+                    let wire = format!("{reply}\n");
+                    if reader.get_mut().write_all(wire.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = reader.get_mut().flush().await;
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_framed_plugin_discovers_and_switches_through_totemd() {
+    let dir = TempDir::new();
+    let strip_on = Arc::new(Mutex::new(false));
+    let tcp_port = fake_tcp_strip(Arc::clone(&strip_on)).await;
+
+    let plugin_dir = dir.0.join("plugins/tcp-strip");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        format!(
+            r#"
+id = "tcp-strip"
+name = "TCP Strip"
+category = "lights"
+summary = "Newline JSON-over-TCP strip"
+
+[tcp]
+port = {tcp_port}
+framing = "newline"
+
+[discovery]
+probe = '{{"id":0,"method":"identify"}}'
+targets = "strips"
+
+[poll]
+every_secs = 30
+
+[profiles]
+bulb = ["switch"]
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("codec.js"),
+        r#"
+function identify(reply) {
+  const m = reply.json();
+  return [{ id: m.id, profile: "bulb", name: m.name }];
+}
+function poll(dev) {
+  return { id: 1, method: "get_state" };
+}
+function decodeState(dev, reply) {
+  const m = reply.json();
+  if (typeof m.on !== "boolean") return {};
+  return { switch: { on: m.on } };
+}
+function encodeCommand(dev, cmd) {
+  if (cmd.trait === "switch") {
+    return { id: 2, method: "set_power", params: { on: !!cmd.payload.on } };
+  }
+  return null;
+}
+"#,
+    )
+    .unwrap();
+
+    let options = DaemonOptions {
+        plugin_network: Some(PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".to_string()],
+            bind: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+        }),
+        ..DaemonOptions::default()
+    };
+    let daemon = DaemonRuntime::start_with_options(hub_config(&dir.0), options)
+        .await
+        .expect("the hub starts");
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+
+    let (status, added) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::POST,
+            "/v1/integrations/tcp-strip",
+            Some(json!({ "values": { "strips": [{ "name": "TCP Strip", "host": "127.0.0.1" }] } })),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+
+    api.device("/tcp-strip/strip-1").await;
+
+    let (kind, body) = api
+        .request(
+            ROOT_TOKEN,
+            "/tcp-strip/strip-1",
+            "switch@1",
+            json!({ "on": true }),
+        )
+        .await;
+    assert_eq!(kind, "response", "{body}");
+    assert!(*strip_on.lock().unwrap(), "TCP strip switched on");
+
+    let (kind, body) = api
+        .request(
+            ROOT_TOKEN,
+            "/tcp-strip/strip-1",
+            "switch@1",
+            json!({ "on": false }),
+        )
+        .await;
+    assert_eq!(kind, "response", "{body}");
+    assert!(!*strip_on.lock().unwrap(), "TCP strip switched off");
+
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+/// A mock HTTP + chunked SSE server on loopback for push plugin E2E tests.
+async fn fake_sse_panel(
+    ev_rx: tokio::sync::mpsc::Receiver<String>,
+    sse_connected: Arc<tokio::sync::Notify>,
+) -> u16 {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ev_rx = Arc::new(tokio::sync::Mutex::new(Some(ev_rx)));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let ev_rx = Arc::clone(&ev_rx);
+            let sse_connected = Arc::clone(&sse_connected);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                if reader.read_line(&mut first).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                // Drain HTTP headers until empty line.
+                let mut hdr = String::new();
+                loop {
+                    hdr.clear();
+                    if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
+                        break;
+                    }
+                }
+                if first.starts_with("GET /info ") {
+                    let body = r#"{"id":"hall-panel","name":"Hall Panel"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                    let _ = reader.get_mut().flush().await;
+                } else if first.starts_with("GET /state ") {
+                    let body = r#"{"on":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+                    let _ = reader.get_mut().flush().await;
+                } else if first.starts_with("GET /events ") {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n\r\n";
+                    if reader.get_mut().write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = reader.get_mut().flush().await;
+                    sse_connected.notify_one();
+                    let Some(mut rx) = ev_rx.lock().await.take() else {
+                        return;
+                    };
+                    while let Some(data) = rx.recv().await {
+                        let event_bytes = format!("data: {data}\n\n");
+                        let chunk = format!("{:x}\r\n{event_bytes}\r\n", event_bytes.len());
+                        if reader.get_mut().write_all(chunk.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if reader.get_mut().flush().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sse_push_plugin_publishes_button_number_and_select_facts() {
+    use totem_core::{
+        DeliveryClass, EventKind, GrantTarget, PathGlob, Route, RouteFilter, SchemaPattern,
+        SubscriberClass,
+    };
+
+    let dir = TempDir::new();
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<String>(16);
+    let sse_connected = Arc::new(tokio::sync::Notify::new());
+    let port = fake_sse_panel(ev_rx, Arc::clone(&sse_connected)).await;
+
+    let plugin_dir = dir.0.join("plugins/panel-sse");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        format!(
+            r#"
+id = "panel-sse"
+name = "Panel SSE"
+category = "sensors"
+summary = "Local SSE push panel"
+
+[http]
+port = {port}
+cleartext = true
+stream = {{ kind = "sse", path = "/events" }}
+
+[discovery]
+probe = "/info"
+targets = "panels"
+
+[profiles]
+sensor = ["switch", "button", "number", "select"]
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("codec.js"),
+        r#"
+function identify(reply) {
+  const info = reply.json();
+  return [{ id: info.id, profile: "sensor", name: info.name }];
+}
+function poll(dev) {
+  return "/state";
+}
+function decodeState(dev, reply) {
+  const s = reply.json();
+  return { switch: { on: !!s.on } };
+}
+function decodeEvent(dev, frame) {
+  const ev = frame.json();
+  const out = {};
+  if (ev.action !== undefined) out.button = { action: String(ev.action), button: 1 };
+  if (ev.value !== undefined) out.number = { value: Number(ev.value) };
+  if (ev.option !== undefined) out.select = { option: String(ev.option) };
+  return out;
+}
+function encodeCommand(dev, cmd) {
+  if (cmd.trait === "switch") {
+    return { method: "POST", path: "/switch", body: { on: !!cmd.payload.on } };
+  }
+  if (cmd.trait === "number") {
+    return { method: "POST", path: "/number", body: { value: Number(cmd.payload.value) } };
+  }
+  if (cmd.trait === "select") {
+    return { method: "POST", path: "/select", body: { option: String(cmd.payload.option) } };
+  }
+  return null;
+}
+"#,
+    )
+    .unwrap();
+
+    let options = DaemonOptions {
+        plugin_network: Some(PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".to_string()],
+            bind: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+        }),
+        ..DaemonOptions::default()
+    };
+    let daemon = DaemonRuntime::start_with_options(hub_config(&dir.0), options)
+        .await
+        .expect("the hub starts");
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+
+    let sub = daemon.bus().subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::new("/panel-sse/**").unwrap()),
+            SchemaPattern::Any,
+        ),
+        DeliveryClass::Latest { capacity: 64 },
+    ));
+
+    let (status, added) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::POST,
+            "/v1/integrations/panel-sse",
+            Some(json!({ "values": { "panels": [{ "name": "Hall Panel", "host": "127.0.0.1" }] } })),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+
+    api.device("/panel-sse/hall-panel").await;
+    tokio::time::timeout(Duration::from_secs(10), sse_connected.notified())
+        .await
+        .expect("SSE stream connected");
+
+    // Emit number@1, select@1, and TWO consecutive identical button@1 presses.
+    ev_tx.send(r#"{"value":42}"#.to_string()).await.unwrap();
+    ev_tx.send(r#"{"option":"night"}"#.to_string()).await.unwrap();
+    ev_tx.send(r#"{"action":"single"}"#.to_string()).await.unwrap();
+    ev_tx.send(r#"{"action":"single"}"#.to_string()).await.unwrap();
+
+    let mut number_facts = Vec::new();
+    let mut select_facts = Vec::new();
+    let mut button_facts = Vec::new();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while number_facts.is_empty() || select_facts.is_empty() || button_facts.len() < 2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for extended trait facts: number={number_facts:?}, select={select_facts:?}, button={button_facts:?}"
+        );
+        let Ok(Some(delivery)) = tokio::time::timeout(remaining, sub.recv()).await else {
+            panic!(
+                "timed out waiting for extended trait facts: number={number_facts:?}, select={select_facts:?}, button={button_facts:?}"
+            );
+        };
+        let ev = delivery.event;
+        if ev.kind != EventKind::Fact || ev.path.as_str() != "/panel-sse/hall-panel" {
+            continue;
+        }
+        match ev.schema.as_str() {
+            "number@1" => number_facts.push(ev.payload),
+            "select@1" => select_facts.push(ev.payload),
+            "button@1" => button_facts.push((ev.id, ev.payload)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(number_facts[0]["value"], json!(42));
+    assert_eq!(select_facts[0]["option"], json!("night"));
+    assert_eq!(button_facts.len(), 2);
+    assert_eq!(button_facts[0].1, json!({ "action": "single", "button": 1 }));
+    assert_eq!(button_facts[1].1, json!({ "action": "single", "button": 1 }));
+    assert_ne!(
+        button_facts[0].0, button_facts[1].0,
+        "two identical button presses must publish distinct Fact events"
+    );
+
+    drop(ev_tx);
+    daemon.shutdown().await.expect("the hub stops");
+}
+
+#[test]
+fn missing_folder_for_saved_plugin_logs_plain_warning_and_records_problem() {
+    use std::io::Write;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    struct Guard(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Guard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Capture {
+        type Writer = Guard;
+        fn make_writer(&'a self) -> Self::Writer {
+            Guard(Arc::clone(&self.0))
+        }
+    }
+
+    // Case 1: plugins/ exists (with another plugin) while saved plugin wiz's folder is gone.
+    let dir = TempDir::new();
+    install(&dir.0, "nuki", "port = 8080", "port = 8080");
+    std::fs::create_dir_all(dir.0.join("plugin-settings")).unwrap();
+    std::fs::write(
+        dir.0.join("plugin-settings/wiz.json"),
+        r#"{"enabled":true,"values":{},"secrets":[]}"#,
+    )
+    .unwrap();
+
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(capture.clone())
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, || {
+        let plugins = totem_daemon::plugins::Plugins::new(&dir.0, None);
+        plugins.scan(&|_| false);
+        assert!(
+            plugins.refused().get("wiz").is_some_and(|msg| msg.contains("missing")),
+            "refused should record missing folder for wiz: {:?}",
+            plugins.refused()
+        );
+    });
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("the saved plugin wiz was not loaded because its folder is missing"),
+        "expected plain WARN naming wiz, got: {logs}"
+    );
+
+    // Case 2: plugins/ folder itself does not exist at all, while plugin-settings/wiz.json does.
+    let dir2 = TempDir::new();
+    std::fs::create_dir_all(dir2.0.join("plugin-settings")).unwrap();
+    std::fs::write(
+        dir2.0.join("plugin-settings/wiz.json"),
+        r#"{"enabled":true,"values":{},"secrets":[]}"#,
+    )
+    .unwrap();
+
+    let capture2 = Capture::default();
+    let subscriber2 = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(capture2.clone())
+        .finish();
+
+    tracing::subscriber::with_default(subscriber2, || {
+        let plugins = totem_daemon::plugins::Plugins::new(&dir2.0, None);
+        plugins.scan(&|_| false);
+        assert!(
+            plugins.refused().get("wiz").is_some_and(|msg| msg.contains("missing")),
+            "refused should record missing folder even when plugins/ is absent: {:?}",
+            plugins.refused()
+        );
+    });
+
+    let logs2 = String::from_utf8(capture2.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs2.contains("the saved plugin wiz was not loaded because its folder is missing"),
+        "expected plain WARN when plugins/ root is absent, got: {logs2}"
+    );
+}
+

@@ -11,7 +11,7 @@
 
 use totem_adapter_sdk::schemas as sdk;
 use totem_core::{CoreError, EventBus, Schema};
-use totem_plugin_host::traits::STANDARD_TRAITS;
+use totem_plugin_host::traits::ALL_TRAITS;
 
 /// The traits the engine publishes for every plugin's Things, whatever their profile.
 pub const HOST_TRAITS: &[&str] = &["availability", "name"];
@@ -43,16 +43,19 @@ pub fn descriptor(name: &str) -> Option<Schema> {
         "power" => sdk::power_schema(),
         "energy" => sdk::energy_schema(),
         "battery" => sdk::battery_schema(),
+        "number" => totem_adapter_esphome::schemas::number_schema(),
+        "select" => totem_adapter_esphome::schemas::select_schema(),
+        "button" => sdk::button_schema(),
         "availability" => sdk::availability_schema(),
         "name" => totem_adapter_sdk::names::name_schema(),
         _ => return None,
     })
 }
 
-/// Every definition a plugin's Things may use: the standard traits, the host's own, and the
-/// answer a refused request carries.
+/// Every definition a plugin's Things may use: the standard and extended traits, the host's
+/// own, and the answer a refused request carries.
 pub fn hub_schemas() -> Vec<Schema> {
-    let mut all: Vec<Schema> = STANDARD_TRAITS
+    let mut all: Vec<Schema> = ALL_TRAITS
         .iter()
         .map(|spec| spec.name)
         .chain(HOST_TRAITS.iter().copied())
@@ -78,8 +81,8 @@ mod tests {
     use totem_plugin_host::traits::standard_trait;
 
     #[test]
-    fn the_descriptor_table_and_standard_traits_match() {
-        for spec in STANDARD_TRAITS {
+    fn the_descriptor_table_and_all_traits_match() {
+        for spec in ALL_TRAITS {
             let schema =
                 descriptor(spec.name).unwrap_or_else(|| panic!("no descriptor for {}", spec.name));
             assert_eq!(schema.name.as_str(), format!("{}@1", spec.name));
@@ -87,13 +90,19 @@ mod tests {
         for name in HOST_TRAITS {
             assert!(descriptor(name).is_some(), "{name}");
         }
+        assert!(
+            !descriptor("button").unwrap().retained,
+            "button@1 must be non-retained"
+        );
+        assert!(descriptor("number").unwrap().retained);
+        assert!(descriptor("select").unwrap().retained);
         for schema in hub_schemas() {
             let family = schema.name.family().to_string();
             assert!(
                 standard_trait(&family).is_some()
                     || HOST_TRAITS.contains(&family.as_str())
                     || family == "adapter.error",
-                "{family} is not a standard trait"
+                "{family} is not a supported plugin trait"
             );
         }
     }
@@ -136,5 +145,14 @@ mod tests {
         register(&bus).unwrap();
         let lock = bus.schemas().get(&sdk::lock()).unwrap();
         assert_eq!(lock.safety, SafetyClass::Critical);
+        assert!(!bus.schemas().get(&sdk::button()).unwrap().retained);
+        assert!(bus
+            .schemas()
+            .get(&totem_adapter_esphome::schemas::number())
+            .is_some());
+        assert!(bus
+            .schemas()
+            .get(&totem_adapter_esphome::schemas::select())
+            .is_some());
     }
 }
