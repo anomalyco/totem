@@ -217,6 +217,40 @@ pub enum Action {
     Count(Count),
     /// Start, pause, resume, cancel or finish a timer that lives in the hub.
     Timer(TimerCommand),
+    /// Switch a thermostat to a mode.
+    Mode(ThermostatMode),
+}
+
+/// A thermostat's mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermostatMode {
+    Heat,
+    Cool,
+    Auto,
+    Off,
+}
+
+impl ThermostatMode {
+    /// Parses the mode a person typed.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "heat" | "heating" => Some(Self::Heat),
+            "cool" | "cooling" => Some(Self::Cool),
+            "auto" | "automatic" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// The mode as the thermostat's schema spells it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Heat => "heat",
+            Self::Cool => "cool",
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
 }
 
 /// The request to send, and how to describe it to the person.
@@ -296,6 +330,7 @@ pub fn done_words(action: &Action) -> &'static str {
         Action::Choose(_) => "changed",
         Action::Count(_) => "counted",
         Action::Timer(_) => "changed",
+        Action::Mode(_) => "set",
     }
 }
 
@@ -353,7 +388,7 @@ pub fn abilities(device: &Device, accepted: &[String]) -> Vec<&'static str> {
         out.push("set color-temp");
     }
     if a.pick("thermostat").is_some() {
-        out.push("set temperature");
+        out.extend(["set temperature", "set mode"]);
     }
     if a.pick("fan").is_some() {
         out.push("set speed");
@@ -565,6 +600,15 @@ pub fn plan(device: &Device, accepted: &[String], action: Action) -> Result<Plan
             };
             Ok(planned(TIMER_REQUEST.to_owned(), payload, doing, format!("{name} is changed")))
         }
+        Action::Mode(mode) => match a.pick("thermostat") {
+            Some(schema) => Ok(planned(
+                schema,
+                json!({ "mode": mode.word() }),
+                format!("Setting {name} to {}", mode.word()),
+                format!("{name} is set to {}", mode.word()),
+            )),
+            None => Err(cannot(device, accepted, "change mode")),
+        },
     }
 }
 
@@ -1186,6 +1230,13 @@ mod tests {
         assert_eq!(warm.done, "Thermostat temperature is 21 °C");
         let err = plan(&thermostat, &accepts(&["thermostat@1"]), Action::Set(Setting::Temperature, 80.0)).unwrap_err();
         assert_eq!(err.0, "Temperature must be between 5 °C and 35 °C.");
+        // Its mode, as the app sets it.
+        let heat = plan(&thermostat, &accepts(&["thermostat@1"]), Action::Mode(ThermostatMode::Heat)).unwrap();
+        assert_eq!(heat.payload, json!({"mode": "heat"}));
+        assert_eq!(heat.done, "Thermostat is set to heat");
+        assert!(abilities(&thermostat, &accepts(&["thermostat@1"])).contains(&"set mode"));
+        let lamp_mode = plan(&lamp, &accepts(&["switch@1"]), Action::Mode(ThermostatMode::Cool)).unwrap_err();
+        assert!(lamp_mode.0.contains("can't change mode"), "{}", lamp_mode.0);
 
         let blinds = device("Bedroom", "Blinds", DeviceKind::Cover);
         let half = plan(&blinds, &accepts(&["blind@1", "cover@1"]), Action::Set(Setting::Position, 50.0)).unwrap();

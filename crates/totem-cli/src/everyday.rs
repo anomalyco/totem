@@ -821,6 +821,12 @@ fn set_action(setting: &str, value: &str, device: &str) -> Result<Action, Proble
                 format!("A count goes up, down or is reset. For example: totem set \"{device}\" count up"),
             )
         }),
+        "mode" => control::ThermostatMode::parse(value).map(Action::Mode).ok_or_else(|| {
+            Problem::usage(
+                "bad_value",
+                format!("A thermostat's mode is heat, cool, auto or off. For example: totem set \"{device}\" mode heat"),
+            )
+        }),
         "timer" => control::TimerCommand::parse(value).map(Action::Timer).ok_or_else(|| {
             Problem::usage(
                 "bad_value",
@@ -2434,6 +2440,9 @@ mod tests {
         assert_eq!(set_action("timer", "start", "Tea").unwrap(), Action::Timer(control::TimerCommand::Start(None)));
         assert_eq!(set_action("timer", "5m", "Tea").unwrap(), Action::Timer(control::TimerCommand::Start(Some(300.0))));
         assert_eq!(set_action("timer", "cancel", "Tea").unwrap(), Action::Timer(control::TimerCommand::Cancel));
+        assert_eq!(set_action("mode", "heat", "Thermostat").unwrap(), Action::Mode(control::ThermostatMode::Heat));
+        assert_eq!(set_action("mode", "Off", "Thermostat").unwrap(), Action::Mode(control::ThermostatMode::Off));
+        assert!(set_action("mode", "warm", "Thermostat").unwrap_err().message.contains("heat, cool, auto or off"));
         assert_eq!(set_action("brightness", "40", "Lamp").unwrap(), Action::Set(Setting::Brightness, 40.0));
         let unknown = set_action("colour", "red", "Lamp").unwrap_err();
         assert!(unknown.message.contains("value, option, count or timer"), "{}", unknown.message);

@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Semaphore};
 use tokio::task::JoinSet;
-use totem_client::home::control::{self, Action, ArmMode, Count, Setting, TimerCommand};
+use totem_client::home::control::{self, Action, ArmMode, Count, Setting, ThermostatMode, TimerCommand};
 use totem_client::home::find::{self, Found};
 use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
 use totem_core::compute_request_payload_hash;
@@ -628,7 +628,7 @@ impl McpServer {
             }),
             json!({
                 "name": "control_device",
-                "description": "Change a device: turn it on or off, set brightness, temperature, position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Numbers, choices, counters and timers that live in the hub can be set (set_value), chosen (choose_option), counted (count_up, count_down, reset_count) and run (start_timer, pause_timer, resume_timer, cancel_timer, finish_timer). Each device in list_devices lists under \"can\" exactly the actions it takes. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
+                "description": "Change a device: turn it on or off, set brightness, temperature, a thermostat's mode (set_mode), position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Numbers, choices, counters and timers that live in the hub can be set (set_value), chosen (choose_option), counted (count_up, count_down, reset_count) and run (start_timer, pause_timer, resume_timer, cancel_timer, finish_timer). Each device in list_devices lists under \"can\" exactly the actions it takes. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -647,7 +647,7 @@ impl McpServer {
                         },
                         "option": {
                             "type": "string",
-                            "description": "For choose_option: one of the device's options from list_devices, or next or previous."
+                            "description": "For choose_option: one of the device's options from list_devices, or next or previous. For set_mode: heat, cool, auto or off."
                         }
                     },
                     "required": ["device", "action"],
@@ -1831,12 +1831,13 @@ struct ControlToolArgs {
 }
 
 /// The actions `control_device` accepts.
-const CONTROL_ACTIONS: [&str; 27] = [
+const CONTROL_ACTIONS: [&str; 28] = [
     "turn_on",
     "turn_off",
     "toggle",
     "set_brightness",
     "set_temperature",
+    "set_mode",
     "set_position",
     "set_volume",
     "set_speed",
@@ -1883,6 +1884,7 @@ fn sample_for(word: &str, device: &Device) -> (Option<f64>, Option<&'static str>
         // A number in the hub takes a value within its own range.
         "set_value" => (Some(device.state.get("min").and_then(Value::as_f64).unwrap_or(0.0)), None),
         "choose_option" => (None, Some("next")),
+        "set_mode" => (None, Some("heat")),
         _ => (Some(50.0), None),
     }
 }
@@ -1911,6 +1913,10 @@ fn control_action(word: &str, value: Option<f64>, option: Option<&str>) -> Resul
         "toggle" => Ok(Action::Toggle),
         "set_brightness" => setting(Setting::Brightness),
         "set_temperature" => setting(Setting::Temperature),
+        "set_mode" => option
+            .and_then(ThermostatMode::parse)
+            .map(Action::Mode)
+            .ok_or_else(|| format!("{word} needs heat, cool, auto or off in 'option'.")),
         "set_position" => setting(Setting::Position),
         "set_volume" => setting(Setting::Volume),
         "set_speed" => setting(Setting::Speed),
@@ -2392,9 +2398,12 @@ mod tests {
     #[test]
     fn every_listed_action_parses_and_settings_need_a_value() {
         for word in CONTROL_ACTIONS {
-            let parsed = control_action(word, Some(40.0), Some("away"));
+            // A choice takes one of its options; a thermostat's mode one of its modes.
+            let option = if word == "set_mode" { "heat" } else { "away" };
+            let parsed = control_action(word, Some(40.0), Some(option));
             assert!(parsed.is_ok(), "{word}");
         }
+        assert!(control_action("set_mode", None, Some("warm")).unwrap_err().contains("heat, cool, auto or off"));
         assert!(control_action("set_brightness", None, None).is_err());
         assert_eq!(control_action("unlock", None, None), Ok(Action::Unlock));
         assert!(control_action("explode", None, None).unwrap_err().contains("turn_on"));
@@ -2518,7 +2527,7 @@ mod tests {
             (DeviceKind::Cover, &["cover@1"], &["open", "close", "set_position"]),
             (DeviceKind::Cover, &["blind@1"], &["open", "set_position"]),
             (DeviceKind::GarageDoor, &["garage_door@1"], &["open", "close"]),
-            (DeviceKind::Thermostat, &["thermostat@1"], &["set_temperature"]),
+            (DeviceKind::Thermostat, &["thermostat@1"], &["set_temperature", "set_mode"]),
             (DeviceKind::Fan, &["fan@1"], &["turn_on", "set_speed"]),
             (DeviceKind::MediaPlayer, &["media_player@1"], &["set_volume"]),
             (DeviceKind::Valve, &["valve@1"], &["turn_on", "open", "close"]),
