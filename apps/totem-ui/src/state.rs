@@ -6880,12 +6880,66 @@ mod tests {
         late.schema = "request.rejected@1".to_owned();
         late.kind = EventKind::Rejection {
             correlation_id: "0196a1ee-0000-7000-8000-0000000000c2".to_owned(),
-            reason: json!("timeout"),
+            reason: json!({ "code": "timeout" }),
         };
         assert_eq!(
             door_row_after(path, late).as_deref(),
             Some("Main Door may still be moving. Check it before trying again.")
         );
+    }
+
+    /// The hub's own deadline for a door is 90 s, which can be far more than
+    /// `PENDING_TICKS` state updates: the door stays in flight until the hub answers, and the
+    /// answer, in the shape the hub really sends, never says it didn't change.
+    #[test]
+    fn a_door_the_hub_stopped_waiting_for_after_many_updates_may_still_be_moving() {
+        let path = "/home/garage/main-door";
+        let mut s = connected_with_cover(path);
+        s.values.insert((path.to_owned(), "cover@1".to_owned()), json!({ "position": 1.0, "state": "open" }));
+        let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
+        let _ = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
+        for _ in 0..(crate::devices::ui::PENDING_TICKS + 100) {
+            crate::devices::ui::tick(&mut s);
+        }
+        assert!(s.devices.pending.contains_key(path), "the door is still waiting for the hub");
+        let mut late = adapter_error_event("ev-late", path, "x", "x");
+        late.schema = "request.rejected@1".to_owned();
+        late.kind = EventKind::Rejection {
+            correlation_id: "0196a1ee-0000-7000-8000-0000000000c3".to_owned(),
+            reason: json!({ "code": "timeout" }),
+        };
+        let _ = update(&mut s, Msg::EventReceived(Box::new(late.clone())));
+        assert_eq!(
+            s.devices.failures.get(path).map(String::as_str),
+            Some("Main Door may still be moving. Check it before trying again.")
+        );
+        assert_eq!(s.last_error, None, "the row says it; the banner stays quiet");
+
+        // Had the marker gone anyway, the banner says the same, never "didn't change".
+        let mut s = connected_with_cover(path);
+        s.values.insert((path.to_owned(), "cover@1".to_owned()), json!({ "position": 1.0, "state": "open" }));
+        let _ = update(&mut s, Msg::ArmCoverConfirm { path: path.to_owned(), position: 0.0 });
+        let _ = update(&mut s, Msg::ConfirmCover { path: path.to_owned(), position: 0.0 });
+        s.devices.pending.clear();
+        assert!(asked_here(&s, path));
+        let _ = update(&mut s, Msg::EventReceived(Box::new(late)));
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("Main Door may still be moving. Check it before trying again.")
+        );
+    }
+
+    #[test]
+    fn a_lamp_still_ages_out_of_flight_but_a_lock_does_not() {
+        use crate::devices::command::DeviceAction;
+        let mut s = State::default();
+        s.devices.mark_pending("/home/lamp", DeviceAction::TurnOn);
+        s.devices.mark_pending("/home/front-lock", DeviceAction::Lock);
+        for _ in 0..crate::devices::ui::PENDING_TICKS {
+            crate::devices::ui::tick(&mut s);
+        }
+        assert!(!s.devices.pending.contains_key("/home/lamp"));
+        assert!(s.devices.pending.contains_key("/home/front-lock"));
     }
 
     #[test]

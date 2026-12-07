@@ -25,7 +25,8 @@ pub const MAX_CODE_DIGITS: usize = 12;
 pub const VALVE_MINUTES: [u32; 7] = [1, 2, 5, 10, 15, 20, 30];
 /// Run length a valve row starts on.
 pub const DEFAULT_VALVE_MINUTES: u32 = 10;
-/// State updates an in-flight marker survives without an answer before it quietly clears.
+/// State updates an in-flight marker survives without an answer before it quietly clears. A
+/// door, cover or lock change, or one held for approval, never ages out: it waits for the hub.
 pub const PENDING_TICKS: u32 = 600;
 
 /// A command waiting for the device's answer.
@@ -496,6 +497,13 @@ pub fn tick(state: &mut State) {
     state.devices.pending.retain(|_, p| {
         // One held for approval waits for the hub's answer, however long the approval lasts.
         if p.awaiting_approval {
+            return true;
+        }
+        // A door, cover or lock waits for the hub's answer too: the hub always answers it
+        // within the request's deadline (the long safety budget), which can be far more than
+        // `PENDING_TICKS` state updates. Aging it out early would leave a timeout to fall
+        // through to the banner instead of its row.
+        if p.action.slow_change().is_some() {
             return true;
         }
         p.ticks_left = p.ticks_left.saturating_sub(1);

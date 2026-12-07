@@ -236,7 +236,12 @@ pub fn door_code_sentence(device: &str, code: &str) -> Option<String> {
 
 /// Sentence for a device command the hub refused with a synthetic rejection. A door or lock
 /// (`slow`) the hub stopped waiting for was already sent the change and may still be going.
+///
+/// The hub's reason is an object tagged by `code` (`{"code":"timeout"}`,
+/// `{"code":"denied","detail":"..."}`); a bare string or a `message` or `reason` field is read
+/// too.
 pub fn rejection_sentence(device: &str, reason: &Value, slow: Option<SlowChange>) -> String {
+    let code = reason.get("code").and_then(Value::as_str).unwrap_or_default();
     let text = reason
         .as_str()
         .map(str::to_owned)
@@ -253,7 +258,7 @@ pub fn rejection_sentence(device: &str, reason: &Value, slow: Option<SlowChange>
                 .map(str::to_owned)
         })
         .unwrap_or_default();
-    let lower = text.to_ascii_lowercase();
+    let lower = format!("{code} {text}").to_ascii_lowercase();
     if lower.contains("permit") || lower.contains("denied") || lower.contains("grant") {
         format!("{device} didn't change: this access token isn't allowed to control it.")
     } else if lower.contains("deadline") || lower.contains("timeout") || lower.contains("timed out")
@@ -523,6 +528,19 @@ mod tests {
         assert_eq!(
             rejection_sentence("Main Door", &json!("timeout"), Some(SlowChange::Moves)),
             "Main Door may still be moving. Check it before trying again."
+        );
+        // The shape the hub really sends: `RejectionReason` tagged by `code`.
+        assert_eq!(
+            rejection_sentence("Main Door", &json!({ "code": "timeout" }), Some(SlowChange::Moves)),
+            "Main Door may still be moving. Check it before trying again."
+        );
+        assert_eq!(
+            rejection_sentence("Front Lock", &json!({ "code": "timeout" }), Some(SlowChange::Changes)),
+            "Front Lock may still be changing. Check it before trying again."
+        );
+        assert_eq!(
+            rejection_sentence("Front Lock", &json!({ "code": "denied", "detail": "no grant" }), None),
+            "Front Lock didn't change: this access token isn't allowed to control it."
         );
         // A lamp that did not answer keeps its words, and nothing here says "nothing changed".
         assert_eq!(

@@ -1089,18 +1089,23 @@ fn project_consumer_control(
 /// moves after the second, explicit confirmation.
 ///
 /// A door that stopped part way, reported an obstruction or a fault, or is somewhere unknown
-/// offers both `Open` and `Close`, so it can always be closed from the app. The badge then
+/// offers both `Open` and `Close`, so it can always be closed from the app. So does one whose
+/// last command failed, once nothing is in flight. The badge then
 /// makes room: the row's subtitle already says what is wrong.
 fn cover_action_control(s: &State, k: &Kit, dark: bool, path: &str) -> El {
     let live = CoverLive::read(s, path);
     let (state, position) = cover_state_and_position(s, path);
+    let pending = s.devices.pending.contains_key(path);
+    // A door whose last command failed (timed out, reversed) may have stopped anywhere, even
+    // while its last report still says "closing": with nothing in flight, it offers both.
+    let failed = !pending && s.devices.failures.contains_key(path);
     let offer = crate::devices::model::cover_offer(
         live.state.as_deref().or(state),
         position,
         live.obstruction,
         live.fault.is_some(),
+        failed,
     );
-    let pending = s.devices.pending.contains_key(path);
     let button = |key: String, label: &'static str, target: f32| {
         let path_arm = path.to_owned();
         pill_action_button(k, dark, key, label, None, true, pending, move |s: &mut State, tx| {

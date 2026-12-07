@@ -210,9 +210,18 @@ pub enum CoverOffer {
 const STOPPED_STATES: &[&str] = &["open_timeout", "closed_timeout", "stopped", "timeout_opening", "timeout_closing"];
 
 /// What a garage door's control offers, from its reported state, position, obstruction and
-/// fault. A resting or moving door offers the one way it can go; anything else offers both.
-pub fn cover_offer(state: Option<&str>, position: Option<f64>, obstruction: bool, fault: bool) -> CoverOffer {
-    if obstruction || fault || state.is_some_and(|s| STOPPED_STATES.contains(&s)) {
+/// fault, and whether its last command failed (`failed`, with nothing now in flight). A
+/// resting or moving door offers the one way it can go; anything else offers both. A door
+/// whose command failed may have stopped anywhere, even while its last report still says
+/// "closing", so it offers both.
+pub fn cover_offer(
+    state: Option<&str>,
+    position: Option<f64>,
+    obstruction: bool,
+    fault: bool,
+    failed: bool,
+) -> CoverOffer {
+    if failed || obstruction || fault || state.is_some_and(|s| STOPPED_STATES.contains(&s)) {
         return CoverOffer::Both;
     }
     match state {
@@ -2179,25 +2188,33 @@ mod tests {
     #[test]
     fn a_stuck_or_part_open_garage_door_can_always_be_closed() {
         for state in ["open_timeout", "closed_timeout", "stopped", "timeout_opening", "timeout_closing"] {
-            assert_eq!(cover_offer(Some(state), None, false, false), CoverOffer::Both, "{state}");
-            assert_eq!(cover_offer(Some(state), Some(0.0), false, false), CoverOffer::Both, "{state}");
+            assert_eq!(cover_offer(Some(state), None, false, false, false), CoverOffer::Both, "{state}");
+            assert_eq!(cover_offer(Some(state), Some(0.0), false, false, false), CoverOffer::Both, "{state}");
         }
         // An obstruction or a fault leaves the door wherever it stopped.
-        assert_eq!(cover_offer(Some("closed"), Some(0.0), true, false), CoverOffer::Both);
-        assert_eq!(cover_offer(Some("open"), Some(1.0), false, true), CoverOffer::Both);
+        assert_eq!(cover_offer(Some("closed"), Some(0.0), true, false, false), CoverOffer::Both);
+        assert_eq!(cover_offer(Some("open"), Some(1.0), false, true, false), CoverOffer::Both);
         // Part open, or nowhere known.
-        assert_eq!(cover_offer(None, Some(0.4), false, false), CoverOffer::Both);
-        assert_eq!(cover_offer(None, None, false, false), CoverOffer::Both);
-        assert_eq!(cover_offer(Some("unknown"), None, false, false), CoverOffer::Both);
+        assert_eq!(cover_offer(None, Some(0.4), false, false, false), CoverOffer::Both);
+        assert_eq!(cover_offer(None, None, false, false, false), CoverOffer::Both);
+        assert_eq!(cover_offer(Some("unknown"), None, false, false, false), CoverOffer::Both);
     }
 
     #[test]
     fn a_resting_or_moving_garage_door_offers_the_one_way_it_can_go() {
-        assert_eq!(cover_offer(Some("closed"), Some(0.0), false, false), CoverOffer::Open);
-        assert_eq!(cover_offer(Some("closing"), Some(0.5), false, false), CoverOffer::Open);
-        assert_eq!(cover_offer(Some("open"), Some(1.0), false, false), CoverOffer::Close);
-        assert_eq!(cover_offer(Some("opening"), Some(0.5), false, false), CoverOffer::Close);
-        assert_eq!(cover_offer(None, Some(1.0), false, false), CoverOffer::Close);
-        assert_eq!(cover_offer(None, Some(0.0), false, false), CoverOffer::Open);
+        assert_eq!(cover_offer(Some("closed"), Some(0.0), false, false, false), CoverOffer::Open);
+        assert_eq!(cover_offer(Some("closing"), Some(0.5), false, false, false), CoverOffer::Open);
+        assert_eq!(cover_offer(Some("open"), Some(1.0), false, false, false), CoverOffer::Close);
+        assert_eq!(cover_offer(Some("opening"), Some(0.5), false, false, false), CoverOffer::Close);
+        assert_eq!(cover_offer(None, Some(1.0), false, false, false), CoverOffer::Close);
+        assert_eq!(cover_offer(None, Some(0.0), false, false, false), CoverOffer::Open);
+    }
+
+    #[test]
+    fn a_garage_door_whose_command_failed_offers_both_whatever_it_last_said() {
+        // It timed out after reporting "closing": it may have stopped anywhere.
+        for state in ["closing", "opening", "closed", "open"] {
+            assert_eq!(cover_offer(Some(state), Some(0.5), false, false, true), CoverOffer::Both, "{state}");
+        }
     }
 }
