@@ -188,11 +188,21 @@ pub fn describe(err: &HubError, host: &str) -> Plain {
 pub enum SlowChange {
     /// A garage door, cover or blind: it moves.
     Moves,
-    /// A lock: it changes.
+    /// A lock, valve or alarm: it changes.
     Changes,
 }
 
 impl SlowChange {
+    /// The slow change a device of this kind makes, or `None` for one that answers at once.
+    pub const fn of_kind(kind: crate::devices::model::DeviceKind) -> Option<Self> {
+        use crate::devices::model::DeviceKind;
+        match kind {
+            DeviceKind::GarageDoor | DeviceKind::Cover | DeviceKind::Blind => Some(Self::Moves),
+            DeviceKind::Lock | DeviceKind::Valve | DeviceKind::Alarm => Some(Self::Changes),
+            _ => None,
+        }
+    }
+
     /// "Main Door may still be moving. Check it before trying again."
     pub fn may_still_be_going(self, device: &str) -> String {
         match self {
@@ -203,12 +213,22 @@ impl SlowChange {
 }
 
 /// Codes that mean a change may have been sent and its end was not seen.
-const NOT_CONFIRMED: &[&str] = &["confirmation_timeout", "device_timeout", "timeout", "door_reversed", "deadline_exceeded"];
+const NOT_CONFIRMED: &[&str] = &[
+    "not_confirmed",
+    "confirmation_timeout",
+    "device_timeout",
+    "timeout",
+    "door_reversed",
+    "deadline_exceeded",
+    "device_unreachable",
+];
 
-/// For a door, cover or lock that was sent a change and did not confirm it: the sentence that
-/// says it may still be going, never that nothing changed. `confirmation_timeout` and
-/// `door_reversed` only ever come after the change was sent, whatever the device.
+/// For a protected or actuating device that was sent a change and did not confirm it: the
+/// sentence that says it may still be going, never that nothing changed. `confirmation_timeout`
+/// and `door_reversed` only ever come after the change was sent, whatever the device.
 pub fn not_confirmed_sentence(device: &str, code: &str, slow: Option<SlowChange>) -> Option<String> {
+    let normalized = code.trim().to_ascii_lowercase();
+    let code = normalized.as_str();
     if !NOT_CONFIRMED.contains(&code) {
         return None;
     }
@@ -261,6 +281,10 @@ pub fn rejection_sentence(device: &str, reason: &Value, slow: Option<SlowChange>
     let lower = format!("{code} {text}").to_ascii_lowercase();
     if lower.contains("permit") || lower.contains("denied") || lower.contains("grant") {
         format!("{device} didn't change: this access token isn't allowed to control it.")
+    } else if let Some(sentence) = not_confirmed_sentence(device, code, slow)
+        .or_else(|| not_confirmed_sentence(device, &text, slow))
+    {
+        sentence
     } else if lower.contains("deadline") || lower.contains("timeout") || lower.contains("timed out")
     {
         match slow {
@@ -568,6 +592,76 @@ mod tests {
             None,
         );
         assert_eq!(internal, "Main Door couldn't do that. Try again.");
+    }
+
+    #[test]
+    fn s1_1_protected_devices_never_say_nothing_changed_on_unconfirmed_or_unreachable() {
+        let codes = [
+            "not_confirmed",
+            "device_timeout",
+            "confirmation_timeout",
+            "timeout",
+            "door_reversed",
+            "device_unreachable",
+        ];
+        for (name, slow, expected) in [
+            (
+                "Garage Door",
+                SlowChange::Moves,
+                "Garage Door may still be moving. Check it before trying again.",
+            ),
+            (
+                "Hall Blind",
+                SlowChange::Moves,
+                "Hall Blind may still be moving. Check it before trying again.",
+            ),
+            (
+                "Front Door",
+                SlowChange::Changes,
+                "Front Door may still be changing. Check it before trying again.",
+            ),
+            (
+                "Garden Valve",
+                SlowChange::Changes,
+                "Garden Valve may still be changing. Check it before trying again.",
+            ),
+            (
+                "Alarm",
+                SlowChange::Changes,
+                "Alarm may still be changing. Check it before trying again.",
+            ),
+        ] {
+            for code in codes {
+                let fail = device_failure_sentence(name, code, "", Some(slow));
+                assert_eq!(fail, expected, "device_failure_sentence({name}, {code})");
+                assert!(!fail.to_ascii_lowercase().contains("didn't change"), "{fail}");
+                assert!(!fail.to_ascii_lowercase().contains("nothing changed"), "{fail}");
+
+                let rej_obj = rejection_sentence(name, &json!({ "code": code }), Some(slow));
+                assert_eq!(rej_obj, expected, "rejection_sentence obj({name}, {code})");
+                assert!(!rej_obj.to_ascii_lowercase().contains("didn't change"), "{rej_obj}");
+                assert!(!rej_obj.to_ascii_lowercase().contains("nothing changed"), "{rej_obj}");
+
+                let rej_str = rejection_sentence(name, &json!(code), Some(slow));
+                assert_eq!(rej_str, expected, "rejection_sentence str({name}, {code})");
+            }
+        }
+        // Every protected/actuating DeviceKind maps to its exact SlowChange.
+        use crate::devices::model::DeviceKind;
+        for kind in [DeviceKind::GarageDoor, DeviceKind::Cover, DeviceKind::Blind] {
+            assert_eq!(SlowChange::of_kind(kind), Some(SlowChange::Moves), "{kind:?}");
+        }
+        for kind in [DeviceKind::Lock, DeviceKind::Valve, DeviceKind::Alarm] {
+            assert_eq!(SlowChange::of_kind(kind), Some(SlowChange::Changes), "{kind:?}");
+        }
+        for kind in [DeviceKind::Light, DeviceKind::Switch, DeviceKind::Sensor, DeviceKind::Other] {
+            assert_eq!(SlowChange::of_kind(kind), None, "{kind:?}");
+        }
+        // A non-actuating device keeps ordinary unreachable wording.
+        assert_eq!(
+            device_failure_sentence("Lamp", "device_unreachable", "", None),
+            "Lamp isn't responding. Check that it is powered and in range."
+        );
     }
 
     #[test]

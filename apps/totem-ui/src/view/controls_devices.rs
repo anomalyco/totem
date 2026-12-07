@@ -521,8 +521,9 @@ pub(super) fn slot_control(
             Some(r)
         }
         Detail::Valve(v) => {
+            let confirming = s.devices.confirm.as_ref().is_some_and(|c| c.path == path);
             if v.open == Some(true) {
-                return Some(button(k, dark, format!("valve-stop-{path}"), "Stop", false, busy, send(path, DeviceAction::ValveStop)));
+                return Some(button(k, dark, format!("valve-stop-{path}"), "Stop", false, busy || confirming, send(path, DeviceAction::ValveStop)));
             }
             let minutes = s.devices.valve_minutes(path);
             Some(button(
@@ -531,7 +532,7 @@ pub(super) fn slot_control(
                 format!("valve-run-{path}"),
                 &format!("Run {minutes} min"),
                 false,
-                busy,
+                busy || confirming,
                 send(path, DeviceAction::ValveRun { minutes }),
             ))
         }
@@ -674,6 +675,7 @@ fn alarm_actions(s: &State, k: &Kit, dark: bool, path: &str, name: &str) -> El {
 fn confirm_strip(k: &Kit, dark: bool, path: &str, question: &str, confirm_label: &str, action: DeviceAction) -> El {
     let p = path.to_owned();
     strip(format!("device-confirm-{path}"), question)
+        .on_escape(device_msg(DeviceMsg::CancelConfirm))
         .child(
             text(question)
                 .w_full()

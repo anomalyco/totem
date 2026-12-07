@@ -115,20 +115,33 @@ pub enum DeviceAction {
 }
 
 impl DeviceAction {
-    /// The slow change this action makes: a door or cover moves, a lock changes. A change
-    /// like that which timed out after it was sent may still be happening.
+    /// The slow change this action makes: a door, cover or blind moves; a lock, valve or
+    /// alarm changes. A change like that which was not confirmed after it was sent may still
+    /// be happening.
     pub fn slow_change(&self) -> Option<crate::hub_error::SlowChange> {
         use crate::hub_error::SlowChange;
         match self {
             Self::MoveCover(_) => Some(SlowChange::Moves),
-            Self::Lock | Self::Unlock => Some(SlowChange::Changes),
+            Self::Lock
+            | Self::Unlock
+            | Self::ValveRun { .. }
+            | Self::ValveStop
+            | Self::IrrigationStopAll
+            | Self::AlarmArm(_)
+            | Self::AlarmDisarm => Some(SlowChange::Changes),
             _ => None,
         }
     }
 
     /// Critical actions open the two-step confirm before anything is sent.
     pub fn is_critical(&self) -> bool {
-        matches!(self, Self::AlarmDisarm | Self::PrinterCancel)
+        matches!(
+            self,
+            Self::AlarmDisarm
+                | Self::PrinterCancel
+                | Self::ValveRun { .. }
+                | Self::ValveStop
+        )
     }
 
     /// A change the hub holds for approval when a family member asks for it: a lock, a door or
@@ -204,6 +217,11 @@ impl DeviceAction {
                 format!("Cancel the print on {name}? It can't be resumed."),
                 "Cancel print",
             )),
+            Self::ValveRun { minutes } => Some((
+                format!("Run {name} for {minutes} min?"),
+                "Confirm run",
+            )),
+            Self::ValveStop => Some((format!("Stop {name}?"), "Confirm stop")),
             _ => None,
         }
     }
@@ -391,21 +409,40 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
         }
         // Locks and doors keep their own compare-and-set senders behind the confirm strip.
         DeviceAction::Lock | DeviceAction::Unlock | DeviceAction::MoveCover(_) => None,
-        DeviceAction::NumberStep { up } => helper_request(
-            t,
-            "helper.number.request@1",
-            json!({ "action": if *up { "increment" } else { "decrement" } }),
-        ),
-        DeviceAction::ChooseOption(option) => helper_request(
-            t,
-            "helper.select.request@1",
-            json!({ "action": "select", "option": option }),
-        ),
-        DeviceAction::ChooseStep { next } => helper_request(
-            t,
-            "helper.select.request@1",
-            json!({ "action": if *next { "next" } else { "previous" } }),
-        ),
+        DeviceAction::NumberStep { up } => {
+            if t.accepts("helper.number.request@1") {
+                return req(
+                    "helper.number.request@1",
+                    json!({ "action": if *up { "increment" } else { "decrement" } }),
+                );
+            }
+            let schema = number_request_schema(t)?;
+            let current = number_state(t)?;
+            let next = stepped_number(current, *up)?;
+            req(schema, json!({ "value": next }))
+        }
+        DeviceAction::ChooseOption(option) => {
+            if t.accepts("helper.select.request@1") {
+                return req(
+                    "helper.select.request@1",
+                    json!({ "action": "select", "option": option }),
+                );
+            }
+            let schema = select_request_schema(t)?;
+            req(schema, json!({ "option": option }))
+        }
+        DeviceAction::ChooseStep { next } => {
+            if t.accepts("helper.select.request@1") {
+                return req(
+                    "helper.select.request@1",
+                    json!({ "action": if *next { "next" } else { "previous" } }),
+                );
+            }
+            let schema = select_request_schema(t)?;
+            let current = select_state(t)?;
+            let option = stepped_option(current, *next)?;
+            req(schema, json!({ "option": option }))
+        }
         DeviceAction::CountUp | DeviceAction::CountDown | DeviceAction::CountReset => {
             let word = match action {
                 DeviceAction::CountUp => "increment",
@@ -436,6 +473,77 @@ fn helper_request(t: &Target<'_>, schema: &str, payload: Value) -> Option<Device
     } else {
         None
     }
+}
+
+/// The direct request schema for a standard or MQTT number entity.
+fn number_request_schema(t: &Target<'_>) -> Option<String> {
+    t.pick("number")
+        .or_else(|| t.accepts("mqtt.number@1").then(|| "mqtt.number@1".to_owned()))
+}
+
+/// The direct request schema for a standard or MQTT select entity.
+fn select_request_schema(t: &Target<'_>) -> Option<String> {
+    t.pick("select")
+        .or_else(|| t.accepts("mqtt.select@1").then(|| "mqtt.select@1".to_owned()))
+}
+
+fn number_state<'a>(t: &'a Target<'a>) -> Option<&'a Value> {
+    t.get("helper.number@1")
+        .or_else(|| t.get("number@1"))
+        .or_else(|| t.get("mqtt.number@1"))
+}
+
+fn number_state_schema(t: &Target<'_>) -> Option<&'static str> {
+    ["helper.number@1", "number@1", "mqtt.number@1"]
+        .into_iter()
+        .find(|s| t.get(s).is_some())
+}
+
+fn select_state<'a>(t: &'a Target<'a>) -> Option<&'a Value> {
+    t.get("helper.select@1")
+        .or_else(|| t.get("select@1"))
+        .or_else(|| t.get("mqtt.select@1"))
+}
+
+fn select_state_schema(t: &Target<'_>) -> Option<&'static str> {
+    ["helper.select@1", "select@1", "mqtt.select@1"]
+        .into_iter()
+        .find(|s| t.get(s).is_some() || t.accepts(s))
+        .or_else(|| t.accepts("helper.select.request@1").then_some("helper.select@1"))
+        .or_else(|| t.accepts("select.request@1").then_some("select@1"))
+}
+
+fn stepped_number(current: &Value, up: bool) -> Option<f64> {
+    let num = |key: &str| current.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
+    let value = num("value")?;
+    let step = num("step").filter(|s| *s > 0.0).unwrap_or(1.0);
+    let raw = if up { value + step } else { value - step };
+    let clamped = raw.clamp(num("min").unwrap_or(f64::MIN), num("max").unwrap_or(f64::MAX));
+    let clean = (clamped * 1_000_000.0).round() / 1_000_000.0;
+    Some(if clean == 0.0 { 0.0 } else { clean })
+}
+
+fn stepped_option(current: &Value, next: bool) -> Option<String> {
+    let options: Vec<&str> = current
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if options.is_empty() {
+        return None;
+    }
+    let at = current
+        .get("option")
+        .and_then(Value::as_str)
+        .and_then(|o| options.iter().position(|x| *x == o));
+    let len = options.len();
+    let to = match at {
+        Some(at) if next => (at + 1) % len,
+        Some(at) => (at + len - 1) % len,
+        None if next => 0,
+        None => len - 1,
+    };
+    Some(options[to].to_owned())
 }
 
 fn alarm_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -> Option<DeviceRequest> {
@@ -651,33 +759,24 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
         }
         DeviceAction::Lock | DeviceAction::Unlock | DeviceAction::MoveCover(_) => {}
         DeviceAction::NumberStep { up } => {
-            let current = t.get("helper.number@1");
-            let num = |key: &str| current.and_then(|v| v.get(key)).and_then(Value::as_f64);
-            if let (Some(value), Some(step)) = (num("value"), num("step")) {
-                let next = if *up { value + step } else { value - step };
-                let next = next.clamp(num("min").unwrap_or(f64::MIN), num("max").unwrap_or(f64::MAX));
-                out.push(("helper.number@1".to_owned(), merged(current, json!({ "value": next }))));
+            if let Some(schema) = number_state_schema(t)
+                && let Some(current) = t.get(schema)
+                && let Some(next) = stepped_number(current, *up)
+            {
+                out.push((schema.to_owned(), merged(Some(current), json!({ "value": next }))));
             }
         }
         DeviceAction::ChooseOption(option) => {
-            let current = t.get("helper.select@1");
-            out.push(("helper.select@1".to_owned(), merged(current, json!({ "option": option }))));
+            let schema = select_state_schema(t).unwrap_or("helper.select@1");
+            let current = t.get(schema);
+            out.push((schema.to_owned(), merged(current, json!({ "option": option }))));
         }
         DeviceAction::ChooseStep { next } => {
-            let current = t.get("helper.select@1");
-            let options: Vec<&str> = current
-                .and_then(|v| v.get("options"))
-                .and_then(Value::as_array)
-                .map(|list| list.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let at = current
-                .and_then(|v| v.get("option"))
-                .and_then(Value::as_str)
-                .and_then(|o| options.iter().position(|x| *x == o));
-            if let (Some(at), false) = (at, options.is_empty()) {
-                let len = options.len();
-                let to = if *next { (at + 1) % len } else { (at + len - 1) % len };
-                out.push(("helper.select@1".to_owned(), merged(current, json!({ "option": options[to] }))));
+            if let Some(schema) = select_state_schema(t)
+                && let Some(current) = t.get(schema)
+                && let Some(option) = stepped_option(current, *next)
+            {
+                out.push((schema.to_owned(), merged(Some(current), json!({ "option": option }))));
             }
         }
         DeviceAction::CountUp | DeviceAction::CountDown => {
@@ -747,7 +846,9 @@ pub fn failure_sentence(code: &str, name: &str, action: &DeviceAction) -> String
         "timeout" | "deadline_exceeded" => {
             format!("{name} didn't answer in time. Check that it's on and connected.")
         }
-        "offline" | "unreachable" | "unavailable" => format!("{name} isn't reachable right now."),
+        "offline" | "unreachable" | "device_unreachable" | "unavailable" => {
+            format!("{name} isn't reachable right now.")
+        }
         "unsupported" | "unsupported_value" | "unsupported_command" | "unsupported_schema" => {
             format!("{name} doesn't support that.")
         }
@@ -1066,6 +1167,176 @@ mod tests {
         assert_eq!(demo_rejection(&DeviceAction::AlarmDisarm, None), Some("missing_pin"));
         assert_eq!(demo_rejection(&DeviceAction::AlarmDisarm, Some("12")), Some("invalid_pin"));
         assert_eq!(demo_rejection(&DeviceAction::AlarmDisarm, Some("2580")), None);
+    }
+
+    #[test]
+    fn s1_1_all_protected_actions_report_may_still_be_moving_or_changing() {
+        let codes = [
+            "not_confirmed",
+            "device_timeout",
+            "confirmation_timeout",
+            "timeout",
+            "door_reversed",
+            "device_unreachable",
+        ];
+        let cases: &[(&str, DeviceAction, &str)] = &[
+            (
+                "Garage Door",
+                DeviceAction::MoveCover(100),
+                "Garage Door may still be moving. Check it before trying again.",
+            ),
+            (
+                "Hall Blind",
+                DeviceAction::MoveCover(50),
+                "Hall Blind may still be moving. Check it before trying again.",
+            ),
+            (
+                "Front Door",
+                DeviceAction::Unlock,
+                "Front Door may still be changing. Check it before trying again.",
+            ),
+            (
+                "Front Door",
+                DeviceAction::Lock,
+                "Front Door may still be changing. Check it before trying again.",
+            ),
+            (
+                "Garden Valve",
+                DeviceAction::ValveRun { minutes: 10 },
+                "Garden Valve may still be changing. Check it before trying again.",
+            ),
+            (
+                "Garden Valve",
+                DeviceAction::ValveStop,
+                "Garden Valve may still be changing. Check it before trying again.",
+            ),
+            (
+                "Alarm",
+                DeviceAction::AlarmArm(ArmMode::Away),
+                "Alarm may still be changing. Check it before trying again.",
+            ),
+            (
+                "Alarm",
+                DeviceAction::AlarmDisarm,
+                "Alarm may still be changing. Check it before trying again.",
+            ),
+        ];
+        for (name, action, expected) in cases {
+            for code in codes {
+                let got = failure_sentence(code, name, action);
+                assert_eq!(got, *expected, "{name} / {action:?} / {code}");
+                assert!(!got.to_ascii_lowercase().contains("didn't change"), "{got}");
+                assert!(!got.to_ascii_lowercase().contains("nothing changed"), "{got}");
+            }
+        }
+        assert_eq!(
+            failure_sentence("device_unreachable", "Lamp", &DeviceAction::TurnOn),
+            "Lamp isn't reachable right now."
+        );
+    }
+
+    #[test]
+    fn standard_number_and_select_traits_build_direct_requests_and_expected_facts() {
+        // ESPHome / plugin standalone number@1
+        let num_acc = strings(&["number@1"]);
+        let num_state = json!({ "value": 42.0, "min": 0.0, "max": 100.0, "step": 5.0, "unit": "%" });
+        let t = target(&num_acc, &[("number@1", &num_state)]);
+        assert_eq!(
+            build_request(&t, &DeviceAction::NumberStep { up: true }, None),
+            Some(DeviceRequest {
+                schema: "number@1".to_owned(),
+                payload: json!({ "value": 47.0 }),
+            })
+        );
+        assert_eq!(
+            build_request(&t, &DeviceAction::NumberStep { up: false }, None),
+            Some(DeviceRequest {
+                schema: "number@1".to_owned(),
+                payload: json!({ "value": 37.0 }),
+            })
+        );
+        let facts = expected_facts(&t, &DeviceAction::NumberStep { up: true });
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].0, "number@1");
+        assert_eq!(facts[0].1["value"], json!(47.0));
+
+        // Clamped to max and avoids floating-point dust
+        let small_state = json!({ "value": 0.1, "min": 0.0, "max": 0.5, "step": 0.2 });
+        let t_small = target(&num_acc, &[("number@1", &small_state)]);
+        assert_eq!(
+            build_request(&t_small, &DeviceAction::NumberStep { up: true }, None)
+                .unwrap()
+                .payload,
+            json!({ "value": 0.3 })
+        );
+
+        // MQTT mqtt.number@1
+        let mqtt_num_acc = strings(&["mqtt.number@1"]);
+        let mqtt_num_state = json!({ "value": 10.0, "min": 1.0, "max": 20.0, "step": 2.0 });
+        let t_mqtt = target(&mqtt_num_acc, &[("mqtt.number@1", &mqtt_num_state)]);
+        assert_eq!(
+            build_request(&t_mqtt, &DeviceAction::NumberStep { up: true }, None),
+            Some(DeviceRequest {
+                schema: "mqtt.number@1".to_owned(),
+                payload: json!({ "value": 12.0 }),
+            })
+        );
+
+        // ESPHome / plugin standalone select@1
+        let sel_acc = strings(&["select@1"]);
+        let sel_state = json!({ "option": "eco", "options": ["eco", "comfort", "boost"] });
+        let t_sel = target(&sel_acc, &[("select@1", &sel_state)]);
+        assert_eq!(
+            build_request(&t_sel, &DeviceAction::ChooseOption("comfort".to_owned()), None),
+            Some(DeviceRequest {
+                schema: "select@1".to_owned(),
+                payload: json!({ "option": "comfort" }),
+            })
+        );
+        assert_eq!(
+            build_request(&t_sel, &DeviceAction::ChooseStep { next: true }, None),
+            Some(DeviceRequest {
+                schema: "select@1".to_owned(),
+                payload: json!({ "option": "comfort" }),
+            })
+        );
+        assert_eq!(
+            build_request(&t_sel, &DeviceAction::ChooseStep { next: false }, None),
+            Some(DeviceRequest {
+                schema: "select@1".to_owned(),
+                payload: json!({ "option": "boost" }),
+            })
+        );
+        let sel_facts = expected_facts(&t_sel, &DeviceAction::ChooseOption("boost".to_owned()));
+        assert_eq!(sel_facts[0].0, "select@1");
+        assert_eq!(sel_facts[0].1["option"], json!("boost"));
+
+        // MQTT mqtt.select@1
+        let mqtt_sel_acc = strings(&["mqtt.select@1"]);
+        let t_mqtt_sel = target(&mqtt_sel_acc, &[("mqtt.select@1", &sel_state)]);
+        assert_eq!(
+            build_request(&t_mqtt_sel, &DeviceAction::ChooseOption("boost".to_owned()), None),
+            Some(DeviceRequest {
+                schema: "mqtt.select@1".to_owned(),
+                payload: json!({ "option": "boost" }),
+            })
+        );
+    }
+
+    #[test]
+    fn valve_actions_require_two_step_confirmation() {
+        assert!(DeviceAction::ValveRun { minutes: 10 }.is_critical());
+        assert!(DeviceAction::ValveStop.is_critical());
+        let (q_run, label_run) = DeviceAction::ValveRun { minutes: 10 }
+            .confirm_copy("Garden Valve")
+            .expect("valve run confirm copy");
+        assert_eq!(q_run, "Run Garden Valve for 10 min?");
+        assert_eq!(label_run, "Confirm run");
+        let (q_stop, label_stop) = DeviceAction::ValveStop
+            .confirm_copy("Garden Valve")
+            .expect("valve stop confirm copy");
+        assert_eq!(q_stop, "Stop Garden Valve?");
+        assert_eq!(label_stop, "Confirm stop");
     }
 
     #[test]

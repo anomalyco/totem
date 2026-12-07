@@ -173,6 +173,11 @@ pub fn classify(f: &DeviceFacts<'_>, name: &str) -> DeviceKind {
             DeviceKind::Switch
         };
     }
+    // Controllable number/select/helper entities stay operable even if they also report a
+    // battery or other sensor sibling.
+    if helper_view(f).is_some() {
+        return DeviceKind::Other;
+    }
     const SENSORS: &[&str] = &[
         "temperature@1",
         "humidity@1",
@@ -567,10 +572,21 @@ pub enum HelperView {
     },
 }
 
-/// The value that lives in the hub this device reports, when it is one.
+/// Schemas that carry a numeric setting (hub helpers, ESPHome/plugins, MQTT).
+const NUMBER_SCHEMAS: &[&str] = &["helper.number@1", "number@1", "mqtt.number@1"];
+/// Schemas that carry a choice from a list (hub helpers, ESPHome/plugins, MQTT).
+const SELECT_SCHEMAS: &[&str] = &["helper.select@1", "select@1", "mqtt.select@1"];
+
+/// The number, choice, counter or timer this device reports, whether from Helpers, ESPHome,
+/// MQTT or a plugin.
 fn helper_view(f: &DeviceFacts<'_>) -> Option<HelperView> {
-    if f.has("helper.number@1") {
-        let v = f.get("helper.number@1");
+    if let Some(schema) = NUMBER_SCHEMAS
+        .iter()
+        .copied()
+        .find(|s| f.has(s) || f.accepted.iter().any(|a| a == s))
+        .or_else(|| f.accepts("number").then_some("number@1"))
+    {
+        let v = f.get(schema);
         return Some(HelperView::Number {
             value: f64_at(v, "value"),
             min: f64_at(v, "min").unwrap_or(0.0),
@@ -579,8 +595,13 @@ fn helper_view(f: &DeviceFacts<'_>) -> Option<HelperView> {
             unit: str_at(v, "unit").map(str::to_owned),
         });
     }
-    if f.has("helper.select@1") {
-        let v = f.get("helper.select@1");
+    if let Some(schema) = SELECT_SCHEMAS
+        .iter()
+        .copied()
+        .find(|s| f.has(s) || f.accepted.iter().any(|a| a == s))
+        .or_else(|| f.accepts("select").then_some("select@1"))
+    {
+        let v = f.get(schema);
         return Some(HelperView::Choice {
             option: str_at(v, "option").map(str::to_owned),
             options: v
@@ -739,10 +760,14 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
     }
 }
 
-/// What one fact of a number, choice, counter, timer or group in the hub says, in the words its
-/// row on Home uses ("43", "Away", "Running, 10 min left", "1 of 2 on"), for Activity.
+/// What one fact of a number, choice, counter, timer or group says, in the words its row on
+/// Home uses ("43", "Away", "Running, 10 min left", "1 of 2 on"), for Activity.
 pub fn helper_fact_words(schema: &str, payload: &Value) -> Option<String> {
-    if !(schema.starts_with("helper.") || GROUP_SCHEMAS.contains(&schema)) {
+    if !(schema.starts_with("helper.")
+        || NUMBER_SCHEMAS.contains(&schema)
+        || SELECT_SCHEMAS.contains(&schema)
+        || GROUP_SCHEMAS.contains(&schema))
+    {
         return None;
     }
     let emitted = [schema.to_owned()];
@@ -752,6 +777,33 @@ pub fn helper_fact_words(schema: &str, payload: &Value) -> Option<String> {
         return join(&group_parts(&f));
     }
     helper_view(&f).as_ref().and_then(helper_line)
+}
+
+/// Plain-language Activity headline for a `button@1` press event (never raw JSON).
+pub fn button_press_words(payload: &Value) -> String {
+    let button = payload.get("button").and_then(Value::as_u64).filter(|n| *n > 0);
+    let raw_action = str_at(Some(payload), "action")
+        .filter(|s| !s.starts_with('{') && !s.starts_with('['));
+    let lower = raw_action.map(str::to_ascii_lowercase);
+    let standard = match lower.as_deref() {
+        Some("press" | "single" | "single_press") | None => Some(("Pressed", "pressed")),
+        Some("double_press" | "double") => Some(("Pressed twice", "pressed twice")),
+        Some("triple_press" | "triple") => Some(("Pressed three times", "pressed three times")),
+        Some("long_press" | "long") => Some(("Long-pressed", "long-pressed")),
+        Some("hold_press" | "hold") => Some(("Held", "held")),
+        Some("hold_release" | "release") => Some(("Released", "released")),
+        Some(_) => None,
+    };
+    match (button, standard, raw_action) {
+        (Some(n), Some((_, lower_verb)), _) => format!("Button {n} {lower_verb}"),
+        (None, Some((cap_verb, _)), _) => cap_verb.to_owned(),
+        (Some(n), None, Some(custom)) => {
+            format!("Button {n}: {}", humanize_word(custom).to_ascii_lowercase())
+        }
+        (None, None, Some(custom)) => humanize_word(custom),
+        (Some(n), None, None) => format!("Button {n} pressed"),
+        (None, None, None) => "Pressed".to_owned(),
+    }
 }
 
 /// The schemas a group in the hub reports its members under, most specific first.
@@ -854,10 +906,18 @@ fn detail_for(kind: DeviceKind, f: &DeviceFacts<'_>) -> Detail {
         }
         DeviceKind::Valve => {
             let v = f.get("valve@1");
+            let state_open = str_at(v, "state").and_then(|s| match s.to_ascii_lowercase().as_str() {
+                "open" | "opening" => Some(true),
+                "closed" | "closing" => Some(false),
+                _ => None,
+            });
+            let pos_open = f64_at(v, "position").map(|p| p > 0.0);
             Detail::Valve(ValveView {
                 open: bool_at(v, "in_use")
                     .or_else(|| bool_at(v, "active"))
-                    .or_else(|| bool_at(v, "on")),
+                    .or_else(|| bool_at(v, "on"))
+                    .or(state_open)
+                    .or(pos_open),
                 remaining_secs: v
                     .and_then(|v| {
                         v.get("remaining_duration_secs")
@@ -1663,6 +1723,73 @@ mod tests {
             Detail::Helper(HelperView::Timer { phase: Some("active".to_owned()), remaining_secs: Some(423.0), duration_secs: Some(600.0) })
         );
         assert_eq!(timer.subtitle.as_deref(), Some("Running, 8 min left"));
+    }
+
+    #[test]
+    fn standard_number_and_select_traits_render_with_the_same_controls() {
+        // Standalone number@1 (ESPHome / plugin), even beside battery@1
+        let number = Fixture::new(&["number@1", "battery@1"], &["number@1"])
+            .with(
+                "number@1",
+                json!({"value": 21.5, "min": 5.0, "max": 30.0, "step": 0.5, "unit": "°C"}),
+            )
+            .with("battery@1", json!({"level": 80.0, "low": false}))
+            .view("Floor Target");
+        assert_eq!(
+            number.detail,
+            Detail::Helper(HelperView::Number {
+                value: Some(21.5),
+                min: 5.0,
+                max: 30.0,
+                step: 0.5,
+                unit: Some("°C".to_owned()),
+            })
+        );
+        assert_eq!(number.subtitle.as_deref(), Some("21.5 °C"));
+        assert_eq!(
+            helper_fact_words("number@1", &json!({"value": 21.5, "unit": "°C"})).as_deref(),
+            Some("21.5 °C")
+        );
+
+        // Standalone select@1 (ESPHome / plugin)
+        let select = Fixture::new(&["select@1"], &["select@1"])
+            .with(
+                "select@1",
+                json!({"option": "warm_white", "options": ["warm_white", "daylight", "night"]}),
+            )
+            .view("Lamp Preset");
+        assert_eq!(
+            select.detail,
+            Detail::Helper(HelperView::Choice {
+                option: Some("warm_white".to_owned()),
+                options: vec!["warm_white".into(), "daylight".into(), "night".into()],
+            })
+        );
+        assert_eq!(select.subtitle.as_deref(), Some("Warm white"));
+        assert_eq!(
+            helper_fact_words("select@1", &json!({"option": "warm_white"})).as_deref(),
+            Some("Warm white")
+        );
+
+        // MQTT mqtt.number@1 and mqtt.select@1
+        let mqtt_num = Fixture::new(&["mqtt.number@1"], &["mqtt.number@1"])
+            .with("mqtt.number@1", json!({"value": 60.0, "min": 0.0, "max": 100.0, "step": 5.0, "unit": "%"}))
+            .view("Speaker Gain");
+        assert_eq!(mqtt_num.subtitle.as_deref(), Some("60%"));
+        assert!(matches!(mqtt_num.detail, Detail::Helper(HelperView::Number { .. })));
+
+        let mqtt_sel = Fixture::new(&["mqtt.select@1"], &["mqtt.select@1"])
+            .with("mqtt.select@1", json!({"option": "eco", "options": ["eco", "normal", "turbo"]}))
+            .view("Boiler Mode");
+        assert_eq!(mqtt_sel.subtitle.as_deref(), Some("Eco"));
+        assert!(matches!(mqtt_sel.detail, Detail::Helper(HelperView::Choice { .. })));
+
+        // ESPHome valve@1 reporting state/position without active/in_use
+        let esphome_valve = Fixture::new(&["valve@1"], &["valve@1"])
+            .with("valve@1", json!({"state": "open", "position": 1.0}))
+            .view("Main Water");
+        assert_eq!(esphome_valve.kind, DeviceKind::Valve);
+        assert_eq!(esphome_valve.subtitle.as_deref(), Some("Watering"));
     }
 
     #[test]

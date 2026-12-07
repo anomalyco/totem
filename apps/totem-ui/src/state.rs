@@ -1397,7 +1397,10 @@ impl State {
         if let Some(desc) = self.schemas.get(schema) {
             return desc.safety == SafetyClass::Critical;
         }
-        matches!(schema, "lock@1" | "cover@1")
+        matches!(
+            schema,
+            "lock@1" | "cover@1" | "blind@1" | "valve@1" | "security_system@1"
+        )
     }
 
     /// Looks up the latest payload for `(path, schema)`.
@@ -3974,23 +3977,42 @@ fn apply_known_event(state: &mut State, event: Event) -> Vec<Effect> {
 }
 
 /// `true` while this app has a change to the device at `path` on its way or settling.
-/// Whether the device at `path` is a door, cover or lock, whose change takes time to finish:
-/// one that timed out after it was sent may still be happening.
+/// Whether the device at `path` is a protected or actuating device whose change takes time to
+/// finish: one that was not confirmed after it was sent may still be happening.
 fn slow_change_at(state: &State, path: &str) -> Option<crate::hub_error::SlowChange> {
     use crate::hub_error::SlowChange;
     if let Some(slow) = state.devices.pending.get(path).and_then(|pending| pending.action.slow_change()) {
         return Some(slow);
     }
-    let asked = |schema: &str| {
+    let thing = state.things.iter().find(|t| t.primary_path == path);
+    let has_schema = |schema: &str| {
         state.latest_value(path, schema).is_some()
             || state
                 .inflight_rollbacks
                 .get(path)
                 .is_some_and(|rollbacks| rollbacks.iter().any(|rb| rb.schema == schema))
+            || thing.is_some_and(|t| {
+                t.schemas_emitted.iter().any(|s| s == schema)
+                    || t.schemas_accepted.iter().any(|s| s == schema)
+            })
     };
-    if asked("lock@1") {
+    if [
+        "lock@1",
+        "lock.request@1",
+        "valve@1",
+        "valve.request@1",
+        "security_system@1",
+        "security_system.request@1",
+        "alarm.control@1",
+    ]
+    .iter()
+    .any(|s| has_schema(s))
+    {
         Some(SlowChange::Changes)
-    } else if asked("cover@1") || asked("blind@1") {
+    } else if ["cover@1", "cover.request@1", "blind@1", "blind.request@1"]
+        .iter()
+        .any(|s| has_schema(s))
+    {
         Some(SlowChange::Moves)
     } else {
         None
@@ -6451,6 +6473,57 @@ pub fn human_event_headline(ev: &Event) -> String {
                 "Area vacant".to_owned()
             }
         }
+        "button@1" => crate::devices::model::button_press_words(&ev.payload),
+        "button.press@1" => match ev.kind {
+            EventKind::Request { .. } => format!("{actor} requested press"),
+            _ => "Pressed".to_owned(),
+        },
+        "valve@1" | "valve.request@1" => {
+            let opening = ev
+                .payload
+                .get("in_use")
+                .or_else(|| ev.payload.get("active"))
+                .or_else(|| ev.payload.get("on"))
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    ev.payload
+                        .get("action")
+                        .or_else(|| ev.payload.get("state"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                            "open" | "opening" => Some(true),
+                            "close" | "closed" | "closing" | "stop" => Some(false),
+                            _ => None,
+                        })
+                })
+                .or_else(|| ev.payload.get("position").and_then(Value::as_f64).map(|p| p > 0.0));
+            match (ev.kind.clone(), opening) {
+                (EventKind::Request { .. }, Some(true)) => format!("{actor} requested open"),
+                (EventKind::Request { .. }, Some(false)) => format!("{actor} requested close"),
+                (EventKind::Request { .. }, None) => format!("{actor} requested update"),
+                (_, Some(true)) => "Opened".to_owned(),
+                (_, Some(false)) => "Closed".to_owned(),
+                (_, None) => "Updated".to_owned(),
+            }
+        }
+        "number@1" | "number.request@1" | "mqtt.number@1" if matches!(ev.kind, EventKind::Request { .. }) => {
+            match ev.payload.get("value").and_then(Value::as_f64) {
+                Some(v) => {
+                    let unit = ev.payload.get("unit").and_then(Value::as_str);
+                    let text = crate::devices::model::helper_number_text(v, unit);
+                    format!("{actor} requested {text}")
+                }
+                None => format!("{actor} requested update"),
+            }
+        }
+        "select@1" | "select.request@1" | "mqtt.select@1" if matches!(ev.kind, EventKind::Request { .. }) => {
+            match ev.payload.get("option").and_then(Value::as_str) {
+                Some(opt) if !opt.trim().is_empty() && !opt.trim().starts_with('{') => {
+                    format!("{actor} requested {}", crate::devices::model::humanize_word(opt))
+                }
+                _ => format!("{actor} requested update"),
+            }
+        }
         schema if matches!(ev.kind, EventKind::Fact)
             && crate::devices::model::helper_fact_words(schema, &ev.payload).is_some() =>
         {
@@ -6926,6 +6999,187 @@ mod tests {
         assert_eq!(
             s.last_error.as_deref(),
             Some("Main Door may still be moving. Check it before trying again.")
+        );
+    }
+
+    #[test]
+    fn s1_1_valve_alarm_blind_lock_and_door_never_say_nothing_changed() {
+        let codes = [
+            "not_confirmed",
+            "device_timeout",
+            "confirmation_timeout",
+            "timeout",
+            "door_reversed",
+            "device_unreachable",
+        ];
+        // Garage door row path
+        for code in codes {
+            let row = door_row_after(
+                "/home/garage/main-door",
+                adapter_error_event("ev-s1", "/home/garage/main-door", code, "x"),
+            );
+            assert_eq!(
+                row.as_deref(),
+                Some("Main Door may still be moving. Check it before trying again."),
+                "door {code}"
+            );
+        }
+
+        // Banner fallback when pending was cleared for valve, alarm, lock, blind
+        let device_cases: &[(&str, &str, &str)] = &[
+            (
+                "/home/garden/front-lawn",
+                "valve@1",
+                "Front Lawn may still be changing. Check it before trying again.",
+            ),
+            (
+                "/home/hallway/alarm",
+                "security_system@1",
+                "Alarm may still be changing. Check it before trying again.",
+            ),
+            (
+                "/home/entry/front-lock",
+                "lock@1",
+                "Front Lock may still be changing. Check it before trying again.",
+            ),
+            (
+                "/home/living/blinds",
+                "blind@1",
+                "Blinds may still be moving. Check it before trying again.",
+            ),
+        ];
+        for (path, schema, expected) in device_cases {
+            for code in codes {
+                let mut s = State {
+                    preview_mode: false,
+                    connection: ConnectionStatus::Connected {
+                        bus_id: "home".to_owned(),
+                        principal: "/principals/owner".to_owned(),
+                        grant_epoch: 1,
+                    },
+                    ..State::default()
+                };
+                s.inflight_rollbacks.insert(
+                    (*path).to_owned(),
+                    vec![OptimisticRollback {
+                        path: (*path).to_owned(),
+                        schema: (*schema).to_owned(),
+                        previous: None,
+                        optimistic: None,
+                    }],
+                );
+                let _ = update(
+                    &mut s,
+                    Msg::EventReceived(Box::new(adapter_error_event("ev-s1", path, code, "x"))),
+                );
+                assert_eq!(
+                    s.last_error.as_deref(),
+                    Some(*expected),
+                    "banner fallback {path} {code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn button_number_select_and_valve_events_have_clean_human_headlines() {
+        let make = |schema: &str, kind: EventKind, payload: Value| Event {
+            id: "ev-trait".to_owned(),
+            thing_id: ThingId {
+                id: "0196a100-0000-7000-8000-00000000aaaa".to_owned(),
+                generation: 1,
+            },
+            path: "/home/living/remote".to_owned(),
+            schema: schema.to_owned(),
+            timestamp: "2026-12-07T12:00:00Z".to_owned(),
+            payload,
+            kind,
+            causality: Causality {
+                trace_id: "t-1".to_owned(),
+                caused_by: None,
+                hop_count: 1,
+                visited_buses: Vec::new(),
+            },
+            provenance: Provenance::default(),
+            emitter: "/adapters/zigbee".to_owned(),
+            idempotency_key: None,
+        };
+
+        // button@1 presses: never raw JSON, always clean everyday words
+        assert_eq!(
+            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "press" }))),
+            "Pressed"
+        );
+        assert_eq!(
+            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "double_press" }))),
+            "Pressed twice"
+        );
+        assert_eq!(
+            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "triple_press" }))),
+            "Pressed three times"
+        );
+        assert_eq!(
+            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "long_press" }))),
+            "Long-pressed"
+        );
+        assert_eq!(
+            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "hold_press" }))),
+            "Held"
+        );
+        assert_eq!(
+            human_event_headline(&make("button@1", EventKind::Fact, json!({ "action": "hold_release" }))),
+            "Released"
+        );
+        assert_eq!(
+            human_event_headline(&make(
+                "button@1",
+                EventKind::Fact,
+                json!({ "action": "double_press", "button": 2 })
+            )),
+            "Button 2 pressed twice"
+        );
+        assert_eq!(
+            human_event_headline(&make(
+                "button@1",
+                EventKind::Fact,
+                json!({ "action": "brightness_up", "button": 1 })
+            )),
+            "Button 1: brightness up"
+        );
+        let malformed = human_event_headline(&make(
+            "button@1",
+            EventKind::Fact,
+            json!({ "action": r#"{"raw":1}"# }),
+        ));
+        assert_eq!(malformed, "Pressed");
+        assert!(!malformed.contains('{'));
+
+        // button.press@1 (ESPHome)
+        assert_eq!(
+            human_event_headline(&make("button.press@1", EventKind::Fact, json!({ "pressed": true }))),
+            "Pressed"
+        );
+
+        // number@1 and select@1 facts & requests
+        assert_eq!(
+            human_event_headline(&make("number@1", EventKind::Fact, json!({ "value": 42.0, "unit": "%" }))),
+            "42%"
+        );
+        assert_eq!(
+            human_event_headline(&make(
+                "select@1",
+                EventKind::Fact,
+                json!({ "option": "warm_white", "options": ["warm_white", "cool"] })
+            )),
+            "Warm white"
+        );
+        assert_eq!(
+            human_event_headline(&make("valve@1", EventKind::Fact, json!({ "active": true }))),
+            "Opened"
+        );
+        assert_eq!(
+            human_event_headline(&make("valve@1", EventKind::Fact, json!({ "active": false }))),
+            "Closed"
         );
     }
 

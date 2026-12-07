@@ -729,6 +729,52 @@ mod tests {
     }
 
     #[test]
+    fn valve_run_and_stop_require_two_step_confirmation_before_sending() {
+        let mut s = connected();
+        let path = "/home/garden/front-lawn".to_owned();
+        let effects = dev(
+            &mut s,
+            DeviceMsg::Run {
+                path: path.clone(),
+                action: DeviceAction::ValveRun { minutes: 10 },
+            },
+        );
+        assert!(effects.is_empty(), "first press must only arm confirmation");
+        assert!(s.devices.confirm.is_some());
+        assert!(!s.devices.pending.contains_key(&path));
+
+        let effects = dev(
+            &mut s,
+            DeviceMsg::Confirm {
+                path: path.clone(),
+                action: DeviceAction::ValveRun { minutes: 10 },
+            },
+        );
+        assert_eq!(effects.len(), 1, "confirming sends the valve request");
+        assert!(s.devices.pending.contains_key(&path));
+
+        // Stopping an open valve also confirms first.
+        let open_valve = "/home/garden/back-beds".to_owned();
+        let effects = dev(
+            &mut s,
+            DeviceMsg::Run {
+                path: open_valve.clone(),
+                action: DeviceAction::ValveStop,
+            },
+        );
+        assert!(effects.is_empty(), "stop must also ask first");
+        assert!(s.devices.confirm.is_some());
+        let effects = dev(
+            &mut s,
+            DeviceMsg::Confirm {
+                path: open_valve,
+                action: DeviceAction::ValveStop,
+            },
+        );
+        assert_eq!(effects.len(), 1);
+    }
+
+    #[test]
     fn valve_minutes_step_through_the_offered_lengths() {
         let mut s = demo();
         let path = "/home/garden/front-lawn".to_owned();
@@ -737,6 +783,8 @@ mod tests {
         dev(&mut s, DeviceMsg::StepValveMinutes { path: path.clone(), delta: -5 });
         assert_eq!(s.devices.valve_minutes(&path), 1);
         dev(&mut s, DeviceMsg::Run { path: path.clone(), action: DeviceAction::ValveRun { minutes: 1 } });
+        assert!(s.devices.confirm.is_some(), "valve run opens the two-step confirm");
+        dev(&mut s, DeviceMsg::Confirm { path: path.clone(), action: DeviceAction::ValveRun { minutes: 1 } });
         assert_eq!(s.latest_value(&path, "valve@1").unwrap()["set_duration_secs"], json!(60));
     }
 }
