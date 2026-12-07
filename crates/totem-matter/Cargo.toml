@@ -1,0 +1,15 @@
+[package]
+name = "totem-matter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room, sans-IO Matter 1.4 wire primitives: TLV, message framing, MRP, onboarding payloads and DNS-SD records."
+
+# Pure bytes <-> typed values. No async runtime, no sockets, no clock, no filesystem:
+# `tests/boundary_rules.rs` holds this list to exactly what is below.
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

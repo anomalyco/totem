@@ -13,6 +13,7 @@ members = [
     "crates/totem-adapter-discovery",
     "crates/totem-adapter-mqtt",
     "crates/totem-adapter-matter",
+    "crates/totem-matter",
     "crates/totem-adapter-zwave",
     "crates/totem-adapter-esphome",
     "crates/totem-adapter-federation",
