@@ -13,6 +13,7 @@ pub mod everyday;
 pub mod format;
 pub mod home;
 pub mod home_time;
+pub mod plugins;
 pub mod problem;
 pub mod rooms;
 pub mod routines;
@@ -135,6 +136,11 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             .map_err(|e| Problem::failed("output_failed", format!("Couldn't write the output: {e}.")));
     }
 
+    // `totem plugins` works on folders, never on the hub.
+    if let Command::Plugins(args) = &cli.command {
+        return plugins::run(args, cli.config.as_deref(), json, out, err);
+    }
+
     // `totem dev adapter` never touches the hub, so it never looks for one either.
     let offline = matches!(&cli.command, Command::Dev(d) if matches!(d.command, cli::DevCommand::Adapter(_)));
     let conn = (!offline).then(|| connection(&cli));
@@ -220,7 +226,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             }
         },
         Command::Watch(args) => everyday::watch(&hub, args, out, err).await,
-        Command::Completions(_) | Command::Dev(_) => Err(Problem::new(
+        Command::Completions(_) | Command::Dev(_) | Command::Plugins(_) => Err(Problem::new(
             Exit::Failed,
             "internal",
             "This command was handled earlier.",

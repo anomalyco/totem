@@ -14,6 +14,9 @@
 pub mod manage;
 pub mod schemas;
 
+/// The plugin host, for the `totem plugins` command: the same loader, replay and lint.
+pub use totem_plugin_host as host;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
