@@ -19,6 +19,7 @@ use crate::groups::GroupConfig;
 use crate::input_boolean::InputBooleanConfig;
 use crate::input_number::InputNumberConfig;
 use crate::input_select::InputSelectConfig;
+use crate::proxy::ProxyConfig;
 use crate::timer::TimerConfig;
 use crate::utility_meter::UtilityMeterConfig;
 
@@ -127,6 +128,8 @@ pub struct HelpersConfig {
     pub utility_meters: Vec<UtilityMeterConfig>,
     /// Aggregate (min/max/mean/sum) sensors.
     pub aggregate_sensors: Vec<AggregateSensorConfig>,
+    /// Virtual proxy helpers (mirroring, failover, transforms, and safe request forwarding).
+    pub proxies: Vec<ProxyConfig>,
     /// File the values helpers hold are kept in across a restart (see [`crate::store`]).
     ///
     /// `None` keeps them only while the adapter runs.
@@ -224,6 +227,12 @@ impl HelpersConfig {
         self
     }
 
+    /// Adds a virtual proxy helper.
+    pub fn with_proxy(mut self, cfg: ProxyConfig) -> Self {
+        self.proxies.push(cfg);
+        self
+    }
+
     /// Returns every helper Thing path this configuration would mount, in declaration order.
     pub fn helper_paths(&self) -> Vec<&str> {
         let mut paths = Vec::new();
@@ -251,6 +260,9 @@ impl HelpersConfig {
         for cfg in &self.aggregate_sensors {
             paths.push(cfg.path.as_str());
         }
+        for cfg in &self.proxies {
+            paths.push(cfg.path.as_str());
+        }
         paths
     }
 
@@ -265,7 +277,7 @@ impl HelpersConfig {
         validate_adapter_name(&self.adapter_name)?;
         let prefix = validate_owned_prefix(&self.owned_prefix)?;
 
-        let kinds: [(&str, usize); 8] = [
+        let kinds: [(&str, usize); 9] = [
             ("input booleans", self.input_booleans.len()),
             ("input numbers", self.input_numbers.len()),
             ("input selects", self.input_selects.len()),
@@ -274,6 +286,7 @@ impl HelpersConfig {
             ("groups", self.groups.len()),
             ("utility meters", self.utility_meters.len()),
             ("aggregate sensors", self.aggregate_sensors.len()),
+            ("proxies", self.proxies.len()),
         ];
         for (what, actual) in kinds {
             if actual > MAX_HELPERS_PER_KIND {
@@ -327,6 +340,9 @@ impl HelpersConfig {
             cfg.validate()?;
         }
         for cfg in &self.aggregate_sensors {
+            cfg.validate()?;
+        }
+        for cfg in &self.proxies {
             cfg.validate()?;
         }
 
@@ -609,6 +625,18 @@ pub fn validate_dependency_graph(config: &HelpersConfig) -> HelpersResult<()> {
                 Vec::new()
             },
         );
+    }
+    for proxy in &config.proxies {
+        let mut deps = Vec::new();
+        if nodes.contains(proxy.target.as_str()) {
+            deps.push(proxy.target.as_str());
+        }
+        if let Some(fallback) = &proxy.fallback {
+            if nodes.contains(fallback.as_str()) {
+                deps.push(fallback.as_str());
+            }
+        }
+        edges.insert(proxy.path.as_str(), deps);
     }
 
     reject_cycles(&nodes, &edges)
