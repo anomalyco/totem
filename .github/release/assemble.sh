@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# assemble.sh <in> <dist>: gathers the 4 verified release tarballs from
+# assemble.sh <in> <dist>: gathers the 4 verified hub release tarballs (and,
+# when TOTEM_MACOS_SIGNED=true, the signed macOS Totem.app .dmg and .zip) from
 # <in>/<artifact>/ into <dist>, enforces an exact allow-list (refusing any
 # unexpected files or stray binaries such as totem-server), and writes a
 # deterministic top-level SHA256SUMS.
@@ -9,8 +10,16 @@
 in=$(posix "$1")
 dist=$(posix "$2")
 v=${TOTEM_VERSION:?Set TOTEM_VERSION}
+macos_signed=${TOTEM_MACOS_SIGNED:-false}
 
 expected_targets=(linux-x64 linux-arm64 macos-arm64 macos-x64)
+expected_files=()
+for target in "${expected_targets[@]}"; do
+  expected_files+=("totem-${v}-${target}.tar.gz")
+done
+if [ "$macos_signed" = true ]; then
+  expected_files+=("totem-${v}-macos-arm64.dmg" "totem-${v}-macos-arm64.zip")
+fi
 
 rm -rf "$dist"
 mkdir -p "$dist"
@@ -30,11 +39,15 @@ for file in "$in"/*/*; do
     "totem-${v}-macos-arm64.tar.gz" | \
     "totem-${v}-macos-x64.tar.gz")
       ;;
+    "totem-${v}-macos-arm64.dmg" | \
+    "totem-${v}-macos-arm64.zip")
+      [ "$macos_signed" = true ] || die "Unexpected macOS desktop artifact $name when TOTEM_MACOS_SIGNED is not true."
+      ;;
     *)
-      die "$name is not an expected release tarball for Totem $v."
+      die "$name is not an expected release file for Totem $v."
       ;;
   esac
-  [ ! -e "$dist/$name" ] || die "Duplicate release tarball: $name."
+  [ ! -e "$dist/$name" ] || die "Duplicate release file: $name."
   cp "$file" "$dist/$name"
 done
 
@@ -52,11 +65,17 @@ for target in "${expected_targets[@]}"; do
   done
 done
 
+if [ "$macos_signed" = true ]; then
+  for desktop in "totem-${v}-macos-arm64.dmg" "totem-${v}-macos-arm64.zip"; do
+    [ -s "$dist/$desktop" ] || die "Missing expected signed macOS desktop artifact: $desktop."
+  done
+fi
+
 (
   cd "$dist"
   manifest=$(mktemp)
-  for target in $(printf '%s\n' "${expected_targets[@]}" | LC_ALL=C sort); do
-    sha256 "totem-${v}-${target}.tar.gz"
+  for file in $(printf '%s\n' "${expected_files[@]}" | LC_ALL=C sort); do
+    sha256 "$file"
   done > "$manifest"
   mv "$manifest" SHA256SUMS
   ls -la

@@ -1,30 +1,40 @@
 name: Release
 
-# Builds, verifies, attests, and publishes Totem from one exact commit on dev
-# (docs/releasing.md). Building is separated from publishing:
+# Builds, signs, verifies, attests, and publishes Totem from one exact commit
+# on dev (docs/releasing.md). Building is separated from signing and publishing:
 #
 # - Build and verification jobs (build-web, build-linux-*, build-macos-*,
-#   build-docker-*, verify-tarball) run repository code with no environment,
-#   no secrets, and no id-token. Each uploads its output through
-#   .github/release/upload and exports the SHA256SUMS digest.
-# - Attestation and publish jobs (attest, publish-ghcr, publish-release-service,
-#   github) run in environment: release (dev branch only), sparse-checkout only
-#   .github/release/ (plus docs/releases/ for release notes) with
-#   persist-credentials: false, verify every artifact digest before use, and
-#   treat downloaded artifacts strictly as data.
+#   build-macos-app, build-docker-*, verify-tarball, verify-macos) run
+#   repository code with no environment, no secrets, and no id-token. Each
+#   build job uploads its output through .github/release/upload and exports the
+#   SHA256SUMS digest.
+# - Signing, attestation, and publish jobs (sign-macos, attest, publish-ghcr,
+#   publish-release-service, github) run in environment: release (dev branch
+#   only), sparse-checkout only .github/release/ (plus docs/releases/ for
+#   release notes) with persist-credentials: false, verify every artifact digest
+#   before use, and treat downloaded artifacts strictly as data.
+# - Apple Developer ID signing and notarization credentials live in AWS Secrets
+#   Manager (shared/APPLE_SIGNING_CERTIFICATE, shared/APPLE_NOTARY_KEY), read
+#   through GitHub OIDC (arn:aws:iam::604439173067:role/github/totem-release)
+#   by .github/release/with-secrets.sh in a single step with step-scoped AWS
+#   outputs (never in $GITHUB_ENV).
 #
 # Channels (.github/release/plan.sh):
-# - check  (workflow_dispatch default): full build, smoke tests, attestation,
-#          dry-run GHCR and release-service checks, plus a throwaway
-#          v0.0.0-test-<run> tag push and delete. Publishes nothing.
-# - dev    (push to dev, ignoring docs and Markdown, or manual dispatch): publishes
-#          0.0.0-dev-<run> to GHCR and https://anoma.ly/release (dev channel).
-# - beta   (manual dispatch from dev): publishes <X.Y.Z-beta.N> to GHCR and
-#          https://anoma.ly/release (beta channel), then tags v<version> last
-#          and publishes a GitHub prerelease.
-# - stable (manual dispatch from dev): publishes <X.Y.Z> to GHCR and
-#          https://anoma.ly/release (stable channel), then tags v<version> last
-#          and publishes the Latest GitHub Release.
+# - check  (workflow_dispatch default): full build, smoke tests, signing and
+#          notarization when MACOS_SIGNING=true (skipped cleanly until enabled),
+#          attestation, dry-run GHCR and release-service checks, plus a
+#          throwaway v0.0.0-test-<run> tag push and delete. Publishes nothing.
+# - dev    (push to dev, ignoring docs and Markdown, or manual dispatch):
+#          requires MACOS_SIGNING=true; publishes 0.0.0-dev-<run> to GHCR and
+#          https://anoma.ly/release (hub and desktop dev channels).
+# - beta   (manual dispatch from dev): requires MACOS_SIGNING=true; publishes
+#          <X.Y.Z-beta.N> to GHCR and https://anoma.ly/release (hub and desktop
+#          beta channels), then tags v<version> last and publishes a GitHub
+#          prerelease with hub tarballs and signed Totem.app (.dmg and .zip).
+# - stable (manual dispatch from dev): requires MACOS_SIGNING=true; publishes
+#          <X.Y.Z> to GHCR and https://anoma.ly/release (hub and desktop stable
+#          channels), then tags v<version> last and publishes the Latest GitHub
+#          Release.
 #
 # Tags trigger nothing. Every job checks out github.sha and plan.sh asserts
 # HEAD == GITHUB_SHA.
@@ -61,6 +71,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '10'
+  TOTEM_TEAM_ID: 5NZ4Q7NXJ4
 
 jobs:
   plan:
@@ -349,6 +360,63 @@ jobs:
           name: build-macos-x64
           path: ${{ runner.temp }}/out
 
+  # Unsigned (ad-hoc signed) macOS desktop app bundle (Totem.app, arm64);
+  # sign-macos signs, notarizes, staples, and packages it into .dmg and .zip.
+  build-macos-app:
+    name: Build macOS app (Totem.app)
+    needs: plan
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      TOTEM_CARGO_TARGET: aarch64-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin
+          rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          shared-key: release-macos-app
+          workspaces: apps/totem-ui -> target
+      - name: Verify entitlements match release boundary copy
+        run: |
+          cmp -s apps/totem-ui/macos/totem.entitlements .github/release/totem.entitlements || {
+            echo "::error::apps/totem-ui/macos/totem.entitlements differs from .github/release/totem.entitlements"
+            exit 1
+          }
+      - name: Build unsigned Totem.app
+        run: |
+          apps/totem-ui/macos/bundle.sh "$RUNNER_TEMP/app"
+          app="$RUNNER_TEMP/app/Totem.app"
+          [ "$(lipo -archs "$app/Contents/MacOS/Totem")" = arm64 ] || {
+            echo "::error::Totem binary is not arm64"
+            exit 1
+          }
+          actual=$("$app/Contents/MacOS/Totem" --version)
+          [ "$actual" = "totem-ui $TOTEM_VERSION" ] || {
+            echo "::error::Totem --version printed '$actual', expected 'totem-ui $TOTEM_VERSION'"
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/macos-app"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$RUNNER_TEMP/macos-app/Totem.app.zip"
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-desktop-macos-arm64
+          path: ${{ runner.temp }}/macos-app
+
   build-docker-amd64:
     name: Build container linux/amd64
     needs: plan
@@ -529,6 +597,207 @@ jobs:
           grep -q '<title>Totem</title>' <<< "$page"
           echo "Verified unpacked tarball serves /v1/health and ../share/totem/ui"
 
+  # ---- Isolated signing job: release environment; .github/release/ only ----
+
+  # Signs Totem.app inside-out with Developer ID + hardened runtime, notarizes
+  # and staples it, and packages signed .dmg and .zip. Gated by MACOS_SIGNING:
+  # check runs pass cleanly before signing variables are set, while dev, beta,
+  # and stable require MACOS_SIGNING=true, APPLE_NOTARY_KEY_ID, and
+  # APPLE_NOTARY_ISSUER_ID.
+  sign-macos:
+    name: Sign and notarize macOS app
+    needs: [plan, build-macos-app]
+    if: ${{ !cancelled() && needs.build-macos-app.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+    outputs:
+      signed: ${{ steps.credentials.outputs.available }}
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - &checkout-release
+        name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: /.github/release/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: credentials
+        name: Require macOS signing configuration
+        env:
+          MACOS_SIGNING: ${{ vars.MACOS_SIGNING }}
+          KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          missing=
+          [ "$MACOS_SIGNING" = true ] || missing="$missing MACOS_SIGNING=true"
+          [ -n "$KEY_ID" ] || missing="$missing APPLE_NOTARY_KEY_ID"
+          [ -n "$ISSUER" ] || missing="$missing APPLE_NOTARY_ISSUER_ID"
+          if [ -z "$missing" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ "$CHANNEL" = check ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Skipped macOS signing on check run: release environment lacks:$missing." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Channel '$CHANNEL' requires signed macOS Totem.app, and the release environment lacks:$missing."
+            exit 1
+          fi
+      - name: Download unsigned Totem.app
+        if: steps.credentials.outputs.available == 'true'
+        uses: ./.github/release/download
+        with:
+          pattern: build-desktop-macos-arm64
+          digests: build-desktop-macos-arm64=${{ needs.build-macos-app.outputs.digest }}
+      # AWS credentials only as this action's step outputs (never in the job's
+      # environment), for the one step below that reads the secrets.
+      - id: aws
+        name: Configure AWS credentials
+        if: steps.credentials.outputs.available == 'true'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: arn:aws:iam::604439173067:role/github/totem-release
+          role-session-name: totem-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          output-env-credentials: false
+          output-credentials: true
+      - name: Import signing certificate and notary key
+        if: steps.credentials.outputs.available == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ steps.aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
+        run: |
+          bash .github/release/with-secrets.sh \
+            APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
+            APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY \
+            -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
+      - name: Sign, notarize, and staple Totem.app and DMG
+        if: steps.credentials.outputs.available == 'true'
+        env:
+          TOTEM_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          TOTEM_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          bash .github/release/sign-macos.sh \
+            "$RUNNER_TEMP/in/build-desktop-macos-arm64/Totem.app.zip" \
+            "$RUNNER_TEMP/out"
+      - name: Remove credentials
+        if: always() && steps.credentials.outputs.available == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/credentials"
+      - id: upload
+        if: steps.credentials.outputs.available == 'true'
+        uses: ./.github/release/upload
+        with:
+          name: sign-macos
+          path: ${{ runner.temp }}/out
+
+  # ---- Unprivileged verification of signed macOS artifacts; no secrets ----
+
+  verify-macos:
+    name: Verify signed macOS app and DMG
+    needs: [plan, sign-macos]
+    if: ${{ !cancelled() && needs.sign-macos.result == 'success' && needs.sign-macos.outputs.signed == 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+    steps:
+      - *checkout-release
+      - name: Download signed macOS artifacts
+        uses: ./.github/release/download
+        with:
+          pattern: sign-macos
+          digests: sign-macos=${{ needs.sign-macos.outputs.digest }}
+      - name: Verify codesign, Gatekeeper, stapler, and version
+        run: |
+          dir="$RUNNER_TEMP/in/sign-macos"
+          dmg="$dir/totem-$TOTEM_VERSION-macos-arm64.dmg"
+          zip="$dir/totem-$TOTEM_VERSION-macos-arm64.zip"
+
+          xcrun stapler validate "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+
+          check=$(mktemp -d)
+          cleanup() {
+            hdiutil detach -quiet "$check/dmg" 2>/dev/null || hdiutil detach -force -quiet "$check/dmg" 2>/dev/null || true
+            rm -rf "$check"
+          }
+          trap cleanup EXIT
+
+          /usr/bin/ditto -x -k "$zip" "$check/zip"
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$check/dmg" "$dmg"
+
+          [ "$(readlink "$check/dmg/Applications")" = "/Applications" ] || {
+            echo "::error::DMG is missing the /Applications symlink."
+            exit 1
+          }
+          diff -qr "$check/dmg/Totem.app" "$check/zip/Totem.app"
+
+          app="$check/zip/Totem.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          details=$(codesign --display --verbose=4 "$app" 2>&1)
+          grep -qx 'Identifier=dev.totem.ui' <<< "$details" || {
+            echo "::error::Wrong bundle identifier in signature."
+            exit 1
+          }
+          grep -qx "TeamIdentifier=$TOTEM_TEAM_ID" <<< "$details" || {
+            echo "::error::Not signed by team $TOTEM_TEAM_ID."
+            exit 1
+          }
+          grep -q 'flags=.*(runtime)' <<< "$details" || {
+            echo "::error::Hardened runtime is off."
+            exit 1
+          }
+          grep -q '^Timestamp=' <<< "$details" || {
+            echo "::error::Signature has no secure timestamp."
+            exit 1
+          }
+          grep -q '^Authority=Developer ID Application:' <<< "$details" || {
+            echo "::error::Not signed with a Developer ID Application certificate."
+            exit 1
+          }
+          codesign --verify -R="anchor apple generic and certificate leaf[subject.OU] = \"$TOTEM_TEAM_ID\" and identifier \"dev.totem.ui\"" "$app"
+
+          spctl --assess --type execute --verbose=4 "$app" 2>&1 | tee "$check/spctl.txt"
+          grep -q 'source=Notarized Developer ID' "$check/spctl.txt" || {
+            echo "::error::Gatekeeper does not see a notarized Developer ID app."
+            exit 1
+          }
+          xcrun stapler validate "$app"
+
+          plist="$app/Contents/Info.plist"
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = dev.totem.ui ] || {
+            echo "::error::Info.plist has wrong CFBundleIdentifier."
+            exit 1
+          }
+          bundled=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
+          [ "$bundled" = "$TOTEM_VERSION" ] || {
+            echo "::error::Info.plist says $bundled, not $TOTEM_VERSION."
+            exit 1
+          }
+          [ "$(lipo -archs "$app/Contents/MacOS/Totem")" = arm64 ] || {
+            echo "::error::Signed Totem binary is not arm64."
+            exit 1
+          }
+          actual=$("$app/Contents/MacOS/Totem" --version)
+          [ "$actual" = "totem-ui $TOTEM_VERSION" ] || {
+            echo "::error::Signed Totem --version printed '$actual', expected 'totem-ui $TOTEM_VERSION'."
+            exit 1
+          }
+
+          codesign -dv "$app" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Authority=Developer)' >> "$GITHUB_STEP_SUMMARY"
+
   # ---- Isolated release-environment jobs: sparse-checkout .github/release/ only ----
 
   attest:
@@ -542,6 +811,20 @@ jobs:
       - build-docker-amd64
       - build-docker-arm64
       - verify-tarball
+      - sign-macos
+      - verify-macos
+    if: >-
+      ${{ !cancelled()
+      && needs.build-linux-x64.result == 'success'
+      && needs.build-linux-arm64.result == 'success'
+      && needs.build-macos-arm64.result == 'success'
+      && needs.build-macos-x64.result == 'success'
+      && needs.build-docker-amd64.result == 'success'
+      && needs.build-docker-arm64.result == 'success'
+      && needs.verify-tarball.result == 'success'
+      && needs.sign-macos.result == 'success'
+      && (needs.verify-macos.result == 'success'
+          || (needs.plan.outputs.channel == 'check' && needs.sign-macos.outputs.signed != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -552,18 +835,11 @@ jobs:
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
     steps:
-      - &checkout-release
-        name: Check out release scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          sparse-checkout: /.github/release/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: Download and verify all build artifacts
+      - *checkout-release
+      - name: Download and verify all release artifacts
         uses: ./.github/release/download
         with:
-          pattern: "{build-linux-*,build-macos-*,build-oci-linux-*}"
+          pattern: ${{ needs.sign-macos.outputs.signed == 'true' && '{build-linux-*,build-macos-*,build-oci-linux-*,sign-macos}' || '{build-linux-*,build-macos-*,build-oci-linux-*}' }}
           digests: >-
             build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
             build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
@@ -571,6 +847,7 @@ jobs:
             build-macos-x64=${{ needs.build-macos-x64.outputs.digest }}
             build-oci-linux-amd64=${{ needs.build-docker-amd64.outputs.digest }}
             build-oci-linux-arm64=${{ needs.build-docker-arm64.outputs.digest }}
+            sign-macos=${{ needs.sign-macos.outputs.digest }}
       - name: Build attestation subject list
         run: |
           sums=(
@@ -581,6 +858,9 @@ jobs:
             "$RUNNER_TEMP/in/build-oci-linux-amd64/SHA256SUMS"
             "$RUNNER_TEMP/in/build-oci-linux-arm64/SHA256SUMS"
           )
+          if [ -f "$RUNNER_TEMP/in/sign-macos/SHA256SUMS" ]; then
+            sums+=("$RUNNER_TEMP/in/sign-macos/SHA256SUMS")
+          fi
           awk '!seen[substr($0, 67)]++' "${sums[@]}" > "$RUNNER_TEMP/subjects.txt"
           cat "$RUNNER_TEMP/subjects.txt"
       - id: attest
@@ -639,7 +919,21 @@ jobs:
 
   publish-release-service:
     name: Publish to anoma.ly/release
-    needs: [plan, build-linux-x64, build-linux-arm64, build-macos-arm64, build-macos-x64, attest]
+    needs:
+      - plan
+      - build-linux-x64
+      - build-linux-arm64
+      - build-macos-arm64
+      - build-macos-x64
+      - sign-macos
+      - verify-macos
+      - attest
+    if: >-
+      ${{ !cancelled()
+      && needs.attest.result == 'success'
+      && needs.sign-macos.result == 'success'
+      && (needs.verify-macos.result == 'success'
+          || (needs.plan.outputs.channel == 'check' && needs.sign-macos.outputs.signed != 'true')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -649,19 +943,21 @@ jobs:
       attestations: read
     steps:
       - *checkout-release
-      - name: Download and verify release tarballs
+      - name: Download and verify release artifacts
         uses: ./.github/release/download
         with:
-          pattern: "{build-linux-*,build-macos-*}"
+          pattern: ${{ needs.sign-macos.outputs.signed == 'true' && '{build-linux-*,build-macos-*,sign-macos}' || '{build-linux-*,build-macos-*}' }}
           digests: >-
             build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
             build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
             build-macos-arm64=${{ needs.build-macos-arm64.outputs.digest }}
             build-macos-x64=${{ needs.build-macos-x64.outputs.digest }}
-      - name: Assemble release tarballs
+            sign-macos=${{ needs.sign-macos.outputs.digest }}
+      - name: Assemble release artifacts
         run: bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
         env:
           TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
+          TOTEM_MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed == 'true' && 'true' || 'false' }}
       - name: Publish via OIDC
         run: bash .github/release/release-service.sh publish "$RUNNER_TEMP/dist" "$NOTES_URL"
         env:
@@ -669,6 +965,7 @@ jobs:
           RELEASE: ${{ needs.plan.outputs.service }}
           TOTEM_VERSION: ${{ needs.plan.outputs.release-version }}
           TOTEM_RELEASE_CHANNEL: ${{ needs.plan.outputs.release-channel }}
+          TOTEM_MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed == 'true' && 'true' || 'false' }}
           TOTEM_DRY_RUN: ${{ needs.plan.outputs.dry-run }}
           NOTES_URL: ${{ needs.plan.outputs.notes-url }}
 
@@ -680,6 +977,8 @@ jobs:
       - build-linux-arm64
       - build-macos-arm64
       - build-macos-x64
+      - sign-macos
+      - verify-macos
       - attest
       - publish-ghcr
       - publish-release-service
@@ -688,8 +987,9 @@ jobs:
       && needs.publish-ghcr.result == 'success'
       && needs.publish-release-service.result == 'success'
       && (needs.plan.outputs.channel == 'check'
-          || needs.plan.outputs.channel == 'beta'
-          || needs.plan.outputs.channel == 'stable') }}
+          || ((needs.plan.outputs.channel == 'beta' || needs.plan.outputs.channel == 'stable')
+              && needs.sign-macos.outputs.signed == 'true'
+              && needs.verify-macos.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -719,19 +1019,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TOTEM_RELEASE_TAG_TEST: ${{ needs.plan.outputs.channel == 'check' && '1' || '' }}
         run: bash .github/release/tag-release.sh
-      - name: Download and verify tarballs and attestation
+      - name: Download and verify release artifacts and attestation
         if: needs.plan.outputs.channel != 'check'
         uses: ./.github/release/download
         with:
-          pattern: "{build-linux-*,build-macos-*,attestation}"
+          pattern: "{build-linux-*,build-macos-*,sign-macos,attestation}"
           digests: >-
             build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
             build-linux-arm64=${{ needs.build-linux-arm64.outputs.digest }}
             build-macos-arm64=${{ needs.build-macos-arm64.outputs.digest }}
             build-macos-x64=${{ needs.build-macos-x64.outputs.digest }}
+            sign-macos=${{ needs.sign-macos.outputs.digest }}
             attestation=${{ needs.attest.outputs.digest }}
-      - name: Assemble release tarballs
+      - name: Assemble release artifacts
         if: needs.plan.outputs.channel != 'check'
+        env:
+          TOTEM_MACOS_SIGNED: 'true'
         run: bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
       - name: Publish GitHub Release
         if: needs.plan.outputs.channel != 'check'

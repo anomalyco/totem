@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # publish-github-release.sh <dist> <attestation-dir>: creates or updates the
 # GitHub Release for TOTEM_RELEASE_TAG (after tag-release.sh has pushed it),
-# verifies each tarball's Sigstore attestation, uploads all tarballs plus
-# SHA256SUMS and the attestation bundle to a draft release, byte-compares
-# every uploaded file after download, and publishes the release.
+# verifies each release file's Sigstore attestation, uploads all hub tarballs,
+# signed macOS Totem.app artifacts (.dmg and .zip), SHA256SUMS, and the
+# attestation bundle to a draft release, byte-compares every uploaded file
+# after download, and publishes the release.
 #
 # Beta releases are marked --prerelease=true and --latest=false.
 # Stable releases are marked --prerelease=false and --latest=true.
@@ -41,9 +42,17 @@ shopt -s nullglob
 tarballs=("$dist"/totem-"$version"-*.tar.gz)
 [ "${#tarballs[@]}" -eq 4 ] || die "Expected 4 tarballs in $dist, found ${#tarballs[@]}."
 
-for tb in "${tarballs[@]}"; do
-  verify_attestation "$tb"
-  cp "$tb" "$stage/"
+desktop_files=(
+  "$dist/totem-${version}-macos-arm64.dmg"
+  "$dist/totem-${version}-macos-arm64.zip"
+)
+for desktop in "${desktop_files[@]}"; do
+  [ -s "$desktop" ] || die "Missing signed macOS desktop artifact: $(basename "$desktop")."
+done
+
+for asset in "${tarballs[@]}" "${desktop_files[@]}"; do
+  verify_attestation "$asset"
+  cp "$asset" "$stage/"
 done
 cp "$dist/SHA256SUMS" "$stage/SHA256SUMS"
 cp "$attest_dir/attestation.sigstore.json" "$stage/attestation.sigstore.json"
@@ -56,6 +65,7 @@ cp "$attest_dir/attestation.sigstore.json" "$stage/attestation.sigstore.json"
   echo '```sh'
   echo "sha256sum -c SHA256SUMS"
   echo "gh attestation verify totem-${version}-linux-x64.tar.gz --repo $repo"
+  echo "gh attestation verify totem-${version}-macos-arm64.dmg --repo $repo"
   echo '```'
 } > "$work/notes.md"
 
