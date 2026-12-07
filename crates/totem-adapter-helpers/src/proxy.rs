@@ -1081,7 +1081,7 @@ fn emit_trait_fact(
         tracing::warn!(
             proxy = %thing.path(),
             schema = %trait_spec.schema,
-            "Proxy could not apply transform to source fact"
+            "Proxy could not apply transform to source reading"
         );
         return;
     };
@@ -1105,7 +1105,7 @@ fn emit_trait_fact(
                 proxy = %thing.path(),
                 schema = %trait_spec.schema,
                 error = %err,
-                "Could not publish mirrored proxy fact"
+                "Could not publish mirrored proxy reading"
             );
         }
     }
