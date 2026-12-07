@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::controller::DskPin;
+
 /// Command Class identifier for `Binary Switch` (`0x25`).
 pub const CC_BINARY_SWITCH: u16 = 37;
 /// Command Class identifier for `Multilevel Switch` (`0x26`), used by dimmers and shutters.
@@ -684,10 +686,17 @@ impl ZwaveEvent {
             .and_then(|raw| serde_json::from_value::<NodeValueArgs>(raw.clone()).ok())
     }
 
-    /// Returns the node id from the envelope or, for controller events, from `args`.
+    /// Returns the node id from the envelope or, for controller events, from `args`
+    /// (`args.nodeId`, or `args.node.nodeId` as real servers send `node removed`).
     pub fn node_id_or_args(&self) -> Option<u16> {
         self.node_id
             .or_else(|| self.parse_args().and_then(|args| args.node_id))
+            .or_else(|| {
+                self.args
+                    .as_ref()
+                    .and_then(|args| args.get("node"))
+                    .and_then(|node| value_to_bounded_u16(node.get("nodeId")))
+            })
     }
 
     /// Classifies the event name into the subset this Adapter projects.
@@ -1333,6 +1342,9 @@ impl ZwaveValueId {
 }
 
 /// Outbound JSON frames sent from this Adapter to a Z-Wave JS Server.
+///
+/// `Debug` is safe to log: the DSK PIN of `controller.validate_dsk_and_enter_pin` is a
+/// [`DskPin`], which redacts itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command")]
 pub enum ClientCommand {
@@ -1368,8 +1380,112 @@ pub enum ClientCommand {
         /// Value to write.
         value: Value,
     },
+    /// Puts the controller in inclusion mode.
+    #[serde(rename = "controller.begin_inclusion")]
+    BeginInclusion {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+        /// Inclusion options.
+        options: InclusionOptionsWire,
+    },
+    /// Leaves inclusion mode (and abandons any pending grant or PIN prompt).
+    #[serde(rename = "controller.stop_inclusion")]
+    StopInclusion {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+    },
+    /// Answers a `grant security classes` prompt.
+    #[serde(rename = "controller.grant_security_classes")]
+    GrantSecurityClasses {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+        /// The approved grant.
+        #[serde(rename = "inclusionGrant")]
+        inclusion_grant: InclusionGrantWire,
+    },
+    /// Answers a `validate dsk and enter pin` prompt. `Debug` never shows the PIN.
+    #[serde(rename = "controller.validate_dsk_and_enter_pin")]
+    ValidateDskAndEnterPin {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+        /// The five-digit PIN.
+        pin: DskPin,
+    },
+    /// Puts the controller in exclusion mode.
+    #[serde(rename = "controller.begin_exclusion")]
+    BeginExclusion {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+    },
+    /// Leaves exclusion mode.
+    #[serde(rename = "controller.stop_exclusion")]
+    StopExclusion {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+    },
+    /// Rebuilds routes for the whole network (schema 32 and later).
+    #[serde(rename = "controller.begin_rebuilding_routes")]
+    BeginRebuildingRoutes {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+        /// Rebuild options.
+        options: RebuildRoutesOptionsWire,
+    },
+    /// Stops rebuilding routes (schema 32 and later).
+    #[serde(rename = "controller.stop_rebuilding_routes")]
+    StopRebuildingRoutes {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+    },
+    /// Older servers' name for rebuilding routes.
+    #[serde(rename = "controller.begin_healing_network")]
+    BeginHealingNetwork {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+    },
+    /// Older servers' name for stopping a route rebuild.
+    #[serde(rename = "controller.stop_healing_network")]
+    StopHealingNetwork {
+        /// Monotonic command identifier used for correlation.
+        #[serde(rename = "messageId")]
+        message_id: u64,
+    },
 }
 
+/// `options` of `controller.begin_inclusion`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InclusionOptionsWire {
+    /// Z-Wave JS `InclusionStrategy` code.
+    pub strategy: u8,
+}
+
+/// `inclusionGrant` of `controller.grant_security_classes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InclusionGrantWire {
+    /// Z-Wave JS `SecurityClass` codes being granted.
+    #[serde(rename = "securityClasses")]
+    pub security_classes: Vec<u8>,
+    /// Whether the device authenticates itself.
+    #[serde(rename = "clientSideAuth")]
+    pub client_side_auth: bool,
+}
+
+/// `options` of `controller.begin_rebuilding_routes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebuildRoutesOptionsWire {
+    /// Also rebuild routes for battery devices.
+    #[serde(rename = "includeSleeping")]
+    pub include_sleeping: bool,
+}
 impl ClientCommand {
     /// Builds an `initialize` command.
     pub fn initialize(message_id: u64, schema_version: u32) -> Self {
@@ -1399,7 +1515,17 @@ impl ClientCommand {
         match self {
             Self::Initialize { message_id, .. }
             | Self::StartListening { message_id }
-            | Self::SetValue { message_id, .. } => *message_id,
+            | Self::SetValue { message_id, .. }
+            | Self::BeginInclusion { message_id, .. }
+            | Self::StopInclusion { message_id }
+            | Self::GrantSecurityClasses { message_id, .. }
+            | Self::ValidateDskAndEnterPin { message_id, .. }
+            | Self::BeginExclusion { message_id }
+            | Self::StopExclusion { message_id }
+            | Self::BeginRebuildingRoutes { message_id, .. }
+            | Self::StopRebuildingRoutes { message_id }
+            | Self::BeginHealingNetwork { message_id }
+            | Self::StopHealingNetwork { message_id } => *message_id,
         }
     }
 }

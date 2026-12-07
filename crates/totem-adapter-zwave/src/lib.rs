@@ -3,14 +3,21 @@
 //!
 //! The Adapter owns one connection to a Z-Wave JS Server, negotiates the protocol schema
 //! version, projects the node/value snapshot into Totem Things, and keeps live pushes and
-//! outbound `node.set_value` commands flowing across reconnects.
+//! outbound `node.set_value` commands flowing across reconnects. It also manages the
+//! network through the server: adding devices (with S2 security-class approval and the
+//! device PIN), removing devices, and rebuilding routes, through one controller Thing at
+//! `{prefix}/controller`.
 //!
 //! # Modules
 //! - [`protocol`]: clean-room wire types for the Z-Wave JS Server JSON protocol, Command
 //!   Class constants, device classes, hardware fingerprints, schema negotiation, and `Path`
 //!   segment sanitization.
+//! - [`controller`]: pure network-management codec and state machine: [`controller::DskPin`],
+//!   [`controller::SecurityClass`], [`controller::InclusionStrategy`],
+//!   [`controller::InclusionSessionState`] and the controller commands and events.
 //! - [`schemas`]: `lock@1` ([`totem_adapter_sdk::totem_core::SafetyClass::Critical`]),
-//!   `zwave.sensor@1`, and `zwave.notification@1`, on top of the standard SDK schemas.
+//!   `zwave.sensor@1`, `zwave.notification@1`, `zwave.controller@1` (Critical, ephemeral) and
+//!   `zwave.controller_status@1`, on top of the standard SDK schemas.
 //! - [`transport`]: pluggable [`transport::WsTransport`] with a real `tokio-tungstenite`
 //!   implementation that enforces [`totem_adapter_sdk::http::EgressPolicy`] against every
 //!   resolved address, caps inbound frames, and pins TLS to the `ring` crypto provider.
@@ -36,8 +43,19 @@
 //! `node removed` event all retire the old `ThingId` with
 //! [`totem_adapter_sdk::ThingHandle::replace_hardware`], so grants pinned to a previous
 //! device can never silently transfer to whatever is mounted at that path next.
+//!
+//! # Network management
+//!
+//! `zwave.controller@1` is [`totem_adapter_sdk::totem_core::SafetyClass::Critical`] and
+//! ephemeral. A device that asks for S2 Access Control (a door lock) is never granted less
+//! unless the request says `allow_downgrade`, weak or insecure inclusion needs
+//! `allow_weak_security`, and the DSK PIN is redacted from every `Debug` rendering and
+//! never logged. The adapter never asks the server for network keys.
+
+#![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod controller;
 pub mod mock;
 pub mod protocol;
 pub mod schemas;
@@ -48,6 +66,12 @@ pub use adapter::{
     thermostat_mode_name, thermostat_mode_number, ZwaveConfig, DEFAULT_INITIAL_BACKOFF,
     DEFAULT_MAX_BACKOFF, DEFAULT_MAX_ENDPOINTS_PER_NODE, DEFAULT_MAX_NODES, DEFAULT_MAX_THINGS,
     DEFAULT_MAX_VALUES_PER_NODE, DEFAULT_REQUEST_TIMEOUT, MAX_PENDING_REQUESTS,
+};
+pub use controller::{
+    ControllerAction, ControllerCommand, ControllerError, ControllerEvent, ControllerOutcome,
+    ControllerStatus, DskPin, DskPinError, InclusionSession, InclusionSessionState,
+    InclusionStrategy, PartialDsk, RouteRebuildStatus, SecurityClass, SecurityGrant,
+    REBUILD_ROUTES_MIN_SCHEMA_VERSION,
 };
 pub use protocol::{
     negotiate_schema_version, sanitize_path_segment, ClientCommand, HardwareFingerprint,
@@ -61,8 +85,10 @@ pub use protocol::{
     MOTOR_CONTROL_SPECIFIC_TYPES,
 };
 pub use schemas::{
-    lock, lock_schema, zwave_notification, zwave_notification_schema, zwave_schema_names,
-    zwave_sensor, zwave_sensor_schema, LockState, ZwaveNotificationEvent, ZwaveSensorReading,
+    lock, lock_schema, zwave_controller, zwave_controller_schema, zwave_controller_status,
+    zwave_controller_status_schema, zwave_notification, zwave_notification_schema,
+    zwave_schema_names, zwave_sensor, zwave_sensor_schema, LockState, ZwaveNotificationEvent,
+    ZwaveSensorReading,
 };
 pub use transport::{
     redact_url, TungsteniteTransport, WsConnection, WsTransport, DEFAULT_CONNECT_TIMEOUT,

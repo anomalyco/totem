@@ -22,6 +22,16 @@
 //! | 49 `Multilevel Sensor` | `temperature@1`, `humidity@1`, `zwave.sensor@1` (emit only) |
 //! | 113 `Notification` | `zwave.notification@1`, `occupancy@1` (emit only) |
 //!
+//! Network management lives on one more Thing, `{prefix}/controller` (see
+//! [`ZwaveConfig::controller_path`]). It accepts `zwave.controller@1`
+//! ([`SafetyClass::Critical`](totem_adapter_sdk::totem_core::SafetyClass::Critical),
+//! ephemeral) and publishes `zwave.controller_status@1`. Requests are parsed into
+//! [`ControllerAction`] by the SDK and checked against the connection's
+//! [`InclusionSession`] inside the connection loop, so an action that does not fit the current
+//! phase is refused before any frame is sent. `node added` and a node's `ready` event mount
+//! the device through the same projection and Critical rules as a snapshot; `node removed`
+//! retires its identity.
+//!
 //! Reliability and safety invariants:
 //!
 //! - A bounded pending-command map ([`MAX_PENDING_REQUESTS`]) with per-command deadlines,
@@ -72,16 +82,22 @@ use totem_adapter_sdk::{
     SdkResult, ThingHandle,
 };
 
+use crate::controller::{
+    controller_result_refused, ControllerAction, ControllerCommand, ControllerEvent,
+    InclusionSession, InclusionSessionState, REBUILD_ROUTES_MIN_SCHEMA_VERSION,
+    UNKNOWN_COMMAND_ERROR_CODE,
+};
 use crate::protocol::{
     negotiate_schema_version, parse_server_message, sanitize_path_segment, ClientCommand,
-    HardwareFingerprint, NodeValueArgs, ServerMessage, VersionMessage, ZwaveDeviceClass,
-    ZwaveEvent, ZwaveEventKind, ZwaveNode, ZwaveState, ZwaveValue, ZwaveValueId,
+    HardwareFingerprint, NodeValueArgs, ResultMessage, ServerMessage, VersionMessage,
+    ZwaveDeviceClass, ZwaveEvent, ZwaveEventKind, ZwaveNode, ZwaveState, ZwaveValue, ZwaveValueId,
     CC_BARRIER_OPERATOR, CC_BINARY_SWITCH, CC_DOOR_LOCK, CC_LEGACY_LOCK, CC_MULTILEVEL_SENSOR,
     CC_MULTILEVEL_SWITCH, CC_NOTIFICATION, CC_THERMOSTAT_MODE, CC_THERMOSTAT_SETPOINT,
     CC_WINDOW_COVERING, DOOR_LOCK_JAMMED, DOOR_LOCK_SECURED, DOOR_LOCK_UNSECURED,
 };
 use crate::schemas::{
-    lock, lock_schema, zwave_notification, zwave_notification_schema, zwave_sensor,
+    lock, lock_schema, zwave_controller, zwave_controller_schema, zwave_controller_status,
+    zwave_controller_status_schema, zwave_notification, zwave_notification_schema, zwave_sensor,
     zwave_sensor_schema, LockState, ZwaveNotificationEvent, ZwaveSensorReading,
 };
 use crate::transport::{
@@ -307,6 +323,12 @@ impl ZwaveConfig {
     pub fn node_glob(&self) -> String {
         format!("{}/node/**", self.owned_prefix.trim_end_matches('/'))
     }
+
+    /// Path of the controller Thing that answers `zwave.controller@1` requests (adding and
+    /// removing devices, rebuilding routes) and publishes `zwave.controller_status@1`.
+    pub fn controller_path(&self) -> String {
+        format!("{}/controller", self.owned_prefix.trim_end_matches('/'))
+    }
 }
 
 /// Builds a Z-Wave JS Server [`AdapterApp`] over a hardened WebSocket transport.
@@ -351,6 +373,10 @@ where
     let lock_slot = Arc::clone(&client_slot);
     let lock_cfg = Arc::clone(&cfg);
 
+    let controller_slot = Arc::clone(&client_slot);
+    let controller_cfg = Arc::clone(&cfg);
+    let controller_path = config.controller_path();
+
     let run_topology = Arc::clone(&topology);
     let run_slot = Arc::clone(&client_slot);
     let run_cfg = Arc::clone(&cfg);
@@ -372,6 +398,9 @@ where
         .emit_schema(zwave_sensor())
         .register_schema(zwave_notification_schema())
         .emit_schema(zwave_notification())
+        .register_schema(zwave_controller_schema())
+        .register_schema(zwave_controller_status_schema())
+        .emit_schema(zwave_controller_status())
         .on_request_typed::<SwitchState, _, _>(&node_glob, move |req, desired| {
             let topology = Arc::clone(&switch_topology);
             let slot = Arc::clone(&switch_slot);
@@ -645,13 +674,46 @@ where
                 HandlerResponse::typed(&LockState::confirmed(desired.locked))
             }
         })?
+        .on_request::<ControllerAction, _, _>(
+            &controller_path,
+            zwave_controller(),
+            move |_req, action| {
+                let slot = Arc::clone(&controller_slot);
+                let cfg = Arc::clone(&controller_cfg);
+                async move {
+                    // The action is already parsed (a PIN is five digits, a class is one of
+                    // four); whether it fits the current phase is decided by the connection
+                    // loop, which owns the session, before anything is sent.
+                    let client = active_client(&slot)?;
+                    let status = client.controller(action, cfg.request_timeout).await?;
+                    Ok(HandlerResponse::with_schema(
+                        zwave_controller_status(),
+                        status,
+                    ))
+                }
+            },
+        )?
         .on_run(move |rt| {
             let transport = transport.clone();
             let topology = Arc::clone(&run_topology);
             let slot = Arc::clone(&run_slot);
             let cfg = Arc::clone(&run_cfg);
             async move {
-                run_connection_loop(transport, rt, topology, slot, cfg).await;
+                let controller = match rt.mount_thing(
+                    cfg.controller_path(),
+                    vec![zwave_controller_status()],
+                    vec![zwave_controller()],
+                ) {
+                    Ok(handle) => Some(handle),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Could not add the Z-Wave controller to the hub; adding and removing devices is unavailable"
+                        );
+                        None
+                    }
+                };
+                run_connection_loop(transport, rt, topology, slot, cfg, controller).await;
                 Ok(())
             }
         })
@@ -876,11 +938,21 @@ fn project_endpoint(
     })
 }
 
-/// A `node.set_value` command waiting for its correlated `result`.
+/// What a Request asks the connection loop to put on the wire.
+enum Outbound {
+    /// `node.set_value`.
+    SetValue {
+        node_id: u16,
+        value_id: ZwaveValueId,
+        value: Value,
+    },
+    /// A network-management action, checked against the session before anything is sent.
+    Controller(ControllerAction),
+}
+
+/// A command waiting to be sent, then for its correlated `result`.
 struct CommandRequest {
-    node_id: u16,
-    value_id: ZwaveValueId,
-    value: Value,
+    outbound: Outbound,
     respond: oneshot::Sender<SdkResult<Value>>,
     /// Wall-clock deadline after which the command must never be put on the wire.
     deadline: tokio::time::Instant,
@@ -890,6 +962,31 @@ struct CommandRequest {
 struct PendingCommand {
     respond: oneshot::Sender<SdkResult<Value>>,
     deadline: tokio::time::Instant,
+    kind: PendingKind,
+}
+
+/// How a pending command's `result` is read.
+enum PendingKind {
+    /// A device write: the result payload is the device's acknowledgement.
+    SetValue,
+    /// A network-management command already committed to the session.
+    Controller(PendingController),
+}
+
+/// A sent controller command and how to undo it if the server refuses.
+struct PendingController {
+    command: ControllerCommand,
+    previous: InclusionSessionState,
+    committed: InclusionSessionState,
+    /// `true` when it went out under the pre-schema-32 route-rebuild name.
+    legacy: bool,
+}
+
+/// A route-rebuild command to send again under its older name.
+struct Resend {
+    respond: oneshot::Sender<SdkResult<Value>>,
+    deadline: tokio::time::Instant,
+    controller: PendingController,
 }
 
 /// Cloneable handle used by Request handlers to reach the live connection.
@@ -907,6 +1004,24 @@ impl ZwaveClient {
         value: Value,
         timeout: Duration,
     ) -> SdkResult<Value> {
+        self.submit(
+            Outbound::SetValue {
+                node_id,
+                value_id,
+                value,
+            },
+            timeout,
+        )
+        .await
+    }
+
+    /// Sends a network-management action; answers with the `zwave.controller_status@1`
+    /// payload once the server accepted it.
+    async fn controller(&self, action: ControllerAction, timeout: Duration) -> SdkResult<Value> {
+        self.submit(Outbound::Controller(action), timeout).await
+    }
+
+    async fn submit(&self, outbound: Outbound, timeout: Duration) -> SdkResult<Value> {
         if !self.connected.load(Ordering::SeqCst) {
             return Err(SdkError::Disconnected(
                 "z-wave js server is not connected".to_string(),
@@ -915,9 +1030,7 @@ impl ZwaveClient {
 
         let (respond, response_rx) = oneshot::channel();
         let command = CommandRequest {
-            node_id,
-            value_id,
-            value,
+            outbound,
             respond,
             deadline: tokio::time::Instant::now() + timeout,
         };
@@ -1007,6 +1120,7 @@ async fn run_connection_loop<T>(
     topology: Arc<RwLock<Topology>>,
     slot: ClientSlot,
     cfg: Arc<ZwaveConfig>,
+    controller: Option<ThingHandle>,
 ) where
     T: WsTransport + Clone,
 {
@@ -1018,6 +1132,12 @@ async fn run_connection_loop<T>(
         connected: Arc::clone(&connected),
     });
 
+    let deps = Deps {
+        rt: &rt,
+        topology: &topology,
+        cfg: &cfg,
+        controller: controller.as_ref(),
+    };
     let mut shutdown = rt.shutdown();
     let mut backoff = cfg.initial_backoff;
     tracing::info!(url = %redact_url(&cfg.server_url), "Connecting to the Z-Wave server");
@@ -1058,9 +1178,7 @@ async fn run_connection_loop<T>(
         // have not identified yet.
         let outcome = run_session(
             connection,
-            &rt,
-            &topology,
-            &cfg,
+            &deps,
             &mut command_rx,
             &mut shutdown,
             &connected,
@@ -1093,11 +1211,26 @@ async fn run_connection_loop<T>(
     tracing::info!("Stopped connecting to the Z-Wave server");
 }
 
+/// What a session needs besides its socket and its queues.
+struct Deps<'a> {
+    rt: &'a AdapterRuntime,
+    topology: &'a RwLock<Topology>,
+    cfg: &'a ZwaveConfig,
+    /// The controller Thing, when it could be mounted.
+    controller: Option<&'a ThingHandle>,
+}
+
+/// State owned by one live session: the controller session and the in-flight commands.
+struct Live {
+    session: InclusionSession,
+    pending: HashMap<u64, PendingCommand>,
+    /// `true` when route rebuilding must use the pre-schema-32 command names.
+    legacy_routes: bool,
+}
+
 async fn run_session(
     mut conn: Box<dyn WsConnection>,
-    rt: &AdapterRuntime,
-    topology: &RwLock<Topology>,
-    cfg: &ZwaveConfig,
+    deps: &Deps<'_>,
     command_rx: &mut mpsc::Receiver<CommandRequest>,
     shutdown: &mut watch::Receiver<bool>,
     connected: &AtomicBool,
@@ -1109,34 +1242,42 @@ async fn run_session(
         "z-wave session ended before the command was sent",
     );
 
-    let mut next_id = match perform_handshake(&mut *conn, rt, topology, cfg).await {
-        Ok(next_id) => next_id,
-        Err(err) => {
-            let reason = err.to_string();
-            connected.store(false, Ordering::SeqCst);
-            drain_commands(command_rx, &reason);
-            let _ = conn.close().await;
-            return SessionOutcome {
-                synced: false,
-                shutdown: false,
-                reason,
-            };
-        }
+    let (mut next_id, schema_version) =
+        match perform_handshake(&mut *conn, deps.rt, deps.topology, deps.cfg).await {
+            Ok(handshake) => handshake,
+            Err(err) => {
+                let reason = err.to_string();
+                connected.store(false, Ordering::SeqCst);
+                drain_commands(command_rx, &reason);
+                let _ = conn.close().await;
+                return SessionOutcome {
+                    synced: false,
+                    shutdown: false,
+                    reason,
+                };
+            }
+        };
+
+    // A new connection starts with nothing in progress on this client's side.
+    let mut live = Live {
+        session: InclusionSession::new(),
+        pending: HashMap::new(),
+        legacy_routes: schema_version < REBUILD_ROUTES_MIN_SCHEMA_VERSION,
     };
+    publish_status(deps.controller, &live.session);
 
     // Only now may Requests see a live client: the device identities in `topology` are the
     // ones the server has just confirmed.
     connected.store(true, Ordering::SeqCst);
 
-    let mut pending: HashMap<u64, PendingCommand> = HashMap::new();
     let reason = loop {
-        let next_deadline = pending.values().map(|entry| entry.deadline).min();
+        let next_deadline = live.pending.values().map(|entry| entry.deadline).min();
 
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     connected.store(false, Ordering::SeqCst);
-                    fail_pending(&mut pending, "z-wave adapter shutting down");
+                    fail_pending(&mut live.pending, "z-wave adapter shutting down");
                     drain_commands(command_rx, "z-wave adapter shutting down");
                     let _ = conn.close().await;
                     return SessionOutcome {
@@ -1147,12 +1288,12 @@ async fn run_session(
                 }
             }
             () = sleep_until_deadline(next_deadline) => {
-                sweep_expired(&mut pending);
+                sweep_expired(&mut live.pending);
             }
             maybe_command = command_rx.recv() => {
                 let Some(command) = maybe_command else {
                     connected.store(false, Ordering::SeqCst);
-                    fail_pending(&mut pending, "z-wave command queue closed");
+                    fail_pending(&mut live.pending, "z-wave command queue closed");
                     let _ = conn.close().await;
                     return SessionOutcome {
                         synced: true,
@@ -1172,7 +1313,7 @@ async fn run_session(
                     continue;
                 }
 
-                if pending.len() >= cfg.max_pending_requests {
+                if live.pending.len() >= deps.cfg.max_pending_requests {
                     let _ = command.respond.send(Err(SdkError::handler(
                         "too_many_pending_requests",
                         "z-wave pending command map is full",
@@ -1181,12 +1322,32 @@ async fn run_session(
                 }
 
                 let message_id = alloc_id(&mut next_id);
-                let frame = ClientCommand::set_value(
-                    message_id,
-                    command.node_id,
-                    command.value_id,
-                    command.value,
-                );
+                let (frame, transition) = match command.outbound {
+                    Outbound::SetValue { node_id, value_id, value } => (
+                        ClientCommand::set_value(message_id, node_id, value_id, value),
+                        None,
+                    ),
+                    // An action that does not fit the current phase never reaches the wire.
+                    Outbound::Controller(action) => match live.session.plan(action) {
+                        Ok(transition) => (
+                            transition
+                                .command()
+                                .to_client_command(message_id, live.legacy_routes),
+                            Some(transition),
+                        ),
+                        Err(err) => {
+                            tracing::info!(
+                                code = err.code(),
+                                phase = live.session.state().phase(),
+                                "Refused a Z-Wave network request"
+                            );
+                            let _ = command
+                                .respond
+                                .send(Err(SdkError::handler(err.code(), err.to_string())));
+                            continue;
+                        }
+                    },
+                };
                 let text = match serde_json::to_string(&frame) {
                     Ok(text) => text,
                     Err(err) => {
@@ -1194,23 +1355,72 @@ async fn run_session(
                         continue;
                     }
                 };
+                drop(frame);
                 if let Err(err) = conn.send_text(text).await {
                     let _ = command
                         .respond
                         .send(Err(SdkError::Disconnected(format!("send failed: {err}"))));
                     break format!("send failed: {err}");
                 }
-                pending.insert(
+                let kind = match transition {
+                    None => PendingKind::SetValue,
+                    Some(transition) => {
+                        let (previous, sent) = live.session.commit(transition);
+                        let committed = live.session.state().clone();
+                        publish_status(deps.controller, &live.session);
+                        PendingKind::Controller(PendingController {
+                            command: sent,
+                            previous,
+                            committed,
+                            legacy: live.legacy_routes,
+                        })
+                    }
+                };
+                live.pending.insert(
                     message_id,
                     PendingCommand {
                         respond: command.respond,
                         deadline: command.deadline,
+                        kind,
                     },
                 );
             }
             incoming = conn.recv_text() => {
                 match incoming {
-                    Ok(Some(text)) => handle_frame(rt, &text, topology, &mut pending),
+                    Ok(Some(text)) => {
+                        let Some(resend) = handle_frame(deps, &mut live, &text) else {
+                            continue;
+                        };
+                        // An older server did not know the route-rebuild name: say it again
+                        // the old way, and keep using the old names on this connection.
+                        live.legacy_routes = true;
+                        let message_id = alloc_id(&mut next_id);
+                        let frame = resend.controller.command.to_client_command(message_id, true);
+                        let text = match serde_json::to_string(&frame) {
+                            Ok(text) => text,
+                            Err(err) => {
+                                let _ = resend.respond.send(Err(SdkError::Json(err)));
+                                continue;
+                            }
+                        };
+                        if let Err(err) = conn.send_text(text).await {
+                            let _ = resend
+                                .respond
+                                .send(Err(SdkError::Disconnected(format!("send failed: {err}"))));
+                            break format!("send failed: {err}");
+                        }
+                        live.pending.insert(
+                            message_id,
+                            PendingCommand {
+                                respond: resend.respond,
+                                deadline: resend.deadline,
+                                kind: PendingKind::Controller(PendingController {
+                                    legacy: true,
+                                    ..resend.controller
+                                }),
+                            },
+                        );
+                    }
                     Ok(None) => break "remote closed the websocket".to_string(),
                     Err(err) => break err.to_string(),
                 }
@@ -1221,26 +1431,29 @@ async fn run_session(
     // Clear the flag *before* draining and closing, so no Request can enqueue against a
     // half-dead connection.
     connected.store(false, Ordering::SeqCst);
-    fail_pending(&mut pending, &reason);
+    fail_pending(&mut live.pending, &reason);
     drain_commands(command_rx, &reason);
     let _ = conn.close().await;
+    // Whatever was in progress belonged to the connection that just ended.
+    live.session.reset();
+    publish_status(deps.controller, &live.session);
     SessionOutcome {
         synced: true,
         shutdown: false,
         reason,
     }
 }
-
 /// Runs `version -> initialize -> start_listening` and projects the snapshot.
 ///
-/// Returns the next free command identifier. A structurally unusable snapshot is an error:
-/// the session must not be reported as synced when nothing could be projected.
+/// Returns the next free command identifier and the negotiated schema version. A
+/// structurally unusable snapshot is an error: the session must not be reported as synced
+/// when nothing could be projected.
 async fn perform_handshake(
     conn: &mut dyn WsConnection,
     rt: &AdapterRuntime,
     topology: &RwLock<Topology>,
     cfg: &ZwaveConfig,
-) -> SdkResult<u64> {
+) -> SdkResult<(u64, u32)> {
     let version = read_version(conn, cfg.connect_timeout.max(Duration::from_secs(1))).await?;
     let schema_version =
         negotiate_schema_version(version.min_schema_version, version.max_schema_version)
@@ -1276,7 +1489,7 @@ async fn perform_handshake(
     })?;
     apply_state(rt, topology, &state, cfg);
 
-    Ok(next_id)
+    Ok((next_id, schema_version))
 }
 
 async fn read_version(conn: &mut dyn WsConnection, timeout: Duration) -> SdkResult<VersionMessage> {
@@ -1407,45 +1620,195 @@ fn validate_set_value_result(outcome: Value) -> SdkResult<Value> {
     }
 }
 
-/// Dispatches one inbound frame: correlates results, projects node events.
-fn handle_frame(
-    rt: &AdapterRuntime,
-    text: &str,
-    topology: &RwLock<Topology>,
-    pending: &mut HashMap<u64, PendingCommand>,
-) {
+/// Dispatches one inbound frame: correlates results, follows controller events, projects
+/// node events. Returns a route-rebuild command to send again under its older name.
+fn handle_frame(deps: &Deps<'_>, live: &mut Live, text: &str) -> Option<Resend> {
     let Some(message) = parse_server_message(text) else {
         tracing::debug!("ignoring malformed z-wave frame");
-        return;
+        return None;
     };
 
     match message {
         ServerMessage::Result(result) => {
-            let Some(command) = pending.remove(&result.message_id) else {
+            let Some(command) = live.pending.remove(&result.message_id) else {
                 tracing::debug!(
                     message_id = result.message_id,
                     "unmatched z-wave result frame"
                 );
-                return;
+                return None;
             };
-            // Every entry in `pending` is a `node.set_value`, so the result payload is the
-            // device-level acknowledgement and must be validated.
-            let outcome = if result.success {
-                validate_set_value_result(result.result.unwrap_or(Value::Null))
-            } else {
-                Err(SdkError::Protocol(format!(
-                    "z-wave js server rejected the command (error code '{}'): {}",
-                    result.error_code.as_deref().unwrap_or("unknown"),
-                    result.message.as_deref().unwrap_or("no detail provided")
-                )))
-            };
-            let _ = command.respond.send(outcome);
+            match command.kind {
+                PendingKind::SetValue => {
+                    // The result payload of a `node.set_value` is the device-level
+                    // acknowledgement and must be validated.
+                    let outcome = if result.success {
+                        validate_set_value_result(result.result.unwrap_or(Value::Null))
+                    } else {
+                        Err(SdkError::Protocol(format!(
+                            "z-wave js server rejected the command (error code '{}'): {}",
+                            result.error_code.as_deref().unwrap_or("unknown"),
+                            result.message.as_deref().unwrap_or("no detail provided")
+                        )))
+                    };
+                    let _ = command.respond.send(outcome);
+                    None
+                }
+                PendingKind::Controller(pending) => finish_controller_command(
+                    deps,
+                    live,
+                    result,
+                    command.respond,
+                    command.deadline,
+                    pending,
+                ),
+            }
         }
-        ServerMessage::Event(event) => handle_server_event(rt, topology, &event.event),
-        ServerMessage::Version(_) | ServerMessage::Unsupported => {}
+        ServerMessage::Event(event) => {
+            handle_event(deps, live, &event.event);
+            None
+        }
+        ServerMessage::Version(_) | ServerMessage::Unsupported => None,
     }
 }
 
+/// Answers a controller Request from the server's `result`.
+///
+/// Accepted: the Request gets the current status. Refused: the session goes back to where
+/// it was (unless an event moved it since) and the Request gets the server's reason. A
+/// route-rebuild command an older server does not know is handed back to be sent again
+/// under its older name.
+fn finish_controller_command(
+    deps: &Deps<'_>,
+    live: &mut Live,
+    result: ResultMessage,
+    respond: oneshot::Sender<SdkResult<Value>>,
+    deadline: tokio::time::Instant,
+    pending: PendingController,
+) -> Option<Resend> {
+    if !result.success
+        && !pending.legacy
+        && pending.command.has_legacy_form()
+        && result.error_code.as_deref() == Some(UNKNOWN_COMMAND_ERROR_CODE)
+    {
+        tracing::info!("The Z-Wave server is older; rebuilding routes with its older command");
+        return Some(Resend {
+            respond,
+            deadline,
+            controller: pending,
+        });
+    }
+
+    if result.success && !controller_result_refused(result.result.as_ref()) {
+        let status = serde_json::to_value(live.session.status()).map_err(SdkError::Json);
+        let _ = respond.send(status);
+        return None;
+    }
+
+    let detail = if result.success {
+        "the controller refused".to_string()
+    } else {
+        format!(
+            "error code '{}': {}",
+            result.error_code.as_deref().unwrap_or("unknown"),
+            result.message.as_deref().unwrap_or("no detail provided")
+        )
+    };
+    if live.session.rollback(pending.previous, &pending.committed) {
+        publish_status(deps.controller, &live.session);
+    }
+    tracing::warn!(
+        phase = live.session.state().phase(),
+        detail = %detail,
+        "The Z-Wave server refused a network request"
+    );
+    let _ = respond.send(Err(SdkError::handler(
+        "controller_command_failed",
+        format!("the Z-Wave server refused the request ({detail})"),
+    )));
+    None
+}
+
+/// Routes one server event: controller events drive the session and mount or retire
+/// devices; everything else is projected as node values.
+fn handle_event(deps: &Deps<'_>, live: &mut Live, event: &ZwaveEvent) {
+    let parsed = match ControllerEvent::parse(event) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
+            handle_server_event(deps.rt, deps.topology, event);
+            return;
+        }
+        Err(err) => {
+            // The session stays where it was; a person can still stop the operation.
+            tracing::debug!(
+                event = %event.event,
+                error = %err,
+                "ignoring a malformed z-wave controller event"
+            );
+            return;
+        }
+    };
+
+    if live.session.on_event(&parsed) {
+        publish_status(deps.controller, &live.session);
+    }
+    match parsed {
+        ControllerEvent::NodeAdded { node, low_security } => {
+            if low_security {
+                tracing::warn!(
+                    node_id = node.node_id,
+                    "A Z-Wave device joined with less security than it supports"
+                );
+            }
+            tracing::info!(node_id = node.node_id, "A Z-Wave device was added");
+            mount_live_node(deps, &node);
+        }
+        ControllerEvent::NodeReady { node } => mount_live_node(deps, &node),
+        ControllerEvent::NodeRemoved { node_id } => {
+            handle_node_removed(deps.rt, deps.topology, node_id);
+        }
+        _ => {}
+    }
+}
+
+/// Mounts (or refreshes) a node the server reported while connected, through the same
+/// projection, Critical rules and caps as a snapshot.
+fn mount_live_node(deps: &Deps<'_>, node: &ZwaveNode) {
+    if node.is_controller() {
+        return;
+    }
+    let known: BTreeSet<u16> = deps
+        .topology
+        .read()
+        .things
+        .keys()
+        .map(|(node_id, _)| *node_id)
+        .collect();
+    if !known.contains(&node.node_id) && known.len() >= deps.cfg.max_nodes {
+        tracing::warn!(
+            node_id = node.node_id,
+            limit = deps.cfg.max_nodes,
+            "The Z-Wave network has more devices than the hub takes; not adding this one"
+        );
+        return;
+    }
+    apply_node(deps.rt, deps.topology, node, deps.cfg);
+}
+
+/// Publishes the controller session as `zwave.controller_status@1`. The status never holds
+/// a PIN or a key.
+fn publish_status(controller: Option<&ThingHandle>, session: &InclusionSession) {
+    let Some(handle) = controller else {
+        return;
+    };
+    match serde_json::to_value(session.status()) {
+        Ok(payload) => {
+            if let Err(err) = handle.emit(zwave_controller_status(), payload) {
+                tracing::debug!(error = %err, "z-wave controller status was not emitted");
+            }
+        }
+        Err(err) => tracing::debug!(error = %err, "z-wave controller status did not serialize"),
+    }
+}
 /// Drops every Thing of `node_id` and retires each identity.
 ///
 /// `replace_hardware` mints a brand-new `ThingId` at the same path, so grants pinned to the
