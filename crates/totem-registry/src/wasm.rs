@@ -1,7 +1,7 @@
 //! WebAssembly binary magic, format, and strict allowlist import verification.
 //!
 //! Supports both WebAssembly Component Model binaries and core WebAssembly modules.
-//! Default deny: an import passes only when `totem-wasm-host` links it
+//! Default deny: an import passes only when it is in the host allowlist
 //! ([`HOST_LINKED_WIT_INTERFACES`] for components, [`HOST_LINKED_CORE_IMPORTS`] for core
 //! modules), so an artifact that passes the gate can also instantiate. The unified
 //! `totem:adapter/host` interface needs no declared capability here because the host checks
@@ -132,12 +132,10 @@ pub fn inspect_and_verify_wasm(
     Ok(WasmInspection { format, imports })
 }
 
-/// The WIT interfaces `totem-wasm-host` links into every component, named without a version.
+/// The WIT interfaces allowed for WebAssembly components, named without a version.
 ///
-/// The host links nothing else, so a component importing any other interface could pass every
-/// other gate and still never instantiate; the gate refuses it instead. Capabilities are not
+/// Any component importing another interface is refused by default deny. Capabilities are not
 /// checked here: the host checks `manifest.sandbox` on every `totem:adapter/host` call.
-/// `totem-wasm-host`'s tests resolve one import of each against the real linker.
 pub const HOST_LINKED_WIT_INTERFACES: &[&str] = &[
     "totem:adapter/host",
     "totem:adapter/types",
@@ -168,7 +166,7 @@ pub enum CoreImportNeeds {
     Secret,
 }
 
-/// The functions `totem-wasm-host` links into a core module, and what each needs declared.
+/// The host functions allowed for a core module, and what each needs declared.
 /// Any other core import is refused, for the same reason as [`HOST_LINKED_WIT_INTERFACES`].
 pub const HOST_LINKED_CORE_IMPORTS: &[(&str, &str, CoreImportNeeds)] = &[
     ("totem_host", "bus_emit", CoreImportNeeds::Nothing),

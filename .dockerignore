@@ -1,5 +1,5 @@
 # Build context for the Totem image (see Dockerfile). The build needs Cargo.toml, Cargo.lock,
-# rust-toolchain.toml, crates/, examples/ (a workspace member), wit/, apps/totem-ui/ and
+# rust-toolchain.toml, crates/, examples/ (a workspace member), apps/totem-ui/ and
 # deploy/docker/. Everything else is left out so local state never ends up in a layer.
 
 # Build output.

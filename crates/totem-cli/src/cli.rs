@@ -614,7 +614,7 @@ pub struct AdapterArgs {
 /// `totem adapter` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum AdapterCommand {
-    /// Scaffold a ready-to-compile pure `A -> B` / `wasm32-wasip2` adapter project.
+    /// Scaffold a PsychoScript plugin project (`plugin.toml`, `codec.js` and `tests/replies.toml`).
     New(AdapterNewArgs),
 
     /// Run every local trust gate over a package manifest and its compiled artifact.
@@ -633,24 +633,24 @@ pub enum AdapterCommand {
     Sign(AdapterSignArgs),
 }
 
-/// Shape of the adapter to scaffold.
+/// Transport shape of the plugin to scaffold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AdapterKind {
-    /// Host pulls on a schedule: `clock.tick@1` in, HTTP request out.
-    Poll,
-    /// A peer pushes frames in: source event in, deltas out.
-    Stream,
-    /// Pure `A -> B` transform: input event in, output event out, zero I/O.
-    Reducer,
+    /// Devices on your own network over HTTP.
+    LanHttp,
+    /// Devices on your own network over UDP datagrams.
+    Udp,
+    /// Devices through a cloud HTTPS API with a vault-sealed API key.
+    CloudHttp,
 }
 
 impl AdapterKind {
-    /// Canonical lowercase name used in generated file names and reports.
+    /// Canonical lowercase name used in generated markers and reports.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Poll => "poll",
-            Self::Stream => "stream",
-            Self::Reducer => "reducer",
+            Self::LanHttp => "lan-http",
+            Self::Udp => "udp",
+            Self::CloudHttp => "cloud-http",
         }
     }
 }
@@ -661,31 +661,19 @@ impl std::fmt::Display for AdapterKind {
     }
 }
 
-/// Arguments for `totem adapter new`.
+/// Arguments for `totem dev adapter new`.
 #[derive(Debug, Args)]
 pub struct AdapterNewArgs {
-    /// Adapter name: one lowercase path segment (`a-z`, `0-9`, `-`, `_`).
+    /// Plugin id: one lowercase path segment (`a-z`, `0-9`, `-`, at most 32 bytes).
     pub name: String,
 
-    /// Adapter shape to scaffold.
-    #[arg(long, value_enum, default_value_t = AdapterKind::Reducer)]
+    /// Transport shape of the plugin to scaffold.
+    #[arg(long, value_enum, default_value_t = AdapterKind::LanHttp)]
     pub kind: AdapterKind,
 
     /// Parent directory the project directory is created in (defaults to the current directory).
     #[arg(long)]
     pub out: Option<PathBuf>,
-
-    /// Path to the `totem-wasm-guest-sdk` crate used by the generated `Cargo.toml`.
-    ///
-    /// Defaults to the crate found by walking up from the output directory.
-    #[arg(long)]
-    pub sdk_path: Option<PathBuf>,
-
-    /// Path to the `totem-adapter-sdk` crate used by the generated dev-dependencies.
-    ///
-    /// Defaults to the crate found by walking up from the output directory.
-    #[arg(long)]
-    pub adapter_sdk_path: Option<PathBuf>,
 
     /// Replace an existing project directory (never replaces anything by default).
     #[arg(long)]
