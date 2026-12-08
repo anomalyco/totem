@@ -22,6 +22,7 @@
 //! - Concurrent JSON-RPC handling with bounded stdin line length and safe invalid-UTF-8 handling.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,16 +43,24 @@ use totem_protocol::{
 };
 use uuid::Uuid;
 
+use crate::events::{
+    event_types_list, parse_event_stream_params, parse_resource_uri_params, EventHub, ResourceUri,
+    DEFAULT_HEARTBEAT_MS, EVENTS_EXTENSION_ID, MIN_HEARTBEAT_MS,
+};
 use crate::jsonrpc::{
     JsonRpcResponse, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
     ERR_METHOD_NOT_FOUND, ERR_PARSE, JSONRPC_VERSION,
 };
 
-/// The protocol versions whose rules this server keeps, oldest first. 2025-03-26 asks for
-/// JSON-RPC batches, which are answered; 2025-06-18 and later change tool results and
-/// structured output, which this server does not offer, so they are never agreed.
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26"];
-/// The version offered to a client that asks for one this server does not keep.
+/// The modern MCP protocol revision negotiated via `server/discover` (SEP-3415 push events).
+const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+/// Reserved `_meta` key carrying the per-request protocol version in revision 2026-07-28.
+const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+/// Reserved `_meta` key carrying server info on 2026-07-28 responses.
+const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
+/// The protocol versions accepted by `initialize`, oldest first.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", MODERN_PROTOCOL_VERSION];
+/// The version offered to a legacy `initialize` client asking for an unknown version.
 const LATEST_PROTOCOL_VERSION: &str = "2025-03-26";
 /// How many members of one JSON-RPC batch are handled at once.
 const MAX_CONCURRENT_BATCH_MEMBERS: usize = 8;
@@ -181,6 +190,10 @@ pub struct McpServer {
     claimed_asks: Arc<Mutex<ClaimedAsks>>,
     /// The requests in flight that a client may cancel, by their id.
     cancels: Cancels,
+    /// Heartbeat interval in milliseconds advertised in `notifications/events/active`.
+    heartbeat_ms: u64,
+    /// True once this session negotiated the modern 2026-07-28 protocol revision.
+    modern_session: AtomicBool,
 }
 
 /// Requests in flight, by id, each with the way to stop it when the client cancels it.
@@ -316,7 +329,15 @@ impl McpServer {
             })),
             claimed_asks: Arc::new(Mutex::new(ClaimedAsks::default())),
             cancels: Cancels::default(),
+            heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+            modern_session: AtomicBool::new(false),
         })
+    }
+
+    /// Overrides the heartbeat interval advertised by SEP-3415 event streams (minimum 50 ms).
+    pub fn with_heartbeat_ms(mut self, heartbeat_ms: u64) -> Self {
+        self.heartbeat_ms = heartbeat_ms.max(MIN_HEARTBEAT_MS);
+        self
     }
 
     /// Runs the concurrent JSON-RPC 2.0 newline-delimited message loop over `reader` and `writer`.
@@ -329,7 +350,7 @@ impl McpServer {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
         let writer_task = tokio::spawn(async move {
             while let Some(encoded) = out_rx.recv().await {
                 if writer.write_all(encoded.as_bytes()).await.is_err() {
@@ -345,6 +366,7 @@ impl McpServer {
             Ok::<(), std::io::Error>(())
         });
 
+        let event_hub = EventHub::new(self.client.clone(), out_tx.clone(), self.heartbeat_ms);
         let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let mut tasks = JoinSet::new();
 
@@ -398,7 +420,7 @@ impl McpServer {
                     };
                     // Requests are tracked, and cancellations acted on, in the order they were
                     // read: a cancellation always finds the request sent before it.
-                    let prepared = self.prepare(message);
+                    let prepared = self.prepare(message, Some(&event_hub));
 
                     // Reap completed tasks without blocking the reader loop.
                     while tasks.try_join_next().is_some() {}
@@ -407,10 +429,11 @@ impl McpServer {
                         break;
                     };
                     let server = Arc::clone(&self);
+                    let hub = Arc::clone(&event_hub);
                     let tx = out_tx.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        if let Some(answer) = server.answer(prepared).await {
+                        if let Some(answer) = server.answer(prepared, Some(&hub)).await {
                             if let Ok(encoded) = serde_json::to_string(&answer) {
                                 let _ = tx.send(encoded).await;
                             }
@@ -420,8 +443,11 @@ impl McpServer {
             }
         }
 
-        // Wait for all in-flight JSON-RPC requests to finish before closing stdout.
+        // Stop the shared SSE pump and wait for all in-flight JSON-RPC requests before closing stdout.
+        event_hub.shutdown().await;
         while tasks.join_next().await.is_some() {}
+        // Drop event_hub before out_tx so writer_task observes all senders closed.
+        drop(event_hub);
         drop(out_tx);
         let _ = writer_task.await;
         Ok(())
@@ -429,7 +455,7 @@ impl McpServer {
 
     /// Reads one line's message: a request, a notification or a batch of them. Requests are
     /// tracked so a client can cancel them, and a cancellation is acted on at once.
-    fn prepare(&self, message: Value) -> Prepared {
+    fn prepare(&self, message: Value, event_hub: Option<&Arc<EventHub>>) -> Prepared {
         let one = |message: Value| {
             let incoming = Incoming::read(message);
             let cancel = match &incoming {
@@ -439,6 +465,9 @@ impl McpServer {
                 Incoming::Call { id: None, method, params } if method == "notifications/cancelled" => {
                     if let Some(id) = params.as_ref().and_then(|p| p.get("requestId")) {
                         self.cancels.cancel(id);
+                        if let Some(hub) = event_hub {
+                            hub.cancel_stream(id);
+                        }
                     }
                     None
                 }
@@ -457,8 +486,12 @@ impl McpServer {
     }
 
     /// Answers a prepared message: a response, an array of responses for a batch, or nothing
-    /// when only notifications were sent.
-    async fn answer(self: Arc<Self>, prepared: Prepared) -> Option<Value> {
+    /// when only notifications or streaming requests were sent.
+    async fn answer(
+        self: Arc<Self>,
+        prepared: Prepared,
+        event_hub: Option<&Arc<EventHub>>,
+    ) -> Option<Value> {
         let encode = |response: JsonRpcResponse| serde_json::to_value(response).ok();
         match prepared {
             Prepared::EmptyBatch => encode(JsonRpcResponse::err(
@@ -467,16 +500,23 @@ impl McpServer {
                 "A batch must hold at least one request.",
                 None,
             )),
-            Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel).await.and_then(encode),
+            Prepared::One(incoming, cancel) => self
+                .handle_incoming(incoming, cancel, event_hub)
+                .await
+                .and_then(encode),
             Prepared::Batch(members) => {
                 let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_BATCH_MEMBERS));
                 let mut set = JoinSet::new();
                 for (index, (incoming, cancel)) in members.into_iter().enumerate() {
                     let server = Arc::clone(&self);
                     let limit = Arc::clone(&limit);
+                    let hub = event_hub.cloned();
                     set.spawn(async move {
                         let _permit = limit.acquire_owned().await.ok();
-                        (index, server.handle_incoming(incoming, cancel).await)
+                        (
+                            index,
+                            server.handle_incoming(incoming, cancel, hub.as_ref()).await,
+                        )
                     });
                 }
                 let mut answers: Vec<(usize, JsonRpcResponse)> = Vec::new();
@@ -500,8 +540,8 @@ impl McpServer {
         let Ok(message) = serde_json::from_str::<Value>(raw) else {
             return Some(JsonRpcResponse::err(Value::Null, ERR_PARSE, "The message is not valid JSON.", None));
         };
-        match self.prepare(message) {
-            Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel).await,
+        match self.prepare(message, None) {
+            Prepared::One(incoming, cancel) => self.handle_incoming(incoming, cancel, None).await,
             Prepared::EmptyBatch | Prepared::Batch(_) => Some(JsonRpcResponse::err(
                 Value::Null,
                 ERR_INVALID_REQUEST,
@@ -516,6 +556,7 @@ impl McpServer {
         &self,
         incoming: Incoming,
         cancel: Option<oneshot::Receiver<()>>,
+        event_hub: Option<&Arc<EventHub>>,
     ) -> Option<JsonRpcResponse> {
         let (id, method, params) = match incoming {
             Incoming::Answer => return None,
@@ -526,24 +567,47 @@ impl McpServer {
         };
         // JSON-RPC notifications omit `id` and MUST NOT produce a response.
         let id = id?;
-        let handled = self.dispatch(id.clone(), &method, params);
-        let response = match cancel {
+        let handled = self.dispatch(id.clone(), &method, params, event_hub);
+        let outcome = match cancel {
             Some(cancelled) => {
                 tokio::select! {
-                    response = handled => Some(response),
+                    // Check cancellation first so a stream cancelled before dispatch runs
+                    // is never registered.
+                    biased;
                     // A cancelled request is never answered (the change it asked for may still
                     // happen on the hub).
-                    Ok(()) = cancelled => None,
+                    Ok(()) = cancelled => {
+                        if let Some(hub) = event_hub {
+                            hub.cancel_stream(&id);
+                        }
+                        None
+                    }
+                    outcome = handled => Some(outcome),
                 }
             }
             None => Some(handled.await),
         };
         self.cancels.done(&id);
-        response
+        match outcome {
+            Some(DispatchOutcome::Reply(response)) => Some(response),
+            Some(DispatchOutcome::Streaming) | None => None,
+        }
     }
 
-    async fn dispatch(&self, id: Value, method: &str, params: Option<Value>) -> JsonRpcResponse {
-        match method {
+    async fn dispatch(
+        &self,
+        id: Value,
+        method: &str,
+        params: Option<Value>,
+        event_hub: Option<&Arc<EventHub>>,
+    ) -> DispatchOutcome {
+        let modern_request = method == "server/discover" || params_has_modern_envelope(&params);
+        if modern_request {
+            self.modern_session.store(true, Ordering::Relaxed);
+        }
+
+        let response = match method {
+            "server/discover" => self.handle_discover(id),
             "initialize" => self.handle_initialize(id, params),
             "ping" => JsonRpcResponse::ok(id, json!({})),
             "tools/list" => match one_page(&params) {
@@ -556,13 +620,49 @@ impl McpServer {
                 Err(message) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None),
             },
             "resources/read" => self.handle_resources_read(id, params).await,
+            "resources/subscribe" => self.handle_resources_subscribe(id, params, event_hub),
+            "resources/unsubscribe" => self.handle_resources_unsubscribe(id, params, event_hub),
+            "events/list" => match one_page(&params) {
+                Ok(()) => JsonRpcResponse::ok(id, event_types_list()),
+                Err(message) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None),
+            },
+            "events/stream" => return self.handle_events_stream(id, params, event_hub),
             other => JsonRpcResponse::err(
                 id,
                 ERR_METHOD_NOT_FOUND,
                 format!("This server has no method called \"{}\".", echo(other)),
                 None,
             ),
-        }
+        };
+
+        let is_modern = modern_request || self.modern_session.load(Ordering::Relaxed);
+        let response = if is_modern {
+            stamp_modern_response(method, response)
+        } else {
+            response
+        };
+        DispatchOutcome::Reply(response)
+    }
+
+    fn server_capabilities(&self) -> Value {
+        json!({
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": true, "listChanged": false },
+            "extensions": {
+                EVENTS_EXTENSION_ID: {}
+            }
+        })
+    }
+
+    fn handle_discover(&self, id: Value) -> JsonRpcResponse {
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "supportedVersions": [MODERN_PROTOCOL_VERSION],
+                "capabilities": self.server_capabilities(),
+                "instructions": INSTRUCTIONS
+            }),
+        )
     }
 
     fn handle_initialize(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
@@ -576,14 +676,15 @@ impl McpServer {
             .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
             .unwrap_or(LATEST_PROTOCOL_VERSION);
 
+        if protocol_version == MODERN_PROTOCOL_VERSION {
+            self.modern_session.store(true, Ordering::Relaxed);
+        }
+
         JsonRpcResponse::ok(
             id,
             json!({
                 "protocolVersion": protocol_version,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false }
-                },
+                "capabilities": self.server_capabilities(),
                 "serverInfo": {
                     "name": "totem-mcp",
                     "version": env!("CARGO_PKG_VERSION")
@@ -591,6 +692,77 @@ impl McpServer {
                 "instructions": INSTRUCTIONS
             }),
         )
+    }
+
+    fn handle_events_stream(
+        &self,
+        id: Value,
+        params: Option<Value>,
+        event_hub: Option<&Arc<EventHub>>,
+    ) -> DispatchOutcome {
+        let req = match parse_event_stream_params(&params) {
+            Ok(req) => req,
+            Err(message) => {
+                return DispatchOutcome::Reply(JsonRpcResponse::err(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    message,
+                    None,
+                ));
+            }
+        };
+        let Some(hub) = event_hub else {
+            return DispatchOutcome::Reply(JsonRpcResponse::err(
+                id,
+                ERR_INTERNAL,
+                "Live event streams are only available on a stdio session.",
+                None,
+            ));
+        };
+        match hub.register_stream(id.clone(), req) {
+            Ok(()) => DispatchOutcome::Streaming,
+            Err((code, message)) => {
+                DispatchOutcome::Reply(JsonRpcResponse::err(id, code, message, None))
+            }
+        }
+    }
+
+    fn handle_resources_subscribe(
+        &self,
+        id: Value,
+        params: Option<Value>,
+        event_hub: Option<&Arc<EventHub>>,
+    ) -> JsonRpcResponse {
+        let uri = match parse_resource_uri_params("resources/subscribe", &params) {
+            Ok(uri) => uri,
+            Err(message) => {
+                return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None);
+            }
+        };
+        if let Some(hub) = event_hub {
+            if let Err((code, message)) = hub.subscribe_resource(uri) {
+                return JsonRpcResponse::err(id, code, message, None);
+            }
+        }
+        JsonRpcResponse::ok(id, json!({}))
+    }
+
+    fn handle_resources_unsubscribe(
+        &self,
+        id: Value,
+        params: Option<Value>,
+        event_hub: Option<&Arc<EventHub>>,
+    ) -> JsonRpcResponse {
+        let uri = match parse_resource_uri_params("resources/unsubscribe", &params) {
+            Ok(uri) => uri,
+            Err(message) => {
+                return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None);
+            }
+        };
+        if let Some(hub) = event_hub {
+            hub.unsubscribe_resource(&uri);
+        }
+        JsonRpcResponse::ok(id, json!({}))
     }
 
     /// Returns static MCP tool definitions.
@@ -1718,6 +1890,24 @@ impl McpServer {
                         "mimeType": "application/json"
                     },
                     {
+                        "uri": "totem://approvals",
+                        "name": "Pending approvals",
+                        "description": "Changes currently waiting for a person's approval",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "totem://routines",
+                        "name": "Routines",
+                        "description": "Automations configured on the hub",
+                        "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "totem://integrations",
+                        "name": "Integrations",
+                        "description": "The status of each integration connected to the hub",
+                        "mimeType": "application/json"
+                    },
+                    {
                         "uri": "totem://paths",
                         "name": "Technical paths",
                         "description": "Advanced: the technical paths this assistant may see",
@@ -1741,43 +1931,64 @@ impl McpServer {
     }
 
     async fn handle_resources_read(&self, id: Value, params: Option<Value>) -> JsonRpcResponse {
-        let Some(params) = params else {
-            return JsonRpcResponse::err(
-                id,
-                ERR_INVALID_PARAMS,
-                "A resources/read request needs params with the resource's uri.",
-                None,
-            );
-        };
-        let req: ReadResourceParams = match serde_json::from_value(params) {
-            Ok(p) => p,
-            Err(_) => {
-                return JsonRpcResponse::err(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "A resources/read request needs the resource's uri as text.",
-                    None,
-                );
+        let parsed = match parse_resource_uri_params("resources/read", &params) {
+            Ok(uri) => uri,
+            Err(message) => {
+                return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None);
             }
         };
+        let uri_str = parsed.as_uri();
 
         fn pretty<T: serde::Serialize>(value: T) -> Result<String, ClientError> {
             Ok(json_text(&value))
         }
-        let result_json = match req.uri.as_str() {
-            "totem://devices" => self.client.list_devices().await.and_then(pretty),
-            "totem://rooms" => self.client.list_rooms().await.and_then(pretty),
-            "totem://paths" => self.client.list_paths().await.and_then(pretty),
-            "totem://schemas" => self.client.list_schemas().await.and_then(pretty),
-            "totem://grants" => self.client.list_grants().await.and_then(pretty),
-            unknown => {
-                return JsonRpcResponse::err(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    format!("There is no resource at \"{}\". Call resources/list to see them.", echo(unknown)),
-                    None,
-                );
-            }
+        let result_json = match parsed {
+            ResourceUri::Devices => self.client.list_devices().await.and_then(pretty),
+            ResourceUri::Rooms => self.client.list_rooms().await.and_then(pretty),
+            ResourceUri::Approvals => self.client.list_approvals().await.and_then(pretty),
+            ResourceUri::Integrations => self.client.list_integrations().await.and_then(pretty),
+            ResourceUri::Paths => self.client.list_paths().await.and_then(pretty),
+            ResourceUri::Schemas => self.client.list_schemas().await.and_then(pretty),
+            ResourceUri::Grants => self.client.list_grants().await.and_then(pretty),
+            ResourceUri::Routines => match self.manage(ROUTINE_LIST, json!({}), "Routines").await {
+                Ok(payload) => {
+                    let list: Vec<Value> = payload
+                        .get("flows")
+                        .and_then(Value::as_array)
+                        .map(|flows| {
+                            flows
+                                .iter()
+                                .map(|f| {
+                                    json!({
+                                        "id": f.get("id"),
+                                        "name": display_name(f),
+                                        "on": f.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    pretty(json!({ "routines": list }))
+                }
+                Err(_) => pretty(json!({ "routines": [] })),
+            },
+            ResourceUri::Device(target_path) => match self.client.list_devices().await {
+                Ok(resp) => match resp.devices.into_iter().find(|d| d.path == target_path) {
+                    Some(device) => pretty(device),
+                    None => {
+                        return JsonRpcResponse::err(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            format!(
+                                "There is no device at \"{}\". Call list_devices to see them.",
+                                echo(target_path.as_str())
+                            ),
+                            None,
+                        );
+                    }
+                },
+                Err(err) => Err(err),
+            },
         };
 
         match result_json {
@@ -1786,7 +1997,7 @@ impl McpServer {
                 json!({
                     "contents": [
                         {
-                            "uri": req.uri,
+                            "uri": uri_str,
                             "mimeType": "application/json",
                             "text": text
                         }
@@ -1803,7 +2014,7 @@ impl McpServer {
                 JsonRpcResponse::err(
                     id,
                     ERR_INTERNAL,
-                    format!("Couldn't read {}: {message}", req.uri),
+                    format!("Couldn't read {uri_str}: {message}"),
                     None,
                 )
             }
@@ -1830,6 +2041,59 @@ fn toggle_refused_for_now(doing: &str, answer: &Value) -> Option<(&'static str, 
         )),
         _ => None,
     }
+}
+
+/// Result of dispatching one JSON-RPC request.
+enum DispatchOutcome {
+    /// Send a normal JSON-RPC response immediately.
+    Reply(JsonRpcResponse),
+    /// Request stays open as a server-push stream (no immediate JSON-RPC response).
+    Streaming,
+}
+
+fn params_has_modern_envelope(params: &Option<Value>) -> bool {
+    params
+        .as_ref()
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get(PROTOCOL_VERSION_META_KEY))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == MODERN_PROTOCOL_VERSION)
+}
+
+fn stamp_modern_response(method: &str, mut response: JsonRpcResponse) -> JsonRpcResponse {
+    if let Some(Value::Object(ref mut obj)) = response.result {
+        obj.entry("resultType".to_owned())
+            .or_insert_with(|| Value::String("complete".to_owned()));
+        if matches!(
+            method,
+            "server/discover"
+                | "tools/list"
+                | "resources/list"
+                | "resources/templates/list"
+                | "resources/read"
+        ) {
+            obj.entry("ttlMs".to_owned()).or_insert_with(|| json!(0));
+            obj.entry("cacheScope".to_owned())
+                .or_insert_with(|| Value::String("private".to_owned()));
+        }
+        let server_info = json!({
+            "name": "totem-mcp",
+            "version": env!("CARGO_PKG_VERSION")
+        });
+        match obj.get_mut("_meta") {
+            Some(Value::Object(meta)) => {
+                meta.entry(SERVER_INFO_META_KEY.to_owned())
+                    .or_insert(server_info);
+            }
+            _ => {
+                obj.insert(
+                    "_meta".to_owned(),
+                    json!({ SERVER_INFO_META_KEY: server_info }),
+                );
+            }
+        }
+    }
+    response
 }
 
 /// One line's message, read and ready to answer.
@@ -1886,11 +2150,6 @@ struct ToolCallParams {
     name: String,
     #[serde(default)]
     arguments: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReadResourceParams {
-    uri: String,
 }
 
 #[derive(Debug, Deserialize)]

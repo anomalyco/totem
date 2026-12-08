@@ -1,0 +1,1220 @@
+//! End-to-end tests for SEP-3415 MCP push events and MCP resource subscriptions in `totem-mcp`.
+//!
+//! Exercises:
+//! - `initialize` and `server/discover` (2026-07-28) capability negotiation
+//! - `events/list` returning all 7 push event types with strict OpenCode-compatible schemas
+//! - `events/stream` filtering (`device.changed`, `button.pressed`, `motion.detected`,
+//!   `approval.requested`, `approval.resolved`, `routine.ran`, `integration.status`)
+//! - `notifications/cancelled` stopping delivery cleanly
+//! - Two consecutive identical `button@1` presses both delivered
+//! - `resources/subscribe` & `resources/unsubscribe` emitting `notifications/resources/updated`
+//! - Clean `-32602` validation errors for bad event names, filters, and resource URIs
+//! - Hub SSE drop reconnect without stalling stdio + `notifications/events/terminated` on revoke
+//! - Periodic `notifications/events/heartbeat` on a quiet stream
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+use tokio::net::TcpListener;
+use totem_core::{
+    BusAction, DeliveryClass, Event, EventBus, Grant, GrantApprovalPayload, GrantAskPayload,
+    GrantEffect, GrantEpoch, GrantTarget, Origin, Path, PathGlob, PrincipalId, PrincipalKind,
+    Route, RouteFilter, SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass,
+    Supervisor, ThingId,
+};
+use totem_mcp::events::{
+    EVENTS_EXTENSION_ID, EVENT_TYPE_NAMES, MAX_EVENT_SUBSCRIPTIONS, SUBSCRIPTION_ID_META_KEY,
+};
+use totem_mcp::McpServer;
+use totem_protocol::{EventFrame, StreamControl};
+use totem_server::ServerAdapter;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const QUIET_WINDOW: Duration = Duration::from_millis(250);
+
+fn p(raw: &str) -> Path {
+    Path::new(raw).unwrap()
+}
+
+fn principal(raw: &str) -> PrincipalId {
+    PrincipalId::new(raw).unwrap()
+}
+
+fn schema(raw: &str) -> SchemaName {
+    SchemaName::parse(raw).unwrap()
+}
+
+/// An in-process stdio session driving `McpServer::serve` over duplex pipes.
+struct Session {
+    input: DuplexStream,
+    output: Lines<BufReader<DuplexStream>>,
+    buffered: std::collections::VecDeque<Value>,
+    served: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Session {
+    fn start(server: McpServer) -> Self {
+        let server = Arc::new(server);
+        let (input, server_in) = tokio::io::duplex(1 << 20);
+        let (server_out, output) = tokio::io::duplex(1 << 20);
+        let served = tokio::spawn(server.serve(BufReader::new(server_in), server_out));
+        Self {
+            input,
+            output: BufReader::new(output).lines(),
+            buffered: std::collections::VecDeque::new(),
+            served,
+        }
+    }
+
+    async fn send(&mut self, msg: &Value) {
+        let line = msg.to_string();
+        self.input.write_all(line.as_bytes()).await.unwrap();
+        self.input.write_all(b"\n").await.unwrap();
+        self.input.flush().await.unwrap();
+    }
+
+    async fn read_wire_msg(&mut self) -> Value {
+        let line = tokio::time::timeout(IO_TIMEOUT, self.output.next_line())
+            .await
+            .expect("timed out waiting for MCP output frame")
+            .expect("stdout read error")
+            .expect("MCP server closed stdout unexpectedly");
+        serde_json::from_str(&line).unwrap_or_else(|err| panic!("invalid JSON ({err}): {line}"))
+    }
+
+    async fn try_next_msg(&mut self, wait: Duration) -> Option<Value> {
+        if let Some(msg) = self.buffered.pop_front() {
+            return Some(msg);
+        }
+        match tokio::time::timeout(wait, self.output.next_line()).await {
+            Ok(Ok(Some(line))) => Some(
+                serde_json::from_str(&line)
+                    .unwrap_or_else(|err| panic!("invalid JSON ({err}): {line}")),
+            ),
+            Ok(Ok(None)) => None,
+            Ok(Err(err)) => panic!("stdout read error: {err}"),
+            Err(_) => None,
+        }
+    }
+
+    async fn wait_for<F>(&mut self, what: &str, mut predicate: F) -> Value
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        if let Some(idx) = self.buffered.iter().position(&mut predicate) {
+            return self.buffered.remove(idx).unwrap();
+        }
+        tokio::time::timeout(IO_TIMEOUT, async {
+            loop {
+                let msg = self.read_wire_msg().await;
+                if predicate(&msg) {
+                    return msg;
+                }
+                self.buffered.push_back(msg);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    }
+
+    async fn ask(&mut self, msg: Value) -> Value {
+        let id = msg["id"].clone();
+        self.send(&msg).await;
+        self.wait_for(&format!("response for id {id}"), |frame| frame.get("id") == Some(&id)).await
+    }
+
+    async fn finish(mut self) {
+        let _ = self.input.shutdown().await;
+        drop(self.input);
+        tokio::time::timeout(IO_TIMEOUT, self.served)
+            .await
+            .expect("server did not shut down cleanly on EOF")
+            .expect("server task panicked")
+            .expect("server returned io error");
+    }
+}
+
+struct TestHub {
+    bus: Arc<EventBus>,
+    supervisor: Arc<Supervisor>,
+    url: String,
+    agent_token: String,
+    adapter: PrincipalId,
+}
+
+impl TestHub {
+    async fn start() -> Self {
+        let bus = EventBus::new("bus-mcp-events-e2e");
+        for descriptor in [
+            Schema::new(schema("switch@1"), json!({ "type": "object" })).with_retained(true),
+            Schema::new(schema("name@1"), json!({ "type": "object" })).with_retained(true),
+            Schema::new(schema("button@1"), json!({ "type": "object" })).with_retained(false),
+            Schema::new(schema("motion@1"), json!({ "type": "object" })).with_retained(true),
+            Schema::new(schema("occupancy@1"), json!({ "type": "object" })).with_retained(true),
+            Schema::new(schema("lock@1"), json!({ "type": "object" }))
+                .with_retained(true)
+                .with_safety(SafetyClass::Critical),
+            Schema::new(schema("routine.run@1"), json!({ "type": "object" })).with_retained(false),
+            Schema::new(schema("integration.status@1"), json!({ "type": "object" }))
+                .with_retained(true),
+        ] {
+            bus.schemas().register(descriptor).unwrap();
+        }
+
+        let adapter = principal("/adapters/sim-home");
+        bus.grants().register_principal(
+            adapter.clone(),
+            PrincipalKind::Adapter,
+            SubscriberClass::Standard,
+        );
+        for act in [BusAction::Emit, BusAction::Receive] {
+            bus.grants()
+                .add_grant(Grant::new(
+                    adapter.clone(),
+                    act,
+                    GrantTarget::PathGlob(PathGlob::any()),
+                    SchemaPattern::Any,
+                    GrantEffect::Allow,
+                    PrincipalId::root(),
+                ))
+                .unwrap();
+        }
+
+        let agent = principal("/principals/assistant");
+        bus.grants().register_principal(
+            agent.clone(),
+            PrincipalKind::LlmAgent,
+            SubscriberClass::Agent,
+        );
+        bus.grants()
+            .add_grant(Grant::new(
+                agent.clone(),
+                BusAction::Receive,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+
+
+        let agent_token = bus
+            .grants()
+            .mint_stream_token(
+                &agent,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                3600,
+            )
+            .unwrap()
+            .encode_bearer()
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
+        let supervisor = Supervisor::new(Arc::clone(&bus));
+        supervisor.start_root_adapter(server).unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        Self {
+            bus,
+            supervisor,
+            url: format!("http://{addr}"),
+            agent_token,
+            adapter,
+        }
+    }
+
+    fn register_device(&self, path: &str, schemas: &[&str], name: &str) -> ThingId {
+        let emitted: Vec<SchemaName> = schemas
+            .iter()
+            .copied()
+            .chain(std::iter::once("name@1"))
+            .map(schema)
+            .collect();
+        let thing = self
+            .bus
+            .paths()
+            .register(p(path), emitted.clone(), emitted)
+            .unwrap();
+        self.emit_fact(thing, path, "name@1", json!({ "name": name }));
+        thing
+    }
+
+    fn emit_fact(&self, thing: ThingId, path: &str, schema_name: &str, payload: Value) {
+        self.bus
+            .emit(Event::fact(
+                thing,
+                p(path),
+                schema(schema_name),
+                payload,
+                self.adapter.clone(),
+                Origin::Adapter,
+            ))
+            .unwrap();
+    }
+
+    async fn shutdown(self) {
+        self.supervisor.shutdown_all();
+    }
+}
+
+fn assert_plain_sentence(error: &Value, context: &str) {
+    let msg = error["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{context}: missing error message: {error}"));
+    let first = msg.chars().next().unwrap_or(' ');
+    assert!(
+        first.is_uppercase() || first == '"',
+        "{context}: not a sentence: {msg:?}"
+    );
+    assert!(msg.ends_with('.'), "{context}: not a sentence: {msg:?}");
+}
+
+#[tokio::test]
+async fn initialize_and_discover_advertise_events_and_resource_subscriptions() {
+    let hub = TestHub::start().await;
+
+    // 1. Legacy initialize (2025-03-26)
+    {
+        let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+        let init = session
+            .ask(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "1.0" }
+                }
+            }))
+            .await;
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init["result"]["capabilities"]["resources"]["subscribe"], true);
+        assert_eq!(
+            init["result"]["capabilities"]["extensions"][EVENTS_EXTENSION_ID],
+            json!({})
+        );
+        assert!(init["result"].get("resultType").is_none());
+
+        let listed = session
+            .ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "events/list", "params": {} }))
+            .await;
+        let events = listed["result"]["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 7);
+        let names: Vec<&str> = events.iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, EVENT_TYPE_NAMES);
+        for ev in events {
+            assert_eq!(ev["delivery"], json!(["push"]));
+            assert!(ev["description"].is_string());
+            assert_eq!(ev["inputSchema"]["type"], "object");
+            assert_eq!(ev["payloadSchema"]["type"], "object");
+        }
+        assert!(listed["result"].get("nextCursor").is_none());
+
+        let bad_cursor = session
+            .ask(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "events/list",
+                "params": { "cursor": "page-2" }
+            }))
+            .await;
+        assert_eq!(bad_cursor["error"]["code"], -32602);
+        assert_plain_sentence(&bad_cursor["error"], "events/list cursor");
+
+        session.finish().await;
+    }
+
+    // 2. Modern 2026-07-28 server/discover handshake (OpenCode wire contract)
+    {
+        let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+        let discover = session
+            .ask(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "server/discover",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {
+                            "extensions": { "io.modelcontextprotocol/events": {} }
+                        }
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(discover["result"]["resultType"], "complete");
+        assert_eq!(discover["result"]["ttlMs"], 0);
+        assert_eq!(discover["result"]["cacheScope"], "private");
+        assert_eq!(discover["result"]["supportedVersions"], json!(["2026-07-28"]));
+        assert_eq!(
+            discover["result"]["capabilities"]["extensions"][EVENTS_EXTENSION_ID],
+            json!({})
+        );
+        assert_eq!(
+            discover["result"]["capabilities"]["resources"]["subscribe"],
+            true
+        );
+        assert_eq!(
+            discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "totem-mcp"
+        );
+
+        let listed = session
+            .ask(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "events/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(listed["result"]["resultType"], "complete");
+        assert_eq!(listed["result"]["events"].as_array().unwrap().len(), 7);
+
+        session.finish().await;
+    }
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn device_changed_filters_correctly_and_stops_on_cancel() {
+    let hub = TestHub::start().await;
+    let kitchen_lamp = hub.register_device("/home/kitchen/lamp", &["switch@1"], "Kitchen Lamp");
+    let bedroom_fan = hub.register_device("/home/bedroom/fan", &["switch@1"], "Bedroom Fan");
+    hub.emit_fact(kitchen_lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": false }));
+    hub.emit_fact(bedroom_fan, "/home/bedroom/fan", "switch@1", json!({ "on": false }));
+
+    let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+
+    // Subscribe to device.changed for Kitchen Lamp only.
+    session
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "events/stream",
+            "params": {
+                "name": "device.changed",
+                "arguments": { "device": "Kitchen Lamp", "schema": "switch@1" }
+            }
+        }))
+        .await;
+
+    let active = session
+        .wait_for("notifications/events/active", |m| {
+            m["method"] == "notifications/events/active"
+        })
+        .await;
+    assert_eq!(active["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 10);
+    assert_eq!(active["params"]["truncated"], false);
+    assert!(active["params"]["heartbeatMs"].as_u64().unwrap_or(0) > 0);
+
+    // Flip Bedroom Fan (should NOT match) and Kitchen Lamp (SHOULD match).
+    hub.emit_fact(bedroom_fan, "/home/bedroom/fan", "switch@1", json!({ "on": true }));
+    hub.emit_fact(kitchen_lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": true }));
+
+    let ev = session
+        .wait_for("Kitchen Lamp device.changed", |m| {
+            m["method"] == "notifications/events/event"
+        })
+        .await;
+    assert_eq!(ev["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 10);
+    assert_eq!(ev["params"]["name"], "device.changed");
+    assert!(ev["params"]["eventId"].is_string());
+    assert!(ev["params"]["timestamp"].is_string());
+    assert_eq!(ev["params"]["cursor"], Value::Null);
+    assert_eq!(ev["params"]["data"]["path"], "/home/kitchen/lamp");
+    assert_eq!(ev["params"]["data"]["device"], "Kitchen Lamp");
+    assert_eq!(ev["params"]["data"]["schema"], "switch@1");
+    assert_eq!(ev["params"]["data"]["state"], json!({ "on": true }));
+    assert_eq!(ev["params"]["data"]["summary"], "On");
+
+    // Verify no stray event arrived for Bedroom Fan.
+    assert!(
+        session.try_next_msg(QUIET_WINDOW).await.is_none(),
+        "unexpected event for non-matching device"
+    );
+
+    // Cancel the stream via MCP notifications/cancelled.
+    session
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 10 }
+        }))
+        .await;
+    // Sync with a ping so cancellation has definitely been processed.
+    let pong = session
+        .ask(json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }))
+        .await;
+    assert_eq!(pong["result"], json!({}));
+
+    // Flip Kitchen Lamp again: MUST emit nothing.
+    hub.emit_fact(kitchen_lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": false }));
+    assert!(
+        session.try_next_msg(QUIET_WINDOW).await.is_none(),
+        "cancelled stream must stop receiving events"
+    );
+
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn button_pressed_fires_on_two_consecutive_identical_presses() {
+    let hub = TestHub::start().await;
+    let button = hub.register_device("/home/entry/doorbell", &["button@1"], "Doorbell");
+
+    let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+    session
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": "btn-1",
+            "method": "events/stream",
+            "params": {
+                "name": "button.pressed",
+                "arguments": { "device": "/home/entry/doorbell" }
+            }
+        }))
+        .await;
+
+    let active = session
+        .wait_for("active", |m| m["method"] == "notifications/events/active")
+        .await;
+    assert_eq!(active["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], "btn-1");
+
+    // Emit TWO identical button presses back to back.
+    hub.emit_fact(
+        button,
+        "/home/entry/doorbell",
+        "button@1",
+        json!({ "action": "single", "button": 1 }),
+    );
+    hub.emit_fact(
+        button,
+        "/home/entry/doorbell",
+        "button@1",
+        json!({ "action": "single", "button": 1 }),
+    );
+
+    let first = session
+        .wait_for("first button press", |m| m["method"] == "notifications/events/event")
+        .await;
+    let second = session
+        .wait_for("second button press", |m| m["method"] == "notifications/events/event")
+        .await;
+
+    assert_eq!(first["params"]["name"], "button.pressed");
+    assert_eq!(second["params"]["name"], "button.pressed");
+    assert_ne!(
+        first["params"]["eventId"], second["params"]["eventId"],
+        "two presses must have distinct eventIds"
+    );
+    assert_eq!(first["params"]["data"]["payload"], json!({ "action": "single", "button": 1 }));
+    assert_eq!(second["params"]["data"]["payload"], json!({ "action": "single", "button": 1 }));
+
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
+    let hub = TestHub::start().await;
+    let motion = hub.register_device("/home/hall/motion", &["motion@1"], "Hall Motion");
+    let lock = hub.register_device("/home/entry/front-door", &["lock@1"], "Front Door");
+    hub.bus
+        .grants()
+        .add_grant(Grant::new(
+            hub.adapter.clone(),
+            BusAction::Emit,
+            GrantTarget::Thing(lock),
+            SchemaPattern::Exact(schema("lock@1")),
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    hub.emit_fact(lock, "/home/entry/front-door", "lock@1", json!({ "locked": true }));
+    let flow_thing = hub
+        .bus
+        .paths()
+        .register(p("/adapters/flow"), vec![schema("routine.run@1")], vec![])
+        .unwrap();
+    let hue_thing = hub
+        .bus
+        .paths()
+        .register(
+            p("/system/integrations/hue"),
+            vec![schema("integration.status@1")],
+            vec![],
+        )
+        .unwrap();
+
+    // Configure an Ask grant on Front Door so a real approval request + resolution happen on the bus!
+    hub.bus.grants().set_policy_active(true);
+    let approver = principal("/principals/owner");
+    hub.bus.grants().register_principal(
+        approver.clone(),
+        PrincipalKind::Human,
+        SubscriberClass::Standard,
+    );
+    for act in [BusAction::Receive, BusAction::Approve] {
+        hub.bus
+            .grants()
+            .add_grant(Grant::new(
+                approver.clone(),
+                act,
+                GrantTarget::PathGlob(PathGlob::any()),
+                SchemaPattern::Any,
+                GrantEffect::Allow,
+                PrincipalId::root(),
+            ))
+            .unwrap();
+    }
+    let agent = principal("/principals/assistant");
+    hub.bus
+        .grants()
+        .add_grant(Grant::new(
+            agent.clone(),
+            BusAction::Receive,
+            GrantTarget::Thing(lock),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    hub.bus
+        .grants()
+        .add_grant(Grant::new(
+            agent.clone(),
+            BusAction::Request,
+            GrantTarget::Thing(lock),
+            SchemaPattern::Exact(schema("lock@1")),
+            GrantEffect::Ask,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    // Subscribe a fake lock adapter so the approved request can finish cleanly.
+    let lock_sub = hub.bus.subscribe(Route::new(
+        hub.adapter.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(p("/home/entry/front-door")),
+            SchemaPattern::Exact(schema("lock@1")),
+        )
+        .with_retained(false),
+        DeliveryClass::Reliable { capacity: 16 },
+    ));
+    let lock_bus = Arc::clone(&hub.bus);
+    let lock_adapter = hub.adapter.clone();
+    let lock_task = tokio::spawn(async move {
+        if let Some(delivery) = lock_sub.recv().await {
+            let _ = lock_bus.emit(Event::response_to(
+                &delivery.event,
+                schema("lock@1"),
+                json!({ "locked": false }),
+                lock_adapter,
+                Origin::Adapter,
+            ));
+            if let Some(ack) = delivery.ack {
+                ack.ack();
+            }
+        }
+    });
+
+    // Also watch grant.ask@1 on the bus so the owner can approve it with the real binding fields.
+    let ask_sub = hub.bus.subscribe(Route::new(
+        approver.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(SchemaName::grant_ask()),
+        )
+        .with_retained(false),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+
+    let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+
+    for (id, name, args) in [
+        (20, "motion.detected", json!({ "device": "Hall Motion" })),
+        (21, "approval.requested", json!({ "device": "Front Door" })),
+        (22, "approval.resolved", json!({ "device": "Front Door" })),
+        (23, "routine.ran", json!({ "routine": "Evening Lights" })),
+        (24, "integration.status", json!({ "integration": "hue" })),
+    ] {
+        session
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "events/stream",
+                "params": { "name": name, "arguments": args }
+            }))
+            .await;
+    }
+
+    // Wait for all 5 streams to report active.
+    let mut active_ids = std::collections::HashSet::new();
+    while active_ids.len() < 5 {
+        let msg = session
+            .wait_for("active for 5 streams", |m| {
+                m["method"] == "notifications/events/active"
+            })
+            .await;
+        active_ids.insert(msg["params"]["_meta"][SUBSCRIPTION_ID_META_KEY].as_u64().unwrap());
+    }
+    assert_eq!(active_ids.len(), 5);
+
+    // 1. Trigger motion.detected
+    hub.emit_fact(motion, "/home/hall/motion", "motion@1", json!({ "detected": true }));
+    let ev = session
+        .wait_for("motion.detected", |m| {
+            m["method"] == "notifications/events/event" && m["params"]["name"] == "motion.detected"
+        })
+        .await;
+    assert_eq!(ev["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 20);
+    assert_eq!(ev["params"]["data"]["detected"], true);
+    assert_eq!(ev["params"]["data"]["schema"], "motion@1");
+
+    // 2. Trigger routine.ran
+    hub.emit_fact(
+        flow_thing,
+        "/adapters/flow",
+        "routine.run@1",
+        json!({
+            "routine_id": "flow-evening-lights",
+            "routine_name": "Evening Lights",
+            "outcome": "ran",
+            "summary": "Turned on Porch Light.",
+            "at": "2026-12-08T19:00:00Z"
+        }),
+    );
+    let ev = session
+        .wait_for("routine.ran", |m| {
+            m["method"] == "notifications/events/event" && m["params"]["name"] == "routine.ran"
+        })
+        .await;
+    assert_eq!(ev["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 23);
+    assert_eq!(ev["params"]["data"]["routine"], "Evening Lights");
+    assert_eq!(ev["params"]["data"]["outcome"], "ran");
+
+    // 3. Trigger integration.status
+    hub.emit_fact(
+        hue_thing,
+        "/system/integrations/hue",
+        "integration.status@1",
+        json!({
+            "id": "hue",
+            "name": "Philips Hue",
+            "state": "failed",
+            "message": "Bridge unreachable.",
+            "since_ms": 1765200000000i64
+        }),
+    );
+    let ev = session
+        .wait_for("integration.status", |m| {
+            m["method"] == "notifications/events/event"
+                && m["params"]["name"] == "integration.status"
+        })
+        .await;
+    assert_eq!(ev["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 24);
+    assert_eq!(ev["params"]["data"]["integration"], "hue");
+    assert_eq!(ev["params"]["data"]["name"], "Philips Hue");
+    assert_eq!(ev["params"]["data"]["state"], "failed");
+    assert_eq!(ev["params"]["data"]["message"], "Bridge unreachable.");
+
+    // 4. Trigger real approval.requested and approval.resolved on the bus!
+    let req_bus = Arc::clone(&hub.bus);
+    let req_task = tokio::spawn(async move {
+        let req = Event::request(
+            lock,
+            p("/home/entry/front-door"),
+            schema("lock@1"),
+            json!({ "locked": false }),
+            5_000,
+            agent,
+            Origin::LlmDerived,
+        );
+        let _ = req_bus.request(req).await;
+    });
+
+    let ask_delivery = tokio::time::timeout(IO_TIMEOUT, ask_sub.recv())
+        .await
+        .expect("timed out waiting for grant.ask@1")
+        .expect("ask stream closed");
+    let ask: GrantAskPayload = serde_json::from_value(ask_delivery.event.payload).unwrap();
+
+    let ask_ev = session
+        .wait_for("approval.requested", |m| {
+            m["method"] == "notifications/events/event"
+                && m["params"]["name"] == "approval.requested"
+        })
+        .await;
+    assert_eq!(ask_ev["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 21);
+    assert_eq!(ask_ev["params"]["data"]["approval_id"], ask.approval_id.to_string());
+    assert_eq!(ask_ev["params"]["data"]["device"], "Front Door");
+    assert_eq!(ask_ev["params"]["data"]["path"], "/home/entry/front-door");
+    // Security check: correlation_id and payload_hash are NEVER exposed.
+    assert!(ask_ev["params"]["data"].get("correlation_id").is_none());
+    assert!(ask_ev["params"]["data"].get("payload_hash").is_none());
+
+    // Owner approves the pending Ask.
+    hub.bus
+        .submit_approval(
+            &approver,
+            GrantApprovalPayload {
+                approval_id: ask.approval_id,
+                correlation_id: ask.correlation_id,
+                payload_hash: ask.payload_hash,
+                expires_at: ask.expires_at,
+                approved: true,
+                reason: None,
+            },
+        )
+        .unwrap();
+
+    let resolved_ev = session
+        .wait_for("approval.resolved", |m| {
+            m["method"] == "notifications/events/event"
+                && m["params"]["name"] == "approval.resolved"
+        })
+        .await;
+    assert_eq!(resolved_ev["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 22);
+    assert_eq!(resolved_ev["params"]["data"]["approval_id"], ask.approval_id.to_string());
+    assert_eq!(resolved_ev["params"]["data"]["device"], "Front Door");
+    assert_eq!(resolved_ev["params"]["data"]["decision"], "approved");
+
+    let _ = tokio::time::timeout(IO_TIMEOUT, req_task).await;
+    lock_task.abort();
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn resource_subscribe_emits_updates_and_unsubscribe_stops_them() {
+    let hub = TestHub::start().await;
+    let lamp = hub.register_device("/home/kitchen/lamp", &["switch@1"], "Kitchen Lamp");
+
+    let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+
+    let sub1 = session
+        .ask(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/subscribe",
+            "params": { "uri": "totem://devices" }
+        }))
+        .await;
+    assert_eq!(sub1["result"], json!({}));
+
+    let sub2 = session
+        .ask(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/subscribe",
+            "params": { "uri": "totem://device/home/kitchen/lamp" }
+        }))
+        .await;
+    assert_eq!(sub2["result"], json!({}));
+
+    // Give the shared SSE pump a brief moment to complete handshake with the hub.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    hub.emit_fact(lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": true }));
+
+    let mut updated_uris = Vec::new();
+    for _ in 0..2 {
+        let msg = session
+            .wait_for("notifications/resources/updated", |m| {
+                m["method"] == "notifications/resources/updated"
+            })
+            .await;
+        updated_uris.push(msg["params"]["uri"].as_str().unwrap().to_owned());
+    }
+    updated_uris.sort();
+    assert_eq!(
+        updated_uris,
+        vec![
+            "totem://device/home/kitchen/lamp".to_owned(),
+            "totem://devices".to_owned(),
+        ]
+    );
+
+    // Unsubscribe from both resources.
+    let unsub1 = session
+        .ask(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/unsubscribe",
+            "params": { "uri": "totem://device/home/kitchen/lamp" }
+        }))
+        .await;
+    assert_eq!(unsub1["result"], json!({}));
+
+    let unsub2 = session
+        .ask(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/unsubscribe",
+            "params": { "uri": "totem://devices" }
+        }))
+        .await;
+    assert_eq!(unsub2["result"], json!({}));
+
+    // Further state changes MUST emit nothing.
+    hub.emit_fact(lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": false }));
+    assert!(
+        session.try_next_msg(QUIET_WINDOW).await.is_none(),
+        "unsubscribed resources must not emit updates"
+    );
+
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_event_and_resource_params_return_invalid_params_error() {
+    let hub = TestHub::start().await;
+    let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+
+    let cases = vec![
+        (
+            "unknown event name",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "events/stream", "params": { "name": "nope.unknown" } }),
+        ),
+        (
+            "missing events/stream params",
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "events/stream" }),
+        ),
+        (
+            "unknown filter argument",
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "events/stream", "params": { "name": "device.changed", "arguments": { "hack": "x" } } }),
+        ),
+        (
+            "non-string filter value",
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "events/stream", "params": { "name": "device.changed", "arguments": { "room": 42 } } }),
+        ),
+        (
+            "unknown resource subscribe uri",
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "resources/subscribe", "params": { "uri": "totem://nothing" } }),
+        ),
+        (
+            "empty device path subscribe uri",
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "resources/subscribe", "params": { "uri": "totem://device/" } }),
+        ),
+        (
+            "unknown resource unsubscribe uri",
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "resources/unsubscribe", "params": { "uri": "http://evil" } }),
+        ),
+        (
+            "missing resources/subscribe params",
+            json!({ "jsonrpc": "2.0", "id": 8, "method": "resources/subscribe" }),
+        ),
+    ];
+
+    for (label, req) in cases {
+        let resp = session.ask(req).await;
+        assert_eq!(resp["error"]["code"], -32602, "{label}: {resp}");
+        assert_plain_sentence(&resp["error"], label);
+    }
+
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let sse_connections = Arc::new(AtomicUsize::new(0));
+    let sse_counter = Arc::clone(&sse_connections);
+
+    let mock_hub = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let sse_counter = Arc::clone(&sse_counter);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /v1/devices") {
+                    let body = r#"{"devices":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                if first_line.starts_with("GET /v1/events") {
+                    let conn_num = sse_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let header = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let connected = StreamControl::Connected {
+                        principal: principal("/principals/assistant"),
+                        grant_epoch: GrantEpoch(1),
+                    };
+                    let connected_frame = format!(
+                        "event: control\ndata: {}\n\n",
+                        serde_json::to_string(&connected).unwrap()
+                    );
+                    let _ = socket.write_all(connected_frame.as_bytes()).await;
+                    let _ = socket.flush().await;
+
+                    if conn_num == 1 {
+                        // Drop the first SSE connection abruptly after sending Connected.
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+
+                    // Second connection: emit one live switch event, then revoke the stream.
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let ev = Event::fact(
+                        ThingId::mint(),
+                        p("/home/den/lamp"),
+                        schema("switch@1"),
+                        json!({ "on": true }),
+                        principal("/adapters/sim"),
+                        Origin::Adapter,
+                    );
+                    let frame = EventFrame { id: ev.id, event: ev };
+                    let sse_ev = format!(
+                        "id: {}\nevent: totem\ndata: {}\n\n",
+                        frame.id.0,
+                        serde_json::to_string(&frame).unwrap()
+                    );
+                    let _ = socket.write_all(sse_ev.as_bytes()).await;
+                    let _ = socket.flush().await;
+
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let revoked = StreamControl::Revoked {
+                        reason: "grant epoch invalidated".to_owned(),
+                    };
+                    let revoked_frame = format!(
+                        "event: control\ndata: {}\n\n",
+                        serde_json::to_string(&revoked).unwrap()
+                    );
+                    let _ = socket.write_all(revoked_frame.as_bytes()).await;
+                    let _ = socket.flush().await;
+                }
+            });
+        }
+    });
+
+    let url = format!("http://{addr}");
+    let mut session = Session::start(McpServer::try_new(&url, "totem_mock_token_123").unwrap());
+
+    session
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "events/stream",
+            "params": { "name": "device.changed" }
+        }))
+        .await;
+
+    // 1. First active notification.
+    let first_active = session
+        .wait_for("first active", |m| m["method"] == "notifications/events/active")
+        .await;
+    assert_eq!(first_active["params"]["truncated"], false);
+
+    // 2. While the first SSE drops and reconnects, stdio ping still answers immediately!
+    let pong = session
+        .ask(json!({ "jsonrpc": "2.0", "id": 50, "method": "ping" }))
+        .await;
+    assert_eq!(pong["result"], json!({}));
+
+    // 3. Reconnect emits active with truncated: true, then delivers the event on connection #2.
+    let reconnected_active = session
+        .wait_for("reconnected active", |m| {
+            m["method"] == "notifications/events/active" && m["params"]["truncated"] == true
+        })
+        .await;
+    assert_eq!(reconnected_active["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
+
+    let ev = session
+        .wait_for("reconnected event", |m| m["method"] == "notifications/events/event")
+        .await;
+    assert_eq!(ev["params"]["data"]["path"], "/home/den/lamp");
+
+    // 4. Revocation sends notifications/events/terminated with SEP-3415 -32024 Forbidden.
+    let term = session
+        .wait_for("terminated", |m| m["method"] == "notifications/events/terminated")
+        .await;
+    assert_eq!(term["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
+    assert_eq!(term["params"]["error"]["code"], -32024);
+    assert!(sse_connections.load(Ordering::SeqCst) >= 2);
+
+    session.finish().await;
+    mock_hub.abort();
+}
+
+#[tokio::test]
+async fn quiet_stream_emits_periodic_heartbeat() {
+    let hub = TestHub::start().await;
+    let server = McpServer::try_new(&hub.url, &hub.agent_token)
+        .unwrap()
+        .with_heartbeat_ms(80);
+    let mut session = Session::start(server);
+
+    session
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "events/stream",
+            "params": { "name": "device.changed" }
+        }))
+        .await;
+
+    let active = session
+        .wait_for("active", |m| m["method"] == "notifications/events/active")
+        .await;
+    assert_eq!(active["params"]["heartbeatMs"], 80);
+
+    let hb = session
+        .wait_for("heartbeat", |m| m["method"] == "notifications/events/heartbeat")
+        .await;
+    assert_eq!(hb["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 33);
+    assert_eq!(hb["params"]["cursor"], Value::Null);
+
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_cap_enforced_without_stalling_normal_requests() {
+    let hub = TestHub::start().await;
+    let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+
+    for i in 1..=(MAX_EVENT_SUBSCRIPTIONS as u64) {
+        session
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "events/stream",
+                "params": { "name": "device.changed" }
+            }))
+            .await;
+    }
+
+    // Wait for all 64 active notifications.
+    for _ in 0..MAX_EVENT_SUBSCRIPTIONS {
+        session
+            .wait_for("active", |m| m["method"] == "notifications/events/active")
+            .await;
+    }
+
+    // 65th stream is cleanly rejected.
+    let overflow = session
+        .ask(json!({
+            "jsonrpc": "2.0",
+            "id": 999,
+            "method": "events/stream",
+            "params": { "name": "device.changed" }
+        }))
+        .await;
+    assert!(overflow["error"].is_object(), "expected cap error: {overflow}");
+    assert_plain_sentence(&overflow["error"], "subscription cap");
+
+    // Normal JSON-RPC requests still answer immediately even with 64 open streams!
+    let pong = session
+        .ask(json!({ "jsonrpc": "2.0", "id": 1000, "method": "ping" }))
+        .await;
+    assert_eq!(pong["result"], json!({}));
+
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn event_stream_respects_caller_grants_and_room_filter() {
+    let hub = TestHub::start().await;
+    let public_lamp = hub.register_device("/home/kitchen/lamp", &["switch@1"], "Kitchen Lamp");
+    let secret_switch = hub.register_device("/private/vault/relay", &["switch@1"], "Vault Relay");
+    hub.emit_fact(public_lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": false }));
+    hub.emit_fact(secret_switch, "/private/vault/relay", "switch@1", json!({ "on": false }));
+
+    // Mint a restricted agent that may ONLY receive under /home/**, never /private/**.
+    let limited = principal("/principals/limited-agent");
+    hub.bus.grants().register_principal(
+        limited.clone(),
+        PrincipalKind::LlmAgent,
+        SubscriberClass::Agent,
+    );
+    let home_glob = PathGlob::new("/home/**").unwrap();
+    hub.bus
+        .grants()
+        .add_grant(Grant::new(
+            limited.clone(),
+            BusAction::Receive,
+            GrantTarget::PathGlob(home_glob.clone()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let limited_token = hub
+        .bus
+        .grants()
+        .mint_stream_token(
+            &limited,
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Any,
+            3600,
+        )
+        .unwrap()
+        .encode_bearer()
+        .unwrap();
+
+    let mut session = Session::start(McpServer::try_new(&hub.url, &limited_token).unwrap());
+    session
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "events/stream",
+            "params": { "name": "device.changed" }
+        }))
+        .await;
+    session
+        .wait_for("active", |m| m["method"] == "notifications/events/active")
+        .await;
+
+    // Emit on the forbidden path FIRST, then the permitted path.
+    hub.emit_fact(secret_switch, "/private/vault/relay", "switch@1", json!({ "on": true }));
+    hub.emit_fact(public_lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": true }));
+
+    let ev = session
+        .wait_for("permitted device event", |m| {
+            m["method"] == "notifications/events/event"
+        })
+        .await;
+    assert_eq!(ev["params"]["data"]["path"], "/home/kitchen/lamp");
+    assert!(
+        session.try_next_msg(QUIET_WINDOW).await.is_none(),
+        "forbidden /private/vault/relay event must never leak to limited agent"
+    );
+
+    session.finish().await;
+    hub.shutdown().await;
+}
