@@ -13,16 +13,18 @@ totemd backup verify --passphrase-stdin --archive ~/totem-backups/before-upgrade
 
 The hub's data files carry no schema version marker, so a backup is how you roll back cleanly.
 
-## From a release archive
+## Installer script
 
-Download and extract the new archive from
-[GitHub Releases](https://github.com/anomalyco/totem/releases/latest) over your install prefix:
+Re-run the installer to download, verify, and atomically replace `~/.totem` with the latest
+release:
 
 ```sh
-mkdir -p ~/.local && curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
+curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash
 ```
 
-Restart `totemd` and reload the app in your browser.
+Pass `--app` on Apple Silicon Macs to update `Totem.app` at the same time, or
+`--channel stable|beta|dev` to switch channels. Restart `totemd` and reload the app in your
+browser.
 
 ## Docker
 

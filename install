@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+# Installs Totem (totemd, totem, totem-mcp, web app, and deploy files) into ~/.totem
+# (override with TOTEM_INSTALL_DIR). Pass --app on Apple Silicon Macs for Totem.app.
+set -euo pipefail
+
+MUTED=''; RED=''; NC=''
+if [ -t 1 ]; then MUTED='\033[0;2m'; RED='\033[0;31m'; NC='\033[0m'; fi
+
+fail() { printf '%b\n' "${RED}totem install: $*${NC}" >&2; exit 1; }
+info() { printf '%b\n' "$*"; }
+
+usage() {
+  cat <<'USAGE'
+Totem installer
+
+Usage: install [options]
+
+Options:
+  -h, --help                Show this help message
+      --channel <channel>   Release channel: dev (default while experimental), beta, or stable
+                            (`latest` aliases `stable`)
+  -v, --version <version>   Install a specific GitHub Release version (for example 0.1.0)
+      --archive <path>      Install from a local release tarball instead of downloading
+      --app                 Also install Totem.app on Apple Silicon macOS (macos-arm64)
+      --no-modify-path      Do not modify shell config files (.zshrc, .bashrc, etc.)
+      --dry-run             Resolve and print download metadata without installing
+
+Environment:
+  TOTEM_INSTALL_DIR         Install directory (default: ~/.totem)
+  TOTEM_APP_DIR             Folder for Totem.app with --app (default: /Applications or ~/Applications)
+  TOTEM_CHANNEL             Default release channel when --channel is not passed (default: dev)
+  TOTEM_RELEASE_SERVICE     Release service base URL (default: https://anoma.ly/release)
+
+Examples:
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash -s -- --app
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash -s -- --channel stable
+USAGE
+}
+
+tmp_dir=""; stage_dir=""; app_stage=""
+cleanup() {
+  local rc=$?
+  if [ -n "${tmp_dir:-}" ]; then rm -rf "$tmp_dir"; fi
+  if [ -n "${stage_dir:-}" ]; then rm -rf "$stage_dir"; fi
+  if [ -n "${app_stage:-}" ]; then rm -rf "$app_stage"; fi
+  return "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+channel="${TOTEM_CHANNEL:-dev}"
+requested_version=""
+archive_path=""
+install_app=false
+no_modify_path=false
+dry_run=false
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --channel) [ $# -ge 2 ] && [ -n "${2:-}" ] || fail "--channel requires an argument"; channel="$2"; shift 2 ;;
+    --channel=*) channel="${1#*=}"; shift ;;
+    -v|--version) [ $# -ge 2 ] && [ -n "${2:-}" ] || fail "--version requires a version argument"; requested_version="$2"; shift 2 ;;
+    --version=*) requested_version="${1#*=}"; shift ;;
+    --archive) [ $# -ge 2 ] && [ -n "${2:-}" ] || fail "--archive requires a file path"; archive_path="$2"; shift 2 ;;
+    --archive=*) archive_path="${1#*=}"; shift ;;
+    --app) install_app=true; shift ;;
+    --no-modify-path) no_modify_path=true; shift ;;
+    --dry-run) dry_run=true; shift ;;
+    *) fail "unknown option: $1 (run with --help for usage)" ;;
+  esac
+done
+
+case "$channel" in
+  latest) channel="stable" ;;
+  stable|beta|dev) ;;
+  *) fail "unknown channel '$channel' (expected stable, beta, or dev)" ;;
+esac
+
+if [ -n "$requested_version" ]; then
+  requested_version="${requested_version#v}"
+  [ -n "$requested_version" ] || fail "--version requires a version (for example 0.1.0)"
+fi
+if [ -n "$archive_path" ] && [ "$install_app" = true ]; then
+  fail "--app cannot be combined with --archive"
+fi
+
+install_dir="${TOTEM_INSTALL_DIR:-$HOME/.totem}"
+[ -n "$install_dir" ] || fail "TOTEM_INSTALL_DIR must not be empty"
+while [ "$install_dir" != "/" ] && [ "${install_dir%/}" != "$install_dir" ]; do install_dir="${install_dir%/}"; done
+case "$install_dir" in /*) ;; *) install_dir="$PWD/$install_dir" ;; esac
+if [ "$install_dir" = "/" ] || [ "$install_dir" = "${HOME%/}" ]; then
+  fail "refusing to install into $install_dir"
+fi
+
+detect_target() {
+  local raw_os raw_arch os arch rosetta
+  raw_os=$(uname -s)
+  case "$raw_os" in
+    Darwin*) os="macos" ;;
+    Linux*) os="linux" ;;
+    *) fail "unsupported OS: $raw_os (supported: macOS, Linux)" ;;
+  esac
+  raw_arch=$(uname -m)
+  case "$raw_arch" in
+    x86_64|amd64) arch="x64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) fail "unsupported architecture: $raw_arch (supported: x64, arm64)" ;;
+  esac
+  if [ "$os" = "macos" ] && [ "$arch" = "x64" ]; then
+    rosetta=$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)
+    if [ "$rosetta" = "1" ]; then arch="arm64"; fi
+  fi
+  target="${os}-${arch}"
+}
+
+json_field() {
+  case "$2" in
+    *"\"$1\":"*) printf '%s' "${2#*\""$1"\":}" | sed -e 's/^"//' -e 's/[",}].*//' ;;
+  esac
+}
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else fail "sha256sum, shasum, or openssl is required to verify downloads"
+  fi
+}
+
+verify_sha256() {
+  local file="$1" expected="$2" label="$3" actual
+  expected=$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "missing or invalid sha256 for $label"
+  actual=$(sha256_file "$file" | tr '[:upper:]' '[:lower:]')
+  [ "$actual" = "$expected" ] || fail "checksum mismatch for $label (expected $expected, got $actual)"
+}
+
+verify_size() {
+  local file="$1" expected="$2" label="$3" actual
+  [[ "$expected" =~ ^[0-9]+$ ]] || fail "missing or invalid size for $label"
+  actual=$(wc -c < "$file" | tr -d '[:space:]')
+  [ "$actual" = "$expected" ] || fail "size mismatch for $label (expected $expected bytes, got $actual bytes)"
+}
+
+fetch_release_artifact() {
+  local artifact="$1" target_key="$2" out_file="$3"
+  local service origin manifest_url manifest_file http_status compact
+  local release_json version revoked targets target_json url expected_sha expected_size filename
+
+  service="${TOTEM_RELEASE_SERVICE:-https://anoma.ly/release}"
+  service="${service%/}"
+  origin=$(printf '%s' "$service" | sed -E 's#^(https?://[^/]+).*#\1#')
+  [[ "$origin" =~ ^https?://[^/]+$ ]] || fail "invalid TOTEM_RELEASE_SERVICE: $service"
+
+  manifest_url="${service}/totem/${artifact}/${channel}.json"
+  manifest_file="$tmp_dir/${artifact}-manifest.json"
+  http_status=$(curl -sS -L -A "totem/${channel}/install" -o "$manifest_file" -w '%{http_code}' "$manifest_url" || true)
+  if [ "$http_status" = "404" ]; then
+    if [ "$channel" != "dev" ]; then
+      fail "no $channel release published yet ($manifest_url). Try --channel dev"
+    fi
+    fail "no $channel release found at $manifest_url"
+  fi
+  [ "$http_status" = "200" ] || fail "failed to fetch $manifest_url (HTTP ${http_status:-error})"
+
+  compact=$(tr -d ' \t\r\n' < "$manifest_file")
+  if [ "$(json_field app "$compact")" != "totem" ] ||
+     [ "$(json_field artifact "$compact")" != "$artifact" ] ||
+     [ "$(json_field channel "$compact")" != "$channel" ]; then
+    fail "$manifest_url is not a valid totem $channel $artifact manifest"
+  fi
+
+  release_json="${compact#*\"release\":}"
+  [ "$release_json" != "$compact" ] || fail "manifest missing release object"
+  version=$(json_field version "$release_json")
+  [ -n "$version" ] || fail "manifest missing release version"
+
+  if [[ "$release_json" == *'"revoked_versions":['* ]]; then
+    revoked="${release_json#*\"revoked_versions\":[}"
+    revoked="${revoked%%]*}"
+    if [[ ",$revoked," == *",\"$version\","* ]]; then
+      fail "release $version on $channel channel has been revoked"
+    fi
+  fi
+
+  targets="${release_json#*\"targets\":}"
+  target_json="${targets#*\""$target_key"\":\{}"
+  [ "$target_json" != "$targets" ] || fail "the $channel $artifact release has no $target_key build"
+  target_json="${target_json%%\}*}"
+
+  url=$(json_field url "$target_json")
+  expected_sha=$(json_field sha256 "$target_json")
+  expected_size=$(json_field size "$target_json")
+  case "$url" in
+    https://*) ;;
+    http://*) [[ "$service" == http://* ]] || fail "refusing insecure http URL from https manifest: $url" ;;
+    /*) url="${origin}${url}" ;;
+    *) fail "unexpected download URL: $url" ;;
+  esac
+  [[ "$expected_size" =~ ^[0-9]+$ ]] || fail "manifest missing valid size for $artifact/$target_key"
+  [[ "$(printf '%s' "$expected_sha" | tr '[:upper:]' '[:lower:]')" =~ ^[0-9a-f]{64}$ ]] ||
+    fail "manifest missing valid sha256 for $artifact/$target_key"
+
+  resolved_version="$version"
+  if [ "$dry_run" = true ]; then
+    info "artifact=$artifact channel=$channel version=$version target=$target_key size=$expected_size sha256=$expected_sha url=$url"
+    return 0
+  fi
+
+  filename="${url##*/}"
+  info "${MUTED}Downloading${NC} $filename ${MUTED}($version, $channel)${NC}"
+  curl -fsSL -A "totem/${channel}/${version}/${artifact}" -o "$out_file" "$url" ||
+    fail "failed to download $url"
+  verify_size "$out_file" "$expected_size" "$filename"
+  verify_sha256 "$out_file" "$expected_sha" "$filename"
+}
+
+fetch_github_asset() {
+  local base_url="$1" sums_file="$2" out_file="$3"; shift 3
+  local candidate expected_sha="" asset_name=""
+  for candidate in "$@"; do
+    expected_sha=$(awk -v f="$candidate" '($2 == f || $2 == "*" f) { print $1; exit }' "$sums_file")
+    if [ -n "$expected_sha" ]; then asset_name="$candidate"; break; fi
+  done
+  [ -n "$asset_name" ] || fail "no matching checksum entry for $1 in SHA256SUMS"
+  if [ "$dry_run" = true ]; then
+    info "version=$requested_version asset=$asset_name sha256=$expected_sha url=${base_url}/${asset_name}"
+    return 0
+  fi
+  info "${MUTED}Downloading${NC} $asset_name ${MUTED}($requested_version)${NC}"
+  curl -fsSL -o "$out_file" "${base_url}/${asset_name}" || fail "failed to download ${base_url}/${asset_name}"
+  verify_sha256 "$out_file" "$expected_sha" "$asset_name"
+}
+
+swap_dir() {
+  local src="$1" dst="$2"
+  local backup="${dst}.old.$$"
+  if [ -e "$dst" ]; then
+    rm -rf "$backup"
+    mv "$dst" "$backup"
+    if mv "$src" "$dst"; then rm -rf "$backup"
+    else mv "$backup" "$dst" 2>/dev/null || true; fail "failed to replace $dst"
+    fi
+  else
+    mv "$src" "$dst"
+  fi
+}
+
+install_hub_archive() {
+  local archive="$1" extract_dir="$tmp_dir/extract" src_root="" parent_dir bin lic candidate count=0
+  mkdir -p "$extract_dir"
+  tar -xzf "$archive" -C "$extract_dir" || fail "failed to extract $archive"
+
+  if [ -f "$extract_dir/bin/totemd" ]; then
+    src_root="$extract_dir"
+  else
+    for candidate in "$extract_dir"/*/bin/totemd; do
+      if [ -f "$candidate" ]; then
+        src_root=$(dirname "$(dirname "$candidate")")
+        count=$((count + 1))
+      fi
+    done
+    [ "$count" -eq 1 ] || fail "archive does not contain expected bin/totemd layout"
+  fi
+
+  for bin in totemd totem totem-mcp; do
+    [ -f "$src_root/bin/$bin" ] || fail "archive is missing bin/$bin"
+  done
+  [ -f "$src_root/share/totem/ui/index.html" ] || fail "archive is missing share/totem/ui/index.html"
+
+  parent_dir=$(dirname "$install_dir")
+  mkdir -p "$parent_dir"
+  stage_dir=$(mktemp -d "$parent_dir/.totem-install.XXXXXX")
+  mkdir -p "$stage_dir/bin" "$stage_dir/share/totem"
+  for bin in totemd totem totem-mcp; do
+    cp "$src_root/bin/$bin" "$stage_dir/bin/$bin"
+    chmod 0755 "$stage_dir/bin/$bin"
+  done
+  cp -R "$src_root/share/totem/ui" "$stage_dir/share/totem/ui"
+  if [ -d "$src_root/deploy" ]; then cp -R "$src_root/deploy" "$stage_dir/deploy"; fi
+  for lic in LICENSE-APACHE LICENSE-MIT; do
+    if [ -f "$src_root/$lic" ]; then cp "$src_root/$lic" "$stage_dir/$lic"; fi
+  done
+
+  swap_dir "$stage_dir" "$install_dir"
+  stage_dir=""
+}
+
+install_desktop_zip() {
+  local zip_file="$1" extract_dir="$tmp_dir/app-extract" app_dir
+  mkdir -p "$extract_dir"
+  if command -v ditto >/dev/null 2>&1; then ditto -x -k "$zip_file" "$extract_dir" || fail "failed to extract $zip_file"
+  elif command -v unzip >/dev/null 2>&1; then unzip -q "$zip_file" -d "$extract_dir" || fail "failed to extract $zip_file"
+  else fail "ditto or unzip is required to install Totem.app"
+  fi
+  [ -d "$extract_dir/Totem.app" ] || fail "desktop archive does not contain Totem.app"
+
+  if [ -n "${TOTEM_APP_DIR:-}" ]; then app_dir="$TOTEM_APP_DIR"
+  elif [ -d "/Applications" ] && [ -w "/Applications" ]; then app_dir="/Applications"
+  else app_dir="$HOME/Applications"
+  fi
+  mkdir -p "$app_dir"
+
+  app_stage=$(mktemp -d "$app_dir/.totem-app.XXXXXX")
+  if command -v ditto >/dev/null 2>&1; then ditto "$extract_dir/Totem.app" "$app_stage/Totem.app"
+  else cp -R "$extract_dir/Totem.app" "$app_stage/Totem.app"
+  fi
+  swap_dir "$app_stage/Totem.app" "$app_dir/Totem.app"
+  rm -rf "$app_stage"
+  app_stage=""
+  installed_app_path="$app_dir/Totem.app"
+}
+
+configure_path() {
+  local bin_dir="$install_dir/bin" shell_name rc_file="" path_line candidate
+  local -a candidates=()
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
+    printf '%s\n' "$bin_dir" >> "$GITHUB_PATH"
+  fi
+  if [ "$no_modify_path" = true ] || [[ ":$PATH:" == *":$bin_dir:"* ]]; then return 0; fi
+
+  shell_name=$(basename "${SHELL:-sh}")
+  path_line="export PATH=\"$bin_dir:\$PATH\""
+  case "$shell_name" in
+    fish) path_line="fish_add_path \"$bin_dir\""; candidates=("$HOME/.config/fish/config.fish") ;;
+    zsh)  candidates=("${ZDOTDIR:-$HOME}/.zshrc" "${ZDOTDIR:-$HOME}/.zshenv") ;;
+    bash) candidates=("$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile") ;;
+    *)    candidates=("$HOME/.profile") ;;
+  esac
+  for candidate in "${candidates[@]}"; do
+    if [ -f "$candidate" ]; then rc_file="$candidate"; break; fi
+  done
+  if [ -z "$rc_file" ]; then
+    rc_file="${candidates[0]}"
+    mkdir -p "$(dirname "$rc_file")"
+    touch "$rc_file"
+  fi
+
+  if grep -Fxq "$path_line" "$rc_file" 2>/dev/null; then return 0; fi
+  if [ -w "$rc_file" ]; then
+    printf '\n# totem\n%s\n' "$path_line" >> "$rc_file"
+    path_updated="$rc_file"
+  else
+    info "Add Totem to your PATH manually: $path_line"
+  fi
+}
+
+command -v tar >/dev/null 2>&1 || fail "'tar' is required but not installed"
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/totem-install.XXXXXX")
+resolved_version=""
+installed_app_path=""
+path_updated=""
+
+if [ -n "$archive_path" ]; then
+  [ -f "$archive_path" ] || fail "archive not found: $archive_path"
+  resolved_version="local"
+  if [ "$dry_run" = true ]; then info "archive=$archive_path install_dir=$install_dir"; exit 0; fi
+  install_hub_archive "$archive_path"
+else
+  command -v curl >/dev/null 2>&1 || fail "'curl' is required but not installed"
+  detect_target
+  if [ "$install_app" = true ] && [ "$target" != "macos-arm64" ]; then
+    fail "--app is only available for macos-arm64 (detected $target)"
+  fi
+
+  hub_archive="$tmp_dir/totem-hub.tar.gz"
+  app_zip="$tmp_dir/Totem.zip"
+  if [ -n "$requested_version" ]; then
+    gh_base="${TOTEM_GITHUB_RELEASES_BASE:-https://github.com/anomalyco/totem/releases/download}"
+    gh_base="${gh_base%/}/v${requested_version}"
+    sums_file="$tmp_dir/SHA256SUMS"
+    curl -fsSL -o "$sums_file" "${gh_base}/SHA256SUMS" || fail "failed to fetch ${gh_base}/SHA256SUMS"
+    fetch_github_asset "$gh_base" "$sums_file" "$hub_archive" \
+      "totem-${requested_version}-${target}.tar.gz" "totem-${target}.tar.gz"
+    resolved_version="$requested_version"
+    if [ "$install_app" = true ]; then
+      fetch_github_asset "$gh_base" "$sums_file" "$app_zip" \
+        "totem-${requested_version}-macos-arm64.zip" "Totem.zip"
+    fi
+  else
+    fetch_release_artifact "hub" "$target" "$hub_archive"
+    hub_version="$resolved_version"
+    if [ "$install_app" = true ]; then
+      fetch_release_artifact "desktop" "macos-arm64" "$app_zip"
+    fi
+    resolved_version="$hub_version"
+  fi
+  if [ "$dry_run" = true ]; then exit 0; fi
+  install_hub_archive "$hub_archive"
+  if [ "$install_app" = true ]; then install_desktop_zip "$app_zip"; fi
+fi
+
+configure_path
+
+info ""
+info "Installed Totem ${resolved_version} to ${install_dir}"
+if [ -n "$installed_app_path" ]; then info "Installed desktop app to ${installed_app_path}"; fi
+if [ -n "$path_updated" ]; then
+  info "${MUTED}Added ${install_dir}/bin to PATH in ${path_updated} (run 'exec \$SHELL' or open a new terminal)${NC}"
+fi
+info "${MUTED}Start the hub:${NC} totemd"
+info "${MUTED}Get a sign-in link:${NC} totemd token"
