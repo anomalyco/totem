@@ -30,7 +30,7 @@ use totem_protocol::{
 use uuid::Uuid;
 
 use crate::jsonrpc::{
-    JsonRpcNotification, ERR_EVENT_FORBIDDEN, ERR_INTERNAL, ERR_INVALID_PARAMS,
+    JsonRpcNotification, ERR_EVENT_FORBIDDEN, ERR_EVENT_NOT_FOUND, ERR_INTERNAL, ERR_INVALID_PARAMS,
 };
 
 /// SEP-3415 capability extension key.
@@ -359,48 +359,66 @@ pub struct EventStreamRequest {
 }
 
 /// Parses and validates `events/stream` request params.
-pub fn parse_event_stream_params(params: &Option<Value>) -> Result<EventStreamRequest, String> {
+///
+/// Returns `ERR_EVENT_NOT_FOUND` (-32023) for unknown event names and `ERR_INVALID_PARAMS`
+/// (-32602) for malformed parameters or invalid filter arguments.
+pub fn parse_event_stream_params(
+    params: &Option<Value>,
+) -> Result<EventStreamRequest, (i32, String)> {
+    let invalid = |msg: String| (ERR_INVALID_PARAMS, msg);
     let Some(Value::Object(obj)) = params else {
-        return Err("An events/stream request needs params naming an event type.".to_owned());
+        return Err(invalid(
+            "An events/stream request needs params naming an event type.".to_owned(),
+        ));
     };
 
     for key in obj.keys() {
         if !matches!(key.as_str(), "name" | "arguments" | "cursor" | "maxAgeMs" | "_meta") {
-            return Err(format!(
+            return Err(invalid(format!(
                 "The parameter \"{}\" is not valid for events/stream.",
                 echo_short(key)
-            ));
+            )));
         }
     }
 
     let Some(name) = obj.get("name").and_then(Value::as_str) else {
-        return Err("An events/stream request needs the event name as text.".to_owned());
+        return Err(invalid(
+            "An events/stream request needs the event name as text.".to_owned(),
+        ));
     };
     if name.trim().is_empty() || name.chars().any(char::is_control) {
-        return Err("The event name must be plain text without control characters.".to_owned());
+        return Err(invalid(
+            "The event name must be plain text without control characters.".to_owned(),
+        ));
     }
 
     let requested_resume = match obj.get("cursor") {
         None | Some(Value::Null) => false,
         Some(Value::String(cursor)) => {
             if cursor.chars().count() > MAX_CURSOR_CHARS || cursor.chars().any(char::is_control) {
-                return Err("The cursor must be short plain text.".to_owned());
+                return Err(invalid("The cursor must be short plain text.".to_owned()));
             }
             !cursor.is_empty()
         }
-        Some(_) => return Err("The cursor must be text or null.".to_owned()),
+        Some(_) => return Err(invalid("The cursor must be text or null.".to_owned())),
     };
 
     if let Some(max_age) = obj.get("maxAgeMs") {
         if !max_age.is_null() && max_age.as_u64().is_none() {
-            return Err("maxAgeMs must be a whole number of milliseconds.".to_owned());
+            return Err(invalid(
+                "maxAgeMs must be a whole number of milliseconds.".to_owned(),
+            ));
         }
     }
 
     let args_map = match obj.get("arguments") {
         None | Some(Value::Null) => serde_json::Map::new(),
         Some(Value::Object(map)) => map.clone(),
-        Some(_) => return Err("The arguments for events/stream must be an object.".to_owned()),
+        Some(_) => {
+            return Err(invalid(
+                "The arguments for events/stream must be an object.".to_owned(),
+            ));
+        }
     };
 
     let filter = parse_event_filter(name, &args_map)?;
@@ -413,7 +431,7 @@ pub fn parse_event_stream_params(params: &Option<Value>) -> Result<EventStreamRe
 fn parse_event_filter(
     name: &str,
     args: &serde_json::Map<String, Value>,
-) -> Result<EventFilter, String> {
+) -> Result<EventFilter, (i32, String)> {
     let allowed: &[&str] = match name {
         "device.changed" => &["device", "room", "kind", "schema"],
         "button.pressed" | "motion.detected" => &["device", "room"],
@@ -421,41 +439,56 @@ fn parse_event_filter(
         "routine.ran" => &["routine"],
         "integration.status" => &["integration"],
         other => {
-            return Err(format!(
-                "There is no event type called \"{}\". Call events/list to see them.",
-                echo_short(other)
+            return Err((
+                ERR_EVENT_NOT_FOUND,
+                format!(
+                    "There is no event type called \"{}\". Call events/list to see them.",
+                    echo_short(other)
+                ),
             ));
         }
     };
 
     for key in args.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(format!(
-                "The filter \"{}\" is not valid for {}.",
-                echo_short(key),
-                name
+            return Err((
+                ERR_INVALID_PARAMS,
+                format!(
+                    "The filter \"{}\" is not valid for {}.",
+                    echo_short(key),
+                    name
+                ),
             ));
         }
     }
 
-    let opt_str = |key: &str| -> Result<Option<String>, String> {
+    let opt_str = |key: &str| -> Result<Option<String>, (i32, String)> {
         match args.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) => {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
-                    return Err(format!("The \"{key}\" filter must not be blank."));
+                    return Err((
+                        ERR_INVALID_PARAMS,
+                        format!("The \"{key}\" filter must not be blank."),
+                    ));
                 }
                 if trimmed.chars().count() > MAX_FILTER_CHARS
                     || trimmed.chars().any(char::is_control)
                 {
-                    return Err(format!(
-                        "The \"{key}\" filter must be plain text of at most {MAX_FILTER_CHARS} characters."
+                    return Err((
+                        ERR_INVALID_PARAMS,
+                        format!(
+                            "The \"{key}\" filter must be plain text of at most {MAX_FILTER_CHARS} characters."
+                        ),
                     ));
                 }
                 Ok(Some(trimmed.to_owned()))
             }
-            Some(_) => Err(format!("The \"{key}\" filter must be text.")),
+            Some(_) => Err((
+                ERR_INVALID_PARAMS,
+                format!("The \"{key}\" filter must be text."),
+            )),
         }
     };
 
@@ -590,6 +623,7 @@ struct StreamSub {
 struct HubState {
     streams: HashMap<String, StreamSub>,
     resources: HashSet<ResourceUri>,
+    pump_gen: u64,
     pump_running: bool,
     pump_connected: bool,
     pump_stop: Option<watch::Sender<bool>>,
@@ -723,19 +757,29 @@ impl EventHub {
             }
             guard.pump_handle.take()
         };
-        if let Some(handle) = handle {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        if let Some(mut handle) = handle {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
         }
     }
 
     fn start_pump_locked(self: &Arc<Self>, guard: &mut HubState) {
+        if let Some(old_handle) = guard.pump_handle.take() {
+            old_handle.abort();
+        }
+        guard.pump_gen = guard.pump_gen.wrapping_add(1);
+        let generation = guard.pump_gen;
         let (stop_tx, stop_rx) = watch::channel(false);
         guard.pump_running = true;
         guard.pump_connected = false;
         guard.pump_stop = Some(stop_tx);
         let hub = Arc::clone(self);
         let handle = tokio::spawn(async move {
-            hub.run_sse_pump(stop_rx).await;
+            hub.run_sse_pump(generation, stop_rx).await;
         });
         guard.pump_handle = Some(handle);
     }
@@ -909,12 +953,13 @@ impl EventHub {
         }
     }
 
-    async fn run_sse_pump(self: Arc<Self>, mut stop_rx: watch::Receiver<bool>) {
+    async fn run_sse_pump(self: Arc<Self>, generation: u64, mut stop_rx: watch::Receiver<bool>) {
         let mut backoff_ms = INITIAL_BACKOFF_MS;
         let mut devices = DeviceCache::default();
         let mut approvals = ApprovalCache::default();
         let mut seen_paths: HashSet<String> = HashSet::new();
         let mut reported_outage = false;
+        let mut out_closed = false;
 
         let query = EventStreamQuery {
             path_glob: Some("/**".to_owned()),
@@ -950,6 +995,7 @@ impl EventHub {
                             )
                             .await
                         {
+                            out_closed = true;
                             break;
                         }
                     }
@@ -1001,6 +1047,7 @@ impl EventHub {
                             )
                             .await
                         {
+                            out_closed = true;
                             break;
                         }
                     }
@@ -1019,12 +1066,16 @@ impl EventHub {
 
             {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.pump_gen != generation {
+                    break;
+                }
                 guard.pump_connected = true;
             }
             backoff_ms = INITIAL_BACKOFF_MS;
             reported_outage = false;
 
             if !self.flush_pending_active().await {
+                out_closed = true;
                 break;
             }
 
@@ -1033,6 +1084,7 @@ impl EventHub {
                     .dispatch_frame(&frame, &mut devices, &mut approvals, &mut seen_paths)
                     .await
                 {
+                    out_closed = true;
                     break;
                 }
             }
@@ -1052,14 +1104,17 @@ impl EventHub {
                     _ = stop_rx.changed() => break 'reconnect,
                     () = self.wake_pump.notified() => {
                         if !self.flush_pending_active().await {
+                            out_closed = true;
                             break 'reconnect;
                         }
                     }
                     _ = heartbeat.tick() => {
                         if !self.flush_pending_active().await {
+                            out_closed = true;
                             break 'reconnect;
                         }
                         if !self.send_heartbeats().await {
+                            out_closed = true;
                             break 'reconnect;
                         }
                     }
@@ -1067,9 +1122,11 @@ impl EventHub {
                         match maybe_msg {
                             Some(Ok(SseMessage::Event(frame))) => {
                                 if !self.flush_pending_active().await {
+                                    out_closed = true;
                                     break 'reconnect;
                                 }
                                 if !self.dispatch_frame(&frame, &mut devices, &mut approvals, &mut seen_paths).await {
+                                    out_closed = true;
                                     break 'reconnect;
                                 }
                             }
@@ -1082,6 +1139,7 @@ impl EventHub {
                             }
                             Some(Ok(SseMessage::Control(StreamControl::Lagged { .. }))) => {
                                 if !self.send_lagged_active().await {
+                                    out_closed = true;
                                     break 'reconnect;
                                 }
                             }
@@ -1092,6 +1150,7 @@ impl EventHub {
                                     if !self.notify_transient_disconnect(
                                         "Lost connection to the Totem hub; reconnecting.",
                                     ).await {
+                                        out_closed = true;
                                         break 'reconnect;
                                     }
                                 }
@@ -1110,9 +1169,18 @@ impl EventHub {
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pump_running = false;
-        guard.pump_connected = false;
-        guard.pump_stop = None;
+        if guard.pump_gen == generation {
+            guard.pump_running = false;
+            guard.pump_connected = false;
+            guard.pump_stop = None;
+            guard.pump_handle = None;
+            if !guard.shutdown
+                && !out_closed
+                && (!guard.streams.is_empty() || !guard.resources.is_empty())
+            {
+                self.start_pump_locked(&mut guard);
+            }
+        }
     }
 
     fn is_idle(&self) -> bool {
@@ -2029,18 +2097,31 @@ mod tests {
 
     #[test]
     fn parse_event_stream_rejects_unknown_event_and_bad_args() {
-        assert!(parse_event_stream_params(&None).is_err());
-        assert!(parse_event_stream_params(&Some(json!({ "name": "nope.event" }))).is_err());
-        assert!(parse_event_stream_params(&Some(json!({
-            "name": "device.changed",
-            "arguments": { "bogus": "x" }
-        })))
-        .is_err());
-        assert!(parse_event_stream_params(&Some(json!({
-            "name": "device.changed",
-            "arguments": { "room": 123 }
-        })))
-        .is_err());
+        assert_eq!(parse_event_stream_params(&None).unwrap_err().0, ERR_INVALID_PARAMS);
+        assert_eq!(
+            parse_event_stream_params(&Some(json!({ "name": "nope.event" })))
+                .unwrap_err()
+                .0,
+            ERR_EVENT_NOT_FOUND
+        );
+        assert_eq!(
+            parse_event_stream_params(&Some(json!({
+                "name": "device.changed",
+                "arguments": { "bogus": "x" }
+            })))
+            .unwrap_err()
+            .0,
+            ERR_INVALID_PARAMS
+        );
+        assert_eq!(
+            parse_event_stream_params(&Some(json!({
+                "name": "device.changed",
+                "arguments": { "room": 123 }
+            })))
+            .unwrap_err()
+            .0,
+            ERR_INVALID_PARAMS
+        );
         assert!(parse_event_stream_params(&Some(json!({
             "name": "device.changed",
             "arguments": { "room": "Kitchen" },

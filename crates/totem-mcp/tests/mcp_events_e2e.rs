@@ -8,7 +8,7 @@
 //! - `notifications/cancelled` stopping delivery cleanly
 //! - Two consecutive identical `button@1` presses both delivered
 //! - `resources/subscribe` & `resources/unsubscribe` emitting `notifications/resources/updated`
-//! - Clean `-32602` validation errors for bad event names, filters, and resource URIs
+//! - Clean `-32023` / `-32602` errors for unknown event names, bad filters, and invalid resource URIs
 //! - Hub SSE drop reconnect without stalling stdio + `notifications/events/terminated` on revoke
 //! - Periodic `notifications/events/heartbeat` on a quiet stream
 
@@ -884,48 +884,56 @@ async fn resource_subscribe_emits_updates_and_unsubscribe_stops_them() {
 }
 
 #[tokio::test]
-async fn invalid_event_and_resource_params_return_invalid_params_error() {
+async fn invalid_event_and_resource_params_return_expected_error_codes() {
     let hub = TestHub::start().await;
     let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
 
     let cases = vec![
         (
             "unknown event name",
+            -32023,
             json!({ "jsonrpc": "2.0", "id": 1, "method": "events/stream", "params": { "name": "nope.unknown" } }),
         ),
         (
             "missing events/stream params",
+            -32602,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "events/stream" }),
         ),
         (
             "unknown filter argument",
+            -32602,
             json!({ "jsonrpc": "2.0", "id": 3, "method": "events/stream", "params": { "name": "device.changed", "arguments": { "hack": "x" } } }),
         ),
         (
             "non-string filter value",
+            -32602,
             json!({ "jsonrpc": "2.0", "id": 4, "method": "events/stream", "params": { "name": "device.changed", "arguments": { "room": 42 } } }),
         ),
         (
             "unknown resource subscribe uri",
+            -32602,
             json!({ "jsonrpc": "2.0", "id": 5, "method": "resources/subscribe", "params": { "uri": "totem://nothing" } }),
         ),
         (
             "empty device path subscribe uri",
+            -32602,
             json!({ "jsonrpc": "2.0", "id": 6, "method": "resources/subscribe", "params": { "uri": "totem://device/" } }),
         ),
         (
             "unknown resource unsubscribe uri",
+            -32602,
             json!({ "jsonrpc": "2.0", "id": 7, "method": "resources/unsubscribe", "params": { "uri": "http://evil" } }),
         ),
         (
             "missing resources/subscribe params",
+            -32602,
             json!({ "jsonrpc": "2.0", "id": 8, "method": "resources/subscribe" }),
         ),
     ];
 
-    for (label, req) in cases {
+    for (label, expected_code, req) in cases {
         let resp = session.ask(req).await;
-        assert_eq!(resp["error"]["code"], -32602, "{label}: {resp}");
+        assert_eq!(resp["error"]["code"], expected_code, "{label}: {resp}");
         assert_plain_sentence(&resp["error"], label);
     }
 
@@ -1045,7 +1053,14 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
         .await;
     assert_eq!(pong["result"], json!({}));
 
-    // 3. Reconnect emits active with truncated: true, then delivers the event on connection #2.
+    // 3. Transient disconnect emits notifications/events/error, then reconnect emits active
+    //    with truncated: true and delivers the event on connection #2.
+    let transient_err = session
+        .wait_for("transient error", |m| m["method"] == "notifications/events/error")
+        .await;
+    assert_eq!(transient_err["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
+    assert_eq!(transient_err["params"]["error"]["code"], -32603);
+
     let reconnected_active = session
         .wait_for("reconnected active", |m| {
             m["method"] == "notifications/events/active" && m["params"]["truncated"] == true
@@ -1214,6 +1229,73 @@ async fn event_stream_respects_caller_grants_and_room_filter() {
         session.try_next_msg(QUIET_WINDOW).await.is_none(),
         "forbidden /private/vault/relay event must never leak to limited agent"
     );
+
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancel_last_stream_and_immediately_resubscribe_does_not_wedge() {
+    let hub = TestHub::start().await;
+    let lamp = hub.register_device("/home/study/lamp", &["switch@1"], "Study Lamp");
+    hub.emit_fact(lamp, "/home/study/lamp", "switch@1", json!({ "on": false }));
+
+    let mut session = Session::start(McpServer::try_new(&hub.url, &hub.agent_token).unwrap());
+
+    // Open stream 1 and wait for its pump to become active.
+    session
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "events/stream",
+            "params": { "name": "device.changed", "arguments": { "device": "Study Lamp" } }
+        }))
+        .await;
+    let active1 = session
+        .wait_for("active for stream 1", |m| {
+            m["method"] == "notifications/events/active"
+                && m["params"]["_meta"][SUBSCRIPTION_ID_META_KEY] == 1
+        })
+        .await;
+    assert_eq!(active1["params"]["truncated"], false);
+
+    // Hammer the idle-stop / immediate-restart transition back-to-back without sleeping between
+    // cancel and re-subscribe: an exiting pump generation must never kill the next generation.
+    for next_id in 2..=6u64 {
+        let prev_id = next_id - 1;
+        session
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": prev_id }
+            }))
+            .await;
+        session
+            .send(&json!({
+                "jsonrpc": "2.0",
+                "id": next_id,
+                "method": "events/stream",
+                "params": { "name": "device.changed", "arguments": { "device": "Study Lamp" } }
+            }))
+            .await;
+        session
+            .wait_for(&format!("active for stream {next_id}"), |m| {
+                m["method"] == "notifications/events/active"
+                    && m["params"]["_meta"][SUBSCRIPTION_ID_META_KEY] == next_id
+            })
+            .await;
+    }
+
+    // Confirm live event delivery works on the final restarted pump.
+    hub.emit_fact(lamp, "/home/study/lamp", "switch@1", json!({ "on": true }));
+    let ev = session
+        .wait_for("Study Lamp event on stream 6", |m| {
+            m["method"] == "notifications/events/event"
+                && m["params"]["_meta"][SUBSCRIPTION_ID_META_KEY] == 6
+        })
+        .await;
+    assert_eq!(ev["params"]["data"]["path"], "/home/study/lamp");
+    assert_eq!(ev["params"]["data"]["summary"], "On");
 
     session.finish().await;
     hub.shutdown().await;

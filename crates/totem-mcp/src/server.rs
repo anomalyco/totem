@@ -702,13 +702,8 @@ impl McpServer {
     ) -> DispatchOutcome {
         let req = match parse_event_stream_params(&params) {
             Ok(req) => req,
-            Err(message) => {
-                return DispatchOutcome::Reply(JsonRpcResponse::err(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    message,
-                    None,
-                ));
+            Err((code, message)) => {
+                return DispatchOutcome::Reply(JsonRpcResponse::err(id, code, message, None));
             }
         };
         let Some(hub) = event_hub else {
