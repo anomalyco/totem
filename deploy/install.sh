@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Installs the Totem hub as a systemd service on Linux.
 #
-# Build first, as your normal user, from the top of the repository:
-#   cargo build --release --locked -p totem-daemon -p totem-cli
+# Works from either an unpacked release archive (bin/ and share/totem/ui/) or a source
+# checkout built with:
+#   cargo build --release --locked -p totem-daemon -p totem-cli -p totem-mcp
 #   apps/totem-ui/web/build.sh
 # Then install:
 #   sudo deploy/install.sh
 #
 # What it does, and nothing else:
 #   - creates the system user and group "totem" if they do not exist
-#   - installs totemd and totem to /usr/local/bin
+#   - installs totemd, totem, and totem-mcp (when present) to /usr/local/bin
 #   - installs the web app to /usr/local/share/totem/ui (skipped when it was not built)
 #   - writes /etc/totem/totem.toml from deploy/systemd/totem.toml, unless one exists
 #   - installs /etc/systemd/system/totem.service, then enables and starts it
@@ -19,8 +20,20 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-bin_dir=${TOTEM_BIN_DIR:-$repo/target/release}
-ui_src=${TOTEM_UI_DIR:-$repo/apps/totem-ui/dist}
+if [[ -n ${TOTEM_BIN_DIR:-} ]]; then
+    bin_dir=$TOTEM_BIN_DIR
+elif [[ -x $repo/bin/totemd ]]; then
+    bin_dir=$repo/bin
+else
+    bin_dir=$repo/target/release
+fi
+if [[ -n ${TOTEM_UI_DIR:-} ]]; then
+    ui_src=$TOTEM_UI_DIR
+elif [[ -f $repo/share/totem/ui/index.html ]]; then
+    ui_src=$repo/share/totem/ui
+else
+    ui_src=$repo/apps/totem-ui/dist
+fi
 prefix=/usr/local
 config_dir=/etc/totem
 data_dir=/var/lib/totem
@@ -53,6 +66,10 @@ echo "Installed $prefix/bin/totemd"
 if [[ -x $bin_dir/totem ]]; then
     install -m 0755 "$bin_dir/totem" "$prefix/bin/totem"
     echo "Installed $prefix/bin/totem"
+fi
+if [[ -x $bin_dir/totem-mcp ]]; then
+    install -m 0755 "$bin_dir/totem-mcp" "$prefix/bin/totem-mcp"
+    echo "Installed $prefix/bin/totem-mcp"
 fi
 
 ui_dest=$prefix/share/totem/ui

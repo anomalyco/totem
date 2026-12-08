@@ -31,7 +31,7 @@ if command -v systemctl >/dev/null 2>&1; then
     echo "Stopped and removed the totem service"
 fi
 
-rm -f /usr/local/bin/totemd /usr/local/bin/totem
+rm -f /usr/local/bin/totemd /usr/local/bin/totem /usr/local/bin/totem-mcp
 rm -rf /usr/local/share/totem
 echo "Removed the hub, the command-line tool and the web app"
 

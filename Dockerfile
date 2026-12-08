@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Totem hub image: the hub (totemd), the command-line tool (totem) and the web app.
+# Totem hub image: the hub (totemd), CLI (totem), MCP server (totem-mcp) and web app.
 #
 # Build:
 #   docker build -t totem .
@@ -29,8 +29,8 @@ COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY examples ./examples
 
-RUN cargo build --release --locked -p totem-daemon -p totem-cli \
-    && strip target/release/totemd target/release/totem
+RUN cargo build --release --locked -p totem-daemon -p totem-cli -p totem-mcp \
+    && strip target/release/totemd target/release/totem target/release/totem-mcp
 
 # ---------------------------------------------------------------------------
 # Web app
@@ -59,6 +59,17 @@ RUN rustup target add wasm32-unknown-unknown \
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
+ARG VERSION=dev
+ARG REVISION=unknown
+
+LABEL org.opencontainers.image.title="Totem" \
+      org.opencontainers.image.description="Self-hosted home automation hub (totemd, totem, totem-mcp and web app)." \
+      org.opencontainers.image.url="https://github.com/anomalyco/totem" \
+      org.opencontainers.image.source="https://github.com/anomalyco/totem" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+
 # CA roots for outbound TLS (cloud integrations). Nothing else is needed at runtime.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
@@ -71,6 +82,7 @@ RUN apt-get update \
 
 COPY --from=hub /build/target/release/totemd /usr/local/bin/totemd
 COPY --from=hub /build/target/release/totem /usr/local/bin/totem
+COPY --from=hub /build/target/release/totem-mcp /usr/local/bin/totem-mcp
 COPY --from=web /build/ui /usr/share/totem/ui
 COPY --chmod=0644 deploy/docker/totem.toml /etc/totem/totem.toml
 
