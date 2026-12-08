@@ -73,7 +73,17 @@ offers **Retry**.
 
 ## The macOS app
 
-Build `Totem.app` from the repository on a Mac with the Xcode command line tools and Rust:
+On Apple Silicon Macs, install the signed and notarized `Totem.app` with the installer:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash -s -- --app
+```
+
+The installer verifies the download's size and SHA-256 checksum and places `Totem.app` in
+`/Applications` (falling back to `~/Applications` if `/Applications` is not writable; set
+`TOTEM_APP_DIR` to choose another folder).
+
+To build `Totem.app` from source on a Mac with the Xcode command line tools and Rust:
 
 ```sh
 apps/totem-ui/macos/bundle.sh
@@ -81,11 +91,9 @@ open apps/totem-ui/target/macos/Totem.app
 ```
 
 The first build takes a few minutes. To put the app somewhere else, name a folder:
-`apps/totem-ui/macos/bundle.sh ~/Applications`.
-
-The app is signed for use on the Mac that built it. It is not notarized, so another Mac refuses
-to open a copy.
+`apps/totem-ui/macos/bundle.sh ~/Applications`. A local source build is signed only for the Mac
+that built it and is not notarized.
 
 The app saves the hub's address and access token in your user settings folder, readable only by
-you. The app itself holds no address or token, so you can rebuild or replace it and stay
+you. The app itself holds no address or token, so you can upgrade, rebuild, or replace it and stay
 signed in.

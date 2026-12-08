@@ -5,15 +5,19 @@ apps and switches.
 
 Make a backup first if you might come back ([Backup and restore](backup-and-restore.md)).
 
-## Release archive
+## Installer script
 
-Stop the hub (Ctrl+C). If it starts at login on a Mac, run `deploy/macos/start-at-login.sh --remove`
-instead. Then remove the binaries and web app from your install prefix:
+Stop the hub (Ctrl+C). If it starts at login on a Mac, run
+`~/.totem/deploy/macos/start-at-login.sh --remove` instead. Then remove the self-contained
+install directory:
 
 ```sh
-rm -f ~/.local/bin/totemd ~/.local/bin/totem ~/.local/bin/totem-mcp
-rm -rf ~/.local/share/totem/ui
+rm -rf ~/.totem
 ```
+
+If you also installed `Totem.app` with `--app`, remove `/Applications/Totem.app` (or
+`~/Applications/Totem.app`). You can also remove the `# totem` `PATH` entry from your shell
+config file (`~/.zshrc`, `~/.bashrc`, `~/.config/fish/config.fish`, or `~/.profile`).
 
 Your configuration (`~/.config/totem`) and data (`~/.local/share/totem`) stay until you delete
 them:

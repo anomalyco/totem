@@ -3,17 +3,29 @@
 Install the hub (`totemd`), CLI (`totem`), MCP server (`totem-mcp`), and web app on macOS or
 Linux.
 
-## From a release archive
+## Installer script
 
-Download the latest archive for your platform from
-[GitHub Releases](https://github.com/anomalyco/totem/releases/latest) and extract it to `~/.local`:
+Run the installer on macOS or Linux to install Totem into `~/.totem`:
 
 ```sh
-mkdir -p ~/.local && curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
+curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash
 ```
 
-Ensure `~/.local/bin` is on your `PATH`. The archive includes `totemd`, `totem`, `totem-mcp`, and
-the web app in `share/totem/ui` next to `bin/`, so no extra configuration is needed.
+The script detects your OS and architecture (including Apple Silicon under Rosetta), verifies the
+download's byte size and SHA-256 checksum against the release manifest, swaps the self-contained
+`~/.totem` folder into place atomically, and adds `~/.totem/bin` to your shell `PATH`. The
+folder holds `bin/{totemd,totem,totem-mcp}`, the web app in `share/totem/ui`, and `deploy/`
+helpers, so `totemd` finds the web app automatically with no extra configuration.
+
+Common options (pass after `bash -s --`):
+
+- `--channel stable|beta|dev`: pick a release channel (defaults to `dev` while experimental; `latest` aliases `stable`).
+- `--app`: on Apple Silicon Macs (`macos-arm64`), also download, verify, and install signed `Totem.app`.
+- `--version <version>`: install a specific GitHub Release version and verify it against `SHA256SUMS`.
+- `--archive <path>`: install from a local release tarball without network access.
+- `--no-modify-path`: skip updating `.zshrc`, `.bashrc`, `config.fish`, or `.profile`.
+
+Set `TOTEM_INSTALL_DIR` to install somewhere other than `~/.totem`.
 
 ## Start the hub
 
@@ -65,7 +77,14 @@ You can also place the web app anywhere else and set `ui_dir` under `[daemon]` i
 
 ## The macOS app
 
-`Totem.app` runs the same app in a native window. To build it from source:
+`Totem.app` runs the same app in a native window. On Apple Silicon Macs, install the signed and
+notarized app alongside the hub:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash -s -- --app
+```
+
+To build it from source instead:
 
 ```sh
 apps/totem-ui/macos/bundle.sh

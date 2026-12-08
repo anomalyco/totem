@@ -11,6 +11,13 @@ pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
 pub const ERR_INVALID_PARAMS: i32 = -32602;
 pub const ERR_INTERNAL: i32 = -32603;
 
+/// SEP-3415 MCP Events: unknown event type.
+pub const ERR_EVENT_NOT_FOUND: i32 = -32023;
+/// SEP-3415 MCP Events: access refused or revoked.
+pub const ERR_EVENT_FORBIDDEN: i32 = -32024;
+/// SEP-3415 MCP Events: unsupported delivery or option.
+pub const ERR_EVENT_UNSUPPORTED: i32 = -32026;
+
 /// Incoming JSON-RPC 2.0 request or notification.
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
@@ -31,6 +38,14 @@ pub struct JsonRpcResponse {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<JsonRpcError>,
+}
+
+/// Outgoing JSON-RPC 2.0 server-initiated notification (no `id`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsonRpcNotification {
+    pub jsonrpc: String,
+    pub method: String,
+    pub params: Value,
 }
 
 /// JSON-RPC 2.0 error object.
@@ -64,6 +79,17 @@ impl JsonRpcResponse {
                 message: message.into(),
                 data,
             }),
+        }
+    }
+}
+
+impl JsonRpcNotification {
+    /// Constructs a server-initiated JSON-RPC 2.0 notification.
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            method: method.into(),
+            params,
         }
     }
 }

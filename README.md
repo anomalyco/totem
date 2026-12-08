@@ -15,14 +15,13 @@ One place to run and automate your smart home. A single local Rust hub (`totemd`
 
 ## Install
 
-Download the latest release archive for macOS or Linux from [GitHub Releases](https://github.com/anomalyco/totem/releases/latest) and extract it to `~/.local`:
+Install on macOS or Linux into `~/.totem` (installs `totemd`, `totem`, `totem-mcp`, and the web app, and adds `~/.totem/bin` to your `PATH`):
 
 ```sh
-mkdir -p ~/.local && curl -fsSL https://github.com/anomalyco/totem/releases/latest/download/totem-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz | tar -xz -C ~/.local
-totemd
+curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash
 ```
 
-Make sure `~/.local/bin` is on your `PATH`. The archive contains `totemd`, `totem`, `totem-mcp`, and the web app under `share/totem/ui`.
+On Apple Silicon Macs, pass `--app` to also install signed `Totem.app` (`curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash -s -- --app`). Pass `--channel stable|beta|dev` to choose a release channel (defaults to `dev` while experimental), or remove the installation anytime with `rm -rf ~/.totem`.
 
 Or run the container image from GitHub Container Registry:
 
@@ -32,7 +31,7 @@ docker run -d --name totem --restart unless-stopped -p 127.0.0.1:8787:8787 -v to
 
 See [docs/install-docker.md](docs/install-docker.md) for Compose, host networking (needed for device discovery and Apple Home on Linux), and custom configuration.
 
-Or paste this into your coding agent: *"Install Totem from https://github.com/anomalyco/totem/releases/latest, start `totemd`, and add my devices with `totem`."*
+Or paste this into your coding agent: *"Install Totem with `curl -fsSL https://raw.githubusercontent.com/anomalyco/totem/dev/install | bash`, start `totemd`, and add my devices with `totem`."*
 
 Other install guides: [macOS and Linux install](docs/install.md), [start at login on macOS](docs/start-at-login-mac.md), [Linux systemd service](docs/install-systemd.md), and [the macOS app](docs/app.md#the-macos-app).
 

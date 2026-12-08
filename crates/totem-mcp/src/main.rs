@@ -7,6 +7,8 @@
 //! `$TOTEM_AGENT_TOKEN`), never the hub's own token: an assistant always acts as itself, so
 //! its changes are marked as an assistant's and can need a person's approval.
 
+#![forbid(unsafe_code)]
+
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
