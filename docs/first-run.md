@@ -82,7 +82,7 @@ Configuration OK: ~/.config/totem/totem.toml
   State      ~/.local/share/totem/state.db
   Vault      ~/.local/share/totem/vault.bin
   Token      ~/.local/share/totem/access-token
-  Web app    ~/.cargo/bin/../share/totem/ui (installed with the hub)
+  Web app    ~/.totem/bin/../share/totem/ui (installed with the hub)
   Status     a hub is running with this data folder
 Integrations that will start (1):
   Device discovery
