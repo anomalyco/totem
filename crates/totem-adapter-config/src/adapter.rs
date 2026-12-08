@@ -2308,8 +2308,7 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("history/announced"))
                 .expect("history/announced is written before the Response is sent"),
-            "1
-"
+            "1\n"
         );
         assert_eq!(adapter.store.announced_revision().expect("announced"), 1);
     }
