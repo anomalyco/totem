@@ -500,7 +500,7 @@ impl ConfigAdapter {
 
     /// Records on disk that the audit Fact for `revision` was announced.
     ///
-    /// A failure is logged and never fails the Response that was already sent: the worst
+    /// A failure is logged and never fails or suppresses the mutation's Response: the worst
     /// case is that the next startup re-announces the revision.
     async fn mark_announced(&self, revision: u64) {
         if let Err(error) = self
@@ -516,14 +516,18 @@ impl ConfigAdapter {
     }
 
     /// Emits the causal `config.changed@1` audit Fact derived from `request`, and records
-    /// the revision as announced.
+    /// the revision as announced before the caller receives the Response.
+    ///
+    /// Finishing both the emit and the `history/announced` write before sending the Response
+    /// ensures that once a caller learns a mutation succeeded, its audit Fact is already on
+    /// the bus and no background disk bookkeeping for that revision is still in flight.
     ///
     /// The audit trail must not depend on the derived emit succeeding. If it fails — for
     /// example because the causal hop budget ran out between delivery and now — the Fact is
     /// retried **once** as a root Fact with no causal link; the payload still carries
     /// `request_id` and `correlation_id`, so the Timeline can still join it to the Request.
     /// If that also fails the revision is left unannounced on disk, so the startup
-    /// reconciler announces it. Nothing here fails the Response that was already sent.
+    /// reconciler announces it. Nothing here fails or suppresses the mutation's Response.
     async fn emit_changed(&self, ctx: &AdapterContext, request: &Event, changed: ConfigChanged) {
         let revision = changed.revision;
         let payload = match serde_json::to_value(&changed) {
@@ -854,19 +858,6 @@ impl ConfigAdapter {
             .await
         {
             Ok(applied) => {
-                self.respond(
-                    ctx,
-                    event,
-                    schema,
-                    &HomeSetResponse {
-                        ok: true,
-                        dry_run: false,
-                        revision: Some(applied.revision),
-                        changed_paths: applied.changed_paths.clone(),
-                        kept: applied.kept.clone(),
-                        error: None,
-                    },
-                );
                 self.emit_changed(
                     ctx,
                     event,
@@ -875,7 +866,7 @@ impl ConfigAdapter {
                         previous_revision: applied.previous_revision,
                         change: CHANGE_HOME_SET.to_string(),
                         target: None,
-                        changed_paths: applied.changed_paths,
+                        changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
                         actor_origin: origin_label(event.provenance.origin).to_string(),
                         reason: request.reason,
@@ -886,6 +877,19 @@ impl ConfigAdapter {
                     },
                 )
                 .await;
+                self.respond(
+                    ctx,
+                    event,
+                    schema,
+                    &HomeSetResponse {
+                        ok: true,
+                        dry_run: false,
+                        revision: Some(applied.revision),
+                        changed_paths: applied.changed_paths,
+                        kept: applied.kept,
+                        error: None,
+                    },
+                );
             }
             Err(error) => self.respond(ctx, event, schema, &home_set_failed(false, error)),
         }
@@ -956,20 +960,6 @@ impl ConfigAdapter {
             .await
         {
             Ok(applied) => {
-                self.respond(
-                    ctx,
-                    event,
-                    schema,
-                    &RoomUpsertResponse {
-                        ok: true,
-                        dry_run: false,
-                        revision: Some(applied.revision),
-                        changed_paths: applied.changed_paths.clone(),
-                        kept: applied.kept.clone(),
-                        room_id: room_id.clone(),
-                        error: None,
-                    },
-                );
                 self.emit_changed(
                     ctx,
                     event,
@@ -977,8 +967,8 @@ impl ConfigAdapter {
                         revision: applied.revision,
                         previous_revision: applied.previous_revision,
                         change: CHANGE_ROOM_UPSERT.to_string(),
-                        target: Some(room_id),
-                        changed_paths: applied.changed_paths,
+                        target: Some(room_id.clone()),
+                        changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
                         actor_origin: origin_label(event.provenance.origin).to_string(),
                         reason: request.reason,
@@ -989,6 +979,20 @@ impl ConfigAdapter {
                     },
                 )
                 .await;
+                self.respond(
+                    ctx,
+                    event,
+                    schema,
+                    &RoomUpsertResponse {
+                        ok: true,
+                        dry_run: false,
+                        revision: Some(applied.revision),
+                        changed_paths: applied.changed_paths,
+                        kept: applied.kept,
+                        room_id,
+                        error: None,
+                    },
+                );
             }
             Err(error) => self.respond(
                 ctx,
@@ -1064,20 +1068,6 @@ impl ConfigAdapter {
             .await
         {
             Ok(applied) => {
-                self.respond(
-                    ctx,
-                    event,
-                    schema,
-                    &FlowUpsertResponse {
-                        ok: true,
-                        dry_run: false,
-                        revision: Some(applied.revision),
-                        changed_paths: applied.changed_paths.clone(),
-                        kept: applied.kept.clone(),
-                        flow_id: flow_id.clone(),
-                        error: None,
-                    },
-                );
                 self.emit_changed(
                     ctx,
                     event,
@@ -1085,8 +1075,8 @@ impl ConfigAdapter {
                         revision: applied.revision,
                         previous_revision: applied.previous_revision,
                         change: CHANGE_FLOW_UPSERT.to_string(),
-                        target: Some(flow_id),
-                        changed_paths: applied.changed_paths,
+                        target: Some(flow_id.clone()),
+                        changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
                         actor_origin: origin_label(event.provenance.origin).to_string(),
                         reason: request.reason,
@@ -1097,6 +1087,20 @@ impl ConfigAdapter {
                     },
                 )
                 .await;
+                self.respond(
+                    ctx,
+                    event,
+                    schema,
+                    &FlowUpsertResponse {
+                        ok: true,
+                        dry_run: false,
+                        revision: Some(applied.revision),
+                        changed_paths: applied.changed_paths,
+                        kept: applied.kept,
+                        flow_id,
+                        error: None,
+                    },
+                );
             }
             Err(error) => self.respond(
                 ctx,
@@ -1170,22 +1174,7 @@ impl ConfigAdapter {
             .await
         {
             Ok(applied) => {
-                self.respond(
-                    ctx,
-                    event,
-                    schema,
-                    &FlowRemoveResponse {
-                        ok: true,
-                        dry_run: false,
-                        revision: Some(applied.revision),
-                        changed_paths: applied.changed_paths.clone(),
-                        kept: applied.kept.clone(),
-                        id: id.clone(),
-                        // A no-op publishes nothing, so nothing was deleted.
-                        removed: !applied.changed_paths.is_empty(),
-                        error: None,
-                    },
-                );
+                let removed = !applied.changed_paths.is_empty();
                 self.emit_changed(
                     ctx,
                     event,
@@ -1193,8 +1182,8 @@ impl ConfigAdapter {
                         revision: applied.revision,
                         previous_revision: applied.previous_revision,
                         change: CHANGE_FLOW_REMOVE.to_string(),
-                        target: Some(id),
-                        changed_paths: applied.changed_paths,
+                        target: Some(id.clone()),
+                        changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
                         actor_origin: origin_label(event.provenance.origin).to_string(),
                         reason: request.reason,
@@ -1205,6 +1194,22 @@ impl ConfigAdapter {
                     },
                 )
                 .await;
+                self.respond(
+                    ctx,
+                    event,
+                    schema,
+                    &FlowRemoveResponse {
+                        ok: true,
+                        dry_run: false,
+                        revision: Some(applied.revision),
+                        changed_paths: applied.changed_paths,
+                        kept: applied.kept,
+                        id,
+                        // A no-op publishes nothing, so nothing was deleted.
+                        removed,
+                        error: None,
+                    },
+                );
             }
             Err(error) => self.respond(ctx, event, schema, &flow_remove_failed(&id, false, error)),
         }
@@ -1268,20 +1273,6 @@ impl ConfigAdapter {
             .await
         {
             Ok(applied) => {
-                self.respond(
-                    ctx,
-                    event,
-                    schema,
-                    &RollbackResponse {
-                        ok: true,
-                        dry_run: false,
-                        revision: Some(applied.revision),
-                        rolled_back_to: applied.rolled_back_to,
-                        changed_paths: applied.changed_paths.clone(),
-                        kept: applied.kept.clone(),
-                        error: None,
-                    },
-                );
                 self.emit_changed(
                     ctx,
                     event,
@@ -1290,7 +1281,7 @@ impl ConfigAdapter {
                         previous_revision: applied.previous_revision,
                         change: CHANGE_ROLLBACK.to_string(),
                         target: None,
-                        changed_paths: applied.changed_paths,
+                        changed_paths: applied.changed_paths.clone(),
                         actor_principal: event.emitter.as_str().to_string(),
                         actor_origin: origin_label(event.provenance.origin).to_string(),
                         reason: request.reason,
@@ -1301,6 +1292,20 @@ impl ConfigAdapter {
                     },
                 )
                 .await;
+                self.respond(
+                    ctx,
+                    event,
+                    schema,
+                    &RollbackResponse {
+                        ok: true,
+                        dry_run: false,
+                        revision: Some(applied.revision),
+                        rolled_back_to: applied.rolled_back_to,
+                        changed_paths: applied.changed_paths,
+                        kept: applied.kept,
+                        error: None,
+                    },
+                );
             }
             Err(error) => self.respond(ctx, event, schema, &rollback_failed(false, error)),
         }
@@ -2263,6 +2268,49 @@ mod tests {
             noop_fact.causality.caused_by.map(|id| id.to_string())
         );
         assert!(noop.request_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn mutation_response_waits_for_announced_mark_on_disk() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let harness = TestHarness::new();
+        let adapter = Arc::new(
+            ConfigAdapter::new(ConfigAdapterConfig::new(dir.path())).expect("adapter builds"),
+        );
+        harness
+            .mount_adapter(Arc::clone(&adapter) as Arc<dyn Adapter>)
+            .await
+            .expect("mount");
+        adapter.wait_ready().await.expect("ready");
+        let thing_id = harness
+            .bus()
+            .paths()
+            .resolve(&config_path())
+            .expect("the config Thing is mounted");
+        pin_mutations(&harness, thing_id);
+
+        let response = harness
+            .request(
+                CONFIG_ADAPTER_PRINCIPAL,
+                home_set_request_schema_name(),
+                json!({ "home": { "name": "Example Home" }, "reason": "initial" }),
+            )
+            .await
+            .expect("answered");
+        let parsed: HomeSetResponse =
+            serde_json::from_value(response.payload).expect("the response parses");
+        assert!(parsed.ok);
+        assert_eq!(parsed.revision, Some(1));
+
+        // Immediately on receiving the Response — before any extra wait or follow-up
+        // request — the announced mark must already be on disk so callers and
+        // snapshots never race with trailing bookkeeping writes.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("history/announced"))
+                .expect("history/announced is written before the Response is sent"),
+            "1\n"
+        );
+        assert_eq!(adapter.store.announced_revision().expect("announced"), 1);
     }
 
     #[tokio::test]
