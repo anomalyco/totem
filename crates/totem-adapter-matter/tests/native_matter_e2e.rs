@@ -1298,3 +1298,85 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
 
     harness.shutdown();
 }
+
+#[tokio::test]
+async fn native_matter_reports_connected_health_with_zero_nodes() {
+    let vault = Arc::new(VaultStore::in_memory());
+    let config = NativeMatterConfig::new("/matter", PaaTrustStore::new())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock());
+    let harness = TestHarness::new();
+    let adapter = NativeMatterAdapter::new(config, vault).unwrap();
+    let _handle = harness.mount_app(adapter.app()).await.unwrap();
+
+    let health_path = "/matter/connection";
+    let health_schema = totem_core::SchemaName::adapter_health();
+    let health = harness
+        .next_fact_matching(health_path, health_schema, Duration::from_millis(500))
+        .await
+        .expect("native Matter adapter must publish adapter.health@1 once ready with 0 nodes");
+    assert_eq!(health.payload["status"], json!("running"));
+    assert_eq!(health.payload["adapter"], json!("matter-native"));
+    assert!(adapter.nodes().is_empty());
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn native_matter_publishes_name_fact_with_custom_label_and_sets_fabric_label() {
+    use totem_adapter_sdk::names;
+    use totem_adapter_sdk::totem_core::SchemaName;
+
+    let mut rng = DetRng::new(88);
+    let sim = UdpSimNode::spawn(88, SimulatedNode::new(default_sim_config(), &mut rng).unwrap())
+        .await;
+
+    let vault = Arc::new(VaultStore::in_memory());
+    let config = NativeMatterConfig::new("/matter", sim.trust_store())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock())
+        .with_request_timeout(Duration::from_secs(4))
+        .with_commission_timeout(Duration::from_secs(8));
+
+    let harness = TestHarness::new();
+    let adapter = NativeMatterAdapter::new(config.clone(), Arc::clone(&vault)).unwrap();
+    let _handle = harness.mount_app(adapter.app()).await.unwrap();
+
+    let manual_code = match manual_payload(PASSCODE, DISCRIMINATOR) {
+        OnboardingPayload::Manual(m) => m.digits(),
+        OnboardingPayload::Qr(_) => unreachable!(),
+    };
+    let s_commission = SchemaName::parse("matter.commission@1").unwrap();
+    let resp = harness
+        .request(
+            "/matter/controller",
+            s_commission,
+            json!({
+                "code": manual_code,
+                "host": sim.addr().ip().to_string(),
+                "port": sim.addr().port(),
+                "name": "Wohnzimmer Heizkörper",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.payload["label"], json!("Wohnzimmer Heizkörper"));
+    assert_eq!(
+        sim.inner.lock().fabric_label(),
+        Some("Totem"),
+        "commissioning must write default Totem fabric label"
+    );
+
+    let node_id = totem_matter::ids::NodeId::new(resp.payload["node_id"].as_u64().unwrap()).unwrap();
+    wait_for_subscribed(&adapter, node_id).await;
+    let light_path = config.endpoint_path(node_id, EP_LIGHT);
+    wait_for_path(&harness, &light_path).await;
+
+    let name_fact = harness
+        .next_fact_matching(&light_path, names::name(), WAIT)
+        .await
+        .expect("mounted endpoint must emit name@1 Fact");
+    assert_eq!(name_fact.payload, json!({ "name": "Wohnzimmer Heizkörper" }));
+
+    harness.shutdown();
+}

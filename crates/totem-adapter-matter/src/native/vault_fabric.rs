@@ -423,6 +423,7 @@ mod tests {
                 cfg.fabric_id,
                 vec![cfg.admin_cat],
             )),
+            label: None,
         };
         store
             .apply_persist_update(&PersistUpdate::Node(record.clone()))

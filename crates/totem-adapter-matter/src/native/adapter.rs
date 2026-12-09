@@ -26,6 +26,7 @@ use serde_json::Value;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot};
+use totem_adapter_sdk::names;
 use totem_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, CoverState, SwitchState, ThermostatState,
 };
@@ -99,6 +100,10 @@ pub enum NativeMatterError {
     /// Address string did not parse as a socket address.
     #[error("invalid peer address '{0}'")]
     InvalidAddress(String),
+
+    /// Fabric label exceeded Matter's 32-byte limit.
+    #[error("invalid Matter fabric label: must be at most 32 UTF-8 bytes")]
+    InvalidFabricLabel,
 
     /// Bound UDP socket family cannot reach the target address family.
     #[error("UDP socket address family cannot send to {0}")]
@@ -424,6 +429,15 @@ impl NativeMatterConfig {
         self
     }
 
+    /// Sets the Matter fabric label written via `UpdateFabricLabel` during commissioning
+    /// (default `"Totem"`, at most 32 UTF-8 bytes).
+    pub fn with_fabric_label(mut self, label: impl Into<String>) -> Result<Self, NativeMatterError> {
+        let bounded = totem_matter::clusters::BoundedText::<32>::new(label)
+            .ok_or(NativeMatterError::InvalidFabricLabel)?;
+        self.controller = self.controller.with_fabric_label(bounded);
+        Ok(self)
+    }
+
     /// Sets the per-command reply timeout.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
@@ -460,6 +474,7 @@ enum ShellAction {
         request: RequestId,
         address: LocalPeerAddr,
         payload: OnboardingPayload,
+        label: Option<String>,
         reply: oneshot::Sender<Result<ControllerReply, NativeMatterError>>,
     },
     Command {
@@ -587,6 +602,16 @@ impl NativeMatterHandle {
         payload: OnboardingPayload,
         address: SocketAddr,
     ) -> Result<NodeId, NativeMatterError> {
+        self.commission_with_label(payload, address, None).await
+    }
+
+    /// Commissions a Matter node at `address` with an optional user-assigned friendly label.
+    pub async fn commission_with_label(
+        &self,
+        payload: OnboardingPayload,
+        address: SocketAddr,
+        label: Option<String>,
+    ) -> Result<NodeId, NativeMatterError> {
         let local_addr = LocalPeerAddr::parse(address)?;
         let reply = self
             .shared
@@ -595,6 +620,7 @@ impl NativeMatterHandle {
                     request,
                     address: local_addr,
                     payload,
+                    label,
                     reply,
                 }
             })
@@ -798,6 +824,7 @@ impl NativeMatterAdapter {
                 schemas::leak(),
                 schemas::battery(),
                 schemas::availability(),
+                names::name(),
             ])
             .accept_schemas([
                 schemas::switch(),
@@ -1138,7 +1165,7 @@ async fn handle_commission(
     let parsed = ParsedCommissionRequest::parse(&body)?;
     let addr = parsed.address.socket_addr();
     let node_id = handle
-        .commission(parsed.payload, addr)
+        .commission_with_label(parsed.payload, addr, parsed.name)
         .await
         .map_err(map_matter_err)?;
     let summary = handle.node_summary(node_id);
@@ -1338,9 +1365,13 @@ async fn bind_udp_socket(bind_addr: SocketAddr) -> Result<(UdpSocket, bool), Nat
 }
 
 async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkResult<()> {
-    let (socket, socket_is_v6) = bind_udp_socket(shared.config.bind_addr)
-        .await
-        .map_err(map_matter_err)?;
+    let (socket, socket_is_v6) = match bind_udp_socket(shared.config.bind_addr).await {
+        Ok(bound) => bound,
+        Err(err) => {
+            rt.not_connected(format!("Matter UDP bind failed: {err}"));
+            return Err(map_matter_err(err));
+        }
+    };
     let bound = socket
         .local_addr()
         .map_err(|e| SdkError::Protocol(format!("UDP local_addr failed: {e}")))?;
@@ -1378,7 +1409,7 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
                     product_id: record.map_or(0, |r| r.product_id.get()),
                     vendor_name: None,
                     product_name: None,
-                    node_label: None,
+                    node_label: record.and_then(|r| r.label.clone()),
                     reachable: controller.is_reachable(node_id),
                     subscribed: controller.is_subscribed(node_id),
                 },
@@ -1395,6 +1426,7 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
         action_rx,
     });
 
+    rt.connected();
     info!(
         local_addr = %bound,
         dual_stack = socket_is_v6,
@@ -1423,9 +1455,11 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
         RequestId,
         oneshot::Sender<Result<ControllerReply, NativeMatterError>>,
     > = HashMap::new();
+    let mut pending_labels: HashMap<RequestId, Option<String>> = HashMap::new();
     let mut projectors: HashMap<NodeId, NodeProjectionState> = HashMap::new();
     for node_id in controller.nodes() {
-        projectors.insert(node_id, NodeProjectionState::new());
+        let label = controller.record(node_id).and_then(|r| r.label.clone());
+        projectors.insert(node_id, NodeProjectionState::new().with_custom_label(label));
     }
 
     let timer = tokio::time::sleep(Duration::from_secs(3600));
@@ -1443,9 +1477,10 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
             &shared,
             &socket,
             socket_is_v6,
-            &controller,
+            &mut controller,
             &fabric_store,
             &mut pending,
+            &mut pending_labels,
             &mut projectors,
             timer.as_mut(),
             &mut timer_armed,
@@ -1466,6 +1501,7 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
             recv = socket.recv_from(&mut recv_buf) => {
                 match recv {
                     Ok((len, raw_from)) => {
+                        rt.connected();
                         match LocalPeerAddr::parse(raw_from) {
                             Ok(local_from) => {
                                 if let Ok(from) = local_from.to_peer_address() {
@@ -1483,9 +1519,10 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                                         &shared,
                                         &socket,
                                         socket_is_v6,
-                                        &controller,
+                                        &mut controller,
                                         &fabric_store,
                                         &mut pending,
+                                        &mut pending_labels,
                                         &mut projectors,
                                         timer.as_mut(),
                                         &mut timer_armed,
@@ -1500,6 +1537,7 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                     }
                     Err(err) => {
                         warn!(error = %err, "Matter UDP recv_from error");
+                        rt.not_connected(format!("Matter UDP receive error: {err}"));
                     }
                 }
             }
@@ -1514,9 +1552,10 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                     &shared,
                     &socket,
                     socket_is_v6,
-                    &controller,
+                    &mut controller,
                     &fabric_store,
                     &mut pending,
+                    &mut pending_labels,
                     &mut projectors,
                     timer.as_mut(),
                     &mut timer_armed,
@@ -1543,11 +1582,13 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                         request,
                         address,
                         payload,
+                        label,
                         reply,
                     } => {
                         match address.to_peer_address() {
                             Ok(peer) => {
                                 pending.insert(request, reply);
+                                pending_labels.insert(request, label);
                                 ControllerInput::Commission {
                                     request,
                                     address: peer,
@@ -1604,9 +1645,10 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                     &shared,
                     &socket,
                     socket_is_v6,
-                    &controller,
+                    &mut controller,
                     &fabric_store,
                     &mut pending,
+                    &mut pending_labels,
                     &mut projectors,
                     timer.as_mut(),
                     &mut timer_armed,
@@ -1639,9 +1681,10 @@ async fn process_outputs(
     shared: &NativeShared,
     socket: &UdpSocket,
     socket_is_v6: bool,
-    controller: &MatterController,
+    controller: &mut MatterController,
     fabric_store: &VaultFabricStore,
     pending: &mut HashMap<RequestId, oneshot::Sender<Result<ControllerReply, NativeMatterError>>>,
+    pending_labels: &mut HashMap<RequestId, Option<String>>,
     projectors: &mut HashMap<NodeId, NodeProjectionState>,
     mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
     timer_armed: &mut bool,
@@ -1660,8 +1703,12 @@ async fn process_outputs(
             ControllerOutput::Send { to, bytes } => match LocalPeerAddr::parse_str(to.as_str()) {
                 Ok(local) => match local.wire_target(socket_is_v6) {
                     Ok(wire) => {
-                        if let Err(err) = socket.send_to(&bytes, wire).await {
-                            warn!(to = %wire, error = %err, "Matter UDP send_to failed");
+                        match socket.send_to(&bytes, wire).await {
+                            Ok(_) => rt.connected(),
+                            Err(err) => {
+                                warn!(to = %wire, error = %err, "Matter UDP send_to failed");
+                                rt.not_connected(format!("Matter UDP send error: {err}"));
+                            }
                         }
                     }
                     Err(err) => {
@@ -1717,6 +1764,22 @@ async fn process_outputs(
             }
             ControllerOutput::Reply { request, result } => {
                 flush_report_batches(&mut report_batches, rt, shared, projectors);
+                let pending_label = pending_labels.remove(&request).flatten();
+                if let Ok(ControllerReply::Commissioned { node }) = &result {
+                    if let Some(label) = pending_label {
+                        if let Some(update) = controller.set_node_label(*node, Some(label.clone()))
+                        {
+                            if let Err(err) = fabric_store.apply_persist_update(&update) {
+                                warn!(error = %err, "failed to persist Matter node label to vault");
+                            }
+                        }
+                        let projector = projectors.entry(*node).or_default();
+                        let name_facts = projector.set_custom_label(Some(label));
+                        for (ep_id, schema, payload) in name_facts {
+                            emit_endpoint_fact(shared, *node, ep_id, schema, payload);
+                        }
+                    }
+                }
                 if let Ok(ControllerReply::Removed { node }) = &result {
                     projectors.remove(node);
                     let mut guard = shared.topology.write();
@@ -1794,7 +1857,9 @@ fn refresh_node_snapshots(
                 product_id: record.map_or(0, |r| r.product_id.get()),
                 vendor_name: projector.and_then(|p| p.vendor_name().map(str::to_string)),
                 product_name: projector.and_then(|p| p.product_name().map(str::to_string)),
-                node_label: projector.and_then(|p| p.node_label().map(str::to_string)),
+                node_label: projector
+                    .and_then(|p| p.node_label().map(str::to_string))
+                    .or_else(|| record.and_then(|r| r.label.clone())),
                 reachable: controller.is_reachable(node_id),
                 subscribed: controller.is_subscribed(node_id),
             },
@@ -1820,6 +1885,16 @@ fn flush_report_batches(
         for mount in delta.mounts {
             if let Err(err) = ensure_mounted(rt, shared, node, mount) {
                 warn!(node = %node, error = %err, "could not add Matter device");
+            }
+        }
+        if !delta.facts.is_empty() {
+            let mut guard = shared.topology.write();
+            for ((n, ep), mounted) in guard.by_key.iter_mut() {
+                if *n == node {
+                    if let Some(updated) = projector.project_endpoint(*ep) {
+                        mounted.projection = updated;
+                    }
+                }
             }
         }
         for (ep_id, schema, payload) in delta.facts {
