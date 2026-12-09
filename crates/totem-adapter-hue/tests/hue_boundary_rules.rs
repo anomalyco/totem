@@ -1034,11 +1034,12 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Switch,
                     HueSchema::Brightness,
                     HueSchema::ColorTemp,
+                    HueSchema::Name,
                 ],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness],
+                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-alpha/desk-lamp".to_string(),
@@ -1046,35 +1047,48 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Switch,
                     HueSchema::Brightness,
                     HueSchema::ColorTemp,
+                    HueSchema::Name,
                 ],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-alpha/floor-lamp".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness],
+                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/hall-bulb".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness],
+                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/nook-bulb".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness],
+                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/sill-bulb".to_string(),
-                schemas: vec![HueSchema::Switch],
+                schemas: vec![HueSchema::Switch, HueSchema::Name],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-alpha/shared-lamp".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness],
+                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
             },
             HueEffect::MountThing {
                 path: "/hue/lights/standalone-lamp".to_string(),
-                schemas: vec![HueSchema::Switch],
+                schemas: vec![HueSchema::Switch, HueSchema::Name],
             },
             HueEffect::MountThing {
                 path: "/hue/lights/standalone-lamp-ghtdup".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness],
+                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-alpha".to_string(),
+                fact: HueFact::Name("Zone Alpha".to_string()),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-beta".to_string(),
+                fact: HueFact::Name("Zone Beta".to_string()),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-alpha/desk-lamp".to_string(),
+                fact: HueFact::Name("Desk Lamp".to_string()),
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-alpha/desk-lamp".to_string(),
@@ -1093,11 +1107,19 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-alpha/floor-lamp".to_string(),
+                fact: HueFact::Name("Floor Lamp".to_string()),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-alpha/floor-lamp".to_string(),
                 fact: HueFact::Switch(SwitchState { on: true }),
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-alpha/floor-lamp".to_string(),
                 fact: HueFact::Brightness(BrightnessState { level: 0.25 }),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-beta/hall-bulb".to_string(),
+                fact: HueFact::Name("Hall Bulb".to_string()),
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-beta/hall-bulb".to_string(),
@@ -1109,6 +1131,10 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-beta/nook-bulb".to_string(),
+                fact: HueFact::Name("Nook Bulb".to_string()),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-beta/nook-bulb".to_string(),
                 fact: HueFact::Switch(SwitchState { on: true }),
             },
             HueEffect::EmitFact {
@@ -1117,7 +1143,15 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-beta/sill-bulb".to_string(),
+                fact: HueFact::Name("Sill Bulb".to_string()),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-beta/sill-bulb".to_string(),
                 fact: HueFact::Switch(SwitchState { on: true }),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-alpha/shared-lamp".to_string(),
+                fact: HueFact::Name("Shared Lamp".to_string()),
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-alpha/shared-lamp".to_string(),
@@ -1129,7 +1163,15 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
             },
             HueEffect::EmitFact {
                 path: "/hue/lights/standalone-lamp".to_string(),
+                fact: HueFact::Name("Standalone Lamp".to_string()),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/lights/standalone-lamp".to_string(),
                 fact: HueFact::Switch(SwitchState { on: true }),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/lights/standalone-lamp-ghtdup".to_string(),
+                fact: HueFact::Name("Standalone Lamp".to_string()),
             },
             HueEffect::EmitFact {
                 path: "/hue/lights/standalone-lamp-ghtdup".to_string(),
@@ -1166,11 +1208,19 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-gamma".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness],
+                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-gamma".to_string(),
+                fact: HueFact::Name("Zone Gamma".to_string()),
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/accent-lamp".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness],
+                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-beta/accent-lamp".to_string(),
+                fact: HueFact::Name("Accent Lamp".to_string()),
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-beta/accent-lamp".to_string(),
@@ -1179,6 +1229,10 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-beta/accent-lamp".to_string(),
                 fact: HueFact::Brightness(BrightnessState { level: 0.6 }),
+            },
+            HueEffect::EmitFact {
+                path: "/hue/rooms/zone-alpha/desk-lamp".to_string(),
+                fact: HueFact::Name("Desk Lamp".to_string()),
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-alpha/desk-lamp".to_string(),
@@ -1822,27 +1876,29 @@ fn schema_and_fact_shapes_are_stable() {
         Some(vec![
             HueSchema::Switch,
             HueSchema::Brightness,
-            HueSchema::ColorTemp
+            HueSchema::ColorTemp,
+            HueSchema::Name
         ])
     );
     assert_eq!(
         schemas_for("/hue/rooms/zone-beta"),
-        Some(vec![HueSchema::Switch, HueSchema::Brightness])
+        Some(vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name])
     );
     assert_eq!(
         schemas_for("/hue/rooms/zone-alpha/desk-lamp"),
         Some(vec![
             HueSchema::Switch,
             HueSchema::Brightness,
-            HueSchema::ColorTemp
+            HueSchema::ColorTemp,
+            HueSchema::Name
         ])
     );
     assert_eq!(
         schemas_for("/hue/lights/standalone-lamp"),
-        Some(vec![HueSchema::Switch])
+        Some(vec![HueSchema::Switch, HueSchema::Name])
     );
 
-    // Facts are emitted switch, then brightness, then colour temperature, per light.
+    // Facts are emitted name, then switch, brightness, and colour temperature, per light.
     let desk_facts: Vec<&HueFact> = effects
         .iter()
         .filter_map(|effect| match effect {
@@ -1852,8 +1908,9 @@ fn schema_and_fact_shapes_are_stable() {
             _ => None,
         })
         .collect();
-    assert_eq!(desk_facts.len(), 3);
-    assert!(matches!(desk_facts[0], HueFact::Switch(_)));
-    assert!(matches!(desk_facts[1], HueFact::Brightness(_)));
-    assert!(matches!(desk_facts[2], HueFact::ColorTemp(_)));
+    assert_eq!(desk_facts.len(), 4);
+    assert!(matches!(desk_facts[0], HueFact::Name(_)));
+    assert!(matches!(desk_facts[1], HueFact::Switch(_)));
+    assert!(matches!(desk_facts[2], HueFact::Brightness(_)));
+    assert!(matches!(desk_facts[3], HueFact::ColorTemp(_)));
 }

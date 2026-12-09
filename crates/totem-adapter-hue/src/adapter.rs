@@ -7,11 +7,13 @@
 //! and never encodes a CLIP v2 payload itself.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
+use totem_adapter_sdk::names;
 use totem_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
 };
@@ -22,9 +24,12 @@ use totem_adapter_sdk::{
 use totem_adapter_sdk::totem_core::SchemaName;
 
 use crate::clip::{ClipDevice, ClipEventItem, ClipLight, ClipResourceRef, ClipResponse, ClipRoom};
+use crate::path_store::PathStore;
 use crate::payloads::{self, ColorRequest};
 use crate::pure_codec;
-use crate::pure_codec::{HueEffect, HueFact, HueInput, HueReducer, HueResourceType, HueSchema};
+use crate::pure_codec::{
+    HueEffect, HueFact, HueInput, HueReducer, HueResourceType, HueSchema, PathAllocations,
+};
 use crate::transport::{parse_bridge_transport, BridgeTransport};
 
 /// Default HTTP header name used by Philips Hue CLIP v2 bridges for application authentication.
@@ -67,6 +72,11 @@ pub struct HueAdapterConfig {
     pub secret_mode: HueSecretMode,
     pub allowed_cidrs: Vec<String>,
     pub pinned_ca_pem: Option<Vec<u8>>,
+    pub tls_spki_pin: Option<String>,
+    /// Optional state directory where `rid -> path` allocations are persisted across restarts.
+    ///
+    /// When `None`, allocations remain in memory only (clean fallback for ephemeral test configs).
+    pub state_dir: Option<PathBuf>,
     pub sse_initial_backoff: Duration,
     pub sse_max_backoff: Duration,
     /// Permits cleartext `http://` to a non-loopback bridge. Off by default: the application
@@ -84,6 +94,8 @@ impl fmt::Debug for HueAdapterConfig {
             .field("secret_mode", &self.secret_mode)
             .field("allowed_cidrs", &self.allowed_cidrs)
             .field("pinned_ca_pem_set", &self.pinned_ca_pem.is_some())
+            .field("tls_spki_pin_set", &self.tls_spki_pin.is_some())
+            .field("state_dir_set", &self.state_dir.is_some())
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
@@ -103,6 +115,8 @@ impl HueAdapterConfig {
                 .map(|s| (*s).to_string())
                 .collect(),
             pinned_ca_pem: None,
+            tls_spki_pin: None,
+            state_dir: None,
             sse_initial_backoff: Duration::from_millis(100),
             sse_max_backoff: Duration::from_secs(30),
             allow_insecure_http: false,
@@ -139,6 +153,18 @@ impl HueAdapterConfig {
         self
     }
 
+    /// Pins TLS trust to a `sha256/<base64>` leaf SPKI pin captured during pairing.
+    pub fn with_tls_spki_pin(mut self, pin: impl Into<String>) -> Self {
+        self.tls_spki_pin = Some(pin.into());
+        self
+    }
+
+    /// Sets the state directory used to persist `rid -> path` allocations across restarts.
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self
+    }
+
     pub fn with_sse_backoff(mut self, initial: Duration, max: Duration) -> Self {
         self.sse_initial_backoff = initial;
         self.sse_max_backoff = max;
@@ -164,6 +190,8 @@ struct HueShell {
     reducer: Arc<RwLock<HueReducer>>,
     http: HttpClient,
     base_url: String,
+    path_store: Option<PathStore>,
+    saved_revision: Mutex<u64>,
 }
 
 /// Configured Philips Hue CLIP v2 Adapter wrapping a runnable [`AdapterApp`].
@@ -186,9 +214,12 @@ impl HueAdapter {
                 "hue bridge base_url must not be empty".to_string(),
             ));
         }
+        if let Some(ref pin) = config.tls_spki_pin {
+            let _ = crate::pairing::validate_spki_pin(pin)?;
+        }
         let transport = parse_bridge_transport(
             &config.base_url,
-            config.pinned_ca_pem.is_some(),
+            config.pinned_ca_pem.is_some() || config.tls_spki_pin.is_some(),
             config.allow_insecure_http,
         )?;
 
@@ -213,10 +244,30 @@ impl HueAdapter {
             config.owned_prefix.clone()
         };
         let request_glob = format!("{prefix}/**");
+        let (reducer, path_store) = match config.state_dir.as_deref() {
+            Some(dir) => {
+                let store = PathStore::new(dir, &config.adapter_name);
+                let loaded = match store.load() {
+                    Ok(allocations) => allocations,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Could not load persisted Hue path allocations; starting fresh"
+                        );
+                        PathAllocations::default()
+                    }
+                };
+                (HueReducer::with_allocations(prefix.clone(), loaded), Some(store))
+            }
+            None => (HueReducer::new(prefix.clone()), None),
+        };
+        let initial_revision = reducer.allocations_revision();
         let shell = Arc::new(HueShell {
-            reducer: Arc::new(RwLock::new(HueReducer::new(prefix.clone()))),
+            reducer: Arc::new(RwLock::new(reducer)),
             http,
             base_url: config.base_url.clone(),
+            path_store,
+            saved_revision: Mutex::new(initial_revision),
         });
         let (discovered_tx, discovered_rx) = watch::channel(false);
 
@@ -234,6 +285,7 @@ impl HueAdapter {
             schemas::illuminance(),
             schemas::battery(),
             schemas::button(),
+            names::name(),
         ]);
 
         // Register switch@1 outbound Request handler.
@@ -342,25 +394,29 @@ fn schema_name(schema: HueSchema) -> SchemaName {
         HueSchema::Illuminance => schemas::illuminance(),
         HueSchema::Battery => schemas::battery(),
         HueSchema::Button => schemas::button(),
+        HueSchema::Name => names::name(),
     }
 }
 
 fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
-    let outcome = match fact {
-        HueFact::Switch(state) => handle.emit_typed(state),
-        HueFact::Brightness(state) => handle.emit_typed(state),
-        HueFact::ColorTemp(state) => handle.emit_typed(state),
-        HueFact::Color(reading) => handle.emit_typed(reading),
-        HueFact::Motion(reading) => handle.emit_typed(reading),
-        HueFact::Contact(reading) => handle.emit_typed(reading),
-        HueFact::Temperature(reading) => handle.emit_typed(&TemperatureReading {
-            celsius: reading.celsius,
-            raw_value: None,
-            unit: None,
-        }),
-        HueFact::Illuminance(reading) => handle.emit_typed(reading),
-        HueFact::Battery(reading) => handle.emit_typed(reading),
-        HueFact::Button(press) => handle.emit_typed(press),
+    let outcome: SdkResult<()> = match fact {
+        HueFact::Switch(state) => handle.emit_typed(state).map(|_| ()),
+        HueFact::Brightness(state) => handle.emit_typed(state).map(|_| ()),
+        HueFact::ColorTemp(state) => handle.emit_typed(state).map(|_| ()),
+        HueFact::Color(reading) => handle.emit_typed(reading).map(|_| ()),
+        HueFact::Motion(reading) => handle.emit_typed(reading).map(|_| ()),
+        HueFact::Contact(reading) => handle.emit_typed(reading).map(|_| ()),
+        HueFact::Temperature(reading) => handle
+            .emit_typed(&TemperatureReading {
+                celsius: reading.celsius,
+                raw_value: None,
+                unit: None,
+            })
+            .map(|_| ()),
+        HueFact::Illuminance(reading) => handle.emit_typed(reading).map(|_| ()),
+        HueFact::Battery(reading) => handle.emit_typed(reading).map(|_| ()),
+        HueFact::Button(press) => handle.emit_typed(press).map(|_| ()),
+        HueFact::Name(display_name) => names::publish(handle, display_name),
     };
     if let Err(err) = outcome {
         tracing::warn!(path = %path, error = %err, "Could not publish a Hue change");
@@ -504,8 +560,30 @@ async fn apply_effects(
 }
 
 fn reduce_input(shell: &HueShell, input: HueInput) -> Vec<HueEffect> {
-    let mut reducer = shell.reducer.write();
-    reducer.reduce(input)
+    let (effects, snapshot) = {
+        let mut reducer = shell.reducer.write();
+        let effects = reducer.reduce(input);
+        let snapshot = shell
+            .path_store
+            .as_ref()
+            .map(|_| (reducer.allocations_revision(), reducer.export_allocations()));
+        (effects, snapshot)
+    };
+    if let (Some(store), Some((rev, allocations))) = (shell.path_store.as_ref(), snapshot) {
+        let mut saved = shell.saved_revision.lock();
+        if rev > *saved {
+            match store.save(&allocations) {
+                Ok(()) => *saved = rev,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Could not persist Hue path allocations to disk"
+                    );
+                }
+            }
+        }
+    }
+    effects
 }
 
 async fn run_hue_session(

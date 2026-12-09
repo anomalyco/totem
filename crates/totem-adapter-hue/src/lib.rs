@@ -64,6 +64,7 @@ pub mod clip;
 )]
 pub mod color;
 pub mod pairing;
+pub mod path_store;
 pub mod payloads;
 #[cfg_attr(
     not(test),
@@ -97,7 +98,9 @@ pub use crate::adapter::{
     HueAdapter, HueAdapterConfig, HueSecretMode, DEFAULT_LOCAL_CIDRS, HUE_APP_KEY_HEADER,
 };
 pub use crate::pairing::{
-    pair_hue_bridge, pair_hue_bridge_with_shutdown, HueCredentials, HuePairingConfig,
+    is_canonical_hue_bridge_id, is_valid_hue_bridge_id, is_valid_spki_pin,
+    normalize_hue_bridge_id, pair_hue_bridge, pair_hue_bridge_with_shutdown,
+    spki_pin_from_cert_der, validate_spki_pin, HueCredentials, HuePairingConfig,
     DEFAULT_PAIRING_DEVICETYPE, DEFAULT_PAIRING_POLL_INTERVAL, DEFAULT_PAIRING_TIMEOUT,
     HUE_ERR_LINK_BUTTON_NOT_PRESSED, MIN_PAIRING_POLL_INTERVAL,
 };

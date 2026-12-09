@@ -362,7 +362,10 @@ async fn hue_discovery_mounts_nested_rooms_and_lights_with_stable_thing_ids() {
     assert!(!floor_rec.schemas_emitted.contains(&schemas::color_temp()));
 
     let solo_rec = paths.get(solo_id).unwrap();
-    assert_eq!(solo_rec.schemas_emitted, vec![schemas::switch()]);
+    assert_eq!(
+        solo_rec.schemas_emitted,
+        vec![schemas::switch(), totem_adapter_sdk::names::name()]
+    );
 
     // Verify initial discovery Facts arrived on the bus.
     let init_sw = harness
