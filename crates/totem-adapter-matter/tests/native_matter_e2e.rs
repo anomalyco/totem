@@ -1300,6 +1300,329 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
 }
 
 #[tokio::test]
+async fn identify_projection_and_command_dispatch_over_real_udp() {
+    use totem_matter::clusters::{descriptor, identify, ClusterCommand};
+
+    let ep_ident_light = EndpointId::new(1);
+    let ep_plain_sensor = EndpointId::new(2);
+    let mut rng = DetRng::new(89);
+
+    let sim_config = SimConfig {
+        passcode: Passcode::new(PASSCODE).unwrap(),
+        discriminator: Discriminator::new(DISCRIMINATOR).unwrap(),
+        vendor_id: VendorId::new(0xFFF1),
+        product_id: ProductId::new(0x8000),
+        now: fixed_unix(),
+        endpoints: vec![
+            SimEndpoint {
+                id: ep_ident_light,
+                device_types: vec![0x0100],
+                clusters: vec![
+                    sim_cluster(
+                        identify::ID,
+                        vec![
+                            (identify::IDENTIFY_TIME.get(), TlvValue::UInt(0)),
+                            (identify::IDENTIFY_TYPE.get(), TlvValue::UInt(2)),
+                        ],
+                    ),
+                    sim_cluster(on_off::ID, vec![(0x0000, TlvValue::Bool(false))]),
+                ],
+            },
+            SimEndpoint {
+                id: ep_plain_sensor,
+                device_types: vec![0x0302],
+                clusters: vec![sim_cluster(
+                    temperature_measurement::ID,
+                    vec![(0x0000, TlvValue::Int(2200))],
+                )],
+            },
+        ],
+    };
+    let sim = UdpSimNode::spawn(89, SimulatedNode::new(sim_config, &mut rng).unwrap()).await;
+
+    let vault = Arc::new(VaultStore::in_memory());
+    let config = NativeMatterConfig::new("/matter", sim.trust_store())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock())
+        .with_request_timeout(Duration::from_secs(4))
+        .with_commission_timeout(Duration::from_secs(8));
+
+    let harness = TestHarness::new();
+    let adapter = NativeMatterAdapter::new(config.clone(), vault).unwrap();
+    let _handle = harness.mount_app(adapter.app()).await.unwrap();
+
+    // Schema descriptor must be registered on the bus with Standard safety, non-retained.
+    let bus_schema = harness
+        .bus()
+        .schemas()
+        .get(&schemas::identify_request())
+        .expect("identify.request@1 must be registered on the bus");
+    assert_eq!(bus_schema.safety, SafetyClass::Standard);
+    assert!(!bus_schema.retained);
+
+    let node_id = adapter
+        .commission(manual_payload(PASSCODE, DISCRIMINATOR), sim.addr())
+        .await
+        .unwrap();
+    wait_for_subscribed(&adapter, node_id).await;
+
+    let light_path = config.endpoint_path(node_id, ep_ident_light);
+    let sensor_path = config.endpoint_path(node_id, ep_plain_sensor);
+    wait_for_path(&harness, &light_path).await;
+    wait_for_path(&harness, &sensor_path).await;
+
+    // EP 1 exposes Identify 0x0003 -> ThingRecord accepts identify.request@1 (and never emits it).
+    let light_tid = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new(&light_path).unwrap())
+        .unwrap();
+    let light_rec = harness.bus().paths().get(light_tid).unwrap();
+    assert!(
+        light_rec
+            .schemas_accepted
+            .contains(&schemas::identify_request()),
+        "Identify-capable endpoint must accept identify.request@1: {:?}",
+        light_rec.schemas_accepted
+    );
+    assert!(
+        !light_rec
+            .schemas_emitted
+            .contains(&schemas::identify_request()),
+        "identify.request@1 must not be listed in schemas_emitted"
+    );
+
+    // EP 2 lacks Identify 0x0003 -> ThingRecord does NOT accept identify.request@1.
+    let sensor_tid = harness
+        .bus()
+        .paths()
+        .resolve(&Path::new(&sensor_path).unwrap())
+        .unwrap();
+    let sensor_rec = harness.bus().paths().get(sensor_tid).unwrap();
+    assert!(!sensor_rec
+        .schemas_accepted
+        .contains(&schemas::identify_request()));
+
+    // Unsupported endpoint refuses identify.request@1 without sending any UDP invocation.
+    let unsupported_resp = harness
+        .request(&sensor_path, schemas::identify_request(), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(unsupported_resp.schema, schemas::adapter_error());
+    assert_eq!(unsupported_resp.payload["code"], json!("unsupported_schema"));
+    assert!(sim
+        .invocations()
+        .iter()
+        .all(|i| i.path.cluster != identify::ID));
+
+    // Invalid durations fail closed before touching UDP.
+    for bad in [
+        json!({ "duration_s": 0 }),
+        json!({ "duration_s": 61 }),
+        json!({ "duration_s": "10" }),
+    ] {
+        let bad_resp = harness
+            .request(&light_path, schemas::identify_request(), bad.clone())
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.schema, schemas::adapter_error());
+        assert_eq!(bad_resp.payload["code"], json!("invalid_duration"));
+    }
+    assert!(sim
+        .invocations()
+        .iter()
+        .all(|i| i.path.cluster != identify::ID));
+
+    // Valid identify.request@1 dispatches Matter Identify cluster 0x0003 command 0x00 to EP 1
+    // over encrypted CASE UDP (untimed).
+    let resp = harness
+        .request(
+            &light_path,
+            schemas::identify_request(),
+            json!({ "duration_s": 15 }),
+        )
+        .await
+        .unwrap();
+    if resp.schema == schemas::identify_request() {
+        assert_eq!(resp.payload, json!({ "duration_s": 15 }));
+    } else {
+        assert_eq!(resp.schema, schemas::adapter_error());
+        assert_eq!(resp.payload["code"], json!("matter_command_failed"));
+    }
+    let identify_invocations: Vec<_> = sim
+        .invocations()
+        .into_iter()
+        .filter(|i| i.path.cluster == identify::ID)
+        .collect();
+    assert_eq!(
+        identify_invocations.len(),
+        1,
+        "expected one Matter Identify invocation on EP 1"
+    );
+    assert_eq!(identify_invocations[0].path.endpoint, ep_ident_light);
+    assert_eq!(identify_invocations[0].path.cluster, identify::ID);
+    assert_eq!(
+        identify_invocations[0].path.command,
+        identify::Identify::COMMAND
+    );
+    assert!(!identify_invocations[0].timed);
+
+    // Unreachable bridged endpoint with Identify cluster must return node_unavailable
+    // without dispatching a UDP command.
+    let ep_bridged_light = EndpointId::new(3);
+    harness.shutdown();
+
+    let mut rng_bridged = DetRng::new(93);
+    let sim_config_bridged = SimConfig {
+        passcode: Passcode::new(PASSCODE).unwrap(),
+        discriminator: Discriminator::new(DISCRIMINATOR).unwrap(),
+        vendor_id: VendorId::new(0xFFF1),
+        product_id: ProductId::new(0x8000),
+        now: fixed_unix(),
+        endpoints: vec![SimEndpoint {
+            id: ep_bridged_light,
+            device_types: vec![0x0100, 0x0013],
+            clusters: vec![
+                sim_cluster(
+                    bridged_device_basic_information::ID,
+                    vec![
+                        (0x0005, TlvValue::Utf8("Hall Lamp".to_string())),
+                        (0x0011, TlvValue::Bool(false)),
+                    ],
+                ),
+                sim_cluster(
+                    identify::ID,
+                    vec![(identify::IDENTIFY_TIME.get(), TlvValue::UInt(0))],
+                ),
+                sim_cluster(on_off::ID, vec![(0x0000, TlvValue::Bool(false))]),
+            ],
+        }],
+    };
+    let bridged_sim = UdpSimNode::spawn(
+        93,
+        SimulatedNode::new(sim_config_bridged, &mut rng_bridged).unwrap(),
+    )
+    .await;
+    let vault_b = Arc::new(VaultStore::in_memory());
+    let config_b = NativeMatterConfig::new("/matter", bridged_sim.trust_store())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock())
+        .with_request_timeout(Duration::from_secs(4))
+        .with_commission_timeout(Duration::from_secs(8));
+    let harness_b = TestHarness::new();
+    let adapter_b = NativeMatterAdapter::new(config_b.clone(), vault_b).unwrap();
+    let _handle_b = harness_b.mount_app(adapter_b.app()).await.unwrap();
+    let node_id_b = adapter_b
+        .commission(manual_payload(PASSCODE, DISCRIMINATOR), bridged_sim.addr())
+        .await
+        .unwrap();
+    wait_for_subscribed(&adapter_b, node_id_b).await;
+    let bridged_path = config_b.endpoint_path(node_id_b, ep_bridged_light);
+    wait_for_path(&harness_b, &bridged_path).await;
+    let _down = harness_b
+        .next_fact_matching(&bridged_path, schemas::availability(), WAIT)
+        .await
+        .unwrap();
+
+    let unreach_resp = harness_b
+        .request(&bridged_path, schemas::identify_request(), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(unreach_resp.schema, schemas::adapter_error());
+    assert_eq!(unreach_resp.payload["code"], json!("node_unavailable"));
+    assert!(bridged_sim
+        .invocations()
+        .iter()
+        .all(|i| i.path.cluster != identify::ID));
+    harness_b.shutdown();
+
+    // Second node: root endpoint 0 advertises Identify 0x0003 while functional EP 1 does not.
+    // EP 1 should inherit identify.request@1 and target endpoint 0 on the wire.
+    let mut rng2 = DetRng::new(97);
+    let sim_config_root = SimConfig {
+        passcode: Passcode::new(PASSCODE).unwrap(),
+        discriminator: Discriminator::new(DISCRIMINATOR).unwrap(),
+        vendor_id: VendorId::new(0xFFF1),
+        product_id: ProductId::new(0x8000),
+        now: fixed_unix(),
+        endpoints: vec![SimEndpoint {
+            id: ep_ident_light,
+            device_types: vec![0x0100],
+            clusters: vec![sim_cluster(
+                on_off::ID,
+                vec![(0x0000, TlvValue::Bool(true))],
+            )],
+        }],
+    };
+    let mut root_node = SimulatedNode::new(sim_config_root, &mut rng2).unwrap();
+    root_node.set_attribute(
+        ConcreteAttributePath {
+            endpoint: EndpointId::new(0),
+            cluster: descriptor::ID,
+            attribute: descriptor::SERVER_LIST,
+        },
+        TlvValue::Array(vec![
+            TlvValue::UInt(u64::from(descriptor::ID.get())),
+            TlvValue::UInt(u64::from(basic_information::ID.get())),
+            TlvValue::UInt(u64::from(identify::ID.get())),
+        ]),
+    );
+    let root_sim = UdpSimNode::spawn(97, root_node).await;
+
+    let vault2 = Arc::new(VaultStore::in_memory());
+    let config2 = NativeMatterConfig::new("/matter", root_sim.trust_store())
+        .with_bind_addr("127.0.0.1:0".parse().unwrap())
+        .with_clock(fixed_clock())
+        .with_request_timeout(Duration::from_secs(4))
+        .with_commission_timeout(Duration::from_secs(8));
+
+    let harness2 = TestHarness::new();
+    let adapter2 = NativeMatterAdapter::new(config2.clone(), vault2).unwrap();
+    let _handle2 = harness2.mount_app(adapter2.app()).await.unwrap();
+
+    let node_id2 = adapter2
+        .commission(manual_payload(PASSCODE, DISCRIMINATOR), root_sim.addr())
+        .await
+        .unwrap();
+    wait_for_subscribed(&adapter2, node_id2).await;
+
+    let light_path2 = config2.endpoint_path(node_id2, ep_ident_light);
+    wait_for_path(&harness2, &light_path2).await;
+
+    let light_tid2 = harness2
+        .bus()
+        .paths()
+        .resolve(&Path::new(&light_path2).unwrap())
+        .unwrap();
+    let light_rec2 = harness2.bus().paths().get(light_tid2).unwrap();
+    assert!(
+        light_rec2
+            .schemas_accepted
+            .contains(&schemas::identify_request()),
+        "non-bridged endpoint should inherit identify.request@1 from root endpoint 0"
+    );
+
+    let _resp2 = harness2
+        .request(&light_path2, schemas::identify_request(), json!({}))
+        .await
+        .unwrap();
+    let root_identify_invocations: Vec<_> = root_sim
+        .invocations()
+        .into_iter()
+        .filter(|i| i.path.cluster == identify::ID)
+        .collect();
+    assert_eq!(root_identify_invocations.len(), 1);
+    assert_eq!(root_identify_invocations[0].path.endpoint, EndpointId::new(0));
+    assert_eq!(
+        root_identify_invocations[0].path.command,
+        identify::Identify::COMMAND
+    );
+    assert!(!root_identify_invocations[0].timed);
+
+    harness2.shutdown();
+}
+
+#[tokio::test]
 async fn native_matter_reports_connected_health_with_zero_nodes() {
     let vault = Arc::new(VaultStore::in_memory());
     let config = NativeMatterConfig::new("/matter", PaaTrustStore::new())
