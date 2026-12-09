@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::{BrightnessState, ColorTempState, SdkError, SwitchState};
 
 use crate::clip::{
@@ -172,6 +173,8 @@ pub enum HueSchema {
     Battery,
     /// `button@1`.
     Button,
+    /// `name@1`.
+    Name,
 }
 
 impl HueSchema {
@@ -209,6 +212,27 @@ pub enum HueFact {
     Battery(BatteryReading),
     /// `button@1` payload.
     Button(ButtonPress),
+    /// `name@1` UTF-8 display name payload.
+    Name(String),
+}
+
+/// Cleans a UTF-8 Hue resource display name for `name@1`: removes control characters, trims
+/// outer whitespace, and truncates safely at a UTF-8 character boundary within [`MAX_NAME_LEN`]
+/// bytes. Returns `None` when nothing remains.
+fn clean_display_name(raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let next_len = cleaned.len().saturating_add(ch.len_utf8());
+        if next_len > MAX_NAME_LEN {
+            break;
+        }
+        cleaned.push(ch);
+    }
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// CLIP v2 resource collection an outbound `PUT` targets.
@@ -426,6 +450,7 @@ struct HueSensorDevice {
 #[derive(Debug, Clone)]
 struct HueScene {
     path: String,
+    room_id: Option<String>,
 }
 
 /// What a colour-capable light can show and what it showed last.
@@ -461,9 +486,70 @@ struct HueLight {
 #[derive(Debug, Clone)]
 struct HueRoom {
     path: String,
+    name: Option<String>,
     grouped_light_id: Option<String>,
     /// Schemas the Thing at `path` publishes, kept so a re-discovery can re-mount it.
     schemas: Vec<HueSchema>,
+}
+
+/// Schema version for [`PathAllocations`].
+pub const PATH_ALLOCATIONS_VERSION: u32 = 1;
+
+fn default_allocations_version() -> u32 {
+    PATH_ALLOCATIONS_VERSION
+}
+
+/// Maximum accepted byte length of a persisted Totem path.
+const MAX_PERSISTED_PATH_LEN: usize = 512;
+
+/// Persisted `rid -> path` allocation map for [`HueState`].
+///
+/// Keys have the form `<kind>/<rid>` (`light/<id>`, `room/<id>`, `sensor/<id>`, `scene/<id>`)
+/// and values are the Totem paths originally allocated to those Hue resources. Restoring this
+/// snapshot on adapter restart keeps every existing device's Totem path and `ThingId` stable
+/// even after the resource is renamed in the Hue app, while reserving previously allocated
+/// paths so newly added devices never collide with them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathAllocations {
+    /// Serialization schema version.
+    #[serde(default = "default_allocations_version")]
+    pub version: u32,
+    /// Totem prefix under which these paths were allocated.
+    #[serde(default)]
+    pub owned_prefix: String,
+    /// Remembered `<kind>/<rid>` -> Totem path allocations.
+    #[serde(default)]
+    pub paths: BTreeMap<String, String>,
+}
+
+fn is_valid_allocation_key(key: &str) -> bool {
+    let Some((kind, rid)) = key.split_once('/') else {
+        return false;
+    };
+    matches!(
+        kind,
+        LIGHT_PATH_KEY | ROOM_PATH_KEY | SENSOR_PATH_KEY | SCENE_PATH_KEY
+    ) && is_valid_resource_id(rid)
+}
+
+fn is_valid_persisted_path(owned_prefix: &str, path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_PERSISTED_PATH_LEN {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix(owned_prefix).and_then(|r| r.strip_prefix('/')) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    rest.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
 }
 
 /// Complete Hue projection state: topology, allocated paths and capability facts.
@@ -485,6 +571,8 @@ pub struct HueState {
     next_path_counters: BTreeMap<String, u64>,
     /// Path handed out per resource id, kept across deletes so a re-mount is stable.
     remembered_paths: BTreeMap<String, String>,
+    /// Monotonic counter bumped whenever `remembered_paths` gains or changes an entry.
+    allocations_revision: u64,
     /// Devices mounted as sensor Things, by device id.
     sensor_devices: BTreeMap<String, HueSensorDevice>,
     /// Sensor and button services, by service id.
@@ -507,10 +595,55 @@ impl HueState {
             used_paths: BTreeSet::new(),
             next_path_counters: BTreeMap::new(),
             remembered_paths: BTreeMap::new(),
+            allocations_revision: 0,
             sensor_devices: BTreeMap::new(),
             services: BTreeMap::new(),
             scenes: BTreeMap::new(),
         }
+    }
+
+    /// Creates a state rooted at `owned_prefix` seeded with persisted `rid -> path` allocations.
+    ///
+    /// Invalid entries, entries outside `owned_prefix`, duplicate paths, and anything beyond
+    /// [`MAX_TOTAL_ALLOCATED_PATHS`] are ignored deterministically.
+    pub fn with_allocations(
+        owned_prefix: impl Into<String>,
+        allocations: PathAllocations,
+    ) -> Self {
+        let mut state = Self::new(owned_prefix);
+        if !allocations.owned_prefix.is_empty() && allocations.owned_prefix != state.owned_prefix {
+            return state;
+        }
+        for (key, path) in allocations.paths {
+            if state.remembered_paths.len() >= MAX_TOTAL_ALLOCATED_PATHS {
+                break;
+            }
+            if !is_valid_allocation_key(&key)
+                || !is_valid_persisted_path(&state.owned_prefix, &path)
+            {
+                continue;
+            }
+            if state.used_paths.contains(&path) {
+                continue;
+            }
+            state.used_paths.insert(path.clone());
+            state.remembered_paths.insert(key, path);
+        }
+        state
+    }
+
+    /// Exports the current `rid -> path` allocation map for persistence.
+    pub fn export_allocations(&self) -> PathAllocations {
+        PathAllocations {
+            version: PATH_ALLOCATIONS_VERSION,
+            owned_prefix: self.owned_prefix.clone(),
+            paths: self.remembered_paths.clone(),
+        }
+    }
+
+    /// Monotonic revision bumped whenever `remembered_paths` changes after initialization.
+    pub fn allocations_revision(&self) -> u64 {
+        self.allocations_revision
     }
 
     /// Returns the path a device's sensor Thing was allocated, if it is still mounted.
@@ -611,8 +744,11 @@ impl HueState {
 
     /// Records the path handed out for `id` under the `kind` namespace, across deletes.
     fn remember_path(&mut self, kind: &str, id: &str, path: &str) {
-        self.remembered_paths
-            .insert(format!("{kind}/{id}"), path.to_string());
+        let key = format!("{kind}/{id}");
+        if self.remembered_paths.get(&key).map(String::as_str) != Some(path) {
+            self.remembered_paths.insert(key, path.to_string());
+            self.allocations_revision = self.allocations_revision.saturating_add(1);
+        }
     }
 
     /// Returns the path previously handed out for `id` under the `kind` namespace.
@@ -673,22 +809,22 @@ impl HueState {
         has_color_temp: bool,
         has_color: bool,
         effects: &mut Vec<HueEffect>,
-    ) {
+    ) -> Option<(String, Option<String>)> {
         if !is_valid_resource_id(&room.id) {
-            return;
+            return None;
         }
-        if self.rooms.contains_key(&room.id) {
-            return;
+        if let Some(existing) = self.rooms.get(&room.id) {
+            return Some((existing.path.clone(), existing.name.clone()));
         }
         if self.rooms.len() >= MAX_TRACKED_RESOURCES {
-            return;
+            return None;
         }
         // A brand-new id may only be given a path while the cumulative path bookkeeping is
         // still under its ceiling; an id that already owns a path is always allowed back.
         if self.recalled_path(ROOM_PATH_KEY, &room.id).is_none()
             && self.remembered_paths.len() >= MAX_TOTAL_ALLOCATED_PATHS
         {
-            return;
+            return None;
         }
 
         let grouped_light_id = room
@@ -708,7 +844,9 @@ impl HueState {
         if has_color {
             schemas.push(HueSchema::Color);
         }
+        schemas.push(HueSchema::Name);
 
+        let display_name = clean_display_name(&room.metadata.name);
         let path = match self.recalled_path(ROOM_PATH_KEY, &room.id) {
             Some(remembered) => {
                 self.used_paths.insert(remembered.clone());
@@ -742,11 +880,13 @@ impl HueState {
         self.rooms.insert(
             room.id,
             HueRoom {
-                path,
+                path: path.clone(),
+                name: display_name.clone(),
                 grouped_light_id,
                 schemas,
             },
         );
+        Some((path, display_name))
     }
 
     /// Re-mount effect for a room this state already tracks, so a fresh runtime can be
@@ -820,6 +960,7 @@ impl HueState {
         if color.is_some() {
             schemas.push(HueSchema::Color);
         }
+        schemas.push(HueSchema::Name);
 
         effects.push(HueEffect::MountThing {
             path: path.clone(),
@@ -883,7 +1024,7 @@ impl HueState {
         &mut self,
         items: &[&'a ClipEventItem],
         effects: &mut Vec<HueEffect>,
-    ) -> Vec<(String, &'a ClipEventItem)> {
+    ) -> MountedServices<'a> {
         let mut order: Vec<String> = Vec::new();
         let mut grouped: BTreeMap<String, Vec<(&'a ClipEventItem, ServiceKind)>> = BTreeMap::new();
         for item in items.iter().copied() {
@@ -908,14 +1049,20 @@ impl HueState {
             }
         }
 
+        let mut names_to_publish = Vec::new();
         let mut publish = Vec::new();
         for device_id in order {
             let Some(members) = grouped.remove(&device_id) else {
                 continue;
             };
-            let Some(path) = self.mount_sensor_device(&device_id, &members, effects) else {
+            let Some((path, display_name)) =
+                self.mount_sensor_device(&device_id, &members, effects)
+            else {
                 continue;
             };
+            if let Some(name) = display_name {
+                names_to_publish.push((path.clone(), name));
+            }
             let accepted = self
                 .sensor_devices
                 .get(&device_id)
@@ -959,22 +1106,34 @@ impl HueState {
                 publish.push((path.clone(), item));
             }
         }
-        publish
+        MountedServices {
+            names: names_to_publish,
+            readings: publish,
+        }
     }
 
-    /// Mounts (or re-mounts) the sensor Thing for `device_id`, returning its path.
+    /// Resolves the UTF-8 display name of a sensor device.
+    fn resolve_sensor_device_name(&self, device_id: &str) -> Option<String> {
+        self.devices
+            .get(device_id)
+            .and_then(|device| clean_display_name(&device.metadata.name))
+            .or_else(|| clean_display_name(device_id))
+    }
+
+    /// Mounts (or re-mounts) the sensor Thing for `device_id`, returning its path and display name.
     fn mount_sensor_device(
         &mut self,
         device_id: &str,
         members: &[(&ClipEventItem, ServiceKind)],
         effects: &mut Vec<HueEffect>,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>)> {
+        let display_name = self.resolve_sensor_device_name(device_id);
         if let Some(existing) = self.sensor_devices.get(device_id) {
             effects.push(HueEffect::MountThing {
                 path: existing.path.clone(),
                 schemas: existing.schemas.clone(),
             });
-            return Some(existing.path.clone());
+            return Some((existing.path.clone(), display_name));
         }
         if self.sensor_devices.len() >= MAX_TRACKED_RESOURCES {
             return None;
@@ -985,16 +1144,17 @@ impl HueState {
         if kinds.is_empty() {
             return None;
         }
-        let schemas: Vec<HueSchema> = kinds.into_iter().map(ServiceKind::schema).collect();
+        let mut schemas: Vec<HueSchema> = kinds.into_iter().map(ServiceKind::schema).collect();
+        schemas.push(HueSchema::Name);
 
-        let name = self
+        let slug_source = self
             .devices
             .get(device_id)
             .map(|device| device.metadata.name.clone())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| device_id.to_string());
         let parent = format!("{}/{SENSORS_SEGMENT}", self.owned_prefix);
-        let path = self.path_for_new(SENSOR_PATH_KEY, device_id, &parent, &name)?;
+        let path = self.path_for_new(SENSOR_PATH_KEY, device_id, &parent, &slug_source)?;
         effects.push(HueEffect::MountThing {
             path: path.clone(),
             schemas: schemas.clone(),
@@ -1008,22 +1168,32 @@ impl HueState {
                 schemas,
             },
         );
-        Some(path)
+        Some((path, display_name))
     }
 
-    /// Mounts (or re-mounts) one bridge scene, returning its path.
-    fn mount_scene(&mut self, item: &ClipEventItem, effects: &mut Vec<HueEffect>) -> Option<String> {
+    /// Computes the UTF-8 display name of a scene, prefixing its room's UTF-8 name when present.
+    fn resolve_scene_display_name(
+        &self,
+        room_id: Option<&str>,
+        raw_scene_name: &str,
+    ) -> Option<String> {
+        let scene_name = clean_display_name(raw_scene_name)?;
+        let room_name = room_id
+            .and_then(|rid| self.rooms.get(rid))
+            .and_then(|room| room.name.as_deref());
+        match room_name {
+            Some(room) => clean_display_name(&format!("{room} {scene_name}")),
+            None => Some(scene_name),
+        }
+    }
+
+    /// Mounts (or re-mounts) one bridge scene, returning its path and UTF-8 display name.
+    fn mount_scene(
+        &mut self,
+        item: &ClipEventItem,
+        effects: &mut Vec<HueEffect>,
+    ) -> Option<(String, Option<String>)> {
         if !is_valid_resource_id(&item.id) {
-            return None;
-        }
-        if let Some(existing) = self.scenes.get(&item.id) {
-            effects.push(HueEffect::MountThing {
-                path: existing.path.clone(),
-                schemas: vec![HueSchema::Switch],
-            });
-            return Some(existing.path.clone());
-        }
-        if self.scenes.len() >= MAX_TRACKED_RESOURCES {
             return None;
         }
         let scene_name = item
@@ -1031,30 +1201,53 @@ impl HueState {
             .as_ref()
             .map(|meta| meta.name.clone())
             .unwrap_or_default();
-        // A scene is named after its room too ("Living Room Relax"), since every room has its
-        // own "Relax".
-        let room_slug = item
+        let group_room_id = item
             .group
             .as_ref()
             .filter(|group| group.rtype == ROOM_RTYPE)
-            .and_then(|group| self.rooms.get(&group.rid))
+            .map(|group| group.rid.clone());
+        if let Some(existing) = self.scenes.get(&item.id) {
+            let display_name = self.resolve_scene_display_name(
+                group_room_id.as_deref().or(existing.room_id.as_deref()),
+                &scene_name,
+            );
+            effects.push(HueEffect::MountThing {
+                path: existing.path.clone(),
+                schemas: vec![HueSchema::Switch, HueSchema::Name],
+            });
+            return Some((existing.path.clone(), display_name));
+        }
+        if self.scenes.len() >= MAX_TRACKED_RESOURCES {
+            return None;
+        }
+        // A scene is named after its room too ("Living Room Relax"), since every room has its
+        // own "Relax".
+        let room_slug = group_room_id
+            .as_deref()
+            .and_then(|rid| self.rooms.get(rid))
             .and_then(|room| room.path.rsplit('/').next())
             .map(str::to_string);
-        let name = match room_slug {
+        let slug_source = match room_slug {
             Some(room) => format!("{room} {scene_name}"),
-            None => scene_name,
+            None => scene_name.clone(),
         };
+        let display_name = self.resolve_scene_display_name(group_room_id.as_deref(), &scene_name);
         let parent = format!("{}/{SCENES_SEGMENT}", self.owned_prefix);
-        let path = self.path_for_new(SCENE_PATH_KEY, &item.id, &parent, &name)?;
+        let path = self.path_for_new(SCENE_PATH_KEY, &item.id, &parent, &slug_source)?;
         effects.push(HueEffect::MountThing {
             path: path.clone(),
-            schemas: vec![HueSchema::Switch],
+            schemas: vec![HueSchema::Switch, HueSchema::Name],
         });
         self.targets_by_path
             .insert(path.clone(), HueTarget::Scene(item.id.clone()));
-        self.scenes
-            .insert(item.id.clone(), HueScene { path: path.clone() });
-        Some(path)
+        self.scenes.insert(
+            item.id.clone(),
+            HueScene {
+                path: path.clone(),
+                room_id: group_room_id,
+            },
+        );
+        Some((path, display_name))
     }
 
     fn remove_service(&mut self, service_id: &str) {
@@ -1091,13 +1284,25 @@ impl HueState {
             .iter()
             .filter(|item| ServiceKind::from_rtype(&item.rtype).is_some())
             .collect();
-        let publish = self.mount_services(&services, &mut effects);
-        for (path, item) in publish {
+        let mounted = self.mount_services(&services, &mut effects);
+        for (path, name) in mounted.names {
+            effects.push(HueEffect::EmitFact {
+                path,
+                fact: HueFact::Name(name),
+            });
+        }
+        for (path, item) in mounted.readings {
             // A press is a moment: the last press a bridge remembers is not news at start-up.
             push_service_fact(&mut effects, &path, item, None, false);
         }
         for item in resources.iter().filter(|item| item.rtype == SCENE_RTYPE) {
-            if let Some(path) = self.mount_scene(item, &mut effects) {
+            if let Some((path, display_name)) = self.mount_scene(item, &mut effects) {
+                if let Some(name) = display_name {
+                    effects.push(HueEffect::EmitFact {
+                        path: path.clone(),
+                        fact: HueFact::Name(name),
+                    });
+                }
                 push_scene_fact(&mut effects, &path, item);
             }
         }
@@ -1108,6 +1313,16 @@ impl HueState {
     fn update_service(&self, item: &ClipEventItem, effects: &mut Vec<HueEffect>) {
         if item.rtype == SCENE_RTYPE {
             if let Some(scene) = self.scenes.get(&item.id) {
+                if let Some(meta) = &item.metadata {
+                    if let Some(name) =
+                        self.resolve_scene_display_name(scene.room_id.as_deref(), &meta.name)
+                    {
+                        effects.push(HueEffect::EmitFact {
+                            path: scene.path.clone(),
+                            fact: HueFact::Name(name),
+                        });
+                    }
+                }
                 push_scene_fact(effects, &scene.path, item);
             }
             return;
@@ -1200,6 +1415,7 @@ impl HueState {
             }
         }
 
+        let mut pending_room_names: Vec<(String, String)> = Vec::new();
         for room in rooms {
             let mut has_dimming = false;
             let mut has_color_temp = false;
@@ -1215,21 +1431,32 @@ impl HueState {
                     }
                 }
             }
-            if self.rooms.contains_key(&room.id) {
+            if let Some(existing) = self.rooms.get_mut(&room.id) {
                 // Already tracked: re-emit the mount so a freshly started runtime gets its
                 // Thing back at the same path with the same schemas. Mounting is idempotent,
                 // so this preserves the immutable ThingId.
+                let updated_name = clean_display_name(&room.metadata.name);
+                if updated_name.is_some() {
+                    existing.name = updated_name.clone();
+                }
+                let path = existing.path.clone();
+                if let Some(name) = existing.name.clone() {
+                    pending_room_names.push((path, name));
+                }
                 if let Some(effect) = self.remount_room(&room.id) {
                     effects.push(effect);
                 }
-            } else {
-                self.mount_room(room, has_dimming, has_color_temp, has_color, &mut effects);
+            } else if let Some((path, Some(name))) =
+                self.mount_room(room, has_dimming, has_color_temp, has_color, &mut effects)
+            {
+                pending_room_names.push((path, name));
             }
         }
 
         let mut pending: Vec<PendingFacts> = Vec::with_capacity(lights.len());
         for light in &lights {
             let already_mounted = self.lights.contains_key(&light.id);
+            let display_name = clean_display_name(&self.resolve_light_name(light));
             if let Some(path) = self.mount_light(light, &mut effects) {
                 if already_mounted {
                     if let Some(effect) = self.remount_light(&light.id) {
@@ -1238,6 +1465,7 @@ impl HueState {
                 }
                 pending.push((
                     path,
+                    display_name,
                     light.on,
                     light.dimming,
                     light.color_temperature,
@@ -1246,7 +1474,21 @@ impl HueState {
             }
         }
 
-        for (path, on, dimming, color_temp, color) in pending {
+        // All mounts precede all initial facts.
+        for (path, name) in pending_room_names {
+            effects.push(HueEffect::EmitFact {
+                path,
+                fact: HueFact::Name(name),
+            });
+        }
+
+        for (path, display_name, on, dimming, color_temp, color) in pending {
+            if let Some(name) = display_name {
+                effects.push(HueEffect::EmitFact {
+                    path: path.clone(),
+                    fact: HueFact::Name(name),
+                });
+            }
             push_state_facts(&mut effects, &path, on, dimming, color_temp, color.as_ref());
         }
 
@@ -1265,7 +1507,46 @@ impl HueState {
                         }
                         let path = match item.rtype.as_str() {
                             LIGHT_RTYPE => {
-                                self.lights.get(&item.id).map(|light| light.path.clone())
+                                let path = self.lights.get(&item.id).map(|light| light.path.clone());
+                                if let (Some(path), Some(meta)) = (&path, &item.metadata) {
+                                    if let Some(name) = clean_display_name(&meta.name) {
+                                        effects.push(HueEffect::EmitFact {
+                                            path: path.clone(),
+                                            fact: HueFact::Name(name),
+                                        });
+                                    }
+                                }
+                                path
+                            }
+                            ROOM_RTYPE => {
+                                if let Some(meta) = &item.metadata {
+                                    if let Some(name) = clean_display_name(&meta.name) {
+                                        if let Some(room) = self.rooms.get_mut(&item.id) {
+                                            room.name = Some(name.clone());
+                                            effects.push(HueEffect::EmitFact {
+                                                path: room.path.clone(),
+                                                fact: HueFact::Name(name),
+                                            });
+                                        }
+                                    }
+                                }
+                                None
+                            }
+                            DEVICE_RTYPE => {
+                                if let Some(meta) = &item.metadata {
+                                    if let Some(name) = clean_display_name(&meta.name) {
+                                        if let Some(device) = self.devices.get_mut(&item.id) {
+                                            device.metadata.name = name.clone();
+                                        }
+                                        if let Some(sensor) = self.sensor_devices.get(&item.id) {
+                                            effects.push(HueEffect::EmitFact {
+                                                path: sensor.path.clone(),
+                                                fact: HueFact::Name(name),
+                                            });
+                                        }
+                                    }
+                                }
+                                None
                             }
                             GROUPED_LIGHT_RTYPE => self
                                 .grouped_light_to_room
@@ -1303,15 +1584,30 @@ impl HueState {
                             }
                             ROOM_RTYPE => {
                                 let room = item.into_clip_room();
-                                self.mount_room(room, false, false, false, &mut effects);
+                                if let Some((path, Some(name))) =
+                                    self.mount_room(room, false, false, false, &mut effects)
+                                {
+                                    effects.push(HueEffect::EmitFact {
+                                        path,
+                                        fact: HueFact::Name(name),
+                                    });
+                                }
                             }
                             LIGHT_RTYPE => {
                                 let light = item.into_clip_light();
+                                let display_name =
+                                    clean_display_name(&self.resolve_light_name(&light));
                                 let on = light.on;
                                 let dimming = light.dimming;
                                 let color_temp = light.color_temperature;
                                 let color = light.color.clone();
                                 if let Some(path) = self.mount_light(&light, &mut effects) {
+                                    if let Some(name) = display_name {
+                                        effects.push(HueEffect::EmitFact {
+                                            path: path.clone(),
+                                            fact: HueFact::Name(name),
+                                        });
+                                    }
                                     push_state_facts(
                                         &mut effects,
                                         &path,
@@ -1323,13 +1619,27 @@ impl HueState {
                                 }
                             }
                             SCENE_RTYPE => {
-                                if let Some(path) = self.mount_scene(&item, &mut effects) {
+                                if let Some((path, display_name)) =
+                                    self.mount_scene(&item, &mut effects)
+                                {
+                                    if let Some(name) = display_name {
+                                        effects.push(HueEffect::EmitFact {
+                                            path: path.clone(),
+                                            fact: HueFact::Name(name),
+                                        });
+                                    }
                                     push_scene_fact(&mut effects, &path, &item);
                                 }
                             }
                             other if ServiceKind::from_rtype(other).is_some() => {
-                                let publish = self.mount_services(&[&item], &mut effects);
-                                for (path, added) in publish {
+                                let mounted = self.mount_services(&[&item], &mut effects);
+                                for (path, name) in mounted.names {
+                                    effects.push(HueEffect::EmitFact {
+                                        path,
+                                        fact: HueFact::Name(name),
+                                    });
+                                }
+                                for (path, added) in mounted.readings {
                                     push_service_fact(&mut effects, &path, added, None, false);
                                 }
                             }
@@ -1360,10 +1670,17 @@ impl HueState {
     }
 }
 
+/// Display names and initial service items gathered while mounting sensor Things.
+struct MountedServices<'a> {
+    names: Vec<(String, String)>,
+    readings: Vec<(String, &'a ClipEventItem)>,
+}
+
 /// One light whose initial state facts are still to be produced: allocated path plus the
 /// CLIP v2 state blocks read from the bridge.
 type PendingFacts = (
     String,
+    Option<String>,
     Option<ClipOn>,
     Option<ClipDimming>,
     Option<ClipColorTemperature>,
@@ -1972,6 +2289,26 @@ impl HueReducer {
         }
     }
 
+    /// Creates a reducer rooted at `owned_prefix` seeded with persisted `rid -> path` allocations.
+    pub fn with_allocations(
+        owned_prefix: impl Into<String>,
+        allocations: PathAllocations,
+    ) -> Self {
+        Self {
+            state: HueState::with_allocations(owned_prefix, allocations),
+        }
+    }
+
+    /// Exports the current `rid -> path` allocation map for persistence.
+    pub fn export_allocations(&self) -> PathAllocations {
+        self.state.export_allocations()
+    }
+
+    /// Monotonic revision bumped whenever `remembered_paths` changes after initialization.
+    pub fn allocations_revision(&self) -> u64 {
+        self.state.allocations_revision()
+    }
+
     /// Returns the current projection state.
     pub fn state(&self) -> &HueState {
         &self.state
@@ -2315,12 +2652,12 @@ mod tests {
             ],
         });
 
-        // Only the one valid light is mounted, and only its own facts are produced.
+        // Only the one valid light is mounted, and only its own facts (name + switch) are produced.
         assert_eq!(
             mounted_paths(&effects),
             vec!["/hue/lights/good".to_string()]
         );
-        assert_eq!(effects.len(), 2);
+        assert_eq!(effects.len(), 3);
         assert!(!reducer.state().is_light_mounted(&over_long));
         assert!(!reducer.state().is_light_mounted("lamp/bad"));
         assert!(!reducer.state().is_light_mounted("lamp..bad"));
@@ -2413,13 +2750,16 @@ mod tests {
 
         assert_eq!(
             schemas_for("/hue/rooms/grouped"),
-            vec![HueSchema::Switch, HueSchema::Brightness]
+            vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name]
         );
         assert_eq!(
             schemas_for("/hue/rooms/plain"),
-            vec![HueSchema::Switch, HueSchema::ColorTemp]
+            vec![HueSchema::Switch, HueSchema::ColorTemp, HueSchema::Name]
         );
-        assert_eq!(schemas_for("/hue/rooms/empty"), vec![HueSchema::Switch]);
+        assert_eq!(
+            schemas_for("/hue/rooms/empty"),
+            vec![HueSchema::Switch, HueSchema::Name]
+        );
     }
 
     #[test]
@@ -2925,20 +3265,23 @@ mod tests {
                 HueSchema::Motion,
                 HueSchema::Temperature,
                 HueSchema::Illuminance,
-                HueSchema::Battery
+                HueSchema::Battery,
+                HueSchema::Name
             ])
         );
         assert_eq!(
             schemas_at(&effects, "/hue/sensors/bedside-dimmer"),
-            Some(vec![HueSchema::Battery, HueSchema::Button])
+            Some(vec![HueSchema::Battery, HueSchema::Button, HueSchema::Name])
         );
         assert!(!HueSchema::Motion.is_controllable());
         assert!(!HueSchema::Button.is_controllable());
+        assert!(!HueSchema::Name.is_controllable());
         assert!(HueSchema::Color.is_controllable());
 
         assert_eq!(
             facts_at(&effects, "/hue/sensors/hall-sensor"),
             vec![
+                HueFact::Name("Hall Sensor".to_string()),
                 HueFact::Motion(MotionReading { detected: true }),
                 HueFact::Temperature(TemperatureCelsius { celsius: 21.5 }),
                 HueFact::Illuminance(IlluminanceReading { lux: 100.0 }),
@@ -2948,10 +3291,12 @@ mod tests {
                 }),
             ]
         );
-        // A remote's last remembered press is history, not a press: only the battery shows.
+        // A remote's last remembered press is history, not a press: only the name and battery show.
         assert_eq!(
             facts_at(&effects, "/hue/sensors/bedside-dimmer"),
-            vec![HueFact::Battery(BatteryReading {
+            vec![
+                HueFact::Name("Bedside Dimmer".to_string()),
+                HueFact::Battery(BatteryReading {
                 level: Some(9.0),
                 low: Some(true)
             })]
@@ -3141,14 +3486,17 @@ mod tests {
         });
         assert_eq!(
             schemas_at(&effects, "/hue/sensors/front-door"),
-            Some(vec![HueSchema::Contact])
+            Some(vec![HueSchema::Contact, HueSchema::Name])
         );
         assert_eq!(
             facts_at(&effects, "/hue/sensors/front-door"),
-            vec![HueFact::Contact(ContactReading {
-                open: true,
-                contact: false
-            })]
+            vec![
+                HueFact::Name("Front Door".to_string()),
+                HueFact::Contact(ContactReading {
+                    open: true,
+                    contact: false
+                })
+            ]
         );
     }
 
@@ -3183,15 +3531,21 @@ mod tests {
         let (reducer, effects) = scene_reducer();
         assert_eq!(
             schemas_at(&effects, "/hue/scenes/living-room-relax"),
-            Some(vec![HueSchema::Switch])
+            Some(vec![HueSchema::Switch, HueSchema::Name])
         );
         assert_eq!(
             facts_at(&effects, "/hue/scenes/living-room-relax"),
-            vec![HueFact::Switch(SwitchState { on: false })]
+            vec![
+                HueFact::Name("Living Room Relax".to_string()),
+                HueFact::Switch(SwitchState { on: false })
+            ]
         );
         assert_eq!(
             facts_at(&effects, "/hue/scenes/movie-night"),
-            vec![HueFact::Switch(SwitchState { on: true })]
+            vec![
+                HueFact::Name("Movie Night".to_string()),
+                HueFact::Switch(SwitchState { on: true })
+            ]
         );
         assert_eq!(
             reducer.state().scene_path("scene-relax"),
@@ -3300,7 +3654,8 @@ mod tests {
             Some(vec![
                 HueSchema::Switch,
                 HueSchema::Brightness,
-                HueSchema::Color
+                HueSchema::Color,
+                HueSchema::Name
             ])
         );
         let facts = facts_at(&effects, "/hue/lights/strip");
@@ -3511,5 +3866,76 @@ mod tests {
         // A frame that is not CLIP v2 at all is still refused as a whole.
         assert!(decode_sse_frame(r#"{"data":[]}"#).is_err());
         assert!(decode_sse_frame(r#"[{"type":"update","data":[{"type":"light"}]}]"#).is_err());
+    }
+
+    #[test]
+    fn seeded_allocations_preserve_paths_across_renames_and_reject_invalid_entries() {
+        let mut first = HueReducer::new("/hue");
+        first.reduce(HueInput::Discovered {
+            devices: vec![device("dev-1", "Kitchen Lamp Device", Some("light-1"))],
+            rooms: vec![room("room-1", "Kitchen", &["dev-1"], Some("gl-1"))],
+            lights: vec![light("light-1", "Kitchen Lamp", Some("dev-1"))],
+        });
+        assert!(first.allocations_revision() >= 2);
+        let mut exported = first.export_allocations();
+        // Inject hostile/out-of-prefix/duplicate entries that must be sanitized away.
+        exported
+            .paths
+            .insert("light/bad/id".to_string(), "/hue/lights/bad".to_string());
+        exported
+            .paths
+            .insert("light/other".to_string(), "/other/lights/escape".to_string());
+        exported
+            .paths
+            .insert("light/trav".to_string(), "/hue/lights/../escape".to_string());
+        exported.paths.insert(
+            "light/z-dup".to_string(),
+            "/hue/rooms/kitchen/kitchen-lamp".to_string(),
+        );
+
+        let mut second = HueReducer::with_allocations("/hue", exported);
+        let effects = second.reduce(HueInput::Discovered {
+            devices: vec![
+                device("dev-1", "Café Lamp Device", Some("light-1")),
+                device("dev-2", "New Kitchen Lamp Device", Some("light-2")),
+            ],
+            rooms: vec![room("room-1", "Kök", &["dev-1", "dev-2"], Some("gl-1"))],
+            lights: vec![
+                light("light-1", "Café Lamp", Some("dev-1")),
+                light("light-2", "Kitchen Lamp", Some("dev-2")),
+            ],
+        });
+
+        // Existing room and light keep their exact persisted paths while emitting new UTF-8 names.
+        assert_eq!(second.state().room_path("room-1"), Some("/hue/rooms/kitchen"));
+        assert_eq!(
+            second.state().light_path("light-1"),
+            Some("/hue/rooms/kitchen/kitchen-lamp")
+        );
+        assert!(facts_at(&effects, "/hue/rooms/kitchen").contains(&HueFact::Name("Kök".to_string())));
+        assert!(facts_at(&effects, "/hue/rooms/kitchen/kitchen-lamp")
+            .contains(&HueFact::Name("Café Lamp".to_string())));
+
+        // Newly added light named "Kitchen Lamp" does not collide with the persisted path.
+        let new_path = second
+            .state()
+            .light_path("light-2")
+            .expect("new light mounted");
+        assert!(new_path != "/hue/rooms/kitchen/kitchen-lamp");
+        assert!(new_path.starts_with("/hue/rooms/kitchen/kitchen-lamp-"));
+
+        // Live SSE metadata rename emits updated name@1 without moving the path.
+        let sse = decode_sse_frame(
+            r#"[{"type":"update","data":[
+                {"id":"light-1","type":"light","metadata":{"name":"Åsa Lamp"}},
+                {"id":"room-1","type":"room","metadata":{"name":"Café"}}
+            ]}]"#,
+        )
+        .unwrap();
+        let sse_effects = second.reduce(HueInput::SseFrame { containers: sse });
+        assert!(facts_at(&sse_effects, "/hue/rooms/kitchen/kitchen-lamp")
+            .contains(&HueFact::Name("Åsa Lamp".to_string())));
+        assert!(facts_at(&sse_effects, "/hue/rooms/kitchen")
+            .contains(&HueFact::Name("Café".to_string())));
     }
 }

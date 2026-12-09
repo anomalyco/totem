@@ -5,6 +5,7 @@
 //! says which standard descriptor each value is published as, so the shell can emit it typed.
 
 use serde::{Deserialize, Serialize};
+use totem_adapter_sdk::names;
 use totem_adapter_sdk::schemas::{self, TypedSchema};
 use totem_adapter_sdk::totem_core::{Schema, SchemaName};
 
@@ -67,6 +68,7 @@ pub fn hue_schemas() -> Vec<Schema> {
         schemas::illuminance_schema(),
         schemas::battery_schema(),
         schemas::button_schema(),
+        names::name_schema(),
     ]
 }
 

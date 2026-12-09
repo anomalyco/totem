@@ -251,22 +251,66 @@ pub fn suggests(id: &str) -> Suggests {
 /// (`unassigned`) is no room, whichever convention finds it.
 pub fn suggested_room(integration: Option<&str>, path: &str) -> Option<String> {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let idx = room_segment_index(integration, &segments)?;
+    let name = words_from_segment(segments[idx]);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The canonical room path implied by `path` (for example `/hue/rooms/k-k` for both
+/// `/hue/rooms/k-k` and `/hue/rooms/k-k/taklampa`, or `/home/k-k` for `/home/k-k/lamp`),
+/// or `None` when `path` does not suggest a room.
+///
+/// Callers can look up a room Thing's retained `name@1` fact at this path so non-ASCII room
+/// names such as `Café` or `Kök` are preserved instead of being rebuilt from an ASCII slug.
+pub fn suggested_room_path(integration: Option<&str>, path: &str) -> Option<String> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let idx = room_segment_index(integration, &segments)?;
+    Some(format!("/{}", segments[..=idx].join("/")))
+}
+
+/// Like [`suggested_room`], but preserves an explicit room display name (such as a room Thing's
+/// retained `name@1` fact keyed by its room path or path segment) instead of overwriting it
+/// with ASCII-slug reconstruction via [`words_from_segment`].
+pub fn suggested_room_with_names(
+    integration: Option<&str>,
+    path: &str,
+    room_names: &BTreeMap<String, String>,
+) -> Option<String> {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let idx = room_segment_index(integration, &segments)?;
+    let room_path = format!("/{}", segments[..=idx].join("/"));
+    let segment = segments[idx];
+    if let Some(explicit) = room_names
+        .get(&room_path)
+        .or_else(|| room_names.get(segment))
+        .and_then(|raw| check_name(raw).ok())
+    {
+        return Some(explicit);
+    }
+    let fallback = words_from_segment(segment);
+    (!fallback.is_empty()).then_some(fallback)
+}
+
+/// The index of the room segment inside `segments`, applying integration layout rules and
+/// universal path conventions.
+fn room_segment_index(integration: Option<&str>, segments: &[&str]) -> Option<usize> {
     let layout = integration.map(suggests).unwrap_or(Suggests::NoRoom);
     let not_a_room: &[&str] = match layout {
         Suggests::RoomAfterRoot { except } => except,
         Suggests::RoomsFolder | Suggests::NoRoom => &[],
     };
-    let segment = match layout {
+    let idx = match layout {
         Suggests::RoomAfterRoot { .. } => (segments.len() >= 3
             && !integration.is_some_and(|id| is_integration_segment(segments[1], id)))
-        .then(|| segments[1]),
+        .then_some(1),
         Suggests::RoomsFolder | Suggests::NoRoom => None,
     }
-    .or_else(|| convention_room(&segments, integration));
-    segment
-        .filter(|segment| !not_a_room.contains(&segment.to_ascii_lowercase().as_str()))
-        .map(words_from_segment)
-        .filter(|name| !name.is_empty())
+    .or_else(|| convention_room_index(segments, integration))?;
+    let segment = segments.get(idx)?;
+    if not_a_room.contains(&segment.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    Some(idx)
 }
 
 /// Whether a path segment names the integration `id` (`homekit-controller` is
@@ -275,19 +319,20 @@ fn is_integration_segment(segment: &str, id: &str) -> bool {
     segment.to_ascii_lowercase().replace('-', "_") == id
 }
 
-/// The two conventions read for every device: `/home/<room>/<device>` and `rooms/<room>`.
-fn convention_room<'a>(segments: &[&'a str], integration: Option<&str>) -> Option<&'a str> {
+/// The index of the room segment under the two conventions read for every device:
+/// `/home/<room>/<device>` and `rooms/<room>`.
+fn convention_room_index(segments: &[&str], integration: Option<&str>) -> Option<usize> {
     if let Some(index) = segments
         .iter()
         .position(|segment| segment.eq_ignore_ascii_case("rooms"))
     {
-        return segments.get(index + 1).copied();
+        return (index + 1 < segments.len()).then_some(index + 1);
     }
     if segments.len() >= 3 && segments[0].eq_ignore_ascii_case("home") {
         if integration.is_some_and(|id| is_integration_segment(segments[1], id)) {
-            return (segments.len() >= 4).then(|| segments[2]);
+            return (segments.len() >= 4).then_some(2);
         }
-        return Some(segments[1]);
+        return Some(1);
     }
     None
 }
@@ -350,6 +395,41 @@ pub fn place(path: &str, owner: Option<&str>, layout: &HomeLayout) -> Placement 
     )
 }
 
+/// Where the device at `path`, owned by `owner`, is, preferring explicit room display names
+/// (such as retained `name@1` facts on room Things) over ASCII-slug reconstruction.
+pub fn place_with_room_names(
+    path: &str,
+    owner: Option<&str>,
+    layout: &HomeLayout,
+    room_names: &BTreeMap<String, String>,
+) -> Placement {
+    let integration = integration_of(owner);
+    let suggestion = suggested_room_with_names(integration, path, room_names);
+    let mut placed = place_with(path, suggestion.as_deref(), layout);
+    if placed.source == Some(RoomSource::Suggested)
+        && let Some(room) = placed.room.as_mut()
+        && room.id == "room"
+        && layout.room("room").is_none()
+    {
+        // If a non-Latin explicit name fell back to the generic "room" id and is not backed
+        // by a stored layout room, keep the path segment's own slug so two such rooms never
+        // collide onto one id.
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if let Some(idx) = room_segment_index(integration, &segments) {
+            let seg_id = room_slug(segments[idx]);
+            if seg_id != "room" {
+                if let Some(stored) = layout.room(&seg_id) {
+                    room.id = stored.id.clone();
+                    room.name = stored.name.clone();
+                } else {
+                    room.id = seg_id;
+                }
+            }
+        }
+    }
+    placed
+}
+
 /// Where the device at `path` is, given the room its integration suggests.
 pub fn place_with(path: &str, suggestion: Option<&str>, layout: &HomeLayout) -> Placement {
     match layout.device_rooms.get(path) {
@@ -402,6 +482,18 @@ pub fn room_of(thing: &crate::ThingRecord, layout: &HomeLayout) -> Option<String
         .map(|room| room.name)
 }
 
+/// The room a listed Thing is in, preferring explicit room display names (such as retained
+/// `name@1` facts on room Things) over ASCII-slug reconstruction.
+pub fn room_of_with_names(
+    thing: &crate::ThingRecord,
+    layout: &HomeLayout,
+    room_names: &BTreeMap<String, String>,
+) -> Option<String> {
+    place_with_room_names(&thing.primary_path, thing.owner.as_deref(), layout, room_names)
+        .room
+        .map(|room| room.name)
+}
+
 /// Whether `shown`, the name the hub shows for the device at `path`, was given to it (by the
 /// person, or by the device as it was added) rather than made up from its path the way
 /// [`name_of`] makes one up. A given name is shown exactly as it was typed, so a reader that
@@ -412,17 +504,25 @@ pub fn is_given_name(path: &str, shown: &str) -> bool {
 }
 
 /// A device's room and name as one label: `Hall Lamp`, or the name alone when it already starts
-/// with the room (`Porch light` in the room Porch), so a room is never said twice.
+/// with the room (`Porch light` in the room Porch, `café lamp` in the room Café), so a room is
+/// never said twice.
 pub fn room_and_name(room: &str, name: &str) -> String {
-    let starts_with_room = name
-        .get(..room.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(room))
-        && name[room.len()..].chars().next().is_none_or(char::is_whitespace);
-    if room.is_empty() || starts_with_room {
+    if room.is_empty() || starts_with_room_words(name, room) {
         name.to_owned()
     } else {
         format!("{room} {name}")
     }
+}
+
+fn starts_with_room_words(name: &str, room: &str) -> bool {
+    let room_key = crate::same_name::key(room);
+    if room_key.is_empty() {
+        return true;
+    }
+    let name_key = crate::same_name::key(name);
+    name_key
+        .strip_prefix(&room_key)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 /// The name a listed Thing shows: the person's name for it, or the one its path gives it.
@@ -1353,5 +1453,102 @@ mod tests {
         assert_eq!(serde_json::to_value(&layout).unwrap(), wire);
         let empty: HomeLayout = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(empty, HomeLayout::EMPTY);
+    }
+
+    #[test]
+    fn non_ascii_room_and_name_avoids_duplicating_accented_room_prefixes() {
+        assert_eq!(room_and_name("Café", "Café Lamp"), "Café Lamp");
+        assert_eq!(room_and_name("Café", "café lamp"), "café lamp");
+        assert_eq!(room_and_name("Cafe\u{301}", "Caf\u{e9} Lamp"), "Caf\u{e9} Lamp");
+        assert_eq!(room_and_name("Kök", "KÖK Taklampa"), "KÖK Taklampa");
+        assert_eq!(room_and_name("Kök", "Taklampa"), "Kök Taklampa");
+        assert_eq!(room_and_name("Café", "Cafeteria"), "Café Cafeteria");
+    }
+
+    #[test]
+    fn explicit_room_display_names_preserve_non_ascii_names_over_ascii_slugs() {
+        let mut room_names = BTreeMap::new();
+        room_names.insert("/hue/rooms/caf".to_owned(), "Café".to_owned());
+        room_names.insert("/hue/rooms/k-k".to_owned(), "Kök".to_owned());
+        room_names.insert("/hue/rooms/room-101".to_owned(), "客厅".to_owned());
+        room_names.insert("/hue/rooms/room-102".to_owned(), "厨房".to_owned());
+
+        assert_eq!(
+            suggested_room_path(Some("hue"), "/hue/rooms/caf/caf-lamp").as_deref(),
+            Some("/hue/rooms/caf")
+        );
+        assert_eq!(
+            suggested_room_path(Some("hue"), "/hue/rooms/k-k").as_deref(),
+            Some("/hue/rooms/k-k")
+        );
+        assert_eq!(suggested_room_path(Some("hue"), "/hue/lights/lamp"), None);
+
+        // Explicit name@1 wins over ASCII-slug reconstruction ("Caf", "K K").
+        assert_eq!(
+            suggested_room_with_names(Some("hue"), "/hue/rooms/caf/caf-lamp", &room_names)
+                .as_deref(),
+            Some("Café")
+        );
+        assert_eq!(
+            suggested_room_with_names(Some("hue"), "/hue/rooms/k-k/taklampa", &room_names)
+                .as_deref(),
+            Some("Kök")
+        );
+        assert_eq!(
+            suggested_room_with_names(Some("hue"), "/hue/rooms/den/lamp", &room_names).as_deref(),
+            Some("Den")
+        );
+
+        // Placement preserves UTF-8 display names while still allowing user renames in HomeLayout.
+        let placed_cafe = place_with_room_names(
+            "/hue/rooms/caf/caf-lamp",
+            Some("/adapters/hue"),
+            &HomeLayout::EMPTY,
+            &room_names,
+        );
+        assert_eq!(placed_cafe.room_name(), Some("Café"));
+        assert_eq!(placed_cafe.room_id(), Some("caf"));
+        assert_eq!(placed_cafe.source, Some(RoomSource::Suggested));
+
+        let placed_kok = place_with_room_names(
+            "/hue/rooms/k-k/taklampa",
+            Some("/adapters/hue"),
+            &HomeLayout::EMPTY,
+            &room_names,
+        );
+        assert_eq!(placed_kok.room_name(), Some("Kök"));
+        assert_eq!(placed_kok.room_id(), Some("k-k"));
+
+        // Non-Latin room names keep distinct room IDs from their path segments.
+        let placed_living = place_with_room_names(
+            "/hue/rooms/room-101/lamp",
+            Some("/adapters/hue"),
+            &HomeLayout::EMPTY,
+            &room_names,
+        );
+        let placed_kitchen = place_with_room_names(
+            "/hue/rooms/room-102/lamp",
+            Some("/adapters/hue"),
+            &HomeLayout::EMPTY,
+            &room_names,
+        );
+        assert_eq!(placed_living.room_name(), Some("客厅"));
+        assert_eq!(placed_kitchen.room_name(), Some("厨房"));
+        assert_ne!(placed_living.room_id(), placed_kitchen.room_id());
+
+        // Stored user rename still wins over suggested name@1.
+        let renamed_layout = layout_with(&[("k-k", "Stora Köket")]);
+        let placed_renamed = place_with_room_names(
+            "/hue/rooms/k-k/taklampa",
+            Some("/adapters/hue"),
+            &renamed_layout,
+            &room_names,
+        );
+        assert_eq!(placed_renamed.room_name(), Some("Stora Köket"));
+
+        // Unicode segments themselves also title-case cleanly.
+        assert_eq!(words_from_segment("café"), "Café");
+        assert_eq!(words_from_segment("kök"), "Kök");
+        assert_eq!(words_from_segment("åsa_rum"), "Åsa Rum");
     }
 }
