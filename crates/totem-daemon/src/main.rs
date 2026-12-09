@@ -727,6 +727,11 @@ fn run_check(flag: Option<&Path>) -> CliResult {
             wont_start.push(clash);
         }
     }
+    for problem in totem_daemon::start_check::matter_trust_problems(&config) {
+        if !wont_start.iter().any(|known| known.id == problem.id) {
+            wont_start.push(problem);
+        }
+    }
     // Every file the hub reads besides totem.toml, checked by the same code the hub runs at
     // start: the saved integration files and the configuration tree (home, rooms, routines).
     let unusable = totem_daemon::hand_files::unusable_files(&config, &report.managed);

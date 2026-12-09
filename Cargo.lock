@@ -4856,6 +4856,7 @@ dependencies = [
  "totem-adapter-zigbee",
  "totem-adapter-zwave",
  "totem-core",
+ "totem-matter",
  "totem-plugin-host",
  "totem-protocol",
  "totem-routines",

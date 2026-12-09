@@ -45,6 +45,21 @@ pub enum SsdpParseError {
     MissingHeader(&'static str),
 }
 
+/// Encodes a clean-room UPnP / SSDP `M-SEARCH * HTTP/1.1` discovery query packet.
+pub fn encode_ssdp_msearch(search_target: &str, mx_secs: u8) -> Vec<u8> {
+    let mx = mx_secs.clamp(1, 5);
+    let st = search_target.trim();
+    let target = if st.is_empty() { "ssdp:all" } else { st };
+    format!(
+        "M-SEARCH * HTTP/1.1\r\n\
+         HOST: 239.255.255.250:1900\r\n\
+         MAN: \"ssdp:discover\"\r\n\
+         MX: {mx}\r\n\
+         ST: {target}\r\n\r\n"
+    )
+    .into_bytes()
+}
+
 /// Parses a raw SSDP UDP payload into an [`SsdpMessage`].
 ///
 /// Outbound `M-SEARCH` queries return `Ok(None)`.
@@ -164,5 +179,18 @@ mod tests {
         );
         let bye = parse_ssdp_packet(byebye.as_bytes()).unwrap().unwrap();
         assert_eq!(bye.kind, SsdpNotificationKind::Byebye);
+    }
+
+    #[test]
+    fn encodes_ssdp_msearch_packet() {
+        let packet = encode_ssdp_msearch("upnp:rootdevice", 2);
+        let text = std::str::from_utf8(&packet).expect("utf-8");
+        assert!(text.starts_with("M-SEARCH * HTTP/1.1\r\n"));
+        assert!(text.contains("HOST: 239.255.255.250:1900\r\n"));
+        assert!(text.contains("MAN: \"ssdp:discover\"\r\n"));
+        assert!(text.contains("MX: 2\r\n"));
+        assert!(text.contains("ST: upnp:rootdevice\r\n"));
+        assert!(text.ends_with("\r\n\r\n"));
+        assert_eq!(parse_ssdp_packet(&packet).expect("msearch ignored"), None);
     }
 }

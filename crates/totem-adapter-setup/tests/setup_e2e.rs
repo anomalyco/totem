@@ -725,7 +725,7 @@ async fn discovery_surfaces_every_builtin_candidate_and_forgets_the_lost_one() {
         ),
         found_payload(
             "fp-matter",
-            "_matter._tcp.local.",
+            "_matter-server._tcp.local.",
             "Matter",
             "totem-adapter-matter",
             "Matter Sidecar",

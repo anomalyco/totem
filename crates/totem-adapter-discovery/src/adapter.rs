@@ -88,6 +88,18 @@ impl ActiveState {
         }
         Some(removed.payload)
     }
+
+    fn oldest_unmatched(&self, only_source: Option<&str>) -> Option<String> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.payload.matched_adapters.is_empty())
+            .filter(|(_, entry)| only_source.is_none_or(|src| entry.source_key == src))
+            .min_by(|(fp_a, a), (fp_b, b)| {
+                (a.payload.last_seen, a.payload.first_seen, *fp_a)
+                    .cmp(&(b.payload.last_seen, b.payload.first_seen, *fp_b))
+            })
+            .map(|(fp, _)| fp.clone())
+    }
 }
 
 /// Clean-room Passive LAN Auto-Discovery Adapter.
@@ -231,6 +243,7 @@ impl DiscoveryAdapter {
             .or_else(|| cand.addresses.first().cloned())
             .unwrap_or_else(|| "unknown".to_string());
 
+        let mut lost_on_cap: Vec<(DiscoveryFoundPayload, LostReason)> = Vec::new();
         let should_emit = {
             let mut active = self.active.write();
             if let Some(entry) = active.entries.get_mut(&fp) {
@@ -249,7 +262,9 @@ impl DiscoveryAdapter {
                 existing.properties = cand.properties;
                 existing.ttl_secs = ttl;
                 existing.last_seen = now;
-                existing.expires_at = expires_at;
+                // Do not let a short-TTL refresh (for example a 120s SRV packet) shorten an
+                // active candidate's longer deadline from an earlier PTR announcement.
+                existing.expires_at = existing.expires_at.max(expires_at);
                 existing.matched_adapters = matched_adapters;
 
                 if material_change {
@@ -258,59 +273,101 @@ impl DiscoveryAdapter {
                     None
                 }
             } else {
-                // Enforce global and per-source-IP caps against LAN discovery floods.
-                if active.entries.len() >= self.config.max_active_candidates {
-                    warn!(
-                        limit = self.config.max_active_candidates,
-                        "dropping discovery candidate: global active cap reached"
-                    );
-                    return;
+                // Reclaim already-expired entries before checking caps.
+                let expired_keys: Vec<String> = active
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| now >= entry.payload.expires_at)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in expired_keys {
+                    if let Some(prev) = active.remove_entry(&k) {
+                        lost_on_cap.push((prev, LostReason::TtlExpired));
+                    }
                 }
+
+                let is_recognized = !matched_adapters.is_empty();
+
+                // Enforce per-source-IP cap, preferring recognized candidates over unmatched noise.
                 let per_src = active
                     .per_source_counts
                     .get(&source_key)
                     .copied()
                     .unwrap_or(0);
                 if per_src >= self.config.max_candidates_per_source_ip {
-                    warn!(
-                        source = %source_key,
-                        limit = self.config.max_candidates_per_source_ip,
-                        "dropping discovery candidate: per-source-IP cap reached"
-                    );
-                    return;
+                    let evicted = is_recognized
+                        .then(|| active.oldest_unmatched(Some(&source_key)))
+                        .flatten()
+                        .and_then(|victim| active.remove_entry(&victim));
+                    if let Some(prev) = evicted {
+                        lost_on_cap.push((prev, LostReason::Evicted));
+                        Some(())
+                    } else {
+                        warn!(
+                            source = %source_key,
+                            limit = self.config.max_candidates_per_source_ip,
+                            "dropping discovery candidate: per-source-IP cap reached"
+                        );
+                        None
+                    }
+                } else {
+                    Some(())
                 }
+                .and_then(|()| {
+                    // Enforce global cap, evicting the oldest unmatched chatter when a recognized
+                    // newcomer arrives so unknown devices cannot starve known integrations.
+                    if active.entries.len() >= self.config.max_active_candidates {
+                        let evicted = is_recognized
+                            .then(|| active.oldest_unmatched(None))
+                            .flatten()
+                            .and_then(|victim| active.remove_entry(&victim));
+                        if let Some(prev) = evicted {
+                            lost_on_cap.push((prev, LostReason::Evicted));
+                        } else {
+                            warn!(
+                                limit = self.config.max_active_candidates,
+                                "dropping discovery candidate: global active cap reached"
+                            );
+                            return None;
+                        }
+                    }
 
-                let payload = DiscoveryFoundPayload {
-                    fingerprint: fp.clone(),
-                    transport: cand.transport,
-                    scope: cand.scope,
-                    service_type: cand.service_type,
-                    instance_name: cand.instance_name,
-                    host: cand.host,
-                    addresses: cand.addresses,
-                    port: cand.port,
-                    location: cand.location,
-                    properties: cand.properties,
-                    ttl_secs: ttl,
-                    first_seen: now,
-                    last_seen: now,
-                    expires_at,
-                    matched_adapters,
-                };
-                *active
-                    .per_source_counts
-                    .entry(source_key.clone())
-                    .or_insert(0) += 1;
-                active.entries.insert(
-                    fp,
-                    ActiveEntry {
-                        source_key,
-                        payload: payload.clone(),
-                    },
-                );
-                Some(payload)
+                    let payload = DiscoveryFoundPayload {
+                        fingerprint: fp.clone(),
+                        transport: cand.transport,
+                        scope: cand.scope,
+                        service_type: cand.service_type,
+                        instance_name: cand.instance_name,
+                        host: cand.host,
+                        addresses: cand.addresses,
+                        port: cand.port,
+                        location: cand.location,
+                        properties: cand.properties,
+                        ttl_secs: ttl,
+                        first_seen: now,
+                        last_seen: now,
+                        expires_at,
+                        matched_adapters,
+                    };
+                    *active
+                        .per_source_counts
+                        .entry(source_key.clone())
+                        .or_insert(0) += 1;
+                    active.entries.insert(
+                        fp,
+                        ActiveEntry {
+                            source_key,
+                            payload: payload.clone(),
+                        },
+                    );
+                    Some(payload)
+                })
             }
         };
+
+        for (prev, reason) in lost_on_cap {
+            self.emit_lost(ctx, observer_thing_id, prev, reason);
+        }
 
         if let Some(payload) = should_emit {
             let json_payload = serde_json::to_value(&payload).unwrap_or_default();

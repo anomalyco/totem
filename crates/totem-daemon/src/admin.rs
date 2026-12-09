@@ -238,11 +238,31 @@ fn configured_host(id: &str, config: &DaemonConfig) -> Option<String> {
 /// Discovery is unauthenticated: the name is already cleaned up by the setup engine, and the
 /// address must pass the same home-network check as a typed one or the item is dropped.
 /// `values` is only a prefill; it is checked again when the integration is added.
+const MATTER_DEVICE_PORT: u16 = 5540;
+
+fn is_matter_device_candidate(candidate: &DiscoveredFlowCandidate) -> bool {
+    if candidate.flow_kind != SetupFlowKind::MatterSidecar {
+        return false;
+    }
+    if candidate.port == Some(MATTER_DEVICE_PORT) {
+        return true;
+    }
+    let instance = candidate
+        .instance_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    instance.contains("._matter._tcp") || instance.contains("._matterc._udp")
+}
+
 pub fn found_item(
     candidate: &DiscoveredFlowCandidate,
     config: &DaemonConfig,
     cidrs: &[String],
 ) -> Option<FoundItem> {
+    if is_matter_device_candidate(candidate) {
+        return None;
+    }
     let integration = integration_for(candidate.flow_kind);
     let spec = catalog::spec(integration)?;
     let host_field = spec.field("host").copied().unwrap_or(catalog::FieldSpec {
@@ -2430,6 +2450,45 @@ mod tests {
         let found = found_item(&node, &config, &cidrs).unwrap();
         assert_eq!(found.name, display_name("matter"));
         assert_ne!(found.name, "Matter Operational Node");
+    }
+
+    #[test]
+    fn matter_operational_and_commissionable_port_5540_candidates_are_not_offered_as_sidecar() {
+        let config = config();
+        let cidrs = default_local_cidrs();
+
+        let mut operational = candidate(
+            SetupFlowKind::MatterSidecar,
+            "0123456789ABCDEF-00000000000000A1._matter._tcp.local",
+            &["192.168.1.31"],
+        );
+        operational.port = Some(5540);
+        assert!(
+            found_item(&operational, &config, &cidrs).is_none(),
+            "_matter._tcp operational node must not be offered as a Matter sidecar"
+        );
+
+        let mut commissionable = candidate(
+            SetupFlowKind::MatterSidecar,
+            "3840._matterc._udp.local",
+            &["192.168.1.32"],
+        );
+        commissionable.port = Some(5540);
+        assert!(
+            found_item(&commissionable, &config, &cidrs).is_none(),
+            "_matterc._udp commissionable device must not be offered as a Matter sidecar"
+        );
+
+        let mut bare_device_port = candidate(
+            SetupFlowKind::MatterSidecar,
+            "Matter Lamp",
+            &["192.168.1.33"],
+        );
+        bare_device_port.port = Some(5540);
+        assert!(
+            found_item(&bare_device_port, &config, &cidrs).is_none(),
+            "port 5540 Matter device must not be offered as a Matter sidecar"
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -11,15 +12,37 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
 use tracing::debug;
 
-use crate::mdns::{parse_mdns_packet, MdnsServiceRecord};
+use crate::mdns::{
+    encode_mdns_ptr_query, parse_mdns_packet, MdnsServiceRecord, DEFAULT_MDNS_BROWSE_SERVICES,
+};
 use crate::schemas::{DiscoveryTransport, LostReason};
-use crate::ssdp::{parse_ssdp_packet, SsdpMessage, SsdpNotificationKind};
+use crate::ssdp::{encode_ssdp_msearch, parse_ssdp_packet, SsdpMessage, SsdpNotificationKind};
 
 pub const MDNS_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub const MDNS_PORT: u16 = 5353;
 
 pub const SSDP_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 pub const SSDP_PORT: u16 = 1900;
+
+/// UDP receive buffer size for mDNS packets (64 KiB avoids truncating large multi-record responses).
+pub const MDNS_RECV_BUFFER_BYTES: usize = 65_535;
+
+/// UDP receive buffer size for SSDP packets.
+pub const SSDP_RECV_BUFFER_BYTES: usize = 16_384;
+
+/// Initial interval before repeating an active browse query (per RFC 6762 section 5.2).
+pub const ACTIVE_BROWSE_INITIAL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Maximum interval between active browse queries (20 minutes).
+pub const ACTIVE_BROWSE_MAX_INTERVAL: Duration = Duration::from_secs(20 * 60);
+
+/// Computes the bounded exponential backoff interval for active browse attempt `attempt` (0-based):
+/// `initial`, `2 * initial`, `4 * initial`, ..., capped at `max`.
+pub fn active_browse_backoff(attempt: u32, initial: Duration, max: Duration) -> Duration {
+    let shift = attempt.min(30);
+    let factor = 1u32 << shift;
+    initial.saturating_mul(factor).min(max)
+}
 
 /// Raw normalized observation emitted by any [`DiscoveryListener`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,10 +166,22 @@ pub struct UdpMdnsListener {
 }
 
 impl UdpMdnsListener {
-    /// Joins IPv4 mDNS multicast `224.0.0.251:5353` on `interface` (typically `0.0.0.0`).
+    /// Joins IPv4 mDNS multicast `224.0.0.251:5353` on `interface` (typically `0.0.0.0`) in
+    /// passive-only mode.
     pub fn bind_multicast(
         scope: impl Into<String>,
         interface: Ipv4Addr,
+    ) -> std::io::Result<Self> {
+        Self::bind_multicast_with_search(scope, interface, false)
+    }
+
+    /// Joins IPv4 mDNS multicast `224.0.0.251:5353` on `interface`. When `search` is `true`,
+    /// sends bounded periodic PTR queries for recognized service types with exponential backoff
+    /// up to 20 minutes.
+    pub fn bind_multicast_with_search(
+        scope: impl Into<String>,
+        interface: Ipv4Addr,
+        search: bool,
     ) -> std::io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
@@ -160,7 +195,18 @@ impl UdpMdnsListener {
         socket.set_nonblocking(true)?;
         let std_sock: std::net::UdpSocket = socket.into();
         let udp = UdpSocket::from_std(std_sock)?;
-        Ok(Self::from_socket(scope.into(), udp))
+        let target = search.then(|| SocketAddr::from((MDNS_MULTICAST_V4, MDNS_PORT)));
+        Ok(Self::from_socket_with_search(
+            scope.into(),
+            udp,
+            target,
+            DEFAULT_MDNS_BROWSE_SERVICES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            ACTIVE_BROWSE_INITIAL_INTERVAL,
+            ACTIVE_BROWSE_MAX_INTERVAL,
+        ))
     }
 
     /// Binds to an arbitrary local UDP address (such as `127.0.0.1:0` for loopback integration tests).
@@ -169,14 +215,48 @@ impl UdpMdnsListener {
         bind_addr: SocketAddr,
     ) -> std::io::Result<Self> {
         let udp = UdpSocket::bind(bind_addr).await?;
-        Ok(Self::from_socket(scope.into(), udp))
+        Ok(Self::from_socket_with_search(
+            scope.into(),
+            udp,
+            None,
+            Vec::new(),
+            ACTIVE_BROWSE_INITIAL_INTERVAL,
+            ACTIVE_BROWSE_MAX_INTERVAL,
+        ))
+    }
+
+    /// Binds to a local UDP address and sends bounded active mDNS PTR queries to `search_target`.
+    pub async fn bind_unicast_with_search(
+        scope: impl Into<String>,
+        bind_addr: SocketAddr,
+        search_target: SocketAddr,
+        services: Vec<String>,
+        initial_interval: Duration,
+        max_interval: Duration,
+    ) -> std::io::Result<Self> {
+        let udp = UdpSocket::bind(bind_addr).await?;
+        Ok(Self::from_socket_with_search(
+            scope.into(),
+            udp,
+            Some(search_target),
+            services,
+            initial_interval,
+            max_interval,
+        ))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
-    fn from_socket(scope: String, udp: UdpSocket) -> Self {
+    fn from_socket_with_search(
+        scope: String,
+        udp: UdpSocket,
+        search_target: Option<SocketAddr>,
+        services: Vec<String>,
+        initial_interval: Duration,
+        max_interval: Duration,
+    ) -> Self {
         let local_addr = udp
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -184,33 +264,61 @@ impl UdpMdnsListener {
         let scope_clone = scope.clone();
 
         let task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; MDNS_RECV_BUFFER_BYTES];
+            let mut attempt: u32 = 0;
+            let svc_refs: Vec<&str> = services.iter().map(String::as_str).collect();
+            let qu_query = (!svc_refs.is_empty()).then(|| encode_mdns_ptr_query(&svc_refs, true));
+            let qm_query = (!svc_refs.is_empty()).then(|| encode_mdns_ptr_query(&svc_refs, false));
+
+            if let (Some(target), Some(packet)) = (search_target, qu_query.as_deref()) {
+                if let Err(err) = udp.send_to(packet, target).await {
+                    debug!(error = %err, "mDNS initial browse query send failed");
+                }
+            }
+
+            let next_delay = |att: u32| active_browse_backoff(att, initial_interval, max_interval);
+            let search_sleep = tokio::time::sleep(next_delay(0));
+            tokio::pin!(search_sleep);
+
             loop {
-                match udp.recv_from(&mut buf).await {
-                    Ok((len, src)) => match parse_mdns_packet(&buf[..len]) {
-                        Ok(records) => {
-                            let src_ip = src.ip().to_string();
-                            for mut rec in records {
-                                if rec.addresses.is_empty() {
-                                    rec.addresses.push(src_ip.clone());
+                tokio::select! {
+                    recv = udp.recv_from(&mut buf) => {
+                        match recv {
+                            Ok((len, src)) => match parse_mdns_packet(&buf[..len]) {
+                                Ok(records) => {
+                                    let src_ip = src.ip().to_string();
+                                    for mut rec in records {
+                                        if rec.addresses.is_empty() {
+                                            rec.addresses.push(src_ip.clone());
+                                        }
+                                        let obs = DiscoveryObservation::from_mdns_record_with_source(
+                                            scope_clone.clone(),
+                                            Some(src_ip.clone()),
+                                            rec,
+                                        );
+                                        if tx.send(obs).await.is_err() {
+                                            return;
+                                        }
+                                    }
                                 }
-                                let obs = DiscoveryObservation::from_mdns_record_with_source(
-                                    scope_clone.clone(),
-                                    Some(src_ip.clone()),
-                                    rec,
-                                );
-                                if tx.send(obs).await.is_err() {
-                                    return;
+                                Err(err) => {
+                                    debug!(error = %err, "ignoring malformed mDNS packet");
                                 }
+                            },
+                            Err(err) => {
+                                debug!(error = %err, "mDNS UDP recv error");
+                                break;
                             }
                         }
-                        Err(err) => {
-                            debug!(error = %err, "ignoring malformed mDNS packet");
+                    }
+                    () = &mut search_sleep, if search_target.is_some() && qm_query.is_some() => {
+                        if let (Some(target), Some(packet)) = (search_target, qm_query.as_deref()) {
+                            if let Err(err) = udp.send_to(packet, target).await {
+                                debug!(error = %err, "mDNS periodic browse query send failed");
+                            }
                         }
-                    },
-                    Err(err) => {
-                        debug!(error = %err, "mDNS UDP recv error");
-                        break;
+                        attempt = attempt.saturating_add(1);
+                        search_sleep.as_mut().reset(tokio::time::Instant::now() + next_delay(attempt));
                     }
                 }
             }
@@ -251,10 +359,20 @@ pub struct UdpSsdpListener {
 }
 
 impl UdpSsdpListener {
-    /// Joins IPv4 SSDP multicast `239.255.255.250:1900` on `interface`.
+    /// Joins IPv4 SSDP multicast `239.255.255.250:1900` on `interface` in passive-only mode.
     pub fn bind_multicast(
         scope: impl Into<String>,
         interface: Ipv4Addr,
+    ) -> std::io::Result<Self> {
+        Self::bind_multicast_with_search(scope, interface, false)
+    }
+
+    /// Joins IPv4 SSDP multicast `239.255.255.250:1900` on `interface`. When `search` is `true`,
+    /// sends bounded periodic `M-SEARCH` queries with exponential backoff up to 20 minutes.
+    pub fn bind_multicast_with_search(
+        scope: impl Into<String>,
+        interface: Ipv4Addr,
+        search: bool,
     ) -> std::io::Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         socket.set_reuse_address(true)?;
@@ -268,7 +386,14 @@ impl UdpSsdpListener {
         socket.set_nonblocking(true)?;
         let std_sock: std::net::UdpSocket = socket.into();
         let udp = UdpSocket::from_std(std_sock)?;
-        Ok(Self::from_socket(scope.into(), udp))
+        let target = search.then(|| SocketAddr::from((SSDP_MULTICAST_V4, SSDP_PORT)));
+        Ok(Self::from_socket_with_search(
+            scope.into(),
+            udp,
+            target,
+            ACTIVE_BROWSE_INITIAL_INTERVAL,
+            ACTIVE_BROWSE_MAX_INTERVAL,
+        ))
     }
 
     /// Binds to an arbitrary local UDP address (such as `127.0.0.1:0` for loopback tests).
@@ -277,14 +402,26 @@ impl UdpSsdpListener {
         bind_addr: SocketAddr,
     ) -> std::io::Result<Self> {
         let udp = UdpSocket::bind(bind_addr).await?;
-        Ok(Self::from_socket(scope.into(), udp))
+        Ok(Self::from_socket_with_search(
+            scope.into(),
+            udp,
+            None,
+            ACTIVE_BROWSE_INITIAL_INTERVAL,
+            ACTIVE_BROWSE_MAX_INTERVAL,
+        ))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
-    fn from_socket(scope: String, udp: UdpSocket) -> Self {
+    fn from_socket_with_search(
+        scope: String,
+        udp: UdpSocket,
+        search_target: Option<SocketAddr>,
+        initial_interval: Duration,
+        max_interval: Duration,
+    ) -> Self {
         let local_addr = udp
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -292,28 +429,54 @@ impl UdpSsdpListener {
         let scope_clone = scope.clone();
 
         let task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; SSDP_RECV_BUFFER_BYTES];
+            let mut attempt: u32 = 0;
+            let msearch = encode_ssdp_msearch("ssdp:all", 2);
+
+            if let Some(target) = search_target {
+                if let Err(err) = udp.send_to(&msearch, target).await {
+                    debug!(error = %err, "SSDP initial M-SEARCH send failed");
+                }
+            }
+
+            let next_delay = |att: u32| active_browse_backoff(att, initial_interval, max_interval);
+            let search_sleep = tokio::time::sleep(next_delay(0));
+            tokio::pin!(search_sleep);
+
             loop {
-                match udp.recv_from(&mut buf).await {
-                    Ok((len, src)) => match parse_ssdp_packet(&buf[..len]) {
-                        Ok(Some(msg)) => {
-                            let obs = DiscoveryObservation::from_ssdp_message(
-                                scope_clone.clone(),
-                                Some(src.ip().to_string()),
-                                msg,
-                            );
-                            if tx.send(obs).await.is_err() {
-                                return;
+                tokio::select! {
+                    recv = udp.recv_from(&mut buf) => {
+                        match recv {
+                            Ok((len, src)) => match parse_ssdp_packet(&buf[..len]) {
+                                Ok(Some(msg)) => {
+                                    let obs = DiscoveryObservation::from_ssdp_message(
+                                        scope_clone.clone(),
+                                        Some(src.ip().to_string()),
+                                        msg,
+                                    );
+                                    if tx.send(obs).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    debug!(error = %err, "ignoring malformed SSDP packet");
+                                }
+                            },
+                            Err(err) => {
+                                debug!(error = %err, "SSDP UDP recv error");
+                                break;
                             }
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            debug!(error = %err, "ignoring malformed SSDP packet");
+                    }
+                    () = &mut search_sleep, if search_target.is_some() => {
+                        if let Some(target) = search_target {
+                            if let Err(err) = udp.send_to(&msearch, target).await {
+                                debug!(error = %err, "SSDP periodic M-SEARCH send failed");
+                            }
                         }
-                    },
-                    Err(err) => {
-                        debug!(error = %err, "SSDP UDP recv error");
-                        break;
+                        attempt = attempt.saturating_add(1);
+                        search_sleep.as_mut().reset(tokio::time::Instant::now() + next_delay(attempt));
                     }
                 }
             }
@@ -410,5 +573,42 @@ impl DiscoveryListener for MockDiscoveryListener {
 
     async fn next_observation(&self) -> Option<DiscoveryObservation> {
         self.rx.lock().await.recv().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_browse_backoff_grows_exponentially_and_caps_at_20_minutes() {
+        assert_eq!(
+            active_browse_backoff(0, ACTIVE_BROWSE_INITIAL_INTERVAL, ACTIVE_BROWSE_MAX_INTERVAL),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            active_browse_backoff(1, ACTIVE_BROWSE_INITIAL_INTERVAL, ACTIVE_BROWSE_MAX_INTERVAL),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            active_browse_backoff(2, ACTIVE_BROWSE_INITIAL_INTERVAL, ACTIVE_BROWSE_MAX_INTERVAL),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            active_browse_backoff(10, ACTIVE_BROWSE_INITIAL_INTERVAL, ACTIVE_BROWSE_MAX_INTERVAL),
+            Duration::from_secs(1024)
+        );
+        assert_eq!(
+            active_browse_backoff(11, ACTIVE_BROWSE_INITIAL_INTERVAL, ACTIVE_BROWSE_MAX_INTERVAL),
+            Duration::from_secs(1200)
+        );
+        assert_eq!(
+            active_browse_backoff(
+                u32::MAX,
+                ACTIVE_BROWSE_INITIAL_INTERVAL,
+                ACTIVE_BROWSE_MAX_INTERVAL
+            ),
+            Duration::from_secs(1200)
+        );
     }
 }

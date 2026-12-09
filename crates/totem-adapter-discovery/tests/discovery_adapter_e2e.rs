@@ -414,3 +414,243 @@ async fn enforces_global_and_per_source_ip_caps_and_clamps_ttl() {
 
     sup.shutdown_all();
 }
+
+#[tokio::test]
+async fn unmatched_lan_noise_does_not_starve_a_hue_bridge() {
+    let bus = EventBus::new("discovery-evict-test");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let mock_listener = MockDiscoveryListener::new("eth0");
+
+    let cfg = DiscoveryAdapterConfig {
+        max_active_candidates: 3,
+        max_candidates_per_source_ip: 10,
+        ..DiscoveryAdapterConfig::default()
+    };
+    let adapter = Arc::new(DiscoveryAdapter::new(
+        cfg,
+        vec![Arc::clone(&mock_listener) as Arc<dyn totem_adapter_discovery::DiscoveryListener>],
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn totem_core::Adapter>)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Fill the entire active cap with unmatched chatter from distinct devices.
+    for i in 1..=3 {
+        let wire = encode_mdns_response(&MdnsServiceRecord {
+            service_type: "_unknown-noise._tcp.local".to_string(),
+            instance_name: format!("noisy-box-{i}._unknown-noise._tcp.local"),
+            host: Some(format!("noisy-box-{i}.local")),
+            port: Some(9000 + i),
+            addresses: vec![format!("192.168.1.{}", 10 + i)],
+            txt: BTreeMap::new(),
+            ttl_secs: 4500,
+        });
+        mock_listener.push_mdns_bytes(&wire).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(adapter.active_candidates().len(), 3);
+
+    // Now a recognized Philips Hue bridge arrives: it must evict the oldest unmatched entry.
+    let hue_wire = encode_mdns_response(&MdnsServiceRecord {
+        service_type: "_hue._tcp.local".to_string(),
+        instance_name: "Philips Hue Bridge._hue._tcp.local".to_string(),
+        host: Some("hue-bridge.local".to_string()),
+        port: Some(443),
+        addresses: vec!["192.168.1.50".to_string()],
+        txt: BTreeMap::from([("bridgeid".to_string(), "001788FFFE100491".to_string())]),
+        ttl_secs: 4500,
+    });
+    mock_listener.push_mdns_bytes(&hue_wire).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let active = adapter.active_candidates();
+    assert_eq!(active.len(), 3, "global cap must still be respected");
+    assert!(
+        active
+            .iter()
+            .any(|c| c.matched_adapters.iter().any(|m| m.adapter_id == "totem-adapter-hue")),
+        "recognized Hue bridge must not be starved by unmatched noise: {active:?}"
+    );
+
+    // Subsequent unmatched noise must never evict the Hue bridge.
+    let more_noise = encode_mdns_response(&MdnsServiceRecord {
+        service_type: "_more-noise._tcp.local".to_string(),
+        instance_name: "chatter-4._more-noise._tcp.local".to_string(),
+        host: Some("chatter-4.local".to_string()),
+        port: Some(9999),
+        addresses: vec!["192.168.1.99".to_string()],
+        txt: BTreeMap::new(),
+        ttl_secs: 4500,
+    });
+    mock_listener.push_mdns_bytes(&more_noise).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(
+        adapter
+            .active_candidates()
+            .iter()
+            .any(|c| c.matched_adapters.iter().any(|m| m.adapter_id == "totem-adapter-hue")),
+        "unmatched noise must never evict a recognized Hue bridge"
+    );
+
+    sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn large_mdns_packet_over_4kb_is_received_and_parsed_without_truncation() {
+    let listener = UdpMdnsListener::bind_unicast("lan-large", SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr();
+
+    // Build a >5 KB valid mDNS response with many TXT entries (like a large Apple/Thread response).
+    let mut txt = BTreeMap::new();
+    for i in 0..40 {
+        txt.insert(format!("prop_{i:02}"), "v".repeat(120));
+    }
+    let rec = MdnsServiceRecord {
+        service_type: "_hue._tcp.local".to_string(),
+        instance_name: "Big-Response-Hue._hue._tcp.local".to_string(),
+        host: Some("hue-large.local".to_string()),
+        port: Some(443),
+        addresses: vec!["192.168.1.55".to_string()],
+        txt,
+        ttl_secs: 4500,
+    };
+    let wire = encode_mdns_response(&rec);
+    assert!(
+        wire.len() > 4096,
+        "test packet must exceed 4 KB, got {} bytes",
+        wire.len()
+    );
+
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sender.send_to(&wire, addr).await.unwrap();
+
+    let obs = tokio::time::timeout(
+        Duration::from_secs(2),
+        totem_adapter_discovery::DiscoveryListener::next_observation(&listener),
+    )
+    .await
+    .expect("large mDNS packet (>4KB) must not be truncated/dropped by UDP recv buffer")
+    .expect("observation");
+
+    match obs {
+        totem_adapter_discovery::DiscoveryObservation::Announce(cand) => {
+            assert_eq!(cand.service_type, "_hue._tcp.local");
+            assert_eq!(cand.addresses, vec!["192.168.1.55".to_string()]);
+            assert_eq!(cand.properties.len(), 40);
+        }
+        other => panic!("expected Announce, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn short_srv_refresh_never_shortens_existing_candidate_deadline() {
+    let bus = EventBus::new("discovery-ttl-preserve-test");
+    let sup = Supervisor::new(Arc::clone(&bus));
+    let mock_listener = MockDiscoveryListener::new("eth0");
+
+    let cfg = DiscoveryAdapterConfig {
+        expiry_sweep_interval: Duration::from_millis(50),
+        ..DiscoveryAdapterConfig::default()
+    };
+    let adapter = Arc::new(DiscoveryAdapter::new(
+        cfg,
+        vec![Arc::clone(&mock_listener) as Arc<dyn totem_adapter_discovery::DiscoveryListener>],
+    ));
+
+    sup.start_root_adapter(Arc::clone(&adapter) as Arc<dyn totem_core::Adapter>)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Initial full announcement with long TTL (3600s).
+    let initial = encode_mdns_response(&MdnsServiceRecord {
+        service_type: "_hue._tcp.local".to_string(),
+        instance_name: "Philips Hue._hue._tcp.local".to_string(),
+        host: Some("hue.local".to_string()),
+        port: Some(443),
+        addresses: vec!["192.168.1.50".to_string()],
+        txt: BTreeMap::new(),
+        ttl_secs: 3600,
+    });
+    mock_listener.push_mdns_bytes(&initial).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let first_expiry = adapter.active_candidates()[0].expires_at;
+
+    // Subsequent short-TTL refresh (1s) must not pull expires_at backwards.
+    let short_refresh = encode_mdns_response(&MdnsServiceRecord {
+        service_type: "_hue._tcp.local".to_string(),
+        instance_name: "Philips Hue._hue._tcp.local".to_string(),
+        host: Some("hue.local".to_string()),
+        port: Some(443),
+        addresses: vec!["192.168.1.50".to_string()],
+        txt: BTreeMap::new(),
+        ttl_secs: 1,
+    });
+    mock_listener.push_mdns_bytes(&short_refresh).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let after_expiry = adapter.active_candidates()[0].expires_at;
+
+    assert!(
+        after_expiry >= first_expiry,
+        "short-TTL refresh must not shorten active expiry ({after_expiry} < {first_expiry})"
+    );
+
+    sup.shutdown_all();
+}
+
+#[tokio::test]
+async fn active_mdns_search_queries_responder_and_receives_hue_bridge() {
+    let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let responder_addr = responder.local_addr().unwrap();
+
+    let listener = UdpMdnsListener::bind_unicast_with_search(
+        "lan-active",
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        responder_addr,
+        vec!["_hue._tcp.local".to_string()],
+        Duration::from_secs(60),
+        Duration::from_secs(1200),
+    )
+    .await
+    .unwrap();
+
+    let mut qbuf = vec![0u8; 2048];
+    let (qlen, from) = tokio::time::timeout(Duration::from_secs(2), responder.recv_from(&mut qbuf))
+        .await
+        .expect("active listener must send initial mDNS PTR query")
+        .unwrap();
+    assert!(qlen > 12);
+    // QR=0 query with 1 question
+    assert_eq!(qbuf[2] & 0x80, 0);
+    assert_eq!(u16::from_be_bytes([qbuf[4], qbuf[5]]), 1);
+
+    // Responder answers the query with a Hue bridge announcement.
+    let reply = encode_mdns_response(&MdnsServiceRecord {
+        service_type: "_hue._tcp.local".to_string(),
+        instance_name: "Hue Bridge._hue._tcp.local".to_string(),
+        host: Some("hue.local".to_string()),
+        port: Some(443),
+        addresses: vec!["192.168.1.60".to_string()],
+        txt: BTreeMap::new(),
+        ttl_secs: 4500,
+    });
+    responder.send_to(&reply, from).await.unwrap();
+
+    let obs = tokio::time::timeout(
+        Duration::from_secs(2),
+        totem_adapter_discovery::DiscoveryListener::next_observation(&listener),
+    )
+    .await
+    .expect("listener must receive unicast response to its active query")
+    .expect("observation");
+    match obs {
+        totem_adapter_discovery::DiscoveryObservation::Announce(cand) => {
+            assert_eq!(cand.service_type, "_hue._tcp.local");
+            assert_eq!(cand.addresses, vec!["192.168.1.60".to_string()]);
+        }
+        other => panic!("expected Announce, got {other:?}"),
+    }
+}

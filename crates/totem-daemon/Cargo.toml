@@ -59,6 +59,7 @@ totem-adapter-mqtt = { path = "../totem-adapter-mqtt" }
 totem-adapter-esphome = { path = "../totem-adapter-esphome" }
 totem-adapter-zwave = { path = "../totem-adapter-zwave" }
 totem-adapter-matter = { path = "../totem-adapter-matter" }
+totem-matter = { path = "../totem-matter" }
 totem-adapter-aladdin = { path = "../totem-adapter-aladdin" }
 totem-adapter-notify = { path = "../totem-adapter-notify" }
 totem-adapter-presence = { path = "../totem-adapter-presence" }
