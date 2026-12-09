@@ -33,6 +33,7 @@ const PURE_ALLOWED_USE_ROOTS: &[&str] = &[
     "std::collections",
     "std::fmt",
     "totem_adapter_sdk::pure",
+    "totem_adapter_sdk::schemas",
     "totem_zigbee",
 ];
 

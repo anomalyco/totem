@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use totem_adapter_sdk::names;
 use totem_adapter_sdk::schemas::{
-    self, BrightnessState, ColorTempState, CoverState, SwitchState, ThermostatState, TypedSchema,
+    self, BrightnessState, ColorTempState, CoverState, IdentifyDuration, IdentifyRequest,
+    SwitchState, ThermostatState, TypedSchema,
 };
 use totem_adapter_sdk::totem_core::{SafetyClass, Schema, SchemaName};
 use totem_adapter_sdk::{SdkError, SdkResult};
@@ -38,6 +39,7 @@ use totem_matter::clusters::color_control::{
 use totem_matter::clusters::descriptor::{self, DescriptorAttribute, DeviceType};
 use totem_matter::clusters::door_lock::{self, DoorLockAttribute, LockDoor, UnlockDoor};
 use totem_matter::clusters::global;
+use totem_matter::clusters::identify::{self, Identify};
 use totem_matter::clusters::level_control::{
     self, Level, LevelControlAttribute, MoveToLevelFields, MoveToLevelWithOnOff,
 };
@@ -149,6 +151,7 @@ pub fn native_matter_schemas() -> Vec<Schema> {
         schemas::leak_schema(),
         schemas::battery_schema(),
         schemas::availability_schema(),
+        schemas::identify_request_schema(),
         names::name_schema(),
         schemas::adapter_error_schema(),
     ];
@@ -182,6 +185,9 @@ pub struct EndpointProjection {
     pub accepted: Vec<SchemaName>,
     /// Effective availability (`node_reachable && bridged_reachable`).
     pub available: bool,
+    /// Matter endpoint id to target with Identify (`0x0003`) commands, if supported
+    /// (either this endpoint itself or root endpoint `0` for non-bridged nodes).
+    pub identify_endpoint: Option<EndpointId>,
     /// ColorControl feature map if reported.
     pub color_feature_map: Option<u32>,
     /// Cached ColorControl hue (`0..=254`) if known.
@@ -211,6 +217,19 @@ impl EndpointProjection {
 
     /// Fails closed if a caller tries to actuate a Critical endpoint with an unapproved schema.
     pub fn check_actuation_allowed(&self, schema: &SchemaName) -> SdkResult<()> {
+        if *schema == schemas::identify_request() {
+            if self.accepted.contains(schema) {
+                return Ok(());
+            }
+            return Err(SdkError::handler(
+                "unsupported_schema",
+                format!(
+                    "endpoint {} does not accept schema '{}'",
+                    self.endpoint_id.get(),
+                    schema.as_str()
+                ),
+            ));
+        }
         if self.clusters.contains(&door_lock::ID) && *schema != schemas::lock() {
             return Err(SdkError::handler(
                 "critical_lock_schema_required",
@@ -501,12 +520,25 @@ impl NodeProjectionState {
             || all_clusters.contains(&bridged_device_basic_information::ID)
             || raw.has_device_type(DEVICE_TYPE_BRIDGED_NODE);
         let has_root_battery = self.root_battery_source(bridged, raw).is_some();
+        let identify_endpoint = if all_clusters.contains(&identify::ID) {
+            Some(endpoint_id)
+        } else if !bridged && self.root_exposes_identify() {
+            Some(EndpointId::new(0))
+        } else {
+            None
+        };
 
         // Critical isolation:
-        // - DoorLock endpoints accept ONLY `lock@1`.
-        // - WindowCovering endpoints (without DoorLock) accept ONLY `cover@1`.
-        let (clusters, emitted, accepted) =
-            compute_endpoint_schemas(raw, &all_clusters, has_root_battery);
+        // - DoorLock endpoints accept ONLY `lock@1` for barrier actuation (plus non-actuating
+        //   `identify.request@1` when Identify cluster `0x0003` is exposed).
+        // - WindowCovering endpoints (without DoorLock) accept ONLY `cover@1` for barrier
+        //   actuation (plus non-actuating `identify.request@1` when Identify `0x0003` is exposed).
+        let (clusters, emitted, accepted) = compute_endpoint_schemas(
+            raw,
+            &all_clusters,
+            has_root_battery,
+            identify_endpoint.is_some(),
+        );
         if emitted.is_empty() && accepted.is_empty() {
             return None;
         }
@@ -572,6 +604,7 @@ impl NodeProjectionState {
             emitted,
             accepted,
             available,
+            identify_endpoint,
             color_feature_map: raw.color_feature_map(),
             cached_hue,
             cached_saturation,
@@ -614,6 +647,7 @@ impl NodeProjectionState {
         let mut bridged_name_changed: BTreeSet<EndpointId> = BTreeSet::new();
         let mut root_name_changed = false;
         let mut root_power_changed = false;
+        let root_had_identify = self.root_exposes_identify();
         let mut descriptor_changed: BTreeSet<EndpointId> = BTreeSet::new();
         let mut updated_clusters: BTreeMap<EndpointId, BTreeSet<ClusterId>> = BTreeMap::new();
 
@@ -710,7 +744,7 @@ impl NodeProjectionState {
         // Propagate parent bridge reachability, name updates, and PartsList changes to endpoints.
         let mut affected_eps: BTreeSet<EndpointId> = updated_clusters.keys().copied().collect();
         let mut availability_changed: BTreeSet<EndpointId> = BTreeSet::new();
-        if root_name_changed {
+        if root_name_changed || self.root_exposes_identify() != root_had_identify {
             for &ep in self.endpoints.keys() {
                 if ep.get() > 0 {
                     affected_eps.insert(ep);
@@ -866,6 +900,12 @@ impl NodeProjectionState {
             .filter(|root| root.has_battery_attributes())
     }
 
+    fn root_exposes_identify(&self) -> bool {
+        self.endpoints
+            .get(&EndpointId::new(0))
+            .is_some_and(|root| root.all_clusters().contains(&identify::ID))
+    }
+
     fn parent_of(&self, child: EndpointId) -> Option<EndpointId> {
         for (ep_id, raw) in &self.endpoints {
             if ep_id.get() == 0 || *ep_id == child {
@@ -904,40 +944,54 @@ fn compute_endpoint_schemas(
     raw: &EndpointRawState,
     all_clusters: &BTreeSet<ClusterId>,
     has_root_battery: bool,
+    has_identify: bool,
 ) -> (BTreeSet<ClusterId>, Vec<SchemaName>, Vec<SchemaName>) {
-    // Critical isolation: a DoorLock endpoint accepts ONLY lock@1 and emits ONLY lock@1
-    // (plus availability@1, name@1, and battery@1 when battery-powered). No Standard actuation
-    // schema can ever be accepted on a DoorLock endpoint.
+    // Critical isolation: a DoorLock endpoint accepts ONLY lock@1 for barrier actuation and emits
+    // ONLY lock@1 (plus availability@1, name@1, and battery@1 when battery-powered). No Standard
+    // actuation schema can ever be accepted on a DoorLock endpoint; non-actuating
+    // identify.request@1 is accepted only when Identify cluster 0x0003 is exposed.
     if all_clusters.contains(&door_lock::ID) {
         let mut clusters = BTreeSet::from([door_lock::ID]);
         let mut emitted = BTreeSet::from([schemas::lock(), schemas::availability(), names::name()]);
+        let mut accepted = BTreeSet::from([schemas::lock()]);
         if (all_clusters.contains(&power_source::ID) && raw.has_battery_attributes())
             || has_root_battery
         {
             clusters.insert(power_source::ID);
             emitted.insert(schemas::battery());
         }
+        if has_identify {
+            clusters.insert(identify::ID);
+            accepted.insert(schemas::identify_request());
+        }
         return (
             clusters,
             emitted.into_iter().collect(),
-            vec![schemas::lock()],
+            accepted.into_iter().collect(),
         );
     }
 
-    // Critical isolation: a WindowCovering endpoint accepts ONLY cover@1 (SafetyClass::Critical).
+    // Critical isolation: a WindowCovering endpoint accepts ONLY cover@1 (SafetyClass::Critical)
+    // for barrier actuation; non-actuating identify.request@1 is accepted only when Identify
+    // cluster 0x0003 is exposed.
     if all_clusters.contains(&window_covering::ID) {
         let mut clusters = BTreeSet::from([window_covering::ID]);
         let mut emitted = BTreeSet::from([schemas::cover(), schemas::availability(), names::name()]);
+        let mut accepted = BTreeSet::from([schemas::cover()]);
         if (all_clusters.contains(&power_source::ID) && raw.has_battery_attributes())
             || has_root_battery
         {
             clusters.insert(power_source::ID);
             emitted.insert(schemas::battery());
         }
+        if has_identify {
+            clusters.insert(identify::ID);
+            accepted.insert(schemas::identify_request());
+        }
         return (
             clusters,
             emitted.into_iter().collect(),
-            vec![schemas::cover()],
+            accepted.into_iter().collect(),
         );
     }
 
@@ -1002,6 +1056,10 @@ fn compute_endpoint_schemas(
         if has_root_battery && !clusters.contains(&power_source::ID) {
             clusters.insert(power_source::ID);
             emitted.insert(schemas::battery());
+        }
+        if has_identify {
+            clusters.insert(identify::ID);
+            accepted.insert(schemas::identify_request());
         }
         emitted.insert(schemas::availability());
         emitted.insert(names::name());
@@ -1507,6 +1565,31 @@ pub fn parse_system_mode(mode: &str) -> Option<SystemMode> {
 }
 
 // ---- Request -> Matter NodeCommand translations -------------------------------------------
+
+/// Validates and translates an `identify.request@1` Request payload into a Matter
+/// `Identify` (`0x0003` command `0x00`) Invoke command.
+pub fn identify_request_to_command(
+    endpoint: EndpointId,
+    payload: &Value,
+) -> SdkResult<(NodeCommand, IdentifyRequest)> {
+    let seconds = schemas::parse_identify_duration_s(payload)
+        .map_err(|err| SdkError::handler("invalid_duration", err.to_string()))?;
+    let duration = IdentifyDuration::new(seconds)
+        .map_err(|err| SdkError::handler("invalid_duration", err.to_string()))?;
+    let cmd = NodeCommand::invoke(
+        endpoint,
+        &Identify {
+            identify_time: duration.seconds(),
+        },
+    )
+    .map_err(|e| SdkError::handler("matter_encode", e.to_string()))?;
+    Ok((
+        cmd,
+        IdentifyRequest {
+            duration_s: duration,
+        },
+    ))
+}
 
 /// Translates a `switch@1` Request into a Matter `On` or `Off` Invoke command.
 pub fn switch_request_to_command(
@@ -2769,5 +2852,202 @@ mod tests {
             !bridged_spec.emitted.contains(&schemas::battery()),
             "bridged child must not inherit bridge's Ep 0 battery"
         );
+    }
+
+    #[test]
+    fn native_matter_schemas_registers_sdk_identify_request_schema() {
+        let list = native_matter_schemas();
+        let expected = schemas::identify_request_schema();
+        let registered = list
+            .iter()
+            .find(|s| s.name == schemas::identify_request())
+            .expect("native_matter_schemas must include identify.request@1");
+        assert_eq!(registered, &expected);
+        assert_eq!(registered.safety, SafetyClass::Standard);
+        assert!(!registered.retained);
+    }
+
+    #[test]
+    fn projects_identify_request_on_endpoints_and_root_endpoint_zero() {
+        use totem_matter::clusters::identify;
+
+        let mut node = NodeProjectionState::new();
+        let _ = node.apply_reports([
+            // Ep 1: light with local Identify cluster 0x0003.
+            (
+                at(1, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[identify::ID, on_off::ID, descriptor::ID]),
+            ),
+            (at(1, on_off::ID, on_off::ON_OFF), TlvValue::Bool(true)),
+            // Ep 2: temperature sensor with local Identify cluster 0x0003.
+            (
+                at(2, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[identify::ID, temperature_measurement::ID, descriptor::ID]),
+            ),
+            (
+                at(
+                    2,
+                    temperature_measurement::ID,
+                    temperature_measurement::MEASURED_VALUE,
+                ),
+                TlvValue::Int(2100),
+            ),
+            // Ep 3: switch without Identify cluster.
+            (
+                at(3, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[on_off::ID, descriptor::ID]),
+            ),
+            (at(3, on_off::ID, on_off::ON_OFF), TlvValue::Bool(false)),
+            // Ep 4: DoorLock with Identify + OnOff -> keeps Critical isolation against OnOff,
+            // allows lock@1 and identify.request@1.
+            (
+                at(4, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[identify::ID, door_lock::ID, on_off::ID, descriptor::ID]),
+            ),
+            (
+                at(4, door_lock::ID, door_lock::LOCK_STATE),
+                TlvValue::UInt(1),
+            ),
+            // Ep 5: endpoint with ONLY Identify cluster and no functional cluster -> mounts nothing.
+            (
+                at(5, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[identify::ID, descriptor::ID]),
+            ),
+            // Ep 6: BridgedNode container -> Ep 7 bridged child without Identify.
+            (
+                at(6, descriptor::ID, descriptor::DEVICE_TYPE_LIST),
+                TlvValue::Array(vec![device_type_tlv(DEVICE_TYPE_BRIDGED_NODE)]),
+            ),
+            (
+                at(6, descriptor::ID, descriptor::PARTS_LIST),
+                TlvValue::Array(vec![TlvValue::UInt(7), TlvValue::UInt(8)]),
+            ),
+            (
+                at(7, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[on_off::ID, descriptor::ID]),
+            ),
+            (at(7, on_off::ID, on_off::ON_OFF), TlvValue::Bool(false)),
+            // Ep 8: Bridged child with its own Identify cluster.
+            (
+                at(8, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[identify::ID, on_off::ID, descriptor::ID]),
+            ),
+            (at(8, on_off::ID, on_off::ON_OFF), TlvValue::Bool(true)),
+        ]);
+
+        let ep1 = node.project_endpoint(EndpointId::new(1)).unwrap();
+        assert!(ep1.accepted.contains(&schemas::identify_request()));
+        assert!(!ep1.emitted.contains(&schemas::identify_request()));
+        assert_eq!(ep1.identify_endpoint, Some(EndpointId::new(1)));
+        assert!(ep1
+            .check_actuation_allowed(&schemas::identify_request())
+            .is_ok());
+
+        let ep2 = node.project_endpoint(EndpointId::new(2)).unwrap();
+        assert_eq!(ep2.accepted, vec![schemas::identify_request()]);
+        assert_eq!(ep2.identify_endpoint, Some(EndpointId::new(2)));
+
+        let ep3 = node.project_endpoint(EndpointId::new(3)).unwrap();
+        assert!(!ep3.accepted.contains(&schemas::identify_request()));
+        assert_eq!(ep3.identify_endpoint, None);
+        assert!(ep3
+            .check_actuation_allowed(&schemas::identify_request())
+            .is_err());
+
+        let ep4 = node.project_endpoint(EndpointId::new(4)).unwrap();
+        assert!(ep4.accepted.contains(&schemas::lock()));
+        assert!(ep4.accepted.contains(&schemas::identify_request()));
+        assert!(!ep4.accepted.contains(&schemas::switch()));
+        assert!(!ep4.emitted.contains(&schemas::switch()));
+        assert_eq!(ep4.identify_endpoint, Some(EndpointId::new(4)));
+        assert!(ep4.check_actuation_allowed(&schemas::switch()).is_err());
+        assert!(ep4.check_actuation_allowed(&schemas::lock()).is_ok());
+        assert!(ep4
+            .check_actuation_allowed(&schemas::identify_request())
+            .is_ok());
+
+        assert!(
+            node.project_endpoint(EndpointId::new(5)).is_none(),
+            "endpoint with only Identify cluster must not mount a phantom Thing"
+        );
+
+        let ep7 = node.project_endpoint(EndpointId::new(7)).unwrap();
+        assert!(ep7.bridged);
+        assert!(!ep7.accepted.contains(&schemas::identify_request()));
+        assert_eq!(ep7.identify_endpoint, None);
+
+        let ep8 = node.project_endpoint(EndpointId::new(8)).unwrap();
+        assert!(ep8.bridged);
+        assert!(ep8.accepted.contains(&schemas::identify_request()));
+        assert_eq!(ep8.identify_endpoint, Some(EndpointId::new(8)));
+
+        // When root endpoint 0 exposes Identify (0x0003), non-bridged ep 3 inherits ep 0,
+        // ep 1 keeps its own ep 1 target, and bridged ep 7 still does NOT inherit ep 0.
+        let root_delta = node.apply_report(
+            at(0, descriptor::ID, descriptor::SERVER_LIST),
+            server_list_tlv(&[descriptor::ID, basic_information::ID, identify::ID]),
+        );
+        assert!(
+            root_delta
+                .mounts
+                .iter()
+                .any(|m| m.endpoint_id == EndpointId::new(3)
+                    && m.accepted.contains(&schemas::identify_request())),
+            "ep 3 should refresh mount when root ep 0 advertises Identify"
+        );
+        let ep3_after = node.project_endpoint(EndpointId::new(3)).unwrap();
+        assert!(ep3_after.accepted.contains(&schemas::identify_request()));
+        assert_eq!(ep3_after.identify_endpoint, Some(EndpointId::new(0)));
+
+        let ep1_after = node.project_endpoint(EndpointId::new(1)).unwrap();
+        assert_eq!(ep1_after.identify_endpoint, Some(EndpointId::new(1)));
+
+        let ep7_after = node.project_endpoint(EndpointId::new(7)).unwrap();
+        assert!(!ep7_after.accepted.contains(&schemas::identify_request()));
+        assert_eq!(ep7_after.identify_endpoint, None);
+    }
+
+    #[test]
+    fn identify_request_to_command_validates_bounds_and_encodes_identify_cluster() {
+        use totem_matter::clusters::identify;
+
+        let ep = EndpointId::new(1);
+
+        let (default_cmd, default_ack) = identify_request_to_command(ep, &json!({})).unwrap();
+        assert_eq!(default_ack.duration_s.seconds(), 10);
+        let NodeCommand::Invoke { command, timed } = default_cmd else {
+            panic!("expected Invoke");
+        };
+        assert_eq!(command.path.endpoint, ep);
+        assert!(!timed);
+        assert_eq!(command.path.cluster, identify::ID);
+        assert_eq!(command.path.command, identify::Identify::COMMAND);
+        let decoded = identify::Identify::from_command_data(&command).unwrap();
+        assert_eq!(decoded.identify_time, 10);
+
+        for secs in [1u16, 15, 60] {
+            let (cmd, ack) =
+                identify_request_to_command(ep, &json!({ "duration_s": secs })).unwrap();
+            assert_eq!(ack.duration_s.seconds(), secs);
+            let NodeCommand::Invoke { command, .. } = cmd else {
+                panic!("expected Invoke");
+            };
+            let decoded = identify::Identify::from_command_data(&command).unwrap();
+            assert_eq!(decoded.identify_time, secs);
+        }
+
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({ "duration_s": 0 }),
+            json!({ "duration_s": 61 }),
+            json!({ "duration_s": -1 }),
+            json!({ "duration_s": 10.5 }),
+            json!({ "duration_s": "10" }),
+            json!({ "duration_s": true }),
+        ] {
+            let err = identify_request_to_command(ep, &bad).unwrap_err();
+            assert_eq!(err.error_code(), "invalid_duration", "for payload {bad}");
+        }
     }
 }

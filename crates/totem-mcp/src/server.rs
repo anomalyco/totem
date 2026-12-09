@@ -798,7 +798,7 @@ impl McpServer {
             }),
             json!({
                 "name": "control_device",
-                "description": "Change a device: turn it on or off, set brightness, temperature, a thermostat's mode (set_mode), position, volume or speed, lock or unlock it, open or close it, or arm or disarm an alarm. Numbers, choices, counters and timers that live in the hub can be set (set_value), chosen (choose_option), counted (count_up, count_down, reset_count) and run (start_timer, pause_timer, resume_timer, cancel_timer, finish_timer). Each device in list_devices lists under \"can\" exactly the actions it takes. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
+                "description": "Change a device: turn it on or off, set brightness, temperature, a thermostat's mode (set_mode), position, volume or speed, lock or unlock it, open or close it, arm or disarm an alarm, or identify it (blink or flash it so a person can find it). Numbers, choices, counters and timers that live in the hub can be set (set_value), chosen (choose_option), counted (count_up, count_down, reset_count) and run (start_timer, pause_timer, resume_timer, cancel_timer, finish_timer). Each device in list_devices lists under \"can\" exactly the actions it takes. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -818,6 +818,13 @@ impl McpServer {
                         "option": {
                             "type": "string",
                             "description": "For choose_option: one of the device's options from list_devices, or next or previous. For set_mode: heat, cool, auto or off."
+                        },
+                        "seconds": {
+                            "type": "integer",
+                            "minimum": control::MIN_IDENTIFY_SECS,
+                            "maximum": control::MAX_IDENTIFY_SECS,
+                            "default": control::DEFAULT_IDENTIFY_SECS,
+                            "description": "For identify: optional duration in seconds (1 to 60, default 10)."
                         }
                     },
                     "required": ["device", "action"],
@@ -1372,7 +1379,12 @@ impl McpServer {
                 );
             }
         };
-        let action = match control_action(&parsed.action, parsed.value, parsed.option.as_deref()) {
+        let action = match control_action(
+            &parsed.action,
+            parsed.value,
+            parsed.option.as_deref(),
+            parsed.seconds,
+        ) {
             Ok(action) => action,
             Err(message) => {
                 return JsonRpcResponse::ok(
@@ -2169,10 +2181,12 @@ struct ControlToolArgs {
     value: Option<f64>,
     #[serde(default)]
     option: Option<String>,
+    #[serde(default)]
+    seconds: Option<i64>,
 }
 
 /// The actions `control_device` accepts.
-const CONTROL_ACTIONS: [&str; 28] = [
+const CONTROL_ACTIONS: [&str; 29] = [
     "turn_on",
     "turn_off",
     "toggle",
@@ -2201,6 +2215,7 @@ const CONTROL_ACTIONS: [&str; 28] = [
     "resume_timer",
     "cancel_timer",
     "finish_timer",
+    "identify",
 ];
 
 /// Whether the caller's grants permit sending a `BusAction::Request` of `schema` to `(thing_id, path)`
@@ -2233,7 +2248,7 @@ fn can_do(device: &Device, accepted: &[String]) -> Vec<&'static str> {
         .into_iter()
         .filter(|word| {
             let (value, option) = sample_for(word, device);
-            control_action(word, value, option)
+            control_action(word, value, option, None)
                 .is_ok_and(|action| control::plan(device, accepted, action).is_ok())
         })
         .collect()
@@ -2263,8 +2278,13 @@ fn cannot_words(why: &str, can: &[&str]) -> String {
     }
 }
 
-/// Turns a `control_device` action word (and its value or option) into an [`Action`].
-fn control_action(word: &str, value: Option<f64>, option: Option<&str>) -> Result<Action, String> {
+/// Turns a `control_device` action word (and its value, option or seconds) into an [`Action`].
+fn control_action(
+    word: &str,
+    value: Option<f64>,
+    option: Option<&str>,
+    seconds: Option<i64>,
+) -> Result<Action, String> {
     let value = value.filter(|v| v.is_finite());
     let setting = |setting: Setting| match value {
         Some(v) => Ok(Action::Set(setting, v)),
@@ -2310,6 +2330,25 @@ fn control_action(word: &str, value: Option<f64>, option: Option<&str>) -> Resul
         "resume_timer" => Ok(Action::Timer(TimerCommand::Resume)),
         "cancel_timer" => Ok(Action::Timer(TimerCommand::Cancel)),
         "finish_timer" => Ok(Action::Timer(TimerCommand::Finish)),
+        "identify" => {
+            let secs = match seconds {
+                None => None,
+                Some(raw) => {
+                    let valid = u16::try_from(raw).ok().filter(|n| {
+                        (control::MIN_IDENTIFY_SECS..=control::MAX_IDENTIFY_SECS).contains(n)
+                    });
+                    let Some(valid) = valid else {
+                        return Err(format!(
+                            "Identify duration must be between {} and {} seconds.",
+                            control::MIN_IDENTIFY_SECS,
+                            control::MAX_IDENTIFY_SECS
+                        ));
+                    };
+                    Some(valid)
+                }
+            };
+            Ok(Action::Identify { seconds: secs })
+        }
         other => Err(format!(
             "'{other}' is not an action. Use one of: {}.",
             CONTROL_ACTIONS.join(", ")
@@ -2585,6 +2624,13 @@ fn argument_problem(tool: &str, args: &Value) -> String {
             if field("value").is_some_and(|v| !v.is_number() && !v.is_null()) {
                 return "The value must be a number, for example 75, not text.".to_owned();
             }
+            if field("seconds").is_some_and(|v| !v.is_i64() && !v.is_null()) {
+                return format!(
+                    "seconds must be a whole number from {} to {}.",
+                    control::MIN_IDENTIFY_SECS,
+                    control::MAX_IDENTIFY_SECS
+                );
+            }
         }
         "send_device_request" => {
             if !is_text("path") {
@@ -2795,30 +2841,34 @@ mod tests {
         for word in CONTROL_ACTIONS {
             // A choice takes one of its options; a thermostat's mode one of its modes.
             let option = if word == "set_mode" { "heat" } else { "away" };
-            let parsed = control_action(word, Some(40.0), Some(option));
+            let parsed = control_action(word, Some(40.0), Some(option), Some(15));
             assert!(parsed.is_ok(), "{word}");
         }
-        assert!(control_action("set_mode", None, Some("warm")).unwrap_err().contains("heat, cool, auto or off"));
-        assert!(control_action("set_brightness", None, None).is_err());
-        assert_eq!(control_action("unlock", None, None), Ok(Action::Unlock));
-        assert!(control_action("explode", None, None).unwrap_err().contains("turn_on"));
+        assert!(control_action("set_mode", None, Some("warm"), None).unwrap_err().contains("heat, cool, auto or off"));
+        assert!(control_action("set_brightness", None, None, None).is_err());
+        assert_eq!(control_action("unlock", None, None, None), Ok(Action::Unlock));
+        assert_eq!(control_action("identify", None, None, None), Ok(Action::Identify { seconds: None }));
+        assert_eq!(control_action("identify", None, None, Some(15)), Ok(Action::Identify { seconds: Some(15) }));
+        assert!(control_action("identify", None, None, Some(0)).is_err());
+        assert!(control_action("identify", None, None, Some(61)).is_err());
+        assert!(control_action("explode", None, None, None).unwrap_err().contains("turn_on"));
     }
 
     #[test]
     fn numbers_choices_counters_and_timers_in_the_hub_can_be_changed() {
         use totem_client::home::control::{Count, TimerCommand};
-        assert_eq!(control_action("set_value", Some(40.0), None), Ok(Action::SetValue(40.0)));
-        assert!(control_action("set_value", None, None).unwrap_err().contains("'value'"));
-        assert_eq!(control_action("choose_option", None, Some("away")), Ok(Action::Choose("away".into())));
-        assert!(control_action("choose_option", None, None).unwrap_err().contains("'option'"));
-        assert_eq!(control_action("count_up", None, None), Ok(Action::Count(Count::Up)));
-        assert_eq!(control_action("count_down", None, None), Ok(Action::Count(Count::Down)));
-        assert_eq!(control_action("reset_count", None, None), Ok(Action::Count(Count::Reset)));
-        assert_eq!(control_action("start_timer", None, None), Ok(Action::Timer(TimerCommand::Start(None))));
-        assert_eq!(control_action("start_timer", Some(300.0), None), Ok(Action::Timer(TimerCommand::Start(Some(300.0)))));
-        assert_eq!(control_action("pause_timer", None, None), Ok(Action::Timer(TimerCommand::Pause)));
-        assert_eq!(control_action("resume_timer", None, None), Ok(Action::Timer(TimerCommand::Resume)));
-        assert_eq!(control_action("cancel_timer", None, None), Ok(Action::Timer(TimerCommand::Cancel)));
+        assert_eq!(control_action("set_value", Some(40.0), None, None), Ok(Action::SetValue(40.0)));
+        assert!(control_action("set_value", None, None, None).unwrap_err().contains("'value'"));
+        assert_eq!(control_action("choose_option", None, Some("away"), None), Ok(Action::Choose("away".into())));
+        assert!(control_action("choose_option", None, None, None).unwrap_err().contains("'option'"));
+        assert_eq!(control_action("count_up", None, None, None), Ok(Action::Count(Count::Up)));
+        assert_eq!(control_action("count_down", None, None, None), Ok(Action::Count(Count::Down)));
+        assert_eq!(control_action("reset_count", None, None, None), Ok(Action::Count(Count::Reset)));
+        assert_eq!(control_action("start_timer", None, None, None), Ok(Action::Timer(TimerCommand::Start(None))));
+        assert_eq!(control_action("start_timer", Some(300.0), None, None), Ok(Action::Timer(TimerCommand::Start(Some(300.0)))));
+        assert_eq!(control_action("pause_timer", None, None, None), Ok(Action::Timer(TimerCommand::Pause)));
+        assert_eq!(control_action("resume_timer", None, None, None), Ok(Action::Timer(TimerCommand::Resume)));
+        assert_eq!(control_action("cancel_timer", None, None, None), Ok(Action::Timer(TimerCommand::Cancel)));
     }
 
     #[test]
@@ -2914,8 +2964,9 @@ mod tests {
     #[test]
     fn what_every_kind_of_device_says_it_can_do_is_what_it_takes() {
         use totem_protocol::DeviceKind;
-        let kinds: [(DeviceKind, &[&str], &[&str]); 19] = [
+        let kinds: [(DeviceKind, &[&str], &[&str]); 20] = [
             (DeviceKind::Light, &["switch@1", "brightness@1", "color_temp@1"], &["turn_on", "set_brightness", "set_color_temperature"]),
+            (DeviceKind::Light, &["switch@1", "identify.request@1"], &["turn_on", "turn_off", "toggle", "identify"]),
             (DeviceKind::Switch, &["switch@1", "helper.boolean@1", "switch.toggle.request@1"], &["turn_on", "turn_off", "toggle"]),
             (DeviceKind::Outlet, &["outlet@1"], &["turn_on", "toggle"]),
             (DeviceKind::Lock, &["lock@1"], &["lock", "unlock"]),
@@ -2959,7 +3010,7 @@ mod tests {
             }
             for word in CONTROL_ACTIONS {
                 let (value, option) = sample_for(word, &device);
-                let action = control_action(word, value, option).unwrap();
+                let action = control_action(word, value, option, None).unwrap();
                 match control::plan(&device, &accepted, action) {
                     Ok(_) => assert!(can.contains(&word), "{accepted:?} takes {word} but does not say so: {can:?}"),
                     Err(cannot) => {

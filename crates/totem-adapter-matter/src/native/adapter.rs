@@ -31,7 +31,7 @@ use totem_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, CoverState, SwitchState, ThermostatState,
 };
 use totem_adapter_sdk::totem_core::{
-    Adapter, AdapterContext, AdapterManifest, CoreError, PrincipalId, SchemaName,
+    Adapter, AdapterContext, AdapterManifest, CoreError, PrincipalId, SchemaName, SchemaPattern,
 };
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
@@ -60,8 +60,9 @@ use crate::native::manage::{
 };
 use crate::native::project::{
     brightness_request_to_command, color_request_to_command, color_temp_request_to_command,
-    cover_request_to_commands, is_critical_schema, lock_request_to_command, native_matter_schemas,
-    switch_request_to_command, thermostat_request_to_commands, ColorState, EndpointProjection,
+    cover_request_to_commands, identify_request_to_command, is_critical_schema,
+    lock_request_to_command, native_matter_schemas, switch_request_to_command,
+    thermostat_request_to_commands, ColorState, EndpointProjection,
     NodeProjectionState,
 };
 use crate::native::vault_fabric::{VaultFabricError, VaultFabricStore};
@@ -834,6 +835,7 @@ impl NativeMatterAdapter {
                 schemas::lock(),
                 schemas::cover(),
                 schemas::thermostat(),
+                schemas::identify_request(),
             ])
             .mount_thing(
                 &controller_path,
@@ -942,6 +944,16 @@ impl NativeMatterAdapter {
             move |req, desired| {
                 let handle = h_thermostat.clone();
                 async move { handle_thermostat(handle, req, desired).await }
+            },
+        )?;
+
+        let h_identify = handle.clone();
+        builder = builder.on_request_json(
+            &endpoint_glob,
+            SchemaPattern::Exact(schemas::identify_request()),
+            move |req| {
+                let handle = h_identify.clone();
+                async move { handle_identify(handle, req).await }
             },
         )?;
 
@@ -1338,6 +1350,27 @@ async fn handle_thermostat(
     for cmd in commands {
         handle.command(node_id, cmd).await.map_err(map_matter_err)?;
     }
+    HandlerResponse::typed(&confirmed)
+}
+
+async fn handle_identify(
+    handle: NativeMatterHandle,
+    req: RequestContext,
+) -> SdkResult<HandlerResponse> {
+    let (node_id, _ep, spec) = lookup_endpoint(&handle.shared, &req)?;
+    ensure_available(&spec)?;
+    spec.check_actuation_allowed(&schemas::identify_request())?;
+    let target_ep = spec.identify_endpoint.ok_or_else(|| {
+        SdkError::handler(
+            "unsupported_schema",
+            format!(
+                "endpoint {} does not expose Matter Identify cluster",
+                spec.endpoint_id.get()
+            ),
+        )
+    })?;
+    let (cmd, confirmed) = identify_request_to_command(target_ep, req.payload())?;
+    handle.command(node_id, cmd).await.map_err(map_matter_err)?;
     HandlerResponse::typed(&confirmed)
 }
 

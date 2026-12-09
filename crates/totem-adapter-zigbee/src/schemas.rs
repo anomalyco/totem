@@ -172,6 +172,12 @@ pub fn availability() -> SchemaName {
     name(AVAILABILITY_SCHEMA_TAG)
 }
 
+/// Canonical schema name for `identify.request@1`.
+#[must_use]
+pub fn identify_request() -> SchemaName {
+    canonical::identify_request()
+}
+
 /// Descriptor for `color@1` (retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
 ///
 /// The shared definition: `{"hue": 0..=360, "saturation": 0.0..=1.0}`. The bridge counts
@@ -278,6 +284,12 @@ pub fn availability_schema() -> Schema {
     totem_adapter_sdk::schemas::availability_schema()
 }
 
+/// Descriptor for `identify.request@1` (non-retained, [`SafetyClass::Standard`](totem_adapter_sdk::totem_core::SafetyClass::Standard)).
+#[must_use]
+pub fn identify_request_schema() -> Schema {
+    canonical::identify_request_schema()
+}
+
 /// The descriptor one capability's thing advertises.
 #[must_use]
 pub fn capability_schema(capability: ZigbeeCapability) -> Schema {
@@ -315,6 +327,14 @@ pub fn zigbee_schemas() -> Vec<Schema> {
         .map(capability_schema)
         .collect();
     out.push(availability_schema());
+    out
+}
+
+/// Every descriptor the native Zigbee coordinator adapter registers, including `identify.request@1`.
+#[must_use]
+pub fn native_zigbee_schemas() -> Vec<Schema> {
+    let mut out = zigbee_schemas();
+    out.push(identify_request_schema());
     out
 }
 
@@ -409,5 +429,14 @@ mod tests {
         );
         assert!(command_schema_names().contains(&lock()));
         assert!(!command_schema_names().contains(&battery()));
+
+        let native = native_zigbee_schemas();
+        assert_eq!(native.len(), schemas.len() + 1);
+        let identify = native
+            .iter()
+            .find(|s| s.name == identify_request())
+            .expect("native schemas must include identify.request@1");
+        assert_eq!(identify.safety, SafetyClass::Standard);
+        assert!(!identify.retained);
     }
 }

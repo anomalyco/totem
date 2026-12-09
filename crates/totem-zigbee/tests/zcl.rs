@@ -4,7 +4,8 @@ use totem_zigbee::ids::{AttributeId, ClusterId, CommandId};
 use totem_zigbee::zcl::clusters::{
     self, decode_attribute, Attribute, BasicAttribute, Centidegrees, ClusterCommand,
     ClusterNotification, ColorAttribute, ColorCommand, ColorXy, DoorLockAttribute, DoorLockCommand,
-    EnrollResponseCode, Hue, HueDirection, IasReading, IasZoneAttribute, IasZoneCommand,
+    identify_command, trigger_effect_command, EnrollResponseCode, Hue, HueDirection, IasReading,
+    IasZoneAttribute, IasZoneCommand, IdentifyCommand,
     Illuminance, Level, LevelCommand, LockOperation, LockState, Mireds, MoveMode,
     OccupancyAttribute, OnOffCommand, Percent, PinCode, PowerAttribute, Saturation, SetpointMode,
     SystemMode, ThermostatAttribute, ThermostatCommand, TransitionTime, WindowCoveringAttribute,
@@ -663,4 +664,49 @@ fn attribute_type_and_range_errors_are_reported() {
         &attr(0x21, ZclValue::Uint8(201))
     )
     .is_err());
+}
+#[test]
+fn identify_cluster_commands_and_wire_bytes_round_trip() {
+    assert_eq!(clusters::IDENTIFY, ClusterId::new(0x0003));
+
+    // Exact ZCL wire bytes: frame_control=0x01 (cluster-specific, client->server, default resp on),
+    // seq=0x07, cmd=0x00, identify_time=10 (LE: 0x0A, 0x00).
+    let frame = identify_command(0x07, 10);
+    assert_eq!(frame.encode(), vec![0x01, 0x07, 0x00, 0x0A, 0x00]);
+    let frame_300 = identify_command(0x2A, 0x012C);
+    assert_eq!(frame_300.encode(), vec![0x01, 0x2A, 0x00, 0x2C, 0x01]);
+
+    // Trigger Effect: frame_control=0x01, seq=0x08, cmd=0x40, effect_id=0x01 (Breathe), variant=0x00.
+    let effect = trigger_effect_command(0x08, 0x01, 0x00);
+    assert_eq!(effect.encode(), vec![0x01, 0x08, 0x40, 0x01, 0x00]);
+
+    roundtrip(
+        ClusterCommand::Identify(IdentifyCommand::Identify { identify_time: 10 }),
+        0x00,
+        &[0x0A, 0x00],
+    );
+    roundtrip(
+        ClusterCommand::Identify(IdentifyCommand::Identify {
+            identify_time: 0x012C,
+        }),
+        0x00,
+        &[0x2C, 0x01],
+    );
+    roundtrip(
+        ClusterCommand::Identify(IdentifyCommand::TriggerEffect {
+            effect_id: 0x0B,
+            effect_variant: 0x00,
+        }),
+        0x40,
+        &[0x0B, 0x00],
+    );
+
+    // Truncated, trailing bytes, and unknown command IDs are rejected.
+    assert!(ClusterCommand::decode(clusters::IDENTIFY, CommandId::new(0x00), &[0x0A]).is_err());
+    assert!(
+        ClusterCommand::decode(clusters::IDENTIFY, CommandId::new(0x00), &[0x0A, 0x00, 0xFF])
+            .is_err()
+    );
+    assert!(ClusterCommand::decode(clusters::IDENTIFY, CommandId::new(0x40), &[0x01]).is_err());
+    assert!(ClusterCommand::decode(clusters::IDENTIFY, CommandId::new(0x01), &[]).is_err());
 }

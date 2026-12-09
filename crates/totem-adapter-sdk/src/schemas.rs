@@ -1160,6 +1160,214 @@ pub fn power_watts_schema() -> Schema {
     .with_description("Instantaneous active power in watts")
 }
 
+/// Canonical schema name string for `identify.request@1`.
+pub const IDENTIFY_REQUEST_SCHEMA: &str = "identify.request@1";
+
+/// Default identify duration, in seconds, when `duration_s` is omitted.
+pub const DEFAULT_IDENTIFY_DURATION_S: u16 = 10;
+
+/// Shortest allowed identify duration, in seconds.
+pub const MIN_IDENTIFY_DURATION_S: u16 = 1;
+
+/// Longest allowed identify duration, in seconds.
+pub const MAX_IDENTIFY_DURATION_S: u16 = 60;
+
+/// Canonical schema name for `identify.request@1` (ask a device to blink, flash or beep).
+pub fn identify_request() -> SchemaName {
+    SchemaName::parse(IDENTIFY_REQUEST_SCHEMA).expect("static schema valid")
+}
+
+/// Descriptor for `identify.request@1` (not retained, `SafetyClass::Standard`).
+///
+/// Asks a physical device to blink, flash or beep so a person can locate it. `duration_s` is
+/// optional, defaults to 10 seconds, and must be an integer between 1 and 60 seconds.
+pub fn identify_request_schema() -> Schema {
+    Schema::new(
+        identify_request(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "duration_s": {
+                    "type": "integer",
+                    "minimum": MIN_IDENTIFY_DURATION_S,
+                    "maximum": MAX_IDENTIFY_DURATION_S,
+                    "default": DEFAULT_IDENTIFY_DURATION_S
+                }
+            }
+        }),
+    )
+    .with_retained(false)
+    .with_safety(SafetyClass::Standard)
+    .with_description("Ask a physical device to blink, flash or beep so a person can locate it")
+}
+
+/// Why an `identify.request@1` duration failed to parse.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IdentifyDurationError {
+    /// The request payload was not a JSON object.
+    #[error("identify request payload must be a JSON object")]
+    ExpectedObject,
+    /// `duration_s` was present but not an integer (for example a float, string, bool or null).
+    #[error("duration_s must be an integer between {MIN_IDENTIFY_DURATION_S} and {MAX_IDENTIFY_DURATION_S} seconds")]
+    NotAnInteger,
+    /// `duration_s` was an integer outside `1..=60`.
+    #[error("duration_s must be between {MIN_IDENTIFY_DURATION_S} and {MAX_IDENTIFY_DURATION_S} seconds, got {0}")]
+    OutOfRange(i128),
+}
+
+/// Validated duration in seconds (`1..=60`) for `identify.request@1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IdentifyDuration(u16);
+
+impl IdentifyDuration {
+    /// Shortest allowed duration, in seconds.
+    pub const MIN: u16 = MIN_IDENTIFY_DURATION_S;
+    /// Longest allowed duration, in seconds.
+    pub const MAX: u16 = MAX_IDENTIFY_DURATION_S;
+    /// Default duration when omitted, in seconds.
+    pub const DEFAULT_SECONDS: u16 = DEFAULT_IDENTIFY_DURATION_S;
+
+    /// Parses a duration in seconds, refusing anything outside `1..=60`.
+    pub const fn new(seconds: u16) -> Result<Self, IdentifyDurationError> {
+        if seconds < Self::MIN || seconds > Self::MAX {
+            Err(IdentifyDurationError::OutOfRange(seconds as i128))
+        } else {
+            Ok(Self(seconds))
+        }
+    }
+
+    /// The duration in seconds.
+    #[must_use]
+    pub const fn seconds(self) -> u16 {
+        self.0
+    }
+
+    /// The duration in seconds.
+    #[must_use]
+    pub const fn as_secs(self) -> u16 {
+        self.0
+    }
+
+    /// Parses `duration_s` from an `identify.request@1` JSON object payload.
+    ///
+    /// When `duration_s` is absent, returns [`IdentifyDuration::default`] (`10` seconds).
+    /// Rejects non-objects, `0`, values above `60`, negative numbers, floats, nulls, strings
+    /// and booleans.
+    pub fn from_payload(payload: &serde_json::Value) -> Result<Self, IdentifyDurationError> {
+        let Some(obj) = payload.as_object() else {
+            return Err(IdentifyDurationError::ExpectedObject);
+        };
+        let Some(raw) = obj.get("duration_s") else {
+            return Ok(Self::default());
+        };
+        let Some(num) = raw.as_number() else {
+            return Err(IdentifyDurationError::NotAnInteger);
+        };
+        if let Some(u) = num.as_u64() {
+            let Ok(secs) = u16::try_from(u) else {
+                return Err(IdentifyDurationError::OutOfRange(i128::from(u)));
+            };
+            Self::new(secs)
+        } else if let Some(i) = num.as_i64() {
+            Err(IdentifyDurationError::OutOfRange(i128::from(i)))
+        } else {
+            Err(IdentifyDurationError::NotAnInteger)
+        }
+    }
+}
+
+impl Default for IdentifyDuration {
+    fn default() -> Self {
+        Self(Self::DEFAULT_SECONDS)
+    }
+}
+
+impl Serialize for IdentifyDuration {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u16(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for IdentifyDuration {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct IdentifyDurationVisitor;
+
+        impl serde::de::Visitor<'_> for IdentifyDurationVisitor {
+            type Value = IdentifyDuration;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    formatter,
+                    "an integer between {} and {}",
+                    IdentifyDuration::MIN,
+                    IdentifyDuration::MAX
+                )
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let secs = u16::try_from(value).map_err(|_| {
+                    E::custom(IdentifyDurationError::OutOfRange(i128::from(value)))
+                })?;
+                IdentifyDuration::new(secs).map_err(E::custom)
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value < 0 {
+                    return Err(E::custom(IdentifyDurationError::OutOfRange(i128::from(
+                        value,
+                    ))));
+                }
+                let secs = u16::try_from(value).map_err(|_| {
+                    E::custom(IdentifyDurationError::OutOfRange(i128::from(value)))
+                })?;
+                IdentifyDuration::new(secs).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(IdentifyDurationVisitor)
+    }
+}
+
+/// Parses `duration_s` from an `identify.request@1` JSON payload into validated seconds (`1..=60`).
+///
+/// Defaults to `10` seconds when `duration_s` is absent.
+pub fn parse_identify_duration_s(
+    payload: &serde_json::Value,
+) -> Result<u16, IdentifyDurationError> {
+    IdentifyDuration::from_payload(payload).map(IdentifyDuration::seconds)
+}
+
+/// Typed payload for `identify.request@1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct IdentifyRequest {
+    /// How long to identify the device, in seconds (`1..=60`, default `10`).
+    #[serde(default)]
+    pub duration_s: IdentifyDuration,
+}
+
+impl TypedSchema for IdentifyRequest {
+    fn schema_name() -> SchemaName {
+        identify_request()
+    }
+
+    fn schema_descriptor() -> Schema {
+        identify_request_schema()
+    }
+}
+
 /// Returns all standard reusable SDK schema descriptors.
 pub fn common_schemas() -> Vec<Schema> {
     vec![
@@ -1206,6 +1414,7 @@ pub fn shared_reading_schemas() -> Vec<Schema> {
         color_schema(),
         button_schema(),
         media_player_schema(),
+        identify_request_schema(),
     ]
 }
 
@@ -1432,5 +1641,90 @@ impl TypedSchema for AdapterErrorPayload {
 
     fn schema_descriptor() -> Schema {
         adapter_error_schema()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn identify_request_schema_is_standard_non_retained_and_bounded() {
+        assert_eq!(IDENTIFY_REQUEST_SCHEMA, "identify.request@1");
+        let schema = identify_request_schema();
+        assert_eq!(schema.name.as_str(), "identify.request@1");
+        assert_eq!(schema.name, identify_request());
+        assert_eq!(schema.safety, SafetyClass::Standard);
+        assert!(!schema.retained);
+        assert_eq!(IdentifyRequest::schema_name(), identify_request());
+        assert_eq!(IdentifyRequest::schema_descriptor(), schema);
+        assert!(shared_reading_schemas()
+            .iter()
+            .any(|s| s.name == identify_request()));
+    }
+
+    #[test]
+    fn identify_duration_parses_valid_bounds_and_default() {
+        assert_eq!(IdentifyDuration::default().seconds(), 10);
+        assert_eq!(IdentifyDuration::new(1).unwrap().seconds(), 1);
+        assert_eq!(IdentifyDuration::new(10).unwrap().seconds(), 10);
+        assert_eq!(IdentifyDuration::new(60).unwrap().seconds(), 60);
+
+        assert_eq!(parse_identify_duration_s(&json!({})).unwrap(), 10);
+        assert_eq!(parse_identify_duration_s(&json!({ "duration_s": 1 })).unwrap(), 1);
+        assert_eq!(parse_identify_duration_s(&json!({ "duration_s": 15 })).unwrap(), 15);
+        assert_eq!(parse_identify_duration_s(&json!({ "duration_s": 60 })).unwrap(), 60);
+
+        let parsed: IdentifyRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(parsed.duration_s.seconds(), 10);
+        let parsed: IdentifyRequest = serde_json::from_value(json!({ "duration_s": 25 })).unwrap();
+        assert_eq!(parsed.duration_s.seconds(), 25);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), json!({ "duration_s": 25 }));
+    }
+
+    #[test]
+    fn identify_duration_rejects_out_of_range_non_integers_and_nan() {
+        assert!(IdentifyDuration::new(0).is_err());
+        assert!(IdentifyDuration::new(61).is_err());
+        assert!(IdentifyDuration::new(u16::MAX).is_err());
+
+        for bad in [
+            json!(null),
+            json!(10),
+            json!([]),
+            json!({ "duration_s": 0 }),
+            json!({ "duration_s": 61 }),
+            json!({ "duration_s": -1 }),
+            json!({ "duration_s": 100_000 }),
+            json!({ "duration_s": 10.5 }),
+            json!({ "duration_s": 10.0 }),
+            json!({ "duration_s": f64::NAN }),
+            json!({ "duration_s": null }),
+            json!({ "duration_s": "10" }),
+            json!({ "duration_s": true }),
+        ] {
+            assert!(
+                parse_identify_duration_s(&bad).is_err(),
+                "expected error for {bad}"
+            );
+            assert!(
+                IdentifyDuration::from_payload(&bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        for bad_req in [
+            json!({ "duration_s": 0 }),
+            json!({ "duration_s": 61 }),
+            json!({ "duration_s": -5 }),
+            json!({ "duration_s": 5.5 }),
+            json!({ "duration_s": null }),
+            json!({ "duration_s": "10" }),
+        ] {
+            assert!(
+                serde_json::from_value::<IdentifyRequest>(bad_req.clone()).is_err(),
+                "expected serde error for {bad_req}"
+            );
+        }
     }
 }

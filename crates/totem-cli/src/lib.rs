@@ -186,6 +186,9 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
         Command::Status => everyday::status(&hub, out).await,
         Command::Devices(args) => match &args.command {
             None => everyday::devices(&hub, args, out).await,
+            Some(cli::DevicesCommand::Identify { device, seconds }) => {
+                everyday::identify(&hub, device, *seconds, confirm, out, err).await
+            }
             Some(command) => rooms::device(&hub, command, out).await,
         },
         Command::Rooms(args) => match &args.command {

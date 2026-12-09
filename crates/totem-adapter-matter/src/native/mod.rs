@@ -23,8 +23,9 @@ pub use adapter::{
 };
 pub use project::{
     assert_critical_safety_preserved, brightness_request_to_command, color_request_to_command,
-    color_temp_request_to_command, cover_request_to_commands, is_critical_schema,
-    lock_request_to_command, native_matter_schemas, parse_system_mode, switch_request_to_command,
+    color_temp_request_to_command, cover_request_to_commands, identify_request_to_command,
+    is_critical_schema, lock_request_to_command, native_matter_schemas, parse_system_mode,
+    switch_request_to_command,
     system_mode_name, thermostat_request_to_commands, AvailabilityState, ColorState,
     EndpointProjection, NodeProjectionState, ProjectionDelta, DEVICE_TYPE_AGGREGATOR,
     DEVICE_TYPE_BRIDGED_NODE,

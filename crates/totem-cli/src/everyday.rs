@@ -690,7 +690,7 @@ async fn run_action<W: Write, E: Write>(
     let asked = action.clone();
     let plan = control::plan(device, &accepted, action)
         .map_err(|cannot| Problem::failed("not_supported", cannot.0))?;
-    if needs_confirmation(device) && !wait.yes {
+    if !matches!(asked, Action::Identify { .. }) && needs_confirmation(device) && !wait.yes {
         if !confirm.interactive {
             return Err(Problem::usage(
                 "confirm_change",
@@ -855,6 +855,21 @@ pub async fn control<W: Write, E: Write>(
     let devices = hub.devices().await?;
     let device = pick_device(&devices, &args.device, verb)?;
     run_action(hub, device, action, &args.wait, confirm, out, err).await
+}
+
+/// Asks a physical device to blink, flash or beep so a person can find it.
+pub async fn identify<W: Write, E: Write>(
+    hub: &Hub,
+    device: &[String],
+    seconds: Option<u16>,
+    confirm: &mut Confirm<'_>,
+    out: &mut W,
+    err: &mut E,
+) -> Done {
+    let devices = hub.devices().await?;
+    let chosen = pick_device(&devices, device, "devices identify")?;
+    let wait = crate::cli::WaitArgs { wait: None, yes: true };
+    run_action(hub, chosen, Action::Identify { seconds }, &wait, confirm, out, err).await
 }
 
 /// The settings `totem set` knows, for messages.

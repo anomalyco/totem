@@ -19,6 +19,8 @@ use crate::wire::{put_u16_le, Reader};
 pub const BASIC: ClusterId = ClusterId::new(0x0000);
 /// Power Configuration.
 pub const POWER_CONFIGURATION: ClusterId = ClusterId::new(0x0001);
+/// Identify.
+pub const IDENTIFY: ClusterId = ClusterId::new(0x0003);
 /// On/Off.
 pub const ON_OFF: ClusterId = ClusterId::new(0x0006);
 /// Level Control.
@@ -873,6 +875,38 @@ pub fn decode_attribute(
     Ok(Some(attribute))
 }
 
+/// Identify commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentifyCommand {
+    /// `0x00`: identify for `identify_time` seconds (`0` stops identifying).
+    Identify {
+        /// Duration in seconds (little-endian `u16`).
+        identify_time: u16,
+    },
+    /// `0x40`: trigger a predefined identify effect.
+    TriggerEffect {
+        /// Effect identifier (`0x00` Blink, `0x01` Breathe, `0x02` Okay, `0x0B` Channel change, `0xFE` Finish, `0xFF` Stop).
+        effect_id: u8,
+        /// Effect variant (`0x00` Default).
+        effect_variant: u8,
+    },
+}
+
+/// Builds a ZCL Identify (`0x0003`) cluster-specific Identify (`0x00`) frame with
+/// little-endian `identify_time` seconds.
+pub fn identify_command(seq: u8, identify_time: u16) -> ZclFrame {
+    ClusterCommand::Identify(IdentifyCommand::Identify { identify_time }).to_frame(seq)
+}
+
+/// Builds a ZCL Identify (`0x0003`) cluster-specific Trigger Effect (`0x40`) frame.
+pub fn trigger_effect_command(seq: u8, effect_id: u8, effect_variant: u8) -> ZclFrame {
+    ClusterCommand::Identify(IdentifyCommand::TriggerEffect {
+        effect_id,
+        effect_variant,
+    })
+    .to_frame(seq)
+}
+
 /// On/Off commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnOffCommand {
@@ -1102,6 +1136,8 @@ pub enum IasZoneCommand {
 /// A cluster-specific client-to-server command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClusterCommand {
+    /// Identify.
+    Identify(IdentifyCommand),
     /// On/Off.
     OnOff(OnOffCommand),
     /// Level Control.
@@ -1166,6 +1202,7 @@ impl ClusterCommand {
     /// The cluster.
     pub fn cluster(&self) -> ClusterId {
         match self {
+            ClusterCommand::Identify(_) => IDENTIFY,
             ClusterCommand::OnOff(_) => ON_OFF,
             ClusterCommand::Level(_) => LEVEL_CONTROL,
             ClusterCommand::Color(_) => COLOR_CONTROL,
@@ -1179,6 +1216,8 @@ impl ClusterCommand {
     /// The command id.
     pub fn command_id(&self) -> CommandId {
         CommandId::new(match self {
+            ClusterCommand::Identify(IdentifyCommand::Identify { .. }) => 0x00,
+            ClusterCommand::Identify(IdentifyCommand::TriggerEffect { .. }) => 0x40,
             ClusterCommand::OnOff(OnOffCommand::Off) => 0x00,
             ClusterCommand::OnOff(OnOffCommand::On) => 0x01,
             ClusterCommand::OnOff(OnOffCommand::Toggle) => 0x02,
@@ -1213,6 +1252,16 @@ impl ClusterCommand {
     pub fn encode_payload(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match self {
+            ClusterCommand::Identify(IdentifyCommand::Identify { identify_time }) => {
+                put_u16_le(&mut out, *identify_time);
+            }
+            ClusterCommand::Identify(IdentifyCommand::TriggerEffect {
+                effect_id,
+                effect_variant,
+            }) => {
+                out.push(*effect_id);
+                out.push(*effect_variant);
+            }
             ClusterCommand::OnOff(_) => {}
             ClusterCommand::Level(cmd) => match cmd {
                 LevelCommand::MoveToLevel {
@@ -1332,6 +1381,16 @@ impl ClusterCommand {
         };
         let id = command.get();
         let decoded = match cluster {
+            IDENTIFY => ClusterCommand::Identify(match id {
+                0x00 => IdentifyCommand::Identify {
+                    identify_time: r.u16_le().ok_or_else(&t)?,
+                },
+                0x40 => IdentifyCommand::TriggerEffect {
+                    effect_id: r.u8().ok_or_else(&t)?,
+                    effect_variant: r.u8().ok_or_else(&t)?,
+                },
+                _ => return Err(unknown()),
+            }),
             ON_OFF => ClusterCommand::OnOff(match id {
                 0x00 => OnOffCommand::Off,
                 0x01 => OnOffCommand::On,

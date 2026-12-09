@@ -8,6 +8,7 @@
 //! | [`general_commissioning`] | `0x0030` | fail-safe, regulatory config, completion |
 //! | [`operational_credentials`] | `0x003E` | attestation, CSR, root, NOC, fabric removal |
 //! | [`administrator_commissioning`] | `0x003C` | opening a window for another ecosystem |
+//! | [`identify`] | `0x0003` | blinking, flashing or beeping to locate a physical device |
 //! | [`on_off`] | `0x0006` | switches and plugs |
 //! | [`level_control`] | `0x0008` | brightness |
 //! | [`color_control`] | `0x0300` | hue and saturation, CIE xy, colour temperature |
@@ -1822,6 +1823,117 @@ pub mod administrator_commissioning {
                 ADMIN_VENDOR_ID => {
                     A::AdminVendorId(attr_nullable(v, id, |raw: u16| Some(VendorId::new(raw)))?)
                 }
+                _ => return Ok(None),
+            }))
+        }
+    }
+}
+
+/// Identify (`0x0003`).
+pub mod identify {
+    use super::{attr_uint, put, uv, ClusterAttribute, ClusterCommand, ClusterError};
+    use crate::im::field::required_uint;
+    use crate::im::{AttributeId, ClusterId, CommandId};
+    use crate::tlv::{TlvError, TlvStructure, TlvValue};
+
+    /// The cluster id.
+    pub const ID: ClusterId = ClusterId::new(0x0003);
+    /// Alias for [`ID`].
+    pub const CLUSTER_ID: ClusterId = ID;
+
+    /// `IdentifyTime` (`uint16`, seconds remaining).
+    pub const IDENTIFY_TIME: AttributeId = AttributeId::new(0x0000);
+    /// `IdentifyType` (`IdentifyTypeEnum`, `u8`).
+    pub const IDENTIFY_TYPE: AttributeId = AttributeId::new(0x0001);
+
+    /// `Identify` (`0x00`): start or stop identifying for `identify_time` seconds (`0` stops).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Identify {
+        /// Seconds to identify (`0` stops identifying).
+        pub identify_time: u16,
+    }
+
+    impl crate::clusters::UntimedCommand for Identify {}
+
+    impl ClusterCommand for Identify {
+        const CLUSTER: ClusterId = ID;
+        const COMMAND: CommandId = CommandId::new(0x00);
+        const TIMED: bool = false;
+
+        fn to_fields(&self) -> Result<TlvStructure, TlvError> {
+            let mut s = TlvStructure::new();
+            put(&mut s, 0, uv(self.identify_time))?;
+            Ok(s)
+        }
+
+        fn from_fields(s: &TlvStructure) -> Result<Self, ClusterError> {
+            Ok(Identify {
+                identify_time: required_uint(s, 0)?,
+            })
+        }
+    }
+
+    /// `TriggerEffect` (`0x40`): play a predefined identify effect on the device.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct TriggerEffect {
+        /// `EffectIdentifierEnum` (`0x00` Blink, `0x01` Breathe, `0x02` Okay, `0x0B` ChannelChange, `0xFE` FinishEffect, `0xFF` StopEffect).
+        pub effect_identifier: u8,
+        /// `EffectVariantEnum` (`0x00` Default).
+        pub effect_variant: u8,
+    }
+
+    impl crate::clusters::UntimedCommand for TriggerEffect {}
+
+    impl ClusterCommand for TriggerEffect {
+        const CLUSTER: ClusterId = ID;
+        const COMMAND: CommandId = CommandId::new(0x40);
+        const TIMED: bool = false;
+
+        fn to_fields(&self) -> Result<TlvStructure, TlvError> {
+            let mut s = TlvStructure::new();
+            put(&mut s, 0, uv(self.effect_identifier))?;
+            put(&mut s, 1, uv(self.effect_variant))?;
+            Ok(s)
+        }
+
+        fn from_fields(s: &TlvStructure) -> Result<Self, ClusterError> {
+            Ok(TriggerEffect {
+                effect_identifier: required_uint(s, 0)?,
+                effect_variant: required_uint(s, 1)?,
+            })
+        }
+    }
+
+    /// An Identify attribute value.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum IdentifyAttribute {
+        /// `IdentifyTime` (`0x0000`), seconds remaining.
+        IdentifyTime(u16),
+        /// `IdentifyType` (`0x0001`), raw `IdentifyTypeEnum`.
+        IdentifyType(u8),
+    }
+
+    impl ClusterAttribute for IdentifyAttribute {
+        const CLUSTER: ClusterId = ID;
+
+        fn id(&self) -> AttributeId {
+            match self {
+                IdentifyAttribute::IdentifyTime(_) => IDENTIFY_TIME,
+                IdentifyAttribute::IdentifyType(_) => IDENTIFY_TYPE,
+            }
+        }
+
+        fn to_tlv(&self) -> TlvValue {
+            match self {
+                IdentifyAttribute::IdentifyTime(v) => uv(*v),
+                IdentifyAttribute::IdentifyType(v) => uv(*v),
+            }
+        }
+
+        fn decode(id: AttributeId, v: &TlvValue) -> Result<Option<Self>, ClusterError> {
+            Ok(Some(match id {
+                IDENTIFY_TIME => IdentifyAttribute::IdentifyTime(attr_uint(v, id)?),
+                IDENTIFY_TYPE => IdentifyAttribute::IdentifyType(attr_uint(v, id)?),
                 _ => return Ok(None),
             }))
         }

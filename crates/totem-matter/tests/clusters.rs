@@ -15,6 +15,7 @@ use totem_matter::clusters::color_control::{
     Saturation, StopMoveStep,
 };
 use totem_matter::clusters::descriptor::{self, DescriptorAttribute, DeviceType};
+use totem_matter::clusters::identify::{self, Identify, IdentifyAttribute, TriggerEffect};
 use totem_matter::clusters::general_commissioning::{
     self as gc, ArmFailSafe, ArmFailSafeResponse, BasicCommissioningInfo, CommissioningComplete,
     CommissioningCompleteResponse, CommissioningError, CountryCode, GeneralCommissioningAttribute,
@@ -752,4 +753,60 @@ fn color_control_commands_and_attributes_round_trip() {
     ]);
     assert!(ColorControlAttribute::decode(color::COLOR_MODE, &TlvValue::UInt(3)).is_err());
     assert!(ColorControlAttribute::decode(color::CURRENT_X, &TlvValue::UInt(0xFF00)).is_err());
+}
+#[test]
+fn identify_cluster_commands_and_attributes_round_trip() {
+    assert_eq!(identify::ID, ClusterId::new(0x0003));
+    assert_eq!(identify::CLUSTER_ID, ClusterId::new(0x0003));
+    assert_eq!(identify::IDENTIFY_TIME, AttributeId::new(0x0000));
+    assert_eq!(identify::IDENTIFY_TYPE, AttributeId::new(0x0001));
+    assert_eq!(Identify::COMMAND, CommandId::new(0x00));
+    assert_eq!(TriggerEffect::COMMAND, CommandId::new(0x40));
+    const {
+        assert!(!Identify::TIMED);
+        assert!(!TriggerEffect::TIMED);
+    }
+
+    round_trip(Identify { identify_time: 0 });
+    round_trip(Identify { identify_time: 10 });
+    round_trip(Identify { identify_time: 60 });
+    round_trip(TriggerEffect {
+        effect_identifier: 0x00,
+        effect_variant: 0x00,
+    });
+    round_trip(TriggerEffect {
+        effect_identifier: 0x0B,
+        effect_variant: 0x00,
+    });
+
+    // Missing or wrong-type fields are refused.
+    assert_eq!(Identify::from_fields(&TlvStructure::new()).unwrap_err(), missing(0));
+    assert_eq!(
+        Identify::from_fields(&fields(&[(0, TlvValue::UInt(70_000))])).unwrap_err(),
+        invalid(0)
+    );
+    assert_eq!(
+        TriggerEffect::from_fields(&fields(&[(0, TlvValue::UInt(1))])).unwrap_err(),
+        missing(1)
+    );
+    assert_eq!(
+        TriggerEffect::from_fields(&fields(&[(0, TlvValue::UInt(256)), (1, TlvValue::UInt(0))]))
+            .unwrap_err(),
+        invalid(0)
+    );
+
+    attr_round_trip(vec![
+        IdentifyAttribute::IdentifyTime(0),
+        IdentifyAttribute::IdentifyTime(30),
+        IdentifyAttribute::IdentifyType(0x00),
+        IdentifyAttribute::IdentifyType(0x02),
+        IdentifyAttribute::IdentifyType(0x05),
+    ]);
+    assert!(IdentifyAttribute::decode(identify::IDENTIFY_TIME, &TlvValue::UInt(70_000)).is_err());
+    assert!(IdentifyAttribute::decode(identify::IDENTIFY_TYPE, &TlvValue::UInt(256)).is_err());
+    assert!(IdentifyAttribute::decode(identify::IDENTIFY_TYPE, &TlvValue::Bool(true)).is_err());
+    assert_eq!(
+        IdentifyAttribute::decode(AttributeId::new(0x0002), &TlvValue::UInt(0)).unwrap(),
+        None
+    );
 }

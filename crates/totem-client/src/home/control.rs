@@ -219,6 +219,8 @@ pub enum Action {
     Timer(TimerCommand),
     /// Switch a thermostat to a mode.
     Mode(ThermostatMode),
+    /// Ask a physical device to blink, flash or beep so a person can locate it.
+    Identify { seconds: Option<u16> },
 }
 
 /// A thermostat's mode.
@@ -331,6 +333,7 @@ pub fn done_words(action: &Action) -> &'static str {
         Action::Count(_) => "counted",
         Action::Timer(_) => "changed",
         Action::Mode(_) => "set",
+        Action::Identify { .. } => "identified",
     }
 }
 
@@ -372,6 +375,14 @@ pub const SELECT_REQUEST: &str = "helper.select.request@1";
 pub const COUNTER_REQUEST: &str = "helper.counter.request@1";
 /// How a timer that lives in the hub is run.
 pub const TIMER_REQUEST: &str = "helper.timer.request@1";
+/// How a physical device is asked to identify itself (blink, flash or beep).
+pub const IDENTIFY_REQUEST: &str = "identify.request@1";
+/// Default identify duration, in seconds, when none is specified.
+pub const DEFAULT_IDENTIFY_SECS: u16 = 10;
+/// Shortest allowed identify duration, in seconds.
+pub const MIN_IDENTIFY_SECS: u16 = 1;
+/// Longest allowed identify duration, in seconds.
+pub const MAX_IDENTIFY_SECS: u16 = 60;
 const COVER_FAMILIES: &[&str] = &["cover", "garage_door"];
 
 /// The everyday commands this device can take, in words, for "It can: ..." hints.
@@ -419,6 +430,9 @@ pub fn abilities(device: &Device, accepted: &[String]) -> Vec<&'static str> {
     }
     if a.has(TIMER_REQUEST) {
         out.extend(["start", "pause", "resume", "cancel"]);
+    }
+    if a.has(IDENTIFY_REQUEST) {
+        out.push("identify");
     }
     if out.is_empty() && device.kind == DeviceKind::Sensor {
         return out;
@@ -609,7 +623,33 @@ pub fn plan(device: &Device, accepted: &[String], action: Action) -> Result<Plan
             )),
             None => Err(cannot(device, accepted, "change mode")),
         },
+        Action::Identify { seconds } => plan_identify(device, accepted, seconds),
     }
+}
+
+fn plan_identify(
+    device: &Device,
+    accepted: &[String],
+    seconds: Option<u16>,
+) -> Result<Planned, CannotDo> {
+    let a = Accepts(accepted);
+    let name = device.name.as_str();
+    if !a.has(IDENTIFY_REQUEST) {
+        return Err(cannot(device, accepted, "be identified"));
+    }
+    let duration_s = seconds.unwrap_or(DEFAULT_IDENTIFY_SECS);
+    if !(MIN_IDENTIFY_SECS..=MAX_IDENTIFY_SECS).contains(&duration_s) {
+        return Err(CannotDo(format!(
+            "Identify duration must be between {MIN_IDENTIFY_SECS} and {MAX_IDENTIFY_SECS} seconds."
+        )));
+    }
+    Ok(Planned {
+        schema: IDENTIFY_REQUEST.to_owned(),
+        payload: json!({ "duration_s": duration_s }),
+        doing: format!("Identifying {name} for {duration_s} s"),
+        done: format!("{name} is identifying for {duration_s} s"),
+        via: None,
+    })
 }
 
 /// A number with the unit a number in the hub was given: `40%`, `21.5 C`, `3`.
@@ -1566,5 +1606,40 @@ mod tests {
         assert_eq!(settled("Liar", &on, &json!({ "ok": true })), "Liar is on");
         // Clamped brightness is not a contradiction.
         assert_eq!(contradicted("Liar", &dim, &json!({ "level": 0.1 })), None);
+    }
+    #[test]
+    fn identify_ability_planning_bounds_and_errors() {
+        let lamp = device("Living Room", "Ceiling Lamp", DeviceKind::Light);
+        let with_id = accepts(&["switch@1", "identify.request@1"]);
+        assert!(abilities(&lamp, &with_id).contains(&"identify"));
+
+        // Even a sensor that accepts identify.request@1 advertises the identify ability.
+        let sensor = device("Hall", "Temp Sensor", DeviceKind::Sensor);
+        assert_eq!(abilities(&sensor, &accepts(&["identify.request@1"])), vec!["identify"]);
+
+        // Default duration is 10 seconds when omitted.
+        let default_plan = plan(&lamp, &with_id, Action::Identify { seconds: None }).unwrap();
+        assert_eq!(default_plan.schema, IDENTIFY_REQUEST);
+        assert_eq!(default_plan.payload, json!({ "duration_s": 10 }));
+        assert_eq!(default_plan.via, None);
+        assert_eq!(done_words(&Action::Identify { seconds: None }), "identified");
+        assert_eq!(progress(&lamp, &Action::Identify { seconds: None }), None);
+
+        // Explicit boundaries 1 and 60 succeed.
+        let min_plan = plan(&lamp, &with_id, Action::Identify { seconds: Some(1) }).unwrap();
+        assert_eq!(min_plan.payload, json!({ "duration_s": 1 }));
+        let max_plan = plan(&lamp, &with_id, Action::Identify { seconds: Some(60) }).unwrap();
+        assert_eq!(max_plan.payload, json!({ "duration_s": 60 }));
+
+        // Out-of-range durations fail with a plain-English error.
+        let zero_err = plan(&lamp, &with_id, Action::Identify { seconds: Some(0) }).unwrap_err();
+        assert!(zero_err.0.contains("1") && zero_err.0.contains("60"), "{}", zero_err.0);
+        let over_err = plan(&lamp, &with_id, Action::Identify { seconds: Some(61) }).unwrap_err();
+        assert!(over_err.0.contains("1") && over_err.0.contains("60"), "{}", over_err.0);
+
+        // Device that does not support identify.request@1 fails clearly.
+        let unsupported = plan(&lamp, &accepts(&["switch@1"]), Action::Identify { seconds: None }).unwrap_err();
+        assert!(unsupported.0.contains("Ceiling Lamp"), "{}", unsupported.0);
+        assert!(unsupported.0.contains("identified"), "{}", unsupported.0);
     }
 }
