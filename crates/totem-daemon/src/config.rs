@@ -1814,7 +1814,8 @@ max_active_candidates = 32
         }
 
         if let Some(section) = &self.zigbee {
-            validate_zigbee_section(section, &mut adapter_names)?;
+            let vault_enabled = self.vault.as_ref().is_some_and(|v| v.enabled);
+            validate_zigbee_section(section, vault_enabled, &mut adapter_names)?;
         }
 
         if let Some(section) = &self.sonos {
@@ -3184,8 +3185,28 @@ fn require_local_socket_addr(value: &str, field: &str) -> Result<(), ConfigError
     Ok(())
 }
 
+/// Returns `true` when `ip` is strictly a loopback or home-network address (excluding the
+/// cloud metadata address `169.254.169.254`).
+pub(crate) fn is_strictly_local_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4 == std::net::Ipv4Addr::new(169, 254, 169, 254) {
+                return false;
+            }
+            is_strictly_local_cidr(&format!("{v4}/32"))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_strictly_local_ip(std::net::IpAddr::V4(mapped));
+            }
+            is_strictly_local_cidr(&format!("{v6}/128"))
+        }
+    }
+}
+
 fn validate_zigbee_section(
     section: &ZigbeeSection,
+    vault_enabled: bool,
     adapter_names: &mut HashSet<String>,
 ) -> Result<(), ConfigError> {
     if !section.enabled {
@@ -3194,58 +3215,92 @@ fn validate_zigbee_section(
     require_adapter_name(&section.name, "zigbee.name", adapter_names)?;
     require_owned_prefix_outside_reserved(&section.owned_prefix, "zigbee.owned_prefix")?;
     require_totem_path(&section.owned_prefix, "zigbee.owned_prefix")?;
-    require_non_empty(&section.topic_prefix, "zigbee.topic_prefix")?;
-    require_non_empty(&section.host, "zigbee.host")?;
-    require_non_empty(&section.client_id, "zigbee.client_id")?;
-    if section.password.is_some()
-        && section
-            .username
-            .as_deref()
-            .is_none_or(|username| username.trim().is_empty())
-    {
-        return Err(ConfigError::Validation(
-            "zigbee.username must be set when zigbee.password is configured".to_string(),
-        ));
-    }
-    if section.port == 0 {
-        return Err(ConfigError::Validation(
-            "zigbee.port must be greater than zero".to_string(),
-        ));
-    }
-    if section.publish_timeout_secs == 0 {
-        return Err(ConfigError::Validation(
-            "zigbee.publish_timeout_secs must be greater than zero".to_string(),
-        ));
-    }
-    require_strictly_local_cidrs("zigbee.allowed_cidrs", &section.allowed_cidrs)?;
-
-    let mut friendly_names: HashSet<String> = HashSet::new();
-    for (index, device) in section.declared_devices.iter().enumerate() {
-        let field = format!("zigbee.declared_devices[{index}]");
-        require_non_empty(&device.friendly_name, &format!("{field}.friendly_name"))?;
-        if !friendly_names.insert(device.friendly_name.trim().to_string()) {
-            return Err(ConfigError::Validation(format!(
-                "{field}.friendly_name duplicates another declared Zigbee device"
-            )));
-        }
-        if device.capabilities.is_empty() {
-            return Err(ConfigError::Validation(format!(
-                "{field}.capabilities must not be empty"
-            )));
-        }
-        for capability in &device.capabilities {
-            if totem_adapter_zigbee::ZigbeeCapability::from_key_segment(capability.trim()).is_none()
+    match section.mode {
+        ZigbeeMode::Z2m => {
+            require_non_empty(&section.topic_prefix, "zigbee.topic_prefix")?;
+            require_non_empty(&section.host, "zigbee.host")?;
+            require_non_empty(&section.client_id, "zigbee.client_id")?;
+            if section.password.is_some()
+                && section
+                    .username
+                    .as_deref()
+                    .is_none_or(|username| username.trim().is_empty())
             {
+                return Err(ConfigError::Validation(
+                    "zigbee.username must be set when zigbee.password is configured".to_string(),
+                ));
+            }
+            if section.port == 0 {
+                return Err(ConfigError::Validation(
+                    "zigbee.port must be greater than zero".to_string(),
+                ));
+            }
+            if section.publish_timeout_secs == 0 {
+                return Err(ConfigError::Validation(
+                    "zigbee.publish_timeout_secs must be greater than zero".to_string(),
+                ));
+            }
+            require_strictly_local_cidrs("zigbee.allowed_cidrs", &section.allowed_cidrs)?;
+
+            let mut friendly_names: HashSet<String> = HashSet::new();
+            for (index, device) in section.declared_devices.iter().enumerate() {
+                let field = format!("zigbee.declared_devices[{index}]");
+                require_non_empty(&device.friendly_name, &format!("{field}.friendly_name"))?;
+                if !friendly_names.insert(device.friendly_name.trim().to_string()) {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.friendly_name duplicates another declared Zigbee device"
+                    )));
+                }
+                if device.capabilities.is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "{field}.capabilities must not be empty"
+                    )));
+                }
+                for capability in &device.capabilities {
+                    if totem_adapter_zigbee::ZigbeeCapability::from_key_segment(capability.trim())
+                        .is_none()
+                    {
+                        return Err(ConfigError::Validation(format!(
+                            "{field}.capabilities entry '{capability}' is not a Zigbee capability key segment"
+                        )));
+                    }
+                }
+            }
+            if section.declared_devices.len() > MAX_DECLARED_DEVICES {
                 return Err(ConfigError::Validation(format!(
-                    "{field}.capabilities entry '{capability}' is not a Zigbee capability key segment"
+                    "zigbee.declared_devices must declare at most {MAX_DECLARED_DEVICES} devices"
                 )));
             }
         }
-    }
-    if section.declared_devices.len() > MAX_DECLARED_DEVICES {
-        return Err(ConfigError::Validation(format!(
-            "zigbee.declared_devices must declare at most {MAX_DECLARED_DEVICES} devices"
-        )));
+        ZigbeeMode::Native => {
+            if !vault_enabled {
+                return Err(ConfigError::Validation(
+                    "zigbee.mode is set to native, which needs the vault to store \
+                     Zigbee keys, but the vault is turned off; set enabled = true \
+                     under [vault], or set mode = \"z2m\" under [zigbee]"
+                        .to_string(),
+                ));
+            }
+            let stream_addr = section.stream_addr.ok_or_else(|| {
+                ConfigError::Validation(
+                    "zigbee.stream_addr must be set when zigbee.mode is native \
+                     (for example \"127.0.0.1:6638\")"
+                        .to_string(),
+                )
+            })?;
+            if stream_addr.port() == 0 {
+                return Err(ConfigError::Validation(
+                    "zigbee.stream_addr port must be greater than zero".to_string(),
+                ));
+            }
+            if !is_strictly_local_ip(stream_addr.ip()) {
+                return Err(ConfigError::Validation(format!(
+                    "zigbee.stream_addr '{stream_addr}' is not a home network address, so the hub \
+                     would refuse to connect to it; use a loopback or home network address such \
+                     as 127.0.0.1:6638 or 192.168.1.50:6638"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -5034,6 +5089,9 @@ pub struct HueSection {
     pub allowed_cidrs: Vec<String>,
     /// Optional pinned CA certificate for the bridge.
     pub pinned_ca_pem_path: Option<PathBuf>,
+    /// Explicitly allow cleartext `http://` to a local bridge or emulator.
+    /// Defaults to `false` so bridges use pinned HTTPS unless opted in.
+    pub allow_insecure_http: bool,
 }
 
 impl Default for HueSection {
@@ -5045,6 +5103,7 @@ impl Default for HueSection {
             owned_prefix: "/hue".to_string(),
             allowed_cidrs: Vec::new(),
             pinned_ca_pem_path: None,
+            allow_insecure_http: false,
         }
     }
 }
@@ -5058,6 +5117,7 @@ impl fmt::Debug for HueSection {
             .field("owned_prefix", &self.owned_prefix)
             .field("allowed_cidrs", &self.allowed_cidrs)
             .field("pinned_ca_pem_path", &self.pinned_ca_pem_path)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -6576,32 +6636,49 @@ pub struct ZigbeeDeclaredDevice {
 /// The Adapter is a pure codec over an MQTT connection the daemon owns: it holds
 /// no credential of its own, so a broker password is an `${ENV_VAR}` placeholder
 /// exactly like `mqtt.password`.
+/// Coordinator mode for the Zigbee integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZigbeeMode {
+    /// Connect to a Zigbee2MQTT bridge over MQTT (default).
+    #[default]
+    Z2m,
+    /// Run Totem's built-in native Zigbee coordinator over a local serial-over-TCP EZSP bridge,
+    /// backed by the vault.
+    Native,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct ZigbeeSection {
     /// Whether the Adapter is started.
     pub enabled: bool,
+    /// Coordinator mode: `"z2m"` (default) or `"native"`.
+    pub mode: ZigbeeMode,
+    /// Local TCP address of a serial-over-TCP EZSP bridge (used in `"native"` mode,
+    /// for example `127.0.0.1:6638`). Must be a loopback or home-network address.
+    pub stream_addr: Option<SocketAddr>,
     /// Adapter name; also the last segment of its principal (`/adapters/<name>`).
     pub name: String,
     /// Path prefix this Adapter owns on the Totem tree.
     pub owned_prefix: String,
-    /// MQTT topic prefix the bridge publishes under.
+    /// MQTT topic prefix the bridge publishes under (used in `"z2m"` mode).
     pub topic_prefix: String,
-    /// Broker host or IPv4 literal.
+    /// Broker host or IPv4 literal (used in `"z2m"` mode).
     pub host: String,
-    /// Broker port.
+    /// Broker port (used in `"z2m"` mode).
     pub port: u16,
-    /// Client identifier presented to the broker.
+    /// Client identifier presented to the broker (used in `"z2m"` mode).
     pub client_id: String,
-    /// Optional broker username.
+    /// Optional broker username (used in `"z2m"` mode).
     pub username: Option<String>,
-    /// Optional broker password. Never a literal in the file.
+    /// Optional broker password. Never a literal in the file (used in `"z2m"` mode).
     pub password: Option<String>,
-    /// Strictly local CIDRs the broker may resolve to.
+    /// Strictly local CIDRs the broker may resolve to (used in `"z2m"` mode).
     pub allowed_cidrs: Vec<String>,
-    /// Per-publish timeout in seconds.
+    /// Per-publish timeout in seconds (used in `"z2m"` mode).
     pub publish_timeout_secs: u64,
-    /// Devices mounted before the Adapter signals readiness.
+    /// Devices mounted before the Adapter signals readiness (used in `"z2m"` mode).
     pub declared_devices: Vec<ZigbeeDeclaredDevice>,
 }
 
@@ -6609,6 +6686,8 @@ impl Default for ZigbeeSection {
     fn default() -> Self {
         Self {
             enabled: false,
+            mode: ZigbeeMode::Z2m,
+            stream_addr: None,
             name: totem_adapter_zigbee::DEFAULT_ADAPTER_NAME.to_string(),
             owned_prefix: totem_adapter_zigbee::DEFAULT_OWNED_PREFIX.to_string(),
             topic_prefix: totem_adapter_zigbee::DEFAULT_TOPIC_PREFIX.to_string(),
@@ -6628,6 +6707,8 @@ impl fmt::Debug for ZigbeeSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ZigbeeSection")
             .field("enabled", &self.enabled)
+            .field("mode", &self.mode)
+            .field("stream_addr", &self.stream_addr)
             .field("name", &self.name)
             .field("owned_prefix", &self.owned_prefix)
             .field("topic_prefix", &self.topic_prefix)

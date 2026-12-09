@@ -200,7 +200,9 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
         c.hub("esphome", "encryption_key", s.encryption_key.as_deref(), "/adapters/esphome");
     }
     if let Some(s) = on!(zigbee) {
-        c.hub("zigbee", "password", s.password.as_deref(), "/adapters/zigbee");
+        if s.mode == crate::config::ZigbeeMode::Z2m {
+            c.hub("zigbee", "password", s.password.as_deref(), "/adapters/zigbee");
+        }
     }
     if let Some(s) = on!(aladdin) {
         use totem_adapter_aladdin::host::{api_mode_from_config, ADAPTER_NAME};
