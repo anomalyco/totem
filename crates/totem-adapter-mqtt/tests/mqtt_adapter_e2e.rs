@@ -444,13 +444,30 @@ async fn covers_all_remaining_components_zwave_tasmota_shelly_esphome_frigate() 
         ))
         .await
         .unwrap();
-    // A lock is Critical: the older MQTT-only request is refused and nothing is sent.
-    assert!(matches!(lock_resp.kind, EventKind::Response { .. }));
-    assert_eq!(lock_resp.payload["ok"], json!(false));
+    // A lock and its legacy command schema are Critical: unpinned requests are rejected by the
+    // bus before reaching the adapter, and nothing is sent.
+    assert!(matches!(lock_resp.kind, EventKind::Rejection { .. }));
     assert!(broker.published_on("zwave/front_door/lock/set").is_empty());
 
-    // Once a person pins the lock, `lock@1` (SafetyClass::Critical) drives it.
+    // Even after pinning, the older MQTT-only lock request is refused by the adapter, while
+    // `lock@1` (SafetyClass::Critical) drives it.
     pin_for_requests(&bus, &observer, lock_mounted.thing_id);
+    let legacy_lock_resp = bus
+        .request(Event::request(
+            lock_mounted.thing_id,
+            lock_mounted.path.clone(),
+            schemas::lock_command_request(),
+            json!({ "action": "unlock" }),
+            2_000,
+            observer.clone(),
+            Origin::Human,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(legacy_lock_resp.kind, EventKind::Response { .. }));
+    assert_eq!(legacy_lock_resp.payload["ok"], json!(false));
+    assert!(broker.published_on("zwave/front_door/lock/set").is_empty());
+
     let lock_resp = bus
         .request(Event::request(
             lock_mounted.thing_id,
@@ -478,11 +495,25 @@ async fn covers_all_remaining_components_zwave_tasmota_shelly_esphome_frigate() 
         ))
         .await
         .unwrap();
-    assert!(matches!(cover_resp.kind, EventKind::Response { .. }));
-    assert_eq!(cover_resp.payload["ok"], json!(false));
+    assert!(matches!(cover_resp.kind, EventKind::Rejection { .. }));
     assert!(broker.published_on("shellies/blinds/roller/0/command/pos").is_empty());
 
     pin_for_requests(&bus, &observer, cover_mounted.thing_id);
+    let legacy_cover_resp = bus
+        .request(Event::request(
+            cover_mounted.thing_id,
+            cover_mounted.path.clone(),
+            schemas::cover_command_request(),
+            json!({ "position": 30 }),
+            2_000,
+            observer.clone(),
+            Origin::Human,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(legacy_cover_resp.kind, EventKind::Response { .. }));
+    assert_eq!(legacy_cover_resp.payload["ok"], json!(false));
+    assert!(broker.published_on("shellies/blinds/roller/0/command/pos").is_empty());
     let cover_resp = bus
         .request(Event::request(
             cover_mounted.thing_id,

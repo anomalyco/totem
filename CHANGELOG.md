@@ -84,9 +84,27 @@ The first version.
   `genie_mobile`, `allowed_hosts` that leave out the service's host, and a
   `confirm_timeout_secs` over 60. `totemd check` gives the `seal-oauth` command for a Genie
   sign-in that is not saved, and an expired or missing sign-in says to sign in again.
+- Native Matter (`[matter] mode = "native"`) and native Zigbee (`[zigbee] mode = "native"`,
+  connecting to a strictly local `stream_addr` serial-over-TCP EZSP bridge) modes backed by the
+  encrypted vault (`SecretKind::RadioKey`), alongside the default sidecar and Zigbee2MQTT modes.
+- HomeKit bridge and controller pairings seal directly into the vault when enabled (migrating
+  existing plaintext files automatically), and HomeKit controllers receive live `_hap._tcp` mDNS
+  refreshes.
+- ESPHome `_esphomelib._tcp` mDNS advertisements are parsed into validated local node records with
+  TXT metadata and Noise encryption flags, rejecting non-local IP addresses.
+- MQTT supports TLS (`tls = true` and `ca_pem_path`), skips Zigbee2MQTT bridge duplicates by
+  default when `[zigbee]` runs in Z2M mode (`skip_z2m_bridge_devices`), and enforces
+  `SafetyClass::Critical` on legacy `lock.command.request@1` and `cover.command.request@1` schemas.
+- Philips Hue keeps pinned HTTPS by default and adds an explicit `allow_insecure_http = true`
+  opt-in for local `http://` bridges or emulators.
+- Helpers adds device proxies (`[[helpers.proxies]]`) with fallback targets and linear or invert
+  transforms, plus cycle detection in `totemd check`.
+- Sandboxed PsychoScript JavaScript plugins (`totem-plugin-host`) run inside the hub with
+  manifest-checked capabilities and local verification commands.
 - Run in a real home on real equipment: Insteon, Philips Hue, Lutron Caseta, Home Assistant,
-  weather, and sunrise and sunset. The others, Genie Aladdin Connect included, have been tested
-  against simulated devices built from each maker's published protocol.
+  weather, and sunrise and sunset. All other integrations (including Genie Aladdin Connect, native
+  Matter mode, and native Zigbee mode) have been tested against simulated devices and protocol test
+  vectors rather than physical hardware.
 
 ### Routines and scenes
 
@@ -125,7 +143,8 @@ The first version.
   `--yes` skips the question), and `totem devices move` (`--to <room>` or `--no-room`) and
   `rename` (`--to <name>` or `--own-name`). `totem rooms` and `totem devices` show No room.
 - `totem-mcp` gives an assistant tools for devices, rooms, routines, scenes and approvals, with
-  its own access token and the same approval rules.
+  its own access token, the same approval rules, and live SEP-3415 push events and resource
+  subscriptions.
 
 ### Documentation and packaging
 
@@ -135,6 +154,8 @@ The first version.
   the most used integrations; `docs/integrations.md` opens with an index of all of them.
   Tests check both lists against the hub's catalog, and parse every `totem` and `totemd`
   command the docs show with the real command-line definitions.
-- A Docker image and Compose file, and `deploy/install.sh` and `deploy/uninstall.sh` for a
-  systemd service.
+- A root `install` script for macOS and Linux (detecting architecture, verifying SHA-256
+  checksums, installing `~/.totem` atomically, and optionally installing signed `Totem.app` with
+  `--app`), plus a Docker image, Compose file, and `deploy/install.sh` / `deploy/uninstall.sh` for
+  a systemd service.
 - License files, a security policy and a continuous integration workflow.

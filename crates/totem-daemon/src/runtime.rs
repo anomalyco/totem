@@ -47,7 +47,11 @@ use totem_adapter_discovery::{
     DiscoveryAdapter, DiscoveryAdapterConfig, DiscoveryListener, UdpMdnsListener, UdpSsdpListener,
 };
 use totem_adapter_energy::{EnergyAdapter, EnergyConfig, EnergyRole, TariffSchedule, TariffTier};
-use totem_adapter_esphome::{build_esphome_adapter, EsphomeConfig, NoisePsk, TcpEsphomeConnector};
+use totem_adapter_esphome::mdns::{is_esphome_service, ESPHOME_MDNS_SERVICE};
+use totem_adapter_esphome::{
+    build_esphome_adapter, DiscoveredEsphomeNode, EsphomeConfig, EsphomeMdnsAdvert, NoisePsk,
+    TcpEsphomeConnector, TxtRecords,
+};
 use totem_adapter_ev::{build_ev_adapter_with_vault, EvConfig};
 use totem_adapter_federation::{
     validate_federation_ws_url, FederationEdgeAdapter, FederationEdgeConfig, FederationHubAdapter,
@@ -146,8 +150,8 @@ use totem_adapter_voice::{
 use totem_adapter_weather::{build_weather_adapter, WeatherConfig, WeatherProvider};
 use totem_adapter_wled::{build_wled_adapter, WledConfig};
 use totem_adapter_zigbee::{
-    build_zigbee_adapter, DeclaredDevice, ZigbeeCapability, ZigbeeConfig, ZigbeeMessage,
-    ZigbeeTransport, ZigbeeTransportError,
+    build_zigbee_adapter, DeclaredDevice, NativeZigbeeAdapter, NativeZigbeeConfig, StoredNetwork,
+    ZigbeeCapability, ZigbeeConfig, ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError,
 };
 use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
@@ -264,6 +268,10 @@ pub struct RunningDaemon {
     _routines_opener: Option<AbortOnDrop>,
     /// Forwards mDNS `_hap._tcp` discovery sightings to running HomeKit controllers; ends with the hub.
     _homekit_mdns_bridge: AbortOnDrop,
+    /// Validated local ESPHome nodes discovered over mDNS (`_esphomelib._tcp`), keyed by discovery fingerprint.
+    esphome_discovered_nodes: Arc<StdMutex<BTreeMap<String, DiscoveredEsphomeNode>>>,
+    /// Parses mDNS `_esphomelib._tcp` sightings into validated local ESPHome nodes; ends with the hub.
+    _esphome_mdns_bridge: AbortOnDrop,
 }
 
 impl RunningDaemon {
@@ -271,6 +279,14 @@ impl RunningDaemon {
     /// attempt, or the wait for them ran out, also when the hub answers at once.
     pub fn routines_started(&self) -> watch::Receiver<bool> {
         self.routines_started.clone()
+    }
+
+    /// Snapshot of validated local ESPHome nodes discovered over mDNS (`_esphomelib._tcp`).
+    pub fn discovered_esphome_nodes(&self) -> Vec<DiscoveredEsphomeNode> {
+        self.esphome_discovered_nodes
+            .lock()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Returns the shared event bus.
@@ -1149,7 +1165,10 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                     password,
                 )?);
             }
-            let zigbee_enabled = config.zigbee.as_ref().is_some_and(|zigbee| zigbee.enabled);
+            let zigbee_enabled = config
+                .zigbee
+                .as_ref()
+                .is_some_and(|zigbee| zigbee.enabled && zigbee.mode == crate::config::ZigbeeMode::Z2m);
             start_mqtt_adapter(supervisor, grants, &mqtt, zigbee_enabled).await
         }
         "esphome" => {
@@ -1218,15 +1237,17 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
         "voice" => start_voice_adapters(supervisor, grants, section!(voice)).await,
         "zigbee" => {
             let mut zigbee = section!(zigbee).clone();
-            if let Some(password) = zigbee.password.as_deref() {
-                zigbee.password = Some(resolve_config_secret(
-                    vault,
-                    "zigbee.password",
-                    "/adapters/zigbee",
-                    password,
-                )?);
+            if zigbee.mode == crate::config::ZigbeeMode::Z2m {
+                if let Some(password) = zigbee.password.as_deref() {
+                    zigbee.password = Some(resolve_config_secret(
+                        vault,
+                        "zigbee.password",
+                        "/adapters/zigbee",
+                        password,
+                    )?);
+                }
             }
-            start_zigbee_adapter(supervisor, grants, &zigbee).await
+            start_zigbee_adapter(supervisor, grants, &zigbee, vault).await
         }
         "sonos" => start_sonos_adapter(supervisor, grants, section!(sonos)).await,
         "tplink" => start_tplink_adapters(supervisor, grants, section!(tplink), vault).await,
@@ -1739,6 +1760,12 @@ impl DaemonRuntime {
             Arc::clone(&bus),
             Arc::clone(&homekit_mdns_sinks),
         ));
+        let esphome_discovered_nodes: Arc<StdMutex<BTreeMap<String, DiscoveredEsphomeNode>>> =
+            Arc::new(StdMutex::new(BTreeMap::new()));
+        let esphome_mdns_bridge = AbortOnDrop(spawn_esphome_mdns_bridge(
+            Arc::clone(&bus),
+            Arc::clone(&esphome_discovered_nodes),
+        ));
         let context = Arc::new(IntegrationContext {
             plugins,
             supervisor: Arc::clone(&supervisor),
@@ -1957,6 +1984,8 @@ impl DaemonRuntime {
             routines_started,
             _routines_opener: routines_opener,
             _homekit_mdns_bridge: homekit_mdns_bridge,
+            esphome_discovered_nodes,
+            _esphome_mdns_bridge: esphome_mdns_bridge,
             _hub_lock: hub_lock,
         })
     }
@@ -2511,7 +2540,8 @@ async fn start_hue_adapter(
     hue: &crate::config::HueSection,
 ) -> Result<(), DaemonError> {
     let mut config = HueAdapterConfig::new(hue.base_url.clone(), hue.application_key.clone())
-        .with_owned_prefix(hue.owned_prefix.clone());
+        .with_owned_prefix(hue.owned_prefix.clone())
+        .with_allow_insecure_http(hue.allow_insecure_http);
     if !hue.allowed_cidrs.is_empty() {
         config = config.with_allowed_cidrs(hue.allowed_cidrs.clone());
     }
@@ -2752,6 +2782,131 @@ fn spawn_homekit_mdns_bridge(
                 guard.retain(|tx| !tx.is_closed());
                 for tx in guard.iter() {
                     let _ = tx.try_send(observation.clone());
+                }
+            }
+        }
+    })
+}
+
+/// Maximum number of discovered ESPHome mDNS nodes tracked simultaneously.
+const MAX_DISCOVERED_ESPHOME_NODES: usize = 256;
+
+/// Parses one `discovery.found@1` mDNS event into a validated local [`DiscoveredEsphomeNode`].
+///
+/// Rejects non-mDNS sightings, non-`_esphomelib._tcp` services, malformed TXT/instance names,
+/// and any advertisement whose addresses are not strictly local.
+pub fn parse_esphome_mdns_discovery(
+    found: &totem_adapter_discovery::DiscoveryFoundPayload,
+) -> Option<DiscoveredEsphomeNode> {
+    if found.transport != totem_adapter_discovery::DiscoveryTransport::Mdns {
+        return None;
+    }
+    let trimmed = found.service_type.trim().trim_end_matches('.');
+    let service_type = if trimmed.eq_ignore_ascii_case("_esphomelib._tcp")
+        || is_esphome_service(trimmed)
+    {
+        ESPHOME_MDNS_SERVICE.to_string()
+    } else {
+        return None;
+    };
+    let addresses: Vec<std::net::IpAddr> = found
+        .addresses
+        .iter()
+        .filter_map(|raw| raw.trim().parse::<std::net::IpAddr>().ok())
+        .collect();
+    let txt_strings: Vec<String> = found
+        .properties
+        .iter()
+        .map(|(key, value)| {
+            if value.is_empty() {
+                key.clone()
+            } else {
+                format!("{key}={value}")
+            }
+        })
+        .collect();
+    let advert = EsphomeMdnsAdvert {
+        service_type,
+        instance: found.instance_name.clone(),
+        port: found.port.unwrap_or(0),
+        addresses,
+        txt: TxtRecords::from_strings(txt_strings),
+    };
+    DiscoveredEsphomeNode::from_advert(&advert).ok()
+}
+
+fn spawn_esphome_mdns_bridge(
+    bus: Arc<EventBus>,
+    nodes: Arc<StdMutex<BTreeMap<String, DiscoveredEsphomeNode>>>,
+) -> tokio::task::JoinHandle<()> {
+    let found_route = Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(totem_adapter_discovery::schemas::discovery_found()),
+        ),
+        DeliveryClass::Latest { capacity: 64 },
+    );
+    let lost_route = Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::PathGlob(PathGlob::any()),
+            SchemaPattern::Exact(totem_adapter_discovery::schemas::discovery_lost()),
+        ),
+        DeliveryClass::Latest { capacity: 64 },
+    );
+    let found_sub = bus.subscribe(found_route);
+    let lost_sub = bus.subscribe(lost_route);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                maybe = found_sub.recv() => {
+                    let Some(delivery) = maybe else { break };
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                    let Ok(found) = serde_json::from_value::<
+                        totem_adapter_discovery::DiscoveryFoundPayload,
+                    >(delivery.event.payload.clone()) else {
+                        continue;
+                    };
+                    if let Some(node) = parse_esphome_mdns_discovery(&found) {
+                        if let Ok(mut guard) = nodes.lock() {
+                            if guard.len() >= MAX_DISCOVERED_ESPHOME_NODES
+                                && !guard.contains_key(&found.fingerprint)
+                            {
+                                if let Some(first_key) = guard.keys().next().cloned() {
+                                    guard.remove(&first_key);
+                                }
+                            }
+                            guard.insert(found.fingerprint, node);
+                        }
+                    } else if found.transport == totem_adapter_discovery::DiscoveryTransport::Mdns {
+                        let trimmed = found.service_type.trim().trim_end_matches('.');
+                        if trimmed.eq_ignore_ascii_case("_esphomelib._tcp")
+                            || is_esphome_service(trimmed)
+                        {
+                            if let Ok(mut guard) = nodes.lock() {
+                                guard.remove(&found.fingerprint);
+                            }
+                        }
+                    }
+                }
+                maybe = lost_sub.recv() => {
+                    let Some(delivery) = maybe else { break };
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
+                    }
+                    let Ok(lost) = serde_json::from_value::<
+                        totem_adapter_discovery::DiscoveryLostPayload,
+                    >(delivery.event.payload.clone()) else {
+                        continue;
+                    };
+                    if let Ok(mut guard) = nodes.lock() {
+                        guard.remove(&lost.fingerprint);
+                    }
                 }
             }
         }
@@ -4246,57 +4401,180 @@ impl ZigbeeTransport for MqttZigbeeTransport {
     }
 }
 
+/// Generates fresh random initial Zigbee network parameters and keys for first-time coordinator
+/// formation, sealed in a zeroized stack buffer and parsed through [`StoredNetwork::decode_sealed`].
+///
+/// If the vault already holds a persisted Zigbee network, [`NativeZigbeeAdapter::new`] ignores this
+/// value and uses the vault's persisted network instead.
+fn generate_initial_zigbee_network() -> Result<StoredNetwork, DaemonError> {
+    let mut raw = zeroize::Zeroizing::new([0u8; 48]);
+    raw[0..4].copy_from_slice(b"TZN1");
+
+    // 16-bit PAN ID (never 0x0000 or 0xFFFF).
+    let mut pan_bytes = [0u8; 2];
+    loop {
+        getrandom::fill(&mut pan_bytes)
+            .map_err(|err| adapter_failed("zigbee", format!("random generator failed: {err}")))?;
+        let pan = u16::from_le_bytes(pan_bytes);
+        if pan != 0x0000 && pan != 0xFFFF {
+            raw[4..6].copy_from_slice(&pan_bytes);
+            break;
+        }
+    }
+
+    // 64-bit Extended PAN ID (never all zeros or all ones).
+    let mut epan = [0u8; 8];
+    loop {
+        getrandom::fill(&mut epan)
+            .map_err(|err| adapter_failed("zigbee", format!("random generator failed: {err}")))?;
+        if epan != [0u8; 8] && epan != [0xFFu8; 8] {
+            raw[6..14].copy_from_slice(&epan);
+            break;
+        }
+    }
+
+    // Standard 2.4 GHz IEEE 802.15.4 channel 15 and 8 dBm TX power.
+    raw[14] = 15;
+    raw[15] = 8i8.to_le_bytes()[0];
+
+    // 128-bit random Zigbee network key (never all zeros or all ones).
+    let mut net_key = zeroize::Zeroizing::new([0u8; 16]);
+    loop {
+        getrandom::fill(&mut *net_key)
+            .map_err(|err| adapter_failed("zigbee", format!("random generator failed: {err}")))?;
+        if *net_key != [0u8; 16] && *net_key != [0xFFu8; 16] {
+            raw[16..32].copy_from_slice(&*net_key);
+            break;
+        }
+    }
+
+    // Standard Zigbee 3.0 / HA 1.2 trust-center link key ("ZigBeeAlliance09").
+    raw[32..48].copy_from_slice(b"ZigBeeAlliance09");
+
+    StoredNetwork::decode_sealed(&*raw).map_err(|err| adapter_failed("zigbee", err))
+}
+
 async fn start_zigbee_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     section: &crate::config::ZigbeeSection,
+    vault_store: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
-    let mut transport_config = RumqttcConfig::new(
-        section.client_id.trim().to_string(),
-        section.host.trim().to_string(),
-        section.port,
-    );
-    if let (Some(username), Some(password)) = (section.username.clone(), section.password.clone()) {
-        transport_config = transport_config.with_credentials(username, password);
-    }
-    let mqtt: Arc<dyn MqttTransport> = Arc::new(RumqttcTransport::connect(transport_config));
-    let transport: Arc<dyn ZigbeeTransport> = Arc::new(MqttZigbeeTransport { inner: mqtt });
+    match section.mode {
+        crate::config::ZigbeeMode::Z2m => {
+            let mut transport_config = RumqttcConfig::new(
+                section.client_id.trim().to_string(),
+                section.host.trim().to_string(),
+                section.port,
+            );
+            if let (Some(username), Some(password)) =
+                (section.username.clone(), section.password.clone())
+            {
+                transport_config = transport_config.with_credentials(username, password);
+            }
+            let mqtt: Arc<dyn MqttTransport> = Arc::new(RumqttcTransport::connect(transport_config));
+            let transport: Arc<dyn ZigbeeTransport> = Arc::new(MqttZigbeeTransport { inner: mqtt });
 
-    let mut config = ZigbeeConfig::new()
-        .map_err(|err| adapter_failed("zigbee", err))?
-        .with_name(section.name.trim())
-        .with_owned_prefix(section.owned_prefix.trim())
-        .with_topic_prefix(section.topic_prefix.trim())
-        .with_egress_rule(EgressRule::LocalOnly {
-            cidrs: section.allowed_cidrs.clone(),
-        })
-        .with_publish_timeout(Duration::from_secs(section.publish_timeout_secs.max(1)));
-    if !section.declared_devices.is_empty() {
-        let declared = section.declared_devices.iter().map(|device| {
-            DeclaredDevice::new(
-                device.friendly_name.trim(),
-                device
-                    .capabilities
-                    .iter()
-                    .filter_map(|capability| ZigbeeCapability::from_key_segment(capability.trim())),
+            let mut config = ZigbeeConfig::new()
+                .map_err(|err| adapter_failed("zigbee", err))?
+                .with_name(section.name.trim())
+                .with_owned_prefix(section.owned_prefix.trim())
+                .with_topic_prefix(section.topic_prefix.trim())
+                .with_egress_rule(EgressRule::LocalOnly {
+                    cidrs: section.allowed_cidrs.clone(),
+                })
+                .with_publish_timeout(Duration::from_secs(section.publish_timeout_secs.max(1)));
+            if !section.declared_devices.is_empty() {
+                let declared = section.declared_devices.iter().map(|device| {
+                    DeclaredDevice::new(
+                        device.friendly_name.trim(),
+                        device.capabilities.iter().filter_map(|capability| {
+                            ZigbeeCapability::from_key_segment(capability.trim())
+                        }),
+                    )
+                });
+                config = config.with_declared_devices(declared);
+            }
+
+            let adapter = Arc::new(
+                build_zigbee_adapter(config, transport)
+                    .map_err(|err| adapter_failed("zigbee", err))?,
+            );
+            let principal = start_guarded_root_adapter(
+                supervisor,
+                grants,
+                Arc::clone(&adapter) as Arc<dyn Adapter>,
+            )?;
+            wait_adapter_ready(
+                supervisor,
+                &principal,
+                async { adapter.wait_ready().await.map_err(CoreError::from) },
+                "zigbee",
             )
-        });
-        config = config.with_declared_devices(declared);
-    }
+            .await?;
+            Ok(())
+        }
+        crate::config::ZigbeeMode::Native => {
+            let vault = vault_store.ok_or_else(|| {
+                adapter_failed(
+                    "zigbee",
+                    "native Zigbee needs the vault to be turned on; set enabled = true under [vault]",
+                )
+            })?;
+            let stream_addr = section.stream_addr.ok_or_else(|| {
+                adapter_failed(
+                    "zigbee",
+                    "zigbee.stream_addr must be set when zigbee.mode is native",
+                )
+            })?;
+            if stream_addr.port() == 0 || !crate::config::is_strictly_local_ip(stream_addr.ip()) {
+                return Err(adapter_failed(
+                    "zigbee",
+                    format!("zigbee.stream_addr '{stream_addr}' is not a home network address"),
+                ));
+            }
+            let stream = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::TcpStream::connect(stream_addr),
+            )
+            .await
+            .map_err(|_| {
+                adapter_failed(
+                    "zigbee",
+                    format!("timed out connecting to Zigbee EZSP bridge at {stream_addr}"),
+                )
+            })?
+            .map_err(|err| {
+                adapter_failed(
+                    "zigbee",
+                    format!("could not connect to Zigbee EZSP bridge at {stream_addr}: {err}"),
+                )
+            })?;
+            let _ = stream.set_nodelay(true);
 
-    let adapter = Arc::new(
-        build_zigbee_adapter(config, transport).map_err(|err| adapter_failed("zigbee", err))?,
-    );
-    let principal =
-        start_guarded_root_adapter(supervisor, grants, Arc::clone(&adapter) as Arc<dyn Adapter>)?;
-    wait_adapter_ready(
-        supervisor,
-        &principal,
-        async { adapter.wait_ready().await.map_err(CoreError::from) },
-        "zigbee",
-    )
-    .await?;
-    Ok(())
+            let initial_network = generate_initial_zigbee_network()?;
+            let config = NativeZigbeeConfig::new()
+                .with_name(section.name.trim())
+                .with_owned_prefix(section.owned_prefix.trim())
+                .with_initial_network(initial_network);
+            let adapter = NativeZigbeeAdapter::new(config, Arc::clone(vault), stream)
+                .map_err(|err| adapter_failed("zigbee", err))?;
+            let app = adapter.app();
+            let principal = start_guarded_root_adapter(
+                supervisor,
+                grants,
+                Arc::clone(&app) as Arc<dyn Adapter>,
+            )?;
+            wait_adapter_ready(
+                supervisor,
+                &principal,
+                async { adapter.wait_ready().await.map_err(CoreError::from) },
+                "zigbee",
+            )
+            .await?;
+            Ok(())
+        }
+    }
 }
 
 async fn start_sonos_adapter(

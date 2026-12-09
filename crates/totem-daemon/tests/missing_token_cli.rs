@@ -7,6 +7,10 @@
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Starts the hub, returns what it printed up to its banner, then stops it.
 fn run_hub_once(home: &Path, config: &Path) -> String {
@@ -19,17 +23,40 @@ fn run_hub_once(home: &Path, config: &Path) -> String {
         .stderr(Stdio::piped())
         .spawn()
         .expect("start totemd");
-    let mut stderr = BufReader::new(hub.stderr.take().expect("stderr"));
-    let mut seen = String::new();
-    loop {
-        let mut line = String::new();
-        if stderr.read_line(&mut line).expect("read the hub's output") == 0 {
-            let _ = hub.wait();
-            panic!("the hub stopped before it was running:\n{seen}");
+    let stderr = BufReader::new(hub.stderr.take().expect("stderr"));
+    let (send, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = send.send(line);
         }
-        seen.push_str(&line);
-        if line.contains("http://127.0.0.1:") {
-            break;
+    });
+    let mut seen = String::new();
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = hub.kill();
+            let _ = hub.wait();
+            panic!("the hub did not become ready within 30s:\n{seen}");
+        }
+        match lines.recv_timeout(remaining) {
+            Ok(line) => {
+                seen.push_str(&line);
+                seen.push('\n');
+                if line.contains("http://127.0.0.1:") {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = hub.kill();
+                let _ = hub.wait();
+                panic!("the hub stopped before it was running:\n{seen}");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = hub.kill();
+                let _ = hub.wait();
+                panic!("the hub did not become ready within 30s:\n{seen}");
+            }
         }
     }
     let killed = Command::new("kill")
@@ -38,11 +65,41 @@ fn run_hub_once(home: &Path, config: &Path) -> String {
         .status()
         .expect("send SIGTERM");
     assert!(killed.success());
-    for line in stderr.lines() {
-        seen.push_str(&line.expect("read the hub's output"));
-        seen.push('\n');
+    let stop_deadline = Instant::now() + WAIT_TIMEOUT;
+    let exit = loop {
+        while let Ok(line) = lines.try_recv() {
+            seen.push_str(&line);
+            seen.push('\n');
+        }
+        if let Some(exit) = hub.try_wait().expect("poll hub exit") {
+            break exit;
+        }
+        if Instant::now() >= stop_deadline {
+            let _ = hub.kill();
+            let _ = hub.wait();
+            while let Ok(line) = lines.try_recv() {
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            panic!("the hub did not exit within 30s of SIGTERM:\n{seen}");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match lines.recv_timeout(remaining) {
+            Ok(line) => {
+                seen.push_str(&line);
+                seen.push('\n');
+            }
+            Err(_) => break,
+        }
     }
-    assert!(hub.wait().expect("the hub exits").success(), "{seen}");
+    assert!(exit.success(), "{seen}");
     seen
 }
 

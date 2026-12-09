@@ -36,9 +36,17 @@ use totem_adapter_matter::native::{
     FABRIC_HUB_NOC_CERT_SECRET, FABRIC_HUB_NOC_KEY_SECRET, FABRIC_IPK_EPOCH_KEY_SECRET,
     FABRIC_ROOT_CERT_SECRET, FABRIC_ROOT_KEY_SECRET, MATTER_RADIO_PROTOCOL,
 };
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use chrono::DateTime;
+use totem_adapter_discovery::{
+    DiscoveryFoundPayload, DiscoveryLostPayload, DiscoveryTransport, LostReason,
+};
+use totem_adapter_esphome::ApiEncryption;
 use totem_adapter_vault::SecretKind;
-use totem_core::{Path, PrincipalId, SchemaName};
-use totem_daemon::config::{DaemonConfig, MatterMode};
+use totem_core::{Event, Origin, Path, PrincipalId, SchemaName};
+use totem_daemon::config::{DaemonConfig, MatterMode, ZigbeeMode};
 use totem_daemon::homekit_setup::controller_pairing_slot_name;
 use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
 use uuid::Uuid;
@@ -988,4 +996,381 @@ bind_addr = "127.0.0.1:0"
     }
 
     daemon.shutdown().await.expect("daemon stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn totemd_check_validates_native_zigbee_vault_and_local_stream_addr() {
+    let home = TempHome::new("zigbee-native");
+
+    // 1. Native Zigbee without vault fails check with a plain sentence and fix line.
+    let no_vault = home.write_config(
+        false,
+        r#"
+[zigbee]
+enabled = true
+mode = "native"
+stream_addr = "127.0.0.1:6638"
+"#,
+    );
+    let (code, output) = home.run_check(&no_vault).await;
+    assert_eq!(code, Some(2), "native Zigbee without vault must fail:\n{output}");
+    assert!(
+        output.contains("the vault is turned off"),
+        "expected plain sentence about vault being off:\n{output}"
+    );
+    assert!(
+        output.contains("Fix: set enabled = true under [vault]"),
+        "expected plain fix line:\n{output}"
+    );
+
+    // 2. Native Zigbee without stream_addr fails check.
+    let missing_addr = home.write_config(
+        true,
+        r#"
+[zigbee]
+enabled = true
+mode = "native"
+"#,
+    );
+    let (code, output) = home.run_check(&missing_addr).await;
+    assert_eq!(
+        code,
+        Some(2),
+        "native Zigbee without stream_addr must fail:\n{output}"
+    );
+
+    // 3. Native Zigbee with a public IP or cloud metadata IP is refused.
+    for bad_addr in ["8.8.8.8:6638", "169.254.169.254:6638", "0.0.0.0:6638"] {
+        let public_addr = home.write_config(
+            true,
+            &format!(
+                r#"
+[zigbee]
+enabled = true
+mode = "native"
+stream_addr = "{bad_addr}"
+"#
+            ),
+        );
+        let (code, output) = home.run_check(&public_addr).await;
+        assert_eq!(
+            code,
+            Some(2),
+            "native Zigbee with non-local stream_addr {bad_addr} must fail:\n{output}"
+        );
+        assert!(
+            output.contains("not a home network address"),
+            "expected plain local-address rejection for {bad_addr}:\n{output}"
+        );
+    }
+
+    // 4. Native Zigbee with vault enabled and local stream_addr passes check.
+    let valid_native = home.write_config(
+        true,
+        r#"
+[zigbee]
+enabled = true
+mode = "native"
+stream_addr = "127.0.0.1:6638"
+"#,
+    );
+    let (code, output) = home.run_check(&valid_native).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "native Zigbee with vault and local stream_addr must pass:\n{output}"
+    );
+
+    // 5. Default Z2M mode continues working with vault disabled.
+    let z2m = home.write_config(
+        false,
+        r#"
+[zigbee]
+enabled = true
+host = "192.168.1.20"
+allowed_cidrs = ["192.168.1.20/32"]
+"#,
+    );
+    let (code, output) = home.run_check(&z2m).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "default Z2M Zigbee with vault disabled must pass:\n{output}"
+    );
+
+    let parsed = DaemonConfig::from_toml_str_with_env(
+        "[daemon]\ndata_dir = \"/tmp/t\"\n[zigbee]\nenabled = true\nhost = \"192.168.1.20\"\nallowed_cidrs = [\"192.168.1.20/32\"]\n",
+        test_env,
+    )
+    .expect("z2m config parses");
+    assert_eq!(parsed.zigbee.expect("zigbee").mode, ZigbeeMode::Z2m);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_native_zigbee_starts_over_local_tcp_stream_with_vault() {
+    use tokio::io::AsyncReadExt as _;
+
+    let home = TempHome::new("zigbee-native-run");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback EZSP mock");
+    let stream_addr = listener.local_addr().expect("listener addr");
+
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 64];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let _ = accepted_tx.send(buf[..n].to_vec());
+            // Keep the stream open until the task is aborted on shutdown.
+            let mut sink = [0u8; 64];
+            while sock.read(&mut sink).await.unwrap_or(0) > 0 {}
+        }
+    });
+
+    let config = parse_runtime_config(
+        home.path(),
+        true,
+        &format!(
+            r#"
+[zigbee]
+enabled = true
+mode = "native"
+stream_addr = "{stream_addr}"
+"#
+        ),
+    );
+    let daemon = DaemonRuntime::start(config).await.expect("daemon starts");
+
+    // NativeZigbeeAdapter dials the local TCP bridge and sends initial ASHv2 framing bytes.
+    let first_bytes = tokio::time::timeout(Duration::from_secs(5), accepted_rx)
+        .await
+        .expect("native Zigbee connected to local stream_addr in time")
+        .expect("bridge received initial bytes");
+    assert!(
+        !first_bytes.is_empty(),
+        "expected initial ASHv2 bytes from NativeZigbeeAdapter"
+    );
+
+    daemon.shutdown().await.expect("daemon stops");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn daemon_esphome_mdns_bridge_parses_local_nodes_and_rejects_public_ips() {
+    let home = TempHome::new("esphome-mdns");
+    let config = parse_runtime_config(home.path(), false, "");
+    let daemon = DaemonRuntime::start(config).await.expect("daemon starts");
+
+    let fixed_now = DateTime::from_timestamp(1_760_000_000, 0).expect("valid timestamp");
+    let fixed_exp = DateTime::from_timestamp(1_760_003_600, 0).expect("valid timestamp");
+    for schema in totem_adapter_discovery::schemas::all_discovery_schemas() {
+        let _ = daemon.bus().schemas().register(schema);
+    }
+    let discovery_path = Path::new("/adapters/discovery/mdns").expect("path");
+    let discovery_thing = daemon
+        .bus()
+        .paths()
+        .register(
+            discovery_path.clone(),
+            vec![
+                totem_adapter_discovery::schemas::discovery_found(),
+                totem_adapter_discovery::schemas::discovery_lost(),
+            ],
+            Vec::new(),
+        )
+        .expect("mount test discovery thing");
+
+    let emit_found = |payload: &DiscoveryFoundPayload| {
+        let event = Event::fact(
+            discovery_thing,
+            discovery_path.clone(),
+            totem_adapter_discovery::schemas::discovery_found(),
+            serde_json::to_value(payload).expect("serialize found"),
+            PrincipalId::root(),
+            Origin::Adapter,
+        );
+        daemon.bus().emit(event).expect("emit discovery.found@1");
+    };
+
+    // 1. Public-only ESPHome mDNS advertisement must be rejected.
+    emit_found(&DiscoveryFoundPayload {
+        fingerprint: "fp-public".to_string(),
+        transport: DiscoveryTransport::Mdns,
+        scope: "lan".to_string(),
+        service_type: "_esphomelib._tcp.local.".to_string(),
+        instance_name: "public-node".to_string(),
+        host: Some("public-node.local".to_string()),
+        addresses: vec!["8.8.8.8".to_string(), "169.254.169.254".to_string()],
+        port: Some(6053),
+        location: None,
+        properties: BTreeMap::from([("board".to_string(), "esp32".to_string())]),
+        ttl_secs: 120,
+        first_seen: fixed_now,
+        last_seen: fixed_now,
+        expires_at: fixed_exp,
+        matched_adapters: Vec::new(),
+    });
+
+    // 2. Valid local ESPHome node with TXT records and Noise encryption.
+    emit_found(&DiscoveryFoundPayload {
+        fingerprint: "fp-attic".to_string(),
+        transport: DiscoveryTransport::Mdns,
+        scope: "lan".to_string(),
+        service_type: "_esphomelib._tcp".to_string(),
+        instance_name: "attic-node._esphomelib._tcp.local.".to_string(),
+        host: Some("attic-node.local".to_string()),
+        addresses: vec!["8.8.8.8".to_string(), "192.168.1.55".to_string()],
+        port: Some(6053),
+        location: None,
+        properties: BTreeMap::from([
+            ("mac".to_string(), "AA:BB:CC:DD:EE:FF".to_string()),
+            ("version".to_string(), "2025.3.0".to_string()),
+            ("board".to_string(), "esp32dev".to_string()),
+            ("platform".to_string(), "ESP32".to_string()),
+            ("friendly_name".to_string(), "Attic Sensor".to_string()),
+            (
+                "api_encryption".to_string(),
+                "Noise_NNpsk0_25519_ChaChaPoly_SHA256".to_string(),
+            ),
+        ]),
+        ttl_secs: 120,
+        first_seen: fixed_now,
+        last_seen: fixed_now,
+        expires_at: fixed_exp,
+        matched_adapters: Vec::new(),
+    });
+
+    // Wait for the mDNS bridge to surface the valid local node.
+    let nodes = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = daemon.discovered_esphome_nodes();
+            if !current.is_empty() {
+                return current;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ESPHome mDNS bridge surfaced local node");
+
+    assert_eq!(nodes.len(), 1, "public-only node must never be surfaced: {nodes:?}");
+    let node = &nodes[0];
+    assert_eq!(node.name, "attic-node");
+    assert_eq!(node.address, "192.168.1.55".parse::<IpAddr>().unwrap());
+    assert_eq!(node.port, 6053);
+    assert_eq!(node.mac.as_deref(), Some("aabbccddeeff"));
+    assert_eq!(node.version.as_deref(), Some("2025.3.0"));
+    assert_eq!(node.board.as_deref(), Some("esp32dev"));
+    assert_eq!(node.platform.as_deref(), Some("ESP32"));
+    assert_eq!(node.friendly_name.as_deref(), Some("Attic Sensor"));
+    assert_eq!(node.encryption, ApiEncryption::Noise);
+    assert!(node.requires_encryption_key());
+
+    // 3. discovery.lost@1 removes the discovered ESPHome node.
+    let lost = DiscoveryLostPayload {
+        fingerprint: "fp-attic".to_string(),
+        transport: DiscoveryTransport::Mdns,
+        scope: "lan".to_string(),
+        service_type: "_esphomelib._tcp".to_string(),
+        instance_name: "attic-node".to_string(),
+        reason: LostReason::TtlExpired,
+        matched_adapters: Vec::new(),
+        lost_at: fixed_exp,
+    };
+    let lost_event = Event::fact(
+        discovery_thing,
+        discovery_path,
+        totem_adapter_discovery::schemas::discovery_lost(),
+        serde_json::to_value(&lost).expect("serialize lost"),
+        PrincipalId::root(),
+        Origin::Adapter,
+    );
+    daemon.bus().emit(lost_event).expect("emit discovery.lost@1");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if daemon.discovered_esphome_nodes().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ESPHome mDNS bridge removed lost node");
+
+    daemon.shutdown().await.expect("daemon stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn totemd_check_and_config_round_trip_hue_allow_insecure_http() {
+    let home = TempHome::new("hue-insecure-http");
+
+    // 1. Default omits allow_insecure_http -> defaults to false, preserving pinned HTTPS.
+    let default_toml = r#"
+[daemon]
+data_dir = "/tmp/t"
+
+[hue]
+enabled = true
+base_url = "https://192.168.1.11"
+application_key = "${TOTEM_ROOT_TOKEN}"
+allowed_cidrs = ["192.168.1.11/32"]
+"#;
+    let parsed_default =
+        DaemonConfig::from_toml_str_with_env(default_toml, test_env).expect("default hue parses");
+    assert!(
+        !parsed_default.hue.expect("hue section").allow_insecure_http,
+        "hue.allow_insecure_http must default to false"
+    );
+
+    let default_cfg = home.write_config(
+        false,
+        r#"
+[hue]
+enabled = true
+base_url = "https://192.168.1.11"
+application_key = "${TOTEM_ROOT_TOKEN}"
+allowed_cidrs = ["192.168.1.11/32"]
+"#,
+    );
+    let (code, output) = home.run_check(&default_cfg).await;
+    assert_eq!(code, Some(0), "default Hue HTTPS config must pass check:\n{output}");
+
+    // 2. Explicit allow_insecure_http = true round-trips and passes totemd check.
+    let insecure_toml = r#"
+[daemon]
+data_dir = "/tmp/t"
+
+[hue]
+enabled = true
+base_url = "http://192.168.1.11"
+application_key = "${TOTEM_ROOT_TOKEN}"
+allowed_cidrs = ["192.168.1.11/32"]
+allow_insecure_http = true
+"#;
+    let parsed_insecure = DaemonConfig::from_toml_str_with_env(insecure_toml, test_env)
+        .expect("explicit allow_insecure_http parses");
+    assert!(
+        parsed_insecure.hue.expect("hue section").allow_insecure_http,
+        "hue.allow_insecure_http = true must round-trip"
+    );
+
+    let insecure_cfg = home.write_config(
+        false,
+        r#"
+[hue]
+enabled = true
+base_url = "http://192.168.1.11"
+application_key = "${TOTEM_ROOT_TOKEN}"
+allowed_cidrs = ["192.168.1.11/32"]
+allow_insecure_http = true
+"#,
+    );
+    let (code, output) = home.run_check(&insecure_cfg).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "Hue config with allow_insecure_http = true must pass check:\n{output}"
+    );
 }

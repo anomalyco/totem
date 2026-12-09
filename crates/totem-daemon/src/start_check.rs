@@ -216,7 +216,12 @@ pub fn integration_definitions(id: &str, config: &DaemonConfig) -> Option<Vec<Sc
         "weather" => vec![totem_adapter_weather::host::weather_schema()],
         "wiz" => totem_adapter_wiz::schemas::wiz_schemas(),
         "wled" => totem_adapter_wled::schemas::wled_schemas(),
-        "zigbee" => totem_adapter_zigbee::schemas::zigbee_schemas(),
+        "zigbee" => match config.zigbee.as_ref().map(|zigbee| zigbee.mode) {
+            Some(crate::config::ZigbeeMode::Native) => {
+                totem_adapter_zigbee::schemas::zigbee_schemas()
+            }
+            _ => totem_adapter_zigbee::schemas::zigbee_schemas(),
+        },
         "zwave" => totem_adapter_zwave::schemas::zwave_schemas(),
         _ => return None,
     })
