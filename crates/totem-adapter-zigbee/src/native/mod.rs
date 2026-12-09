@@ -21,8 +21,9 @@ pub use adapter::{
     DEFAULT_NATIVE_NETWORK_UP_TIMEOUT,
 };
 pub use project::{
-    capabilities_from_endpoints, device_slug, encode_command, ias_zone_capability, NativeProjector,
-    NativeZclAction, ProjectedOutput, ProjectedThing, ProjectionError, ResolvedCommand,
+    capabilities_from_endpoints, device_slug, encode_command, encode_identify_command,
+    ias_zone_capability, NativeProjector, NativeZclAction, ProjectedOutput, ProjectedThing,
+    ProjectionError, ResolvedCommand,
 };
 pub use vault_network::{
     NetworkSlotName, StoredNetwork, VaultNetworkError, VaultNetworkStore,

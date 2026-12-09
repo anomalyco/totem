@@ -36,8 +36,8 @@ use totem_zigbee::ids::{
 };
 use totem_zigbee::zcl::clusters::{
     self, ClusterCommand, ClusterNotification, ColorCommand, DoorLockCommand, EnrollResponseCode,
-    Hue, IasZoneCommand, Level, LevelCommand, Mireds, OnOffCommand, Percent, Saturation,
-    TransitionTime, WindowCoveringCommand, ZoneStatus, ZoneType,
+    Hue, IasZoneCommand, IdentifyCommand, Level, LevelCommand, Mireds, OnOffCommand, Percent,
+    Saturation, TransitionTime, WindowCoveringCommand, ZoneStatus, ZoneType,
 };
 use totem_zigbee::zcl::{
     AttributeRecord, FrameType, GlobalCommand, ReadAttributeResult, ZclDirection, ZclFrame,
@@ -1643,6 +1643,221 @@ async fn critical_cover_thermostat_sensors_and_ias_zones_work_over_ezsp_v14() {
         .await
         .expect("availability down fact");
     assert_eq!(down_fact.payload, json!({ "status": "down" }));
+
+    ncp.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_zigbee_identify_exposes_schema_for_cluster_0003_and_dispatches_zcl_frame() {
+    let vault = Arc::new(VaultStore::in_memory());
+    let bulb_eui = eui("00:17:88:01:0b:cc:00:01");
+    let sensor_eui = eui("00:17:88:01:0b:cc:00:02");
+    let plain_eui = eui("00:17:88:01:0b:cc:00:03");
+
+    let bulb_slug = device_slug(bulb_eui);
+    let sensor_slug = device_slug(sensor_eui);
+    let plain_slug = device_slug(plain_eui);
+
+    let harness = TestHarness::new();
+    let (host_stream, ncp_stream) = tokio::io::duplex(4096);
+    let mut ncp = SimNcpHandle::spawn(ncp_stream, 14, false);
+
+    let config = NativeZigbeeConfig::new().with_initial_network(sample_network());
+    let adapter = Arc::new(
+        NativeZigbeeAdapter::new(config, Arc::clone(&vault), host_stream).expect("build adapter"),
+    );
+    let mounted: Arc<dyn Adapter> = adapter.clone();
+    tokio::time::timeout(TEST_TIMEOUT, harness.mount_adapter(mounted))
+        .await
+        .expect("mount timeout")
+        .expect("mount");
+    tokio::time::timeout(TEST_TIMEOUT, adapter.wait_ready())
+        .await
+        .expect("ready timeout")
+        .expect("ready");
+    tokio::time::timeout(TEST_TIMEOUT, adapter.wait_network_up())
+        .await
+        .expect("net up timeout")
+        .expect("net up");
+
+    let bulb_node = node(0x3101);
+    let sensor_node = node(0x3102);
+    let plain_node = node(0x3103);
+
+    ncp.join(FakeDevice {
+        eui64: bulb_eui,
+        node: bulb_node,
+        endpoints: vec![SimpleDescriptor {
+            endpoint: ep(1),
+            profile: ProfileId::HOME_AUTOMATION,
+            device_id: 0x0101,
+            device_version: 1,
+            input_clusters: vec![
+                clusters::BASIC,
+                clusters::IDENTIFY,
+                clusters::ON_OFF,
+                clusters::LEVEL_CONTROL,
+            ],
+            output_clusters: Vec::new(),
+        }],
+        ias_zone_type: None,
+    })
+    .await;
+    ncp.join(FakeDevice {
+        eui64: sensor_eui,
+        node: sensor_node,
+        endpoints: vec![SimpleDescriptor {
+            endpoint: ep(1),
+            profile: ProfileId::HOME_AUTOMATION,
+            device_id: 0x0302,
+            device_version: 1,
+            input_clusters: vec![
+                clusters::BASIC,
+                clusters::IDENTIFY,
+                clusters::TEMPERATURE_MEASUREMENT,
+            ],
+            output_clusters: Vec::new(),
+        }],
+        ias_zone_type: None,
+    })
+    .await;
+    ncp.join(FakeDevice {
+        eui64: plain_eui,
+        node: plain_node,
+        endpoints: vec![SimpleDescriptor {
+            endpoint: ep(1),
+            profile: ProfileId::HOME_AUTOMATION,
+            device_id: 0x0100,
+            device_version: 1,
+            input_clusters: vec![clusters::BASIC, clusters::ON_OFF],
+            output_clusters: Vec::new(),
+        }],
+        ias_zone_type: None,
+    })
+    .await;
+
+    for target in [bulb_eui, sensor_eui, plain_eui] {
+        wait_for_interview(&adapter, target).await;
+    }
+
+    let identify_schema = totem_adapter_sdk::schemas::identify_request();
+    let paths = harness.bus().paths();
+
+    let bulb_sw_path = format!("/zigbee/{bulb_slug}/switch");
+    let bulb_br_path = format!("/zigbee/{bulb_slug}/brightness");
+    let sensor_temp_path = format!("/zigbee/{sensor_slug}/temperature");
+    let plain_sw_path = format!("/zigbee/{plain_slug}/switch");
+
+    for path in [&bulb_sw_path, &bulb_br_path, &sensor_temp_path] {
+        let tid = paths
+            .resolve(&totem_adapter_sdk::totem_core::Path::new(path).unwrap())
+            .unwrap_or_else(|| panic!("{path} must be mounted"));
+        let rec = paths.get(tid).unwrap();
+        assert!(
+            rec.schemas_accepted.contains(&identify_schema),
+            "{path} must accept identify.request@1"
+        );
+        assert!(
+            !rec.schemas_emitted.contains(&identify_schema),
+            "{path} must not emit identify.request@1 as a state schema"
+        );
+    }
+
+    let plain_tid = paths
+        .resolve(&totem_adapter_sdk::totem_core::Path::new(&plain_sw_path).unwrap())
+        .expect("plain switch mounted");
+    assert!(
+        !paths
+            .get(plain_tid)
+            .unwrap()
+            .schemas_accepted
+            .contains(&identify_schema),
+        "endpoint without cluster 0x0003 must not accept identify.request@1"
+    );
+
+    // 1. Explicit duration_s = 15 on bulb -> ZCL Identify 0x0003 / 0x00 with [0x0f, 0x00].
+    let ack = tokio::time::timeout(
+        TEST_TIMEOUT,
+        harness.request(&bulb_sw_path, identify_schema.clone(), json!({ "duration_s": 15 })),
+    )
+    .await
+    .expect("identify timeout")
+    .expect("identify ack");
+    assert_eq!(ack.schema, schema("adapter.ack@1"));
+
+    let zcl = ncp.next_zcl().await;
+    assert_eq!(zcl.destination, bulb_node);
+    assert_eq!(zcl.endpoint, ep(1));
+    assert_eq!(zcl.cluster, clusters::IDENTIFY);
+    assert_eq!(zcl.frame.header.frame_type, FrameType::ClusterSpecific);
+    assert_eq!(zcl.frame.header.command.get(), 0x00);
+    assert_eq!(zcl.frame.payload, 15u16.to_le_bytes());
+    assert_eq!(
+        ClusterCommand::decode(zcl.cluster, zcl.frame.header.command, &zcl.frame.payload)
+            .expect("decode identify"),
+        ClusterCommand::Identify(IdentifyCommand::Identify { identify_time: 15 })
+    );
+
+    // 2. Omitted duration_s defaults to 10s on sensor endpoint supporting 0x0003.
+    let ack = tokio::time::timeout(
+        TEST_TIMEOUT,
+        harness.request(&sensor_temp_path, identify_schema.clone(), json!({})),
+    )
+    .await
+    .expect("sensor identify timeout")
+    .expect("sensor identify ack");
+    assert_eq!(ack.schema, schema("adapter.ack@1"));
+
+    let zcl = ncp.next_zcl().await;
+    assert_eq!(zcl.destination, sensor_node);
+    assert_eq!(zcl.endpoint, ep(1));
+    assert_eq!(zcl.cluster, clusters::IDENTIFY);
+    assert_eq!(zcl.frame.payload, 10u16.to_le_bytes());
+    assert_eq!(
+        ClusterCommand::decode(zcl.cluster, zcl.frame.header.command, &zcl.frame.payload)
+            .expect("decode sensor identify"),
+        ClusterCommand::Identify(IdentifyCommand::Identify { identify_time: 10 })
+    );
+
+    // 3. Invalid durations fail with adapter.error@1 and send no ZCL frame.
+    for bad in [
+        json!({ "duration_s": 0 }),
+        json!({ "duration_s": 61 }),
+        json!({ "duration_s": -1 }),
+        json!({ "duration_s": "10" }),
+        json!({ "duration_s": 5.5 }),
+    ] {
+        let err = tokio::time::timeout(
+            TEST_TIMEOUT,
+            harness.request(&bulb_sw_path, identify_schema.clone(), bad.clone()),
+        )
+        .await
+        .expect("bad identify timeout")
+        .expect("bad identify response");
+        assert_eq!(
+            err.schema,
+            schema("adapter.error@1"),
+            "expected adapter.error@1 for {bad}"
+        );
+    }
+
+    // 4. Endpoint without 0x0003 rejects identify.request@1 cleanly.
+    let err = tokio::time::timeout(
+        TEST_TIMEOUT,
+        harness.request(&plain_sw_path, identify_schema, json!({ "duration_s": 10 })),
+    )
+    .await
+    .expect("plain identify timeout")
+    .expect("plain identify response");
+    assert_eq!(err.schema, schema("adapter.error@1"));
+
+    // Confirm no spurious ZCL frames were emitted for the rejected requests.
+    assert!(
+        tokio::time::timeout(NO_EVENT_TIMEOUT, ncp.zcl_rx.recv())
+            .await
+            .is_err(),
+        "rejected identify requests must send no ZCL frames"
+    );
 
     ncp.shutdown().await;
 }

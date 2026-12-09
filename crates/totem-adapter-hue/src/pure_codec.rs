@@ -17,13 +17,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use totem_adapter_sdk::{BrightnessState, ColorTempState, SdkError, SwitchState};
+use totem_adapter_sdk::{
+    BrightnessState, ColorTempState, IdentifyDuration, IdentifyRequest, SdkError, SwitchState,
+};
 
 use crate::clip::{
     color_temp_to_mirek, extract_state_facts, hue_brightness_to_level, level_to_hue_brightness,
     mirek_to_color_temp_state, short_id_suffix, slugify_segment, ClipColor, ClipColorTemperature,
-    ClipDevice, ClipDimming, ClipEventContainer, ClipEventItem, ClipLight, ClipLightUpdate,
-    ClipMirekSchema, ClipOn, ClipRoom, ClipSceneUpdate,
+    ClipDevice, ClipDeviceIdentifyUpdate, ClipDimming, ClipEventContainer, ClipEventItem,
+    ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipRoom, ClipSceneUpdate,
 };
 use crate::color::{hs_to_xy, xy_to_hs, ColorGamut, HueSaturation, Mirek};
 use crate::readings::{
@@ -75,6 +77,8 @@ const CODE_NOT_FOUND: &str = "resource_not_found";
 const CODE_UNSUPPORTED: &str = "unsupported_capability";
 /// Error code returned when a `color@1` request is off the colour scale or incomplete.
 const CODE_INVALID_COLOR: &str = "invalid_color";
+/// Error code returned when an `identify.request@1` payload carries an invalid duration.
+const CODE_INVALID_IDENTIFY: &str = "invalid_identify_duration";
 
 /// Upper bound on how many CLIP v2 resources of one collection (`device`, `room`, `light`)
 /// this projection tracks. Resources beyond it are skipped, in bridge order.
@@ -175,17 +179,26 @@ pub enum HueSchema {
     Button,
     /// `name@1`.
     Name,
+    /// `identify.request@1`.
+    Identify,
 }
 
 impl HueSchema {
-    /// Whether a Thing publishing this schema also takes requests for it.
+    /// Whether a Thing carrying this schema takes requests for it.
     ///
     /// Sensor readings and button presses are reported, never commanded.
     pub fn is_controllable(self) -> bool {
         matches!(
             self,
-            Self::Switch | Self::Brightness | Self::ColorTemp | Self::Color
+            Self::Switch | Self::Brightness | Self::ColorTemp | Self::Color | Self::Identify
         )
+    }
+
+    /// Whether a Thing carrying this schema emits state or event facts for it.
+    ///
+    /// `Identify` is a request-only schema (`identify.request@1`) and is never emitted as state.
+    pub fn is_emitted(self) -> bool {
+        !matches!(self, Self::Identify)
     }
 }
 
@@ -214,6 +227,8 @@ pub enum HueFact {
     Button(ButtonPress),
     /// `name@1` UTF-8 display name payload.
     Name(String),
+    /// Confirmed `identify.request@1` payload.
+    Identify(IdentifyRequest),
 }
 
 /// Cleans a UTF-8 Hue resource display name for `name@1`: removes control characters, trims
@@ -238,6 +253,8 @@ fn clean_display_name(raw: &str) -> Option<String> {
 /// CLIP v2 resource collection an outbound `PUT` targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HueResourceType {
+    /// `/clip/v2/resource/device/{id}`.
+    Device,
     /// `/clip/v2/resource/light/{id}`.
     Light,
     /// `/clip/v2/resource/grouped_light/{id}`.
@@ -250,6 +267,7 @@ impl HueResourceType {
     /// Returns the CLIP v2 path segment for this resource collection.
     pub fn as_path_segment(self) -> &'static str {
         match self {
+            Self::Device => DEVICE_RTYPE,
             Self::Light => LIGHT_RTYPE,
             Self::GroupedLight => GROUPED_LIGHT_RTYPE,
             Self::Scene => SCENE_RTYPE,
@@ -282,6 +300,13 @@ pub enum HueEffect {
         resource_id: String,
         /// Request body.
         update: ClipLightUpdate,
+    },
+    /// `PUT /clip/v2/resource/device/{id}` identify request against the bridge.
+    PutDeviceIdentify {
+        /// CLIP v2 device id.
+        resource_id: String,
+        /// Request body.
+        update: ClipDeviceIdentifyUpdate,
     },
     /// `PUT /clip/v2/resource/scene/{id}` against the bridge.
     PutScene {
@@ -352,6 +377,13 @@ pub enum HueInput {
         hue: Option<f64>,
         /// Desired saturation, `0.0..=1.0`.
         saturation: Option<f64>,
+    },
+    /// An outbound `identify.request@1` request.
+    IdentifyRequest {
+        /// Totem path the request targets.
+        path: String,
+        /// Raw JSON payload validated with the SDK identify duration helper.
+        payload: serde_json::Value,
     },
     /// Sensor, button and scene resources from
     /// `GET /clip/v2/resource/{motion,temperature,light_level,device_power,button,contact,scene}`,
@@ -473,6 +505,7 @@ impl LightColor {
 #[derive(Debug, Clone)]
 struct HueLight {
     id: String,
+    owner_device_id: Option<String>,
     path: String,
     room_id: Option<String>,
     dimmable: bool,
@@ -766,6 +799,19 @@ impl HueState {
         self.devices.insert(device.id.clone(), device);
     }
 
+    fn find_device_claiming_light(&self, light_id: &str) -> Option<String> {
+        for (device_id, device) in &self.devices {
+            let claims_light = device
+                .services
+                .iter()
+                .any(|service| service.rtype == LIGHT_RTYPE && service.rid == light_id);
+            if claims_light && is_valid_resource_id(device_id) {
+                return Some(device_id.clone());
+            }
+        }
+        None
+    }
+
     fn resolve_light_room(&self, light: &ClipLight) -> Option<String> {
         if let Some(owner) = &light.owner {
             if owner.rtype == DEVICE_RTYPE {
@@ -944,6 +990,11 @@ impl HueState {
             }
         };
 
+        let owner_device_id = light
+            .owner
+            .as_ref()
+            .filter(|owner| owner.rtype == DEVICE_RTYPE && is_valid_resource_id(&owner.rid))
+            .map(|owner| owner.rid.clone());
         let dimmable = light.dimming.is_some();
         let color_temp_bounds = light
             .color_temperature
@@ -961,6 +1012,7 @@ impl HueState {
             schemas.push(HueSchema::Color);
         }
         schemas.push(HueSchema::Name);
+        schemas.push(HueSchema::Identify);
 
         effects.push(HueEffect::MountThing {
             path: path.clone(),
@@ -972,6 +1024,7 @@ impl HueState {
             light.id.clone(),
             HueLight {
                 id: light.id.clone(),
+                owner_device_id,
                 path: path.clone(),
                 room_id,
                 dimmable,
@@ -1146,6 +1199,7 @@ impl HueState {
         }
         let mut schemas: Vec<HueSchema> = kinds.into_iter().map(ServiceKind::schema).collect();
         schemas.push(HueSchema::Name);
+        schemas.push(HueSchema::Identify);
 
         let slug_source = self
             .devices
@@ -1692,6 +1746,7 @@ enum PlannedTarget {
     /// One mounted light.
     Light {
         id: String,
+        owner_device_id: Option<String>,
         dimmable: bool,
         color_temp_bounds: Option<ClipMirekSchema>,
     },
@@ -1701,8 +1756,8 @@ enum PlannedTarget {
     RoomLights(Vec<HueLight>),
     /// A bridge scene, by id.
     Scene { id: String },
-    /// A sensor or remote: it reports, it cannot be commanded.
-    Sensor,
+    /// A sensor or remote device, by its Hue `device` resource id.
+    Sensor { device_id: String },
 }
 
 fn unsupported_target(path: &str, what: &str) -> HueEffect {
@@ -1853,8 +1908,13 @@ fn plan_target(state: &HueState, path: &str) -> Result<PlannedTarget, HueEffect>
                     format!("Hue light '{light_id}' is no longer mounted"),
                 ));
             };
+            let owner_device_id = light
+                .owner_device_id
+                .clone()
+                .or_else(|| state.find_device_claiming_light(&light.id));
             Ok(PlannedTarget::Light {
                 id: light.id.clone(),
+                owner_device_id,
                 dimmable: light.dimmable,
                 color_temp_bounds: light.color_temp_bounds,
             })
@@ -1885,7 +1945,9 @@ fn plan_target(state: &HueState, path: &str) -> Result<PlannedTarget, HueEffect>
                 ))
             }
         }
-        HueTarget::SensorDevice(_) => Ok(PlannedTarget::Sensor),
+        HueTarget::SensorDevice(device_id) => Ok(PlannedTarget::Sensor {
+            device_id: device_id.clone(),
+        }),
     }
 }
 
@@ -1931,7 +1993,7 @@ fn plan_switch(state: &HueState, path: &str, on: bool) -> Vec<HueEffect> {
                 update: ClipSceneUpdate::recall_active(),
             });
         }
-        PlannedTarget::Sensor => return vec![unsupported_target(path, "switch@1")],
+        PlannedTarget::Sensor { .. } => return vec![unsupported_target(path, "switch@1")],
     }
     effects.push(HueEffect::Confirmed {
         fact: HueFact::Switch(SwitchState { on }),
@@ -1986,7 +2048,7 @@ fn plan_brightness(state: &HueState, path: &str, level: f64) -> Vec<HueEffect> {
                 });
             }
         }
-        PlannedTarget::Scene { .. } | PlannedTarget::Sensor => {
+        PlannedTarget::Scene { .. } | PlannedTarget::Sensor { .. } => {
             return vec![unsupported_target(path, "brightness@1")];
         }
     }
@@ -2100,7 +2162,7 @@ fn plan_color_temp(
                 )],
             }
         }
-        PlannedTarget::Scene { .. } | PlannedTarget::Sensor => {
+        PlannedTarget::Scene { .. } | PlannedTarget::Sensor { .. } => {
             vec![unsupported_target(path, "color_temp@1")]
         }
     }
@@ -2241,9 +2303,57 @@ fn plan_color(
             });
             effects
         }
-        PlannedTarget::Scene { .. } | PlannedTarget::Sensor => {
+        PlannedTarget::Scene { .. } | PlannedTarget::Sensor { .. } => {
             vec![unsupported_target(path, "color@1")]
         }
+    }
+}
+
+fn plan_identify(state: &HueState, path: &str, payload: &serde_json::Value) -> Vec<HueEffect> {
+    let duration_s = match IdentifyDuration::from_payload(payload) {
+        Ok(duration) => duration,
+        Err(err) => return vec![reject(CODE_INVALID_IDENTIFY, err.to_string())],
+    };
+    let target = match plan_target(state, path) {
+        Ok(target) => target,
+        Err(rejected) => return vec![rejected],
+    };
+    match target {
+        PlannedTarget::Light {
+            id,
+            owner_device_id,
+            ..
+        } => {
+            let put = match owner_device_id {
+                Some(device_id) => HueEffect::PutDeviceIdentify {
+                    resource_id: device_id,
+                    update: ClipDeviceIdentifyUpdate::identify(),
+                },
+                None => HueEffect::PutClip {
+                    resource_type: HueResourceType::Light,
+                    resource_id: id,
+                    update: ClipLightUpdate::alert_breathe(),
+                },
+            };
+            vec![
+                put,
+                HueEffect::Confirmed {
+                    fact: HueFact::Identify(IdentifyRequest { duration_s }),
+                },
+            ]
+        }
+        PlannedTarget::Sensor { device_id } => vec![
+            HueEffect::PutDeviceIdentify {
+                resource_id: device_id,
+                update: ClipDeviceIdentifyUpdate::identify(),
+            },
+            HueEffect::Confirmed {
+                fact: HueFact::Identify(IdentifyRequest { duration_s }),
+            },
+        ],
+        PlannedTarget::RoomGrouped { .. }
+        | PlannedTarget::RoomLights(_)
+        | PlannedTarget::Scene { .. } => vec![unsupported_target(path, "identify.request@1")],
     }
 }
 
@@ -2267,6 +2377,7 @@ fn apply(state: &mut HueState, input: HueInput) -> Vec<HueEffect> {
             hue,
             saturation,
         } => plan_color(state, &path, hue, saturation),
+        HueInput::IdentifyRequest { path, payload } => plan_identify(state, &path, &payload),
         HueInput::DiscoveredServices { resources } => state.reduce_discovered_services(resources),
         HueInput::Forget { path } => {
             state.forget_path(&path);
@@ -3266,12 +3377,18 @@ mod tests {
                 HueSchema::Temperature,
                 HueSchema::Illuminance,
                 HueSchema::Battery,
-                HueSchema::Name
+                HueSchema::Name,
+                HueSchema::Identify
             ])
         );
         assert_eq!(
             schemas_at(&effects, "/hue/sensors/bedside-dimmer"),
-            Some(vec![HueSchema::Battery, HueSchema::Button, HueSchema::Name])
+            Some(vec![
+                HueSchema::Battery,
+                HueSchema::Button,
+                HueSchema::Name,
+                HueSchema::Identify
+            ])
         );
         assert!(!HueSchema::Motion.is_controllable());
         assert!(!HueSchema::Button.is_controllable());
@@ -3486,7 +3603,7 @@ mod tests {
         });
         assert_eq!(
             schemas_at(&effects, "/hue/sensors/front-door"),
-            Some(vec![HueSchema::Contact, HueSchema::Name])
+            Some(vec![HueSchema::Contact, HueSchema::Name, HueSchema::Identify])
         );
         assert_eq!(
             facts_at(&effects, "/hue/sensors/front-door"),
@@ -3655,7 +3772,8 @@ mod tests {
                 HueSchema::Switch,
                 HueSchema::Brightness,
                 HueSchema::Color,
-                HueSchema::Name
+                HueSchema::Name,
+                HueSchema::Identify
             ])
         );
         let facts = facts_at(&effects, "/hue/lights/strip");
@@ -3937,5 +4055,152 @@ mod tests {
             .contains(&HueFact::Name("Åsa Lamp".to_string())));
         assert!(facts_at(&sse_effects, "/hue/rooms/kitchen")
             .contains(&HueFact::Name("Café".to_string())));
+    }
+
+    #[test]
+    fn identify_targets_owner_device_falls_back_to_light_alert_and_validates_duration() {
+        let mut reducer = HueReducer::new("/hue");
+        let effects = reducer.reduce(HueInput::Discovered {
+            devices: vec![
+                device("dev-owned", "Owned Device", Some("light-owned")),
+                device("dev-claimed", "Claimed Device", Some("light-claimed")),
+                device("dev-sensor", "Hall Sensor", None),
+            ],
+            rooms: vec![room("room-1", "Living", &["dev-owned"], Some("gl-1"))],
+            lights: vec![
+                light("light-owned", "Desk Lamp", Some("dev-owned")),
+                light("light-claimed", "Claimed Lamp", None),
+                light("light-orphan", "Orphan Lamp", None),
+            ],
+        });
+        assert!(HueSchema::Identify.is_controllable());
+        assert!(!HueSchema::Identify.is_emitted());
+        assert!(schemas_at(&effects, "/hue/rooms/living/desk-lamp")
+            .is_some_and(|s| s.contains(&HueSchema::Identify)));
+        assert!(schemas_at(&effects, "/hue/lights/orphan-lamp")
+            .is_some_and(|s| s.contains(&HueSchema::Identify)));
+        assert!(schemas_at(&effects, "/hue/rooms/living")
+            .is_some_and(|s| !s.contains(&HueSchema::Identify)));
+
+        let sensor_effects = reducer.reduce(HueInput::DiscoveredServices {
+            resources: vec![clip_item(serde_json::json!({
+                "id": "svc-motion-1",
+                "type": "motion",
+                "owner": { "rid": "dev-sensor", "rtype": "device" },
+                "motion": { "motion": false }
+            }))],
+        });
+        assert!(schemas_at(&sensor_effects, "/hue/sensors/hall-sensor")
+            .is_some_and(|s| s.contains(&HueSchema::Identify)));
+
+        // 1. Light with explicit owner device RID -> PUT /clip/v2/resource/device/<owner_rid>
+        let owned = reducer.reduce(HueInput::IdentifyRequest {
+            path: "/hue/rooms/living/desk-lamp".to_string(),
+            payload: serde_json::json!({ "duration_s": 15 }),
+        });
+        assert_eq!(
+            owned,
+            vec![
+                HueEffect::PutDeviceIdentify {
+                    resource_id: "dev-owned".to_string(),
+                    update: ClipDeviceIdentifyUpdate::identify(),
+                },
+                HueEffect::Confirmed {
+                    fact: HueFact::Identify(IdentifyRequest {
+                        duration_s: IdentifyDuration::new(15).unwrap(),
+                    }),
+                },
+            ]
+        );
+
+        // 2. Light claimed via device.services (owner absent on light) -> PUT device/<owner_rid>
+        let claimed = reducer.reduce(HueInput::IdentifyRequest {
+            path: "/hue/lights/claimed-lamp".to_string(),
+            payload: serde_json::json!({}),
+        });
+        assert_eq!(
+            claimed,
+            vec![
+                HueEffect::PutDeviceIdentify {
+                    resource_id: "dev-claimed".to_string(),
+                    update: ClipDeviceIdentifyUpdate::identify(),
+                },
+                HueEffect::Confirmed {
+                    fact: HueFact::Identify(IdentifyRequest::default()),
+                },
+            ]
+        );
+
+        // 3. Light with no owner device RID -> fallback PUT /clip/v2/resource/light/<light_rid> alert.breathe
+        let orphan = reducer.reduce(HueInput::IdentifyRequest {
+            path: "/hue/lights/orphan-lamp".to_string(),
+            payload: serde_json::json!({ "duration_s": 5 }),
+        });
+        assert_eq!(
+            orphan,
+            vec![
+                HueEffect::PutClip {
+                    resource_type: HueResourceType::Light,
+                    resource_id: "light-orphan".to_string(),
+                    update: ClipLightUpdate::alert_breathe(),
+                },
+                HueEffect::Confirmed {
+                    fact: HueFact::Identify(IdentifyRequest {
+                        duration_s: IdentifyDuration::new(5).unwrap(),
+                    }),
+                },
+            ]
+        );
+
+        // 4. Sensor device Thing has an owner device RID -> PUT device/<device_rid>
+        let sensor = reducer.reduce(HueInput::IdentifyRequest {
+            path: "/hue/sensors/hall-sensor".to_string(),
+            payload: serde_json::json!({ "duration_s": 10 }),
+        });
+        assert_eq!(
+            sensor,
+            vec![
+                HueEffect::PutDeviceIdentify {
+                    resource_id: "dev-sensor".to_string(),
+                    update: ClipDeviceIdentifyUpdate::identify(),
+                },
+                HueEffect::Confirmed {
+                    fact: HueFact::Identify(IdentifyRequest {
+                        duration_s: IdentifyDuration::new(10).unwrap(),
+                    }),
+                },
+            ]
+        );
+
+        // 5. Invalid durations are rejected without emitting any PUT effect.
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!({ "duration_s": 0 }),
+            serde_json::json!({ "duration_s": 61 }),
+            serde_json::json!({ "duration_s": -5 }),
+            serde_json::json!({ "duration_s": 10.5 }),
+            serde_json::json!({ "duration_s": "10" }),
+            serde_json::json!({ "duration_s": true }),
+        ] {
+            let rejected = reducer.reduce(HueInput::IdentifyRequest {
+                path: "/hue/rooms/living/desk-lamp".to_string(),
+                payload: bad,
+            });
+            assert_eq!(
+                rejection(&rejected).map(|(code, _)| code),
+                Some(CODE_INVALID_IDENTIFY.to_string())
+            );
+            assert_eq!(rejected.len(), 1);
+        }
+
+        // 6. Room does not support identify.request@1.
+        let room_rejected = reducer.reduce(HueInput::IdentifyRequest {
+            path: "/hue/rooms/living".to_string(),
+            payload: serde_json::json!({ "duration_s": 10 }),
+        });
+        assert_eq!(
+            rejection(&room_rejected).map(|(code, _)| code),
+            Some(CODE_UNSUPPORTED.to_string())
+        );
     }
 }

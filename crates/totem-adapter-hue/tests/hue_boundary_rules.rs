@@ -129,6 +129,8 @@ const SHELL_FORBIDDEN: &[&str] = &[
     "ClipLightUpdate::switch",
     "ClipLightUpdate::brightness",
     "ClipLightUpdate::color_temp",
+    "ClipLightUpdate::alert_breathe",
+    "ClipDeviceIdentifyUpdate::identify",
     "slugify_segment",
     "short_id_suffix",
     "extract_state_facts",
@@ -220,6 +222,8 @@ const CLIP_FORBIDDEN: &[&str] = &[
 const PURE_SDK_IMPORTS: &[&str] = &[
     "BrightnessState",
     "ColorTempState",
+    "IdentifyDuration",
+    "IdentifyRequest",
     "SdkError",
     "SwitchState",
 ];
@@ -231,6 +235,7 @@ const PURE_REQUIRED_FUNCTIONS: &[&str] = &[
     "fn plan_switch",
     "fn plan_brightness",
     "fn plan_color_temp",
+    "fn plan_identify",
 ];
 
 /// The clippy lints `src/lib.rs` must deny on the `pure_codec` module declaration.
@@ -1048,35 +1053,61 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
                     HueSchema::Brightness,
                     HueSchema::ColorTemp,
                     HueSchema::Name,
+                    HueSchema::Identify,
                 ],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-alpha/floor-lamp".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+                schemas: vec![
+                    HueSchema::Switch,
+                    HueSchema::Brightness,
+                    HueSchema::Name,
+                    HueSchema::Identify,
+                ],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/hall-bulb".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+                schemas: vec![
+                    HueSchema::Switch,
+                    HueSchema::Brightness,
+                    HueSchema::Name,
+                    HueSchema::Identify,
+                ],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/nook-bulb".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+                schemas: vec![
+                    HueSchema::Switch,
+                    HueSchema::Brightness,
+                    HueSchema::Name,
+                    HueSchema::Identify,
+                ],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/sill-bulb".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Name],
+                schemas: vec![HueSchema::Switch, HueSchema::Name, HueSchema::Identify],
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-alpha/shared-lamp".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+                schemas: vec![
+                    HueSchema::Switch,
+                    HueSchema::Brightness,
+                    HueSchema::Name,
+                    HueSchema::Identify,
+                ],
             },
             HueEffect::MountThing {
                 path: "/hue/lights/standalone-lamp".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Name],
+                schemas: vec![HueSchema::Switch, HueSchema::Name, HueSchema::Identify],
             },
             HueEffect::MountThing {
                 path: "/hue/lights/standalone-lamp-ghtdup".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+                schemas: vec![
+                    HueSchema::Switch,
+                    HueSchema::Brightness,
+                    HueSchema::Name,
+                    HueSchema::Identify,
+                ],
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-alpha".to_string(),
@@ -1216,7 +1247,12 @@ fn golden_trace() -> Vec<Vec<HueEffect>> {
             },
             HueEffect::MountThing {
                 path: "/hue/rooms/zone-beta/accent-lamp".to_string(),
-                schemas: vec![HueSchema::Switch, HueSchema::Brightness, HueSchema::Name],
+                schemas: vec![
+                    HueSchema::Switch,
+                    HueSchema::Brightness,
+                    HueSchema::Name,
+                    HueSchema::Identify,
+                ],
             },
             HueEffect::EmitFact {
                 path: "/hue/rooms/zone-beta/accent-lamp".to_string(),
@@ -1890,12 +1926,13 @@ fn schema_and_fact_shapes_are_stable() {
             HueSchema::Switch,
             HueSchema::Brightness,
             HueSchema::ColorTemp,
-            HueSchema::Name
+            HueSchema::Name,
+            HueSchema::Identify
         ])
     );
     assert_eq!(
         schemas_for("/hue/lights/standalone-lamp"),
-        Some(vec![HueSchema::Switch, HueSchema::Name])
+        Some(vec![HueSchema::Switch, HueSchema::Name, HueSchema::Identify])
     );
 
     // Facts are emitted name, then switch, brightness, and colour temperature, per light.

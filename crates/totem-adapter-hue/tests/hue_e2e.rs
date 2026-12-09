@@ -246,6 +246,29 @@ async fn start_mock_hue_bridge() -> (String, MockHueBridge) {
             ),
         )
         .route(
+            "/clip/v2/resource/device/{id}",
+            put(
+                |State(st): State<MockHueBridge>,
+                 headers: HeaderMap,
+                 AxumPath(id): AxumPath<String>,
+                 Json(body): Json<Value>| async move {
+                    if let Err(code) = st.verify_key(&headers) {
+                        return code.into_response();
+                    }
+                    st.recorded_puts.lock().push(RecordedPut {
+                        resource_type: "device".to_string(),
+                        resource_id: id.clone(),
+                        body,
+                    });
+                    Json(json!({
+                        "errors": [],
+                        "data": [{ "rid": id, "rtype": "device" }]
+                    }))
+                    .into_response()
+                },
+            ),
+        )
+        .route(
             "/clip/v2/resource/grouped_light/{id}",
             put(
                 |State(st): State<MockHueBridge>,
@@ -812,6 +835,160 @@ async fn hue_unauthorized_principal_is_rejected_by_totem_core_grants() {
             body: json!({ "dimming": { "brightness": 25.0 } }),
         }]
     );
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn hue_identify_targets_owner_device_falls_back_to_light_alert_and_rejects_invalid_duration() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    let harness = TestHarness::new();
+
+    let hue = HueAdapter::build(
+        HueAdapterConfig::new(base_url, TEST_APP_KEY)
+            .with_sse_backoff(Duration::from_millis(20), Duration::from_millis(100)),
+    )
+    .unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    bridge.wait_sse_connected().await;
+    harness.drain_events();
+
+    // Light mounted with an owner device RID accepts identify.request@1 and does not emit it.
+    let paths = harness.bus().paths();
+    let desk_id = paths
+        .resolve(&Path::new("/hue/rooms/zone-alpha/desk-lamp").unwrap())
+        .expect("desk-lamp mounted");
+    let desk_rec = paths.get(desk_id).unwrap();
+    assert!(
+        desk_rec.schemas_accepted.contains(&schemas::identify_request()),
+        "Hue light must accept identify.request@1"
+    );
+    assert!(
+        !desk_rec.schemas_emitted.contains(&schemas::identify_request()),
+        "identify.request@1 is a request schema, not an emitted state fact"
+    );
+
+    // Add an ownerless light via SSE to exercise the light alert.breathe fallback.
+    let orphan_light_id = "00000000-0000-4000-8000-000000000399";
+    bridge.push_sse(json!([
+        {
+            "id": "ev-add-orphan",
+            "type": "add",
+            "data": [{
+                "id": orphan_light_id,
+                "type": "light",
+                "metadata": { "name": "Orphan Lamp" },
+                "on": { "on": true }
+            }]
+        }
+    ]));
+    let _ = harness
+        .next_fact_matching(
+            "/hue/lights/orphan-lamp",
+            schemas::switch(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+    // 1. Light with known owner device RID -> PUT /clip/v2/resource/device/<owner_rid> {"identify":{"action":"identify"}}
+    let resp = harness
+        .request(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::identify_request(),
+            json!({ "duration_s": 15 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(resp.kind, EventKind::Response { .. }));
+    assert_eq!(resp.schema, schemas::identify_request());
+    assert_eq!(resp.payload, json!({ "duration_s": 15 }));
+
+    // 2. Default duration when omitted -> 10s
+    let default_resp = harness
+        .request(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::identify_request(),
+            json!({}),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(default_resp.kind, EventKind::Response { .. }));
+    assert_eq!(default_resp.schema, schemas::identify_request());
+    assert_eq!(default_resp.payload, json!({ "duration_s": 10 }));
+
+    // 3. Light without owner device RID -> fallback PUT /clip/v2/resource/light/<light_rid> {"alert":{"action":"breathe"}}
+    let fallback_resp = harness
+        .request(
+            "/hue/lights/orphan-lamp",
+            schemas::identify_request(),
+            json!({ "duration_s": 5 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(fallback_resp.kind, EventKind::Response { .. }));
+    assert_eq!(fallback_resp.schema, schemas::identify_request());
+    assert_eq!(fallback_resp.payload, json!({ "duration_s": 5 }));
+
+    assert_eq!(
+        bridge.take_puts(),
+        vec![
+            RecordedPut {
+                resource_type: "device".to_string(),
+                resource_id: DEV_DESK_ID.to_string(),
+                body: json!({ "identify": { "action": "identify" } }),
+            },
+            RecordedPut {
+                resource_type: "device".to_string(),
+                resource_id: DEV_DESK_ID.to_string(),
+                body: json!({ "identify": { "action": "identify" } }),
+            },
+            RecordedPut {
+                resource_type: "light".to_string(),
+                resource_id: orphan_light_id.to_string(),
+                body: json!({ "alert": { "action": "breathe" } }),
+            },
+        ]
+    );
+
+    // 4. Invalid durations are rejected with adapter.error@1 without hitting the bridge.
+    for bad in [
+        json!({ "duration_s": 0 }),
+        json!({ "duration_s": 61 }),
+        json!({ "duration_s": -1 }),
+        json!({ "duration_s": "10" }),
+        json!({ "duration_s": 5.5 }),
+    ] {
+        let err_resp = harness
+            .request(
+                "/hue/rooms/zone-alpha/desk-lamp",
+                schemas::identify_request(),
+                bad.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            err_resp.schema,
+            schemas::adapter_error(),
+            "expected error for {bad}"
+        );
+        let err_payload: AdapterErrorPayload = serde_json::from_value(err_resp.payload).unwrap();
+        assert!(!err_payload.ok);
+    }
+    assert!(bridge.take_puts().is_empty());
+
+    // 5. Room does not support identify.request@1.
+    let room_err = harness
+        .request(
+            "/hue/rooms/zone-alpha",
+            schemas::identify_request(),
+            json!({ "duration_s": 10 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(room_err.schema, schemas::adapter_error());
+    assert!(bridge.take_puts().is_empty());
 
     harness.shutdown();
 }

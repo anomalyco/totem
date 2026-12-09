@@ -39,7 +39,8 @@ use crate::codec::{availability_key, capability_key, parse_capability_key, Zigbe
 use crate::native::project::{device_slug, NativeProjector, NativeZclAction, ProjectedOutput};
 use crate::native::vault_network::{NetworkSlotName, StoredNetwork, VaultNetworkStore};
 use crate::schemas::{
-    capability_schema, command_schema_names, emitted_schema_names, zigbee_schemas,
+    capability_schema, command_schema_names, emitted_schema_names, identify_request,
+    native_zigbee_schemas,
 };
 
 /// Prefix roots an adapter must never claim as its owned subtree.
@@ -505,10 +506,11 @@ impl NativeZigbeeAdapter {
             .emit_schemas(emitted_schema_names())
             .emit_schema(adapter_ack_name())
             .accept_schemas(command_schema_names())
+            .accept_schema(identify_request())
             .request_delivery(DeliveryClass::Reliable { capacity: 64 })
             .with_state(shared);
 
-        for schema in zigbee_schemas() {
+        for schema in native_zigbee_schemas() {
             builder = builder.grant(register_schema_grant(
                 &principal,
                 &bus_path,
@@ -629,7 +631,7 @@ fn register_schema_grant(principal: &PrincipalId, bus_path: &Path, schema: Schem
 fn register_descriptors(rt: &AdapterRuntime<NativeZigbeeShared>) -> Result<(), CoreError> {
     totem_adapter_sdk::register_definitions(
         rt.ctx(),
-        zigbee_schemas()
+        native_zigbee_schemas()
             .into_iter()
             .chain([adapter_ack_schema(), adapter_error_schema()]),
     )
@@ -1038,7 +1040,13 @@ fn apply_projected_output(
     now: ZigbeeInstant,
 ) {
     for mount in projected.mounts {
-        let _ = ensure_mounted(rt, &mut state.mounted, &mount.key, &[mount.schema]);
+        let _ = ensure_mounted(
+            rt,
+            &mut state.mounted,
+            &mount.key,
+            &[mount.schema],
+            mount.identifiable,
+        );
     }
 
     for delta in projected.deltas {
@@ -1054,7 +1062,10 @@ fn apply_projected_output(
                 let Ok(schema_name) = SchemaName::parse(primary.as_str()) else {
                     continue;
                 };
-                let Some(mounted) = ensure_mounted(rt, &mut state.mounted, &key, &schemas) else {
+                let identifiable = state.projector.is_key_identifiable(&key);
+                let Some(mounted) =
+                    ensure_mounted(rt, &mut state.mounted, &key, &schemas, identifiable)
+                else {
                     continue;
                 };
                 if mounted.last.as_ref() == Some(&payload) {
@@ -1079,9 +1090,14 @@ fn apply_projected_output(
                 let Ok(schema_name) = SchemaName::parse(schema.as_str()) else {
                     continue;
                 };
-                let Some(mounted) =
-                    ensure_mounted(rt, &mut state.mounted, &key, std::slice::from_ref(&schema))
-                else {
+                let identifiable = state.projector.is_key_identifiable(&key);
+                let Some(mounted) = ensure_mounted(
+                    rt,
+                    &mut state.mounted,
+                    &key,
+                    std::slice::from_ref(&schema),
+                    identifiable,
+                ) else {
                     continue;
                 };
                 if let Err(err) = mounted.handle.emit(schema_name, payload) {
@@ -1112,6 +1128,7 @@ fn ensure_mounted<'a>(
     mounted: &'a mut BTreeMap<String, MountedThing>,
     key: &ThingKey,
     schemas: &[SchemaTag],
+    identifiable: bool,
 ) -> Option<&'a mut MountedThing> {
     if !mounted.contains_key(key.as_str()) {
         let path = thing_path(rt, key)?;
@@ -1129,7 +1146,7 @@ fn ensure_mounted<'a>(
             if emitted.is_empty() {
                 return None;
             }
-            let accepted = accepted_schemas(key, &emitted);
+            let accepted = accepted_schemas(key, &emitted, identifiable);
             match rt.mount_thing(path, emitted, accepted) {
                 Ok(handle) => {
                     mounted.insert(
@@ -1147,17 +1164,21 @@ fn ensure_mounted<'a>(
     mounted.get_mut(key.as_str())
 }
 
-fn accepted_schemas(key: &ThingKey, emitted: &[SchemaName]) -> Vec<SchemaName> {
-    let Some((_, capability)) = parse_capability_key(key) else {
-        return Vec::new();
-    };
-    if !capability.is_commandable() {
-        return Vec::new();
+fn accepted_schemas(key: &ThingKey, emitted: &[SchemaName], identifiable: bool) -> Vec<SchemaName> {
+    let mut accepted = Vec::new();
+    if let Some((_, capability)) = parse_capability_key(key) {
+        if capability.is_commandable() {
+            if let Ok(schema) = SchemaName::parse(capability.schema_tag()) {
+                if emitted.contains(&schema) {
+                    accepted.push(schema);
+                }
+            }
+        }
     }
-    match SchemaName::parse(capability.schema_tag()).ok() {
-        Some(schema) if emitted.contains(&schema) => vec![schema],
-        _ => Vec::new(),
+    if identifiable {
+        accepted.push(identify_request());
     }
+    accepted
 }
 
 fn thing_path(rt: &AdapterRuntime<NativeZigbeeShared>, key: &ThingKey) -> Option<String> {

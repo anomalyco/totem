@@ -21,7 +21,7 @@ use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, SseConfig,
     SseEvent, ThingHandle,
 };
-use totem_adapter_sdk::totem_core::SchemaName;
+use totem_adapter_sdk::totem_core::{SchemaName, SchemaPattern};
 
 use crate::bridge_http::BridgeHttpClient;
 use crate::clip::{ClipDevice, ClipEventItem, ClipLight, ClipResourceRef, ClipResponse, ClipRoom};
@@ -325,6 +325,19 @@ impl HueAdapter {
             )?;
         }
 
+        // Register identify.request@1 outbound Request handler.
+        {
+            let shell = Arc::clone(&shell);
+            builder = builder.on_request_json(
+                &request_glob,
+                SchemaPattern::Exact(schemas::identify_request()),
+                move |req| {
+                    let shell = Arc::clone(&shell);
+                    async move { handle_identify_request(req, &shell).await }
+                },
+            )?;
+        }
+
         // Background task: discover initial resources, emit initial Facts, then stream live SSE.
         let sse_initial = config.sse_initial_backoff;
         let sse_max = config.sse_max_backoff;
@@ -383,6 +396,7 @@ fn schema_name(schema: HueSchema) -> SchemaName {
         HueSchema::Battery => schemas::battery(),
         HueSchema::Button => schemas::button(),
         HueSchema::Name => names::name(),
+        HueSchema::Identify => schemas::identify_request(),
     }
 }
 
@@ -405,6 +419,7 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &HueFact) {
         HueFact::Battery(reading) => handle.emit_typed(reading).map(|_| ()),
         HueFact::Button(press) => handle.emit_typed(press).map(|_| ()),
         HueFact::Name(display_name) => names::publish(handle, display_name),
+        HueFact::Identify(_) => Ok(()),
     };
     if let Err(err) = outcome {
         tracing::warn!(path = %path, error = %err, "Could not publish a Hue change");
@@ -429,6 +444,7 @@ fn confirm(req: &RequestContext, fact: &HueFact) -> SdkResult<HandlerResponse> {
             let _ = req.emit_typed_fact_caused_by(reading);
             HandlerResponse::typed(reading)
         }
+        HueFact::Identify(identify) => HandlerResponse::typed(identify),
         // Readings are never the answer to a request; the reducer only confirms commands.
         other => Err(SdkError::Protocol(format!(
             "hue reducer confirmed a request with a reading: {other:?}"
@@ -446,6 +462,21 @@ async fn put_clip_update(
     let url = format!(
         "{base_url}/clip/v2/resource/{}/{resource_id}",
         resource_type.as_path_segment()
+    );
+    let resp: ClipResponse<ClipResourceRef> = http.put_json(&url, update).await?;
+    let _ = resp.into_data()?;
+    Ok(())
+}
+
+async fn put_device_identify(
+    http: &BridgeHttpClient,
+    base_url: &str,
+    resource_id: &str,
+    update: &crate::clip::ClipDeviceIdentifyUpdate,
+) -> SdkResult<()> {
+    let url = format!(
+        "{base_url}/clip/v2/resource/{}/{resource_id}",
+        HueResourceType::Device.as_path_segment()
     );
     let resp: ClipResponse<ClipResourceRef> = http.put_json(&url, update).await?;
     let _ = resp.into_data()?;
@@ -492,6 +523,7 @@ async fn apply_effects(
                     .collect::<Vec<SchemaName>>();
                 let emitted = schemas
                     .into_iter()
+                    .filter(|schema| schema.is_emitted())
                     .map(schema_name)
                     .collect::<Vec<SchemaName>>();
                 if let Err(err) = rt.mount_thing(&path, emitted, accepted) {
@@ -525,6 +557,12 @@ async fn apply_effects(
                     &update,
                 )
                 .await?;
+            }
+            HueEffect::PutDeviceIdentify {
+                resource_id,
+                update,
+            } => {
+                put_device_identify(&shell.http, &shell.base_url, &resource_id, &update).await?;
             }
             HueEffect::PutScene {
                 resource_id,
@@ -748,6 +786,25 @@ async fn handle_color_request(
         Some(response) => Ok(response),
         None => Err(SdkError::Protocol(
             "hue color request produced no confirmation".to_string(),
+        )),
+    }
+}
+
+async fn handle_identify_request(
+    req: RequestContext,
+    shell: &HueShell,
+) -> SdkResult<HandlerResponse> {
+    let effects = reduce_input(
+        shell,
+        HueInput::IdentifyRequest {
+            path: req.path().as_str().to_string(),
+            payload: req.payload().clone(),
+        },
+    );
+    match apply_effects(shell, &req.runtime, Some(&req), effects).await? {
+        Some(response) => Ok(response),
+        None => Err(SdkError::Protocol(
+            "hue identify request produced no confirmation".to_string(),
         )),
     }
 }
