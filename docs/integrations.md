@@ -152,6 +152,7 @@ totemd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key -
 | `base_url` | none | The bridge's address, starting with `https://`. |
 | `application_key` | none | The bridge key: `"secret://<name>"` from the vault, or `"${VARIABLE}"`. |
 | `pinned_ca_pem_path` | none | A certificate file to trust for the bridge, if you have one. |
+| `allow_insecure_http` | `false` | Explicitly allow cleartext `http://` for a local bridge or emulator. Keep `false` so real bridges stay on pinned HTTPS. |
 
 ### Lutron Caseta
 
@@ -664,18 +665,21 @@ this network`, and the hub keeps trying on its own, less often over time.
 
 ### Zigbee
 
-`[zigbee]`. Connects to Zigbee devices through a Zigbee2MQTT bridge and its MQTT server.
+`[zigbee]`. Connects to Zigbee devices either through a Zigbee2MQTT bridge and its MQTT server
+(`mode = "z2m"`, the default), or directly through a local serial-over-TCP EZSP bridge using the
+hub's built-in native Zigbee coordinator (`mode = "native"`).
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **Zigbee**. It asks
 for the address of the MQTT broker Zigbee2MQTT uses, and its user name and password if it needs
 them. The configuration file below is the alternative.
 
-**You need:** Zigbee2MQTT running with your Zigbee stick, and its MQTT server's address, user
-name and password.
+**You need:** for `"z2m"` mode, Zigbee2MQTT running with your Zigbee stick, and its MQTT server's
+address, user name and password. For `"native"` mode, `[vault]` turned on (`enabled = true`) so
+Zigbee network keys are sealed in the vault, plus a local serial-over-TCP EZSP bridge address in
+`stream_addr` (for example `127.0.0.1:6638`; non-local addresses are refused).
 
-**Devices that appear:** what Zigbee2MQTT reports: lights, plugs, locks, blinds, thermostats,
-and contact, motion, temperature, humidity, light, leak, smoke and battery readings, and
-buttons.
+**Devices that appear:** lights, plugs, locks, blinds, thermostats, and contact, motion,
+temperature, humidity, light, leak, smoke and battery readings, and buttons.
 
 ```toml
 [zigbee]
@@ -686,11 +690,13 @@ allowed_cidrs = ["192.168.1.20/32"]
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `host` | none | The MQTT server's address. |
-| `port` | `1883` | The MQTT server's port. |
-| `username`, `password` | none | MQTT sign-in. The password is `"${VARIABLE}"` or `"secret://<name>"`. |
-| `topic_prefix` | `"zigbee2mqtt"` | Zigbee2MQTT's base topic. |
-| `declared_devices` | none | Locks, blinds and covers to show from the start: `{ friendly_name = "Front door", capabilities = ["lock"] }`. |
+| `mode` | `"z2m"` | `"z2m"` connects through Zigbee2MQTT over MQTT; `"native"` runs the hub's built-in Zigbee coordinator backed by the vault (requires `[vault]` with `enabled = true`). |
+| `stream_addr` | none | Local TCP address of a serial-over-TCP EZSP bridge for `"native"` mode (for example `"127.0.0.1:6638"`). Must be a loopback or home-network address. |
+| `host` | none | The MQTT server's address (used in `"z2m"` mode). |
+| `port` | `1883` | The MQTT server's port (used in `"z2m"` mode). |
+| `username`, `password` | none | MQTT sign-in (used in `"z2m"` mode). The password is `"${VARIABLE}"` or `"secret://<name>"`. |
+| `topic_prefix` | `"zigbee2mqtt"` | Zigbee2MQTT's base topic (used in `"z2m"` mode). |
+| `declared_devices` | none | Locks, blinds and covers to show from the start in `"z2m"` mode: `{ friendly_name = "Front door", capabilities = ["lock"] }`. |
 
 ### Z-Wave
 
@@ -747,7 +753,9 @@ allowed_cidrs = ["127.0.0.1/32"]
 
 ### ESPHome
 
-`[esphome]`. Connects to one ESPHome device directly over its native connection.
+`[esphome]`. Connects to one ESPHome device directly over its native connection. When `[discovery]`
+is enabled, the hub also parses local `_esphomelib._tcp` mDNS advertisements (TXT metadata and
+Noise encryption support) and rejects non-local IP addresses.
 
 **Add it:** in the app: **Settings > Integrations > Add an integration**, then **ESPHome**. It
 asks for the device's address, and its encryption key if it uses one. The configuration file below
