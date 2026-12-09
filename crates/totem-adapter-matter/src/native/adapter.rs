@@ -1501,7 +1501,6 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
             recv = socket.recv_from(&mut recv_buf) => {
                 match recv {
                     Ok((len, raw_from)) => {
-                        rt.connected();
                         match LocalPeerAddr::parse(raw_from) {
                             Ok(local_from) => {
                                 if let Ok(from) = local_from.to_peer_address() {
@@ -1537,7 +1536,6 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
                     }
                     Err(err) => {
                         warn!(error = %err, "Matter UDP recv_from error");
-                        rt.not_connected(format!("Matter UDP receive error: {err}"));
                     }
                 }
             }
@@ -1703,12 +1701,8 @@ async fn process_outputs(
             ControllerOutput::Send { to, bytes } => match LocalPeerAddr::parse_str(to.as_str()) {
                 Ok(local) => match local.wire_target(socket_is_v6) {
                     Ok(wire) => {
-                        match socket.send_to(&bytes, wire).await {
-                            Ok(_) => rt.connected(),
-                            Err(err) => {
-                                warn!(to = %wire, error = %err, "Matter UDP send_to failed");
-                                rt.not_connected(format!("Matter UDP send error: {err}"));
-                            }
+                        if let Err(err) = socket.send_to(&bytes, wire).await {
+                            warn!(to = %wire, error = %err, "Matter UDP send_to failed");
                         }
                     }
                     Err(err) => {

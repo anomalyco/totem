@@ -265,9 +265,7 @@ async fn add_node<W: Write>(
         }
     };
 
-    let mut last_err: Option<Problem> = None;
-    let mut reply_and_target: Option<(Value, SocketAddr)> = None;
-    for (idx, target) in targets.iter().copied().enumerate() {
+    let (reply, target) = commission_with_fallback(&targets, |target| {
         let mut req = serde_json::Map::new();
         req.insert("code".to_string(), Value::String(code.trim().to_string()));
         req.insert("host".to_string(), Value::String(target.ip().to_string()));
@@ -275,33 +273,9 @@ async fn add_node<W: Write>(
         if let Some(ref label) = clean_name {
             req.insert("name".to_string(), Value::String(label.clone()));
         }
-        match send_matter_request(hub, SCHEMA_COMMISSION, Value::Object(req), 45_000).await {
-            Ok(reply) => {
-                reply_and_target = Some((reply, target));
-                break;
-            }
-            Err(err) => {
-                let retryable = matches!(
-                    err.code.as_str(),
-                    "matter_busy" | "node_unavailable" | "matter_command_failed"
-                );
-                let has_more = idx + 1 < targets.len();
-                if retryable && has_more {
-                    last_err = Some(err);
-                    continue;
-                }
-                return Err(err);
-            }
-        }
-    }
-    let (reply, target) = match reply_and_target {
-        Some(pair) => pair,
-        None => {
-            return Err(last_err.unwrap_or_else(|| {
-                Problem::failed("matter_failed", "Could not commission the Matter device.")
-            }));
-        }
-    };
+        send_matter_request(hub, SCHEMA_COMMISSION, Value::Object(req), 45_000)
+    })
+    .await?;
 
     if hub.json {
         return json_out(out, &with_ok_true(reply));
@@ -337,6 +311,40 @@ async fn add_node<W: Write>(
         ));
     }
     print(out, &body)
+}
+
+fn is_retryable_commission_error(code: &str) -> bool {
+    matches!(
+        code,
+        "timeout" | "matter_busy" | "node_unavailable" | "matter_command_failed"
+    )
+}
+
+async fn commission_with_fallback<F, Fut>(
+    targets: &[SocketAddr],
+    mut attempt: F,
+) -> Result<(Value, SocketAddr), Problem>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, Problem>>,
+{
+    let mut last_err: Option<Problem> = None;
+    for (idx, target) in targets.iter().copied().enumerate() {
+        match attempt(target).await {
+            Ok(reply) => return Ok((reply, target)),
+            Err(err) => {
+                let has_more = idx + 1 < targets.len();
+                if is_retryable_commission_error(err.code.as_str()) && has_more {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        Problem::failed("matter_failed", "Could not commission the Matter device.")
+    }))
 }
 
 async fn list_nodes<W: Write>(hub: &Hub, out: &mut W) -> Done {
@@ -1640,10 +1648,10 @@ mod tests {
         assert_eq!(&query[query.len() - 4..], &[0x00, 0x0C, 0x80, 0x01]);
 
         let pkt = build_matterc_response_packet(
-            "TADO1234",
-            "tado-thermostat.local",
+            "DEV1234",
+            "thermostat.local",
             5541,
-            &["D=3840", "CM=1", "VP=4701+1", "DN=Thermostat X"],
+            &["D=3840", "CM=1", "VP=65521+1", "DN=Smart Thermostat"],
             &[
                 "fe80::1234".parse().unwrap(),
                 "8.8.8.8".parse().unwrap(),
@@ -1767,5 +1775,53 @@ mod tests {
         });
         let err_missing = select_commissionable_target(&qr_missing, &nodes, None).unwrap_err();
         assert_eq!(err_missing.code, "matter_not_found");
+    }
+
+    #[tokio::test]
+    async fn commission_with_fallback_retries_timeout_and_aborts_on_non_retryable() {
+        let targets: Vec<SocketAddr> = vec![
+            "[fd12:3456:789a::42]:5540".parse().unwrap(),
+            "192.168.1.55:5540".parse().unwrap(),
+        ];
+
+        // 1. Timeout on first candidate falls back to second candidate and succeeds.
+        let mut tried = Vec::new();
+        let (reply, chosen) = commission_with_fallback(&targets, |addr| {
+            tried.push(addr);
+            async move {
+                if addr.is_ipv6() {
+                    Err(Problem::failed("timeout", "commissioning timed out"))
+                } else {
+                    Ok(serde_json::json!({ "node_id": 7 }))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tried, targets);
+        assert_eq!(chosen, targets[1]);
+        assert_eq!(reply["node_id"], serde_json::json!(7));
+
+        // 2. Non-retryable error aborts immediately without trying remaining addresses.
+        let mut tried = Vec::new();
+        let err = commission_with_fallback(&targets, |addr| {
+            tried.push(addr);
+            async move { Err(Problem::failed("invalid_code", "bad pairing code")) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(tried, vec![targets[0]]);
+        assert_eq!(err.code, "invalid_code");
+
+        // 3. Exhausting all candidates returns the final timeout error.
+        let mut tried = Vec::new();
+        let err = commission_with_fallback(&targets, |addr| {
+            tried.push(addr);
+            async move { Err(Problem::failed("timeout", "timed out")) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(tried, targets);
+        assert_eq!(err.code, "timeout");
     }
 }

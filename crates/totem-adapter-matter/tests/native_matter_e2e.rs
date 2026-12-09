@@ -1304,7 +1304,8 @@ async fn native_matter_reports_connected_health_with_zero_nodes() {
     let vault = Arc::new(VaultStore::in_memory());
     let config = NativeMatterConfig::new("/matter", PaaTrustStore::new())
         .with_bind_addr("127.0.0.1:0".parse().unwrap())
-        .with_clock(fixed_clock());
+        .with_clock(fixed_clock())
+        .with_commission_timeout(Duration::from_millis(250));
     let harness = TestHarness::new();
     let adapter = NativeMatterAdapter::new(config, vault).unwrap();
     let _handle = harness.mount_app(adapter.app()).await.unwrap();
@@ -1312,12 +1313,44 @@ async fn native_matter_reports_connected_health_with_zero_nodes() {
     let health_path = "/matter/connection";
     let health_schema = totem_core::SchemaName::adapter_health();
     let health = harness
-        .next_fact_matching(health_path, health_schema, Duration::from_millis(500))
+        .next_fact_matching(health_path, health_schema.clone(), Duration::from_millis(500))
         .await
         .expect("native Matter adapter must publish adapter.health@1 once ready with 0 nodes");
     assert_eq!(health.payload["status"], json!("running"));
     assert_eq!(health.payload["adapter"], json!("matter-native"));
     assert!(adapter.nodes().is_empty());
+
+    // A per-peer commissioning failure (unreachable peer / UDP send error) must not flip
+    // whole-adapter health away from running.
+    let manual_code = match manual_payload(PASSCODE, DISCRIMINATOR) {
+        OnboardingPayload::Manual(m) => m.digits(),
+        OnboardingPayload::Qr(_) => unreachable!(),
+    };
+    let s_commission = totem_core::SchemaName::parse("matter.commission@1").unwrap();
+    let err_resp = harness
+        .request(
+            "/matter/controller",
+            s_commission,
+            json!({
+                "code": manual_code,
+                "host": "127.0.0.1",
+                "port": 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_resp.schema, totem_adapter_sdk::schemas::adapter_error());
+
+    if let Ok(next_health) = harness
+        .next_fact_matching(health_path, health_schema, Duration::from_millis(150))
+        .await
+    {
+        assert_eq!(
+            next_health.payload["status"],
+            json!("running"),
+            "per-peer UDP error must not degrade whole-adapter health: {next_health:?}"
+        );
+    }
 
     harness.shutdown();
 }

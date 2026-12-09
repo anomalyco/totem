@@ -1084,7 +1084,7 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
         None,
         vec![
             printable(oid::COMMON_NAME, "Printable PAA"),
-            printable(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_VID, "FFF1"),
         ],
         Some(1),
         NO_WELL_DEFINED_EXPIRATION,
@@ -1095,7 +1095,7 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
         Some(&paa),
         vec![
             printable(oid::COMMON_NAME, "Printable PAI"),
-            printable(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_VID, "FFF1"),
             printable(oid::MATTER_PID, "0001"),
         ],
         Some(0),
@@ -1112,7 +1112,7 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
         &dac_key,
         vec![
             printable(oid::COMMON_NAME, "Thermostat DAC"),
-            printable(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_VID, "FFF1"),
             printable(oid::MATTER_PID, "0001"),
         ],
         false,
@@ -1122,9 +1122,9 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
     );
 
     let device =
-        verify_device_attestation(&dac, &pai.der, &trust, now(), reported(0x125D, 0x0001))
+        verify_device_attestation(&dac, &pai.der, &trust, now(), reported(0xFFF1, 0x0001))
             .unwrap();
-    assert_eq!(device.vendor_id, VendorId::new(0x125D));
+    assert_eq!(device.vendor_id, VendorId::new(0xFFF1));
     assert_eq!(device.product_id, ProductId::new(0x0001));
 
     // Mixed encoding (UTF8String VID + PrintableString PID) also verifies.
@@ -1133,7 +1133,7 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
         &dac_key,
         vec![
             NameAttribute::utf8(oid::COMMON_NAME, "Mixed DAC"),
-            NameAttribute::utf8(oid::MATTER_VID, "125D"),
+            NameAttribute::utf8(oid::MATTER_VID, "FFF1"),
             printable(oid::MATTER_PID, "0001"),
         ],
         false,
@@ -1146,10 +1146,10 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
         &pai.der,
         &trust,
         now(),
-        reported(0x125D, 0x0001),
+        reported(0xFFF1, 0x0001),
     )
     .unwrap();
-    assert_eq!(mixed.vendor_id, VendorId::new(0x125D));
+    assert_eq!(mixed.vendor_id, VendorId::new(0xFFF1));
     assert_eq!(mixed.product_id, ProductId::new(0x0001));
 
     // Duplicate VID across UTF8String + PrintableString is still rejected.
@@ -1158,8 +1158,8 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
         &dac_key,
         vec![
             NameAttribute::utf8(oid::COMMON_NAME, "Dup Mixed DAC"),
-            NameAttribute::utf8(oid::MATTER_VID, "125D"),
-            printable(oid::MATTER_VID, "125D"),
+            NameAttribute::utf8(oid::MATTER_VID, "FFF1"),
+            printable(oid::MATTER_VID, "FFF1"),
             printable(oid::MATTER_PID, "0001"),
         ],
         false,
@@ -1178,7 +1178,7 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
         &dac_key,
         vec![
             printable(oid::COMMON_NAME, "IA5 DAC"),
-            ia5(oid::MATTER_VID, "125D"),
+            ia5(oid::MATTER_VID, "FFF1"),
             printable(oid::MATTER_PID, "0001"),
         ],
         false,
@@ -1197,7 +1197,7 @@ fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
         &dac_key,
         vec![
             printable(oid::COMMON_NAME, "Bad Hex DAC"),
-            printable(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_VID, "FFF1"),
             printable(oid::MATTER_PID, "abcd"),
         ],
         false,
