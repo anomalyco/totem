@@ -15,6 +15,7 @@ description = "Clean-room, sans-IO Matter 1.4 wire primitives: TLV, message fram
 [dependencies]
 aes = "0.9"
 ccm = { version = "0.6", default-features = false, features = ["alloc"] }
+cms = { version = "0.3.0-rc.2", default-features = false }
 der = { version = "0.8", features = ["alloc", "derive", "oid"] }
 ecdsa = { version = "0.17", default-features = false, features = ["der"] }
 hkdf = "0.13"

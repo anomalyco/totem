@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 const ALLOWED_DEPENDENCIES: &[&str] = &[
     "aes",
     "ccm",
+    "cms",
     "der",
     "ecdsa",
     "hkdf",
@@ -37,7 +38,7 @@ const ALLOWED_DEPENDENCIES: &[&str] = &[
 /// Dependencies whose default features reach for OS entropy (`getrandom`) or `std`; the
 /// core takes randomness only through an injected `rand_core::CryptoRng`.
 const MUST_DISABLE_DEFAULT_FEATURES: &[&str] =
-    &["ccm", "p256", "pbkdf2", "sha2", "x509-cert", "ecdsa"];
+    &["ccm", "cms", "p256", "pbkdf2", "sha2", "x509-cert", "ecdsa"];
 
 /// Crates that would turn the core into something with I/O or a runtime. Checked anywhere in
 /// the manifest, so a dev, build or target-specific dependency cannot bring them in either.
@@ -102,6 +103,7 @@ const ALLOWED_USE_ROOTS: &[&str] = &[
     "thiserror",
     "aes::",
     "ccm::",
+    "cms::",
     "der::",
     "hkdf::",
     "hmac::",

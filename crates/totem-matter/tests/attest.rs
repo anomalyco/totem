@@ -5,8 +5,10 @@ mod support;
 
 use support::{hex, TestRng, NOW_UNIX};
 use totem_matter::attest::{
-    verify_attestation_signature, verify_device_attestation, AttestationError, ChainLink,
-    PaaTrustStore, ReportedIdentity,
+    verify_attestation_signature, verify_certification_declaration, verify_device_attestation,
+    verify_device_attestation_with_revocation, AttestationError, CdTrustStore, CertificationType,
+    ChainLink, PaaTrustStore, ReportedIdentity, RevocationChecker, RevocationList,
+    RevocationTarget,
 };
 use totem_matter::clock::UnixTime;
 use totem_matter::crypto::{PrivateKey, Signer};
@@ -627,5 +629,435 @@ fn expired_pai_and_paa_fail_closed() {
         })
         .unwrap_err(),
         AttestationError::Expired(ChainLink::Paa)
+    );
+}
+
+#[test]
+fn paa_key_rollover_with_two_paas_sharing_subject_tries_second_key() {
+    let mut rng = TestRng::new(101);
+    let shared_subject = name("Rollover PAA", Some("FFF1"), None);
+    let shared_ski = vec![0xAA; 20];
+
+    let build_paa_with_ski = |key: &PrivateKey, ski: &[u8]| {
+        let tbs = TbsCertificate {
+            serial: vec![0x01, 0x02],
+            issuer: shared_subject.clone(),
+            not_before: UnixTime::from_unix_seconds(NOW_UNIX - YEAR),
+            not_after: NO_WELL_DEFINED_EXPIRATION,
+            subject: shared_subject.clone(),
+            public_key: key.public_key(),
+            extensions: vec![
+                X509Extension::BasicConstraints {
+                    is_ca: true,
+                    path_len: Some(1),
+                },
+                X509Extension::KeyUsage(key_usage::KEY_CERT_SIGN | key_usage::CRL_SIGN),
+                X509Extension::SubjectKeyId(ski.to_vec()),
+                X509Extension::AuthorityKeyId(ski.to_vec()),
+            ],
+        };
+        tbs.sign(key).unwrap()
+    };
+
+    // Case 1: Two PAAs share both Subject DN and SKI (different keys); second key signed PAI.
+    let key1 = PrivateKey::generate(&mut rng);
+    let key2 = PrivateKey::generate(&mut rng);
+    let paa1_der = build_paa_with_ski(&key1, &shared_ski);
+    let paa2_der = build_paa_with_ski(&key2, &shared_ski);
+
+    let pai_key = PrivateKey::generate(&mut rng);
+    let pai_subject = name("Rollover PAI", Some("FFF1"), Some("8000"));
+    let pai_der = TbsCertificate {
+        serial: vec![0x02, 0x03],
+        issuer: shared_subject.clone(),
+        not_before: UnixTime::from_unix_seconds(NOW_UNIX - YEAR),
+        not_after: NO_WELL_DEFINED_EXPIRATION,
+        subject: pai_subject.clone(),
+        public_key: pai_key.public_key(),
+        extensions: vec![
+            X509Extension::BasicConstraints {
+                is_ca: true,
+                path_len: Some(0),
+            },
+            X509Extension::KeyUsage(key_usage::KEY_CERT_SIGN | key_usage::CRL_SIGN),
+            X509Extension::SubjectKeyId(key_identifier(&pai_key.public_key()).to_vec()),
+            X509Extension::AuthorityKeyId(shared_ski.clone()),
+        ],
+    }
+    .sign(&key2)
+    .unwrap();
+
+    let pai_ca = Ca {
+        key: pai_key,
+        subject: pai_subject,
+        der: pai_der.clone(),
+    };
+    let dac_key = PrivateKey::generate(&mut rng);
+    let dac_der = cert(
+        Some(&pai_ca),
+        &dac_key,
+        name("Rollover DAC", Some("FFF1"), Some("8000")),
+        false,
+        None,
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+    );
+
+    let mut trust = PaaTrustStore::new();
+    trust.add_der(&paa1_der).unwrap();
+    trust.add_der(&paa2_der).unwrap();
+
+    let device = verify_device_attestation(&dac_der, &pai_der, &trust, now(), None).unwrap();
+    assert_eq!(device.vendor_id, VendorId::new(0xFFF1));
+    assert_eq!(device.product_id, ProductId::new(0x8000));
+}
+
+#[test]
+fn missing_aki_on_dac_or_pai_fails_closed() {
+    let mut rng = TestRng::new(202);
+    let paa = ca(
+        None,
+        name("AKI Test PAA", Some("FFF1"), None),
+        Some(1),
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+        &mut rng,
+    );
+    let pai_key = PrivateKey::generate(&mut rng);
+    let pai_subject = name("AKI Test PAI", Some("FFF1"), Some("8000"));
+    // PAI without AuthorityKeyId
+    let pai_no_aki = TbsCertificate {
+        serial: vec![0x10],
+        issuer: paa.subject.clone(),
+        not_before: UnixTime::from_unix_seconds(NOW_UNIX - YEAR),
+        not_after: NO_WELL_DEFINED_EXPIRATION,
+        subject: pai_subject.clone(),
+        public_key: pai_key.public_key(),
+        extensions: vec![
+            X509Extension::BasicConstraints {
+                is_ca: true,
+                path_len: Some(0),
+            },
+            X509Extension::KeyUsage(key_usage::KEY_CERT_SIGN | key_usage::CRL_SIGN),
+            X509Extension::SubjectKeyId(key_identifier(&pai_key.public_key()).to_vec()),
+        ],
+    }
+    .sign(&paa.key)
+    .unwrap();
+
+    let pai_good = ca(
+        Some(&paa),
+        pai_subject.clone(),
+        Some(0),
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+        &mut rng,
+    );
+    let dac_key = PrivateKey::generate(&mut rng);
+    // DAC without AuthorityKeyId
+    let dac_no_aki = TbsCertificate {
+        serial: vec![0x11],
+        issuer: pai_good.subject.clone(),
+        not_before: UnixTime::from_unix_seconds(NOW_UNIX - YEAR),
+        not_after: NO_WELL_DEFINED_EXPIRATION,
+        subject: name("AKI Test DAC", Some("FFF1"), Some("8000")),
+        public_key: dac_key.public_key(),
+        extensions: vec![
+            X509Extension::BasicConstraints {
+                is_ca: false,
+                path_len: None,
+            },
+            X509Extension::KeyUsage(key_usage::DIGITAL_SIGNATURE),
+            X509Extension::SubjectKeyId(key_identifier(&dac_key.public_key()).to_vec()),
+        ],
+    }
+    .sign(&pai_good.key)
+    .unwrap();
+    let dac_good = cert(
+        Some(&Ca {
+            key: pai_key,
+            subject: pai_subject,
+            der: pai_no_aki.clone(),
+        }),
+        &dac_key,
+        name("AKI Test DAC", Some("FFF1"), Some("8000")),
+        false,
+        None,
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+    );
+
+    let mut trust = PaaTrustStore::new();
+    trust.add_der(&paa.der).unwrap();
+
+    assert_eq!(
+        verify_device_attestation(&dac_good, &pai_no_aki, &trust, now(), None).unwrap_err(),
+        AttestationError::MissingAuthorityKeyId(ChainLink::Pai)
+    );
+    assert_eq!(
+        verify_device_attestation(&dac_no_aki, &pai_good.der, &trust, now(), None).unwrap_err(),
+        AttestationError::MissingAuthorityKeyId(ChainLink::Dac)
+    );
+}
+
+#[test]
+fn duplicate_vid_pid_or_cn_subject_attributes_fail_closed() {
+    let mut rng = TestRng::new(303);
+    let paa = ca(
+        None,
+        name("Dup Attr PAA", Some("FFF1"), None),
+        Some(1),
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+        &mut rng,
+    );
+    let pai = ca(
+        Some(&paa),
+        name("Dup Attr PAI", Some("FFF1"), Some("8000")),
+        Some(0),
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+        &mut rng,
+    );
+    let mut trust = PaaTrustStore::new();
+    trust.add_der(&paa.der).unwrap();
+    let dac_key = PrivateKey::generate(&mut rng);
+
+    let dup_cases = [
+        (
+            "duplicate VID",
+            vec![
+                NameAttribute::utf8(oid::COMMON_NAME, "Dup DAC"),
+                NameAttribute::utf8(oid::MATTER_VID, "FFF1"),
+                NameAttribute::utf8(oid::MATTER_VID, "FFF2"),
+                NameAttribute::utf8(oid::MATTER_PID, "8000"),
+            ],
+        ),
+        (
+            "duplicate PID",
+            vec![
+                NameAttribute::utf8(oid::COMMON_NAME, "Dup DAC"),
+                NameAttribute::utf8(oid::MATTER_VID, "FFF1"),
+                NameAttribute::utf8(oid::MATTER_PID, "8000"),
+                NameAttribute::utf8(oid::MATTER_PID, "8001"),
+            ],
+        ),
+        (
+            "duplicate CN",
+            vec![
+                NameAttribute::utf8(oid::COMMON_NAME, "Dup DAC 1"),
+                NameAttribute::utf8(oid::COMMON_NAME, "Dup DAC 2"),
+                NameAttribute::utf8(oid::MATTER_VID, "FFF1"),
+                NameAttribute::utf8(oid::MATTER_PID, "8000"),
+            ],
+        ),
+    ];
+
+    for (label, subject) in dup_cases {
+        let dac = cert(
+            Some(&pai),
+            &dac_key,
+            subject,
+            false,
+            None,
+            NO_WELL_DEFINED_EXPIRATION,
+            &[],
+        );
+        let parsed_err = totem_matter::x509::ParsedCertificate::from_der(&dac).unwrap_err();
+        assert!(
+            matches!(parsed_err, X509Error::DuplicateSubjectAttribute(_)),
+            "{label}: expected DuplicateSubjectAttribute, got {parsed_err:?}"
+        );
+        let attest_err = verify_device_attestation(&dac, &pai.der, &trust, now(), None).unwrap_err();
+        assert!(
+            matches!(
+                attest_err,
+                AttestationError::Malformed(ChainLink::Dac, X509Error::DuplicateSubjectAttribute(_))
+            ),
+            "{label}: expected Malformed(Dac, DuplicateSubjectAttribute), got {attest_err:?}"
+        );
+    }
+}
+
+#[test]
+fn connectedhomeip_certification_declaration_verifies_and_rejects_failures() {
+    let paa_trust = store(&[support::PAA_FFF1, support::PAA_NOVID]);
+    let dev_fff2 = verify_device_attestation(
+        &hex(support::DAC_FFF2_8001_0008),
+        &hex(support::PAI_FFF2_8001),
+        &paa_trust,
+        now(),
+        reported(0xFFF2, 0x8001),
+    )
+    .unwrap();
+    let dev_fff1 = verify_device_attestation(
+        &hex(support::DAC_FFF1_8000_0000),
+        &hex(support::PAI_FFF1_8000),
+        &paa_trust,
+        now(),
+        reported(0xFFF1, 0x8000),
+    )
+    .unwrap();
+
+    let mut cd_trust = CdTrustStore::new();
+    cd_trust.add_der(&hex(support::CD_SIGNING_CERT)).unwrap();
+    assert_eq!(cd_trust.len(), 1);
+
+    // 1. Valid connectedhomeip CD for FFF2 / 8001 passes.
+    let cd_bytes = hex(support::CD_FFF2_8001);
+    let cd = verify_certification_declaration(&cd_bytes, &cd_trust, now(), &dev_fff2).unwrap();
+    assert_eq!(cd.format_version, 1);
+    assert_eq!(cd.vendor_id, VendorId::new(0xFFF2));
+    assert_eq!(cd.product_id_array, vec![ProductId::new(0x8001)]);
+    assert_eq!(cd.device_type_id, 0x1234);
+    assert_eq!(cd.certificate_id, "ZIG20141ZB330001-24");
+    assert_eq!(cd.certification_type, CertificationType::Development);
+
+    // 2. Valid connectedhomeip CD with DAC origin (FFF1 / 8000) passes for FFF1 / 8000 DAC.
+    let cd_origin_bytes = hex(support::CD_FFF2_8001_8002_WITH_DAC_ORIGIN);
+    let cd_origin =
+        verify_certification_declaration(&cd_origin_bytes, &cd_trust, now(), &dev_fff1).unwrap();
+    assert_eq!(cd_origin.vendor_id, VendorId::new(0xFFF2));
+    assert_eq!(cd_origin.dac_origin_vendor_id, Some(VendorId::new(0xFFF1)));
+    assert_eq!(cd_origin.dac_origin_product_id, Some(ProductId::new(0x8000)));
+
+    // 3. Tampered CD signature fails closed.
+    let mut bad_sig = cd_bytes.clone();
+    let last = bad_sig.len() - 1;
+    bad_sig[last] ^= 0x01;
+    assert_eq!(
+        verify_certification_declaration(&bad_sig, &cd_trust, now(), &dev_fff2).unwrap_err(),
+        AttestationError::BadSignature(ChainLink::CdSigner)
+    );
+
+    // 4. Tampered CD payload (inside certificate_id) fails signature verification before parsing.
+    let mut bad_payload = cd_bytes.clone();
+    let pos = bad_payload
+        .windows(4)
+        .position(|w| w == b"ZIG2")
+        .unwrap();
+    bad_payload[pos] = b'X';
+    assert_eq!(
+        verify_certification_declaration(&bad_payload, &cd_trust, now(), &dev_fff2).unwrap_err(),
+        AttestationError::BadSignature(ChainLink::CdSigner)
+    );
+
+    // 5. Untrusted CD signer (empty store) fails closed.
+    assert_eq!(
+        verify_certification_declaration(&cd_bytes, &CdTrustStore::new(), now(), &dev_fff2)
+            .unwrap_err(),
+        AttestationError::UntrustedCdSigner
+    );
+
+    // 6. CD signer not yet valid at injected time fails closed.
+    let before_issue = UnixTime::from_unix_seconds(1_577_836_800);
+    assert_eq!(
+        verify_certification_declaration(&cd_bytes, &cd_trust, before_issue, &dev_fff2)
+            .unwrap_err(),
+        AttestationError::NotYetValid(ChainLink::CdSigner)
+    );
+
+    // 7. CD VID mismatch fails closed (CD for FFF3 presented with FFF2 DAC).
+    let cd_fff3 = hex(support::CD_FFF3_8001);
+    assert_eq!(
+        verify_certification_declaration(&cd_fff3, &cd_trust, now(), &dev_fff2).unwrap_err(),
+        AttestationError::CdVendorIdMismatch {
+            cd: 0xFFF3,
+            dac: 0xFFF2,
+        }
+    );
+
+    // 8. CD PID mismatch fails closed (CD for FFF2/8001 presented with FFF2/8002 device).
+    let mut wrong_pid = dev_fff2.clone();
+    wrong_pid.product_id = ProductId::new(0x8002);
+    assert_eq!(
+        verify_certification_declaration(&cd_bytes, &cd_trust, now(), &wrong_pid).unwrap_err(),
+        AttestationError::CdProductIdMismatch { dac: 0x8002 }
+    );
+}
+
+#[test]
+fn revocation_list_and_custom_checker_reject_revoked_dac_or_pai() {
+    let trust = store(&[support::PAA_FFF1]);
+    let dac_der = hex(support::DAC_FFF1_8000_0000);
+    let pai_der = hex(support::PAI_FFF1_8000);
+    let dac_parsed = totem_matter::x509::ParsedCertificate::from_der(&dac_der).unwrap();
+    let pai_parsed = totem_matter::x509::ParsedCertificate::from_der(&pai_der).unwrap();
+
+    // Clean empty revocation list accepts valid chain.
+    let empty = RevocationList::new();
+    assert!(empty.is_empty());
+    verify_device_attestation_with_revocation(&dac_der, &pai_der, &trust, &empty, now(), None)
+        .unwrap();
+
+    // Revoking DAC by serial fails closed.
+    let mut by_serial = RevocationList::new();
+    by_serial.revoke_serial(dac_parsed.tbs.serial.clone());
+    assert_eq!(
+        verify_device_attestation_with_revocation(
+            &dac_der,
+            &pai_der,
+            &trust,
+            &by_serial,
+            now(),
+            None
+        )
+        .unwrap_err(),
+        AttestationError::Revoked(ChainLink::Dac)
+    );
+
+    // Revoking DAC by (AKI, serial) fails closed.
+    let mut by_issuer_serial = RevocationList::new();
+    by_issuer_serial.revoke_issuer_serial(
+        dac_parsed.authority_key_id().unwrap().to_vec(),
+        dac_parsed.tbs.serial.clone(),
+    );
+    assert_eq!(
+        verify_device_attestation_with_revocation(
+            &dac_der,
+            &pai_der,
+            &trust,
+            &by_issuer_serial,
+            now(),
+            None
+        )
+        .unwrap_err(),
+        AttestationError::Revoked(ChainLink::Dac)
+    );
+
+    // Revoking PAI by SKI fails closed with Revoked(Pai).
+    let mut pai_revoked = RevocationList::new();
+    pai_revoked.revoke_subject_key_id(pai_parsed.subject_key_id().unwrap().to_vec());
+    assert_eq!(
+        verify_device_attestation_with_revocation(
+            &dac_der,
+            &pai_der,
+            &trust,
+            &pai_revoked,
+            now(),
+            None
+        )
+        .unwrap_err(),
+        AttestationError::Revoked(ChainLink::Pai)
+    );
+
+    // Custom DCL-style RevocationChecker trait implementation works.
+    struct VendorBlocklist(VendorId);
+    impl RevocationChecker for VendorBlocklist {
+        fn is_revoked(&self, target: &RevocationTarget<'_>) -> bool {
+            target.link == ChainLink::Dac && target.vendor_id == Some(self.0)
+        }
+    }
+    assert_eq!(
+        verify_device_attestation_with_revocation(
+            &dac_der,
+            &pai_der,
+            &trust,
+            &VendorBlocklist(VendorId::new(0xFFF1)),
+            now(),
+            None
+        )
+        .unwrap_err(),
+        AttestationError::Revoked(ChainLink::Dac)
     );
 }

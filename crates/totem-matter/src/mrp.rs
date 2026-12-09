@@ -366,6 +366,9 @@ impl Jitter {
     }
 }
 
+/// Hard ceiling on pending standalone acknowledgements held per session.
+pub const MAX_PENDING_ACKS: usize = 32;
+
 /// The MRP state for one session.
 #[derive(Debug, Clone)]
 pub struct MrpEngine {
@@ -410,6 +413,11 @@ impl MrpEngine {
     /// Number of reliable messages awaiting acknowledgement.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Number of exchanges with a pending standalone acknowledgement.
+    pub fn pending_ack_count(&self) -> usize {
+        self.acks.len()
     }
 
     /// True when an acknowledgement is owed on `exchange`.
@@ -595,6 +603,18 @@ impl MrpEngine {
 
         if frame.header.needs_ack {
             let deadline = now.saturating_add(self.config.standalone_ack_timeout);
+            if !self.acks.contains_key(&exchange) && self.acks.len() >= MAX_PENDING_ACKS {
+                // Bound standalone-ACK state under unique-exchange floods by evicting the
+                // oldest pending entry cleanly without panicking.
+                if let Some(oldest) = self
+                    .acks
+                    .iter()
+                    .min_by_key(|(k, v)| (v.deadline, *k))
+                    .map(|(k, _)| *k)
+                {
+                    self.acks.remove(&oldest);
+                }
+            }
             let previous = self.acks.insert(
                 exchange,
                 PendingAck {

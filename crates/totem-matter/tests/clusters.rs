@@ -44,10 +44,23 @@ use totem_matter::secure_channel::{Pbkdf2Iterations, Pbkdf2Salt};
 use totem_matter::spake2p::ProverSecrets;
 use totem_matter::tlv::{TlvStructure, TlvValue};
 
-/// Sends `command` through an InvokeRequest on the wire and parses it back.
+/// Sends `command` through an InvokeRequest on the wire and parses it back, using a
+/// TimedWindow when `C::TIMED` is true and an untimed InvokeRequest otherwise.
 fn over_the_wire<C: ClusterCommand>(command: &C) -> C {
     let data = command.to_command_data(EndpointId::new(1)).unwrap();
-    let request = InvokeRequest::new(vec![data]);
+    let request = if C::TIMED {
+        // Untimed submission must be refused for timed commands.
+        assert!(InvokeRequest::new(vec![data.clone()]).is_err());
+        let timeout = core::num::NonZeroU16::new(500).unwrap();
+        let t0 = totem_matter::clock::Instant::from_millis(1_000);
+        let (pending, _) = totem_matter::im::TimedRequest::start(timeout, t0);
+        let ok = totem_matter::im::StatusResponse::SUCCESS.encode();
+        let window = pending.on_status_response(&ok, t0).unwrap();
+        window.invoke(vec![data], t0).unwrap()
+    } else {
+        InvokeRequest::new(vec![data]).unwrap()
+    };
+    assert_eq!(request.is_timed(), C::TIMED);
     let decoded = InvokeRequest::decode(&request.encode()).unwrap();
     let [data] = decoded.commands() else {
         panic!("one command expected")
