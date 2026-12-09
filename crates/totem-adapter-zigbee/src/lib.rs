@@ -122,8 +122,9 @@ pub use codec::{
 pub use schemas::{
     availability_schema, battery_schema, blind_schema, button_schema, capability_schema, co_schema,
     color_schema, command_schema_names, contact_schema, emitted_schema_names, energy_schema,
-    illuminance_schema, leak_schema, lock_schema, motion_schema, outlet_schema, power_schema,
-    smoke_schema, zigbee_schemas,
+    identify_request, identify_request_schema, illuminance_schema, leak_schema, lock_schema,
+    motion_schema, native_zigbee_schemas, outlet_schema, power_schema, smoke_schema,
+    zigbee_schemas,
 };
 pub use transport::{
     ChannelTransport, ZigbeeMessage, ZigbeeTransport, ZigbeeTransportError,

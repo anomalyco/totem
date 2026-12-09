@@ -175,6 +175,12 @@ pub struct ClipDevice {
     pub services: Vec<ClipResourceRef>,
 }
 
+/// CLIP v2 `alert` control payload for `PUT /clip/v2/resource/light/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipLightAlert {
+    pub action: String,
+}
+
 /// Outbound CLIP v2 `PUT` payload for `/clip/v2/resource/light/{id}` and `grouped_light/{id}`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClipLightUpdate {
@@ -186,6 +192,8 @@ pub struct ClipLightUpdate {
     pub color_temperature: Option<ClipColorTempUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<ClipColorUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<ClipLightAlert>,
 }
 
 impl ClipLightUpdate {
@@ -219,6 +227,39 @@ impl ClipLightUpdate {
                 xy: ClipXy { x, y },
             }),
             ..Self::default()
+        }
+    }
+
+    /// `{"alert":{"action":"breathe"}}`: fallback identify pulse on a light without a known device RID.
+    pub fn alert_breathe() -> Self {
+        Self {
+            alert: Some(ClipLightAlert {
+                action: "breathe".to_string(),
+            }),
+            ..Self::default()
+        }
+    }
+}
+
+/// CLIP v2 `identify` block of a device `PUT`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipDeviceIdentify {
+    pub action: String,
+}
+
+/// Outbound CLIP v2 `PUT /clip/v2/resource/device/{id}` identify payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipDeviceIdentifyUpdate {
+    pub identify: ClipDeviceIdentify,
+}
+
+impl ClipDeviceIdentifyUpdate {
+    /// `{"identify":{"action":"identify"}}`: official CLIP v2 device identify command.
+    pub fn identify() -> Self {
+        Self {
+            identify: ClipDeviceIdentify {
+                action: "identify".to_string(),
+            },
         }
     }
 }
@@ -703,6 +744,18 @@ mod tests {
         assert_eq!(slugify_segment("Zone Alpha", "id-1"), "zone-alpha");
         assert_eq!(slugify_segment("  Desk / Lamp #2! ", "id-2"), "desk-lamp-2");
         assert_eq!(slugify_segment("!!!", "abc-123"), "abc-123");
+    }
+
+    #[test]
+    fn identify_and_alert_payloads_serialize_to_clip_v2_shapes() {
+        assert_eq!(
+            serde_json::to_value(ClipDeviceIdentifyUpdate::identify()).unwrap(),
+            serde_json::json!({ "identify": { "action": "identify" } })
+        );
+        assert_eq!(
+            serde_json::to_value(ClipLightUpdate::alert_breathe()).unwrap(),
+            serde_json::json!({ "alert": { "action": "breathe" } })
+        );
     }
 
     #[test]

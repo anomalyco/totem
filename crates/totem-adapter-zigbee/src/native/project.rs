@@ -16,15 +16,16 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 use totem_adapter_sdk::pure::{SchemaTag, ThingDelta, ThingKey};
+use totem_adapter_sdk::schemas::{parse_identify_duration_s, IDENTIFY_REQUEST_SCHEMA};
 use totem_zigbee::coordinator::CoordinatorEvent;
 use totem_zigbee::ids::{AttributeId, ClusterId, EndpointId, Eui64, UnicastAddr};
 use totem_zigbee::zcl::clusters::{
     self, decode_attribute, Attribute, Centidegrees, ClusterCommand, ClusterNotification,
     ColorAttribute, ColorCommand, DoorLockAttribute, DoorLockCommand, EnrollResponseCode, Hue,
-    HueDirection, IasReading, IasZoneAttribute, IasZoneCommand, Level, LevelCommand, LockState,
-    Mireds, OccupancyAttribute, OnOffCommand, Percent, PinCode, PowerAttribute, Saturation,
-    SystemMode, ThermostatAttribute, TransitionTime, WindowCoveringAttribute,
-    WindowCoveringCommand, ZoneStatus, ZoneType,
+    HueDirection, IasReading, IasZoneAttribute, IasZoneCommand, IdentifyCommand, Level,
+    LevelCommand, LockState, Mireds, OccupancyAttribute, OnOffCommand, Percent, PinCode,
+    PowerAttribute, Saturation, SystemMode, ThermostatAttribute, TransitionTime,
+    WindowCoveringAttribute, WindowCoveringCommand, ZoneStatus, ZoneType,
 };
 use totem_zigbee::zcl::{AttributeRecord, FrameType, ReadAttributeResult, ZclValue};
 use totem_zigbee::zdo::SimpleDescriptor;
@@ -130,6 +131,8 @@ pub struct ProjectedThing {
     pub schema: SchemaTag,
     /// Whether this thing accepts bus commands on `schema`.
     pub commandable: bool,
+    /// Whether this thing accepts `identify.request@1` because its endpoint supports ZCL Identify (`0x0003`).
+    pub identifiable: bool,
     /// Whether this thing is `SafetyClass::Critical`.
     pub critical: bool,
 }
@@ -224,6 +227,19 @@ pub const fn ias_zone_capability(zone_type: ZoneType) -> Option<ZigbeeCapability
         ZoneType::CarbonMonoxide => Some(ZigbeeCapability::Co),
         ZoneType::Vibration | ZoneType::KeyFob | ZoneType::Keypad | ZoneType::Other(_) => None,
     }
+}
+
+/// Compiles an `identify.request@1` payload into a ZCL Identify (`0x0003`/`0x00`) action.
+///
+/// Validates `duration_s` (`1..=60`, defaulting to `10` when omitted) via the shared SDK helper.
+pub fn encode_identify_command(payload: &Value) -> Result<Vec<NativeZclAction>, ProjectionError> {
+    let duration_s = parse_identify_duration_s(payload)
+        .map_err(|err| ProjectionError::UnsupportedCommand(err.to_string()))?;
+    Ok(vec![NativeZclAction::ClusterCommand(
+        ClusterCommand::Identify(IdentifyCommand::Identify {
+            identify_time: duration_s,
+        }),
+    )])
 }
 
 /// Compiles one Totem bus command payload for `capability` into typed ZCL wire actions.
@@ -703,6 +719,12 @@ impl TrackedDevice {
             thermostat: ThermostatTracker::default(),
         }
     }
+
+    fn endpoint_supports_identify(&self, endpoint: EndpointId) -> bool {
+        self.endpoints
+            .iter()
+            .any(|desc| desc.endpoint == endpoint && desc.has_input(clusters::IDENTIFY))
+    }
 }
 
 /// Pure stateful projector folding [`CoordinatorEvent`]s into Totem things and deltas, and
@@ -746,17 +768,22 @@ impl NativeProjector {
                     .iter()
                     .find(|desc| desc.has_input(clusters::IAS_ZONE))
                     .map(|desc| desc.endpoint);
-                let caps = if let Some(dev) = self.devices.get_mut(eui64) {
-                    dev.endpoints = endpoints.clone();
-                    dev.ias_endpoint = ias_ep;
-                    dev.capabilities = capabilities_from_endpoints(endpoints, dev.ias_zone_type);
-                    dev.capabilities.clone()
-                } else {
-                    BTreeMap::new()
-                };
+                let caps_with_identify: Vec<(ZigbeeCapability, bool)> =
+                    if let Some(dev) = self.devices.get_mut(eui64) {
+                        dev.endpoints = endpoints.clone();
+                        dev.ias_endpoint = ias_ep;
+                        dev.capabilities =
+                            capabilities_from_endpoints(endpoints, dev.ias_zone_type);
+                        dev.capabilities
+                            .iter()
+                            .map(|(&cap, &ep)| (cap, dev.endpoint_supports_identify(ep)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 push_availability(&slug, "up", &mut out);
-                for &cap in caps.keys() {
-                    if let Some(thing) = projected_thing(&slug, cap) {
+                for (cap, identifiable) in caps_with_identify {
+                    if let Some(thing) = projected_thing(&slug, cap, identifiable) {
                         out.mounts.push(thing);
                     }
                 }
@@ -850,6 +877,24 @@ impl NativeProjector {
         out
     }
 
+    /// Returns whether the thing at `key` lives on an endpoint advertising ZCL Identify (`0x0003`).
+    #[must_use]
+    pub fn is_key_identifiable(&self, key: &ThingKey) -> bool {
+        let Some((slug, capability)) = parse_capability_key(key) else {
+            return false;
+        };
+        let Some(eui64) = self.by_slug.get(&slug) else {
+            return false;
+        };
+        let Some(device) = self.devices.get(eui64) else {
+            return false;
+        };
+        device
+            .capabilities
+            .get(&capability)
+            .is_some_and(|&ep| device.endpoint_supports_identify(ep))
+    }
+
     /// Resolves one inbound Totem bus command into ZCL wire actions.
     ///
     /// Takes `&self` and produces no state deltas, guaranteeing commands (especially for
@@ -860,22 +905,25 @@ impl NativeProjector {
         schema: &SchemaTag,
         payload: &Value,
     ) -> Result<ResolvedCommand, ProjectionError> {
+        let is_identify = schema.as_str() == IDENTIFY_REQUEST_SCHEMA;
         let (slug, capability) = parse_capability_key(key).ok_or_else(|| {
             ProjectionError::UnknownThing(format!("thing '{key}' is not a commandable capability"))
         })?;
-        if !capability.is_commandable() {
-            return Err(ProjectionError::UnsupportedCommand(format!(
-                "capability '{}' is read-only",
-                capability.key_segment()
-            )));
-        }
-        if schema.as_str() != capability.schema_tag() {
-            return Err(ProjectionError::UnsupportedCommand(format!(
-                "capability '{}' expects schema '{}', got '{}'",
-                capability.key_segment(),
-                capability.schema_tag(),
-                schema.as_str()
-            )));
+        if !is_identify {
+            if !capability.is_commandable() {
+                return Err(ProjectionError::UnsupportedCommand(format!(
+                    "capability '{}' is read-only",
+                    capability.key_segment()
+                )));
+            }
+            if schema.as_str() != capability.schema_tag() {
+                return Err(ProjectionError::UnsupportedCommand(format!(
+                    "capability '{}' expects schema '{}', got '{}'",
+                    capability.key_segment(),
+                    capability.schema_tag(),
+                    schema.as_str()
+                )));
+            }
         }
         let eui64 = self.by_slug.get(&slug).copied().ok_or_else(|| {
             ProjectionError::UnknownThing(format!("device '{slug}' is not joined"))
@@ -893,7 +941,17 @@ impl NativeProjector {
                     capability.key_segment()
                 ))
             })?;
-        let actions = encode_command(capability, payload)?;
+        let actions = if is_identify {
+            if !device.endpoint_supports_identify(endpoint) {
+                return Err(ProjectionError::UnsupportedCommand(format!(
+                    "device '{slug}' endpoint {} does not support ZCL Identify (0x0003)",
+                    endpoint.get()
+                )));
+            }
+            encode_identify_command(payload)?
+        } else {
+            encode_command(capability, payload)?
+        };
         Ok(ResolvedCommand {
             eui64,
             node: device.node,
@@ -950,7 +1008,8 @@ impl NativeProjector {
                     dev.ias_zone_type = Some(zone_type);
                     if let Some(cap) = ias_zone_capability(zone_type) {
                         dev.capabilities.insert(cap, endpoint);
-                        if let Some(thing) = projected_thing(&dev.slug, cap) {
+                        let identifiable = dev.endpoint_supports_identify(endpoint);
+                        if let Some(thing) = projected_thing(&dev.slug, cap, identifiable) {
                             out.mounts.push(thing);
                         }
                         if let Some(status) = dev.ias_zone_status {
@@ -1201,7 +1260,8 @@ impl NativeProjector {
                         dev.ias_zone_type = Some(zt);
                         if let Some(cap) = ias_zone_capability(zt) {
                             dev.capabilities.insert(cap, endpoint);
-                            if let Some(thing) = projected_thing(&dev.slug, cap) {
+                            let identifiable = dev.endpoint_supports_identify(endpoint);
+                            if let Some(thing) = projected_thing(&dev.slug, cap, identifiable) {
                                 out.mounts.push(thing);
                             }
                         }
@@ -1316,13 +1376,18 @@ fn push_ias_reading(
     }
 }
 
-fn projected_thing(slug: &str, capability: ZigbeeCapability) -> Option<ProjectedThing> {
+fn projected_thing(
+    slug: &str,
+    capability: ZigbeeCapability,
+    identifiable: bool,
+) -> Option<ProjectedThing> {
     let key = capability_key(slug, capability).ok()?;
     let schema = SchemaTag::new(capability.schema_tag()).ok()?;
     Some(ProjectedThing {
         key,
         schema,
         commandable: capability.is_commandable(),
+        identifiable,
         critical: capability.is_critical(),
     })
 }
@@ -1338,6 +1403,7 @@ fn push_availability(slug: &str, status: &str, out: &mut ProjectedOutput) {
         key: key.clone(),
         schema: schema.clone(),
         commandable: false,
+        identifiable: false,
         critical: false,
     });
     out.deltas.push(ThingDelta::Upsert {
@@ -1877,5 +1943,98 @@ mod tests {
         assert!(
             encode_command(ZigbeeCapability::Temperature, &json!({ "celsius": 20.0 })).is_err()
         );
+    }
+
+    #[test]
+    fn identify_projects_only_on_endpoints_with_cluster_0003_and_builds_zcl_frame() {
+        assert_eq!(
+            encode_identify_command(&json!({})).expect("default 10s"),
+            vec![NativeZclAction::ClusterCommand(ClusterCommand::Identify(
+                IdentifyCommand::Identify { identify_time: 10 }
+            ))]
+        );
+        assert_eq!(
+            encode_identify_command(&json!({ "duration_s": 25 })).expect("explicit 25s"),
+            vec![NativeZclAction::ClusterCommand(ClusterCommand::Identify(
+                IdentifyCommand::Identify { identify_time: 25 }
+            ))]
+        );
+        for bad in [
+            json!(null),
+            json!({ "duration_s": 0 }),
+            json!({ "duration_s": 61 }),
+            json!({ "duration_s": -1 }),
+            json!({ "duration_s": 5.5 }),
+            json!({ "duration_s": "10" }),
+        ] {
+            assert!(
+                encode_identify_command(&bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // Multi-endpoint device: ep1 supports 0x0003 (switch), ep2 does not (temperature).
+        let dev_eui = eui("00:17:88:01:0b:cc:dd:ee");
+        let slug = device_slug(dev_eui);
+        let mut projector = NativeProjector::new();
+        let out = projector.apply_event(&CoordinatorEvent::DeviceInterviewed {
+            eui64: dev_eui,
+            node: node(0x1234),
+            endpoints: vec![
+                SimpleDescriptor {
+                    endpoint: ep(1),
+                    profile: ProfileId::HOME_AUTOMATION,
+                    device_id: 0x0100,
+                    device_version: 1,
+                    input_clusters: vec![clusters::BASIC, clusters::IDENTIFY, clusters::ON_OFF],
+                    output_clusters: Vec::new(),
+                },
+                SimpleDescriptor {
+                    endpoint: ep(2),
+                    profile: ProfileId::HOME_AUTOMATION,
+                    device_id: 0x0302,
+                    device_version: 1,
+                    input_clusters: vec![clusters::BASIC, clusters::TEMPERATURE_MEASUREMENT],
+                    output_clusters: Vec::new(),
+                },
+            ],
+        });
+
+        let sw_mount = out
+            .mounts
+            .iter()
+            .find(|m| m.key.as_str() == format!("{slug}/switch"))
+            .expect("switch mount");
+        assert!(sw_mount.identifiable);
+        let temp_mount = out
+            .mounts
+            .iter()
+            .find(|m| m.key.as_str() == format!("{slug}/temperature"))
+            .expect("temp mount");
+        assert!(!temp_mount.identifiable);
+
+        let sw_key = ThingKey::new(format!("{slug}/switch")).expect("sw key");
+        let temp_key = ThingKey::new(format!("{slug}/temperature")).expect("temp key");
+        let id_schema = SchemaTag::new(IDENTIFY_REQUEST_SCHEMA).expect("schema");
+        assert!(projector.is_key_identifiable(&sw_key));
+        assert!(!projector.is_key_identifiable(&temp_key));
+
+        let resolved = projector
+            .resolve_command(&sw_key, &id_schema, &json!({ "duration_s": 12 }))
+            .expect("resolve identify on ep1");
+        assert_eq!(resolved.node, node(0x1234));
+        assert_eq!(resolved.endpoint, ep(1));
+        assert_eq!(
+            resolved.actions,
+            vec![NativeZclAction::ClusterCommand(ClusterCommand::Identify(
+                IdentifyCommand::Identify { identify_time: 12 }
+            ))]
+        );
+
+        // Endpoint without 0x0003 is refused cleanly.
+        assert!(matches!(
+            projector.resolve_command(&temp_key, &id_schema, &json!({ "duration_s": 10 })),
+            Err(ProjectionError::UnsupportedCommand(_))
+        ));
     }
 }

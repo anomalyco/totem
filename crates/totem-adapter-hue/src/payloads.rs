@@ -68,6 +68,7 @@ pub fn hue_schemas() -> Vec<Schema> {
         schemas::illuminance_schema(),
         schemas::battery_schema(),
         schemas::button_schema(),
+        schemas::identify_request_schema(),
         names::name_schema(),
     ]
 }
@@ -107,6 +108,10 @@ mod tests {
             (
                 ColorRequest::schema_name(),
                 ColorRequest::schema_descriptor(),
+            ),
+            (
+                totem_adapter_sdk::IdentifyRequest::schema_name(),
+                totem_adapter_sdk::IdentifyRequest::schema_descriptor(),
             ),
         ];
         let registered = hue_schemas();
