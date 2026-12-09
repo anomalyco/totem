@@ -261,9 +261,9 @@ pub fn schemas_for_component(component: DiscoveryComponent) -> (Vec<SchemaName>,
                 mqtt_thing_unmounted(),
                 availability(),
                 cover_state(),
-                cover_command_response(),
+                sdk::cover(),
             ],
-            vec![cover_command_request()],
+            vec![sdk::cover()],
         ),
         DiscoveryComponent::Lock => (
             vec![
@@ -271,9 +271,9 @@ pub fn schemas_for_component(component: DiscoveryComponent) -> (Vec<SchemaName>,
                 mqtt_thing_unmounted(),
                 availability(),
                 lock_state(),
-                lock_command_response(),
+                sdk::lock(),
             ],
-            vec![lock_command_request()],
+            vec![sdk::lock()],
         ),
         DiscoveryComponent::Climate => (
             vec![
@@ -441,6 +441,7 @@ fn own_schemas() -> Vec<Schema> {
             cover_command_request(),
             json!({ "type": "object" }),
         )
+        .with_safety(SafetyClass::Critical)
         .with_description("Command request to open, close, stop, or position a cover Thing"),
         Schema::new(
             cover_command_response(),
@@ -457,6 +458,7 @@ fn own_schemas() -> Vec<Schema> {
             lock_command_request(),
             json!({ "type": "object", "required": ["action"] }),
         )
+        .with_safety(SafetyClass::Critical)
         .with_description("Command request to lock or unlock a lock Thing"),
         Schema::new(
             lock_command_response(),
@@ -608,5 +610,32 @@ mod tests {
         let (emitted, accepted) = schemas_for_config(&config("switch", json!({"cmd_t": "x"})), false);
         assert_eq!(accepted, vec![sdk::switch()]);
         assert!(!emitted.contains(&switch_state()));
+    }
+
+    #[test]
+    fn legacy_critical_command_schemas_are_never_standard() {
+        let all = all_mqtt_schemas();
+        for name in ["lock.command.request@1", "cover.command.request@1"] {
+            if let Some(desc) = all.iter().find(|s| s.name.as_str() == name) {
+                assert_eq!(
+                    desc.safety,
+                    SafetyClass::Critical,
+                    "{name} must never be exposed as SafetyClass::Standard"
+                );
+            }
+        }
+        let (_, lock_accepted) = schemas_for_component(DiscoveryComponent::Lock);
+        assert!(
+            !lock_accepted.contains(&lock_command_request()),
+            "schemas_for_component(Lock) must not expose lock.command.request@1: {lock_accepted:?}"
+        );
+        assert_eq!(lock_accepted, vec![sdk::lock()]);
+
+        let (_, cover_accepted) = schemas_for_component(DiscoveryComponent::Cover);
+        assert!(
+            !cover_accepted.contains(&cover_command_request()),
+            "schemas_for_component(Cover) must not expose cover.command.request@1: {cover_accepted:?}"
+        );
+        assert_eq!(cover_accepted, vec![sdk::cover()]);
     }
 }
