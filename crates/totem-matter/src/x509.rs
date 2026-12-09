@@ -80,6 +80,13 @@ pub mod oid {
     pub const MATTER_VID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.37244.2.1");
     /// Matter product id (device attestation certificates).
     pub const MATTER_PID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.37244.2.2");
+    /// `id-data` (RFC 5652 CMS encapsulated data).
+    pub const CMS_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
+    /// `id-signedData` (RFC 5652 CMS SignedData).
+    pub const CMS_SIGNED_DATA: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
+    /// `id-sha256` (RFC 5754).
+    pub const SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 }
 
 /// Why a certificate could not be built or parsed.
@@ -112,6 +119,9 @@ pub enum X509Error {
     /// The same extension appears more than once (RFC 5280 4.2).
     #[error("extension {0} appears more than once")]
     DuplicateExtension(ObjectIdentifier),
+    /// A single-valued subject attribute (VID, PID or common name) appears more than once.
+    #[error("subject attribute {0} appears more than once")]
+    DuplicateSubjectAttribute(ObjectIdentifier),
     /// A signature or key problem.
     #[error(transparent)]
     Crypto(#[from] CryptoError),
@@ -221,6 +231,20 @@ fn rdn_sequence(name: &[NameAttribute]) -> Result<RdnSequence, X509Error> {
         sequence.push(rdn);
     }
     Ok(sequence)
+}
+
+fn check_unique_subject_attributes(subject: &[NameAttribute]) -> Result<(), X509Error> {
+    const UNIQUE_OIDS: [ObjectIdentifier; 3] = [
+        oid::COMMON_NAME,
+        oid::MATTER_VID,
+        oid::MATTER_PID,
+    ];
+    for target in UNIQUE_OIDS {
+        if subject.iter().filter(|a| a.oid == target).count() > 1 {
+            return Err(X509Error::DuplicateSubjectAttribute(target));
+        }
+    }
+    Ok(())
 }
 
 fn parse_name(name: &x509_cert::name::Name) -> Result<DistinguishedName, X509Error> {
@@ -616,6 +640,8 @@ impl ParsedCertificate {
             })
             .transpose()?
             .unwrap_or_default();
+        let subject = parse_name(tbs.subject())?;
+        check_unique_subject_attributes(&subject)?;
         let signature_bytes = certificate
             .signature()
             .as_bytes()
@@ -626,7 +652,7 @@ impl ParsedCertificate {
                 issuer: parse_name(tbs.issuer())?,
                 not_before: unix_time(&tbs.validity().not_before),
                 not_after: unix_time(&tbs.validity().not_after),
-                subject: parse_name(tbs.subject())?,
+                subject,
                 public_key,
                 extensions,
             },

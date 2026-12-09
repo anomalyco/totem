@@ -258,7 +258,7 @@ fn toggle() -> CommandData {
 
 #[test]
 fn invoke_round_trips_with_command_and_status_responses() {
-    let request = InvokeRequest::new(vec![toggle()]);
+    let request = InvokeRequest::new(vec![toggle()]).unwrap();
     assert!(!request.is_timed());
     assert_eq!(InvokeRequest::decode(&request.encode()).unwrap(), request);
 
@@ -362,6 +362,60 @@ fn a_timed_invoke_only_exists_inside_an_accepted_window() {
         .write(vec![data(on_off(), 1, TlvValue::Bool(true))], t0)
         .unwrap();
     assert!(write.is_timed());
+}
+
+#[test]
+fn timed_commands_cannot_be_submitted_through_untimed_invoke_paths() {
+    use totem_matter::clusters::administrator_commissioning::RevokeCommissioning;
+    use totem_matter::clusters::door_lock::{LockDoor, UnlockDoor};
+    use totem_matter::clusters::on_off::On;
+    use totem_matter::clusters::{ClusterCommand, TimedCommand, UntimedCommand};
+    use totem_matter::im::UntimedCommandData;
+
+    let ep = EndpointId::new(1);
+    let lock = LockDoor::default().to_command_data(ep).unwrap();
+    let unlock = UnlockDoor::default().to_command_data(ep).unwrap();
+    let revoke = RevokeCommissioning.to_command_data(EndpointId::new(0)).unwrap();
+
+    // Runtime IM boundary refuses timed-only commands in untimed InvokeRequest::new.
+    assert_eq!(
+        InvokeRequest::new(vec![lock.clone()]).unwrap_err(),
+        ImError::TimedInteractionRequired(lock.path)
+    );
+    assert_eq!(
+        InvokeRequest::new(vec![unlock.clone()]).unwrap_err(),
+        ImError::TimedInteractionRequired(unlock.path)
+    );
+    assert_eq!(
+        InvokeRequest::new(vec![revoke.clone()]).unwrap_err(),
+        ImError::TimedInteractionRequired(revoke.path)
+    );
+    // Even mixed with an untimed command, the batch fails closed.
+    let on = On.to_command_data(ep).unwrap();
+    assert_eq!(
+        InvokeRequest::new(vec![on, lock.clone()]).unwrap_err(),
+        ImError::TimedInteractionRequired(lock.path)
+    );
+    assert_eq!(
+        UntimedCommandData::try_from(lock.clone()).unwrap_err(),
+        ImError::TimedInteractionRequired(lock.path)
+    );
+
+    // Compile-time UntimedCommand builds an untimed InvokeRequest cleanly.
+    let untimed_on = On.to_untimed_command_data(ep).unwrap();
+    let untimed_req = InvokeRequest::untimed(vec![untimed_on]);
+    assert!(!untimed_req.is_timed());
+
+    // Compile-time TimedCommand travels through TimedRequest -> TimedWindow::invoke_timed.
+    let timed_lock = LockDoor::default().to_timed_command_data(ep).unwrap();
+    let timeout = NonZeroU16::new(500).unwrap();
+    let t0 = Instant::from_millis(1_000);
+    let (pending, _timed_req) = TimedRequest::start(timeout, t0);
+    let window = pending
+        .on_status_response(&StatusResponse::SUCCESS.encode(), t0)
+        .unwrap();
+    let timed_invoke = window.invoke_timed(vec![timed_lock], t0).unwrap();
+    assert!(timed_invoke.is_timed());
 }
 
 #[test]

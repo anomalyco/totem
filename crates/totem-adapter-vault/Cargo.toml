@@ -20,6 +20,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = "2"
+md-5 = "0.10"
 parking_lot.workspace = true
 rand_core.workspace = true
 reqwest = { workspace = true, features = ["json"] }

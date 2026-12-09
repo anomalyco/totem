@@ -13,7 +13,7 @@ use totem_matter::ids::{ExchangeId, MessageCounter};
 use totem_matter::message::{ProtocolHeader, ProtocolId};
 use totem_matter::mrp::{
     ActiveThreshold, CounterPolicy, ExchangeKey, MrpAction, MrpConfig, MrpEngine, MrpError,
-    MrpFrame, MrpInput, MrpInterval, MrpParameters, OutboundMessage,
+    MrpFrame, MrpInput, MrpInterval, MrpParameters, OutboundMessage, MAX_PENDING_ACKS,
 };
 
 fn at(ms: u64) -> Instant {
@@ -857,4 +857,30 @@ fn many_seeds_hold_the_guarantees() {
         );
         assert_end_to_end_guarantees(&out, &a, &b, n);
     }
+}
+
+#[test]
+fn standalone_ack_table_stays_bounded_under_unique_counter_flood() {
+    let mut e = MrpEngine::new(exact_config(), MessageCounter::new(1), 0);
+    let flood = 1_000u32;
+    for i in 0..flood {
+        let frame = incoming(10_000 + i, (i as u16).wrapping_add(1), true, true, None);
+        let actions = e
+            .step(MrpInput::Receive {
+                now: at(u64::from(i % 100)),
+                frame,
+            })
+            .unwrap();
+        assert!(actions.iter().any(|a| matches!(a, MrpAction::Deliver(_))));
+        assert!(
+            e.pending_ack_count() <= MAX_PENDING_ACKS,
+            "pending_ack_count exceeded ceiling: {}",
+            e.pending_ack_count()
+        );
+    }
+    assert_eq!(e.pending_ack_count(), MAX_PENDING_ACKS);
+    let tick_actions = e.step(MrpInput::Tick { now: at(500) }).unwrap();
+    let sent_acks = sends(&tick_actions).len();
+    assert_eq!(sent_acks, MAX_PENDING_ACKS);
+    assert_eq!(e.pending_ack_count(), 0);
 }

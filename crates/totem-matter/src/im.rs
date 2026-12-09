@@ -260,6 +260,9 @@ pub enum ImError {
     /// The timed window closed before the action was built.
     #[error("timed interaction window expired")]
     TimedWindowExpired,
+    /// A command that requires a timed interaction was submitted to an untimed invoke path.
+    #[error("command {0:?} requires a timed interaction")]
+    TimedInteractionRequired(CommandPath),
     /// A report or response arrived in the wrong shape (for example both or neither of
     /// data and status).
     #[error("report entry must carry exactly one of data or status (tag {0})")]
@@ -1202,8 +1205,76 @@ impl CommandData {
     }
 }
 
-/// `InvokeRequestMessage`. Build one with [`InvokeRequest::new`] (untimed) or
-/// [`TimedWindow::invoke`] (timed, as locks and commissioning windows require).
+/// Returns `true` when `path` addresses a Matter cluster command that requires a timed
+/// interaction (`TimedRequest` followed by a timed `InvokeRequest`), such as Door Lock
+/// (`0x0101`) or Administrator Commissioning (`0x003C`) commands.
+pub fn requires_timed_interaction(path: &CommandPath) -> bool {
+    path.cluster == ClusterId::new(0x0101) || path.cluster == ClusterId::new(0x003C)
+}
+
+/// A [`CommandData`] proven to be safe for an untimed [`InvokeRequest`].
+///
+/// Construct via [`crate::clusters::UntimedCommand::to_untimed_command_data`] (enforced at
+/// compile time) or [`TryFrom<CommandData>`] (enforced at runtime).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UntimedCommandData(CommandData);
+
+impl UntimedCommandData {
+    pub(crate) fn new_unchecked(data: CommandData) -> Self {
+        UntimedCommandData(data)
+    }
+
+    /// The underlying command data.
+    pub fn as_command_data(&self) -> &CommandData {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the underlying [`CommandData`].
+    pub fn into_inner(self) -> CommandData {
+        self.0
+    }
+}
+
+impl TryFrom<CommandData> for UntimedCommandData {
+    type Error = ImError;
+
+    fn try_from(data: CommandData) -> Result<Self, Self::Error> {
+        if requires_timed_interaction(&data.path) {
+            return Err(ImError::TimedInteractionRequired(data.path));
+        }
+        Ok(UntimedCommandData(data))
+    }
+}
+
+/// A [`CommandData`] prepared for submission inside a [`TimedWindow`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedCommandData(CommandData);
+
+impl TimedCommandData {
+    pub(crate) fn new_unchecked(data: CommandData) -> Self {
+        TimedCommandData(data)
+    }
+
+    /// The underlying command data.
+    pub fn as_command_data(&self) -> &CommandData {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the underlying [`CommandData`].
+    pub fn into_inner(self) -> CommandData {
+        self.0
+    }
+}
+
+impl From<CommandData> for TimedCommandData {
+    fn from(data: CommandData) -> Self {
+        TimedCommandData(data)
+    }
+}
+
+/// `InvokeRequestMessage`. Build one with [`InvokeRequest::untimed`] / [`InvokeRequest::new`]
+/// (untimed; rejects timed-only commands) or [`TimedWindow::invoke`] /
+/// [`TimedWindow::invoke_timed`] (timed, as locks and commissioning windows require).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InvokeRequest {
     suppress_response: bool,
@@ -1212,13 +1283,35 @@ pub struct InvokeRequest {
 }
 
 impl InvokeRequest {
-    /// An untimed invoke.
-    pub fn new(commands: Vec<CommandData>) -> Self {
+    /// An untimed invoke built from compile-time verified [`UntimedCommandData`] values.
+    ///
+    /// Commands whose `ClusterCommand::TIMED == true` (such as `DoorLock::LockDoor` or
+    /// `DoorLock::UnlockDoor`) do not implement [`crate::clusters::UntimedCommand`] and
+    /// cannot be passed here.
+    pub fn untimed(commands: Vec<UntimedCommandData>) -> Self {
         InvokeRequest {
             suppress_response: false,
             timed_request: false,
-            invoke_requests: commands,
+            invoke_requests: commands
+                .into_iter()
+                .map(UntimedCommandData::into_inner)
+                .collect(),
         }
+    }
+
+    /// An untimed invoke. Fails closed with [`ImError::TimedInteractionRequired`] if any
+    /// command requires a timed interaction.
+    pub fn new(commands: Vec<CommandData>) -> Result<Self, ImError> {
+        for command in &commands {
+            if requires_timed_interaction(&command.path) {
+                return Err(ImError::TimedInteractionRequired(command.path));
+            }
+        }
+        Ok(InvokeRequest {
+            suppress_response: false,
+            timed_request: false,
+            invoke_requests: commands,
+        })
     }
 
     /// Asks the node not to answer.
@@ -1454,6 +1547,22 @@ impl TimedWindow {
             timed_request: true,
             invoke_requests: commands,
         })
+    }
+
+    /// A timed invoke built from [`TimedCommandData`] values, if the window is still open at
+    /// `now`.
+    pub fn invoke_timed(
+        self,
+        commands: Vec<TimedCommandData>,
+        now: Instant,
+    ) -> Result<InvokeRequest, ImError> {
+        self.invoke(
+            commands
+                .into_iter()
+                .map(TimedCommandData::into_inner)
+                .collect(),
+            now,
+        )
     }
 
     /// The timed write, if the window is still open at `now`.

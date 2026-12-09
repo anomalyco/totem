@@ -36,7 +36,9 @@ use parking_lot::RwLock;
 use rand_core::{OsRng, RngCore};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use md5::Md5;
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use totem_core::{AdapterManifest, SandboxCapability, SecretMode};
@@ -489,16 +491,15 @@ impl EgressBroker {
             if let Some(entry) = entry {
                 match auth {
                     HttpAuth::Basic { user, .. } => {
-                        let pair = format!("{user}:{}", entry.value.as_str()?);
+                        let pair = Zeroizing::new(format!("{user}:{}", entry.value.as_str()?));
+                        let encoded = Zeroizing::new(BASE64_STANDARD.encode(pair.as_bytes()));
                         resolved_headers.push((
                             "Authorization".to_string(),
-                            format!("Basic {}", BASE64_STANDARD.encode(pair.as_bytes())),
+                            format!("Basic {}", encoded.as_str()),
                         ));
                         injected_header_names.insert("authorization".to_string());
                         sent_as_is = true;
-                        injected_secrets.push(SecretValue::from_utf8(
-                            BASE64_STANDARD.encode(pair.as_bytes()),
-                        ));
+                        injected_secrets.push(SecretValue::from_utf8(encoded.as_str()));
                         injected_secrets.push(entry.value);
                     }
                     HttpAuth::Bearer { .. } => {
@@ -1336,18 +1337,25 @@ pub fn digest_response(
     cnonce: &str,
 ) -> Option<String> {
     let (hash, sess) = challenge.hash()?;
-    let mut ha1 = digest_hex(hash, &format!("{user}:{}:{password}", challenge.realm));
+    let ha1_input = Zeroizing::new(format!("{user}:{}:{password}", challenge.realm));
+    let mut ha1 = Zeroizing::new(digest_hex(hash, &ha1_input));
     if sess {
-        ha1 = digest_hex(hash, &format!("{ha1}:{}:{cnonce}", challenge.nonce));
+        let sess_input =
+            Zeroizing::new(format!("{}:{}:{cnonce}", ha1.as_str(), challenge.nonce));
+        ha1 = Zeroizing::new(digest_hex(hash, &sess_input));
     }
     let ha2 = digest_hex(hash, &format!("{method}:{uri}"));
     Some(if challenge.qop_auth {
-        digest_hex(
-            hash,
-            &format!("{ha1}:{}:{nc}:{cnonce}:auth:{ha2}", challenge.nonce),
-        )
+        let response_input = Zeroizing::new(format!(
+            "{}:{}:{nc}:{cnonce}:auth:{ha2}",
+            ha1.as_str(),
+            challenge.nonce
+        ));
+        digest_hex(hash, &response_input)
     } else {
-        digest_hex(hash, &format!("{ha1}:{}:{ha2}", challenge.nonce))
+        let response_input =
+            Zeroizing::new(format!("{}:{}:{ha2}", ha1.as_str(), challenge.nonce));
+        digest_hex(hash, &response_input)
     })
 }
 
@@ -1392,63 +1400,7 @@ pub fn digest_authorization(
 
 /// MD5 (RFC 1321), only for answering digest challenges from older devices.
 fn md5(input: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    let k: Vec<u32> = (0..64)
-        .map(|i: u32| ((f64::from(i) + 1.0).sin().abs() * 4_294_967_296.0) as u32)
-        .collect();
-    let mut a0: u32 = 0x6745_2301;
-    let mut b0: u32 = 0xefcd_ab89;
-    let mut c0: u32 = 0x98ba_dcfe;
-    let mut d0: u32 = 0x1032_5476;
-
-    let mut message = input.to_vec();
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_len.to_le_bytes());
-
-    let (blocks, _) = message.as_chunks::<64>();
-    for block in blocks {
-        let mut m = [0u32; 16];
-        for (slot, word) in m.iter_mut().zip(block.as_chunks::<4>().0) {
-            *slot = u32::from_le_bytes(*word);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let rotated = a
-                .wrapping_add(f)
-                .wrapping_add(k[i])
-                .wrapping_add(m[g])
-                .rotate_left(S[i]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(rotated);
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-
-    let mut out = [0u8; 16];
-    out[..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..].copy_from_slice(&d0.to_le_bytes());
-    out
+    Md5::digest(input).into()
 }
 
 #[cfg(test)]
@@ -1551,5 +1503,55 @@ mod digest_tests {
         )];
         assert!(pick_digest_challenge(&only_odd).is_none());
         assert!(parse_digest_challenge("Digest nonce=\"n\"").is_none());
+    }
+
+    #[test]
+    fn rfc_7616_md5_and_md5_sess_match_vectors() {
+        // RFC 2617 section 3.5 / RFC 7616 MD5 vector with qop=auth.
+        let rfc2617 = parse_digest_challenge(
+            r#"Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41""#,
+        )
+        .expect("RFC 2617 challenge parses");
+        assert_eq!(
+            digest_response(
+                &rfc2617,
+                "GET",
+                "/dir/index.html",
+                "Mufasa",
+                "Circle Of Life",
+                "00000001",
+                "0a4f113b",
+            )
+            .unwrap(),
+            "6629fae49393a05397450978507c4ef1"
+        );
+
+        // RFC 7616 MD5-sess exercises the session HA1 step over the md-5 backend.
+        let sess = rfc_7616_challenge("MD5-sess");
+        let cnonce = "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ";
+        let ha1_base = hex(&Md5::digest(b"Mufasa:http-auth@example.org:Circle of Life"));
+        let ha1_sess = hex(&Md5::digest(
+            format!("{ha1_base}:7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v:{cnonce}").as_bytes(),
+        ));
+        let ha2 = hex(&Md5::digest(b"GET:/dir/index.html"));
+        let expected_sess = hex(&Md5::digest(
+            format!(
+                "{ha1_sess}:7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v:00000001:{cnonce}:auth:{ha2}"
+            )
+            .as_bytes(),
+        ));
+        assert_eq!(
+            digest_response(
+                &sess,
+                "GET",
+                "/dir/index.html",
+                "Mufasa",
+                "Circle of Life",
+                "00000001",
+                cnonce,
+            )
+            .unwrap(),
+            expected_sess
+        );
     }
 }

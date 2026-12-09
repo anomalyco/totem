@@ -253,6 +253,8 @@ pub mod door_lock {
         pub pin_code: Option<PinCode>,
     }
 
+    impl crate::clusters::TimedCommand for LockDoor {}
+
     impl ClusterCommand for LockDoor {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x00);
@@ -275,6 +277,8 @@ pub mod door_lock {
         /// The PIN, when the lock requires one for remote operation.
         pub pin_code: Option<PinCode>,
     }
+
+    impl crate::clusters::TimedCommand for UnlockDoor {}
 
     impl ClusterCommand for UnlockDoor {
         const CLUSTER: ClusterId = ID;
@@ -405,6 +409,8 @@ pub mod window_covering {
         pub lift_percent_100ths: Percent100ths,
     }
 
+    impl crate::clusters::UntimedCommand for GoToLiftPercentage {}
+
     impl ClusterCommand for GoToLiftPercentage {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x05);
@@ -428,6 +434,8 @@ pub mod window_covering {
         /// Target tilt, `0` fully open to `10000` fully closed.
         pub tilt_percent_100ths: Percent100ths,
     }
+
+    impl crate::clusters::UntimedCommand for GoToTiltPercentage {}
 
     impl ClusterCommand for GoToTiltPercentage {
         const CLUSTER: ClusterId = ID;
@@ -690,6 +698,8 @@ pub mod thermostat {
         /// Tenths of a degree Celsius, signed.
         pub amount: i8,
     }
+
+    impl crate::clusters::UntimedCommand for SetpointRaiseLower {}
 
     impl ClusterCommand for SetpointRaiseLower {
         const CLUSTER: ClusterId = ID;

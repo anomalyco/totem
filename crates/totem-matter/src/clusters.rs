@@ -27,6 +27,7 @@ use core::num::NonZeroU8;
 use crate::im::field::{array, optional_str, required, required_bytes, required_uint};
 use crate::im::{
     AttributeId, ClusterId, CommandData, CommandId, CommandPath, EndpointId, FieldError,
+    TimedCommandData, UntimedCommandData,
 };
 use crate::tlv::{TlvError, TlvStructure, TlvTag, TlvValue};
 
@@ -92,6 +93,56 @@ pub trait ClusterCommand: Sized {
             Some(fields) => Self::from_fields(fields),
             None => Self::from_fields(&TlvStructure::new()),
         }
+    }
+}
+
+/// Marker trait for commands that may travel in an untimed [`crate::im::InvokeRequest`].
+///
+/// Commands with `TIMED == true` (such as [`door_lock::LockDoor`] and
+/// [`door_lock::UnlockDoor`]) do not implement `UntimedCommand`, so attempting to build an
+/// untimed invoke with them is a compile-time error:
+///
+/// ```compile_fail
+/// use totem_matter::clusters::door_lock::LockDoor;
+/// use totem_matter::clusters::UntimedCommand;
+/// use totem_matter::im::{EndpointId, InvokeRequest};
+///
+/// let cmd = LockDoor::default().to_untimed_command_data(EndpointId::new(1)).unwrap();
+/// let _req = InvokeRequest::untimed(vec![cmd]);
+/// ```
+///
+/// ```compile_fail
+/// use totem_matter::clusters::door_lock::UnlockDoor;
+/// use totem_matter::clusters::UntimedCommand;
+/// use totem_matter::im::{EndpointId, InvokeRequest};
+///
+/// let cmd = UnlockDoor::default().to_untimed_command_data(EndpointId::new(1)).unwrap();
+/// let _req = InvokeRequest::untimed(vec![cmd]);
+/// ```
+pub trait UntimedCommand: ClusterCommand {
+    /// Encodes `self` into an [`UntimedCommandData`] proven at compile time to have
+    /// `Self::TIMED == false`.
+    fn to_untimed_command_data(
+        &self,
+        endpoint: EndpointId,
+    ) -> Result<UntimedCommandData, ClusterError> {
+        const { assert!(!Self::TIMED, "UntimedCommand must have TIMED == false") };
+        Ok(UntimedCommandData::new_unchecked(
+            self.to_command_data(endpoint)?,
+        ))
+    }
+}
+
+/// Marker trait for commands that must travel inside a timed interaction (`TimedRequest`
+/// followed by a timed [`crate::im::InvokeRequest`]).
+pub trait TimedCommand: ClusterCommand {
+    /// Encodes `self` into a [`TimedCommandData`] for submission through
+    /// [`crate::im::TimedWindow::invoke_timed`].
+    fn to_timed_command_data(&self, endpoint: EndpointId) -> Result<TimedCommandData, ClusterError> {
+        const { assert!(Self::TIMED, "TimedCommand must have TIMED == true") };
+        Ok(TimedCommandData::new_unchecked(
+            self.to_command_data(endpoint)?,
+        ))
     }
 }
 
@@ -300,7 +351,7 @@ fn empty_fields() -> Result<TlvStructure, TlvError> {
 }
 
 macro_rules! no_field_command {
-    ($(#[$doc:meta])* $name:ident, $cluster:expr, $command:expr, $timed:expr) => {
+    ($(#[$doc:meta])* $name:ident, $cluster:expr, $command:expr, false) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
         pub struct $name;
@@ -308,7 +359,7 @@ macro_rules! no_field_command {
         impl crate::clusters::ClusterCommand for $name {
             const CLUSTER: crate::im::ClusterId = $cluster;
             const COMMAND: crate::im::CommandId = crate::im::CommandId::new($command);
-            const TIMED: bool = $timed;
+            const TIMED: bool = false;
 
             fn to_fields(&self) -> Result<crate::tlv::TlvStructure, crate::tlv::TlvError> {
                 super::empty_fields()
@@ -320,6 +371,31 @@ macro_rules! no_field_command {
                 Ok($name)
             }
         }
+
+        impl crate::clusters::UntimedCommand for $name {}
+    };
+    ($(#[$doc:meta])* $name:ident, $cluster:expr, $command:expr, true) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub struct $name;
+
+        impl crate::clusters::ClusterCommand for $name {
+            const CLUSTER: crate::im::ClusterId = $cluster;
+            const COMMAND: crate::im::CommandId = crate::im::CommandId::new($command);
+            const TIMED: bool = true;
+
+            fn to_fields(&self) -> Result<crate::tlv::TlvStructure, crate::tlv::TlvError> {
+                super::empty_fields()
+            }
+
+            fn from_fields(
+                _: &crate::tlv::TlvStructure,
+            ) -> Result<Self, crate::clusters::ClusterError> {
+                Ok($name)
+            }
+        }
+
+        impl crate::clusters::TimedCommand for $name {}
     };
 }
 
@@ -712,6 +788,8 @@ pub mod general_commissioning {
         pub breadcrumb: u64,
     }
 
+    impl crate::clusters::UntimedCommand for ArmFailSafe {}
+
     impl ClusterCommand for ArmFailSafe {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x00);
@@ -741,6 +819,8 @@ pub mod general_commissioning {
         /// Breadcrumb.
         pub breadcrumb: u64,
     }
+
+    impl crate::clusters::UntimedCommand for SetRegulatoryConfig {}
 
     impl ClusterCommand for SetRegulatoryConfig {
         const CLUSTER: ClusterId = ID;
@@ -797,6 +877,8 @@ pub mod general_commissioning {
                     self.error_code == CommissioningError::Ok
                 }
             }
+
+            impl crate::clusters::UntimedCommand for $name {}
 
             impl ClusterCommand for $name {
                 const CLUSTER: ClusterId = ID;
@@ -966,6 +1048,8 @@ pub mod operational_credentials {
         pub attestation_nonce: [u8; 32],
     }
 
+    impl crate::clusters::UntimedCommand for AttestationRequest {}
+
     impl ClusterCommand for AttestationRequest {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x00);
@@ -991,6 +1075,8 @@ pub mod operational_credentials {
         /// Signature by the DAC key over the elements and the attestation challenge.
         pub attestation_signature: EcdsaSignature,
     }
+
+    impl crate::clusters::UntimedCommand for AttestationResponse {}
 
     impl ClusterCommand for AttestationResponse {
         const CLUSTER: ClusterId = ID;
@@ -1054,6 +1140,8 @@ pub mod operational_credentials {
         pub certificate_type: CertificateType,
     }
 
+    impl crate::clusters::UntimedCommand for CertificateChainRequest {}
+
     impl ClusterCommand for CertificateChainRequest {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x02);
@@ -1077,6 +1165,8 @@ pub mod operational_credentials {
         /// The DER certificate.
         pub certificate: Vec<u8>,
     }
+
+    impl crate::clusters::UntimedCommand for CertificateChainResponse {}
 
     impl ClusterCommand for CertificateChainResponse {
         const CLUSTER: ClusterId = ID;
@@ -1103,6 +1193,8 @@ pub mod operational_credentials {
         /// True for `UpdateNOC` rather than `AddNOC`.
         pub is_for_update_noc: Option<bool>,
     }
+
+    impl crate::clusters::UntimedCommand for CsrRequest {}
 
     impl ClusterCommand for CsrRequest {
         const CLUSTER: ClusterId = ID;
@@ -1133,6 +1225,8 @@ pub mod operational_credentials {
         /// Signature by the DAC key.
         pub attestation_signature: EcdsaSignature,
     }
+
+    impl crate::clusters::UntimedCommand for CsrResponse {}
 
     impl ClusterCommand for CsrResponse {
         const CLUSTER: ClusterId = ID;
@@ -1171,6 +1265,8 @@ pub mod operational_credentials {
         /// The administrator's vendor id.
         pub admin_vendor_id: VendorId,
     }
+
+    impl crate::clusters::UntimedCommand for AddNoc {}
 
     impl ClusterCommand for AddNoc {
         const CLUSTER: ClusterId = ID;
@@ -1286,6 +1382,8 @@ pub mod operational_credentials {
         pub debug_text: Option<BoundedText<128>>,
     }
 
+    impl crate::clusters::UntimedCommand for NocResponse {}
+
     impl ClusterCommand for NocResponse {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x08);
@@ -1322,6 +1420,8 @@ pub mod operational_credentials {
         pub fabric_index: FabricIndex,
     }
 
+    impl crate::clusters::UntimedCommand for RemoveFabric {}
+
     impl ClusterCommand for RemoveFabric {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x0A);
@@ -1345,6 +1445,8 @@ pub mod operational_credentials {
         /// The RCAC, Matter TLV.
         pub root_ca_certificate: Vec<u8>,
     }
+
+    impl crate::clusters::UntimedCommand for AddTrustedRootCertificate {}
 
     impl ClusterCommand for AddTrustedRootCertificate {
         const CLUSTER: ClusterId = ID;
@@ -1553,6 +1655,8 @@ pub mod administrator_commissioning {
         pub salt: Pbkdf2Salt,
     }
 
+    impl crate::clusters::TimedCommand for OpenCommissioningWindow {}
+
     impl ClusterCommand for OpenCommissioningWindow {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x00);
@@ -1591,6 +1695,8 @@ pub mod administrator_commissioning {
         /// How long the window stays open.
         pub commissioning_timeout: CommissioningTimeout,
     }
+
+    impl crate::clusters::TimedCommand for OpenBasicCommissioningWindow {}
 
     impl ClusterCommand for OpenBasicCommissioningWindow {
         const CLUSTER: ClusterId = ID;
@@ -1752,6 +1858,8 @@ pub mod on_off {
         /// Off wait time, tenths of a second.
         pub off_wait_time: u16,
     }
+
+    impl crate::clusters::UntimedCommand for OnWithTimedOff {}
 
     impl ClusterCommand for OnWithTimedOff {
         const CLUSTER: ClusterId = ID;
@@ -1942,6 +2050,8 @@ pub mod level_control {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct MoveToLevelWithOnOff(pub MoveToLevelFields);
 
+    impl crate::clusters::UntimedCommand for MoveToLevel {}
+
     impl ClusterCommand for MoveToLevel {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x00);
@@ -1954,6 +2064,8 @@ pub mod level_control {
             MoveToLevelFields::from_fields(s).map(MoveToLevel)
         }
     }
+
+    impl crate::clusters::UntimedCommand for MoveToLevelWithOnOff {}
 
     impl ClusterCommand for MoveToLevelWithOnOff {
         const CLUSTER: ClusterId = ID;
@@ -2009,6 +2121,8 @@ pub mod level_control {
         pub options_override: u8,
     }
 
+    impl crate::clusters::UntimedCommand for Move {}
+
     impl ClusterCommand for Move {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x01);
@@ -2047,6 +2161,8 @@ pub mod level_control {
         pub options_override: u8,
     }
 
+    impl crate::clusters::UntimedCommand for Step {}
+
     impl ClusterCommand for Step {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x02);
@@ -2080,6 +2196,8 @@ pub mod level_control {
         /// `OptionsOverride`.
         pub options_override: u8,
     }
+
+    impl crate::clusters::UntimedCommand for Stop {}
 
     impl ClusterCommand for Stop {
         const CLUSTER: ClusterId = ID;
@@ -2322,6 +2440,8 @@ pub mod color_control {
         pub options_override: u8,
     }
 
+    impl crate::clusters::UntimedCommand for MoveToHue {}
+
     impl ClusterCommand for MoveToHue {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x00);
@@ -2360,6 +2480,8 @@ pub mod color_control {
         pub options_override: u8,
     }
 
+    impl crate::clusters::UntimedCommand for MoveToSaturation {}
+
     impl ClusterCommand for MoveToSaturation {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x03);
@@ -2397,6 +2519,8 @@ pub mod color_control {
         /// `OptionsOverride`.
         pub options_override: u8,
     }
+
+    impl crate::clusters::UntimedCommand for MoveToHueAndSaturation {}
 
     impl ClusterCommand for MoveToHueAndSaturation {
         const CLUSTER: ClusterId = ID;
@@ -2438,6 +2562,8 @@ pub mod color_control {
         pub options_override: u8,
     }
 
+    impl crate::clusters::UntimedCommand for MoveToColor {}
+
     impl ClusterCommand for MoveToColor {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x07);
@@ -2476,6 +2602,8 @@ pub mod color_control {
         pub options_override: u8,
     }
 
+    impl crate::clusters::UntimedCommand for MoveToColorTemperature {}
+
     impl ClusterCommand for MoveToColorTemperature {
         const CLUSTER: ClusterId = ID;
         const COMMAND: CommandId = CommandId::new(0x0A);
@@ -2507,6 +2635,8 @@ pub mod color_control {
         /// `OptionsOverride`.
         pub options_override: u8,
     }
+
+    impl crate::clusters::UntimedCommand for StopMoveStep {}
 
     impl ClusterCommand for StopMoveStep {
         const CLUSTER: ClusterId = ID;

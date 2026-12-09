@@ -39,8 +39,9 @@ use rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
 use crate::attest::{
-    verify_attestation_signature, verify_device_attestation, AttestationError, AttestedDevice,
-    PaaTrustStore, ReportedIdentity,
+    verify_attestation_signature, verify_certification_declaration,
+    verify_device_attestation_with_revocation, AttestationError, AttestedDevice, CdTrustStore,
+    PaaTrustStore, ReportedIdentity, RevocationList,
 };
 use crate::case::{
     CaseCredentials, CaseError, CaseHandshake, CaseInitiator, ResumptionId, ResumptionRecord,
@@ -60,8 +61,8 @@ use crate::clusters::operational_credentials::{
     NocResponse, NocStatus, RemoveFabric,
 };
 use crate::clusters::{
-    administrator_commissioning, basic_information, door_lock, ClusterAttribute, ClusterCommand,
-    ClusterError, FabricIndex,
+    basic_information, door_lock, ClusterAttribute, ClusterCommand, ClusterError, FabricIndex,
+    TimedCommand, UntimedCommand,
 };
 use crate::crypto::{CryptoError, PrivateKey, Signer};
 use crate::ids::{
@@ -268,6 +269,39 @@ impl NodeCommand {
         })
     }
 
+    /// Invokes a compile-time verified [`UntimedCommand`] on `endpoint`.
+    ///
+    /// Timed-only commands such as `DoorLock::LockDoor` fail to compile:
+    ///
+    /// ```compile_fail
+    /// use totem_matter::clusters::door_lock::LockDoor;
+    /// use totem_matter::controller::NodeCommand;
+    /// use totem_matter::im::EndpointId;
+    ///
+    /// let _ = NodeCommand::invoke_untimed(EndpointId::new(1), &LockDoor::default());
+    /// ```
+    pub fn invoke_untimed<C: UntimedCommand>(
+        endpoint: crate::im::EndpointId,
+        command: &C,
+    ) -> Result<Self, ClusterError> {
+        Ok(NodeCommand::Invoke {
+            command: command.to_untimed_command_data(endpoint)?.into_inner(),
+            timed: false,
+        })
+    }
+
+    /// Invokes a compile-time verified [`TimedCommand`] on `endpoint`, always inside a timed
+    /// interaction.
+    pub fn invoke_timed<C: TimedCommand>(
+        endpoint: crate::im::EndpointId,
+        command: &C,
+    ) -> Result<Self, ClusterError> {
+        Ok(NodeCommand::Invoke {
+            command: command.to_timed_command_data(endpoint)?.into_inner(),
+            timed: true,
+        })
+    }
+
     /// Writes one typed attribute value on `endpoint`.
     pub fn write<A: ClusterAttribute>(endpoint: crate::im::EndpointId, value: &A) -> Self {
         NodeCommand::Write {
@@ -441,6 +475,12 @@ pub struct ControllerConfig {
     pub admin_vendor_id: VendorId,
     /// Trusted Product Attestation Authorities.
     pub trust: PaaTrustStore,
+    /// Revoked DAC/PAI entries checked during commissioning attestation.
+    pub revocation: RevocationList,
+    /// Optional trusted CSA Certification Declaration signers. When present, the
+    /// Certification Declaration inside `AttestationElements` is verified during
+    /// commissioning.
+    pub cd_trust: Option<CdTrustStore>,
     /// Fail-safe length during commissioning, seconds.
     pub fail_safe_s: u16,
     /// The timed-interaction window for timed invokes and writes, milliseconds.
@@ -481,6 +521,8 @@ impl ControllerConfig {
             admin_cat,
             admin_vendor_id: VendorId::new(0xFFF1),
             trust,
+            revocation: RevocationList::new(),
+            cd_trust: None,
             fail_safe_s: 60,
             timed_timeout_ms: NonZeroU16::new(1000).unwrap_or(NonZeroU16::MIN),
             request_timeout_ms: 15_000,
@@ -1927,6 +1969,13 @@ fn elements_nonce(elements: &[u8]) -> Option<[u8; 32]> {
         .and_then(|b| <[u8; 32]>::try_from(b).ok())
 }
 
+fn elements_certification_declaration(elements: &[u8]) -> Option<Vec<u8>> {
+    let TlvValue::Structure(s) = TlvElement::decode(elements).ok()?.value else {
+        return None;
+    };
+    s.context(1).and_then(TlvValue::as_bytes).map(<[u8]>::to_vec)
+}
+
 fn advance<R: CryptoRng + ?Sized>(
     node: &mut Node,
     result: Result<OpResult, ControllerError>,
@@ -2024,10 +2073,17 @@ fn advance<R: CryptoRng + ?Sized>(
             else {
                 return Err(ControllerError::UnexpectedResponse);
             };
-            // Fail closed: the chain to a trusted PAA, ids consistent with Basic
-            // Information, the signature over this session's challenge, and our nonce.
-            let device =
-                verify_device_attestation(dac, pai, &cx.config.trust, cx.now.unix, Some(reported))?;
+            // Fail closed: the chain to a trusted PAA, revocation check, ids consistent with
+            // Basic Information, the signature over this session's challenge, our nonce, and
+            // Certification Declaration verification when a CD trust store is configured.
+            let device = verify_device_attestation_with_revocation(
+                dac,
+                pai,
+                &cx.config.trust,
+                &cx.config.revocation,
+                cx.now.unix,
+                Some(reported),
+            )?;
             verify_attestation_signature(
                 &response.attestation_elements,
                 &response.attestation_signature,
@@ -2036,6 +2092,15 @@ fn advance<R: CryptoRng + ?Sized>(
             )?;
             if elements_nonce(&response.attestation_elements) != Some(c.attestation_nonce) {
                 return Err(ControllerError::AttestationNonce);
+            }
+            if let Some(cd_trust) = &cx.config.cd_trust {
+                let cd_der = elements_certification_declaration(&response.attestation_elements)
+                    .ok_or_else(|| {
+                        AttestationError::MalformedCertificationDeclaration(
+                            "missing certification_declaration in attestation_elements".into(),
+                        )
+                    })?;
+                verify_certification_declaration(&cd_der, cd_trust, cx.now.unix, &device)?;
             }
             c.device = Some(device);
             let csr_nonce = c.csr_nonce;
@@ -2161,8 +2226,8 @@ fn advance<R: CryptoRng + ?Sized>(
 
 // ---- interactions ----------------------------------------------------------------------------
 
-fn must_be_timed(cluster: crate::im::ClusterId) -> bool {
-    cluster == door_lock::ID || cluster == administrator_commissioning::ID
+fn must_be_timed(path: &crate::im::CommandPath) -> bool {
+    crate::im::requires_timed_interaction(path)
 }
 
 fn submit<R: CryptoRng + ?Sized>(
@@ -2220,12 +2285,12 @@ fn build(
             report(),
         ),
         Request::Command(NodeCommand::Invoke { command, timed: t }) => {
-            if t || must_be_timed(command.path.cluster) {
+            if t || must_be_timed(&command.path) {
                 timed(Action::Invoke(vec![command]))
             } else {
                 (
                     ImOpcode::InvokeRequest,
-                    InvokeRequest::new(vec![command]).encode(),
+                    InvokeRequest::new(vec![command])?.encode(),
                     Stage::Response,
                 )
             }
