@@ -42,6 +42,7 @@ configuration, never to another `--url`. Give other computers their own token wi
 | `totem devices [--room <room>]` | Every device and its state. `--room "No room"` lists the devices in no room. |
 | `totem devices move <device> --to <room>`, `totem devices move <device> --no-room` | Move a device to a room, or out of every room. |
 | `totem devices rename <device> --to <name>`, `totem devices rename <device> --own-name` | Give a device a name, or its own name back. |
+| `totem devices identify <device> [--seconds <seconds>]` | Blink or flash a device so you can find it (1 to 60 seconds, default 10). |
 | `totem rooms` | Rooms and how many devices each has, and how many are in no room. |
 | `totem rooms add <name>`, `totem rooms rename <room> --to <name>`, `totem rooms remove <room> [--yes]` | Make, rename or remove a room. Removing a room with devices asks first. |
 | `totem on <device>`, `totem off <device>`, `totem toggle <device>` | Turn a device on or off. A toggle is decided by the hub, one at a time per device, so toggles sent together each flip it once; it needs routines turned on (`[flows]`). |
@@ -468,6 +469,7 @@ Each option of `totem` and `totemd`, command by command. `totem <command> --help
 - `totem devices --room <room>`: only the devices in that room.
 - `totem devices move <device> --to <room>`, or `--no-room`: where the device is.
 - `totem devices rename <device> --to <name>`, or `--own-name` for its own name back.
+- `totem devices identify <device> --seconds <seconds>`: how long to blink or flash the device (1 to 60, default 10).
 
 **Rooms, approvals, routines and scenes**
 

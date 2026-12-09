@@ -56,7 +56,7 @@ pub enum Command {
     /// Show the hub, its version, its integrations and anything that needs attention
     Status,
 
-    /// List devices and their state; move one to a room, or rename one
+    /// List devices and their state; move, rename or identify one
     Devices(DevicesArgs),
 
     /// List rooms; add, rename or remove one
@@ -169,6 +169,23 @@ pub enum DevicesCommand {
         /// Give it back its own name
         #[arg(long)]
         own_name: bool,
+    },
+    /// Blink or flash a device so you can find it, for example: totem devices identify Kitchen lamp
+    Identify {
+        /// The device: its name, or Room/Name
+        #[arg(required = true, num_args = 1.., value_name = "DEVICE")]
+        device: Vec<String>,
+
+        /// How long to blink or flash, in seconds (1 to 60) [default: 10]
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            value_parser = clap::value_parser!(u16).range(
+                i64::from(totem_client::home::control::MIN_IDENTIFY_SECS)
+                    ..=i64::from(totem_client::home::control::MAX_IDENTIFY_SECS)
+            ),
+        )]
+        seconds: Option<u16>,
     },
 }
 
