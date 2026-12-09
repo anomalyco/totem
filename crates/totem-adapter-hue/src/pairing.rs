@@ -161,13 +161,13 @@ pub fn spki_pin_from_cert_der(cert_der: &[u8]) -> SdkResult<String> {
     Ok(spki_pin_from_spki_der(&info.spki_der))
 }
 
-fn spki_pin_from_spki_der(spki_der: &[u8]) -> String {
+pub(crate) fn spki_pin_from_spki_der(spki_der: &[u8]) -> String {
     let hash = digest::digest(&digest::SHA256, spki_der);
     let encoded = base64::engine::general_purpose::STANDARD.encode(hash.as_ref());
     format!("{SPKI_PIN_PREFIX}{encoded}")
 }
 
-fn constant_time_str_eq(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_str_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -176,6 +176,11 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+pub(crate) fn spki_pin_matches_cert(cert_der: &[u8], expected_pin: &str) -> bool {
+    parse_x509_cert_info(cert_der)
+        .is_some_and(|info| constant_time_str_eq(&spki_pin_from_spki_der(&info.spki_der), expected_pin))
 }
 
 fn cert_der_to_pem(cert_der: &[u8]) -> Vec<u8> {
@@ -773,13 +778,13 @@ struct CapturedBridgeCert {
 
 /// Parsed fields extracted from a DER-encoded X.509 certificate.
 #[derive(Debug, Clone)]
-struct X509CertInfo {
+pub(crate) struct X509CertInfo {
     subject_der: Vec<u8>,
     issuer_der: Vec<u8>,
     subject_cn: Option<String>,
     issuer_cn: Option<String>,
     issuer_org: Option<String>,
-    spki_der: Vec<u8>,
+    pub(crate) spki_der: Vec<u8>,
     spki_public_key_bytes: Vec<u8>,
 }
 
@@ -871,7 +876,7 @@ fn extract_name_attr(name_body: &[u8], target_oid: &[u8]) -> Option<String> {
 }
 
 /// Parses Subject, Issuer, and SubjectPublicKeyInfo from a DER-encoded X.509 certificate.
-fn parse_x509_cert_info(cert_der: &[u8]) -> Option<X509CertInfo> {
+pub(crate) fn parse_x509_cert_info(cert_der: &[u8]) -> Option<X509CertInfo> {
     let cert = read_der_tlv(cert_der)?;
     if cert.tag != 0x30 {
         return None;
@@ -936,7 +941,7 @@ fn parse_x509_cert_info(cert_der: &[u8]) -> Option<X509CertInfo> {
     })
 }
 
-fn verify_spki_signature(
+pub(crate) fn verify_spki_signature(
     cert_der: &[u8],
     scheme: SignatureScheme,
     message: &[u8],
@@ -964,8 +969,13 @@ fn verify_spki_signature(
 /// TLS certificate verification mode used during Hue bridge pairing.
 #[derive(Debug)]
 enum PairingTlsMode {
-    /// Operator supplied a bridge CA PEM bundle.
-    PinnedCa(Arc<PinnedBridgeCertVerifier>),
+    /// Operator supplied a bridge CA PEM bundle, optionally combined with an expected SPKI pin
+    /// and/or bridge ID.
+    PinnedCa {
+        inner: Arc<PinnedBridgeCertVerifier>,
+        expected_pin: Option<String>,
+        expected_bridge_id: Option<String>,
+    },
     /// Operator supplied an expected `sha256/<base64>` SPKI pin.
     PinnedSpki {
         expected_pin: String,
@@ -1067,7 +1077,11 @@ impl ServerCertVerifier for HuePairingCertVerifier {
         let spki_pin = spki_pin_from_spki_der(&info.spki_der);
 
         match &self.mode {
-            PairingTlsMode::PinnedCa(inner) => {
+            PairingTlsMode::PinnedCa {
+                inner,
+                expected_pin,
+                expected_bridge_id,
+            } => {
                 let verified = inner.verify_server_cert(
                     end_entity,
                     intermediates,
@@ -1075,6 +1089,16 @@ impl ServerCertVerifier for HuePairingCertVerifier {
                     ocsp_response,
                     now,
                 )?;
+                if let Some(expected) = expected_pin.as_deref() {
+                    if !constant_time_str_eq(&spki_pin, expected) {
+                        return Err(TlsError::General(format!(
+                            "Hue bridge TLS SPKI pin mismatch: expected {expected}, bridge presented {spki_pin}"
+                        )));
+                    }
+                }
+                if let Some(expected) = expected_bridge_id.as_deref() {
+                    let _ = Self::verify_bridge_cn(&info, Some(expected))?;
+                }
                 self.record_or_check_pin(spki_pin, end_entity.as_ref())?;
                 Ok(verified)
             }
@@ -1159,19 +1183,26 @@ impl ServerCertVerifier for HuePairingCertVerifier {
 }
 
 /// DNS resolver enforcing local-only [`EgressPolicy`] at connect time to defeat DNS rebinding.
-struct PairingEgressResolver {
+pub(crate) struct LocalEgressResolver {
     policy: Arc<EgressPolicy>,
 }
 
-impl Resolve for PairingEgressResolver {
+impl LocalEgressResolver {
+    pub(crate) fn new(policy: Arc<EgressPolicy>) -> Self {
+        Self { policy }
+    }
+}
+
+impl Resolve for LocalEgressResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let policy = Arc::clone(&self.policy);
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let resolved: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+            let clean = host.trim_matches(['[', ']']);
+            let resolved: Vec<SocketAddr> = if let Ok(ip) = clean.parse::<IpAddr>() {
                 vec![SocketAddr::new(ip, 0)]
             } else {
-                tokio::net::lookup_host((host.as_str(), 0))
+                tokio::net::lookup_host((clean, 0))
                     .await
                     .map_err(|err| {
                         Box::new(SdkError::HttpTransport(format!(
@@ -1188,6 +1219,32 @@ impl Resolve for PairingEgressResolver {
             Ok(addrs)
         })
     }
+}
+
+/// Strictly validates a bridge CA/leaf PEM bundle and builds a [`PinnedBridgeCertVerifier`].
+pub(crate) fn build_pinned_bridge_cert_verifier(
+    pem: &[u8],
+    provider: Arc<CryptoProvider>,
+) -> SdkResult<PinnedBridgeCertVerifier> {
+    let _ = totem_adapter_sdk::validate_ca_pem_bundle(pem)?;
+    let mut cursor = Cursor::new(pem);
+    let mut roots = RootCertStore::empty();
+    let mut pinned_ders: Vec<CertificateDer<'static>> = Vec::new();
+    for item in rustls_pemfile::read_all(&mut cursor) {
+        let item = item.map_err(|e| SdkError::Tls(format!("failed to parse CA PEM: {e}")))?;
+        if let rustls_pemfile::Item::X509Certificate(der) = item {
+            pinned_ders.push(der.clone());
+            roots.add(der).map_err(|e| {
+                SdkError::Tls(format!("CA certificate is not a valid X.509 cert: {e}"))
+            })?;
+        }
+    }
+    if pinned_ders.is_empty() {
+        return Err(SdkError::Tls(
+            "pinned CA PEM bundle contained zero certificates".to_string(),
+        ));
+    }
+    PinnedBridgeCertVerifier::new(roots, pinned_ders, provider)
 }
 
 /// Hardened HTTP/HTTPS client used exclusively for the Hue link-button pairing flow.
@@ -1419,37 +1476,22 @@ fn build_pairing_client(config: &HuePairingConfig) -> SdkResult<PairingClient> {
         .as_deref()
         .map(normalize_hue_bridge_id)
         .transpose()?;
+    let expected_pin = config
+        .tls_spki_pin
+        .as_deref()
+        .map(validate_spki_pin)
+        .transpose()?;
 
     let mode = if let Some(pem) = &config.pinned_ca_pem {
-        let pem_str = std::str::from_utf8(pem)
-            .map_err(|e| SdkError::Tls(format!("pinned CA PEM must be valid UTF-8: {e}")))?;
-        if !pem_str.contains("-----BEGIN CERTIFICATE-----") {
-            return Err(SdkError::Tls(
-                "pinned CA PEM is missing a CERTIFICATE block".to_string(),
-            ));
+        let verifier = build_pinned_bridge_cert_verifier(pem, Arc::clone(&provider))?;
+        PairingTlsMode::PinnedCa {
+            inner: Arc::new(verifier),
+            expected_pin,
+            expected_bridge_id,
         }
-        let mut cursor = Cursor::new(pem.as_slice());
-        let mut roots = RootCertStore::empty();
-        let mut pinned_ders: Vec<CertificateDer<'static>> = Vec::new();
-        for item in rustls_pemfile::read_all(&mut cursor) {
-            let item = item.map_err(|e| SdkError::Tls(format!("failed to parse CA PEM: {e}")))?;
-            if let rustls_pemfile::Item::X509Certificate(der) = item {
-                pinned_ders.push(der.clone());
-                roots.add(der).map_err(|e| {
-                    SdkError::Tls(format!("CA certificate is not a valid X.509 cert: {e}"))
-                })?;
-            }
-        }
-        if pinned_ders.is_empty() {
-            return Err(SdkError::Tls(
-                "pinned CA PEM bundle contained zero certificates".to_string(),
-            ));
-        }
-        let verifier = PinnedBridgeCertVerifier::new(roots, pinned_ders, Arc::clone(&provider))?;
-        PairingTlsMode::PinnedCa(Arc::new(verifier))
-    } else if let Some(pin) = &config.tls_spki_pin {
+    } else if let Some(expected_pin) = expected_pin {
         PairingTlsMode::PinnedSpki {
-            expected_pin: validate_spki_pin(pin)?,
+            expected_pin,
             expected_bridge_id,
         }
     } else {
@@ -1475,9 +1517,7 @@ fn build_pairing_client(config: &HuePairingConfig) -> SdkResult<PairingClient> {
         .no_proxy()
         .connect_timeout(connect_timeout)
         .timeout(config.timeout)
-        .dns_resolver(Arc::new(PairingEgressResolver {
-            policy: Arc::clone(&egress),
-        }))
+        .dns_resolver(Arc::new(LocalEgressResolver::new(Arc::clone(&egress))))
         .use_preconfigured_tls(tls_config)
         .build()
         .map_err(|err| format_reqwest_error("failed to construct Hue pairing client", err))?;
@@ -2053,6 +2093,96 @@ mod tests {
         assert!(
             !msg.contains(&format!("https://{closed_addr}/api")),
             "error must not leak the request URL: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_ca_pairing_enforces_bridge_id_and_spki_pin() {
+        let (cert_der, key_der) = self_signed_bridge_cert("001788fffe112233");
+        let cert_pem = cert_der_to_pem(&cert_der);
+        let expected_pin = spki_pin_from_cert_der(&cert_der).expect("compute spki pin");
+        let wrong_pin = format!(
+            "sha256/{}",
+            base64::engine::general_purpose::STANDARD.encode([0x22u8; 32])
+        );
+        let url = start_https_pairing_server(
+            vec![cert_der],
+            key_der,
+            r#"[{"success":{"username":"pinned-ca-key"}}]"#,
+        )
+        .await;
+
+        // Pinned CA + matching bridge ID + matching SPKI pin succeeds.
+        let creds = pair_hue_bridge(
+            HuePairingConfig::new(url.clone())
+                .with_pinned_ca_pem(cert_pem.clone())
+                .with_bridge_id("001788FFFE112233")
+                .with_tls_spki_pin(expected_pin.clone())
+                .with_poll_interval(Duration::from_millis(10))
+                .with_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect("pinned CA + matching bridge_id + matching SPKI pin must succeed");
+        assert_eq!(creds.application_key(), "pinned-ca-key");
+        assert_eq!(creds.tls_spki_pin(), Some(expected_pin.as_str()));
+
+        // Pinned CA + mismatched bridge ID must be rejected.
+        let id_err = pair_hue_bridge(
+            HuePairingConfig::new(url.clone())
+                .with_pinned_ca_pem(cert_pem.clone())
+                .with_bridge_id("001788fffe999999")
+                .with_poll_interval(Duration::from_millis(10))
+                .with_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("pinned CA with mismatched bridge_id must be rejected");
+        assert!(
+            matches!(id_err, SdkError::Tls(_)),
+            "expected SdkError::Tls, got {id_err:?}"
+        );
+        assert!(
+            id_err.to_string().contains("001788fffe112233")
+                && id_err.to_string().contains("001788fffe999999"),
+            "error must report the bridge ID mismatch, got: {id_err}"
+        );
+
+        // Pinned CA + mismatched SPKI pin must be rejected.
+        let pin_err = pair_hue_bridge(
+            HuePairingConfig::new(url.clone())
+                .with_pinned_ca_pem(cert_pem.clone())
+                .with_tls_spki_pin(wrong_pin.clone())
+                .with_poll_interval(Duration::from_millis(10))
+                .with_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("pinned CA with mismatched SPKI pin must be rejected");
+        assert!(
+            matches!(pin_err, SdkError::Tls(_)),
+            "expected SdkError::Tls, got {pin_err:?}"
+        );
+        assert!(
+            pin_err.to_string().contains("SPKI pin mismatch"),
+            "error must report the SPKI pin mismatch, got: {pin_err}"
+        );
+
+        // Pinned CA + matching bridge ID + mismatched SPKI pin must also be rejected.
+        let combo_err = pair_hue_bridge(
+            HuePairingConfig::new(url)
+                .with_pinned_ca_pem(cert_pem)
+                .with_bridge_id("001788fffe112233")
+                .with_tls_spki_pin(wrong_pin)
+                .with_poll_interval(Duration::from_millis(10))
+                .with_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("pinned CA with matching bridge_id but mismatched SPKI pin must be rejected");
+        assert!(
+            matches!(combo_err, SdkError::Tls(_)),
+            "expected SdkError::Tls, got {combo_err:?}"
+        );
+        assert!(
+            combo_err.to_string().contains("SPKI pin mismatch"),
+            "error must report the SPKI pin mismatch, got: {combo_err}"
         );
     }
 }

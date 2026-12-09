@@ -49,6 +49,7 @@
 //! unchanged supporting modules.
 
 pub mod adapter;
+mod bridge_http;
 pub mod clip;
 #[cfg_attr(
     not(test),

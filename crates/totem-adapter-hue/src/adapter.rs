@@ -18,11 +18,12 @@ use totem_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
 };
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, EgressPolicy, HandlerResponse, HttpClient, HttpClientConfig,
-    RequestContext, SdkError, SdkResult, SseConfig, SseEvent, ThingHandle,
+    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, SseConfig,
+    SseEvent, ThingHandle,
 };
 use totem_adapter_sdk::totem_core::SchemaName;
 
+use crate::bridge_http::BridgeHttpClient;
 use crate::clip::{ClipDevice, ClipEventItem, ClipLight, ClipResourceRef, ClipResponse, ClipRoom};
 use crate::path_store::PathStore;
 use crate::payloads::{self, ColorRequest};
@@ -188,7 +189,7 @@ impl HueAdapterConfig {
 /// there is no second index of paths that could drift from the reducer's view.
 struct HueShell {
     reducer: Arc<RwLock<HueReducer>>,
-    http: HttpClient,
+    http: BridgeHttpClient,
     base_url: String,
     path_store: Option<PathStore>,
     saved_revision: Mutex<u64>,
@@ -223,20 +224,7 @@ impl HueAdapter {
             config.allow_insecure_http,
         )?;
 
-        let mut http_cfg =
-            HttpClientConfig::new(EgressPolicy::local_only(config.allowed_cidrs.clone()))
-                .default_header(HUE_APP_KEY_HEADER, &config.application_key)?;
-        if let Some(ref pem) = config.pinned_ca_pem {
-            let pem_str = std::str::from_utf8(pem)
-                .map_err(|e| SdkError::Tls(format!("pinned CA PEM must be valid UTF-8: {e}")))?;
-            if !pem_str.contains("-----BEGIN CERTIFICATE-----") {
-                return Err(SdkError::Tls(
-                    "pinned CA PEM is missing a CERTIFICATE block".to_string(),
-                ));
-            }
-            http_cfg = http_cfg.pin_local_ca_pem(pem.clone())?;
-        }
-        let http = HttpClient::new(http_cfg)?;
+        let http = BridgeHttpClient::build(&config)?;
 
         let prefix = if config.owned_prefix.is_empty() {
             "/hue".to_string()
@@ -449,7 +437,7 @@ fn confirm(req: &RequestContext, fact: &HueFact) -> SdkResult<HandlerResponse> {
 }
 
 async fn put_clip_update(
-    http: &HttpClient,
+    http: &BridgeHttpClient,
     base_url: &str,
     resource_type: HueResourceType,
     resource_id: &str,
@@ -465,7 +453,7 @@ async fn put_clip_update(
 }
 
 async fn put_scene_recall(
-    http: &HttpClient,
+    http: &BridgeHttpClient,
     base_url: &str,
     resource_id: &str,
     update: &crate::clip::ClipSceneUpdate,
@@ -824,5 +812,28 @@ mod tests {
                 .with_allowed_cidrs(["0.0.0.0/0"]),
         );
         assert!(matches!(public_cidr, Err(SdkError::Manifest(_))));
+
+        let bad_pin = HueAdapter::build(
+            HueAdapterConfig::new("https://192.168.1.10", "valid-key")
+                .with_tls_spki_pin("not-a-pin"),
+        );
+        assert!(matches!(bad_pin, Err(SdkError::Tls(_))));
+
+        let valid_pin = format!(
+            "sha256/{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x42u8; 32])
+        );
+        let http_with_pin = HueAdapter::build(
+            HueAdapterConfig::new("http://192.168.1.10", "valid-key")
+                .with_tls_spki_pin(valid_pin.clone()),
+        );
+        assert!(matches!(http_with_pin, Err(SdkError::Tls(_))));
+
+        let pin_with_bad_ca = HueAdapter::build(
+            HueAdapterConfig::new("https://192.168.1.10", "valid-key")
+                .with_tls_spki_pin(valid_pin)
+                .with_pinned_ca_pem(b"not-a-valid-pem".to_vec()),
+        );
+        assert!(matches!(pin_with_bad_ca, Err(SdkError::Tls(_))));
     }
 }
