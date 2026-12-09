@@ -14,8 +14,9 @@
 #![cfg(unix)]
 
 use std::io::{BufRead as _, BufReader};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use totem_adapter_recorder::{RecorderQueryRequest, RecorderStorage, RecorderStore};
@@ -23,6 +24,18 @@ use totem_core::{EventKind, Path, SchemaName};
 
 const TOKEN: &str = "totem_clean_stop_root_token_0123456789abcdef";
 const BURST: usize = 500;
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
@@ -42,7 +55,7 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
     )
     .expect("write config");
 
-    let mut hub = Command::new(env!("CARGO_BIN_EXE_totemd"))
+    let mut hub_child = Command::new(env!("CARGO_BIN_EXE_totemd"))
         .arg("--config")
         .arg(&config)
         .env("HOME", &dir)
@@ -51,21 +64,42 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("start totemd");
-    let mut stderr = BufReader::new(hub.stderr.take().expect("stderr"));
-    let mut seen = String::new();
-    let url = loop {
-        let mut line = String::new();
-        if stderr.read_line(&mut line).expect("read the hub's output") == 0 {
-            let _ = hub.kill();
-            panic!("the hub stopped before it was running:\n{seen}");
+    let stderr = BufReader::new(hub_child.stderr.take().expect("stderr"));
+    let mut hub = ChildGuard(Some(hub_child));
+    let (send, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = send.send(line);
         }
-        seen.push_str(&line);
-        if let Some(at) = line.find("http://127.0.0.1:") {
-            break line[at..].trim().to_string();
+    });
+    let mut seen = String::new();
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    let url = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!("the hub did not become ready within 30s:\n{seen}");
+        }
+        match lines.recv_timeout(remaining) {
+            Ok(line) => {
+                seen.push_str(&line);
+                seen.push('\n');
+                if let Some(at) = line.find("http://127.0.0.1:") {
+                    break line[at..].trim().to_string();
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the hub stopped before it was running:\n{seen}");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the hub did not become ready within 30s:\n{seen}");
+            }
         }
     };
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(WAIT_TIMEOUT)
+        .build()
+        .expect("http client");
     wait_for_helpers_running(&client, &url).await;
 
     let mut requests = tokio::task::JoinSet::new();
@@ -97,17 +131,24 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
     }
     let mut answered = 0;
     let mut not_answered = Vec::new();
-    while let Some(result) = requests.join_next().await {
-        let (status, body) = result.expect("request task");
-        let kind = serde_json::from_str::<Value>(&body)
-            .ok()
-            .and_then(|answer| answer["outcome"]["kind"]["type"].as_str().map(str::to_owned));
-        if status == 200 && kind.as_deref() == Some("response") {
-            answered += 1;
-        } else {
-            not_answered.push(format!("{status} {body}"));
+    let burst_result = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(result) = requests.join_next().await {
+            let (status, body) = result.expect("request task");
+            let kind = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|answer| answer["outcome"]["kind"]["type"].as_str().map(str::to_owned));
+            if status == 200 && kind.as_deref() == Some("response") {
+                answered += 1;
+            } else {
+                not_answered.push(format!("{status} {body}"));
+            }
         }
-    }
+    })
+    .await;
+    assert!(
+        burst_result.is_ok(),
+        "request burst did not finish within 60s ({answered}/{BURST} answered):\n{seen}"
+    );
     assert_eq!(
         answered, BURST,
         "the porch light answered every request in the burst; not answered:\n{}",
@@ -115,18 +156,48 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
     );
 
     // Stop at once, as a service manager does.
+    let mut child = hub.0.take().expect("hub child");
     let status = Command::new("kill")
         .arg("-TERM")
-        .arg(hub.id().to_string())
+        .arg(child.id().to_string())
         .status()
         .expect("send SIGTERM");
     assert!(status.success());
     let mut rest = String::new();
-    for line in stderr.lines() {
-        rest.push_str(&line.expect("read the hub's output"));
-        rest.push('\n');
+    let stop_deadline = Instant::now() + WAIT_TIMEOUT;
+    let exit = loop {
+        while let Ok(line) = lines.try_recv() {
+            rest.push_str(&line);
+            rest.push('\n');
+        }
+        if let Some(exit) = child.try_wait().expect("poll hub exit") {
+            break exit;
+        }
+        if Instant::now() >= stop_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            while let Ok(line) = lines.try_recv() {
+                rest.push_str(&line);
+                rest.push('\n');
+            }
+            panic!("the hub did not exit within 30s of SIGTERM:\n{seen}{rest}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match lines.recv_timeout(remaining) {
+            Ok(line) => {
+                rest.push_str(&line);
+                rest.push('\n');
+            }
+            Err(_) => break,
+        }
     }
-    let exit = hub.wait().expect("the hub exits");
     assert!(exit.success(), "the hub stopped cleanly: {exit:?}\n{seen}{rest}");
 
     let store = RecorderStore::open(&RecorderStorage::SqliteFile(dir.join("recorder.db")))
@@ -157,19 +228,19 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
 /// `integration.status@1` Fact the hub keeps for them. Running means the helpers started and
 /// are ready, and a helper is ready only once it listens for requests.
 async fn wait_for_helpers_running(client: &reqwest::Client, url: &str) {
-    let mut status = client
-        .get(format!("{url}/v1/events"))
-        .query(&[
-            ("path_glob", "/system/integrations/helpers"),
-            ("schema", "integration.status@1"),
-        ])
-        .bearer_auth(TOKEN)
-        .send()
-        .await
-        .expect("GET /v1/events");
-    assert!(status.status().is_success(), "the hub streams its status: {}", status.status());
     let mut seen = String::new();
-    let running = tokio::time::timeout(Duration::from_secs(30), async {
+    let running = tokio::time::timeout(WAIT_TIMEOUT, async {
+        let mut status = client
+            .get(format!("{url}/v1/events"))
+            .query(&[
+                ("path_glob", "/system/integrations/helpers"),
+                ("schema", "integration.status@1"),
+            ])
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .expect("GET /v1/events");
+        assert!(status.status().is_success(), "the hub streams its status: {}", status.status());
         while let Some(chunk) = status.chunk().await.expect("read the hub's status") {
             seen.push_str(&String::from_utf8_lossy(&chunk));
             let said_running = seen
