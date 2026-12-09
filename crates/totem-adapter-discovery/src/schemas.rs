@@ -33,6 +33,8 @@ pub enum LostReason {
     Byebye,
     /// Candidate TTL / `CACHE-CONTROL: max-age` elapsed without renewal.
     TtlExpired,
+    /// Unmatched candidate evicted to make room for a recognized candidate at the active cap.
+    Evicted,
 }
 
 /// A declarative catalog rule match linking a LAN fingerprint to a built-in or third-party Adapter.

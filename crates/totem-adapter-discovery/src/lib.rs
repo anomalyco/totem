@@ -14,11 +14,18 @@ pub use adapter::{
 };
 pub use catalog::{CatalogRule, DiscoveryCatalog};
 pub use listener::{
-    DiscoveryListener, DiscoveryObservation, MockDiscoveryListener, RawCandidate, UdpMdnsListener,
-    UdpSsdpListener, MDNS_MULTICAST_V4, MDNS_PORT, SSDP_MULTICAST_V4, SSDP_PORT,
+    active_browse_backoff, DiscoveryListener, DiscoveryObservation, MockDiscoveryListener,
+    RawCandidate, UdpMdnsListener, UdpSsdpListener, ACTIVE_BROWSE_INITIAL_INTERVAL,
+    ACTIVE_BROWSE_MAX_INTERVAL, MDNS_MULTICAST_V4, MDNS_PORT, MDNS_RECV_BUFFER_BYTES,
+    SSDP_MULTICAST_V4, SSDP_PORT, SSDP_RECV_BUFFER_BYTES,
 };
-pub use mdns::{encode_mdns_response, parse_mdns_packet, MdnsParseError, MdnsServiceRecord};
+pub use mdns::{
+    encode_mdns_ptr_query, encode_mdns_response, parse_mdns_packet, MdnsParseError,
+    MdnsServiceRecord, DEFAULT_MDNS_BROWSE_SERVICES,
+};
 pub use schemas::{
     CatalogMatch, DiscoveryFoundPayload, DiscoveryLostPayload, DiscoveryTransport, LostReason,
 };
-pub use ssdp::{parse_ssdp_packet, SsdpMessage, SsdpNotificationKind, SsdpParseError};
+pub use ssdp::{
+    encode_ssdp_msearch, parse_ssdp_packet, SsdpMessage, SsdpNotificationKind, SsdpParseError,
+};

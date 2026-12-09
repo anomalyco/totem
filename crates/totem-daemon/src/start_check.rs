@@ -308,6 +308,161 @@ pub fn missing_secrets(config: &DaemonConfig, saved: &[(String, String)]) -> Vec
     out
 }
 
+/// Reads all `.der` and `.pem` certificate DER blobs from a trust directory in deterministic
+/// path order, returning a plain error when the folder is missing, unreadable, or malformed.
+fn load_cert_ders_from_dir(
+    dir: &std::path::Path,
+    setting: &str,
+) -> Result<Vec<(std::path::PathBuf, Vec<u8>)>, String> {
+    let meta = std::fs::metadata(dir).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("{setting} folder {} does not exist", dir.display())
+        } else {
+            format!(
+                "cannot read {setting} folder {}: {}",
+                dir.display(),
+                crate::access::plain_io(&err)
+            )
+        }
+    })?;
+    if !meta.is_dir() {
+        return Err(format!("{setting} {} is a file, not a folder", dir.display()));
+    }
+    let entries = std::fs::read_dir(dir).map_err(|err| {
+        format!(
+            "cannot list {setting} folder {}: {}",
+            dir.display(),
+            crate::access::plain_io(&err)
+        )
+    })?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            format!(
+                "cannot read an entry in {setting} folder {}: {}",
+                dir.display(),
+                crate::access::plain_io(&err)
+            )
+        })?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+
+    let mut certs = Vec::new();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("der") {
+            let bytes = std::fs::read(&path).map_err(|err| {
+                format!(
+                    "cannot read certificate {} in {setting}: {}",
+                    path.display(),
+                    crate::access::plain_io(&err)
+                )
+            })?;
+            certs.push((path, bytes));
+        } else if ext.eq_ignore_ascii_case("pem") {
+            let file = std::fs::File::open(&path).map_err(|err| {
+                format!(
+                    "cannot read certificate {} in {setting}: {}",
+                    path.display(),
+                    crate::access::plain_io(&err)
+                )
+            })?;
+            let mut reader = std::io::BufReader::new(file);
+            let mut count = 0usize;
+            for item in rustls_pemfile::certs(&mut reader) {
+                let der = item.map_err(|err| {
+                    format!(
+                        "certificate {} in {setting} is not valid PEM: {err}",
+                        path.display()
+                    )
+                })?;
+                certs.push((path.clone(), der.to_vec()));
+                count += 1;
+            }
+            if count == 0 {
+                return Err(format!(
+                    "certificate {} in {setting} contains no PEM certificates",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(certs)
+}
+
+/// Loads all `.der` and `.pem` PAA root certificates from `dir` into a [`totem_matter::attest::PaaTrustStore`].
+pub fn load_matter_paa_trust_dir(
+    dir: &std::path::Path,
+) -> Result<totem_matter::attest::PaaTrustStore, String> {
+    let ders = load_cert_ders_from_dir(dir, "[matter] paa_trust_dir")?;
+    let mut store = totem_matter::attest::PaaTrustStore::new();
+    for (path, der) in ders {
+        store.add_der(&der).map_err(|err| {
+            format!(
+                "certificate {} in [matter] paa_trust_dir is not a valid Matter PAA root: {err}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(store)
+}
+
+/// Loads all `.der` and `.pem` Certification Declaration signing certificates from `dir` into a
+/// [`totem_matter::attest::CdTrustStore`].
+pub fn load_matter_cd_trust_dir(
+    dir: &std::path::Path,
+) -> Result<totem_matter::attest::CdTrustStore, String> {
+    let ders = load_cert_ders_from_dir(dir, "[matter] cd_trust_dir")?;
+    let mut store = totem_matter::attest::CdTrustStore::new();
+    for (path, der) in ders {
+        store.add_der(&der).map_err(|err| {
+            format!(
+                "certificate {} in [matter] cd_trust_dir is not a valid Matter CD signer: {err}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(store)
+}
+
+/// Checks configured native Matter trust directories (`paa_trust_dir`, `cd_trust_dir`) for
+/// readability and valid certificates before starting the hub.
+pub fn matter_trust_problems(config: &DaemonConfig) -> Vec<WontStart> {
+    let Some(matter) = config.matter.as_ref() else {
+        return Vec::new();
+    };
+    if !matter.enabled || matter.mode != crate::config::MatterMode::Native {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(dir) = matter.paa_trust_dir.as_deref() {
+        if let Err(problem) = load_matter_paa_trust_dir(dir) {
+            out.push(WontStart {
+                id: "matter",
+                problem,
+                fix: "point [matter] paa_trust_dir to a readable folder of valid Matter PAA .der or .pem certificates, or remove paa_trust_dir".to_string(),
+            });
+            return out;
+        }
+    }
+    if let Some(dir) = matter.cd_trust_dir.as_deref() {
+        if let Err(problem) = load_matter_cd_trust_dir(dir) {
+            out.push(WontStart {
+                id: "matter",
+                problem,
+                fix: "point [matter] cd_trust_dir to a readable folder of valid Matter CD signing .der or .pem certificates, or remove cd_trust_dir".to_string(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

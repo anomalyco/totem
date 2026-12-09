@@ -14,7 +14,23 @@ const TYPE_TXT: u16 = 16;
 const TYPE_AAAA: u16 = 28;
 const TYPE_SRV: u16 = 33;
 
+const CLASS_IN: u16 = 1;
+const CLASS_QU_BIT: u16 = 0x8000;
+
 const MAX_COMPRESSION_JUMPS: usize = 32;
+
+/// Recognized smart-home DNS-SD service types queried during optional active mDNS browsing.
+pub const DEFAULT_MDNS_BROWSE_SERVICES: &[&str] = &[
+    "_hue._tcp.local",
+    "_hap._tcp.local",
+    "_lutron._tcp.local",
+    "_esphomelib._tcp.local",
+    "_home-assistant._tcp.local",
+    "_mqtt._tcp.local",
+    "_wled._tcp.local",
+    "_matterc._udp.local",
+    "_googlecast._tcp.local",
+];
 
 /// Errors returned when decoding malformed mDNS packets.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -189,12 +205,7 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
                 txts.insert(key, (props.clone(), rec.ttl));
             }
             RecordData::Ptr(instance) => {
-                // Skip meta-browse `_services._dns-sd._udp.local` PTRs that only list service types.
-                if !rec
-                    .name
-                    .to_ascii_lowercase()
-                    .starts_with("_services._dns-sd._udp")
-                {
+                if !is_ignored_ptr_service(&rec.name) {
                     ptrs.push((rec.name.clone(), instance.clone(), rec.ttl));
                 }
             }
@@ -226,12 +237,7 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
             .cloned()
             .unwrap_or_default();
 
-        // If any constituent record carries TTL = 0, propagate 0 (goodbye).
-        let ttl_secs = [Some(ptr_ttl), srv_ttl, txt_ttl]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(120);
+        let ttl_secs = combine_ttls(&[Some(ptr_ttl), srv_ttl, txt_ttl]);
 
         out.push(MdnsServiceRecord {
             service_type,
@@ -250,6 +256,9 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
             continue;
         }
         if let Some(service_type) = infer_service_type_from_instance(&inst_key) {
+            if is_ignored_ptr_service(&service_type) {
+                continue;
+            }
             let (txt, txt_ttl) = txts
                 .get(&inst_key)
                 .map(|(m, t)| (m.clone(), Some(*t)))
@@ -258,11 +267,7 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
                 .get(&host.to_ascii_lowercase())
                 .cloned()
                 .unwrap_or_default();
-            let ttl_secs = [Some(srv_ttl), txt_ttl]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(120);
+            let ttl_secs = combine_ttls(&[Some(srv_ttl), txt_ttl]);
             out.push(MdnsServiceRecord {
                 service_type,
                 instance_name: inst_key,
@@ -276,6 +281,34 @@ fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
     }
 
     out
+}
+
+/// Returns true for PTR owner names that are reverse lookups, subtype aliases, or meta-browse
+/// noise rather than direct DNS-SD service announcements.
+fn is_ignored_ptr_service(name: &str) -> bool {
+    let lower = name.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower.starts_with("_services._dns-sd._udp")
+        || lower == "in-addr.arpa"
+        || lower.ends_with(".in-addr.arpa")
+        || lower == "ip6.arpa"
+        || lower.ends_with(".ip6.arpa")
+        || lower.contains("._sub.")
+}
+
+/// Combines constituent record TTLs from one mDNS packet.
+///
+/// Any TTL of `0` signals an RFC 6762 goodbye and propagates immediately. Otherwise the
+/// longest observed TTL wins so short SRV/TXT TTLs (120 s) do not prematurely expire a
+/// service whose PTR record carries the RFC 6762 default 4500 s TTL.
+fn combine_ttls(ttls: &[Option<u32>]) -> u32 {
+    let mut max_ttl: Option<u32> = None;
+    for ttl in ttls.iter().copied().flatten() {
+        if ttl == 0 {
+            return 0;
+        }
+        max_ttl = Some(max_ttl.map_or(ttl, |cur| cur.max(ttl)));
+    }
+    max_ttl.unwrap_or(120)
 }
 
 fn infer_service_type_from_instance(instance: &str) -> Option<String> {
@@ -360,6 +393,45 @@ fn read_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), MdnsPar
     }
 
     Ok((labels.join("."), end_offset.unwrap_or(pos)))
+}
+
+/// Encodes a clean-room RFC 6762 binary mDNS PTR query packet for one or more service types.
+///
+/// Sets the RFC 6762 QU (unicast-response) bit on QCLASS when `unicast_response` is `true`.
+pub fn encode_mdns_ptr_query(service_types: &[&str], unicast_response: bool) -> Vec<u8> {
+    let qnames: Vec<String> = service_types
+        .iter()
+        .map(|s| s.trim().trim_end_matches('.'))
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.to_ascii_lowercase().ends_with(".local") {
+                s.to_string()
+            } else {
+                format!("{s}.local")
+            }
+        })
+        .collect();
+
+    let mut buf = Vec::with_capacity(12 + qnames.len() * 32);
+    // DNS header: ID=0, Flags=0x0000 (standard query), QD=qnames.len(), AN=0, NS=0, AR=0
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&(qnames.len().min(u16::MAX as usize) as u16).to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+    buf.extend_from_slice(&0u16.to_be_bytes());
+
+    let qclass = if unicast_response {
+        CLASS_QU_BIT | CLASS_IN
+    } else {
+        CLASS_IN
+    };
+    for qname in qnames.iter().take(u16::MAX as usize) {
+        write_dns_name(&mut buf, qname);
+        buf.extend_from_slice(&TYPE_PTR.to_be_bytes());
+        buf.extend_from_slice(&qclass.to_be_bytes());
+    }
+    buf
 }
 
 /// Encodes a clean-room RFC 6762/6763 binary mDNS response packet for a service record.
@@ -501,5 +573,134 @@ mod tests {
             parse_mdns_packet(&malicious).unwrap_err(),
             MdnsParseError::CompressionLoop
         );
+    }
+
+    #[test]
+    fn filters_reverse_lookup_and_subtype_ptr_noise() {
+        let mut buf = Vec::new();
+        // Header: response, 4 answers
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0x8400u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&4u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+
+        // 1. IPv4 reverse lookup PTR
+        let mut rdata = Vec::new();
+        write_dns_name(&mut rdata, "printer.local");
+        write_rr(&mut buf, "10.1.168.192.in-addr.arpa", TYPE_PTR, 120, &rdata);
+
+        // 2. IPv6 reverse lookup PTR
+        rdata.clear();
+        write_dns_name(&mut rdata, "apple-tv.local");
+        write_rr(
+            &mut buf,
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa",
+            TYPE_PTR,
+            120,
+            &rdata,
+        );
+
+        // 3. DNS-SD subtype PTR
+        rdata.clear();
+        write_dns_name(&mut rdata, "3840._matterc._udp.local");
+        write_rr(&mut buf, "_L3840._sub._matterc._udp.local", TYPE_PTR, 120, &rdata);
+
+        // 4. Legitimate Hue service PTR
+        rdata.clear();
+        write_dns_name(&mut rdata, "Philips Hue Bridge._hue._tcp.local");
+        write_rr(&mut buf, "_hue._tcp.local", TYPE_PTR, 4500, &rdata);
+
+        let parsed = parse_mdns_packet(&buf).expect("valid mDNS packet");
+        assert_eq!(
+            parsed.len(),
+            1,
+            "reverse lookups and _sub PTRs must be filtered; got: {parsed:?}"
+        );
+        assert_eq!(parsed[0].service_type, "_hue._tcp.local");
+    }
+
+    #[test]
+    fn keeps_longer_ptr_ttl_when_srv_and_txt_have_short_ttl() {
+        let mut buf = Vec::new();
+        // Header: response, 3 answers (PTR=4500, SRV=120, TXT=120)
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0x8400u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&3u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut ptr_rdata = Vec::new();
+        write_dns_name(&mut ptr_rdata, "Philips Hue._hue._tcp.local");
+        write_rr(&mut buf, "_hue._tcp.local", TYPE_PTR, 4500, &ptr_rdata);
+
+        let mut srv_rdata = Vec::new();
+        srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&443u16.to_be_bytes());
+        write_dns_name(&mut srv_rdata, "hue-bridge.local");
+        write_rr(&mut buf, "Philips Hue._hue._tcp.local", TYPE_SRV, 120, &srv_rdata);
+
+        let txt_entry = b"bridgeid=001788FFFE100491";
+        let mut txt_rdata = vec![txt_entry.len() as u8];
+        txt_rdata.extend_from_slice(txt_entry);
+        write_rr(&mut buf, "Philips Hue._hue._tcp.local", TYPE_TXT, 120, &txt_rdata);
+
+        let parsed = parse_mdns_packet(&buf).expect("valid mDNS packet");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].ttl_secs, 4500,
+            "short SRV/TXT TTL (120s) must not drag down PTR TTL (4500s)"
+        );
+    }
+
+    #[test]
+    fn encodes_rfc6762_mdns_ptr_query_packet() {
+        let query = encode_mdns_ptr_query(&["_hue._tcp", "_hap._tcp.local."], true);
+        assert!(query.len() > 12);
+        // ID=0, Flags=0 (QR=0 query), QDCOUNT=2, AN/NS/AR=0
+        assert_eq!(&query[0..4], &[0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(u16::from_be_bytes([query[4], query[5]]), 2);
+        assert_eq!(&query[6..12], &[0, 0, 0, 0, 0, 0]);
+
+        let (q1, off1) = read_dns_name(&query, 12).expect("q1 name");
+        assert_eq!(q1, "_hue._tcp.local");
+        assert_eq!(u16::from_be_bytes([query[off1], query[off1 + 1]]), TYPE_PTR);
+        assert_eq!(
+            u16::from_be_bytes([query[off1 + 2], query[off1 + 3]]),
+            CLASS_QU_BIT | CLASS_IN
+        );
+
+        let (q2, off2) = read_dns_name(&query, off1 + 4).expect("q2 name");
+        assert_eq!(q2, "_hap._tcp.local");
+        assert_eq!(u16::from_be_bytes([query[off2], query[off2 + 1]]), TYPE_PTR);
+        assert_eq!(
+            u16::from_be_bytes([query[off2 + 2], query[off2 + 3]]),
+            CLASS_QU_BIT | CLASS_IN
+        );
+        assert_eq!(off2 + 4, query.len());
+
+        // Multicast query (unicast_response = false) clears QU bit.
+        let mquery = encode_mdns_ptr_query(&["_hue._tcp.local"], false);
+        let (_, moff) = read_dns_name(&mquery, 12).expect("mquery name");
+        assert_eq!(
+            u16::from_be_bytes([mquery[moff + 2], mquery[moff + 3]]),
+            CLASS_IN
+        );
+
+        // Queries (QR=0) parse as empty response list rather than error.
+        assert_eq!(
+            parse_mdns_packet(&query).expect("query ignored cleanly"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn goodbye_zero_ttl_overrides_other_non_zero_ttls() {
+        assert_eq!(combine_ttls(&[Some(0), Some(4500), Some(120)]), 0);
+        assert_eq!(combine_ttls(&[Some(4500), Some(0), Some(120)]), 0);
+        assert_eq!(combine_ttls(&[Some(4500), Some(120), Some(120)]), 4500);
     }
 }

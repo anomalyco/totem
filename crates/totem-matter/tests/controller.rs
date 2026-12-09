@@ -302,6 +302,7 @@ fn commissions_controls_restarts_resumes_shares_and_removes() {
         CommissionStep::AddingTrustedRoot,
         CommissionStep::AddingNoc,
         CommissionStep::EstablishingCase,
+        CommissionStep::UpdatingFabricLabel,
         CommissionStep::CompletingCommissioning,
         CommissionStep::Complete,
     ];
@@ -734,4 +735,70 @@ fn remove_node_cancels_sibling_inflight_ops() {
     assert_eq!(reply(&log, 100).unwrap_err(), ControllerError::Cancelled);
     assert!(!world.node.is_commissioned());
     assert!(world.controller.nodes().is_empty());
+}
+
+#[test]
+fn commissioning_sets_default_fabric_label_via_update_fabric_label() {
+    let mut world = World::new(31, true);
+    let _node = commission(&mut world);
+    let invoked = world.node.invocations().iter().any(|inv| {
+        inv.path.endpoint == EndpointId::new(0)
+            && inv.path.cluster == totem_matter::clusters::operational_credentials::ID
+            && inv.path.command == totem_matter::im::CommandId::new(0x09)
+    });
+    assert!(
+        invoked,
+        "commissioning must invoke OperationalCredentials::UpdateFabricLabel (0x003E/0x09)"
+    );
+    assert_eq!(world.node.fabric_label(), Some("Totem"));
+}
+
+#[test]
+fn commissioning_supports_custom_and_empty_fabric_label() {
+    use totem_matter::clusters::BoundedText;
+
+    // Custom fabric label is written during commissioning.
+    let mut world = World::new(37, true);
+    let mut trust = PaaTrustStore::new();
+    trust.add_der(world.node.paa_der()).unwrap();
+    let config = ControllerConfig::new(
+        FabricId::new(0x0000_0001_0000_0001).unwrap(),
+        NodeId::new(1).unwrap(),
+        CaseAuthTag::new(0x0001_0001).unwrap(),
+        trust,
+    )
+    .with_fabric_label(BoundedText::new("Home Hub").unwrap());
+    let fabric = FabricMaterial::generate(&config, UnixTime::from_unix_seconds(NOW_UNIX), &mut world.rng).unwrap();
+    world.controller = MatterController::new(config, fabric).unwrap();
+
+    let _node = commission(&mut world);
+    assert_eq!(world.node.fabric_label(), Some("Home Hub"));
+
+    // Empty fabric label skips UpdateFabricLabel cleanly.
+    let mut empty_world = World::new(41, true);
+    let mut trust2 = PaaTrustStore::new();
+    trust2.add_der(empty_world.node.paa_der()).unwrap();
+    let config2 = ControllerConfig::new(
+        FabricId::new(0x0000_0001_0000_0001).unwrap(),
+        NodeId::new(1).unwrap(),
+        CaseAuthTag::new(0x0001_0001).unwrap(),
+        trust2,
+    )
+    .with_fabric_label(BoundedText::new("").unwrap());
+    let fabric2 = FabricMaterial::generate(&config2, UnixTime::from_unix_seconds(NOW_UNIX), &mut empty_world.rng).unwrap();
+    empty_world.controller = MatterController::new(config2, fabric2).unwrap();
+
+    let _node2 = commission(&mut empty_world);
+    let log = empty_world.take_log();
+    let saw_label_step = log.iter().any(|o| {
+        matches!(
+            o,
+            ControllerOutput::CommissionProgress {
+                step: CommissionStep::UpdatingFabricLabel,
+                ..
+            }
+        )
+    });
+    assert!(!saw_label_step, "empty fabric label should skip UpdateFabricLabel");
+    assert_eq!(empty_world.node.fabric_label(), Some(""));
 }

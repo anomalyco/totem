@@ -257,8 +257,10 @@ pub struct RunningDaemon {
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
     _hub_lock: std::fs::File,
-    /// Watches activity history, routines and the clock; ends with the hub.
-    _hub_parts_task: AbortOnDrop,
+    /// Signals `watch_soft_parts` to stop before intentional supervisor teardown.
+    hub_parts_stop_tx: watch::Sender<bool>,
+    /// Watches activity history, routines and the clock; stopped cleanly in `shutdown`.
+    hub_parts_task: Option<AbortOnDrop>,
     /// Watches the hub's vault key file, when the vault uses one; ends with the hub.
     _vault_key_task: Option<AbortOnDrop>,
     /// Whether routines have started: see [`RunningDaemon::routines_started`].
@@ -458,6 +460,13 @@ impl RunningDaemon {
     ///
     /// Always tears down the supervisor and checkpoints even if an earlier step errors.
     pub async fn shutdown(mut self) -> Result<(), DaemonError> {
+        // Stop the soft-part watcher before stopping adapters so intentional teardown
+        // never triggers false "stopped unexpectedly" warnings.
+        let _ = self.hub_parts_stop_tx.send(true);
+        if let Some(task) = self.hub_parts_task.take() {
+            task.finish(Duration::from_secs(2)).await;
+        }
+
         // Stop the integration retry loops first so nothing restarts while Adapters stop.
         self.integration_runtime.shutdown_all().await;
         let _ = self.revocation_stop_tx.send(true);
@@ -1670,13 +1679,15 @@ impl DaemonRuntime {
                 }
             }
         });
-        let hub_parts_task = AbortOnDrop(tokio::spawn(watch_soft_parts(
+        let (hub_parts_stop_tx, hub_parts_stop_rx) = watch::channel(false);
+        let hub_parts_task = AbortOnDrop::new(tokio::spawn(watch_soft_parts(
             Arc::clone(&supervisor),
             board_tx.clone(),
             soft_parts,
+            hub_parts_stop_rx,
         )));
         let vault_key_task = vault_key_in_use
-            .map(|(path, key)| AbortOnDrop(tokio::spawn(watch_vault_key(board_tx.clone(), path, key))));
+            .map(|(path, key)| AbortOnDrop::new(tokio::spawn(watch_vault_key(board_tx.clone(), path, key))));
         let status_adapter = IntegrationStatusAdapter::new(board_rx.clone())?;
         let mounted_rx = status_adapter.mounted_watcher();
         let status_principal = start_guarded_root_adapter(
@@ -1756,13 +1767,13 @@ impl DaemonRuntime {
         let homekit_mdns_sinks: Arc<
             StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>,
         > = Arc::new(StdMutex::new(Vec::new()));
-        let homekit_mdns_bridge = AbortOnDrop(spawn_homekit_mdns_bridge(
+        let homekit_mdns_bridge = AbortOnDrop::new(spawn_homekit_mdns_bridge(
             Arc::clone(&bus),
             Arc::clone(&homekit_mdns_sinks),
         ));
         let esphome_discovered_nodes: Arc<StdMutex<BTreeMap<String, DiscoveredEsphomeNode>>> =
             Arc::new(StdMutex::new(BTreeMap::new()));
-        let esphome_mdns_bridge = AbortOnDrop(spawn_esphome_mdns_bridge(
+        let esphome_mdns_bridge = AbortOnDrop::new(spawn_esphome_mdns_bridge(
             Arc::clone(&bus),
             Arc::clone(&esphome_discovered_nodes),
         ));
@@ -1943,7 +1954,7 @@ impl DaemonRuntime {
             }
         };
         let routines_opener = if options.answer_at_once {
-            Some(AbortOnDrop(tokio::spawn(open_routines)))
+            Some(AbortOnDrop::new(tokio::spawn(open_routines)))
         } else {
             open_routines.await;
             None
@@ -1979,7 +1990,8 @@ impl DaemonRuntime {
             integration_runtime,
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
-            _hub_parts_task: hub_parts_task,
+            hub_parts_stop_tx,
+            hub_parts_task: Some(hub_parts_task),
             _vault_key_task: vault_key_task,
             routines_started,
             _routines_opener: routines_opener,
@@ -1992,11 +2004,27 @@ impl DaemonRuntime {
 }
 
 /// Aborts a background task when dropped, so it never outlives the hub (or a failed start).
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn finish(mut self, timeout: Duration) {
+        if let Some(mut handle) = self.0.take() {
+            if tokio::time::timeout(timeout, &mut handle).await.is_err() {
+                handle.abort();
+            }
+        }
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -2044,12 +2072,25 @@ async fn watch_soft_parts(
     supervisor: Arc<Supervisor>,
     board: watch::Sender<StatusBoard>,
     mut parts: Vec<SoftPart>,
+    mut stop: watch::Receiver<bool>,
 ) {
     parts.retain(|part| part.failure.is_none() && !part.principals.is_empty());
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !parts.is_empty() {
-        tick.tick().await;
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
+            _ = tick.tick() => {
+                if *stop.borrow() {
+                    return;
+                }
+            }
+        }
         parts.retain(|part| {
             let failure = part.principals.iter().find_map(|principal| match supervisor.status(principal) {
                 Some(AdapterStatus::Failed { message }) => Some(message),
@@ -3186,8 +3227,20 @@ async fn start_matter_adapter(
                     "native Matter needs the vault to be turned on; set enabled = true under [vault]",
                 )
             })?;
-            let mut config =
-                NativeMatterConfig::new(matter.owned_prefix.clone(), Default::default());
+            let paa_trust = match matter.paa_trust_dir.as_deref() {
+                Some(dir) => crate::start_check::load_matter_paa_trust_dir(dir)
+                    .map_err(|err| adapter_failed("matter", err))?,
+                None => totem_matter::attest::PaaTrustStore::default(),
+            };
+            let cd_trust = match matter.cd_trust_dir.as_deref() {
+                Some(dir) => Some(
+                    crate::start_check::load_matter_cd_trust_dir(dir)
+                        .map_err(|err| adapter_failed("matter", err))?,
+                ),
+                None => None,
+            };
+            let mut config = NativeMatterConfig::new(matter.owned_prefix.clone(), paa_trust);
+            config.controller.cd_trust = cd_trust;
             if let Some(bind_addr) = matter.bind_addr {
                 config = config.with_bind_addr(bind_addr);
             }
@@ -5662,7 +5715,11 @@ fn start_discovery_adapter(
 ) -> Result<(), DaemonError> {
     let mut listeners: Vec<Arc<dyn DiscoveryListener>> = Vec::new();
     if discovery.mdns {
-        match UdpMdnsListener::bind_multicast("mdns", Ipv4Addr::UNSPECIFIED) {
+        match UdpMdnsListener::bind_multicast_with_search(
+            "mdns",
+            Ipv4Addr::UNSPECIFIED,
+            discovery.search,
+        ) {
             Ok(listener) => listeners.push(Arc::new(listener)),
             Err(err) => {
                 tracing::warn!(error = %err, "mDNS discovery listener unavailable; continuing without it");
@@ -5670,7 +5727,11 @@ fn start_discovery_adapter(
         }
     }
     if discovery.ssdp {
-        match UdpSsdpListener::bind_multicast("ssdp", Ipv4Addr::UNSPECIFIED) {
+        match UdpSsdpListener::bind_multicast_with_search(
+            "ssdp",
+            Ipv4Addr::UNSPECIFIED,
+            discovery.search,
+        ) {
             Ok(listener) => listeners.push(Arc::new(listener)),
             Err(err) => {
                 tracing::warn!(error = %err, "SSDP discovery listener unavailable; continuing without it");
@@ -8107,5 +8168,106 @@ mod tests {
         let mut bad_glob = http_section();
         bad_glob.clock_glob = "not-a-glob/**".to_string();
         assert!(build_http_adapter(&bad_glob).is_err());
+    }
+
+    /// Clean daemon shutdown must cancel `watch_soft_parts` before stopping adapters so
+    /// slow-stopping adapters never cause false "stopped unexpectedly" warnings on soft parts.
+    #[tokio::test]
+    async fn clean_shutdown_emits_no_stopped_unexpectedly_warnings() {
+        struct SlowStoppingAdapter {
+            manifest: AdapterManifest,
+        }
+
+        #[async_trait]
+        impl Adapter for SlowStoppingAdapter {
+            fn manifest(&self) -> &AdapterManifest {
+                &self.manifest
+            }
+
+            async fn run(
+                &self,
+                _ctx: totem_core::AdapterContext,
+                mut shutdown: watch::Receiver<bool>,
+            ) -> Result<(), CoreError> {
+                while !*shutdown.borrow() {
+                    if shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+                // Outlast the 500ms watch_soft_parts tick while recorder/clock/flows have already stopped.
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("totem-clean-shutdown-race-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let toml = format!(
+            concat!(
+                "[daemon]\n",
+                "bus_id = \"shutdown-race\"\n",
+                "bind_addr = \"127.0.0.1:0\"\n",
+                "data_dir = \"{0}\"\n",
+                "state_db = \"{0}/state.db\"\n",
+                "root_token = \"${{TOTEM_SHUTDOWN_RACE_TOKEN}}\"\n\n",
+                "[recorder]\n",
+                "enabled = true\n\n",
+                "[clock]\n",
+                "enabled = true\n",
+            ),
+            dir.display()
+        );
+        let config = crate::config::DaemonConfig::from_toml_str_with_env(&toml, |name| {
+            (name == "TOTEM_SHUTDOWN_RACE_TOKEN")
+                .then(|| "totem_shutdown_race_token_0123456789".to_string())
+        })
+        .expect("valid config");
+        let daemon = DaemonRuntime::start(config).await.expect("daemon starts");
+        let watcher = daemon.integration_watcher();
+
+        let slow = Arc::new(SlowStoppingAdapter {
+            manifest: AdapterManifest {
+                name: "slow-stopper".to_string(),
+                version: "0.1.0".to_string(),
+                principal: PrincipalId::new("/adapters/slow-stopper").expect("principal"),
+                principal_kind: PrincipalKind::Adapter,
+                subscriber_class: SubscriberClass::Standard,
+                owned_prefix: TotemPath::new("/adapters/slow-stopper").expect("prefix"),
+                is_policy_adapter: false,
+                schemas_emitted: Vec::new(),
+                schemas_accepted: Vec::new(),
+                bus_grants: Vec::new(),
+                sandbox: Vec::new(),
+            },
+        });
+        daemon
+            .supervisor()
+            .start_root_adapter(slow as Arc<dyn Adapter>)
+            .expect("start slow stopper");
+        // Wait until just before the next 500ms watch_soft_parts tick so the tick lands
+        // inside shutdown()'s supervisor teardown window.
+        tokio::time::sleep(Duration::from_millis(470)).await;
+
+        daemon.shutdown().await.expect("clean shutdown");
+
+        let board = watcher.borrow();
+        for part in ["recorder", "clock", "flows"] {
+            if let Some(status) = board.get(part) {
+                assert_ne!(
+                    status.state,
+                    IntegrationState::Failed,
+                    "clean shutdown falsely marked soft part '{part}' failed: {:?}",
+                    status.message
+                );
+                if let Some(message) = &status.message {
+                    assert!(
+                        !message.contains("stopped unexpectedly"),
+                        "clean shutdown emitted false 'stopped unexpectedly' for '{part}': {message}"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

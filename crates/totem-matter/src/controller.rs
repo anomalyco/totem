@@ -58,11 +58,11 @@ use crate::clusters::general_commissioning::{
 use crate::clusters::operational_credentials::{
     AddNoc, AddTrustedRootCertificate, AttestationRequest, AttestationResponse,
     CertificateChainRequest, CertificateChainResponse, CertificateType, CsrRequest, CsrResponse,
-    NocResponse, NocStatus, RemoveFabric,
+    NocResponse, NocStatus, RemoveFabric, UpdateFabricLabel,
 };
 use crate::clusters::{
-    basic_information, door_lock, ClusterAttribute, ClusterCommand, ClusterError, FabricIndex,
-    TimedCommand, UntimedCommand,
+    basic_information, door_lock, BoundedText, ClusterAttribute, ClusterCommand, ClusterError,
+    FabricIndex, TimedCommand, UntimedCommand,
 };
 use crate::crypto::{CryptoError, PrivateKey, Signer};
 use crate::ids::{
@@ -224,6 +224,8 @@ pub enum CommissionStep {
     AddingNoc,
     /// CASE to the new operational identity.
     EstablishingCase,
+    /// Setting the fabric label via `UpdateFabricLabel`.
+    UpdatingFabricLabel,
     /// `CommissioningComplete`.
     CompletingCommissioning,
     /// Done.
@@ -462,6 +464,9 @@ pub enum ControllerOutput {
     },
 }
 
+/// Default human-readable Matter fabric label written during commissioning.
+pub const DEFAULT_FABRIC_LABEL: &str = "Totem";
+
 /// Controller settings.
 #[derive(Debug, Clone)]
 pub struct ControllerConfig {
@@ -473,6 +478,8 @@ pub struct ControllerConfig {
     pub admin_cat: CaseAuthTag,
     /// The vendor id reported as the administrator (test range until certified).
     pub admin_vendor_id: VendorId,
+    /// Human-readable label set on commissioned nodes via `UpdateFabricLabel` (empty skips).
+    pub fabric_label: BoundedText<32>,
     /// Trusted Product Attestation Authorities.
     pub trust: PaaTrustStore,
     /// Revoked DAC/PAI entries checked during commissioning attestation.
@@ -520,6 +527,7 @@ impl ControllerConfig {
             hub_node_id,
             admin_cat,
             admin_vendor_id: VendorId::new(0xFFF1),
+            fabric_label: BoundedText::new(DEFAULT_FABRIC_LABEL).unwrap_or_default(),
             trust,
             revocation: RevocationList::new(),
             cd_trust: None,
@@ -539,6 +547,12 @@ impl ControllerConfig {
             }],
             first_node_id: 0x0000_0000_0001_0000,
         }
+    }
+
+    /// Sets the fabric label written during commissioning via `UpdateFabricLabel`.
+    pub fn with_fabric_label(mut self, label: BoundedText<32>) -> Self {
+        self.fabric_label = label;
+        self
     }
 }
 
@@ -713,6 +727,8 @@ pub struct NodeRecord {
     pub product_id: ProductId,
     /// The latest CASE resumption record.
     pub resumption: Option<ResumptionRecord>,
+    /// Optional user-assigned friendly label for this node.
+    pub label: Option<String>,
 }
 
 impl NodeRecord {
@@ -739,6 +755,11 @@ impl NodeRecord {
                 .with_context(3, TlvValue::UInt(r.fabric_id().get()))?
                 .with_context(4, TlvValue::Array(cats))?;
             s.push(TlvTag::Context(6), TlvValue::Structure(inner))?;
+        }
+        if let Some(label) = &self.label {
+            if !label.is_empty() && label.len() <= 128 {
+                s.push(TlvTag::Context(7), TlvValue::Utf8(label.clone()))?;
+            }
         }
         Ok(Zeroizing::new(
             TlvElement::anonymous(TlvValue::Structure(s)).to_bytes(),
@@ -809,6 +830,16 @@ impl NodeRecord {
                 ))
             }
         };
+        let label = match s.context(7) {
+            None => None,
+            Some(v) => {
+                let text = v.as_str().ok_or(ControllerError::Record("node label"))?;
+                if text.len() > 128 {
+                    return Err(ControllerError::Record("node label"));
+                }
+                (!text.is_empty()).then(|| text.to_owned())
+            }
+        };
         Ok(NodeRecord {
             node_id,
             address,
@@ -816,6 +847,7 @@ impl NodeRecord {
             vendor_id,
             product_id,
             resumption,
+            label,
         })
     }
 }
@@ -1138,6 +1170,14 @@ impl MatterController {
     /// The record of a commissioned node.
     pub fn record(&self, node: NodeId) -> Option<&NodeRecord> {
         self.nodes.get(&node).and_then(|n| n.record.as_ref())
+    }
+
+    /// Updates a commissioned node's user-assigned friendly label and returns a
+    /// [`PersistUpdate`] when the node exists.
+    pub fn set_node_label(&mut self, node: NodeId, label: Option<String>) -> Option<PersistUpdate> {
+        let record = self.nodes.get_mut(&node)?.record.as_mut()?;
+        record.label = label.filter(|s| !s.is_empty() && s.len() <= 128);
+        Some(PersistUpdate::Node(record.clone()))
     }
 
     /// True when the node has a live operational session.
@@ -1748,8 +1788,16 @@ fn on_operational<R: CryptoRng + ?Sized>(
     });
     if let Some(c) = node.commissioning.as_mut() {
         c.resumption = Some(resumption);
-        progress(node, CommissionStep::CompletingCommissioning, cx);
-        commission_invoke(node, &CommissioningComplete, cx);
+        if !cx.config.fabric_label.as_str().is_empty() {
+            progress(node, CommissionStep::UpdatingFabricLabel, cx);
+            let request = UpdateFabricLabel {
+                label: cx.config.fabric_label.clone(),
+            };
+            commission_invoke(node, &request, cx);
+        } else {
+            progress(node, CommissionStep::CompletingCommissioning, cx);
+            commission_invoke(node, &CommissioningComplete, cx);
+        }
         return;
     }
     if let Some(record) = node.record.as_mut() {
@@ -2184,6 +2232,16 @@ fn advance<R: CryptoRng + ?Sized>(
             progress(node, CommissionStep::EstablishingCase, cx);
             start_case(node, cx);
         }
+        CommissionStep::UpdatingFabricLabel => {
+            let response: NocResponse = response_command(result)?;
+            if response.status_code != NocStatus::Ok
+                && response.status_code != NocStatus::LabelConflict
+            {
+                return Err(refused(response.status_code.raw()));
+            }
+            progress(node, CommissionStep::CompletingCommissioning, cx);
+            commission_invoke(node, &CommissioningComplete, cx);
+        }
         CommissionStep::CompletingCommissioning => {
             let response: CommissioningCompleteResponse = response_command(result)?;
             if !response.is_ok() {
@@ -2204,6 +2262,7 @@ fn advance<R: CryptoRng + ?Sized>(
                 vendor_id: device.vendor_id,
                 product_id: device.product_id,
                 resumption: c.resumption.clone(),
+                label: None,
             };
             node.record = Some(record.clone());
             cx.out

@@ -489,11 +489,26 @@ fn classify_esphome(payload: &DiscoveryFoundPayload, service: &str) -> Option<Cl
     ))
 }
 
+const MATTER_DEVICE_PORT: u16 = 5540;
+
+fn is_matter_device_record(service: &str, instance_name: &str, port: Option<u16>) -> bool {
+    if service_has(service, "_matter._tcp") || service_has(service, "_matterc._udp") {
+        return true;
+    }
+    let instance = instance_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    instance.contains("._matter._tcp")
+        || instance.contains("._matterc._udp")
+        || port == Some(MATTER_DEVICE_PORT)
+}
+
 fn classify_matter(payload: &DiscoveryFoundPayload, service: &str) -> Option<Classification> {
-    let adapter = matched_adapter_id(payload, &["totem-adapter-matter"]).or_else(|| {
-        (service_has(service, "_matter._tcp") || service_has(service, "_matterc._udp"))
-            .then(|| "totem-adapter-matter".to_string())
-    })?;
+    if is_matter_device_record(service, &payload.instance_name, payload.port) {
+        return None;
+    }
+    let adapter = matched_adapter_id(payload, &["totem-adapter-matter"])?;
     Some((
         SetupFlowKind::MatterSidecar,
         adapter,
@@ -3987,7 +4002,7 @@ mod tests {
                 SetupFlowKind::EsphomeNode,
             ),
             (
-                "_matter._tcp.local.",
+                "_matter-server._tcp.local.",
                 "totem-adapter-matter",
                 SetupFlowKind::MatterSidecar,
             ),
@@ -4002,6 +4017,42 @@ mod tests {
             assert!(
                 candidate.unverified,
                 "discovered candidates are always unverified"
+            );
+        }
+    }
+
+    #[test]
+    fn operational_and_commissionable_matter_devices_are_not_offered_as_matter_sidecar() {
+        for (service, instance, port) in [
+            (
+                "_matter._tcp.local.",
+                "0123456789ABCDEF-00000000000000A1._matter._tcp.local",
+                Some(5540),
+            ),
+            (
+                "_matterc._udp.local.",
+                "3840._matterc._udp.local",
+                Some(5540),
+            ),
+            (
+                "_matter._tcp.local.",
+                "0123456789ABCDEF-00000000000000A1._matter._tcp.local",
+                None,
+            ),
+        ] {
+            let mut with_match = payload(service, "totem-adapter-matter");
+            with_match.instance_name = instance.to_string();
+            with_match.port = port;
+            assert!(
+                classify_candidate(&with_match).is_none(),
+                "{service} (port {port:?}) with catalog match must not be offered as MatterSidecar"
+            );
+
+            let mut without_match = with_match.clone();
+            without_match.matched_adapters.clear();
+            assert!(
+                classify_candidate(&without_match).is_none(),
+                "{service} (port {port:?}) without catalog match must not be offered as MatterSidecar"
             );
         }
     }

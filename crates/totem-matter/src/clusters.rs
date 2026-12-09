@@ -207,7 +207,7 @@ macro_rules! bounded_uint {
 }
 
 /// UTF-8 text of at most `MAX` bytes (labels, names, debug text).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct BoundedText<const MAX: usize>(String);
 
 impl<const MAX: usize> BoundedText<MAX> {
@@ -1409,6 +1409,32 @@ pub mod operational_credentials {
                 status_code: NocStatus::from_raw(code),
                 fabric_index,
                 debug_text: field_text(s, 2)?,
+            })
+        }
+    }
+
+    /// `UpdateFabricLabel` (`0x09`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UpdateFabricLabel {
+        /// Human-readable fabric label, at most 32 UTF-8 bytes.
+        pub label: BoundedText<32>,
+    }
+
+    impl crate::clusters::UntimedCommand for UpdateFabricLabel {}
+
+    impl ClusterCommand for UpdateFabricLabel {
+        const CLUSTER: ClusterId = ID;
+        const COMMAND: CommandId = CommandId::new(0x09);
+
+        fn to_fields(&self) -> Result<TlvStructure, TlvError> {
+            let mut s = TlvStructure::new();
+            put(&mut s, 0, super::text(&self.label))?;
+            Ok(s)
+        }
+
+        fn from_fields(s: &TlvStructure) -> Result<Self, ClusterError> {
+            Ok(UpdateFabricLabel {
+                label: field_text(s, 0)?.ok_or(FieldError::Missing(0))?,
             })
         }
     }

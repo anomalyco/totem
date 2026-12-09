@@ -1374,3 +1374,237 @@ allow_insecure_http = true
         "Hue config with allow_insecure_http = true must pass check:\n{output}"
     );
 }
+
+fn test_paa_der(scalar_byte: u8, common_name: &str) -> Vec<u8> {
+    use totem_matter::clock::UnixTime;
+    use totem_matter::crypto::{PrivateKey, Signer};
+    use totem_matter::x509::{
+        key_identifier, key_usage, oid, NameAttribute, TbsCertificate, X509Extension,
+        NO_WELL_DEFINED_EXPIRATION,
+    };
+
+    let key = PrivateKey::from_bytes(&[scalar_byte; 32]).expect("valid test scalar");
+    let public_key = key.public_key();
+    let ski = key_identifier(&public_key).to_vec();
+    let subject = vec![NameAttribute::utf8(oid::COMMON_NAME, common_name)];
+    let tbs = TbsCertificate {
+        serial: vec![0x01, scalar_byte],
+        issuer: subject.clone(),
+        not_before: UnixTime::from_unix_seconds(1_700_000_000),
+        not_after: NO_WELL_DEFINED_EXPIRATION,
+        subject,
+        public_key,
+        extensions: vec![
+            X509Extension::BasicConstraints {
+                is_ca: true,
+                path_len: Some(1),
+            },
+            X509Extension::KeyUsage(key_usage::KEY_CERT_SIGN | key_usage::CRL_SIGN),
+            X509Extension::SubjectKeyId(ski.clone()),
+            X509Extension::AuthorityKeyId(ski),
+        ],
+    };
+    tbs.sign(&key).expect("sign test PAA")
+}
+
+fn test_cd_signer_der(scalar_byte: u8, common_name: &str) -> Vec<u8> {
+    use totem_matter::clock::UnixTime;
+    use totem_matter::crypto::{PrivateKey, Signer};
+    use totem_matter::x509::{
+        key_identifier, key_usage, oid, NameAttribute, TbsCertificate, X509Extension,
+        NO_WELL_DEFINED_EXPIRATION,
+    };
+
+    let key = PrivateKey::from_bytes(&[scalar_byte; 32]).expect("valid test scalar");
+    let public_key = key.public_key();
+    let ski = key_identifier(&public_key).to_vec();
+    let subject = vec![NameAttribute::utf8(oid::COMMON_NAME, common_name)];
+    let tbs = TbsCertificate {
+        serial: vec![0x02, scalar_byte],
+        issuer: subject.clone(),
+        not_before: UnixTime::from_unix_seconds(1_700_000_000),
+        not_after: NO_WELL_DEFINED_EXPIRATION,
+        subject,
+        public_key,
+        extensions: vec![
+            X509Extension::BasicConstraints {
+                is_ca: false,
+                path_len: None,
+            },
+            X509Extension::KeyUsage(key_usage::DIGITAL_SIGNATURE),
+            X509Extension::SubjectKeyId(ski),
+        ],
+    };
+    tbs.sign(&key).expect("sign test CD signer")
+}
+
+fn der_to_pem(der: &[u8]) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).expect("ascii base64"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn totemd_check_validates_matter_paa_and_cd_trust_dirs() {
+    let home = TempHome::new("matter-trust-check");
+
+    // 1. Missing paa_trust_dir is caught clearly by totemd check.
+    let missing_dir = home.path().join("does-not-exist-paa");
+    let missing_cfg = home.write_config(
+        true,
+        &format!(
+            "[matter]\nenabled = true\nmode = \"native\"\npaa_trust_dir = \"{}\"\n",
+            missing_dir.display()
+        ),
+    );
+    let (code, output) = home.run_check(&missing_cfg).await;
+    assert_eq!(
+        code,
+        Some(2),
+        "missing paa_trust_dir must fail totemd check with exit code 2:\n{output}"
+    );
+    assert!(
+        output.contains("paa_trust_dir") && output.contains("does not exist"),
+        "expected clear error about missing paa_trust_dir:\n{output}"
+    );
+
+    // 2. paa_trust_dir pointing to a regular file fails clearly.
+    let file_not_dir = home.path().join("not-a-dir.pem");
+    std::fs::write(&file_not_dir, b"not a directory").expect("write file");
+    let file_cfg = home.write_config(
+        true,
+        &format!(
+            "[matter]\nenabled = true\nmode = \"native\"\npaa_trust_dir = \"{}\"\n",
+            file_not_dir.display()
+        ),
+    );
+    let (code, output) = home.run_check(&file_cfg).await;
+    assert_eq!(
+        code,
+        Some(2),
+        "file path for paa_trust_dir must fail totemd check:\n{output}"
+    );
+    assert!(
+        output.contains("paa_trust_dir"),
+        "expected clear error naming paa_trust_dir:\n{output}"
+    );
+
+    // 3. Valid paa_trust_dir with both .der and .pem PAA roots + valid cd_trust_dir passes check.
+    let paa_dir = home.path().join("paa-roots");
+    let cd_dir = home.path().join("cd-signers");
+    std::fs::create_dir_all(&paa_dir).expect("create paa_dir");
+    std::fs::create_dir_all(&cd_dir).expect("create cd_dir");
+
+    let paa_der = test_paa_der(0x11, "Totem Test PAA DER");
+    let paa_pem = der_to_pem(&test_paa_der(0x22, "Totem Test PAA PEM"));
+    let cd_pem = der_to_pem(&test_cd_signer_der(0x33, "Totem Test CD Signer"));
+    std::fs::write(paa_dir.join("root-a.der"), &paa_der).expect("write der");
+    std::fs::write(paa_dir.join("root-b.pem"), &paa_pem).expect("write pem");
+    std::fs::write(paa_dir.join("README.txt"), "ignored non-cert file").expect("write readme");
+    std::fs::write(cd_dir.join("cd-signer.pem"), &cd_pem).expect("write cd pem");
+
+    let valid_cfg = home.write_config(
+        true,
+        &format!(
+            "[matter]\nenabled = true\nmode = \"native\"\npaa_trust_dir = \"{}\"\ncd_trust_dir = \"{}\"\n",
+            paa_dir.display(),
+            cd_dir.display()
+        ),
+    );
+    let (code, output) = home.run_check(&valid_cfg).await;
+    assert_eq!(
+        code,
+        Some(0),
+        "valid paa_trust_dir and cd_trust_dir must pass totemd check:\n{output}"
+    );
+
+    // 4. Missing cd_trust_dir is also caught clearly.
+    let missing_cd = home.path().join("does-not-exist-cd");
+    let missing_cd_cfg = home.write_config(
+        true,
+        &format!(
+            "[matter]\nenabled = true\nmode = \"native\"\npaa_trust_dir = \"{}\"\ncd_trust_dir = \"{}\"\n",
+            paa_dir.display(),
+            missing_cd.display()
+        ),
+    );
+    let (code, output) = home.run_check(&missing_cd_cfg).await;
+    assert_eq!(
+        code,
+        Some(2),
+        "missing cd_trust_dir must fail totemd check:\n{output}"
+    );
+    assert!(
+        output.contains("cd_trust_dir"),
+        "expected clear error naming cd_trust_dir:\n{output}"
+    );
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_matter_loads_pem_and_der_paa_roots_from_paa_trust_dir() {
+    let home = TempHome::new("matter-trust-load");
+    let paa_dir = home.path().join("paa");
+    let cd_dir = home.path().join("cd");
+    std::fs::create_dir_all(&paa_dir).expect("create paa_dir");
+    std::fs::create_dir_all(&cd_dir).expect("create cd_dir");
+
+    let der_root = test_paa_der(0x44, "Totem Load Test PAA DER");
+    let pem_root = der_to_pem(&test_paa_der(0x55, "Totem Load Test PAA PEM"));
+    let cd_der = test_cd_signer_der(0x66, "Totem Load Test CD DER");
+    let cd_pem = der_to_pem(&test_cd_signer_der(0x77, "Totem Load Test CD PEM"));
+
+    std::fs::write(paa_dir.join("01-root.der"), &der_root).expect("write paa der");
+    std::fs::write(paa_dir.join("02-root.pem"), &pem_root).expect("write paa pem");
+    std::fs::write(paa_dir.join("notes.txt"), "non-cert ignored").expect("write notes");
+    std::fs::write(cd_dir.join("01-cd.der"), &cd_der).expect("write cd der");
+    std::fs::write(cd_dir.join("02-cd.pem"), &cd_pem).expect("write cd pem");
+
+    let paa_store =
+        totem_daemon::start_check::load_matter_paa_trust_dir(&paa_dir).expect("load paa dir");
+    assert_eq!(
+        paa_store.len(),
+        2,
+        "both .der and .pem PAA roots must load into PaaTrustStore"
+    );
+
+    let cd_store =
+        totem_daemon::start_check::load_matter_cd_trust_dir(&cd_dir).expect("load cd dir");
+    assert_eq!(
+        cd_store.len(),
+        2,
+        "both .der and .pem CD signers must load into CdTrustStore"
+    );
+
+    // Corrupted certificate file in paa_trust_dir is rejected clearly.
+    let bad_dir = home.path().join("paa-bad");
+    std::fs::create_dir_all(&bad_dir).expect("create bad_dir");
+    std::fs::write(bad_dir.join("broken.der"), b"not-a-der-cert").expect("write broken der");
+    let err = totem_daemon::start_check::load_matter_paa_trust_dir(&bad_dir)
+        .expect_err("broken DER must fail");
+    assert!(
+        err.contains("broken.der") && err.contains("paa_trust_dir"),
+        "expected error naming broken file: {err}"
+    );
+
+    // Real daemon startup with native Matter + configured paa_trust_dir & cd_trust_dir succeeds.
+    let config = parse_runtime_config(
+        home.path(),
+        true,
+        &format!(
+            "[matter]\nenabled = true\nmode = \"native\"\nbind_addr = \"127.0.0.1:0\"\npaa_trust_dir = \"{}\"\ncd_trust_dir = \"{}\"\n",
+            paa_dir.display(),
+            cd_dir.display()
+        ),
+    );
+    let daemon = DaemonRuntime::start(config)
+        .await
+        .expect("daemon starts with configured Matter trust dirs");
+    daemon.shutdown().await.expect("daemon stops cleanly");
+}

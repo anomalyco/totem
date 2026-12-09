@@ -199,6 +199,10 @@ async fn a_clean_stop_keeps_the_activity_of_every_answered_request() {
         }
     }
     assert!(exit.success(), "the hub stopped cleanly: {exit:?}\n{seen}{rest}");
+    assert!(
+        !seen.contains("stopped unexpectedly") && !rest.contains("stopped unexpectedly"),
+        "clean stop must not emit false 'stopped unexpectedly' warnings:\n{seen}{rest}"
+    );
 
     let store = RecorderStore::open(&RecorderStorage::SqliteFile(dir.join("recorder.db")))
         .expect("open the activity history");

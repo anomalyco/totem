@@ -932,6 +932,14 @@ impl DaemonConfig {
         if let Some(path) = self.mqtt.as_mut().and_then(|m| m.ca_pem_path.as_mut()) {
             fix(path);
         }
+        if let Some(matter) = self.matter.as_mut() {
+            if let Some(path) = matter.paa_trust_dir.as_mut() {
+                fix(path);
+            }
+            if let Some(path) = matter.cd_trust_dir.as_mut() {
+                fix(path);
+            }
+        }
         if let Some(controller) = self.homekit_controller.as_mut() {
             fix(&mut controller.pairing_store_path);
         }
@@ -1116,7 +1124,7 @@ definitions = []
 enabled = true
 mdns = true
 ssdp = false
-max_active_candidates = 32
+max_active_candidates = 128
 
 # Add the hub to Apple Home: uncomment, restart, then run `totemd homekit` for
 # the pairing code. Leave setup_code out and the hub picks one for you.
@@ -1615,6 +1623,24 @@ max_active_candidates = 32
                                  Matter keys, but the vault is turned off; set enabled = true \
                                  under [vault], or set mode = \"sidecar\" under [matter]"
                                     .to_string(),
+                            ));
+                        }
+                        if matter
+                            .paa_trust_dir
+                            .as_ref()
+                            .is_some_and(|path| path.as_os_str().is_empty())
+                        {
+                            return Err(ConfigError::Validation(
+                                "matter.paa_trust_dir must not be empty when set".to_string(),
+                            ));
+                        }
+                        if matter
+                            .cd_trust_dir
+                            .as_ref()
+                            .is_some_and(|path| path.as_os_str().is_empty())
+                        {
+                            return Err(ConfigError::Validation(
+                                "matter.cd_trust_dir must not be empty when set".to_string(),
                             ));
                         }
                     }
@@ -5444,6 +5470,8 @@ pub struct DiscoverySection {
     pub mdns: bool,
     /// Enable SSDP browsing.
     pub ssdp: bool,
+    /// Send bounded periodic mDNS PTR and SSDP M-SEARCH queries (exponential backoff up to 20 min).
+    pub search: bool,
     /// Cap on concurrently tracked discovery candidates.
     pub max_active_candidates: usize,
 }
@@ -5454,7 +5482,8 @@ impl Default for DiscoverySection {
             enabled: false,
             mdns: true,
             ssdp: true,
-            max_active_candidates: 64,
+            search: true,
+            max_active_candidates: 128,
         }
     }
 }
@@ -5912,6 +5941,10 @@ pub struct MatterSection {
     pub ws_url: String,
     /// Optional local UDP bind address for `"native"` mode (defaults to dual-stack `[::]:0`).
     pub bind_addr: Option<SocketAddr>,
+    /// Optional folder of Matter PAA root certificates (`.der` and `.pem`) for `"native"` mode.
+    pub paa_trust_dir: Option<PathBuf>,
+    /// Optional folder of Matter CD signing certificates (`.der` and `.pem`) for `"native"` mode.
+    pub cd_trust_dir: Option<PathBuf>,
     /// Path prefix this Adapter owns on the Totem tree.
     pub owned_prefix: String,
     /// CIDR ranges the endpoint may resolve to (used in `"sidecar"` mode).
@@ -5925,6 +5958,8 @@ impl Default for MatterSection {
             mode: MatterMode::Sidecar,
             ws_url: "ws://127.0.0.1:5580/ws".to_string(),
             bind_addr: None,
+            paa_trust_dir: None,
+            cd_trust_dir: None,
             owned_prefix: "/matter".to_string(),
             allowed_cidrs: Vec::new(),
         }
@@ -13919,5 +13954,32 @@ owned_prefix = "/homekit/three"
         let alarm = inline.alarm.expect("alarm section");
         assert_eq!(alarm.users.len(), 1);
         assert_eq!(alarm.users[0].slot_id, "2");
+    }
+
+    #[test]
+    fn discovery_section_defaults_and_legacy_configs() {
+        let def = DiscoverySection::default();
+        assert_eq!(def.max_active_candidates, 128);
+        assert!(def.search);
+
+        // Existing configs without `search` and with lower `max_active_candidates` remain valid.
+        let legacy = DaemonConfig::from_toml_str_with_env(
+            "[daemon]\ndata_dir = \"/tmp/t\"\n[discovery]\nenabled = true\nmdns = true\nssdp = false\nmax_active_candidates = 32\n",
+            secret_env_lookup,
+        )
+        .expect("legacy discovery config parses");
+        let disc = legacy.discovery.expect("discovery section");
+        assert_eq!(disc.max_active_candidates, 32);
+        assert!(disc.search);
+
+        // Active search can be explicitly disabled.
+        let passive = DaemonConfig::from_toml_str_with_env(
+            "[daemon]\ndata_dir = \"/tmp/t\"\n[discovery]\nenabled = true\nsearch = false\n",
+            secret_env_lookup,
+        )
+        .expect("passive discovery config parses");
+        let disc = passive.discovery.expect("discovery section");
+        assert_eq!(disc.max_active_candidates, 128);
+        assert!(!disc.search);
     }
 }

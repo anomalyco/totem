@@ -534,3 +534,316 @@ async fn pairing_rejects_an_empty_username_instead_of_polling_again() {
         "an unusable success must not be retried"
     );
 }
+
+async fn start_https_clip_bridge(
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    sse_update_payload: Option<String>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certs = vec![rustls_pki_types::CertificateDer::from(cert_der)];
+    let key = rustls_pki_types::PrivateKeyDer::try_from(key_der).expect("private key der");
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("server cert");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let put_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let put_bodies_srv = Arc::clone(&put_bodies);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let put_bodies = Arc::clone(&put_bodies_srv);
+            let sse_payload = sse_update_payload.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = tls.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = tls.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body_str = String::from_utf8_lossy(&raw[header_end..]).to_string();
+
+                let has_key = head.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(k, v)| {
+                        k.eq_ignore_ascii_case(HUE_APP_KEY_HEADER) && v.trim() == PAIRED_APP_KEY
+                    })
+                });
+                if !has_key {
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                    return;
+                }
+
+                if path == "/eventstream/clip/v2" {
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                    if tls.write_all(headers.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if let Some(payload) = sse_payload {
+                        let frame = format!("id: 1:0\ndata: {payload}\n\n");
+                        let _ = tls.write_all(frame.as_bytes()).await;
+                        let _ = tls.flush().await;
+                    }
+                    // Keep the SSE stream open until the client closes it.
+                    let mut drain = [0u8; 64];
+                    let _ = tls.read(&mut drain).await;
+                    return;
+                }
+
+                let response_json = match (method, path) {
+                    ("GET", "/clip/v2/resource/light") => json!({
+                        "errors": [],
+                        "data": [{
+                            "id": LIGHT_DESK_ID,
+                            "metadata": { "name": "Desk Lamp" },
+                            "on": { "on": true },
+                            "dimming": { "brightness": 50.0 }
+                        }]
+                    })
+                    .to_string(),
+                    ("PUT", p) if p.starts_with("/clip/v2/resource/light/") => {
+                        put_bodies.lock().push(body_str);
+                        json!({
+                            "errors": [],
+                            "data": [{ "rid": LIGHT_DESK_ID, "rtype": "light" }]
+                        })
+                        .to_string()
+                    }
+                    _ => json!({ "errors": [], "data": [] }).to_string(),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_json.len(),
+                    response_json
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    (format!("https://{addr}"), put_bodies)
+}
+
+#[tokio::test]
+async fn runtime_adapter_enforces_tls_spki_pin_over_https_for_rest_and_sse() {
+    use base64::Engine as _;
+    use totem_adapter_hue::transport::BridgeTransport;
+    use totem_adapter_hue::{spki_pin_from_cert_der, HueAdapterConfig};
+    use totem_adapter_sdk::schemas;
+
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "001788fffe123456");
+    let key_pair = rcgen::KeyPair::generate().expect("generate key");
+    let cert = params.self_signed(&key_pair).expect("self-sign bridge cert");
+    let cert_der = cert.der().to_vec();
+    let cert_pem = cert.pem().into_bytes();
+    let key_der = key_pair.serialize_der();
+
+    let valid_pin = spki_pin_from_cert_der(&cert_der).expect("compute valid spki pin");
+    let wrong_pin = format!(
+        "sha256/{}",
+        base64::engine::general_purpose::STANDARD.encode([0x77u8; 32])
+    );
+
+    let sse_payload = json!([{
+        "id": "evt-https-1",
+        "type": "update",
+        "data": [{
+            "id": LIGHT_DESK_ID,
+            "type": "light",
+            "on": { "on": false }
+        }]
+    }])
+    .to_string();
+
+    let (https_url, put_bodies) =
+        start_https_clip_bridge(cert_der, key_der, Some(sse_payload)).await;
+
+    // 1. Valid tls_spki_pin alone: discovery, outbound PUT, and live SSE all succeed over HTTPS.
+    let harness = TestHarness::new();
+    let adapter = HueAdapter::build(
+        HueAdapterConfig::new(https_url.clone(), PAIRED_APP_KEY)
+            .with_tls_spki_pin(valid_pin.clone()),
+    )
+    .expect("build SPKI-pinned adapter");
+    assert_eq!(adapter.transport(), BridgeTransport::PinnedTls);
+    harness.mount_app(adapter.app()).await.unwrap();
+    adapter
+        .wait_discovered()
+        .await
+        .expect("SPKI-pinned HTTPS discovery must succeed");
+
+    let light_path = Path::new("/hue/lights/desk-lamp").unwrap();
+    assert!(
+        harness.bus().paths().resolve(&light_path).is_some(),
+        "discovered light must be mounted"
+    );
+
+    // Initial discovery emits `on: true`, then the live SSE stream pushes `on: false`.
+    let init_sw = harness
+        .next_fact_matching(
+            "/hue/lights/desk-lamp",
+            schemas::switch(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("initial discovery switch@1 fact must arrive");
+    assert_eq!(init_sw.payload, json!({ "on": true }));
+
+    let sse_sw = harness
+        .next_fact_matching(
+            "/hue/lights/desk-lamp",
+            schemas::switch(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("live SSE switch@1 update must arrive over SPKI-pinned HTTPS");
+    assert_eq!(sse_sw.payload, json!({ "on": false }));
+
+    // Send an outbound switch@1 PUT command over the SPKI-pinned HTTPS connection.
+    let reply = harness
+        .request(
+            "/hue/lights/desk-lamp",
+            schemas::switch(),
+            json!({ "on": true }),
+        )
+        .await
+        .expect("outbound PUT over SPKI-pinned HTTPS must succeed");
+    assert_eq!(reply.payload, json!({ "on": true }));
+    assert_eq!(
+        put_bodies.lock().len(),
+        1,
+        "bridge must receive the authenticated PUT over HTTPS"
+    );
+    harness.shutdown();
+
+    // 2. Wrong tls_spki_pin alone must fail closed and report the SPKI pin mismatch.
+    let bad_harness = TestHarness::new();
+    let bad_adapter = HueAdapter::build(
+        HueAdapterConfig::new(https_url.clone(), PAIRED_APP_KEY)
+            .with_tls_spki_pin(wrong_pin.clone()),
+    )
+    .expect("build wrong-pin adapter");
+    assert_eq!(bad_adapter.transport(), BridgeTransport::PinnedTls);
+    bad_harness.mount_app(bad_adapter.app()).await.unwrap();
+    let bad_health = bad_harness
+        .next_fact_matching(
+            "/hue/connection",
+            totem_core::SchemaName::parse("adapter.health@1").unwrap(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("wrong tls_spki_pin must report a disconnected health fact");
+    assert_eq!(bad_health.payload["status"], json!("disconnected"));
+    assert!(
+        bad_health.payload["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("SPKI pin mismatch")),
+        "health reason must explain the SPKI pin mismatch, got: {}",
+        bad_health.payload
+    );
+    assert!(
+        bad_harness.bus().paths().resolve(&light_path).is_none(),
+        "wrong tls_spki_pin must not mount any Things"
+    );
+    bad_harness.shutdown();
+
+    // 3. Valid pinned_ca_pem + wrong tls_spki_pin must ALSO fail closed (pin is not ignored).
+    let combo_bad_harness = TestHarness::new();
+    let combo_bad = HueAdapter::build(
+        HueAdapterConfig::new(https_url.clone(), PAIRED_APP_KEY)
+            .with_pinned_ca_pem(cert_pem.clone())
+            .with_tls_spki_pin(wrong_pin),
+    )
+    .expect("build pinned_ca_pem + wrong-pin adapter");
+    combo_bad_harness.mount_app(combo_bad.app()).await.unwrap();
+    let combo_health = combo_bad_harness
+        .next_fact_matching(
+            "/hue/connection",
+            totem_core::SchemaName::parse("adapter.health@1").unwrap(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("pinned_ca_pem + wrong tls_spki_pin must report a disconnected health fact");
+    assert_eq!(combo_health.payload["status"], json!("disconnected"));
+    assert!(
+        combo_health.payload["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("SPKI pin mismatch")),
+        "health reason must explain the SPKI pin mismatch, got: {}",
+        combo_health.payload
+    );
+    assert!(
+        combo_bad_harness.bus().paths().resolve(&light_path).is_none(),
+        "pinned_ca_pem + wrong tls_spki_pin must not mount any Things"
+    );
+    combo_bad_harness.shutdown();
+
+    // 4. Valid pinned_ca_pem + valid tls_spki_pin succeeds end-to-end.
+    let combo_ok_harness = TestHarness::new();
+    let combo_ok = HueAdapter::build(
+        HueAdapterConfig::new(https_url, PAIRED_APP_KEY)
+            .with_pinned_ca_pem(cert_pem)
+            .with_tls_spki_pin(valid_pin),
+    )
+    .expect("build pinned_ca_pem + valid-pin adapter");
+    combo_ok_harness.mount_app(combo_ok.app()).await.unwrap();
+    combo_ok
+        .wait_discovered()
+        .await
+        .expect("pinned_ca_pem + valid tls_spki_pin must complete discovery");
+    assert!(combo_ok_harness.bus().paths().resolve(&light_path).is_some());
+    combo_ok_harness.shutdown();
+}

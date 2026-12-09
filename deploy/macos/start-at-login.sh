@@ -40,8 +40,18 @@ esac
 command -v launchctl >/dev/null 2>&1 || fail "launchctl was not found; this script is for macOS. On Linux, see docs/install-systemd.md"
 
 # Unload the agent if it is loaded, so the hub it runs stops.
-if launchctl print "$domain/$label" >/dev/null 2>&1; then
+if agent_info=$(launchctl print "$domain/$label" 2>/dev/null); then
+    old_pid=$(printf '%s\n' "$agent_info" | awk -F'= ' '/^[[:space:]]*pid = [0-9]+$/ { print $2; exit }')
     launchctl bootout "$domain/$label" 2>/dev/null || true
+    # launchctl bootout returns asynchronously before totemd finishes exiting.
+    for ((i = 0; i < 50; i++)); do
+        if [[ -n ${old_pid:-} ]]; then
+            kill -0 "$old_pid" 2>/dev/null || break
+        else
+            pgrep -x totemd >/dev/null 2>&1 || break
+        fi
+        sleep 0.2
+    done
     echo "Stopped the hub started at login"
 fi
 
