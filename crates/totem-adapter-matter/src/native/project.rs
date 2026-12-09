@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use totem_adapter_sdk::names;
 use totem_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, CoverState, SwitchState, ThermostatState, TypedSchema,
 };
@@ -148,6 +149,7 @@ pub fn native_matter_schemas() -> Vec<Schema> {
         schemas::leak_schema(),
         schemas::battery_schema(),
         schemas::availability_schema(),
+        names::name_schema(),
         schemas::adapter_error_schema(),
     ];
     list.extend(crate::native::manage::matter_management_schemas());
@@ -327,7 +329,7 @@ impl EndpointRawState {
 
     fn has_battery_attributes(&self) -> bool {
         self.attr(power_source::ID, power_source::BAT_PERCENT_REMAINING)
-            .is_some()
+            .is_some_and(|v| !matches!(v, TlvValue::Null))
             || self
                 .attr(power_source::ID, power_source::BAT_CHARGE_LEVEL)
                 .is_some()
@@ -339,8 +341,36 @@ impl EndpointRawState {
                 .is_some()
             || self
                 .attr(power_source::ID, power_source::BAT_TIME_REMAINING)
-                .is_some()
+                .is_some_and(|v| !matches!(v, TlvValue::Null))
     }
+}
+
+/// Cleans a Matter device name / label while preserving valid Unicode characters.
+/// Trims outer whitespace, strips control characters, and bounds to `names::MAX_NAME_LEN`
+/// bytes on a valid UTF-8 character boundary.
+fn sanitize_device_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= names::MAX_NAME_LEN {
+        return Some(trimmed.to_string());
+    }
+    let mut end = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > names::MAX_NAME_LEN {
+            break;
+        }
+        end = next;
+    }
+    let bounded = trimmed[..end].trim_end();
+    (!bounded.is_empty()).then(|| bounded.to_string())
 }
 
 /// Per-node attribute cache and pure trait projector.
@@ -350,9 +380,11 @@ pub struct NodeProjectionState {
     root_label: Option<String>,
     root_vendor_name: Option<String>,
     root_product_name: Option<String>,
+    custom_label: Option<String>,
     endpoints: BTreeMap<EndpointId, EndpointRawState>,
     mounted: BTreeMap<EndpointId, (Vec<SchemaName>, Vec<SchemaName>)>,
     emitted_once: BTreeMap<EndpointId, BTreeSet<SchemaName>>,
+    last_emitted_name: BTreeMap<EndpointId, String>,
 }
 
 impl Default for NodeProjectionState {
@@ -369,10 +401,40 @@ impl NodeProjectionState {
             root_label: None,
             root_vendor_name: None,
             root_product_name: None,
+            custom_label: None,
             endpoints: BTreeMap::new(),
             mounted: BTreeMap::new(),
             emitted_once: BTreeMap::new(),
+            last_emitted_name: BTreeMap::new(),
         }
+    }
+
+    /// Attaches a user-supplied custom label (for example from a persisted `NodeRecord`).
+    pub fn with_custom_label(mut self, label: Option<String>) -> Self {
+        self.custom_label = label.as_deref().and_then(sanitize_device_name);
+        self
+    }
+
+    /// Updates the user-supplied custom label and emits updated `name@1` Facts for any
+    /// mounted endpoint whose resolved name changed.
+    pub fn set_custom_label(
+        &mut self,
+        label: Option<String>,
+    ) -> Vec<(EndpointId, SchemaName, Value)> {
+        self.custom_label = label.as_deref().and_then(sanitize_device_name);
+        let mut facts = Vec::new();
+        let mounted_ids: Vec<EndpointId> = self.mounted.keys().copied().collect();
+        for ep_id in mounted_ids {
+            if let Some(spec) = self.project_endpoint(ep_id) {
+                if let Some(resolved) = spec.name {
+                    if self.last_emitted_name.get(&ep_id) != Some(&resolved) {
+                        self.last_emitted_name.insert(ep_id, resolved.clone());
+                        facts.push((ep_id, names::name(), names::name_payload(&resolved)));
+                    }
+                }
+            }
+        }
+        facts
     }
 
     /// Returns whether the node itself currently has a live operational session.
@@ -390,9 +452,11 @@ impl NodeProjectionState {
         self.root_product_name.as_deref()
     }
 
-    /// Returns the node's root BasicInformation node label, if reported.
+    /// Returns the node's root BasicInformation node label, if reported, else custom label.
     pub fn node_label(&self) -> Option<&str> {
-        self.root_label.as_deref()
+        self.root_label
+            .as_deref()
+            .or(self.custom_label.as_deref())
     }
 
     /// Updates node-level reachability and returns `availability@1` Facts for every mounted
@@ -432,18 +496,20 @@ impl NodeProjectionState {
             return None;
         }
 
-        // Critical isolation:
-        // - DoorLock endpoints accept ONLY `lock@1`.
-        // - WindowCovering endpoints (without DoorLock) accept ONLY `cover@1`.
-        let (clusters, emitted, accepted) = compute_endpoint_schemas(raw, &all_clusters);
-        if emitted.is_empty() && accepted.is_empty() {
-            return None;
-        }
-
         let parent_endpoint = self.parent_of(endpoint_id);
         let bridged = parent_endpoint.is_some()
             || all_clusters.contains(&bridged_device_basic_information::ID)
             || raw.has_device_type(DEVICE_TYPE_BRIDGED_NODE);
+        let has_root_battery = self.root_battery_source(bridged, raw).is_some();
+
+        // Critical isolation:
+        // - DoorLock endpoints accept ONLY `lock@1`.
+        // - WindowCovering endpoints (without DoorLock) accept ONLY `cover@1`.
+        let (clusters, emitted, accepted) =
+            compute_endpoint_schemas(raw, &all_clusters, has_root_battery);
+        if emitted.is_empty() && accepted.is_empty() {
+            return None;
+        }
 
         let bridged_reachable = raw.bridged_reachable.or_else(|| {
             parent_endpoint
@@ -452,19 +518,26 @@ impl NodeProjectionState {
         });
         let available = self.node_reachable && bridged_reachable.unwrap_or(true);
 
-        let name = raw
-            .bridged_label
-            .clone()
-            .or_else(|| raw.bridged_product_name.clone())
-            .or_else(|| {
-                if !bridged {
-                    self.root_label
-                        .clone()
-                        .or_else(|| self.root_product_name.clone())
-                } else {
-                    None
-                }
-            });
+        let parent_bridged_name = parent_endpoint.and_then(|p| {
+            self.endpoints.get(&p).and_then(|parent| {
+                parent
+                    .bridged_label
+                    .clone()
+                    .or_else(|| parent.bridged_product_name.clone())
+            })
+        });
+        let name = if bridged {
+            raw.bridged_label
+                .clone()
+                .or_else(|| raw.bridged_product_name.clone())
+                .or(parent_bridged_name)
+                .or_else(|| self.custom_label.clone())
+        } else {
+            self.root_label
+                .clone()
+                .or_else(|| self.custom_label.clone())
+                .or_else(|| self.root_product_name.clone())
+        };
 
         let cached_hue = raw
             .attr(color_control::ID, color_control::CURRENT_HUE)
@@ -538,6 +611,9 @@ impl NodeProjectionState {
     ) -> ProjectionDelta {
         let mut delta = ProjectionDelta::default();
         let mut bridged_reachability_changed: BTreeSet<EndpointId> = BTreeSet::new();
+        let mut bridged_name_changed: BTreeSet<EndpointId> = BTreeSet::new();
+        let mut root_name_changed = false;
+        let mut root_power_changed = false;
         let mut descriptor_changed: BTreeSet<EndpointId> = BTreeSet::new();
         let mut updated_clusters: BTreeMap<EndpointId, BTreeSet<ClusterId>> = BTreeMap::new();
 
@@ -550,20 +626,22 @@ impl NodeProjectionState {
             if ep.get() == 0 && cluster == basic_information::ID {
                 if let Ok(Some(decoded)) = BasicInformationAttribute::decode(attr, &value) {
                     match decoded {
-                        BasicInformationAttribute::NodeLabel(label)
-                            if !label.as_str().is_empty() =>
-                        {
-                            self.root_label = Some(label.as_str().to_string());
+                        BasicInformationAttribute::NodeLabel(label) => {
+                            let next = sanitize_device_name(label.as_str());
+                            if self.root_label != next {
+                                self.root_label = next;
+                                root_name_changed = true;
+                            }
                         }
-                        BasicInformationAttribute::VendorName(name)
-                            if !name.as_str().is_empty() =>
-                        {
-                            self.root_vendor_name = Some(name.as_str().to_string());
+                        BasicInformationAttribute::VendorName(name) => {
+                            self.root_vendor_name = sanitize_device_name(name.as_str());
                         }
-                        BasicInformationAttribute::ProductName(name)
-                            if !name.as_str().is_empty() =>
-                        {
-                            self.root_product_name = Some(name.as_str().to_string());
+                        BasicInformationAttribute::ProductName(name) => {
+                            let next = sanitize_device_name(name.as_str());
+                            if self.root_product_name != next {
+                                self.root_product_name = next;
+                                root_name_changed = true;
+                            }
                         }
                         _ => {}
                     }
@@ -597,15 +675,19 @@ impl NodeProjectionState {
                     BridgedDeviceBasicInformationAttribute::decode(attr, &value)
                 {
                     match decoded {
-                        BridgedDeviceBasicInformationAttribute::NodeLabel(label)
-                            if !label.as_str().is_empty() =>
-                        {
-                            entry.bridged_label = Some(label.as_str().to_string());
+                        BridgedDeviceBasicInformationAttribute::NodeLabel(label) => {
+                            let next = sanitize_device_name(label.as_str());
+                            if entry.bridged_label != next {
+                                entry.bridged_label = next;
+                                bridged_name_changed.insert(ep);
+                            }
                         }
-                        BridgedDeviceBasicInformationAttribute::ProductName(name)
-                            if !name.as_str().is_empty() =>
-                        {
-                            entry.bridged_product_name = Some(name.as_str().to_string());
+                        BridgedDeviceBasicInformationAttribute::ProductName(name) => {
+                            let next = sanitize_device_name(name.as_str());
+                            if entry.bridged_product_name != next {
+                                entry.bridged_product_name = next;
+                                bridged_name_changed.insert(ep);
+                            }
                         }
                         BridgedDeviceBasicInformationAttribute::Reachable(r)
                             if entry.bridged_reachable != Some(r) =>
@@ -618,14 +700,44 @@ impl NodeProjectionState {
                 }
             }
 
-            if ep.get() > 0 {
+            if ep.get() == 0 && cluster == power_source::ID {
+                root_power_changed = true;
+            } else if ep.get() > 0 {
                 updated_clusters.entry(ep).or_default().insert(cluster);
             }
         }
 
-        // Propagate parent bridge reachability and PartsList changes to child endpoints.
+        // Propagate parent bridge reachability, name updates, and PartsList changes to endpoints.
         let mut affected_eps: BTreeSet<EndpointId> = updated_clusters.keys().copied().collect();
         let mut availability_changed: BTreeSet<EndpointId> = BTreeSet::new();
+        if root_name_changed {
+            for &ep in self.endpoints.keys() {
+                if ep.get() > 0 {
+                    affected_eps.insert(ep);
+                }
+            }
+        }
+        if root_power_changed {
+            for (&ep, raw) in &self.endpoints {
+                if ep.get() > 0 && !raw.has_battery_attributes() {
+                    affected_eps.insert(ep);
+                    updated_clusters
+                        .entry(ep)
+                        .or_default()
+                        .insert(power_source::ID);
+                }
+            }
+        }
+        for &parent in &bridged_name_changed {
+            if parent.get() > 0 {
+                affected_eps.insert(parent);
+            }
+            for child in self.children_of(parent) {
+                if child.get() > 0 {
+                    affected_eps.insert(child);
+                }
+            }
+        }
         for &parent in &bridged_reachability_changed {
             if parent.get() > 0 {
                 availability_changed.insert(parent);
@@ -668,14 +780,28 @@ impl NodeProjectionState {
                 ));
             }
 
+            if let Some(ref resolved_name) = spec.name {
+                if spec.emitted.contains(&names::name())
+                    && self.last_emitted_name.get(&ep) != Some(resolved_name)
+                {
+                    self.last_emitted_name.insert(ep, resolved_name.clone());
+                    delta.facts.push((
+                        ep,
+                        names::name(),
+                        names::name_payload(resolved_name),
+                    ));
+                }
+            }
+
             // If the endpoint just became mountable or its Descriptor changed, emit initial
             // snapshots for schemas that have not yet been emitted for this endpoint.
             if newly_mounted || descriptor_changed.contains(&ep) {
                 let mut to_emit = Vec::new();
                 if let Some(raw) = self.endpoints.get(&ep) {
                     let already = self.emitted_once.get(&ep);
+                    let root_power = self.root_battery_source(spec.bridged, raw);
                     for c in &spec.clusters {
-                        if let Some(facts) = project_cluster_facts(raw, &spec, *c) {
+                        if let Some(facts) = project_cluster_facts(raw, root_power, &spec, *c) {
                             for (schema, payload) in facts {
                                 let seen = already.is_some_and(|set| set.contains(&schema));
                                 if !seen
@@ -704,7 +830,8 @@ impl NodeProjectionState {
                         if cluster == descriptor::ID || !spec.clusters.contains(&cluster) {
                             continue;
                         }
-                        if let Some(facts) = project_cluster_facts(raw, &spec, cluster) {
+                        let root_power = self.root_battery_source(spec.bridged, raw);
+                        if let Some(facts) = project_cluster_facts(raw, root_power, &spec, cluster) {
                             for (schema, payload) in facts {
                                 if !delta.facts.iter().any(|(e, s, _)| *e == ep && *s == schema)
                                     && !to_emit.iter().any(|(s, _)| *s == schema)
@@ -724,6 +851,19 @@ impl NodeProjectionState {
         }
 
         delta
+    }
+
+    fn root_battery_source<'a>(
+        &'a self,
+        bridged: bool,
+        raw: &EndpointRawState,
+    ) -> Option<&'a EndpointRawState> {
+        if bridged || raw.has_battery_attributes() {
+            return None;
+        }
+        self.endpoints
+            .get(&EndpointId::new(0))
+            .filter(|root| root.has_battery_attributes())
     }
 
     fn parent_of(&self, child: EndpointId) -> Option<EndpointId> {
@@ -763,14 +903,17 @@ impl NodeProjectionState {
 fn compute_endpoint_schemas(
     raw: &EndpointRawState,
     all_clusters: &BTreeSet<ClusterId>,
+    has_root_battery: bool,
 ) -> (BTreeSet<ClusterId>, Vec<SchemaName>, Vec<SchemaName>) {
     // Critical isolation: a DoorLock endpoint accepts ONLY lock@1 and emits ONLY lock@1
-    // (plus availability@1 for reachability monitoring). No Standard actuation schema can
-    // ever be accepted on a DoorLock endpoint.
+    // (plus availability@1, name@1, and battery@1 when battery-powered). No Standard actuation
+    // schema can ever be accepted on a DoorLock endpoint.
     if all_clusters.contains(&door_lock::ID) {
         let mut clusters = BTreeSet::from([door_lock::ID]);
-        let mut emitted = BTreeSet::from([schemas::lock(), schemas::availability()]);
-        if all_clusters.contains(&power_source::ID) && raw.has_battery_attributes() {
+        let mut emitted = BTreeSet::from([schemas::lock(), schemas::availability(), names::name()]);
+        if (all_clusters.contains(&power_source::ID) && raw.has_battery_attributes())
+            || has_root_battery
+        {
             clusters.insert(power_source::ID);
             emitted.insert(schemas::battery());
         }
@@ -784,8 +927,10 @@ fn compute_endpoint_schemas(
     // Critical isolation: a WindowCovering endpoint accepts ONLY cover@1 (SafetyClass::Critical).
     if all_clusters.contains(&window_covering::ID) {
         let mut clusters = BTreeSet::from([window_covering::ID]);
-        let mut emitted = BTreeSet::from([schemas::cover(), schemas::availability()]);
-        if all_clusters.contains(&power_source::ID) && raw.has_battery_attributes() {
+        let mut emitted = BTreeSet::from([schemas::cover(), schemas::availability(), names::name()]);
+        if (all_clusters.contains(&power_source::ID) && raw.has_battery_attributes())
+            || has_root_battery
+        {
             clusters.insert(power_source::ID);
             emitted.insert(schemas::battery());
         }
@@ -854,7 +999,12 @@ fn compute_endpoint_schemas(
     }
 
     if !clusters.is_empty() {
+        if has_root_battery && !clusters.contains(&power_source::ID) {
+            clusters.insert(power_source::ID);
+            emitted.insert(schemas::battery());
+        }
         emitted.insert(schemas::availability());
+        emitted.insert(names::name());
     }
 
     (
@@ -866,6 +1016,7 @@ fn compute_endpoint_schemas(
 
 fn project_cluster_facts(
     raw: &EndpointRawState,
+    root_power: Option<&EndpointRawState>,
     spec: &EndpointProjection,
     cluster: ClusterId,
 ) -> Option<Vec<(SchemaName, Value)>> {
@@ -1008,7 +1159,12 @@ fn project_cluster_facts(
     }
 
     if cluster == power_source::ID {
-        return project_battery(raw).map(|v| vec![(schemas::battery(), v)]);
+        let source = if raw.has_battery_attributes() {
+            Some(raw)
+        } else {
+            root_power
+        }?;
+        return project_battery(source).map(|v| vec![(schemas::battery(), v)]);
     }
 
     None
@@ -1252,6 +1408,7 @@ fn project_thermostat(raw: &EndpointRawState) -> Option<Value> {
 
 fn project_battery(raw: &EndpointRawState) -> Option<Value> {
     let mut obj = Map::new();
+    let mut has_percent = false;
     if let Some(v) = raw.attr(power_source::ID, power_source::BAT_PERCENT_REMAINING) {
         if let Ok(Some(PowerSourceAttribute::BatPercentRemaining(Some(hp)))) =
             PowerSourceAttribute::decode(power_source::BAT_PERCENT_REMAINING, v)
@@ -1259,6 +1416,7 @@ fn project_battery(raw: &EndpointRawState) -> Option<Value> {
             let pct = (f64::from(hp.get()) / 2.0).clamp(0.0, 100.0);
             obj.insert("level".to_string(), json!(pct));
             obj.insert("percent".to_string(), json!(pct));
+            has_percent = true;
         }
     }
     if let Some(v) = raw.attr(power_source::ID, power_source::BAT_CHARGE_LEVEL) {
@@ -1267,6 +1425,15 @@ fn project_battery(raw: &EndpointRawState) -> Option<Value> {
         {
             let low = matches!(level, BatChargeLevel::Warning | BatChargeLevel::Critical);
             obj.insert("low".to_string(), json!(low));
+            if !has_percent {
+                let fallback_pct = match level {
+                    BatChargeLevel::Ok => 100.0,
+                    BatChargeLevel::Warning => 20.0,
+                    BatChargeLevel::Critical => 5.0,
+                };
+                obj.insert("level".to_string(), json!(fallback_pct));
+                obj.insert("percent".to_string(), json!(fallback_pct));
+            }
         }
     }
     if let Some(v) = raw.attr(power_source::ID, power_source::BAT_REPLACEMENT_NEEDED) {
@@ -2287,5 +2454,320 @@ mod tests {
         };
         let decoded = GoToLiftPercentage::from_command_data(command).unwrap();
         assert_eq!(decoded.lift_percent_100ths.get(), 7500);
+    }
+
+    #[test]
+    fn publishes_name_fact_from_basic_information_and_preserves_unicode() {
+        use totem_adapter_sdk::names;
+
+        let mut node = NodeProjectionState::new();
+        let d1 = node.apply_reports([
+            (
+                at(0, basic_information::ID, basic_information::PRODUCT_NAME),
+                TlvValue::Utf8("Smart Thermostat".to_string()),
+            ),
+            (
+                at(1, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[thermostat::ID, descriptor::ID]),
+            ),
+            (
+                at(1, thermostat::ID, thermostat::LOCAL_TEMPERATURE),
+                TlvValue::Int(2100),
+            ),
+        ]);
+        assert!(
+            d1.mounts[0].emitted.contains(&names::name()),
+            "mounted endpoint must declare name@1 in emitted schemas"
+        );
+        assert!(
+            d1.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(1)
+                    && *s == names::name()
+                    && *v == json!({ "name": "Smart Thermostat" })
+            }),
+            "expected ProductName fallback name@1 fact, got {:?}",
+            d1.facts
+        );
+
+        // Non-empty NodeLabel with Unicode takes precedence over ProductName and re-emits name@1.
+        let d2 = node.apply_report(
+            at(0, basic_information::ID, basic_information::NODE_LABEL),
+            TlvValue::Utf8("Wohnzimmer Heizkörper".to_string()),
+        );
+        assert!(
+            d2.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(1)
+                    && *s == names::name()
+                    && *v == json!({ "name": "Wohnzimmer Heizkörper" })
+            }),
+            "expected Unicode NodeLabel name@1 fact, got {:?}",
+            d2.facts
+        );
+    }
+
+    #[test]
+    fn publishes_name_fact_from_bridged_device_basic_information_with_unicode() {
+        use totem_adapter_sdk::names;
+
+        let mut node = NodeProjectionState::new();
+        let d1 = node.apply_reports([
+            (
+                at(0, basic_information::ID, basic_information::NODE_LABEL),
+                TlvValue::Utf8("Bridge Hub".to_string()),
+            ),
+            (
+                at(1, descriptor::ID, descriptor::DEVICE_TYPE_LIST),
+                TlvValue::Array(vec![device_type_tlv(DEVICE_TYPE_BRIDGED_NODE)]),
+            ),
+            (
+                at(1, descriptor::ID, descriptor::PARTS_LIST),
+                TlvValue::Array(vec![TlvValue::UInt(2)]),
+            ),
+            (
+                at(2, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[
+                    on_off::ID,
+                    descriptor::ID,
+                    bridged_device_basic_information::ID,
+                ]),
+            ),
+            (
+                at(
+                    2,
+                    bridged_device_basic_information::ID,
+                    bridged_device_basic_information::PRODUCT_NAME,
+                ),
+                TlvValue::Utf8("Café Lamp".to_string()),
+            ),
+            (at(2, on_off::ID, on_off::ON_OFF), TlvValue::Bool(true)),
+        ]);
+        assert!(
+            d1.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(2)
+                    && *s == names::name()
+                    && *v == json!({ "name": "Café Lamp" })
+            }),
+            "expected bridged ProductName name@1 fact, got {:?}",
+            d1.facts
+        );
+
+        let d2 = node.apply_report(
+            at(
+                2,
+                bridged_device_basic_information::ID,
+                bridged_device_basic_information::NODE_LABEL,
+            ),
+            TlvValue::Utf8("寝室のライト".to_string()),
+        );
+        assert!(
+            d2.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(2)
+                    && *s == names::name()
+                    && *v == json!({ "name": "寝室のライト" })
+            }),
+            "expected bridged Unicode NodeLabel name@1 fact, got {:?}",
+            d2.facts
+        );
+    }
+
+    #[test]
+    fn projects_endpoint_zero_power_source_battery_percent_and_updates() {
+        let mut node = NodeProjectionState::new();
+        let d1 = node.apply_reports([
+            (
+                at(0, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[descriptor::ID, basic_information::ID, power_source::ID]),
+            ),
+            (
+                at(0, power_source::ID, power_source::BAT_PERCENT_REMAINING),
+                TlvValue::UInt(170), // 85.0%
+            ),
+            (
+                at(1, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[thermostat::ID, descriptor::ID]),
+            ),
+            (
+                at(1, thermostat::ID, thermostat::LOCAL_TEMPERATURE),
+                TlvValue::Int(2050),
+            ),
+        ]);
+        assert_eq!(d1.mounts.len(), 1);
+        assert!(
+            d1.mounts[0].emitted.contains(&schemas::battery()),
+            "Ep 1 must inherit battery@1 from root Ep 0 PowerSource"
+        );
+        assert!(
+            d1.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(1)
+                    && *s == schemas::battery()
+                    && v["level"] == json!(85.0)
+                    && v["percent"] == json!(85.0)
+            }),
+            "expected Ep 1 battery@1 85.0%, got {:?}",
+            d1.facts
+        );
+
+        // Later update on Ep 0 propagates a fresh battery@1 Fact onto Ep 1.
+        let d2 = node.apply_report(
+            at(0, power_source::ID, power_source::BAT_PERCENT_REMAINING),
+            TlvValue::UInt(120), // 60.0%
+        );
+        assert!(
+            d2.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(1)
+                    && *s == schemas::battery()
+                    && v["level"] == json!(60.0)
+                    && v["percent"] == json!(60.0)
+            }),
+            "expected updated Ep 1 battery@1 60.0%, got {:?}",
+            d2.facts
+        );
+    }
+
+    #[test]
+    fn projects_endpoint_zero_bat_charge_level_fallback_without_percent() {
+        let mut node = NodeProjectionState::new();
+        // Ep 1 mounts first, then Ep 0 reports BatChargeLevel = Ok without BatPercentRemaining.
+        let _ = node.apply_reports([
+            (
+                at(1, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[thermostat::ID, descriptor::ID]),
+            ),
+            (
+                at(1, thermostat::ID, thermostat::LOCAL_TEMPERATURE),
+                TlvValue::Int(2100),
+            ),
+        ]);
+        assert!(
+            !node
+                .project_endpoint(EndpointId::new(1))
+                .unwrap()
+                .emitted
+                .contains(&schemas::battery())
+        );
+
+        let d_ok = node.apply_reports([
+            (
+                at(0, power_source::ID, power_source::BAT_PERCENT_REMAINING),
+                TlvValue::Null,
+            ),
+            (
+                at(0, power_source::ID, power_source::BAT_CHARGE_LEVEL),
+                TlvValue::UInt(0), // Ok
+            ),
+        ]);
+        assert!(
+            d_ok.mounts.iter().any(|m| {
+                m.endpoint_id == EndpointId::new(1) && m.emitted.contains(&schemas::battery())
+            }),
+            "Ep 1 must refresh mount to advertise battery@1 once Ep 0 reports BatChargeLevel"
+        );
+        assert!(
+            d_ok.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(1)
+                    && *s == schemas::battery()
+                    && v["low"] == json!(false)
+                    && v["level"] == json!(100.0)
+                    && v["percent"] == json!(100.0)
+            }),
+            "expected BatChargeLevel::Ok fallback, got {:?}",
+            d_ok.facts
+        );
+
+        let d_warn = node.apply_report(
+            at(0, power_source::ID, power_source::BAT_CHARGE_LEVEL),
+            TlvValue::UInt(1), // Warning
+        );
+        assert!(
+            d_warn.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(1)
+                    && *s == schemas::battery()
+                    && v["low"] == json!(true)
+                    && v["level"] == json!(20.0)
+            }),
+            "expected BatChargeLevel::Warning fallback, got {:?}",
+            d_warn.facts
+        );
+
+        let d_crit = node.apply_report(
+            at(0, power_source::ID, power_source::BAT_CHARGE_LEVEL),
+            TlvValue::UInt(2), // Critical
+        );
+        assert!(
+            d_crit.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(1)
+                    && *s == schemas::battery()
+                    && v["low"] == json!(true)
+                    && v["level"] == json!(5.0)
+            }),
+            "expected BatChargeLevel::Critical fallback, got {:?}",
+            d_crit.facts
+        );
+
+        // When exact BatPercentRemaining arrives later, it takes precedence over fallback.
+        let d_exact = node.apply_report(
+            at(0, power_source::ID, power_source::BAT_PERCENT_REMAINING),
+            TlvValue::UInt(150), // 75.0%
+        );
+        assert!(
+            d_exact.facts.iter().any(|(ep, s, v)| {
+                *ep == EndpointId::new(1)
+                    && *s == schemas::battery()
+                    && v["level"] == json!(75.0)
+                    && v["percent"] == json!(75.0)
+                    && v["low"] == json!(true)
+            }),
+            "expected exact BatPercentRemaining 75.0%, got {:?}",
+            d_exact.facts
+        );
+    }
+
+    #[test]
+    fn endpoint_zero_battery_respects_bridged_isolation_and_critical_lock_rules() {
+        let mut node = NodeProjectionState::new();
+        let d = node.apply_reports([
+            (
+                at(0, power_source::ID, power_source::BAT_PERCENT_REMAINING),
+                TlvValue::UInt(180), // 90%
+            ),
+            // Ep 1: direct DoorLock (no local PowerSource) -> inherits Ep 0 battery, keeps Critical isolation.
+            (
+                at(1, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[door_lock::ID, on_off::ID, descriptor::ID]),
+            ),
+            (
+                at(1, door_lock::ID, door_lock::LOCK_STATE),
+                TlvValue::UInt(1),
+            ),
+            // Ep 2: BridgedNode container -> Ep 3 bridged child must NOT inherit Ep 0 battery.
+            (
+                at(2, descriptor::ID, descriptor::DEVICE_TYPE_LIST),
+                TlvValue::Array(vec![device_type_tlv(DEVICE_TYPE_BRIDGED_NODE)]),
+            ),
+            (
+                at(2, descriptor::ID, descriptor::PARTS_LIST),
+                TlvValue::Array(vec![TlvValue::UInt(3)]),
+            ),
+            (
+                at(3, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[on_off::ID, descriptor::ID]),
+            ),
+            (at(3, on_off::ID, on_off::ON_OFF), TlvValue::Bool(false)),
+        ]);
+
+        let lock_spec = node.project_endpoint(EndpointId::new(1)).unwrap();
+        assert!(lock_spec.emitted.contains(&schemas::lock()));
+        assert!(lock_spec.emitted.contains(&schemas::battery()));
+        assert_eq!(lock_spec.accepted, vec![schemas::lock()]);
+        assert!(d.facts.iter().any(|(ep, s, v)| {
+            *ep == EndpointId::new(1) && *s == schemas::battery() && v["level"] == json!(90.0)
+        }));
+
+        let bridged_spec = node.project_endpoint(EndpointId::new(3)).unwrap();
+        assert!(bridged_spec.bridged);
+        assert!(
+            !bridged_spec.emitted.contains(&schemas::battery()),
+            "bridged child must not inherit bridge's Ep 0 battery"
+        );
     }
 }

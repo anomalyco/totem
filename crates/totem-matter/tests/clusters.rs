@@ -31,6 +31,7 @@ use totem_matter::clusters::operational_credentials::{
     self as opcreds, AddNoc, AddTrustedRootCertificate, AttestationRequest, AttestationResponse,
     CertificateChainRequest, CertificateChainResponse, CertificateType, CsrRequest, CsrResponse,
     FabricDescriptor, NocResponse, NocStatus, OperationalCredentialsAttribute, RemoveFabric,
+    UpdateFabricLabel,
 };
 use totem_matter::clusters::{
     global, BoundedText, ClusterAttribute, ClusterCommand, ClusterError, FabricIndex,
@@ -335,6 +336,10 @@ fn operational_credentials_commands_round_trip() {
         fabric_index: None,
         debug_text: Some(BoundedText::new("conflict").unwrap()),
     });
+    round_trip(UpdateFabricLabel {
+        label: BoundedText::new("Totem").unwrap(),
+    });
+    assert_eq!(UpdateFabricLabel::COMMAND, CommandId::new(0x09));
     round_trip(RemoveFabric {
         fabric_index: FabricIndex::new(254).unwrap(),
     });
@@ -401,6 +406,14 @@ fn operational_credentials_refuse_malformed_fields() {
         invalid(2)
     );
     assert!(AddNoc::from_fields(&add(vec![0; 16])).is_ok());
+    assert_eq!(
+        UpdateFabricLabel::from_fields(&TlvStructure::new()).unwrap_err(),
+        ClusterError::Field(FieldError::Missing(0))
+    );
+    assert_eq!(
+        UpdateFabricLabel::from_fields(&fields(&[(0, TlvValue::Utf8("x".repeat(33)))])).unwrap_err(),
+        invalid(0)
+    );
     for index in [0u64, 255] {
         assert_eq!(
             RemoveFabric::from_fields(&fields(&[(0, TlvValue::UInt(index))])).unwrap_err(),

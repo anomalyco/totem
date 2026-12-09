@@ -5,13 +5,17 @@
 //! hub's owner-only `/matter/controller` request surface (`matter.commission@1`,
 //! `matter.nodes@1`, `matter.open_window@1`, `matter.remove_node@1`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
+use tokio::net::UdpSocket;
 use totem_client::ClientError;
 use totem_matter::clusters::administrator_commissioning::CommissioningTimeout;
+use totem_matter::discovery::{CommissionableTxt, CommissioningMode};
 use totem_matter::ids::NodeId;
 use totem_matter::onboarding::{CommissioningFlow, OnboardingPayload, RendezvousFlags};
 use totem_protocol::{EventKind, Path, RejectionReason, SchemaName, SubmitRequestBody};
@@ -50,19 +54,23 @@ pub enum MatterCommand {
         #[arg(value_name = "CODE")]
         code: String,
     },
-    /// Commission a Matter device using its QR or manual pairing code
+    /// Commission a Matter device using its QR or manual pairing code (optional --name <NAME>)
     Add {
         /// The MT: QR code payload or 11/21-digit manual pairing code
         #[arg(value_name = "CODE")]
         code: String,
 
-        /// The device's local IPv4 or IPv6 address
-        #[arg(long, value_name = "IP")]
-        host: String,
+        /// The device's local IPv4 or IPv6 address (discovered via _matterc._udp when omitted)
+        #[arg(long, alias = "address", value_name = "IP")]
+        host: Option<String>,
 
-        /// The device's Matter UDP port
-        #[arg(long, value_name = "PORT", default_value_t = DEFAULT_MATTER_PORT)]
-        port: u16,
+        /// The device's Matter UDP port (defaults to discovered port or 5540)
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+
+        /// Optional friendly name for the device
+        #[arg(long, value_name = "NAME", hide = true)]
+        name: Option<String>,
     },
     /// List commissioned Matter devices and their connection state
     List,
@@ -209,7 +217,12 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
 ) -> Done {
     match command {
         MatterCommand::Parse { code } => parse_code(code, hub.json, out),
-        MatterCommand::Add { code, host, port } => add_node(hub, code, host, *port, out).await,
+        MatterCommand::Add {
+            code,
+            host,
+            port,
+            name,
+        } => add_node(hub, code, host.as_deref(), *port, name.as_deref(), out).await,
         MatterCommand::List => list_nodes(hub, out).await,
         MatterCommand::Share {
             node_id,
@@ -224,26 +237,45 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
 async fn add_node<W: Write>(
     hub: &Hub,
     code: &str,
-    host: &str,
-    port: u16,
+    host: Option<&str>,
+    port: Option<u16>,
+    name: Option<&str>,
     out: &mut W,
 ) -> Done {
-    // Parse and validate pairing code and address locally before sending to the hub.
-    let _parsed_code = parse_onboarding_code(code)?;
-    let ip = parse_host_ip(host)?;
-    if port == 0 {
+    // Parse and validate pairing code, optional name, and address locally before sending.
+    let parsed_code = parse_onboarding_code(code)?;
+    if port == Some(0) {
         return Err(Problem::usage(
             "invalid_port",
             "Port must be between 1 and 65535.",
         ));
     }
+    let clean_name = match name {
+        Some(raw) => Some(validate_device_name(raw)?),
+        None => None,
+    };
 
-    let payload = json!({
-        "code": code.trim(),
-        "host": ip.to_string(),
-        "port": port,
-    });
-    let reply = send_matter_request(hub, SCHEMA_COMMISSION, payload, 45_000).await?;
+    let targets: Vec<SocketAddr> = match host {
+        Some(raw_host) => vec![parse_host_and_port(raw_host, port)?],
+        None => {
+            let discovered =
+                discover_commissionable_nodes(&parsed_code, MDNS_DISCOVERY_TIMEOUT).await;
+            let resolved = select_commissionable_target(&parsed_code, &discovered, port)?;
+            resolved.addresses
+        }
+    };
+
+    let (reply, target) = commission_with_fallback(&targets, |target| {
+        let mut req = serde_json::Map::new();
+        req.insert("code".to_string(), Value::String(code.trim().to_string()));
+        req.insert("host".to_string(), Value::String(target.ip().to_string()));
+        req.insert("port".to_string(), Value::from(target.port()));
+        if let Some(ref label) = clean_name {
+            req.insert("name".to_string(), Value::String(label.clone()));
+        }
+        send_matter_request(hub, SCHEMA_COMMISSION, Value::Object(req), 45_000)
+    })
+    .await?;
 
     if hub.json {
         return json_out(out, &with_ok_true(reply));
@@ -254,7 +286,7 @@ async fn add_node<W: Write>(
         .get("address")
         .and_then(Value::as_str)
         .map(sanitize_terminal)
-        .unwrap_or_else(|| format!("{ip}:{port}"));
+        .unwrap_or_else(|| target.to_string());
     let vendor_id = reply
         .get("vendor_id")
         .and_then(Value::as_u64)
@@ -263,14 +295,56 @@ async fn add_node<W: Write>(
         .get("product_id")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let label = reply
+        .get("label")
+        .and_then(Value::as_str)
+        .map(sanitize_terminal)
+        .or_else(|| clean_name.as_deref().map(sanitize_terminal));
 
     let mut body = format!("Added Matter node {node_id} at {address}.\n");
+    if let Some(label) = label {
+        body.push_str(&format!("Name        {label}\n"));
+    }
     if vendor_id != 0 || product_id != 0 {
         body.push_str(&format!(
             "Vendor ID   0x{vendor_id:04X} ({vendor_id})\nProduct ID  0x{product_id:04X} ({product_id})\n"
         ));
     }
     print(out, &body)
+}
+
+fn is_retryable_commission_error(code: &str) -> bool {
+    matches!(
+        code,
+        "timeout" | "matter_busy" | "node_unavailable" | "matter_command_failed"
+    )
+}
+
+async fn commission_with_fallback<F, Fut>(
+    targets: &[SocketAddr],
+    mut attempt: F,
+) -> Result<(Value, SocketAddr), Problem>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, Problem>>,
+{
+    let mut last_err: Option<Problem> = None;
+    for (idx, target) in targets.iter().copied().enumerate() {
+        match attempt(target).await {
+            Ok(reply) => return Ok((reply, target)),
+            Err(err) => {
+                let has_more = idx + 1 < targets.len();
+                if is_retryable_commission_error(err.code.as_str()) && has_more {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        Problem::failed("matter_failed", "Could not commission the Matter device.")
+    }))
 }
 
 async fn list_nodes<W: Write>(hub: &Hub, out: &mut W) -> Done {
@@ -498,21 +572,663 @@ fn parse_onboarding_code(code: &str) -> Result<OnboardingPayload, Problem> {
     })
 }
 
-fn parse_host_ip(raw: &str) -> Result<IpAddr, Problem> {
+const MAX_DEVICE_NAME_BYTES: usize = 128;
+const MATTERC_SERVICE_LOWER: &str = "_matterc._udp.local";
+const MDNS_PORT: u16 = 5353;
+const MDNS_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+const MDNS_MULTICAST_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb);
+const MDNS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_PTR: u16 = 12;
+const DNS_TYPE_TXT: u16 = 16;
+const DNS_TYPE_AAAA: u16 = 28;
+const DNS_TYPE_SRV: u16 = 33;
+const BLOCKED_METADATA_V4: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(169, 254, 169, 254),
+    Ipv4Addr::new(169, 254, 170, 2),
+    Ipv4Addr::new(169, 254, 170, 23),
+];
+const BLOCKED_METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+fn validate_device_name(raw: &str) -> Result<String, Problem> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DEVICE_NAME_BYTES {
+        return Err(Problem::usage(
+            "invalid_name",
+            format!("Device name must be between 1 and {MAX_DEVICE_NAME_BYTES} bytes."),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_host_and_port(raw: &str, port_override: Option<u16>) -> Result<SocketAddr, Problem> {
+    let trimmed = raw.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        let port = port_override.unwrap_or(sock.port());
+        if port == 0 {
+            return Err(Problem::usage(
+                "invalid_port",
+                "Port must be between 1 and 65535.",
+            ));
+        }
+        return Ok(SocketAddr::new(sock.ip(), port));
+    }
     let candidate = if trimmed.starts_with('[') && trimmed.ends_with(']') {
         &trimmed[1..trimmed.len() - 1]
     } else {
         trimmed
     };
-    candidate.parse::<IpAddr>().map_err(|_| {
+    let ip = candidate.parse::<IpAddr>().map_err(|_| {
         Problem::usage(
             "invalid_host",
             format!(
-                "Invalid IP address \"{trimmed}\". Give a local IPv4 or IPv6 address, like 192.168.1.40."
+                "Invalid IP address \"{trimmed}\". Give a local IPv4 or IPv6 address, like 192.168.1.40 or fd00::1."
             ),
         )
-    })
+    })?;
+    let port = port_override.unwrap_or(DEFAULT_MATTER_PORT);
+    if port == 0 {
+        return Err(Problem::usage(
+            "invalid_port",
+            "Port must be between 1 and 65535.",
+        ));
+    }
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// One commissionable Matter node discovered via `_matterc._udp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommissionableNode {
+    pub instance_name: String,
+    pub target_host: Option<String>,
+    pub port: u16,
+    pub addresses: Vec<IpAddr>,
+    pub txt: CommissionableTxt,
+}
+
+/// Unique commissionable Matter target resolved from `_matterc._udp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCommissionTarget {
+    pub instance_name: String,
+    pub device_name: Option<String>,
+    pub discriminator: u16,
+    pub addresses: Vec<SocketAddr>,
+}
+
+fn is_allowed_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !BLOCKED_METADATA_V4.contains(&v4)
+                && (v4.is_loopback() || v4.is_private() || v4.is_link_local())
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_allowed_local_ip(IpAddr::V4(mapped));
+            }
+            if v6 == BLOCKED_METADATA_V6 {
+                return false;
+            }
+            if v6.is_loopback() {
+                return true;
+            }
+            let first = v6.segments()[0];
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            is_link_local || is_ula
+        }
+    }
+}
+
+/// Orders local candidate addresses so routable ULA IPv6 (e.g. Thread mesh) and private IPv4
+/// come before loopback and link-local addresses.
+fn address_priority(ip: IpAddr) -> u8 {
+    match ip {
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => 0, // IPv6 ULA
+        IpAddr::V4(v4) if v4.is_private() => 1,                       // RFC1918 IPv4
+        IpAddr::V4(v4) if v4.is_loopback() => 2,
+        IpAddr::V6(v6) if v6.is_loopback() => 3,
+        IpAddr::V4(v4) if v4.is_link_local() => 4,
+        IpAddr::V6(_) => 5, // IPv6 link-local (fe80::/10)
+        IpAddr::V4(_) => 6,
+    }
+}
+
+/// Builds a standard RFC 6762 DNS-SD query for `qname` and `qtype`.
+pub fn build_mdns_query(qname: &str, qtype: u16, unicast_response: bool) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    // Header: ID=0, Flags=0 (standard query), QDCOUNT=1, AN=0, NS=0, AR=0.
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in qname.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            continue;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    let qclass: u16 = if unicast_response { 0x8001 } else { 0x0001 };
+    pkt.extend_from_slice(&qclass.to_be_bytes());
+    pkt
+}
+
+#[derive(Debug, Default)]
+struct PendingService {
+    port: Option<u16>,
+    target_host: Option<String>,
+    txt_entries: Vec<(String, String)>,
+    has_txt: bool,
+}
+
+/// Stateful accumulator merging mDNS PTR, SRV, TXT, A, and AAAA records across packets.
+#[derive(Debug, Default)]
+pub struct MdnsAccumulator {
+    instances: BTreeSet<String>,
+    services: BTreeMap<String, PendingService>,
+    host_ips: BTreeMap<String, BTreeSet<IpAddr>>,
+}
+
+impl MdnsAccumulator {
+    /// Creates an empty mDNS accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses one raw mDNS UDP datagram and merges any `_matterc._udp` records into state.
+    pub fn feed_packet(&mut self, packet: &[u8]) {
+        if packet.len() < 12 {
+            return;
+        }
+        let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+        let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+        let nscount = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+        let arcount = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+
+        let mut pos = 12usize;
+        for _ in 0..qdcount {
+            let Some((_, next)) = read_dns_name(packet, pos) else {
+                return;
+            };
+            if next.saturating_add(4) > packet.len() {
+                return;
+            }
+            pos = next + 4;
+        }
+
+        let total_rrs = ancount.saturating_add(nscount).saturating_add(arcount);
+        for _ in 0..total_rrs {
+            let Some((raw_name, next)) = read_dns_name(packet, pos) else {
+                return;
+            };
+            if next.saturating_add(10) > packet.len() {
+                return;
+            }
+            let rtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
+            let ttl = u32::from_be_bytes([
+                packet[next + 4],
+                packet[next + 5],
+                packet[next + 6],
+                packet[next + 7],
+            ]);
+            let rdlen = u16::from_be_bytes([packet[next + 8], packet[next + 9]]) as usize;
+            let rdata_start = next + 10;
+            let rdata_end = rdata_start.saturating_add(rdlen);
+            if rdata_end > packet.len() {
+                return;
+            }
+            pos = rdata_end;
+
+            if ttl == 0 {
+                continue;
+            }
+
+            let norm_name = normalize_dns_name(&raw_name);
+            match rtype {
+                DNS_TYPE_PTR => {
+                    if norm_name == MATTERC_SERVICE_LOWER {
+                        if let Some((target, _)) = read_dns_name(packet, rdata_start) {
+                            let norm_target = normalize_dns_name(&target);
+                            if norm_target.ends_with(&format!(".{MATTERC_SERVICE_LOWER}")) {
+                                self.instances.insert(norm_target.clone());
+                                self.services.entry(norm_target).or_default();
+                            }
+                        }
+                    }
+                }
+                DNS_TYPE_SRV => {
+                    if norm_name.ends_with(&format!(".{MATTERC_SERVICE_LOWER}")) && rdlen >= 6 {
+                        let port =
+                            u16::from_be_bytes([packet[rdata_start + 4], packet[rdata_start + 5]]);
+                        if let Some((target, _)) = read_dns_name(packet, rdata_start + 6) {
+                            self.instances.insert(norm_name.clone());
+                            let svc = self.services.entry(norm_name).or_default();
+                            svc.port = Some(port);
+                            svc.target_host = Some(normalize_dns_name(&target));
+                        }
+                    }
+                }
+                DNS_TYPE_TXT => {
+                    if norm_name.ends_with(&format!(".{MATTERC_SERVICE_LOWER}")) {
+                        let entries = parse_txt_rdata(&packet[rdata_start..rdata_end]);
+                        self.instances.insert(norm_name.clone());
+                        let svc = self.services.entry(norm_name).or_default();
+                        svc.txt_entries = entries;
+                        svc.has_txt = true;
+                    }
+                }
+                DNS_TYPE_A if rdlen == 4 => {
+                    let ip = IpAddr::V4(Ipv4Addr::new(
+                        packet[rdata_start],
+                        packet[rdata_start + 1],
+                        packet[rdata_start + 2],
+                        packet[rdata_start + 3],
+                    ));
+                    if is_allowed_local_ip(ip) {
+                        self.host_ips.entry(norm_name).or_default().insert(ip);
+                    }
+                }
+                DNS_TYPE_AAAA if rdlen == 16 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&packet[rdata_start..rdata_end]);
+                    let raw = Ipv6Addr::from(octets);
+                    let normalized = match raw.to_ipv4_mapped() {
+                        Some(v4) => IpAddr::V4(v4),
+                        None => IpAddr::V6(raw),
+                    };
+                    if is_allowed_local_ip(normalized) {
+                        self.host_ips
+                            .entry(norm_name)
+                            .or_default()
+                            .insert(normalized);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns instance names that still need SRV or TXT resolution.
+    fn unresolved_instances(&self) -> Vec<String> {
+        self.instances
+            .iter()
+            .filter(|name| {
+                self.services
+                    .get(*name)
+                    .is_none_or(|s| s.target_host.is_none() || !s.has_txt)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Returns SRV target hostnames that do not yet have any local A/AAAA address.
+    fn unresolved_hosts(&self) -> Vec<String> {
+        self.services
+            .values()
+            .filter_map(|s| s.target_host.as_ref())
+            .filter(|host| self.host_ips.get(*host).is_none_or(BTreeSet::is_empty))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Produces all resolved `_matterc._udp` commissionable nodes with valid TXT records.
+    pub fn commissionable_nodes(&self) -> Vec<CommissionableNode> {
+        let mut out = Vec::new();
+        for (instance, svc) in &self.services {
+            if !svc.has_txt {
+                continue;
+            }
+            let Ok(txt) = CommissionableTxt::parse(
+                svc.txt_entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            ) else {
+                continue;
+            };
+            let mut addresses: Vec<IpAddr> = svc
+                .target_host
+                .as_ref()
+                .and_then(|h| self.host_ips.get(h))
+                .map(|set| set.iter().copied().collect())
+                .unwrap_or_default();
+            addresses.sort_by_key(|ip| (address_priority(*ip), ip.to_string()));
+            addresses.dedup();
+            let port = svc
+                .port
+                .filter(|&p| p != 0)
+                .unwrap_or(DEFAULT_MATTER_PORT);
+            out.push(CommissionableNode {
+                instance_name: instance.clone(),
+                target_host: svc.target_host.clone(),
+                port,
+                addresses,
+                txt,
+            });
+        }
+        out
+    }
+}
+
+fn normalize_dns_name(raw: &str) -> String {
+    raw.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut next_after_name: Option<usize> = None;
+    let mut jumps = 0usize;
+
+    loop {
+        if pos >= packet.len() {
+            return None;
+        }
+        let len = packet[pos];
+        if len == 0 {
+            let end = next_after_name.unwrap_or(pos + 1);
+            return Some((labels.join("."), end));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= packet.len() || jumps >= 32 {
+                return None;
+            }
+            let ptr = ((usize::from(len & 0x3F)) << 8) | usize::from(packet[pos + 1]);
+            if ptr >= packet.len() {
+                return None;
+            }
+            if next_after_name.is_none() {
+                next_after_name = Some(pos + 2);
+            }
+            pos = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let label_len = usize::from(len);
+        let label_start = pos + 1;
+        let label_end = label_start.checked_add(label_len)?;
+        if label_end > packet.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&packet[label_start..label_end]).ok()?;
+        labels.push(label.to_string());
+        pos = label_end;
+    }
+}
+
+fn parse_txt_rdata(rdata: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < rdata.len() {
+        let len = usize::from(rdata[pos]);
+        pos += 1;
+        let end = pos.saturating_add(len);
+        if end > rdata.len() {
+            break;
+        }
+        if let Ok(entry) = std::str::from_utf8(&rdata[pos..end]) {
+            if let Some((k, v)) = entry.split_once('=') {
+                out.push((k.to_string(), v.to_string()));
+            }
+        }
+        pos = end;
+    }
+    out
+}
+
+/// Filters discovered `_matterc._udp` nodes matching `payload`'s discriminator (and vendor/product
+/// IDs when present and needed to disambiguate).
+pub fn match_commissionable_nodes<'a>(
+    payload: &OnboardingPayload,
+    nodes: &'a [CommissionableNode],
+) -> Vec<&'a CommissionableNode> {
+    let mut matched: Vec<&'a CommissionableNode> = nodes
+        .iter()
+        .filter(|node| !node.addresses.is_empty())
+        .filter(|node| match payload {
+            OnboardingPayload::Qr(qr) => node.txt.discriminator == qr.discriminator,
+            OnboardingPayload::Manual(manual) => {
+                node.txt.discriminator.short() == manual.discriminator
+            }
+        })
+        .collect();
+
+    // Prefer nodes actively advertising commissioning mode (CM=1 or CM=2).
+    if matched
+        .iter()
+        .any(|n| n.txt.commissioning_mode != CommissioningMode::Disabled)
+    {
+        matched.retain(|n| n.txt.commissioning_mode != CommissioningMode::Disabled);
+    }
+
+    // If multiple nodes match, narrow by Vendor ID / Product ID when the setup code specifies them.
+    if matched.len() > 1 {
+        let expected_vp = match payload {
+            OnboardingPayload::Qr(qr) if qr.vendor_id.get() != 0 => {
+                Some((qr.vendor_id, (qr.product_id.get() != 0).then_some(qr.product_id)))
+            }
+            OnboardingPayload::Manual(manual) => manual
+                .vendor_product
+                .map(|(v, p)| (v, Some(p))),
+            _ => None,
+        };
+        if let Some((vid, maybe_pid)) = expected_vp {
+            let vp_matched: Vec<&'a CommissionableNode> = matched
+                .iter()
+                .copied()
+                .filter(|n| {
+                    n.txt.vendor_product.is_some_and(|vp| {
+                        vp.vendor_id == vid
+                            && match (maybe_pid, vp.product_id) {
+                                (Some(ep), Some(ap)) => ep == ap,
+                                _ => true,
+                            }
+                    })
+                })
+                .collect();
+            if !vp_matched.is_empty() {
+                matched = vp_matched;
+            }
+        }
+    }
+
+    matched
+}
+
+/// Selects a single commissionable Matter target matching `payload`, or returns a clear
+/// user-facing [`Problem`] when none or multiple distinct nodes match.
+pub fn select_commissionable_target(
+    payload: &OnboardingPayload,
+    nodes: &[CommissionableNode],
+    port_override: Option<u16>,
+) -> Result<ResolvedCommissionTarget, Problem> {
+    let matches = match_commissionable_nodes(payload, nodes);
+    match matches.as_slice() {
+        [] => {
+            let disc_desc = match payload {
+                OnboardingPayload::Qr(qr) => format!("discriminator {}", qr.discriminator.get()),
+                OnboardingPayload::Manual(m) => {
+                    format!("short discriminator {}", m.discriminator.get())
+                }
+            };
+            Err(Problem::failed(
+                "matter_not_found",
+                format!(
+                    "No Matter device in pairing mode was found on the local network matching {disc_desc}. Put the device in pairing mode and try again, or pass --address <IP>."
+                ),
+            ))
+        }
+        [one] => {
+            let port = port_override.unwrap_or(one.port);
+            if port == 0 {
+                return Err(Problem::usage(
+                    "invalid_port",
+                    "Port must be between 1 and 65535.",
+                ));
+            }
+            let addresses = one
+                .addresses
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, port))
+                .collect();
+            Ok(ResolvedCommissionTarget {
+                instance_name: one.instance_name.clone(),
+                device_name: one
+                    .txt
+                    .device_name
+                    .as_ref()
+                    .map(|n| n.as_str().to_string()),
+                discriminator: one.txt.discriminator.get(),
+                addresses,
+            })
+        }
+        many => {
+            let summary: Vec<String> = many
+                .iter()
+                .map(|n| {
+                    let addr = n
+                        .addresses
+                        .first()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "?".to_string());
+                    let label = n
+                        .txt
+                        .device_name
+                        .as_ref()
+                        .map(|d| format!("{} ", sanitize_terminal(d.as_str())))
+                        .unwrap_or_default();
+                    format!("{label}({addr}:{}, discriminator {})", n.port, n.txt.discriminator.get())
+                })
+                .collect();
+            Err(Problem::usage(
+                "ambiguous_matter_device",
+                format!(
+                    "Multiple Matter devices in pairing mode matched this code: {}. Pass --address <IP> (or use the QR code) to choose one.",
+                    summary.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+async fn discover_commissionable_nodes(
+    payload: &OnboardingPayload,
+    timeout: Duration,
+) -> Vec<CommissionableNode> {
+    let sock_v4 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+        .await
+        .ok();
+    let sock_v6 = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
+        Ipv6Addr::UNSPECIFIED,
+        0,
+        0,
+        0,
+    )))
+    .await
+    .ok();
+
+    if sock_v4.is_none() && sock_v6.is_none() {
+        return Vec::new();
+    }
+
+    let send_query = |qname: &str, qtype: u16| {
+        let pkt = build_mdns_query(qname, qtype, true);
+        let s4 = sock_v4.as_ref();
+        let s6 = sock_v6.as_ref();
+        async move {
+            if let Some(s) = s4 {
+                let _ = s
+                    .send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT)))
+                    .await;
+            }
+            if let Some(s) = s6 {
+                let _ = s
+                    .send_to(
+                        &pkt,
+                        SocketAddr::V6(SocketAddrV6::new(MDNS_MULTICAST_V6, MDNS_PORT, 0, 0)),
+                    )
+                    .await;
+            }
+        }
+    };
+
+    send_query(MATTERC_SERVICE_LOWER, DNS_TYPE_PTR).await;
+
+    let mut acc = MdnsAccumulator::new();
+    let mut queried_instances: BTreeSet<String> = BTreeSet::new();
+    let mut queried_hosts: BTreeSet<String> = BTreeSet::new();
+    let mut buf4 = vec![0u8; 4096];
+    let mut buf6 = vec![0u8; 4096];
+
+    let start = tokio::time::Instant::now();
+    let deadline = start + timeout;
+    let mut requery_at = start + Duration::from_millis(800);
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let now = tokio::time::Instant::now();
+        let effective_deadline = settle_deadline.map_or(deadline, |s| s.min(deadline));
+        if now >= effective_deadline {
+            break;
+        }
+        let next_tick = effective_deadline.min(requery_at);
+        let wait = next_tick.saturating_duration_since(now);
+
+        tokio::select! {
+            res = async {
+                match sock_v4.as_ref() {
+                    Some(s) => s.recv_from(&mut buf4).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((len, _)) = res {
+                    acc.feed_packet(&buf4[..len]);
+                }
+            }
+            res = async {
+                match sock_v6.as_ref() {
+                    Some(s) => s.recv_from(&mut buf6).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((len, _)) = res {
+                    acc.feed_packet(&buf6[..len]);
+                }
+            }
+            () = tokio::time::sleep(wait) => {
+                let now = tokio::time::Instant::now();
+                if now >= requery_at && settle_deadline.is_none() {
+                    send_query(MATTERC_SERVICE_LOWER, DNS_TYPE_PTR).await;
+                    requery_at = deadline;
+                }
+            }
+        }
+
+        for inst in acc.unresolved_instances() {
+            if queried_instances.insert(inst.clone()) {
+                send_query(&inst, DNS_TYPE_SRV).await;
+                send_query(&inst, DNS_TYPE_TXT).await;
+            }
+        }
+        for host in acc.unresolved_hosts() {
+            if queried_hosts.insert(host.clone()) {
+                send_query(&host, DNS_TYPE_AAAA).await;
+                send_query(&host, DNS_TYPE_A).await;
+            }
+        }
+
+        if settle_deadline.is_none() {
+            let nodes = acc.commissionable_nodes();
+            if !match_commissionable_nodes(payload, &nodes).is_empty() {
+                settle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+            }
+        }
+    }
+
+    acc.commissionable_nodes()
 }
 
 fn validate_node_id(node_id: u64) -> Result<NodeId, Problem> {
@@ -691,6 +1407,7 @@ async fn send_to_path(
                     "invalid_code"
                     | "invalid_address"
                     | "non_local_address"
+                    | "invalid_name"
                     | "invalid_timeout"
                     | "invalid_node_id" => Problem::usage(code, sentence(raw_msg)),
                     _ => Problem::failed(code, sentence(raw_msg)),
@@ -756,5 +1473,355 @@ mod tests {
         assert!(manual_str.contains("11 digits"));
         assert!(manual_str.contains("15"));
         assert!(!manual_str.contains("20202021"), "must never print raw passcode");
+    }
+
+    #[test]
+    fn cli_parses_matter_add_without_address_and_with_optional_name() {
+        use clap::Parser;
+        use crate::cli::{Cli, Command};
+
+        // Omitting --host / --address must succeed and parse optional --name.
+        let cli = Cli::try_parse_from([
+            "totem",
+            "matter",
+            "add",
+            "3497-011-2332",
+            "--name",
+            "Wohnzimmer Heizkörper",
+        ])
+        .expect("matter add without --address must parse");
+        match cli.command {
+            Command::Matter(MatterArgs {
+                command: MatterCommand::Add { code, .. },
+            }) => {
+                assert_eq!(code, "3497-011-2332");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // --address alias must also parse and extract fields cleanly.
+        let cli_addr = Cli::try_parse_from([
+            "totem",
+            "matter",
+            "add",
+            "3497-011-2332",
+            "--address",
+            "[fd00::1]:5541",
+            "--name",
+            "Thermostat",
+        ])
+        .expect("matter add with --address must parse");
+        match cli_addr.command {
+            Command::Matter(MatterArgs {
+                command:
+                    MatterCommand::Add {
+                        code,
+                        host,
+                        port,
+                        name,
+                    },
+            }) => {
+                assert_eq!(code, "3497-011-2332");
+                assert_eq!(host.as_deref(), Some("[fd00::1]:5541"));
+                assert_eq!(port, None);
+                assert_eq!(name.as_deref(), Some("Thermostat"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_host_and_port_handles_ipv4_ipv6_brackets_and_overrides() {
+        assert_eq!(
+            parse_host_and_port("192.168.1.40", None).unwrap(),
+            "192.168.1.40:5540".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_host_and_port("192.168.1.40:5542", None).unwrap(),
+            "192.168.1.40:5542".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_host_and_port("192.168.1.40:5542", Some(5543)).unwrap(),
+            "192.168.1.40:5543".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_host_and_port("fd00::1", None).unwrap(),
+            "[fd00::1]:5540".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_host_and_port("[fd00::1]", Some(5544)).unwrap(),
+            "[fd00::1]:5544".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_host_and_port("[fd00::1]:5541", None).unwrap(),
+            "[fd00::1]:5541".parse::<SocketAddr>().unwrap()
+        );
+        assert!(parse_host_and_port("example.com", None).is_err());
+        assert!(parse_host_and_port("127.0.0.1:0", None).is_err());
+        assert!(parse_host_and_port("127.0.0.1", Some(0)).is_err());
+        assert_eq!(
+            validate_device_name("  Wohnzimmer Heizkörper  ").unwrap(),
+            "Wohnzimmer Heizkörper"
+        );
+        assert!(validate_device_name("   ").is_err());
+        assert!(validate_device_name(&"a".repeat(129)).is_err());
+    }
+
+    fn encode_dns_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.trim_end_matches('.').split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    fn push_rr(pkt: &mut Vec<u8>, name: &str, rtype: u16, ttl: u32, rdata: &[u8]) {
+        pkt.extend_from_slice(&encode_dns_name(name));
+        pkt.extend_from_slice(&rtype.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+        pkt.extend_from_slice(&ttl.to_be_bytes());
+        pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(rdata);
+    }
+
+    fn build_matterc_response_packet(
+        instance: &str,
+        host: &str,
+        port: u16,
+        txt_entries: &[&str],
+        ips: &[IpAddr],
+    ) -> Vec<u8> {
+        let full_instance = format!("{instance}._matterc._udp.local");
+        let rr_count = 3 + ips.len();
+        let mut pkt = vec![
+            0x00,
+            0x00,
+            0x84,
+            0x00, // QR=1, AA=1
+            0x00,
+            0x00,
+            0x00,
+            rr_count as u8,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        // PTR
+        push_rr(
+            &mut pkt,
+            "_matterc._udp.local",
+            DNS_TYPE_PTR,
+            120,
+            &encode_dns_name(&full_instance),
+        );
+        // SRV
+        let mut srv = Vec::new();
+        srv.extend_from_slice(&0u16.to_be_bytes());
+        srv.extend_from_slice(&0u16.to_be_bytes());
+        srv.extend_from_slice(&port.to_be_bytes());
+        srv.extend_from_slice(&encode_dns_name(host));
+        push_rr(&mut pkt, &full_instance, DNS_TYPE_SRV, 120, &srv);
+        // TXT
+        let mut txt = Vec::new();
+        for entry in txt_entries {
+            txt.push(entry.len() as u8);
+            txt.extend_from_slice(entry.as_bytes());
+        }
+        push_rr(&mut pkt, &full_instance, DNS_TYPE_TXT, 120, &txt);
+        // A / AAAA
+        for ip in ips {
+            match ip {
+                IpAddr::V4(v4) => push_rr(&mut pkt, host, DNS_TYPE_A, 120, &v4.octets()),
+                IpAddr::V6(v6) => push_rr(&mut pkt, host, DNS_TYPE_AAAA, 120, &v6.octets()),
+            }
+        }
+        pkt
+    }
+
+    #[test]
+    fn mdns_accumulator_parses_matterc_filters_non_local_ips_and_orders_addresses() {
+        let query = build_mdns_query("_matterc._udp.local", DNS_TYPE_PTR, true);
+        assert!(query.len() > 16);
+        assert_eq!(&query[query.len() - 4..], &[0x00, 0x0C, 0x80, 0x01]);
+
+        let pkt = build_matterc_response_packet(
+            "DEV1234",
+            "thermostat.local",
+            5541,
+            &["D=3840", "CM=1", "VP=65521+1", "DN=Smart Thermostat"],
+            &[
+                "fe80::1234".parse().unwrap(),
+                "8.8.8.8".parse().unwrap(),
+                "169.254.169.254".parse().unwrap(),
+                "fd00:ec2::254".parse().unwrap(),
+                "fd12:3456:789a::42".parse().unwrap(),
+                "192.168.1.55".parse().unwrap(),
+            ],
+        );
+
+        let mut acc = MdnsAccumulator::new();
+        acc.feed_packet(&pkt);
+        // Cyclic pointer / truncated garbage never panics.
+        acc.feed_packet(&[0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0xC0, 0x0C]);
+
+        let nodes = acc.commissionable_nodes();
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[0];
+        assert_eq!(node.port, 5541);
+        assert_eq!(node.txt.discriminator.get(), 3840);
+        assert_eq!(node.txt.commissioning_mode, CommissioningMode::Basic);
+        // Public and cloud metadata IPs dropped; ULA IPv6 first, private IPv4 second, link-local last.
+        assert_eq!(
+            node.addresses,
+            vec![
+                "fd12:3456:789a::42".parse::<IpAddr>().unwrap(),
+                "192.168.1.55".parse::<IpAddr>().unwrap(),
+                "fe80::1234".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn discriminator_matching_resolves_qr_manual_and_detects_ambiguous_or_missing() {
+        let passcode = Passcode::new(2020_2021).unwrap();
+        let disc_a = Discriminator::new(3840).unwrap(); // short = 15
+        let disc_b = Discriminator::new(3841).unwrap(); // short = 15 (same short!)
+        let disc_c = Discriminator::new(1024).unwrap(); // short = 4
+
+        let mut acc = MdnsAccumulator::new();
+        acc.feed_packet(&build_matterc_response_packet(
+            "DEV-A",
+            "dev-a.local",
+            5540,
+            &["D=3840", "CM=1", "VP=65521+32768", "DN=Thermostat A"],
+            &["fd11::1".parse().unwrap()],
+        ));
+        acc.feed_packet(&build_matterc_response_packet(
+            "DEV-B",
+            "dev-b.local",
+            5541,
+            &["D=3841", "CM=2", "VP=65522+32769", "DN=Sensor B"],
+            &["fd11::2".parse().unwrap()],
+        ));
+        acc.feed_packet(&build_matterc_response_packet(
+            "DEV-C",
+            "dev-c.local",
+            5540,
+            &["D=1024", "CM=1", "DN=Lamp C"],
+            &["192.168.1.77".parse().unwrap()],
+        ));
+        let nodes = acc.commissionable_nodes();
+        assert_eq!(nodes.len(), 3);
+
+        // 1. QR code matches exact 12-bit discriminator (3840), ignoring 3841.
+        let qr_a = OnboardingPayload::Qr(QrPayload {
+            vendor_id: VendorId::new(0xFFF1),
+            product_id: ProductId::new(0x8000),
+            commissioning_flow: CommissioningFlow::Standard,
+            rendezvous: RendezvousFlags::ON_NETWORK,
+            discriminator: disc_a,
+            passcode,
+            extensions: Vec::new(),
+        });
+        let resolved = select_commissionable_target(&qr_a, &nodes, None).unwrap();
+        assert_eq!(resolved.discriminator, 3840);
+        assert_eq!(resolved.addresses, vec!["[fd11::1]:5540".parse().unwrap()]);
+        assert_eq!(resolved.device_name.as_deref(), Some("Thermostat A"));
+
+        // 2. 11-digit manual code with short discriminator 4 uniquely matches DEV-C (1024).
+        let manual_c = OnboardingPayload::Manual(ManualPairingCode {
+            discriminator: disc_c.short(),
+            passcode,
+            vendor_product: None,
+        });
+        let resolved_c = select_commissionable_target(&manual_c, &nodes, Some(5549)).unwrap();
+        assert_eq!(resolved_c.discriminator, 1024);
+        assert_eq!(
+            resolved_c.addresses,
+            vec!["192.168.1.77:5549".parse().unwrap()]
+        );
+
+        // 3. 11-digit manual code with short discriminator 15 matches both 3840 and 3841 -> ambiguous.
+        let manual_ambig = OnboardingPayload::Manual(ManualPairingCode {
+            discriminator: disc_a.short(),
+            passcode,
+            vendor_product: None,
+        });
+        let err_ambig = select_commissionable_target(&manual_ambig, &nodes, None).unwrap_err();
+        assert_eq!(err_ambig.code, "ambiguous_matter_device");
+
+        // 4. 21-digit manual code with VID+PID disambiguates short discriminator 15 -> DEV-B.
+        let manual_21_b = OnboardingPayload::Manual(ManualPairingCode {
+            discriminator: disc_b.short(),
+            passcode,
+            vendor_product: Some((VendorId::new(65522), ProductId::new(32769))),
+        });
+        let resolved_b = select_commissionable_target(&manual_21_b, &nodes, None).unwrap();
+        assert_eq!(resolved_b.discriminator, 3841);
+        assert_eq!(resolved_b.addresses, vec!["[fd11::2]:5541".parse().unwrap()]);
+
+        // 5. Missing discriminator -> matter_not_found.
+        let qr_missing = OnboardingPayload::Qr(QrPayload {
+            vendor_id: VendorId::new(0xFFF1),
+            product_id: ProductId::new(0x8000),
+            commissioning_flow: CommissioningFlow::Standard,
+            rendezvous: RendezvousFlags::ON_NETWORK,
+            discriminator: Discriminator::new(2222).unwrap(),
+            passcode,
+            extensions: Vec::new(),
+        });
+        let err_missing = select_commissionable_target(&qr_missing, &nodes, None).unwrap_err();
+        assert_eq!(err_missing.code, "matter_not_found");
+    }
+
+    #[tokio::test]
+    async fn commission_with_fallback_retries_timeout_and_aborts_on_non_retryable() {
+        let targets: Vec<SocketAddr> = vec![
+            "[fd12:3456:789a::42]:5540".parse().unwrap(),
+            "192.168.1.55:5540".parse().unwrap(),
+        ];
+
+        // 1. Timeout on first candidate falls back to second candidate and succeeds.
+        let mut tried = Vec::new();
+        let (reply, chosen) = commission_with_fallback(&targets, |addr| {
+            tried.push(addr);
+            async move {
+                if addr.is_ipv6() {
+                    Err(Problem::failed("timeout", "commissioning timed out"))
+                } else {
+                    Ok(serde_json::json!({ "node_id": 7 }))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tried, targets);
+        assert_eq!(chosen, targets[1]);
+        assert_eq!(reply["node_id"], serde_json::json!(7));
+
+        // 2. Non-retryable error aborts immediately without trying remaining addresses.
+        let mut tried = Vec::new();
+        let err = commission_with_fallback(&targets, |addr| {
+            tried.push(addr);
+            async move { Err(Problem::failed("invalid_code", "bad pairing code")) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(tried, vec![targets[0]]);
+        assert_eq!(err.code, "invalid_code");
+
+        // 3. Exhausting all candidates returns the final timeout error.
+        let mut tried = Vec::new();
+        let err = commission_with_fallback(&targets, |addr| {
+            tried.push(addr);
+            async move { Err(Problem::failed("timeout", "timed out")) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(tried, targets);
+        assert_eq!(err.code, "timeout");
     }
 }

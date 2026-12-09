@@ -165,6 +165,15 @@ impl NameAttribute {
         }
     }
 
+    /// A PrintableString attribute.
+    pub fn printable(oid: ObjectIdentifier, value: impl Into<String>) -> Self {
+        NameAttribute {
+            oid,
+            kind: StringKind::Printable,
+            value: value.into(),
+        }
+    }
+
     fn to_atv(&self) -> Result<AttributeTypeAndValue, X509Error> {
         let bytes = self.value.as_bytes();
         let tag = match self.kind {

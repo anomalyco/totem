@@ -65,7 +65,8 @@ pub fn matter_commission_schema() -> Schema {
             "properties": {
                 "code": { "type": "string" },
                 "host": { "type": "string" },
-                "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "name": { "type": "string", "minLength": 1, "maxLength": 128 }
             }
         }),
     )
@@ -171,6 +172,9 @@ pub struct MatterCommissionRequest {
     /// Optional UDP port (defaults to `5540`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Optional user-assigned friendly name for the commissioned device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl fmt::Debug for MatterCommissionRequest {
@@ -179,6 +183,7 @@ impl fmt::Debug for MatterCommissionRequest {
             .field("code", &"<redacted>")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("name", &self.name)
             .finish()
     }
 }
@@ -190,10 +195,12 @@ pub struct ParsedCommissionRequest {
     pub payload: OnboardingPayload,
     /// Strictly local, non-metadata UDP peer address.
     pub address: LocalPeerAddr,
+    /// Optional sanitized user-assigned friendly name.
+    pub name: Option<String>,
 }
 
 impl ParsedCommissionRequest {
-    /// Parses `req` into a validated [`OnboardingPayload`] and [`LocalPeerAddr`].
+    /// Parses `req` into a validated [`OnboardingPayload`], [`LocalPeerAddr`], and optional label.
     pub fn parse(req: &MatterCommissionRequest) -> SdkResult<Self> {
         let payload = OnboardingPayload::parse(&req.code)
             .map_err(|err| SdkError::handler("invalid_code", format!("invalid Matter pairing code: {err}")))?;
@@ -202,7 +209,27 @@ impl ParsedCommissionRequest {
         let address = LocalPeerAddr::parse(SocketAddr::new(ip, port)).map_err(|err| {
             SdkError::handler("non_local_address", err.to_string())
         })?;
-        Ok(Self { payload, address })
+        let name = match &req.name {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.len() > totem_adapter_sdk::names::MAX_NAME_LEN {
+                    return Err(SdkError::handler(
+                        "invalid_name",
+                        format!(
+                            "device name must be between 1 and {} bytes",
+                            totem_adapter_sdk::names::MAX_NAME_LEN
+                        ),
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+        };
+        Ok(Self {
+            payload,
+            address,
+            name,
+        })
     }
 }
 
@@ -442,6 +469,7 @@ mod tests {
                 code: valid_code.clone(),
                 host: host.to_string(),
                 port: Some(5540),
+                name: None,
             };
             assert!(ParsedCommissionRequest::parse(&req).is_err(), "must reject {host}");
         }
@@ -450,6 +478,7 @@ mod tests {
             code: "11111111111".to_string(),
             host: "127.0.0.1".to_string(),
             port: Some(5540),
+            name: None,
         };
         assert!(ParsedCommissionRequest::parse(&bad_code).is_err());
 
@@ -457,6 +486,7 @@ mod tests {
             code: valid_code,
             host: "[::1]".to_string(),
             port: None,
+            name: Some("Wohnzimmer Heizkörper".to_string()),
         };
         let parsed = ParsedCommissionRequest::parse(&ok).unwrap();
         assert_eq!(parsed.address.socket_addr().port(), DEFAULT_MATTER_UDP_PORT);
