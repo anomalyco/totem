@@ -33,7 +33,7 @@ use crate::clusters::on_off::{self, Off, On, Toggle};
 use crate::clusters::operational_credentials::{
     self, AddNoc, AddTrustedRootCertificate, AttestationRequest, AttestationResponse,
     CertificateChainRequest, CertificateChainResponse, CertificateType, CsrRequest, CsrResponse,
-    NocResponse, NocStatus, RemoveFabric,
+    NocResponse, NocStatus, RemoveFabric, UpdateFabricLabel,
 };
 use crate::clusters::window_covering::{
     self, DownOrClose, GoToLiftPercentage, StopMotion, UpOrOpen,
@@ -147,6 +147,7 @@ struct Fabric {
     credentials: CaseCredentials,
     key: PrivateKey,
     admin_subject: u64,
+    label: BoundedText<32>,
     resumption: Vec<ResumptionRecord>,
 }
 
@@ -504,6 +505,11 @@ impl SimulatedNode {
     /// True when a fabric is committed (commissioning completed and not removed).
     pub fn is_commissioned(&self) -> bool {
         self.committed && self.fabric.is_some()
+    }
+
+    /// The label set on the active fabric via `UpdateFabricLabel`, if a fabric is installed.
+    pub fn fabric_label(&self) -> Option<&str> {
+        self.fabric.as_ref().map(|f| f.label.as_str())
     }
 
     /// True while a commissioning window is open.
@@ -1621,6 +1627,28 @@ impl SimulatedNode {
                 },
             );
         }
+        if let Ok(request) = UpdateFabricLabel::from_command_data(command) {
+            let Some(fabric) = self.fabric.as_mut() else {
+                return command_item(
+                    ROOT,
+                    &NocResponse {
+                        status_code: NocStatus::InvalidFabricIndex,
+                        fabric_index: None,
+                        debug_text: None,
+                    },
+                );
+            };
+            fabric.label = request.label;
+            let index = fabric.index;
+            return command_item(
+                ROOT,
+                &NocResponse {
+                    status_code: NocStatus::Ok,
+                    fabric_index: Some(index),
+                    debug_text: None,
+                },
+            );
+        }
         if let Ok(request) = RemoveFabric::from_command_data(command) {
             let matches = self
                 .fabric
@@ -1677,6 +1705,7 @@ impl SimulatedNode {
             credentials,
             key,
             admin_subject: request.case_admin_subject,
+            label: BoundedText::default(),
             resumption: Vec::new(),
         });
         NocStatus::Ok

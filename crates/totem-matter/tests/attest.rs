@@ -1061,3 +1061,152 @@ fn revocation_list_and_custom_checker_reject_revoked_dac_or_pai() {
         AttestationError::Revoked(ChainLink::Dac)
     );
 }
+
+#[test]
+fn printable_string_vid_pid_attestation_verifies_and_rejects_invalid_cases() {
+    use totem_matter::x509::StringKind;
+
+    let mut rng = TestRng::new(404);
+    let printable = |o, v: &str| NameAttribute {
+        oid: o,
+        kind: StringKind::Printable,
+        value: v.to_string(),
+    };
+    let ia5 = |o, v: &str| NameAttribute {
+        oid: o,
+        kind: StringKind::Ia5,
+        value: v.to_string(),
+    };
+
+    // Certified devices (e.g. Thread thermostats) may encode VID/PID as PrintableString
+    // on DAC, PAI, and PAA per Matter spec / RFC 5280.
+    let paa = ca(
+        None,
+        vec![
+            printable(oid::COMMON_NAME, "Printable PAA"),
+            printable(oid::MATTER_VID, "125D"),
+        ],
+        Some(1),
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+        &mut rng,
+    );
+    let pai = ca(
+        Some(&paa),
+        vec![
+            printable(oid::COMMON_NAME, "Printable PAI"),
+            printable(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_PID, "0001"),
+        ],
+        Some(0),
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+        &mut rng,
+    );
+    let mut trust = PaaTrustStore::new();
+    trust.add_der(&paa.der).unwrap();
+
+    let dac_key = PrivateKey::generate(&mut rng);
+    let dac = cert(
+        Some(&pai),
+        &dac_key,
+        vec![
+            printable(oid::COMMON_NAME, "Thermostat DAC"),
+            printable(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_PID, "0001"),
+        ],
+        false,
+        None,
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+    );
+
+    let device =
+        verify_device_attestation(&dac, &pai.der, &trust, now(), reported(0x125D, 0x0001))
+            .unwrap();
+    assert_eq!(device.vendor_id, VendorId::new(0x125D));
+    assert_eq!(device.product_id, ProductId::new(0x0001));
+
+    // Mixed encoding (UTF8String VID + PrintableString PID) also verifies.
+    let mixed_dac = cert(
+        Some(&pai),
+        &dac_key,
+        vec![
+            NameAttribute::utf8(oid::COMMON_NAME, "Mixed DAC"),
+            NameAttribute::utf8(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_PID, "0001"),
+        ],
+        false,
+        None,
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+    );
+    let mixed = verify_device_attestation(
+        &mixed_dac,
+        &pai.der,
+        &trust,
+        now(),
+        reported(0x125D, 0x0001),
+    )
+    .unwrap();
+    assert_eq!(mixed.vendor_id, VendorId::new(0x125D));
+    assert_eq!(mixed.product_id, ProductId::new(0x0001));
+
+    // Duplicate VID across UTF8String + PrintableString is still rejected.
+    let dup_mixed = cert(
+        Some(&pai),
+        &dac_key,
+        vec![
+            NameAttribute::utf8(oid::COMMON_NAME, "Dup Mixed DAC"),
+            NameAttribute::utf8(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_PID, "0001"),
+        ],
+        false,
+        None,
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+    );
+    assert!(matches!(
+        verify_device_attestation(&dup_mixed, &pai.der, &trust, now(), None).unwrap_err(),
+        AttestationError::Malformed(ChainLink::Dac, X509Error::DuplicateSubjectAttribute(_))
+    ));
+
+    // IA5String VID is still refused as MalformedId.
+    let ia5_dac = cert(
+        Some(&pai),
+        &dac_key,
+        vec![
+            printable(oid::COMMON_NAME, "IA5 DAC"),
+            ia5(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_PID, "0001"),
+        ],
+        false,
+        None,
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+    );
+    assert_eq!(
+        verify_device_attestation(&ia5_dac, &pai.der, &trust, now(), None).unwrap_err(),
+        AttestationError::MalformedId(ChainLink::Dac)
+    );
+
+    // Lowercase hex PrintableString PID is still refused as MalformedId.
+    let bad_hex_dac = cert(
+        Some(&pai),
+        &dac_key,
+        vec![
+            printable(oid::COMMON_NAME, "Bad Hex DAC"),
+            printable(oid::MATTER_VID, "125D"),
+            printable(oid::MATTER_PID, "abcd"),
+        ],
+        false,
+        None,
+        NO_WELL_DEFINED_EXPIRATION,
+        &[],
+    );
+    assert_eq!(
+        verify_device_attestation(&bad_hex_dac, &pai.der, &trust, now(), None).unwrap_err(),
+        AttestationError::MalformedId(ChainLink::Dac)
+    );
+}

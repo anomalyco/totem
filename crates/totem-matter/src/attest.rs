@@ -280,7 +280,7 @@ impl AttestationCert {
         let subject = &parsed.tbs.subject;
         let attribute = |o| {
             subject.iter().find(|a| a.oid == o).map(|a| {
-                if a.kind != StringKind::Utf8 {
+                if !matches!(a.kind, StringKind::Utf8 | StringKind::Printable) {
                     return None;
                 }
                 parse_id(&a.value)
