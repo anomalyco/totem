@@ -91,8 +91,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
-use tokio::sync::{oneshot, watch};
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::{Zeroize, Zeroizing};
 
 use totem_adapter_homekit::tlv8::TlvErrorCode;
@@ -297,27 +297,43 @@ impl fmt::Debug for HomeKitControllerConfig {
     }
 }
 
-/// One live, fully synchronized encrypted session and its projection.
-///
-/// The client and its projection are swapped together under a single `RwLock`
-/// (`ControllerShared::active`) so a Request can never observe a projection
-/// from one accessory generation with a session from another.
+struct Session {
+    active: Arc<ActiveSession>,
+    inbox: mpsc::Receiver<ProjectionOp>,
+    projection: Projection,
+    words: LastWord,
+}
+
+// Each encrypted connection gets a fresh inbox. A late reply can never
+// update the next generation's projection.
+type ProjectionOp = Box<dyn FnOnce(&mut Projection, &LastWord) + Send>;
+
 struct ActiveSession {
     client: HapClient,
-    projection: Arc<Projection>,
-    /// The ordered path every publish about this session's Things goes through. An accessory
-    /// never sends the writing controller an event for its own write, so a write's response and
-    /// the events around it are ordered by where the session's reader read them: whatever the
-    /// accessory said last is published last.
-    words: LastWord,
+    ops: mpsc::Sender<ProjectionOp>,
+}
+
+impl ActiveSession {
+    async fn project<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Projection, &LastWord) -> T + Send + 'static,
+    ) -> Option<T> {
+        let (reply, result) = oneshot::channel();
+        self.ops
+            .send(Box::new(move |projection, words| {
+                let _ = reply.send(op(projection, words));
+            }))
+            .await
+            .ok()?;
+        result.await.ok()
+    }
 }
 
 struct ControllerShared {
     config: Arc<HomeKitControllerConfig>,
     owned_prefix: Path,
     store: Arc<dyn ControllerPairingStore>,
-    active: RwLock<Option<Arc<ActiveSession>>>,
-    synced: watch::Sender<bool>,
+    active: watch::Sender<Option<Arc<ActiveSession>>>,
     setup_code: Mutex<Option<String>>,
     reverify: ReverifyChannel,
     mounted: Mutex<MountRegistry>,
@@ -475,6 +491,10 @@ impl ReverifyChannel {
 }
 
 impl ControllerShared {
+    fn active_session(&self) -> SdkResult<Arc<ActiveSession>> {
+        self.active.borrow().clone().ok_or_else(not_synced)
+    }
+
     fn take_setup_code(&self) -> Option<String> {
         self.setup_code.lock().clone()
     }
@@ -518,7 +538,6 @@ impl ControllerShared {
 pub struct HomeKitControllerAdapter {
     app: Arc<AdapterApp>,
     shared: Arc<ControllerShared>,
-    synced: watch::Receiver<bool>,
 }
 
 impl HomeKitControllerAdapter {
@@ -542,8 +561,6 @@ impl HomeKitControllerAdapter {
             format!("{}/**", owned_prefix.as_str())
         };
 
-        let (synced_tx, synced_rx) = watch::channel(false);
-
         let mut config = config;
         let setup_code = config.setup_code.take();
         let max_total_mounted_things = config.max_total_mounted_things;
@@ -552,8 +569,7 @@ impl HomeKitControllerAdapter {
             config: Arc::new(config),
             owned_prefix,
             store,
-            active: RwLock::new(None),
-            synced: synced_tx,
+            active: watch::channel(None).0,
             setup_code: Mutex::new(setup_code),
             reverify: ReverifyChannel::new(),
             mounted: Mutex::new(MountRegistry::new(max_total_mounted_things)),
@@ -623,7 +639,6 @@ impl HomeKitControllerAdapter {
         Ok(Self {
             app: Arc::new(builder.build()?),
             shared,
-            synced: synced_rx,
         })
     }
 
@@ -635,17 +650,14 @@ impl HomeKitControllerAdapter {
     /// Waits until pairing, the initial `GET /accessories` mount and the `ev: true`
     /// subscription have all completed (no sleeps involved).
     pub async fn wait_synced(&self) -> SdkResult<()> {
-        let mut receiver = self.synced.clone();
-        loop {
-            if *receiver.borrow_and_update() {
-                return Ok(());
-            }
-            receiver.changed().await.map_err(|_| {
-                SdkError::Disconnected(
-                    "HomeKit controller runner stopped before synchronizing".to_string(),
-                )
-            })?;
-        }
+        let mut active = self.shared.active.subscribe();
+        active
+            .wait_for(Option::is_some)
+            .await
+            .map(|_| ())
+            .map_err(|_| {
+                SdkError::Disconnected("HomeKit controller runner stopped before synchronizing".to_string())
+            })
     }
 
     /// Asks the runner to re-establish its encrypted session **now**, without
@@ -692,7 +704,7 @@ impl HomeKitControllerAdapter {
 
     /// Returns `true` while an encrypted, fully synchronized session is active.
     pub fn is_synced(&self) -> bool {
-        self.shared.active.read().is_some()
+        self.shared.active.borrow().is_some()
     }
 
     /// Folds one `_hap._tcp` mDNS TXT record into this Adapter's configuration-number
@@ -763,7 +775,7 @@ impl HomeKitControllerAdapter {
     /// Requires an encrypted session; an unsynchronized Controller returns a
     /// `not_synced` handler error rather than dialing.
     pub async fn list_pairings(&self) -> SdkResult<Vec<PairingRecord>> {
-        let active = self.active_session()?;
+        let active = self.shared.active_session()?;
         active.client.list_pairings().await.map_err(|error| {
             SdkError::handler(format!("homekit_{}", error.code()), error.to_string())
         })
@@ -775,7 +787,7 @@ impl HomeKitControllerAdapter {
     /// The accessory only honours this from an **Admin** pairing and answers with a
     /// HAP `Authentication` error otherwise, which surfaces as a `pairing_error`.
     pub async fn remove_pairing(&self, controller_id: &[u8]) -> SdkResult<()> {
-        let active = self.active_session()?;
+        let active = self.shared.active_session()?;
         active
             .client
             .remove_pairing(controller_id)
@@ -784,149 +796,115 @@ impl HomeKitControllerAdapter {
                 SdkError::handler(format!("homekit_{}", error.code()), error.to_string())
             })
     }
-
-    fn active_session(&self) -> SdkResult<Arc<ActiveSession>> {
-        self.shared.active.read().clone().ok_or_else(|| {
-            SdkError::handler(
-                "not_synced",
-                "HomeKit controller has not synchronized with the accessory yet",
-            )
-        })
-    }
 }
 
-async fn handle_request(
-    shared: &Arc<ControllerShared>,
-    request: RequestContext,
-) -> SdkResult<HandlerResponse> {
-    let schema: SchemaName = request.schema().clone();
-    let path = request.path().clone();
-    let payload = request.payload().clone();
+fn not_synced() -> SdkError {
+    SdkError::handler(
+        "not_synced",
+        "HomeKit controller has not synchronized with the accessory yet",
+    )
+}
 
-    let active = shared.active.read().clone().ok_or_else(|| {
-        SdkError::handler(
-            "not_synced",
-            "HomeKit controller has not synchronized with the accessory yet",
-        )
-    })?;
-    let plan = active
-        .projection
-        .write_plan(&path, &schema, &payload)
-        .ok_or_else(|| {
-            SdkError::handler(
-                "not_supported",
-                format!(
-                    "{} can't set any of that: it only reports it, or takes other settings",
-                    active.projection.thing_name(&path)
-                ),
-            )
-        })?;
-
-    let command = active.words.command_started(path.as_str());
-    let position = active
-        .client
-        .put_characteristics_positioned(&plan.body)
+async fn handle_request(shared: &ControllerShared, request: RequestContext) -> SdkResult<HandlerResponse> {
+    let active = shared.active_session()?;
+    let input = request.clone();
+    let (plan, command) = active
+        .project(move |projection, words| {
+            let path = input.path();
+            let plan = projection
+                .write_plan(path, input.schema(), input.payload())
+                .ok_or_else(|| {
+                    SdkError::handler(
+                        "not_supported",
+                        format!(
+                            "{} can't set any of that: it only reports it, or takes other settings",
+                            projection.thing_name(path)
+                        ),
+                    )
+                })?;
+            Ok::<_, SdkError>((plan, words.command_started(path.as_str())))
+        })
         .await
-        .map_err(|error| match error {
-            // The accessory refused one setting: say which, and why, in words.
-            ControllerError::CharacteristicStatus { aid, iid, status } => {
-                let (code, words) = active.projection.refusal_words(&path, aid, iid, status);
-                SdkError::handler(code, words)
-            }
-            error => SdkError::handler(format!("homekit_{}", error.code()), error.to_string()),
-        })?;
+        .ok_or_else(not_synced)??;
 
-    // Only non-Critical, fully-specified schemas may echo the requested state as a
-    // causally linked Fact:
-    //
-    // - `lock@1` and `cover@1` are physically Critical. The accessory is the only
-    //   authority for `LockCurrentState` / `CurrentDoorState`, so optimistically
-    //   claiming `locked: true` or `position: 0` before the mechanism reports back
-    //   would publish a lie about a lock or barrier. The authoritative retained Fact
-    //   arrives as an `EVENT/1.0` push from the accessory.
-    // - `thermostat@1`, `fan@1` and `color@1` writes may be partial (`mode` only,
-    //   `target_celsius` only, `on` without `speed`, `hue` without `saturation`), so
-    //   echoing them would overwrite the retained Fact with partial state.
-    //
-    // A Fact that the bus refuses (for example an unpinned `SafetyClass::Critical`
-    // Grant) must never turn a physically successful actuation into a reported
-    // failure: reporting it would invite the caller to retry and double-actuate.
-    // An accessory never pushes the effects of a write back to the controller that made it
-    // (HAP R2 Section 6.8), so a thermostat that stops heating once set to its room's
-    // temperature would never be seen to. What the device reports is read again, after the
-    // write, and taken like a push. A protected kind is left to its own report.
-    let read_back = !matches!(
-        schema.family(),
-        "lock" | "cover" | "door" | "valve" | "security_system"
-    );
-    let response = write_answer(&active, &request, &schema, &path, &plan, command, position);
-    if read_back {
-        let ids = active.projection.readable_ids(&path);
-        if !ids.is_empty() {
-            match active.client.get_characteristics_positioned(&ids).await {
-                Ok((read_at, value)) => emit_read_back(
-                    &request,
-                    &active.words,
-                    read_at,
-                    &path,
-                    active.projection.event_updates(&value),
-                ),
-                Err(error) => tracing::debug!(
-                    path = %path,
-                    error = %error,
-                    "A HomeKit accessory took a change, but reading it again failed"
-                ),
-            }
+    // Leave network I/O in the handler so pushes, re-verification and
+    // cancellation keep working while the accessory answers.
+    let position = match active.client.put_characteristics_positioned(&plan.body).await {
+        Ok(position) => position,
+        Err(ControllerError::CharacteristicStatus { aid, iid, status }) => {
+            return Err(active
+                .project(move |projection, _| {
+                    let (code, words) = projection.refusal_words(request.path(), aid, iid, status);
+                    SdkError::handler(code, words)
+                })
+                .await
+                .unwrap_or_else(not_synced));
         }
+        Err(error) => {
+            return Err(SdkError::handler(
+                format!("homekit_{}", error.code()),
+                error.to_string(),
+            ))
+        }
+    };
+
+    // A successful actuation stays successful even if the bus refuses a
+    // Fact or the session ends. Protected state only comes from the device.
+    if projection::protected(request.schema()) {
+        return Ok(HandlerResponse::json(plan.normalized));
+    }
+    let response = HandlerResponse::json(plan.normalized.clone());
+    let confirmed = request.clone();
+    let ids = active
+        .project(move |projection, words| {
+            let path = confirmed.path();
+            let schema = confirmed.schema();
+            // A failed read-back must not leave stale fields in the next partial Fact.
+            let updates = projection.apply_at(position, &plan.body);
+            let _ = words.confirm_in_order(path.as_str(), command, position, || {
+                if emits_write_fact(schema, plan.complete) {
+                    emit_confirmed(&confirmed, schema.clone(), plan.normalized);
+                } else {
+                    for update in updates.into_iter().filter(|u| &u.path == path) {
+                        emit_confirmed(&confirmed, update.schema, update.payload);
+                    }
+                }
+            });
+            projection.readable_ids(path)
+        })
+        .await
+        .unwrap_or_default();
+
+    // HAP does not echo a controller's own writes. Read the device's
+    // resulting state, including any effects on other characteristics.
+    if ids.is_empty() {
+        return Ok(response);
+    }
+    match active.client.get_characteristics_positioned(&ids).await {
+        Ok((at, value)) => {
+            active
+                .project(move |projection, words| {
+                    emit_read_back(&request, words, at, projection.apply_at(at, &value));
+                })
+                .await;
+        }
+        Err(error) => tracing::debug!(
+            path = %request.path(),
+            error = %error,
+            "A HomeKit accessory took a change, but reading it again failed"
+        ),
     }
     Ok(response)
 }
 
-/// Records what a write did as the device's state, and answers with what was applied.
-fn write_answer(
-    active: &ActiveSession,
-    request: &RequestContext,
-    schema: &SchemaName,
-    path: &Path,
-    plan: &WritePlan,
-    command: totem_adapter_sdk::WordStamp,
-    position: u64,
-) -> HandlerResponse {
-    if !emits_write_fact(schema, plan.complete) {
-        // The accessory took a partial write (a fan's `on` without its speed). It never
-        // pushes that back to this controller, so the state is what it had plus what it took,
-        // composed like a push. Nothing is composed for a protected kind.
-        let updates = active.projection.confirmed_write_updates(schema, plan);
-        if !updates.is_empty() {
-            let _ = active.words.confirm_in_order(path.as_str(), command, position, || {
-                for update in updates.into_iter().filter(|update| &update.path == path) {
-                    if let Err(error) = request.emit_fact_caused_by(update.schema, update.payload) {
-                        tracing::warn!(
-                            path = %path,
-                            error = %error,
-                            "A HomeKit accessory did what was asked, but the hub refused to record it"
-                        );
-                    }
-                }
-            });
-        }
-        return HandlerResponse::json(plan.normalized.clone());
-    }
-    // Published only when nothing the reader read after this write's response was published
-    // already for the Thing.
-    let emitted = active
-        .words
-        .confirm_in_order(path.as_str(), command, position, || {
-            request.emit_fact_caused_by(schema.clone(), plan.normalized.clone())
-        });
-    if let Some(Err(error)) = emitted {
+fn emit_confirmed(request: &RequestContext, schema: SchemaName, payload: serde_json::Value) {
+    if let Err(error) = request.emit_fact_caused_by(schema, payload) {
         tracing::warn!(
-            path = %path,
+            path = %request.path(),
             error = %error,
             "A HomeKit accessory did what was asked, but the hub refused to record it"
         );
     }
-    HandlerResponse::json(plan.normalized.clone())
 }
 
 /// Emits what was read again after a write, for the written Thing only, in the reader's
@@ -935,9 +913,9 @@ fn emit_read_back(
     request: &RequestContext,
     words: &LastWord,
     read_at: u64,
-    path: &Path,
     updates: Vec<FactUpdate>,
 ) {
+    let path = request.path();
     for update in updates.into_iter().filter(|update| &update.path == path) {
         let emitted = words.device_said_in_order(
             update.path.as_str(),
@@ -959,11 +937,7 @@ fn emit_read_back(
 /// any schema whose planned HAP write was incomplete (`complete == false`) must not
 /// publish a partial retained Fact.
 fn emits_write_fact(schema: &SchemaName, complete: bool) -> bool {
-    complete
-        && !matches!(
-            schema.family(),
-            "lock" | "cover" | "door" | "valve" | "security_system" | "thermostat"
-        )
+    complete && !projection::protected(schema) && schema.family() != "thermostat"
 }
 
 /// Why [`stream_events`] returned, so the runner knows whether to reconnect at once.
@@ -1005,13 +979,12 @@ async fn run_controller(runtime: AdapterRuntime, shared: Arc<ControllerShared>) 
         };
 
         match attempt {
-            Ok(active) => {
+            Ok(session) => {
                 runtime.connected();
-                *shared.active.write() = Some(Arc::clone(&active));
-                let _ = shared.synced.send(true);
+                shared.active.send_replace(Some(Arc::clone(&session.active)));
                 backoff = shared.config.reconnect_initial_delay;
                 tracing::debug!(
-                    things = active.projection.things().len(),
+                    things = session.projection.things().len(),
                     forced_reverify = forced,
                     "HomeKit controller synchronized with accessory"
                 );
@@ -1021,13 +994,13 @@ async fn run_controller(runtime: AdapterRuntime, shared: Arc<ControllerShared>) 
 
                 let exit = stream_events(
                     &runtime,
-                    &active,
+                    session,
                     &mut shutdown,
                     &mut reverify_requests,
                     served_generation,
                 )
                 .await;
-                *shared.active.write() = None;
+                shared.active.send_replace(None);
                 if matches!(exit, StreamExit::Shutdown) {
                     break Ok(());
                 }
@@ -1039,7 +1012,7 @@ async fn run_controller(runtime: AdapterRuntime, shared: Arc<ControllerShared>) 
             }
             Err(error) => {
                 runtime.not_connected(&error);
-                *shared.active.write() = None;
+                shared.active.send_replace(None);
                 if forced {
                     ReverifyChannel::settle(
                         waiters,
@@ -1148,9 +1121,9 @@ fn is_throttled_pairing_error(code: TlvErrorCode) -> bool {
 /// [`HomeKitControllerAdapter::reverify`] waiting on it) busy forever. Exceeding the
 /// deadline is an ordinary [`ControllerError::Timeout`], so the reconnect/backoff
 /// loop handles it like any other failure and every re-verify waiter is answered.
-async fn bounded_attempt<F>(what: &str, attempt: F) -> Result<Arc<ActiveSession>, ControllerError>
+async fn bounded_attempt<F>(what: &str, attempt: F) -> Result<Session, ControllerError>
 where
-    F: std::future::Future<Output = Result<Arc<ActiveSession>, ControllerError>>,
+    F: std::future::Future<Output = Result<Session, ControllerError>>,
 {
     bounded_attempt_with_timeout(what, attempt, SYNC_TIMEOUT).await
 }
@@ -1161,9 +1134,9 @@ async fn bounded_attempt_with_timeout<F>(
     what: &str,
     attempt: F,
     deadline: Duration,
-) -> Result<Arc<ActiveSession>, ControllerError>
+) -> Result<Session, ControllerError>
 where
-    F: std::future::Future<Output = Result<Arc<ActiveSession>, ControllerError>>,
+    F: std::future::Future<Output = Result<Session, ControllerError>>,
 {
     match tokio::time::timeout(deadline, attempt).await {
         Ok(result) => result,
@@ -1183,7 +1156,7 @@ where
 async fn synchronize(
     runtime: &AdapterRuntime,
     shared: &Arc<ControllerShared>,
-) -> Result<Arc<ActiveSession>, ControllerError> {
+) -> Result<Session, ControllerError> {
     let client = HapClient::connect(
         shared.refresh.current_target(),
         local_only_policy(),
@@ -1238,7 +1211,7 @@ async fn synchronize(
 async fn reverify_session(
     runtime: &AdapterRuntime,
     shared: &Arc<ControllerShared>,
-) -> Result<Arc<ActiveSession>, ControllerError> {
+) -> Result<Session, ControllerError> {
     let accessory = shared.verify_only_accessory()?;
     // A newly advertised address is tried first and only becomes the target once a
     // session verified against the pinned LTPK is mounted there (see `mdns_refresh`).
@@ -1261,13 +1234,11 @@ async fn mount_and_subscribe(
     runtime: &AdapterRuntime,
     shared: &Arc<ControllerShared>,
     client: HapClient,
-) -> Result<Arc<ActiveSession>, ControllerError> {
+) -> Result<Session, ControllerError> {
     let accessories = client.get_accessories().await?;
-    let projection = Arc::new(
-        Projection::parse(&accessories, &shared.owned_prefix).map_err(|error| {
-            ControllerError::Protocol(format!("failed to project accessory database: {error}"))
-        })?,
-    );
+    let projection = Projection::parse(&accessories, &shared.owned_prefix).map_err(|error| {
+        ControllerError::Protocol(format!("failed to project accessory database: {error}"))
+    })?;
 
     // Diff against everything mounted so far and enforce the hard cap *before* any
     // mount: projected paths derive from the accessory's mutable `Name`, and the SDK
@@ -1318,21 +1289,25 @@ async fn mount_and_subscribe(
         .subscribe_characteristics(projection.subscription_ids())
         .await?;
 
-    Ok(Arc::new(ActiveSession {
-        client,
+    // One outstanding operation per concurrent SDK request handler.
+    let (ops, inbox) = mpsc::channel(64);
+    Ok(Session {
+        active: Arc::new(ActiveSession { client, ops }),
+        inbox,
         projection,
         words,
-    }))
+    })
 }
 
 async fn stream_events(
     runtime: &AdapterRuntime,
-    active: &Arc<ActiveSession>,
+    mut session: Session,
     shutdown: &mut watch::Receiver<bool>,
     reverify: &mut watch::Receiver<u64>,
     served_generation: u64,
 ) -> StreamExit {
-    let Some(mut events) = active.client.take_event_rx().await else {
+    let client = &session.active.client;
+    let Some(mut events) = client.take_event_rx().await else {
         return StreamExit::Closed;
     };
 
@@ -1357,16 +1332,17 @@ async fn stream_events(
                     Err(_) => return StreamExit::Closed,
                 }
             }
-            () = active.client.wait_closed() => return StreamExit::Closed,
-            message = events.recv() => match message {
-                Some((position, value)) => emit_updates(
-                    runtime,
-                    &active.words,
-                    position,
-                    active.projection.event_updates(&value),
-                ),
-                None => return StreamExit::Closed,
-            },
+            () = client.wait_closed() => return StreamExit::Closed,
+            // Keep control signals first, then choose fairly between pushes and requests.
+            result = async {
+                tokio::select! {
+                    op = session.inbox.recv() => op.map(|op| op(&mut session.projection, &session.words)),
+                    event = events.recv() => event.map(|(position, value)| {
+                        let updates = session.projection.apply_at(position, &value);
+                        emit_updates(runtime, &session.words, position, updates);
+                    }),
+                }
+            } => if result.is_none() { return StreamExit::Closed; }
         }
     }
 }
@@ -1422,13 +1398,11 @@ mod tests {
         let setup_code = config.setup_code.take();
         let max_total_mounted_things = config.max_total_mounted_things;
         let target = config.target;
-        let (synced, _receiver) = watch::channel(false);
         Arc::new(ControllerShared {
             config: Arc::new(config),
             owned_prefix,
             store,
-            active: RwLock::new(None),
-            synced,
+            active: watch::channel(None).0,
             setup_code: Mutex::new(setup_code),
             reverify: ReverifyChannel::new(),
             mounted: Mutex::new(MountRegistry::new(max_total_mounted_things)),
@@ -1871,7 +1845,7 @@ mod tests {
     async fn a_synchronization_attempt_that_never_finishes_becomes_a_timeout_error() {
         // A device that never answers must surface as an ordinary ControllerError
         // instead of pinning the runner (and a forced re-verify) forever.
-        let never = std::future::pending::<Result<Arc<ActiveSession>, ControllerError>>();
+        let never = std::future::pending::<Result<Session, ControllerError>>();
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
             bounded_attempt_with_timeout("synchronization", never, Duration::from_millis(100)),
