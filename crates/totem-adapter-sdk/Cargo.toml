@@ -12,6 +12,7 @@ interpreter = ["dep:totem-adapter-vault"]
 
 [dependencies]
 totem-core = { path = "../totem-core" }
+totem-protocol = { path = "../totem-protocol" }
 totem-adapter-vault = { path = "../totem-adapter-vault", optional = true }
 async-trait.workspace = true
 base64.workspace = true

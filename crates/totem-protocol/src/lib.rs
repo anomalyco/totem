@@ -11,6 +11,8 @@ use utoipa::{IntoParams, Modify, OpenApi, ToSchema};
 use uuid::Uuid;
 
 pub mod answer;
+pub mod color;
+pub use color::{parse_color_str, rgb_to_hs, ParsedColor};
 pub mod deadlines;
 pub mod integration_admin;
 pub use integration_admin::*;
