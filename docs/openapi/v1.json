@@ -567,7 +567,7 @@
             "$ref": "#/components/schemas/DeviceKind"
           },
           "name": {
-            "description": "The name a person gave the device, or its own name.",
+            "description": "Display name, including any suffix needed to distinguish siblings.",
             "type": "string"
           },
           "not_answering_since_ms": {
@@ -618,6 +618,13 @@
           "summary": {
             "description": "One-line state in words, for example `On, 55%`, `No data`, or `Not answering` when its\nintegration cannot reach it.",
             "type": "string"
+          },
+          "user_name": {
+            "description": "The exact name the person set, or null when using the integration name.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

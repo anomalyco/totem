@@ -1236,6 +1236,7 @@ mod tests {
             mk("u9", "/home/unassigned/weather.forecast_home", &[]),
         ]);
 
+        s.refresh_room_index();
         // System -> Paths still sees every Thing (all paths preserved).
         assert_eq!(s.things.len(), initial_things + 9);
 
@@ -1255,6 +1256,7 @@ mod tests {
         let before = s.no_room_count();
         s.things
             .push(mk("u10", "/home/unassigned/porch_plug", &["switch@1"]));
+        s.refresh_room_index();
         assert!(!s.rooms().iter().any(|r| r.label == "Unassigned"));
         assert_eq!(s.no_room_count(), before + 1);
     }
@@ -1581,6 +1583,7 @@ mod tests {
         notifier.schemas_emitted.clear();
         notifier.schemas_accepted = vec!["notify.send.request@1".to_owned()];
         rt.state.things.push(notifier);
+        rt.state.refresh_room_index();
         rt.state.routine_builder.notify_texts[1] = rune::TextEdit::new("Front door was left open");
         let _ = update(&mut rt.state, Msg::SaveRoutine);
         let saved = rt.state.flows.last().expect("saved routine");
@@ -1787,6 +1790,7 @@ mod tests {
             mk("m6", "/home/hue/rooms/office/desk", "/adapters/hue"),
         ]);
 
+        s.refresh_room_index();
         let rooms = s.rooms();
         let kitchen = rooms
             .iter()
@@ -2525,6 +2529,7 @@ mod tests {
         rt.state.system_tab = crate::state::SystemTab::Rooms;
         rt.state.rooms.layout.home.rooms.push(totem_routines::rooms::LayoutRoom { id: "den".into(), name: "Den".into() });
         rt.state.rooms.layout.hub_rooms = true;
+        rt.state.refresh_room_index();
         let _ = update(&mut rt.state, Msg::Rooms(crate::rooms::RoomsMsg::ArmRemove("den".into())));
         rt.invalidate();
         rt.frame(1.0 / 60.0);
@@ -2691,6 +2696,7 @@ mod tests {
             ("/esphome/lamp-preset".to_owned(), "select@1".to_owned()),
             serde_json::json!({ "option": "eco", "options": ["eco", "comfort", "boost"] }),
         );
+        s.refresh_room_index();
         let mut rt = Runtime::new(s, view::view, (1280.0, 900.0), Env::new(true, 2.0));
         rt.frame(0.0);
         assert!(rt.find("number-/esphome/floor-target").is_some(), "number@1 stepper renders");

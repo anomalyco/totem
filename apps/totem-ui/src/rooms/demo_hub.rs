@@ -50,18 +50,13 @@ fn body_name(body: Option<&Value>) -> Option<String> {
 /// What the person set, as the hub keeps it (a move still in flight is not kept yet), and every
 /// device's place by the shared rule.
 fn hub_view(state: &State) -> (HomeLayout, Vec<(String, Placement)>, Vec<ListedRoom>) {
-    let home = state.rooms.layout.home.clone();
-    let room_names = state.room_names();
+    let mut home = state.rooms.layout.home.clone();
+    home.group_names.clone_from(&totem_routines::Home::layout(state).group_names);
     let placements: Vec<(String, Placement)> = state
         .things
         .iter()
         .filter(|t| state.is_home_row(t))
-        .map(|t| {
-            (
-                t.primary_path.clone(),
-                rooms::place_with_room_names(&t.primary_path, t.owner.as_deref(), &home, &room_names),
-            )
-        })
+        .map(|t| (t.primary_path.clone(), rooms::place(&t.primary_path, t.owner.as_deref(), &home)))
         .collect();
     let listed = rooms::list_rooms(&home, placements.iter().map(|(_, p)| p));
     (home, placements, listed)
@@ -71,18 +66,13 @@ fn device_json(state: &State, home: &HomeLayout, path: &str) -> Value {
     let own = state.own_device_name(path);
     let thing = state.things.iter().find(|t| t.primary_path == path);
     let id = thing.map(|t| t.thing_id.id.clone()).unwrap_or_default();
-    let room_names = state.room_names();
-    let placement = rooms::place_with_room_names(
-        path,
-        thing.and_then(|t| t.owner.as_deref()),
-        home,
-        &room_names,
-    );
+    let placement = rooms::place(path, thing.and_then(|t| t.owner.as_deref()), home);
     json!({
         "id": id,
         "path": path,
         "name": rooms::device_name(path, &own, home),
         "own_name": own,
+        "user_name": home.device_names.get(path),
         "room": placement.room_name(),
         "room_id": placement.room_id(),
         "room_source": placement.source.map(RoomSource::as_str),

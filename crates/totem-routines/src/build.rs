@@ -1,8 +1,6 @@
 //! Turns what the sentence reader understood into a routine, and each action into the request
 //! the hub sends.
 
-use std::collections::BTreeMap;
-
 use serde_json::{Value, json};
 
 use crate::Home;
@@ -436,19 +434,12 @@ pub fn find_target_thing<'a>(
     if wanted.is_empty() {
         return None;
     }
-    let room_names = home.room_names();
     home.things().iter().find(|thing| {
         thing
             .schemas_accepted
             .iter()
             .any(|schema| accepted.contains(&schema.as_str()))
-            && (thing_label_in_with_room_names(thing, home.layout(), &room_names)
-                .eq_ignore_ascii_case(wanted)
-                || crate::same_name::same(
-                    &thing_label_in_with_room_names(thing, home.layout(), &room_names),
-                    wanted,
-                )
-                || crate::rooms::name_of(thing, home.layout()).eq_ignore_ascii_case(wanted)
+            && (crate::same_name::same(&thing_label_in(thing, home.layout()), wanted)
                 || crate::same_name::same(&crate::rooms::name_of(thing, home.layout()), wanted)
                 || thing_label(thing).eq_ignore_ascii_case(wanted)
                 || human_thing_name(&thing.primary_path).eq_ignore_ascii_case(wanted)
@@ -468,31 +459,8 @@ pub fn thing_label(thing: &ThingRecord) -> String {
 /// `"{Room} {Name}"` with the room and name every other place shows ([`crate::rooms`]), or the
 /// name alone for a device in no room.
 pub fn thing_label_in(thing: &ThingRecord, layout: &crate::rooms::HomeLayout) -> String {
-    let room_names = crate::rooms::suggested_room_path(
-        crate::rooms::integration_of(thing.owner.as_deref()),
-        &thing.primary_path,
-    )
-    .and_then(|room_path| {
-        layout
-            .device_names
-            .get(&room_path)
-            .and_then(|raw| crate::rooms::check_name(raw).ok())
-            .map(|name| (room_path, name))
-    })
-    .into_iter()
-    .collect();
-    thing_label_in_with_room_names(thing, layout, &room_names)
-}
-
-/// Like [`thing_label_in`], preferring explicit room display names (such as retained `name@1`
-/// facts on room group Things) over ASCII-slug reconstruction.
-pub fn thing_label_in_with_room_names(
-    thing: &ThingRecord,
-    layout: &crate::rooms::HomeLayout,
-    room_names: &BTreeMap<String, String>,
-) -> String {
     let name = crate::rooms::name_of(thing, layout);
-    match crate::rooms::room_of_with_names(thing, layout, room_names) {
+    match crate::rooms::room_of(thing, layout) {
         Some(room) => crate::rooms::room_and_name(&room, &name),
         None => name,
     }

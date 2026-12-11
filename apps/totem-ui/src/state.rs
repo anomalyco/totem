@@ -60,11 +60,7 @@ impl totem_routines::Home for State {
     /// What the person set, as the hub keeps it, so routines name the rooms and devices every
     /// other place shows.
     fn layout(&self) -> &totem_routines::rooms::HomeLayout {
-        self.rooms.layout.for_routines.as_ref().unwrap_or(&self.rooms.layout.home)
-    }
-
-    fn room_names(&self) -> std::collections::BTreeMap<String, String> {
-        State::room_names(self)
+        self.rooms.layout.room_index.as_ref().map_or(&self.rooms.layout.home, |i| &i.layout)
     }
 
     /// Connected to a hub, the devices are the hub's whole list (each connection reads it
@@ -1308,7 +1304,7 @@ impl State {
             url: config.base_url.clone(),
             token: config.token.clone(),
         };
-        Self {
+        let mut state = Self {
             config,
             home_zone: None,
             app_handle: None,
@@ -1386,7 +1382,9 @@ impl State {
             manage: crate::manage::ManageUi::default(),
             rooms: crate::rooms::Rooms::default(),
             error_logs: crate::error_logs::LocalErrorLogsUi::default(),
-        }
+        };
+        state.refresh_room_index();
+        state
     }
 
     /// `true` while a real hub is out of reach: what Home shows is the last state it reported,
@@ -1451,11 +1449,11 @@ impl State {
     pub fn rooms(&self) -> Vec<RoomNode> {
         let mut out: Vec<RoomNode> = self
             .room_list()
-            .into_iter()
+            .iter()
             .map(|room| RoomNode {
-                key: room.id,
-                label: room.name,
-                count: room.count,
+                key: room.id.clone(),
+                label: room.name.clone(),
+                count: room.device_count,
             })
             .collect();
         let none = self.no_room_count();
@@ -1471,35 +1469,31 @@ impl State {
 
     /// Count of rows Home shows across every room.
     pub fn home_things_count(&self) -> usize {
-        self.things.iter().filter(|t| self.is_home_row(t)).count()
+        self.rooms.layout.room_index.as_ref().map_or(0, |i| i.home_rows.len())
     }
 
     /// `true` when Home gives this Thing its own row. A printer's temperature probes or a
     /// sensor's battery show on their device's row instead, so they are not counted either.
     pub fn is_home_row(&self, thing: &ThingRecord) -> bool {
-        is_home_thing(thing) && !crate::devices::is_folded_into_sibling(self, thing)
+        self.rooms.layout.room_index.as_ref().is_some_and(|i| i.home_rows.contains(&thing.primary_path))
     }
 
     /// Home rows filtered by the selected room and the search, grouped by room in the order
     /// the rail lists rooms, with the devices in no room together last.
     pub fn grouped_things(&self) -> Vec<(String, Vec<&ThingRecord>)> {
         let query = search_key(self.thing_search.text.trim());
-        let index = self.room_index();
         let rooms = self.room_list();
         let mut groups: BTreeMap<Option<String>, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
-            if !index.is_home_row(&thing.primary_path) {
+            if !self.is_home_row(thing) {
                 continue;
             }
-            let room = index.room_id_for_path(&thing.primary_path).map(str::to_owned);
+            let room = self.room_id_for(thing);
             if let Some(key) = &self.selected_room {
                 let in_room = match room.as_deref() {
                     None => key == crate::rooms::NO_ROOM_KEY,
                     Some(id) => {
-                        id == key
-                            || rooms
-                                .iter()
-                                .any(|r| r.id == id && totem_routines::same_name::same(&r.name, key))
+                        id == key || totem_routines::same_name::same(&self.room_name(id), key)
                     }
                 };
                 if !in_room {
@@ -1508,10 +1502,9 @@ impl State {
             }
             let room_label = room
                 .as_deref()
-                .map_or_else(|| crate::rooms::NO_ROOM.to_owned(), |id| index.room_name(id));
+                .map_or_else(|| crate::rooms::NO_ROOM.to_owned(), |id| self.room_name(id));
             if !query.is_empty() {
-                let name_hit =
-                    search_key(&index.device_name(self, &thing.primary_path)).contains(&query);
+                let name_hit = search_key(&self.device_name(&thing.primary_path)).contains(&query);
                 let room_hit = search_key(&room_label).contains(&query);
                 let path_hit = thing.primary_path.to_ascii_lowercase().contains(&query);
                 let schema_hit = thing
@@ -1526,7 +1519,7 @@ impl State {
             groups.entry(room).or_default().push(thing);
         }
         let mut out: Vec<(String, Vec<&ThingRecord>)> = Vec::new();
-        for room in &rooms {
+        for room in rooms {
             if let Some(items) = groups.remove(&Some(room.id.clone())) {
                 out.push((room.name.clone(), items));
             }
@@ -1712,9 +1705,9 @@ impl State {
     pub fn routine_room_options(&self) -> Vec<String> {
         let mut rooms: Vec<String> = self
             .room_list()
-            .into_iter()
-            .filter(|room| room.count > 0)
-            .map(|room| room.name)
+            .iter()
+            .filter(|room| room.device_count > 0)
+            .map(|room| room.name.clone())
             .filter(|label| !is_namespace_noise_label(label))
             .collect();
         rooms.sort();
@@ -4786,13 +4779,7 @@ fn build_routine_proposal(state: &State) -> Option<RoutineProposal> {
         .map(|scene| (scene.id.clone(), scene.name.clone()))
         .collect();
     let outcome =
-        crate::nl_parser::parse_in_home_with_room_names(
-            &sentence,
-            &state.things,
-            &scenes,
-            totem_routines::Home::layout(state),
-            &state.room_names(),
-        );
+        crate::nl_parser::parse_in_home(&sentence, &state.things, &scenes, totem_routines::Home::layout(state));
     let mut proposal = crate::routine_edit::proposal_from(
         &state.routine_builder.spec,
         sentence,
@@ -5607,7 +5594,7 @@ fn trigger_room(state: &State, target: &str) -> Option<String> {
 /// that watches a room says that room's new name after a rename, and its sensor's name once
 /// the room is removed.
 pub(crate) fn refresh_routine_rooms(state: &mut State) {
-    state.rooms.layout.for_routines = Some(crate::rooms::routine_layout(&state.rooms.layout));
+    state.refresh_room_index();
     let fresh: Vec<Option<(String, String, RoutineSpec)>> = state
         .flows
         .iter()
@@ -7100,6 +7087,7 @@ mod tests {
             ..State::default()
         };
         s.things.push(cover_thing(path));
+        s.refresh_room_index();
         s
     }
 
@@ -8067,6 +8055,7 @@ mod tests {
         let mut s = connected_state();
         // Only Sunrise and sunset, so a sunset routine has what it runs from and no device.
         s.things.retain(|thing| thing.primary_path == "/astronomy/sun");
+        s.refresh_room_index();
         let before = s.flows.len();
         let _ = update(&mut s, Msg::OpenNewRoutine);
         // With no discovered Things there is no hardcoded fallback group to offer, so the
@@ -8138,6 +8127,7 @@ mod tests {
             created_at: String::new(),
             mount_timestamps: BTreeMap::new(),
         });
+        s.refresh_room_index();
         assert!(!s.routine_room_options().iter().any(|r| r == "Energy"));
         assert!(!s.routine_room_options().iter().any(|r| r == "Weather"));
         assert!(

@@ -194,8 +194,11 @@ pub struct Device {
     pub id: Uuid,
     /// Current primary path.
     pub path: Path,
-    /// The name a person gave the device, or its own name.
+    /// Display name, including any suffix needed to distinguish siblings.
     pub name: String,
+    /// The exact name the person set, or null when using the integration name.
+    #[serde(default)]
+    pub user_name: Option<String>,
     /// The device's own name, from its integration. Always sent; empty from hubs that
     /// predate rooms.
     #[serde(default)]
