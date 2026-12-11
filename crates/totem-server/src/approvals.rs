@@ -10,6 +10,7 @@
 //! No I/O and no clock: the caller passes `now`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -75,10 +76,10 @@ pub struct TrackedAsk {
 }
 
 /// Asks the server has seen announced, oldest first, bounded by [`MAX_TRACKED_APPROVALS`].
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ApprovalIndex {
-    entries: BTreeMap<Uuid, TrackedAsk>,
-    order: VecDeque<Uuid>,
+    entries: VecDeque<TrackedAsk>,
+    pub(crate) in_flight: InFlightRequests,
     /// What asked for changes not announced yet, by correlation id, oldest first.
     asked: VecDeque<(CorrelationId, AskedBy)>,
 }
@@ -90,6 +91,11 @@ impl ApprovalIndex {
 
     /// Remembers that the change `correlation_id` was asked for by a routine or a scene.
     pub fn asked_by(&mut self, correlation_id: CorrelationId, by: AskedBy) {
+        // The two observer queues can wake the actor in either order.
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.ask.correlation_id == correlation_id) {
+            entry.asked_by = Some(by);
+            return;
+        }
         self.asked.push_back((correlation_id, by));
         while self.asked.len() > MAX_TRACKED_APPROVALS {
             self.asked.pop_front();
@@ -98,53 +104,36 @@ impl ApprovalIndex {
 
     /// Remembers an announced ask, evicting the oldest when full.
     pub fn record(&mut self, ask: GrantAskPayload, announced_at: DateTime<Utc>) {
-        let id = ask.approval_id;
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.ask.approval_id == ask.approval_id) {
+            entry.ask = ask;
+            entry.announced_at = announced_at;
+            return;
+        }
         let asked_by = self
             .asked
             .iter()
             .position(|(correlation_id, _)| *correlation_id == ask.correlation_id)
             .and_then(|at| self.asked.remove(at))
             .map(|(_, by)| by);
-        if self
-            .entries
-            .insert(id, TrackedAsk { ask, announced_at, asked_by })
-            .is_none()
-        {
-            self.order.push_back(id);
-        }
-        while self.order.len() > MAX_TRACKED_APPROVALS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            }
+        self.entries.push_back(TrackedAsk { ask, announced_at, asked_by });
+        if self.entries.len() > MAX_TRACKED_APPROVALS {
+            self.entries.pop_front();
         }
     }
 
     /// Forgets an ask (answered, expired or no longer known to the bus).
     pub fn forget(&mut self, id: Uuid) {
-        if self.entries.remove(&id).is_some() {
-            self.order.retain(|known| *known != id);
-        }
+        self.entries.retain(|entry| entry.ask.approval_id != id);
     }
 
     /// Forgets every ask whose deadline has passed.
     pub fn prune_expired(&mut self, now: DateTime<Utc>) {
-        let expired: Vec<Uuid> = self
-            .entries
-            .values()
-            .filter(|tracked| tracked.ask.expires_at <= now)
-            .map(|tracked| tracked.ask.approval_id)
-            .collect();
-        for id in expired {
-            self.forget(id);
-        }
+        self.entries.retain(|entry| entry.ask.expires_at > now);
     }
 
     /// Remembered asks, oldest first.
     pub fn tracked(&self) -> Vec<TrackedAsk> {
-        self.order
-            .iter()
-            .filter_map(|id| self.entries.get(id).cloned())
-            .collect()
+        self.entries.iter().cloned().collect()
     }
 
     pub fn len(&self) -> usize {
@@ -238,9 +227,9 @@ pub const MAX_IN_FLIGHT_REQUESTS: usize = 4_096;
 /// The bus announces an approval without the request's payload. Remembering what each
 /// in-flight request asked for lets `GET /v1/approvals` say exactly what would change, so a
 /// person (or an app that reconnected) can allow it, not only deny it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct InFlightRequests {
-    entries: BTreeMap<CorrelationId, Value>,
+    entries: BTreeMap<CorrelationId, Arc<Value>>,
 }
 
 impl InFlightRequests {
@@ -255,7 +244,7 @@ impl InFlightRequests {
         {
             return false;
         }
-        self.entries.insert(correlation_id, payload);
+        self.entries.insert(correlation_id, Arc::new(payload));
         true
     }
 
@@ -265,7 +254,7 @@ impl InFlightRequests {
 
     /// The payload the request with this correlation id carried, when it is still in flight.
     pub fn payload(&self, correlation_id: &CorrelationId) -> Option<&Value> {
-        self.entries.get(correlation_id)
+        self.entries.get(correlation_id).map(Arc::as_ref)
     }
 
     pub fn len(&self) -> usize {
@@ -291,8 +280,7 @@ pub fn verified_payload<'a>(
     in_flight: &'a InFlightRequests,
 ) -> Option<&'a Value> {
     let payload = in_flight.payload(&ask.correlation_id)?;
-    (compute_request_payload_hash(ask.thing_id, &ask.schema, payload) == ask.payload_hash)
-        .then_some(payload)
+    matches_hash(ask, payload).then_some(payload)
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -528,17 +516,18 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap() + Duration::seconds(secs)
     }
 
-    fn ask(requester: &str, path: &str, expires: i64) -> GrantAskPayload {
+    fn ask(n: u128, requester: &str, path: &str, expires: i64) -> GrantAskPayload {
+        let id = Uuid::from_u128(n);
         GrantAskPayload {
-            approval_id: Uuid::now_v7(),
-            correlation_id: CorrelationId::mint(),
+            approval_id: id,
+            correlation_id: CorrelationId(id),
             payload_hash: "ab".repeat(32),
             expires_at: at(expires),
             principal: PrincipalId::new(requester).unwrap(),
-            thing_id: ThingId::mint(),
+            thing_id: ThingId { id, generation: 1 },
             path: Path::new(path).unwrap(),
             schema: SchemaName::parse("lock.request@1").unwrap(),
-            request_event_id: EventId::mint(),
+            request_event_id: EventId(id),
             reason: "grant requires explicit human approval".to_owned(),
         }
     }
@@ -557,12 +546,18 @@ mod tests {
     #[test]
     fn the_index_remembers_forgets_prunes_and_stays_bounded() {
         let mut index = ApprovalIndex::new();
-        let first = ask("/principals/agent", "/home/hall/front-door", 60);
-        let second = ask("/principals/agent", "/home/hall/back-door", 600);
+        let first = ask(1, "/principals/agent", "/home/hall/front-door", 60);
+        let second = ask(2, "/principals/agent", "/home/hall/back-door", 600);
         index.record(first.clone(), at(0));
+        let source = AskedBy::Scene("Evening".into());
+        index.asked_by(second.correlation_id, source.clone());
         index.record(second.clone(), at(1));
+        // Independent observer queues can deliver either half of the join first.
+        index.asked_by(first.correlation_id, source.clone());
+        assert_eq!(index.tracked()[0].asked_by.as_ref(), Some(&source));
         index.record(first.clone(), at(2));
         assert_eq!(index.len(), 2);
+        assert!(index.tracked().iter().all(|entry| entry.asked_by.as_ref() == Some(&source)));
         assert_eq!(index.tracked()[0].ask.approval_id, first.approval_id);
 
         index.prune_expired(at(61));
@@ -570,16 +565,17 @@ mod tests {
         index.forget(second.approval_id);
         assert!(index.is_empty());
 
-        for _ in 0..(MAX_TRACKED_APPROVALS + 5) {
-            index.record(ask("/principals/agent", "/home/hall/door", 600), at(0));
+        for n in 0..(MAX_TRACKED_APPROVALS + 5) {
+            index.record(ask(n as u128, "/principals/agent", "/home/hall/door", 600), at(0));
         }
         assert_eq!(index.len(), MAX_TRACKED_APPROVALS);
         assert_eq!(index.tracked().len(), MAX_TRACKED_APPROVALS);
+        assert_eq!(index.tracked()[0].ask.approval_id, Uuid::from_u128(5));
     }
 
     #[test]
     fn asks_are_visible_to_the_requester_and_to_approvers_only() {
-        let pending = ask("/principals/agent", "/home/hall/front-door", 600);
+        let pending = ask(1, "/principals/agent", "/home/hall/front-door", 600);
         let agent = PrincipalId::new("/principals/agent").unwrap();
         let owner = PrincipalId::new("/principals/alex").unwrap();
         let guest = PrincipalId::new("/principals/guest").unwrap();
@@ -634,7 +630,7 @@ mod tests {
             ("/home/hall/front-door", "Front Door"),
         ] {
             let tracked = TrackedAsk {
-                ask: ask("/principals/alex", path, 90),
+                ask: ask(1, "/principals/alex", path, 90),
                 announced_at: at(30),
                 asked_by: None,
             };
@@ -644,7 +640,7 @@ mod tests {
 
     #[test]
     fn the_wire_form_uses_plain_words_and_keeps_the_technical_details() {
-        let pending = ask("/principals/kitchen-agent", "/home/hall/front-door", 90);
+        let pending = ask(1, "/principals/kitchen-agent", "/home/hall/front-door", 90);
         let tracked = TrackedAsk {
             ask: pending.clone(),
             announced_at: at(30),
@@ -739,7 +735,7 @@ mod tests {
     #[test]
     fn only_a_payload_matching_the_hash_is_shown() {
         use serde_json::json;
-        let mut pending = ask("/principals/agent", "/home/hall/front-door", 600);
+        let mut pending = ask(1, "/principals/agent", "/home/hall/front-door", 600);
         let payload = json!({"locked": false});
         pending.payload_hash =
             compute_request_payload_hash(pending.thing_id, &pending.schema, &payload);

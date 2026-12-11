@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
@@ -37,7 +37,7 @@ use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, Causality, CoreError, CorrelationId,
@@ -56,7 +56,7 @@ use totem_protocol::{
 };
 use uuid::Uuid;
 
-use crate::approvals::{ApprovalIndex, InFlightRequests};
+use crate::approvals::ApprovalIndex;
 pub use crate::error_logs::ErrorLogAdmin;
 pub use crate::integration_admin::{AdminError, AdminResult, IntegrationAdmin};
 pub use crate::envelope_io::{EnvelopeIo, EnvelopeListener};
@@ -226,132 +226,113 @@ impl RootBearerAuth {
     }
 }
 
-/// Per-router shared state.
-///
-/// `axum`'s `State` extractor clones this value on *every* request. Both fields are
-/// therefore held behind `Arc` so that clone is two refcount bumps instead of a deep
-/// copy of `AdapterManifest` (several `String`s and `Vec`s) plus the root bearer
-/// capability token.
+/// Per-router handles cloned by Axum on each request.
 #[derive(Clone)]
 struct AppState {
     ctx: Arc<AdapterContext>,
     root_auth: Option<Arc<RootBearerAuth>>,
     ui: Arc<UiAssets>,
-    approvals: Arc<ApprovalTracker>,
+    approvals: Arc<ApprovalActor>,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
     rooms: Option<Arc<rooms::RoomsActor>>,
     error_logs: Option<Arc<dyn ErrorLogAdmin>>,
 }
 
-/// Remembers announced `grant.ask@1` facts so `GET /v1/approvals` can list them later.
-///
-/// The router opens one observer subscription for the announcements when it is built. Its
-/// queue is the buffer: every listing first drains it into the index under the index lock,
-/// so an ask announced before a request is always seen by that request. Up to
-/// [`APPROVAL_WATCH_CAPACITY`] announcements may wait between two listings.
-struct ApprovalTracker {
-    watch: Subscription,
-    /// Which routine or scene each held change belongs to (`routine.asks@1`).
-    asked_for: Subscription,
-    index: Mutex<ApprovalIndex>,
-    /// Payloads of requests received over HTTP that are still waiting for an answer.
-    in_flight: Arc<Mutex<InFlightRequests>>,
+/// The task owns both live subscriptions. Only reader and command handles outlive a request.
+struct ApprovalActor {
+    commands: mpsc::Sender<ApprovalCmd>,
+    index: watch::Receiver<Arc<ApprovalIndex>>,
 }
 
-/// Announcements buffered between two `GET /v1/approvals` calls.
-const APPROVAL_WATCH_CAPACITY: usize = approvals::MAX_TRACKED_APPROVALS;
+enum ApprovalCmd {
+    Track(CorrelationId, serde_json::Value),
+    Untrack(CorrelationId),
+    Refresh(chrono::DateTime<Utc>, oneshot::Sender<()>),
+    Forget(Vec<Uuid>),
+}
 
-impl ApprovalTracker {
-    fn start(ctx: &AdapterContext) -> Self {
-        let watch = ctx.subscribe_observer(
-            RouteFilter::new(
-                GrantTarget::PathGlob(PathGlob::new("/system/bus").expect("static glob valid")),
-                SchemaPattern::Exact(SchemaName::grant_ask()),
-            )
-            .with_retained(false),
-            DeliveryClass::Latest {
-                capacity: APPROVAL_WATCH_CAPACITY,
-            },
-        );
-        let asked_for = ctx.subscribe_observer(
-            RouteFilter::new(
-                GrantTarget::PathGlob(PathGlob::new(approvals::ROUTINES_GLOB).expect("static glob valid")),
-                SchemaPattern::Exact(approvals::routine_asks_schema()),
-            )
-            .with_retained(false),
-            DeliveryClass::Latest {
-                capacity: APPROVAL_WATCH_CAPACITY,
-            },
-        );
-        Self {
-            watch,
-            asked_for,
-            index: Mutex::new(ApprovalIndex::new()),
-            in_flight: Arc::new(Mutex::new(InFlightRequests::new())),
-        }
-    }
-
-    fn in_flight(&self) -> std::sync::MutexGuard<'_, InFlightRequests> {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Remembers a request's payload until the returned guard drops (the call finished or the
-    /// client went away).
-    fn track_request(
-        &self,
-        correlation_id: CorrelationId,
-        payload: serde_json::Value,
-    ) -> InFlightGuard {
-        let tracked = self.in_flight().insert(correlation_id, payload);
-        InFlightGuard {
-            in_flight: Arc::clone(&self.in_flight),
-            correlation_id: tracked.then_some(correlation_id),
-        }
-    }
-
-    /// Locks the index after moving every queued announcement into it.
-    fn index(&self) -> std::sync::MutexGuard<'_, ApprovalIndex> {
-        // A poisoned lock only means a panic mid-update of a plain index; keep serving.
-        let mut index = self
-            .index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Which routine or scene asked is told just before its change is held, so it is read
-        // first and joined to the approval it belongs to.
-        while let Some(delivery) = self.asked_for.try_recv() {
-            if let Some((correlation_id, asked_by)) = approvals::asked_by(&delivery.event) {
-                index.asked_by(correlation_id, asked_by);
-            }
-        }
-        while let Some(delivery) = self.watch.try_recv() {
-            match serde_json::from_value::<GrantAskPayload>(delivery.event.payload) {
-                Ok(ask) => index.record(ask, delivery.event.timestamp),
-                Err(err) => {
-                    tracing::debug!(error = %err, "ignoring unreadable approval announcement");
+impl ApprovalActor {
+    fn start([asks, routines]: [Subscription; 2]) -> Self {
+        let (commands, mut rx) = mpsc::channel(2 * approvals::MAX_IN_FLIGHT_REQUESTS + 1);
+        let (published, index) = watch::channel(Arc::new(ApprovalIndex::new()));
+        tokio::spawn(async move {
+            use ApprovalCmd::*;
+            let observe = |sub: &Subscription, event: Event| {
+                if sub.is_lagged() {
+                    tracing::warn!(schema = %event.schema, dropped = sub.dropped_count(),
+                        "missed approval announcements; keeping the newest available");
+                    sub.clear_lagged();
                 }
+                if event.schema == SchemaName::grant_ask() {
+                    match serde_json::from_value::<GrantAskPayload>(event.payload) {
+                        Ok(ask) => published.send_modify(|i| Arc::make_mut(i).record(ask, event.timestamp)),
+                        Err(err) => tracing::debug!(error = %err, "ignoring unreadable approval announcement"),
+                    }
+                } else if let Some((id, by)) = approvals::asked_by(&event) {
+                    published.send_modify(|i| Arc::make_mut(i).asked_by(id, by));
+                }
+            };
+            loop {
+                tokio::select! {
+                    Some(d) = routines.recv() => observe(&routines, d.event),
+                    Some(d) = asks.recv() => observe(&asks, d.event),
+                    command = rx.recv() => match command {
+                        None => break,
+                        Some(Track(id, payload)) => published.send_modify(|i| {
+                            Arc::make_mut(i).in_flight.insert(id, payload);
+                        }),
+                        Some(Untrack(id)) => published.send_modify(|i| Arc::make_mut(i).in_flight.remove(&id)),
+                        Some(Forget(ids)) => published.send_modify(|i| {
+                            for id in ids { Arc::make_mut(i).forget(id); }
+                        }),
+                        Some(Refresh(now, done)) => {
+                            // A GET can win the select immediately after publication. Drain
+                            // one queue's worth per source so live traffic can't starve it.
+                            for sub in [&routines, &asks] {
+                                for _ in 0..approvals::MAX_TRACKED_APPROVALS {
+                                    let Some(d) = sub.try_recv() else { break };
+                                    observe(sub, d.event);
+                                }
+                            }
+                            published.send_modify(|i| Arc::make_mut(i).prune_expired(now));
+                            let _ = done.send(());
+                        }
+                    }
+                }
+                tokio::task::consume_budget().await;
             }
-        }
-        index
+        });
+        Self { commands, index }
+    }
+
+    async fn snapshot(&self, now: chrono::DateTime<Utc>) -> Result<Arc<ApprovalIndex>, ApiError> {
+        let (done, ready) = oneshot::channel();
+        self.commands.send(ApprovalCmd::Refresh(now, done)).await.map_err(ApiError::internal)?;
+        ready.await.map_err(ApiError::internal)?;
+        Ok(self.index.borrow().clone())
+    }
+
+    // Reserve cleanup before dispatch: cancellation cannot await a full mailbox in Drop.
+    fn track_request(&self, id: CorrelationId, payload: serde_json::Value) -> Option<InFlightGuard<'_>> {
+        let mut slots = self.commands.try_reserve_many(2).ok()?;
+        slots.next()?.send(ApprovalCmd::Track(id, payload));
+        Some(InFlightGuard(slots.next(), id))
     }
 }
 
-/// Forgets an in-flight request when its `POST /v1/requests` call ends, however it ends.
-struct InFlightGuard {
-    in_flight: Arc<Mutex<InFlightRequests>>,
-    correlation_id: Option<CorrelationId>,
-}
+struct InFlightGuard<'a>(Option<mpsc::Permit<'a, ApprovalCmd>>, CorrelationId);
 
-impl Drop for InFlightGuard {
+impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        if let Some(correlation_id) = self.correlation_id.take() {
-            self.in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&correlation_id);
+        if let Some(slot) = self.0.take() {
+            slot.send(ApprovalCmd::Untrack(self.1));
         }
     }
+}
+
+fn approval_filters() -> [RouteFilter; 2] {
+    [("/system/bus", SchemaName::grant_ask()), (approvals::ROUTINES_GLOB, approvals::routine_asks_schema())]
+        .map(|(path, schema)| path_filter(path, SchemaPattern::Exact(schema)).with_retained(false))
 }
 
 /// Bus grants the HTTP adapter needs for its hub-wide views: reading integration status
@@ -361,38 +342,12 @@ impl Drop for InFlightGuard {
 /// and approvals stay empty.
 pub fn hub_view_grants() -> Vec<Grant> {
     let me = PrincipalId::new("/adapters/http-server").expect("static principal valid");
-    vec![
-        Grant::new(
-            me.clone(),
-            BusAction::Receive,
-            GrantTarget::PathGlob(
-                PathGlob::new(integrations::INTEGRATIONS_GLOB).expect("static glob valid"),
-            ),
-            SchemaPattern::Exact(
-                SchemaName::parse(integrations::INTEGRATION_STATUS_SCHEMA)
-                    .expect("static schema valid"),
-            ),
-            GrantEffect::Allow,
-            PrincipalId::root(),
-        ),
-        Grant::new(
-            me.clone(),
-            BusAction::Receive,
-            GrantTarget::PathGlob(PathGlob::new("/system/bus").expect("static glob valid")),
-            SchemaPattern::Exact(SchemaName::grant_ask()),
-            GrantEffect::Allow,
-            PrincipalId::root(),
-        ),
-        // Which routine or scene a change waiting for approval belongs to.
-        Grant::new(
-            me.clone(),
-            BusAction::Receive,
-            GrantTarget::PathGlob(PathGlob::new(approvals::ROUTINES_GLOB).expect("static glob valid")),
-            SchemaPattern::Exact(approvals::routine_asks_schema()),
-            GrantEffect::Allow,
-            PrincipalId::root(),
-        ),
-    ]
+    let integrations = integration_filter();
+    std::iter::once(integrations)
+        .chain(approval_filters())
+        .map(|filter| Grant::new(me.clone(), BusAction::Receive, filter.target, filter.schema,
+            GrantEffect::Allow, PrincipalId::root()))
+        .collect()
 }
 
 /// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`, with no web app.
@@ -436,7 +391,9 @@ fn build_router_inner(
     rooms: Option<Arc<dyn RoomsStore>>,
     error_logs: Option<Arc<dyn ErrorLogAdmin>>,
 ) -> Router {
-    let approvals = Arc::new(ApprovalTracker::start(&ctx));
+    let approvals = Arc::new(ApprovalActor::start(approval_filters().map(|filter| {
+        ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: approvals::MAX_TRACKED_APPROVALS })
+    })));
     let state = AppState {
         ctx: Arc::new(ctx),
         root_auth: root_auth.map(Arc::new),
@@ -645,6 +602,7 @@ impl Adapter for ServerAdapter {
     }
 }
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -1143,12 +1101,11 @@ fn drain_retained(sub: Subscription) -> Vec<Event> {
     events
 }
 
-fn retained_filter(glob: &str, schema: SchemaPattern) -> RouteFilter {
+fn path_filter(glob: &str, schema: SchemaPattern) -> RouteFilter {
     RouteFilter::new(
         GrantTarget::PathGlob(PathGlob::new(glob).expect("static glob valid")),
         schema,
     )
-    .with_retained(true)
 }
 
 fn snapshot_delivery() -> DeliveryClass {
@@ -1157,10 +1114,9 @@ fn snapshot_delivery() -> DeliveryClass {
     }
 }
 
-fn integration_status_pattern() -> SchemaPattern {
-    SchemaPattern::Exact(
-        SchemaName::parse(integrations::INTEGRATION_STATUS_SCHEMA).expect("static schema valid"),
-    )
+fn integration_filter() -> RouteFilter {
+    let schema = SchemaName::parse(integrations::INTEGRATION_STATUS_SCHEMA).expect("static schema valid");
+    path_filter(integrations::INTEGRATIONS_GLOB, SchemaPattern::Exact(schema))
 }
 
 fn integrations_from_events(events: &[Event]) -> Vec<totem_protocol::IntegrationStatus> {
@@ -1173,10 +1129,7 @@ fn integrations_from_events(events: &[Event]) -> Vec<totem_protocol::Integration
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     // Unauthenticated, so it reads as the HTTP adapter itself (see `hub_view_grants`).
-    let sub = state.ctx.subscribe_observer(
-        retained_filter(integrations::INTEGRATIONS_GLOB, integration_status_pattern()),
-        snapshot_delivery(),
-    );
+    let sub = state.ctx.subscribe_observer(integration_filter(), snapshot_delivery());
     let list = integrations_from_events(&drain_retained(sub));
     let counts = integrations::integration_counts(&list);
     Json(HealthResponse {
@@ -1194,18 +1147,12 @@ async fn handle_list_integrations(
 ) -> Result<Json<IntegrationsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let sub = session
-        .subscribe(
-            retained_filter(integrations::INTEGRATIONS_GLOB, integration_status_pattern()),
-            snapshot_delivery(),
-        )
+        .subscribe(integration_filter(), snapshot_delivery())
         .map_err(ApiError::from_core)?;
     let integrations = integrations_from_events(&drain_retained(sub));
     // An empty list for a token that may not read them must not read as "none set up".
     let hidden = integrations.is_empty() && {
-        let hub = state.ctx.subscribe_observer(
-            retained_filter(integrations::INTEGRATIONS_GLOB, integration_status_pattern()),
-            snapshot_delivery(),
-        );
+        let hub = state.ctx.subscribe_observer(integration_filter(), snapshot_delivery());
         !integrations_from_events(&drain_retained(hub)).is_empty()
     };
     Ok(Json(IntegrationsResponse { integrations, hidden }))
@@ -1218,7 +1165,7 @@ fn session_devices(
 ) -> Result<Vec<totem_protocol::Device>, ApiError> {
     let records = session.list_paths().map_err(ApiError::from_core)?;
     let sub = session
-        .subscribe(retained_filter("/**", SchemaPattern::Any), snapshot_delivery())
+        .subscribe(path_filter("/**", SchemaPattern::Any), snapshot_delivery())
         .map_err(ApiError::from_core)?;
     let mut retained: devices::RetainedState = BTreeMap::new();
     // The parts of integrations that say they cannot reach their device, and since when.
@@ -1244,10 +1191,7 @@ fn session_devices(
     // The integrations the hub runs, so a device lists its integration's id rather than the
     // name of one instance. A caller who may not read them sees the owner's own name.
     let integration_ids: Vec<String> = session
-        .subscribe(
-            retained_filter(integrations::INTEGRATIONS_GLOB, integration_status_pattern()),
-            snapshot_delivery(),
-        )
+        .subscribe(integration_filter(), snapshot_delivery())
         .map(|sub| {
             integrations_from_events(&drain_retained(sub))
                 .into_iter()
@@ -1304,81 +1248,60 @@ async fn handle_list_approvals(
     headers: HeaderMap,
 ) -> Result<Json<ApprovalsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
-    let now = Utc::now();
+    let tracked = state.approvals.snapshot(Utc::now()).await?.tracked();
     let grants = session.list_grants().map_err(ApiError::from_core)?;
-    let tracked = {
-        let mut index = state.approvals.index();
-        index.prune_expired(now);
-        index.tracked()
-    };
-    // A device is named in an approval as everywhere else: by the name the person gave it,
-    // else its retained `name@1` / friendly device name, falling back to its path segment.
-    let layout = rooms::current_layout(&state).await;
-    let device_names: BTreeMap<String, String> = if tracked.is_empty() {
-        BTreeMap::new()
-    } else {
-        session_devices(&session, &layout)
-            .map(|devices| {
-                devices
-                    .into_iter()
-                    .map(|device| (device.path.as_str().to_owned(), device.name))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
     let mut approvals = Vec::new();
+    if tracked.is_empty() {
+        return Ok(Json(ApprovalsResponse { approvals }));
+    }
+
+    let layout = rooms::current_layout(&state).await;
+    let device_names: BTreeMap<_, _> = session_devices(&session, &layout)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|device| (device.path.as_str().to_owned(), device.name))
+        .collect();
+    let mut stale = Vec::new();
     for mut entry in tracked {
         // The bus's pending table is the truth; the index only names candidates.
-        match session
-            .pending_ask(entry.ask.approval_id)
-            .map_err(ApiError::from_core)?
-        {
-            Some(live) => {
-                if approvals::visible_to(&live, session.principal(), &grants, now) {
-                    entry.ask = live;
-                    // What the bus holds is what would be sent; a request that came over HTTP
-                    // is also remembered here. Either is shown only when it hashes to the
-                    // approval's `payload_hash`.
-                    let held = session
-                        .pending_ask_payload(entry.ask.approval_id)
-                        .map_err(ApiError::from_core)?;
-                    let payload = held
-                        .filter(|payload| approvals::matches_hash(&entry.ask, payload))
-                        .or_else(|| {
-                            let in_flight = state.approvals.in_flight();
-                            approvals::verified_payload(&entry.ask, &in_flight).cloned()
-                        });
-                    let mut pending = approvals::to_pending_approval(&entry, payload.as_ref());
-                    // Who asked, by the name their access was given rather than one made from
-                    // its id.
-                    if let Some(name) = match state.rooms.as_ref() {
-                        Some(rooms) if !pending.principal.is_root() => rooms.store.person_name(&pending.principal).await,
-                        _ => None,
-                    } {
-                        let generic = approvals::requester_text(&pending.principal);
-                        if pending.requested_by == generic {
-                            pending.requested_by.clone_from(&name);
-                        }
-                        pending.reason = pending
-                            .reason
-                            .replace(&format!("activated by {generic}."), &format!("activated by {name}."));
-                    }
-                    pending.device_name = device_names
-                        .get(pending.device_path.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            totem_routines::rooms::device_name(
-                                pending.device_path.as_str(),
-                                &pending.device_name,
-                                &layout,
-                            )
-                            .to_owned()
-                        });
-                    approvals.push(pending);
-                }
-            }
-            None => state.approvals.index().forget(entry.ask.approval_id),
+        let id = entry.ask.approval_id;
+        let Some(live) = session.pending_ask(id).map_err(ApiError::from_core)? else {
+            stale.push(id);
+            continue;
+        };
+        let now = Utc::now();
+        if live.expires_at <= now || !approvals::visible_to(&live, session.principal(), &grants, now) {
+            continue;
         }
+        entry.ask = live;
+        // Both the bus payload and the HTTP fallback must match the live ask.
+        let payload = session.pending_ask_payload(id).map_err(ApiError::from_core)?
+            .filter(|payload| approvals::matches_hash(&entry.ask, payload))
+            .or_else(|| {
+                let index = state.approvals.index.borrow().clone();
+                approvals::verified_payload(&entry.ask, &index.in_flight).cloned()
+            });
+        let mut pending = approvals::to_pending_approval(&entry, payload.as_ref());
+        let name = match state.rooms.as_ref() {
+            Some(rooms) if !pending.principal.is_root() => rooms.store.person_name(&pending.principal).await,
+            _ => None,
+        };
+        if let Some(name) = name {
+            let generic = approvals::requester_text(&pending.principal);
+            if pending.requested_by == generic {
+                pending.requested_by.clone_from(&name);
+            }
+            pending.reason = pending.reason
+                .replace(&format!("activated by {generic}."), &format!("activated by {name}."));
+        }
+        let path = pending.device_path.as_str();
+        pending.device_name = device_names.get(path).cloned().unwrap_or_else(|| {
+            totem_routines::rooms::device_name(path, &pending.device_name, &layout).to_owned()
+        });
+        approvals.push(pending);
+    }
+    if !stale.is_empty() {
+        let _ = state.approvals.commands.send(ApprovalCmd::Forget(stale)).await;
     }
     Ok(Json(ApprovalsResponse { approvals }))
 }
@@ -1822,6 +1745,77 @@ async fn handle_submit_approval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn approvals_drain_without_readers_and_survive_lag_and_cancellation() {
+        use chrono::DateTime;
+        use serde_json::json;
+        use totem_core::{EventBus, EventId, Provenance, Route, Schema};
+
+        let bus = EventBus::new("approvals");
+        bus.grants().set_policy_active(true);
+        let flow = PrincipalId::new(approvals::ROUTINES_GLOB).unwrap();
+        let path = Path::new(flow.as_str()).unwrap();
+        let command = SchemaName::parse("switch.request@1").unwrap();
+        let metadata = approvals::routine_asks_schema();
+        for schema in [&command, &metadata] {
+            bus.schemas().register(Schema::new(schema.clone(), json!({}))).unwrap();
+        }
+        let thing_id = bus.paths().register(path.clone(), vec![metadata.clone()], vec![command.clone()]).unwrap();
+        for grant in hub_view_grants() {
+            bus.grants().add_grant(grant).unwrap();
+        }
+        for (action, effect) in [(BusAction::Emit, GrantEffect::Allow), (BusAction::Request, GrantEffect::Ask)] {
+            bus.grants().add_grant(Grant::new(flow.clone(), action, GrantTarget::Thing(thing_id),
+                SchemaPattern::Any, effect, PrincipalId::root())).unwrap();
+        }
+        let actor = ApprovalActor::start(approval_filters().map(|filter| bus.subscribe(Route::observer(
+            ServerAdapter::default_manifest().principal, SubscriberClass::Standard, filter,
+            DeliveryClass::Latest { capacity: 1 },
+        ))));
+        let mut updates = actor.index.clone();
+        let event = |id, schema, kind, payload| Event {
+            id: EventId(Uuid::from_u128(id)), thing_id, path: path.clone(), schema, kind, payload,
+            timestamp: DateTime::UNIX_EPOCH, emitter: flow.clone(), idempotency_key: None,
+            provenance: Provenance::from_origin(Origin::Adapter),
+            causality: Causality { trace_id: Uuid::from_u128(id), caused_by: None, hop_count: 16, visited_buses: vec![] },
+        };
+        let request = |n| bus.request(event(n, command.clone(), EventKind::Request {
+            correlation_id: CorrelationId(Uuid::from_u128(n)), deadline_ms: 10_000,
+        }, json!({"step": n})));
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut first = Box::pin(request(1));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            let initial = updates.wait_for(|index| index.len() == 1).await.unwrap().clone();
+            let id = CorrelationId(Uuid::from_u128(1));
+            bus.emit(event(4, metadata, EventKind::Fact,
+                json!({"correlation_id": id, "scene_name": "Evening"}))).unwrap();
+            drop(updates.wait_for(|i| i.tracked()[0].asked_by.is_some()).await.unwrap());
+            assert!(initial.tracked()[0].asked_by.is_none(), "published snapshots are immutable");
+
+            // Overflow the one-slot queue before the actor can run, then immediately list.
+            let mut second = Box::pin(request(2));
+            let mut third = Box::pin(request(3));
+            assert!(futures_util::poll!(&mut second).is_pending());
+            assert!(futures_util::poll!(&mut third).is_pending());
+            let guard = actor.track_request(id, json!({"step": 1})).unwrap();
+            let snapshot = actor.snapshot(DateTime::UNIX_EPOCH).await.unwrap();
+            let asks = snapshot.tracked();
+            assert_eq!(asks.len(), 2);
+            assert_eq!(asks[1].ask.correlation_id, CorrelationId(Uuid::from_u128(3)));
+            assert!(approvals::verified_payload(&asks[0].ask, &snapshot.in_flight).is_some());
+
+            let full = actor.commands.try_reserve_many(actor.commands.capacity()).unwrap();
+            drop(guard);
+            drop(full);
+            let next = actor.snapshot(DateTime::UNIX_EPOCH).await.unwrap();
+            assert!(next.in_flight.is_empty());
+            drop(actor);
+            while updates.changed().await.is_ok() {}
+            assert_eq!(bus.route_count(), 0);
+        }).await.expect("approval actor stalled");
+    }
 
     #[test]
     fn a_relayed_request_is_audited_and_its_root_token_is_refused() {
