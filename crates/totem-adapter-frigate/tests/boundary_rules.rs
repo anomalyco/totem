@@ -233,6 +233,8 @@ const SHELL_STRUCTURALLY_FORBIDDEN: &[&str] = &[
     "fn normalize_box",
     "fn slugify_segment",
     "fn deterministic_uuid",
+    "Mutex<FrigateReducer>",
+    "Mutex<ReolinkSession>",
 ];
 
 /// The functions the pure decision layer's production region must actually define.
@@ -660,7 +662,7 @@ fn shell_actually_drives_the_pure_reducer() {
     let source = read("src/adapter.rs");
     for needle in [
         "FrigateReducer::new",
-        "shell.step(",
+        "reducer.reduce(",
         "FrigateInput::PollTick",
         "FrigateInput::FrigateConfigBody",
         "FrigateInput::FrigateStatsBody",
