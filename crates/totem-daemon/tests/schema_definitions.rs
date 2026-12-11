@@ -414,11 +414,11 @@ fn sources_with(history: totem_adapter_sdk::schemas::CameraEventHistory) -> Vec<
             "WLED",
             totem_adapter_wled::schemas::wled_schemas(),
         ),
-        source(
-            "totem-adapter-zigbee",
-            "Zigbee",
-            totem_adapter_zigbee::schemas::zigbee_schemas(),
-        ),
+        source("totem-adapter-zigbee", "Zigbee", {
+            let mut all = totem_adapter_zigbee::schemas::zigbee_schemas();
+            all.extend(totem_adapter_zigbee::schemas::native_zigbee_schemas());
+            all
+        }),
         source(
             "totem-adapter-zwave",
             "Z-Wave",
@@ -742,6 +742,30 @@ impl Code {
             }
         }
         names
+    }
+}
+
+#[test]
+fn zigbee_walk_includes_both_z2m_and_native_schemas() {
+    let sources = sources();
+    let zigbee = sources
+        .iter()
+        .find(|source| source.dir == "totem-adapter-zigbee")
+        .expect("Zigbee source");
+    let walked: BTreeSet<String> = zigbee
+        .schemas
+        .iter()
+        .map(|schema| schema.name.to_string())
+        .collect();
+    for expected in totem_adapter_zigbee::schemas::zigbee_schemas()
+        .into_iter()
+        .chain(totem_adapter_zigbee::schemas::native_zigbee_schemas())
+    {
+        assert!(
+            walked.contains(expected.name.as_str()),
+            "Zigbee walk is missing `{}`",
+            expected.name
+        );
     }
 }
 

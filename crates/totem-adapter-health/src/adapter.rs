@@ -47,7 +47,7 @@ use totem_adapter_sdk::totem_core::{
 };
 
 use crate::config::HealthConfig;
-use crate::core::{battery_percent_from_payload, HealthAuditorReducer, HealthOutput};
+use crate::core::{battery_reading_from_payload, HealthAuditorReducer, HealthOutput};
 use crate::error::{HealthError, HealthResult};
 use crate::schemas::{
     self, battery_replaced_request_name, battery_summary_name, BatteryReplacedRequest,
@@ -134,15 +134,23 @@ impl HealthState {
         let mut outputs = Vec::new();
 
         if event.schema == schemas::battery_level_name() {
-            match battery_percent_from_payload(&event.payload) {
-                Some(percent) => match reducer.observe_battery(path, percent, event.timestamp) {
-                    Ok(battery_outputs) => outputs.extend(battery_outputs),
-                    Err(err) => {
-                        tracing::warn!(path, error = %err, "ignored invalid battery reading");
+            match battery_reading_from_payload(&event.payload) {
+                Some(reading) => {
+                    match reducer.observe_battery_reading(path, reading, event.timestamp) {
+                        Ok(battery_outputs) => outputs.extend(battery_outputs),
+                        Err(err) => {
+                            tracing::warn!(path, error = %err, "ignored invalid battery reading");
+                        }
                     }
-                },
+                }
                 None => {
-                    tracing::debug!(path, "battery@1 payload carries no usable percentage");
+                    tracing::debug!(
+                        path,
+                        "battery@1 payload carries no usable percentage or low-battery status"
+                    );
+                    if reducer.is_watched(path) {
+                        outputs.extend(reducer.observe_watch(path, event.timestamp));
+                    }
                 }
             }
         } else if reducer.is_watched(path) {
