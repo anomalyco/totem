@@ -126,6 +126,8 @@ const PURE_PANIC_FORBIDDEN: &[&str] = &[
 /// Tokens that would mean `src/adapter.rs` re-derives the Hue model or encodes a CLIP v2
 /// payload itself instead of delegating to the pure core.
 const SHELL_FORBIDDEN: &[&str] = &[
+    "Mutex",
+    "RwLock",
     "ClipLightUpdate::switch",
     "ClipLightUpdate::brightness",
     "ClipLightUpdate::color_temp",

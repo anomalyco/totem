@@ -157,7 +157,7 @@ async fn hue_publishes_utf8_name_facts_for_rooms_lights_sensors_and_scenes() {
         ]),
     );
 
-    let (base_url, _bridge) = start_dynamic_bridge(map).await;
+    let (base_url, bridge) = start_dynamic_bridge(map).await;
     let harness = TestHarness::new();
 
     let hue = HueAdapter::build(HueAdapterConfig::new(base_url, APP_KEY)).unwrap();
@@ -194,6 +194,23 @@ async fn hue_publishes_utf8_name_facts_for_rooms_lights_sensors_and_scenes() {
     assert_eq!(scene_name.payload, json!({ "name": "Kväll" }));
 
     harness.shutdown();
+
+    // A supervisor can restart the same app without a path store. Keep allocations,
+    // but wait for this run's discovery even when the previous one was ready.
+    bridge.collections.lock().get_mut("light").unwrap()[0]["metadata"]["name"] = json!("Renamed");
+    let restarted = TestHarness::new();
+    restarted.mount_app(hue.app()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), hue.wait_discovered())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(restarted.bus().paths().resolve(&Path::new("/hue/rooms/k-k/caf-lamp").unwrap()).is_some());
+    let name = restarted
+        .next_fact_matching("/hue/rooms/k-k/caf-lamp", names::name(), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(name.payload, json!({ "name": "Renamed" }));
+    restarted.shutdown();
 }
 
 #[tokio::test]
@@ -261,7 +278,6 @@ async fn hue_persists_rid_to_path_allocations_across_restart_and_rename() {
 
     // Stop the adapter and retire its Things cleanly (preserving ThingId memory in the bus).
     assert!(harness.supervisor().stop_adapter(&principal));
-    tokio::time::sleep(Duration::from_millis(30)).await;
     harness.supervisor().retire_owned_things(&principal).unwrap();
     harness.drain_events();
 

@@ -58,7 +58,8 @@ struct MockHueBridge {
     device_put_overrides: Arc<Mutex<std::collections::BTreeMap<String, (StatusCode, Value)>>>,
     sse_tx: broadcast::Sender<String>,
     sse_connected: Arc<Notify>,
-    sse_active_count: Arc<std::sync::atomic::AtomicUsize>,
+    accent_put: Arc<Notify>,
+    release_put: Arc<Notify>,
 }
 
 impl MockHueBridge {
@@ -70,7 +71,8 @@ impl MockHueBridge {
             device_put_overrides: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             sse_tx,
             sse_connected: Arc::new(Notify::new()),
-            sse_active_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            accent_put: Arc::new(Notify::new()),
+            release_put: Arc::new(Notify::new()),
         }
     }
 
@@ -92,13 +94,6 @@ impl MockHueBridge {
     }
 
     async fn wait_sse_connected(&self) {
-        if self
-            .sse_active_count
-            .load(std::sync::atomic::Ordering::SeqCst)
-            > 0
-        {
-            return;
-        }
         tokio::time::timeout(Duration::from_secs(3), self.sse_connected.notified())
             .await
             .expect("Hue adapter SSE stream did not connect within 3s");
@@ -245,6 +240,12 @@ async fn start_mock_hue_bridge() -> (String, MockHueBridge) {
                         resource_id: id.clone(),
                         body,
                     });
+                    if id == LIGHT_ACCENT_ID {
+                        st.accent_put.notify_one();
+                        tokio::time::timeout(Duration::from_secs(2), st.release_put.notified())
+                            .await
+                            .expect("the delete must be processed while the PUT is in flight");
+                    }
                     Json(json!({
                         "errors": [],
                         "data": [{ "rid": id, "rtype": "light" }]
@@ -309,9 +310,7 @@ async fn start_mock_hue_bridge() -> (String, MockHueBridge) {
                     return code.into_response();
                 }
                 let rx = st.sse_tx.subscribe();
-                st.sse_active_count
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                st.sse_connected.notify_waiters();
+                st.sse_connected.notify_one();
 
                 let stream = stream::unfold(rx, |mut rx| async move {
                     loop {
@@ -593,37 +592,45 @@ async fn hue_live_sse_push_emits_normalized_facts_and_handles_add_and_delete() {
         .unwrap();
     assert_eq!(added_br.payload, json!({ "level": 0.6 }));
 
-    bridge.push_sse(json!([
-        {
-            "id": "ev-del-1",
-            "type": "delete",
-            "data": [{
-                "id": LIGHT_ACCENT_ID,
-                "type": "light"
-            }]
+    // The bridge holds the PUT open until the Fact following the deletion arrives.
+    let accent = "/hue/rooms/zone-beta/accent-lamp";
+    let (response, ()) = tokio::join!(
+        harness.request(accent, schemas::switch(), json!({ "on": false })),
+        async {
+            tokio::time::timeout(Duration::from_secs(2), bridge.accent_put.notified())
+                .await
+                .unwrap();
+            bridge.push_sse(json!([
+                {
+                    "id": "ev-del-1", "type": "delete",
+                    "data": [{ "id": LIGHT_ACCENT_ID, "type": "light" }]
+                },
+                {
+                    "id": "ev-update-2", "type": "update",
+                    "data": [{ "id": LIGHT_DESK_ID, "type": "light", "on": { "on": false } }]
+                }
+            ]));
+            let marker = harness
+                .next_fact_matching(
+                    "/hue/rooms/zone-alpha/desk-lamp",
+                    schemas::switch(),
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
+            assert_eq!(marker.payload, json!({ "on": false }));
+            bridge.release_put.notify_one();
         }
-    ]));
-
-    // Wait briefly for delete frame processing, then confirm requests return resource_not_found.
-    let mut deleted_ok = false;
-    for _ in 0..20 {
-        let resp = harness
-            .request(
-                "/hue/rooms/zone-beta/accent-lamp",
-                schemas::switch(),
-                json!({ "on": false }),
-            )
-            .await
-            .unwrap();
-        if resp.schema == schemas::adapter_error() {
-            let err: AdapterErrorPayload = serde_json::from_value(resp.payload).unwrap();
-            assert_eq!(err.code, "resource_not_found");
-            deleted_ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(deleted_ok, "expected deleted light to return resource_not_found");
+    );
+    assert_eq!(response.unwrap().payload, json!({ "on": false }));
+    let resp = harness
+        .request(accent, schemas::switch(), json!({ "on": true }))
+        .await
+        .unwrap();
+    assert_eq!(resp.schema, schemas::adapter_error());
+    let err: AdapterErrorPayload = serde_json::from_value(resp.payload).unwrap();
+    assert_eq!(err.code, "resource_not_found");
+    assert_eq!(bridge.take_puts().len(), 1);
 
     harness.shutdown();
 }
