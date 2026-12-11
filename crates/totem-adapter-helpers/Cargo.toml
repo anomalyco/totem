@@ -8,7 +8,6 @@ description = "Virtual switches, numbers, counters, timers, groups and meters fo
 
 [dependencies]
 chrono.workspace = true
-parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -8,7 +8,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, HealthReport, SdkError, SdkResult};
@@ -134,22 +133,22 @@ pub fn build_adapter(config: HelpersConfig) -> SdkResult<Arc<AdapterApp>> {
         builder = timer::install_with_store(builder, cfg, max_clock_skew_secs, Arc::clone(&store))?;
     }
     for cfg in &expanded_groups {
-        builder = groups::install_with_limiter(builder, cfg, Arc::clone(&fanout))?;
+        builder = groups::install_with_limiter(builder, cfg, Arc::clone(&fanout), &store)?;
     }
     for cfg in &config.utility_meters {
-        builder = utility_meter::install(builder, cfg, max_clock_skew_secs)?;
+        builder = utility_meter::install(builder, cfg, max_clock_skew_secs, &store)?;
     }
     for cfg in &config.aggregate_sensors {
-        builder = aggregate_sensor::install(builder, cfg)?;
+        builder = aggregate_sensor::install(builder, cfg, &store)?;
     }
 
-    let dep_graph = Arc::new(Mutex::new(proxy::DependencyGraph::from_config(&config)));
+    store.graph(proxy::DependencyGraph::from_config(&config));
     for cfg in &config.proxies {
         let parsed = cfg.parse().map_err(SdkError::from)?;
         for trait_spec in &parsed.traits {
             builder = builder.register_schema(trait_spec.schema_descriptor());
         }
-        builder = proxy::install_with_graph(builder, &parsed, Arc::clone(&dep_graph))?;
+        builder = proxy::install(builder, &parsed, &store)?;
     }
 
     Ok(Arc::new(builder.build()?))

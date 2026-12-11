@@ -76,24 +76,15 @@
 //! triggering event to inherit from; the `reset` Request answers with
 //! [`RequestContext::emit_typed_fact_caused_by`], which is already causal.
 //!
-//! # Concurrency
-//!
-//! An update and its emit happen inside **one** `parking_lot` guard: read, apply, build the
-//! state, emit, and only then release (see `apply_and_publish`). `emit` is synchronous and
-//! non-blocking and the bus never calls back into adapter code, so holding the guard across it
-//! is safe; no `.await` ever happens under the guard. Doing it in one critical section is what
-//! keeps the retained Fact consistent: the source observer, the tick observer and the reset
-//! handler can no longer publish snapshots out of order, which used to leave a stale retained
-//! Fact that deduplication then suppressed.
+//! The engine processes each observation and publication together. Only an accepted
+//! Fact clears the pending reading, so the next observation retries a failed emit.
 //!
 //! [`ThingHandle::emit_typed_caused_by`]: totem_adapter_sdk::ThingHandle::emit_typed_caused_by
 //! [`RequestContext::emit_typed_fact_caused_by`]: totem_adapter_sdk::RequestContext::emit_typed_fact_caused_by
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
-use parking_lot::Mutex;
 use serde_json::Value;
 use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{
@@ -104,6 +95,7 @@ use totem_adapter_sdk::totem_core::{DeliveryClass, EventId, EventKind, SchemaNam
 use crate::config::{parse_path, trusted_tick_now, validate_name, METER_RESET_FRACTION};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, MeterCycle};
+use crate::store::HelperStore;
 
 /// The source a utility meter totals: an energy counter, or a power reading it counts over
 /// time.
@@ -599,7 +591,7 @@ impl MeterAccumulator {
     }
 }
 
-/// What one locked update-and-publish attempt did.
+/// What one update-and-publish attempt did.
 #[derive(Debug)]
 enum PublishOutcome {
     /// The state changed and the bus accepted the Fact; the snapshot is now published.
@@ -611,22 +603,13 @@ enum PublishOutcome {
     Rejected(SdkError),
 }
 
-/// Applies `change` to the accumulator and publishes the resulting state, all inside ONE
-/// `parking_lot` guard.
-///
-/// The guard spans read → apply → build the state → emit → release. That is deliberate:
-/// `ThingHandle::emit_*` is synchronous and non-blocking (the bus only validates the event and
-/// enqueues it into route queues) and the bus never calls back into adapter code, so emitting
-/// under the guard cannot deadlock and no `.await` ever happens under it. What it buys is that
-/// the source observer, the tick observer and the reset handler can no longer publish snapshots
-/// out of order, so the retained Fact can never be left stale by a reordered emit.
-///
+/// Apply and publish in one engine turn.
 /// `needs_publish` is cleared only when `emit` returned `Ok`. A Fact the bus refuses (exhausted
 /// hop budget on a derived emit, rate limit, revoked grant) therefore leaves the snapshot
 /// pending, and the next trigger publishes it instead of treating the refused emit as
 /// published.
 fn apply_and_publish<F>(
-    accumulator: &Mutex<MeterAccumulator>,
+    guard: &mut MeterAccumulator,
     unit: &str,
     change: impl FnOnce(&mut MeterAccumulator) -> bool,
     emit: F,
@@ -634,8 +617,7 @@ fn apply_and_publish<F>(
 where
     F: FnOnce(&schemas::UtilityMeterState) -> SdkResult<EventId>,
 {
-    let mut guard = accumulator.lock();
-    let changed = change(&mut guard);
+    let changed = change(guard);
     if !changed && !guard.needs_publish {
         return PublishOutcome::Unchanged;
     }
@@ -650,15 +632,6 @@ where
             PublishOutcome::Rejected(err)
         }
     }
-}
-
-/// Wall-clock time the source observer advances the accumulator with.
-///
-/// A metered source must never be able to move the meter into another cycle by stamping its
-/// own Fact, so the delivery's emitter-supplied `event.timestamp` is deliberately *not* used
-/// here: only this adapter's own trusted clock decides which cycle a reading belongs to.
-fn source_observed_at() -> DateTime<Utc> {
-    totem_adapter_sdk::totem_core::monotonic_utc_now()
 }
 
 /// Derives the tick's wall-clock time from its payload, falling back to the event timestamp.
@@ -717,6 +690,7 @@ pub fn install(
     builder: AdapterAppBuilder,
     cfg: &UtilityMeterConfig,
     max_clock_skew_secs: i64,
+    store: &Arc<HelperStore>,
 ) -> SdkResult<AdapterAppBuilder> {
     // Mirror `timer::install`: a direct caller must not be able to re-open the window (i64::MAX
     // trusts every tick) or close it entirely (0 or negative refuses every tick).
@@ -737,11 +711,14 @@ pub fn install(
     let meter_path = cfg.path.clone();
     let source_path = cfg.source_path.clone();
 
-    let accumulator = Arc::new(Mutex::new(MeterAccumulator::for_source(
-        cfg.cycle,
-        cfg.source,
-        totem_adapter_sdk::totem_core::monotonic_utc_now(),
-    )));
+    let accumulator = store.helper(
+        &cfg.path,
+        MeterAccumulator::for_source(
+            cfg.cycle,
+            cfg.source,
+            totem_adapter_sdk::totem_core::monotonic_utc_now(),
+        ),
+    );
 
     let builder = builder
         .mount_thing(
@@ -769,21 +746,17 @@ pub fn install(
                 );
                 return Ok(());
             };
-            // Emitted while the guard is held, and recorded as published only when the bus
-            // accepted it: a refused initial Fact must be retried by the first reading rather
-            // than mistaken for published state. `emit_typed` is synchronous and the bus never
-            // re-enters adapter code, so holding the guard is safe.
-            let mut guard = accumulator.lock();
-            let state = guard.state(unit);
-            match thing.emit_typed(&state) {
-                Ok(_) => guard.needs_publish = false,
-                Err(err) => {
-                    guard.needs_publish = true;
-                    tracing::warn!(path = %meter_path, error = %err, "Could not publish a utility meter's first reading");
+            accumulator.update(move |guard, _| {
+                let state = guard.state(unit);
+                match thing.emit_typed(&state) {
+                    Ok(_) => guard.needs_publish = false,
+                    Err(err) => {
+                        guard.needs_publish = true;
+                        tracing::warn!(path = %meter_path, error = %err, "Could not publish a utility meter's first reading");
+                    }
                 }
-            }
-            drop(guard);
-            Ok(())
+                Ok(())
+            }).await
         }
     });
 
@@ -798,29 +771,18 @@ pub fn install(
         move |req: RequestContext<()>, payload: schemas::UtilityMeterRequest| {
             let accumulator = Arc::clone(&request_accumulator);
             async move {
-                match payload.action {
-                    schemas::MeterAction::Reset => {
-                        // Reset and its emit share one guard, so the reset state cannot be
-                        // overtaken by a concurrent source or tick update. The emit is
-                        // synchronous and never re-enters adapter code.
-                        let mut guard = accumulator.lock();
-                        guard.reset();
-                        let state = guard.state(unit);
-                        match req.emit_typed_fact_caused_by(&state) {
-                            Ok(_) => {
-                                guard.needs_publish = false;
-                                drop(guard);
-                                HandlerResponse::typed(&state)
-                            }
-                            Err(err) => {
-                                // The bus refused the Fact, so the reset is not published; the
-                                // snapshot stays pending and the next reading retries it.
-                                drop(guard);
-                                Err(err)
-                            }
-                        }
-                    }
-                }
+                accumulator
+                    .update(move |meter, _| {
+                        let schemas::MeterAction::Reset = payload.action;
+                        let mut trial = meter.clone();
+                        trial.reset();
+                        let state = trial.state(unit);
+                        req.emit_typed_fact_caused_by(&state)?;
+                        trial.needs_publish = false;
+                        *meter = trial;
+                        HandlerResponse::typed(&state)
+                    })
+                    .await
             }
         },
     )?;
@@ -893,17 +855,14 @@ pub fn install(
                         // Advance with this adapter's own wall clock, never with the delivery's
                         // timestamp: a source must not be able to roll the meter into another
                         // cycle by stamping its own Fact.
-                        let at = source_observed_at();
-                        // Update and emit inside ONE guard, and emit as a child of the source
-                        // Fact so trace, hop budget and provenance survive instead of the meter
-                        // Fact becoming a fresh root. A refused emit leaves the snapshot
-                        // unpublished, so the next reading retries it.
-                        let outcome = apply_and_publish(
-                            &accumulator,
+                        let at = totem_adapter_sdk::totem_core::monotonic_utc_now();
+                        let thing = thing.clone();
+                        let outcome = accumulator.update(move |acc, _| Ok(apply_and_publish(
+                            acc,
                             unit,
                             |acc| acc.observe(value, at),
                             |state| thing.emit_typed_caused_by(&delivery.event, state),
-                        );
+                        ))).await?;
                         if let PublishOutcome::Rejected(err) = outcome {
                             tracing::warn!(
                                 path = %meter_path,
@@ -924,12 +883,10 @@ pub fn install(
     let tick_meter_path = meter_path;
     // One flag per meter instance: the first implausible tick is worth a warning, the rest are
     // noise and go to `debug` (every one is still refused either way).
-    let implausible_warned = Arc::new(AtomicBool::new(false));
-    let tick_implausible_warned = Arc::clone(&implausible_warned);
     let builder = builder.on_run(move |rt: AdapterRuntime<()>| {
         let accumulator = Arc::clone(&tick_accumulator);
         let meter_path = tick_meter_path.clone();
-        let implausible_warned = Arc::clone(&tick_implausible_warned);
+        let mut implausible_warned = false;
         async move {
             let Some(thing) = rt.thing(&meter_path) else {
                 tracing::error!(
@@ -970,7 +927,7 @@ pub fn install(
                         let Some(now) =
                             trusted_tick_now(candidate, wall, max_clock_skew_secs)
                         else {
-                            if !implausible_warned.swap(true, Ordering::Relaxed) {
+                            if !std::mem::replace(&mut implausible_warned, true) {
                                 tracing::warn!(
                                     path = %delivery.event.path,
                                     tick = %candidate,
@@ -989,15 +946,13 @@ pub fn install(
                             }
                             continue;
                         };
-                        // Update and emit inside ONE guard, and emit as a child of the tick Fact
-                        // so trace, hop budget and provenance survive. A refused emit leaves the
-                        // snapshot unpublished, so the next tick or reading retries it.
-                        let outcome = apply_and_publish(
-                            &accumulator,
+                        let thing = thing.clone();
+                        let outcome = accumulator.update(move |acc, _| Ok(apply_and_publish(
+                            acc,
                             unit,
                             |acc| acc.advance(now),
                             |state| thing.emit_typed_caused_by(&delivery.event, state),
-                        );
+                        ))).await?;
                         if let PublishOutcome::Rejected(err) = outcome {
                             tracing::warn!(
                                 path = %meter_path,
@@ -1544,12 +1499,12 @@ mod tests {
     #[test]
     fn a_refused_emit_is_retried_by_the_next_trigger() {
         let now = at(2026, 3, 15, 12);
-        let acc = Mutex::new(MeterAccumulator::new(MeterCycle::Daily, now));
-        let published = Arc::new(Mutex::new(Vec::new()));
+        let mut acc = MeterAccumulator::new(MeterCycle::Daily, now);
+        let mut published = Vec::new();
 
         // The first emit is refused by the bus (exhausted hop budget on a derived emit).
         let refused = apply_and_publish(
-            &acc,
+            &mut acc,
             "kWh",
             |a| a.observe(100.0, now),
             |_state| Err(SdkError::handler("emit_refused", "bus refused the Fact")),
@@ -1559,72 +1514,56 @@ mod tests {
         // A trigger that changes nothing still republishes, because the snapshot was never
         // recorded as published.
         let retried = {
-            let sink = Arc::clone(&published);
+            let sink = &mut published;
             apply_and_publish(
-                &acc,
+                &mut acc,
                 "kWh",
                 |_a| false,
                 move |state| {
-                    sink.lock().push(state.total);
+                    sink.push(state.total);
                     Ok(EventId::mint())
                 },
             )
         };
         assert!(matches!(retried, PublishOutcome::Published));
-        assert_eq!(*published.lock(), vec![0.0]);
+        assert_eq!(published, vec![0.0]);
 
         // Once published, a trigger that changes nothing emits nothing at all.
-        let unchanged = apply_and_publish(&acc, "kWh", |_a| false, |_state| Ok(EventId::mint()));
+        let unchanged = apply_and_publish(&mut acc, "kWh", |_a| false, |_state| Ok(EventId::mint()));
         assert!(matches!(unchanged, PublishOutcome::Unchanged));
-        assert_eq!(*published.lock(), vec![0.0]);
+        assert_eq!(published, vec![0.0]);
     }
 
     #[test]
     fn a_successful_publish_clears_the_pending_snapshot() {
         let now = at(2026, 3, 15, 12);
-        let acc = Mutex::new(MeterAccumulator::new(MeterCycle::Daily, now));
-        let published = Arc::new(Mutex::new(Vec::new()));
+        let mut acc = MeterAccumulator::new(MeterCycle::Daily, now);
+        let mut published = Vec::new();
 
         let outcome = {
-            let sink = Arc::clone(&published);
+            let sink = &mut published;
             apply_and_publish(
-                &acc,
+                &mut acc,
                 "kWh",
                 |a| a.observe(10.0, now),
                 move |state| {
-                    sink.lock().push(state.last_source_value);
+                    sink.push(state.last_source_value);
                     Ok(EventId::mint())
                 },
             )
         };
         assert!(matches!(outcome, PublishOutcome::Published));
-        assert_eq!(*published.lock(), vec![Some(10.0)]);
+        assert_eq!(published, vec![Some(10.0)]);
 
         // A small regression reports no change, and nothing is pending, so nothing is emitted.
-        let outcome = apply_and_publish(
-            &acc,
-            "kWh",
-            |a| a.observe(9.99, now),
-            |_state| Ok(EventId::mint()),
-        );
+        let outcome =
+            apply_and_publish(&mut acc, "kWh", |a| a.observe(9.99, now), |_state| Ok(EventId::mint()));
         assert!(matches!(outcome, PublishOutcome::Unchanged));
-        assert_eq!(*published.lock(), vec![Some(10.0)]);
+        assert_eq!(published, vec![Some(10.0)]);
     }
 
     #[test]
     fn the_source_observer_advances_on_wall_clock_time() {
-        // `source_observed_at` must be this adapter's own clock, never a delivery timestamp:
-        // a metered source cannot be allowed to choose which cycle its reading lands in.
-        let before = Utc::now();
-        let observed = source_observed_at();
-        let after = Utc::now();
-        // `monotonic_utc_now` may sit a hair ahead of `Utc::now` under concurrency, so allow a
-        // second of slack while still proving it is wall-clock time.
-        assert!(
-            observed >= before - Duration::seconds(1) && observed <= after + Duration::seconds(1),
-            "source_observed_at must track wall-clock time, got {observed}"
-        );
-
         // The accumulator only ever sees the instant it is handed, so a source Fact stamped
         // days ahead cannot move the cycle: the observer hands it wall-clock time.
         let now = at(2026, 3, 15, 12);
@@ -1639,7 +1578,7 @@ mod tests {
 
     #[test]
     fn a_small_backwards_step_does_not_rewind_the_cycle() {
-        let now = chrono::Utc::now();
+        let now = at(2026, 3, 15, 12);
         let mut acc = MeterAccumulator::new(MeterCycle::Daily, now);
         assert!(acc.observe(100.0, now));
         assert!(acc.observe(110.0, now));
@@ -1657,7 +1596,7 @@ mod tests {
 
     #[test]
     fn a_cycle_pinned_far_in_the_future_still_recovers() {
-        let now = chrono::Utc::now();
+        let now = at(2026, 3, 15, 12);
         let mut acc = MeterAccumulator::new(MeterCycle::Daily, now);
         assert!(acc.observe(100.0, now));
         let pinned = now + chrono::Duration::days(30);

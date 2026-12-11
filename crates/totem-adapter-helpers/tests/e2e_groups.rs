@@ -212,7 +212,7 @@ async fn light_group_reports_all_on_false_while_a_member_is_unknown() {
 
 #[tokio::test]
 async fn light_group_fans_a_switch_request_out_to_every_member() {
-    let fixture = light_group_fixture().await;
+    let mut fixture = light_group_fixture().await;
 
     let event = fixture
         .harness
@@ -244,7 +244,7 @@ async fn light_group_fans_a_switch_request_out_to_every_member() {
 
 #[tokio::test]
 async fn light_group_fans_a_brightness_request_out_to_every_member() {
-    let fixture = light_group_fixture().await;
+    let mut fixture = light_group_fixture().await;
 
     let event = fixture
         .harness
@@ -276,7 +276,7 @@ async fn light_group_fan_out_does_not_emit_an_optimistic_state_fact() {
             vec![switch(), brightness()],
         )
         .expect("the orphan member thing registers");
-    let (stub_app, stub_state, _stub_principal) =
+    let (stub_app, mut stub_state, _stub_principal) =
         common::stub_device("stub-devices", "/home/outside", &[LAMP_A])
             .expect("stub device builds");
     let group = GroupConfig::new(
@@ -332,7 +332,7 @@ async fn fan_out_reports_per_member_failure_without_failing_the_whole_request() 
             vec![switch(), brightness()],
         )
         .expect("the orphan member thing registers");
-    let (stub_app, stub_state, _stub_principal) =
+    let (stub_app, mut stub_state, _stub_principal) =
         common::stub_device("stub-devices", "/home/outside", &[LAMP_A])
             .expect("stub device builds");
     let group = GroupConfig::new(
@@ -395,7 +395,7 @@ async fn group_fan_out_is_bounded_but_drops_no_member() {
         .collect::<Vec<_>>();
     let group = GroupConfig::new(GROUP, "All Outside Lights", GroupKind::Light, members);
 
-    let fixture = fixture(group, &path_refs).await;
+    let mut fixture = fixture(group, &path_refs).await;
 
     let event = fixture
         .harness
@@ -430,7 +430,7 @@ async fn switch_group_aggregates_and_fans_out() {
         GroupKind::Switch,
         vec![GroupMember::switch(LAMP_A), GroupMember::switch(LAMP_B)],
     );
-    let fixture = fixture(group, &[LAMP_A, LAMP_B]).await;
+    let mut fixture = fixture(group, &[LAMP_A, LAMP_B]).await;
 
     let initial = common::expect_fact(&fixture.harness, SWITCH_GROUP, group_switch()).await;
     assert_eq!(initial["member_count"], json!(2), "{initial}");
@@ -773,7 +773,7 @@ async fn a_member_sent_but_not_answered_in_time_is_reported_as_not_answering_nev
     let harness = TestHarness::new();
     // The lamps take longer to answer than the caller gives the group: each one acts, but its
     // answer comes after the group must reply.
-    let (stub_app, stub_state, _stub_principal) = common::stub_device_with_delay(
+    let (stub_app, mut stub_state, _stub_principal) = common::stub_device_with_delay(
         "stub-devices",
         "/home/outside",
         &[LAMP_A, LAMP_B],
