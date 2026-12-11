@@ -5,7 +5,7 @@
 //! disclosure.
 
 use rune::{El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant};
 use rune_theme_opencode::icons;
 
 use crate::protocol::short_digest;
@@ -14,7 +14,7 @@ use crate::state::{
 };
 use crate::view::controls::pill_action_button;
 use crate::view::{
-    error_banner, signal_danger, signal_ok, signal_warn, ty_device_title, ty_mono,
+    Kit, error_banner, signal_danger, signal_ok, signal_warn, ty_device_title, ty_mono,
     ty_mono_sm, ty_overline, workspace_header,
 };
 
@@ -53,7 +53,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
-        .px(super::page_gutter())
+        .px(k.page_gutter())
         .py(24.0)
         .gap(16.0);
 
@@ -116,7 +116,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
     // Counted from the hub's own expiry, so the home's time zone never changes it.
     let expires = item.expires_ms.map_or_else(
         || format!("expires at {}", s.clock_at_home(&item.ask.expires_at)),
-        |at| crate::approval_words::expires_in(at, s.clock_ms.unwrap_or_else(crate::store::now_ms)),
+        |at| crate::approval_words::expires_in(at, s.clock_ms),
     );
     let answers = s.may_answer_approvals() && !item.asked_by_me;
     let is_tainted = item.provenance.is_tainted_llm();
@@ -136,7 +136,7 @@ fn request_card(s: &State, k: &Kit, dark: bool, item: &PendingApproval) -> El {
         .gap(8.0)
         .child({
             // A phone-width card puts where and until when under the headline, so neither is cut.
-            let narrow = super::is_narrow();
+            let narrow = k.narrow;
             let headline = text(&item.headline).font(ty_device_title()).color(k.c.text_base);
             let head = row()
                 .center_y()

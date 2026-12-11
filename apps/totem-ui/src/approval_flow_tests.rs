@@ -145,20 +145,23 @@ fn an_approval_says_when_it_expires_and_leaves_once_it_has() {
     assert_eq!(crate::approval_words::timestamp_ms("2026-12-06T02:24:10Z"), Some(1_796_523_850_000));
 
     let mut s = signed_in("/principals/root");
+    s.clock_ms = T0;
     let effects = update(
         &mut s,
         Msg::ApprovalsLoaded(vec![hub_listed("soon", "Alex", FAMILY, T0 + 30_000), hub_listed("later", "Sam", FAMILY, T0 + 300_000)]),
     );
     assert!(
-        effects.iter().any(|e| matches!(e, Effect::ScheduleClock { .. })),
+        effects.iter().any(|e| matches!(e, Effect::ScheduleClock { delay_ms: 1_000 })),
         "a waiting approval keeps the clock going: {effects:?}"
     );
-    let effects = update(&mut s, Msg::ClockTick(T0 + 31_000));
+    s.clock_ms = T0 + 31_000;
+    let effects = update(&mut s, Msg::ClockTick);
     let ids: Vec<&str> = s.approvals.iter().map(|a| a.ask.approval_id.as_str()).collect();
     assert_eq!(ids, ["later"], "the expired one is gone");
-    assert_eq!(s.clock_ms, Some(T0 + 31_000));
-    assert!(effects.iter().any(|e| matches!(e, Effect::ScheduleClock { .. })));
-    let effects = update(&mut s, Msg::ClockTick(T0 + 300_000));
+    assert_eq!(s.clock_ms, T0 + 31_000);
+    assert!(effects.iter().any(|e| matches!(e, Effect::ScheduleClock { delay_ms: 15_000 })));
+    s.clock_ms = T0 + 300_000;
+    let effects = update(&mut s, Msg::ClockTick);
     assert!(s.approvals.is_empty());
     assert!(!effects.iter().any(|e| matches!(e, Effect::ScheduleClock { .. })), "nothing left to count down");
 }

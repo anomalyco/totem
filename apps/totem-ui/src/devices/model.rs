@@ -37,6 +37,7 @@ pub struct DeviceFacts<'a> {
     pub unit: TempUnit,
     /// The home's time zone, which every time of day on a row is read in.
     pub zone: Option<&'a crate::activity::HomeZone>,
+    pub utc_offset_minutes: i32,
 }
 
 impl<'a> DeviceFacts<'a> {
@@ -847,10 +848,7 @@ fn battery_view(f: &DeviceFacts<'_>) -> Option<BatteryView> {
 
 /// The time of day of `ts` in the home's zone, or this computer's when the hub has not said.
 fn at_home(f: &DeviceFacts<'_>, ts: &str) -> String {
-    match f.zone {
-        Some(zone) => crate::protocol::human_time_12h_at(ts, zone.offset_for(ts)),
-        None => human_time_12h(ts),
-    }
+    human_time_12h(ts, f.zone, f.utc_offset_minutes, false)
 }
 
 fn presence(f: &DeviceFacts<'_>, kind: DeviceKind, detail: &Detail) -> Presence {

@@ -31,6 +31,7 @@ serde_json = "1"
 totem-routines = { path = "../../crates/totem-routines" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ureq = { version = "2.12", features = ["json"] }
 # Reads the hub's own configuration to find its access token on the same computer.
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }

@@ -750,7 +750,7 @@ fn activity_reads_days_in_the_homes_time_zone_and_tells_a_routine_that_did_not_r
         s.filtered_events().iter().all(|ev| ev.schema != "home.time_zone@1"),
         "the zone is the hub's own bookkeeping"
     );
-    assert_eq!(crate::protocol::human_time_12h_at("2026-12-05T17:58:25Z", home.offset_for("2026-12-05T17:58:25Z")), "11:58 PM");
+    assert_eq!(s.clock_at_home("2026-12-05T17:58:25Z"), "11:58 PM");
 
     let mut missed = base;
     missed.id = "0196a1ee-0000-7000-8000-0000000000b2".to_owned();

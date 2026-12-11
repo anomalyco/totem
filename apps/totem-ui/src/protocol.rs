@@ -469,63 +469,6 @@ pub fn short_timestamp(ts: &str) -> String {
     ts.chars().take(16).collect()
 }
 
-/// Cached local UTC offset in minutes (positive east of UTC, negative west of UTC).
-/// Uses UTC (`0`) in unit tests so snapshot assertions remain deterministic across machines.
-pub(crate) fn local_utc_offset_minutes() -> i32 {
-    #[cfg(test)]
-    {
-        0
-    }
-    #[cfg(all(not(test), target_arch = "wasm32"))]
-    {
-        -(js_sys::Date::new_0().get_timezone_offset() as i32)
-    }
-    #[cfg(all(not(test), not(target_arch = "wasm32")))]
-    {
-        static OFFSET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-        *OFFSET.get_or_init(|| {
-            let out = std::process::Command::new("date").arg("+%z").output().ok();
-            let raw = out
-                .as_ref()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                .unwrap_or_default();
-            parse_tz_offset_hhmm(&raw).unwrap_or(0)
-        })
-    }
-}
-
-#[cfg(all(not(test), not(target_arch = "wasm32")))]
-fn parse_tz_offset_hhmm(raw: &str) -> Option<i32> {
-    let bytes = raw.as_bytes();
-    if bytes.len() < 5 {
-        return None;
-    }
-    let sign = match bytes[0] {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let hours: i32 = raw.get(1..3)?.parse().ok()?;
-    let mins: i32 = raw.get(3..5)?.parse().ok()?;
-    Some(sign * (hours * 60 + mins))
-}
-
-fn parse_local_hms(ts: &str) -> Option<(u32, u32, u32)> {
-    let hms = short_timestamp(ts);
-    let mut parts = hms.split(':');
-    let hour24: i32 = parts.next()?.parse().ok()?;
-    let min: i32 = parts.next()?.parse().ok()?;
-    let sec: u32 = parts
-        .next()
-        .and_then(|s| s.get(..2).unwrap_or(s).parse().ok())
-        .unwrap_or(0);
-    let is_utc = ts.ends_with('Z') || ts.ends_with('z') || ts.ends_with("+00:00");
-    let offset = if is_utc { local_utc_offset_minutes() } else { 0 };
-    let total_mins = (hour24 * 60 + min + offset).rem_euclid(24 * 60);
-    Some(((total_mins / 60) as u32, (total_mins % 60) as u32, sec))
-}
-
 /// Normalizes an RFC 3339 timestamp into a strictly comparable `(YYYY-MM-DDTHH:MM:SS, nanos)`
 /// key so variable fractional precision (`...13Z` vs `...13.5Z` vs `...13.500000Z`) never
 /// mis-sorts events lexicographically.
@@ -553,66 +496,48 @@ pub fn timestamp_sort_key(ts: &str) -> (&str, u32) {
     }
 }
 
-/// Formats an RFC 3339 timestamp into calm 12-hour local human time (e.g. `"8:36 AM"`).
-pub fn human_time_12h(ts: &str) -> String {
-    let Some((hour24, min, _)) = parse_local_hms(ts) else {
-        return short_timestamp(ts);
-    };
-    let suffix = if hour24 >= 12 { "PM" } else { "AM" };
-    let hour12 = match hour24 % 12 {
-        0 => 12,
-        h => h,
-    };
-    format!("{hour12}:{min:02} {suffix}")
+fn format_12h(minutes: i64, seconds: Option<u32>) -> String {
+    let local = minutes.rem_euclid(1_440);
+    let (hour, min) = (local / 60, local % 60);
+    let suffix = if hour >= 12 { "PM" } else { "AM" };
+    let hour = (hour + 11) % 12 + 1;
+    match seconds {
+        Some(sec) => format!("{hour}:{min:02}:{sec:02} {suffix}"),
+        None => format!("{hour}:{min:02} {suffix}"),
+    }
 }
 
-/// 12-hour time of an RFC 3339 timestamp in a zone `offset_min` minutes east of UTC.
-pub fn human_time_12h_at(ts: &str, offset_min: i32) -> String {
-    let Some(minute) = crate::activity::utc_minutes(ts) else {
-        return short_timestamp(ts);
+/// The home's time at the event. Without a home zone, apply the device offset only
+/// to UTC timestamps, leaving other local times as written.
+pub fn human_time_12h(ts: &str, zone: Option<&crate::activity::HomeZone>, offset: i32, seconds: bool) -> String {
+    if let Some(zone) = zone {
+        let Some(minute) = crate::activity::utc_minutes(ts) else {
+            return short_timestamp(ts);
+        };
+        let sec = if seconds {
+            let Some(sec) = ts.get(17..19).and_then(|s| s.parse().ok()) else {
+                return short_timestamp(ts);
+            };
+            Some(sec)
+        } else {
+            None
+        };
+        return format_12h(minute + i64::from(zone.offset_at_minute(minute)), sec);
+    }
+    let hms = short_timestamp(ts);
+    let mut parts = hms.split(':');
+    let mut number = || parts.next()?.parse::<i64>().ok();
+    let (Some(hour), Some(min)) = (number(), number()) else {
+        return hms;
     };
-    let local = (minute + i64::from(offset_min)).rem_euclid(1_440);
-    let (hour24, min) = (local / 60, local % 60);
-    let suffix = if hour24 >= 12 { "PM" } else { "AM" };
-    let hour12 = match hour24 % 12 {
-        0 => 12,
-        h => h,
-    };
-    format!("{hour12}:{min:02} {suffix}")
+    let sec = seconds.then(|| parts.next().and_then(|s| s.get(..2).unwrap_or(s).parse().ok()).unwrap_or(0));
+    let utc = ts.ends_with(['Z', 'z']) || ts.ends_with("+00:00");
+    format_12h(hour * 60 + min + if utc { i64::from(offset) } else { 0 }, sec)
 }
 
 /// 12-hour local time of a Unix millisecond instant (e.g. `"2:54 PM"`).
-pub fn human_time_12h_from_ms(ms: u64) -> String {
-    let secs = (ms / 1000) % 86_400;
-    human_time_12h(&format!("1970-01-01T{:02}:{:02}:{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60))
-}
-
-/// 12-hour time with seconds of an RFC 3339 timestamp in a zone `offset_min` minutes east of UTC.
-pub fn human_time_12h_secs_at(ts: &str, offset_min: i32) -> String {
-    let (Some(minute), Some(sec)) = (crate::activity::utc_minutes(ts), ts.get(17..19).and_then(|s| s.parse::<u32>().ok())) else {
-        return short_timestamp(ts);
-    };
-    let local = (minute + i64::from(offset_min)).rem_euclid(1_440);
-    let (hour24, min) = (local / 60, local % 60);
-    let suffix = if hour24 >= 12 { "PM" } else { "AM" };
-    let hour12 = match hour24 % 12 {
-        0 => 12,
-        h => h,
-    };
-    format!("{hour12}:{min:02}:{sec:02} {suffix}")
-}
-
-/// Formats an RFC 3339 timestamp into 12-hour local human time with seconds (e.g. `"8:36:14 AM"`).
-pub fn human_time_12h_secs(ts: &str) -> String {
-    let Some((hour24, min, sec)) = parse_local_hms(ts) else {
-        return short_timestamp(ts);
-    };
-    let suffix = if hour24 >= 12 { "PM" } else { "AM" };
-    let hour12 = match hour24 % 12 {
-        0 => 12,
-        h => h,
-    };
-    format!("{hour12}:{min:02}:{sec:02} {suffix}")
+pub fn human_time_12h_from_ms(ms: u64, offset_min: i32) -> String {
+    format_12h((ms / 60_000) as i64 + i64::from(offset_min), None)
 }
 
 /// Pretty-prints JSON and wraps unbroken string runs (like 64-char SHA-256 hashes)

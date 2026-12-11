@@ -4,7 +4,7 @@
 //! in words first, then the one action that moves it on.
 
 use rune::{Color, El, ImageFilter, TextStyle, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Switch, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::integrations::IntegrationStatus;
@@ -18,7 +18,7 @@ use crate::state::{Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::integrations::{back_link, loading_line, quiet_block, send, state_color};
 use crate::view::system::{card, hairline};
-use crate::view::{is_narrow, signal_danger, ty_mono_strong, ty_overline, ty_section_title};
+use crate::view::{Kit, signal_danger, ty_mono_strong, ty_overline, ty_section_title};
 
 /// The hub's key for a choice of the serial ports it sees (Insteon's modem).
 const SERIAL_PORT_KEY: &str = "serial_port";
@@ -530,7 +530,7 @@ pub(super) fn add_page(s: &State, k: &Kit, dark: bool) -> El {
             ]))
         }
         AddStage::Pairing(view) => column.child(pairing_view(k, dark, adding, view, steps.len())),
-        AddStage::Added(status) => column.child(added_view(k, dark, entry, status.as_ref())),
+        AddStage::Added(status) => column.child(added_view(k, dark, entry, status.as_ref(), s.clock_ms)),
     }
 }
 
@@ -670,9 +670,8 @@ fn pairing_view(k: &Kit, dark: bool, adding: &Adding, view: &PairingView, steps:
         .child(actions(buttons))
 }
 
-fn added_view(k: &Kit, dark: bool, entry: &CatalogEntry, status: Option<&serde_json::Value>) -> El {
+fn added_view(k: &Kit, dark: bool, entry: &CatalogEntry, status: Option<&serde_json::Value>, now: u64) -> El {
     let status = status.and_then(crate::manage::wire::status_of);
-    let now = crate::store::now_ms();
     let state_line = status.as_ref().map(|st| {
         row()
             .key("added-state")
@@ -733,7 +732,7 @@ pub(super) fn details_page(s: &State, k: &Kit, dark: bool) -> El {
 
     let mut column = page("details-page")
         .child(back_link(k, "details-back", "Integrations", ManageMsg::ShowList))
-        .child(details_header(k, &name, status.as_ref()));
+        .child(details_header(k, &name, status.as_ref(), s.clock_ms));
 
     let read_only = details.settings.ready().is_some_and(IntegrationSettings::read_only)
         || entry.is_some_and(|e| e.state == crate::manage::wire::EntryState::AddedInConfigFile);
@@ -841,8 +840,7 @@ pub(super) fn details_page(s: &State, k: &Kit, dark: bool) -> El {
     )
 }
 
-fn details_header(k: &Kit, name: &str, status: Option<&IntegrationStatus>) -> El {
-    let now = crate::store::now_ms();
+fn details_header(k: &Kit, name: &str, status: Option<&IntegrationStatus>, now: u64) -> El {
     let detail = status.and_then(|st| st.detail(now));
     col()
         .key("details-header")
@@ -1029,8 +1027,8 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, _dark: bool) -> El {
             column = column.child(loading_line(k, "apple-home-loading", "Getting the code from the hub"));
         }
         Load::Failed(message) => column = column.child(quiet_block(k, "apple-home-failed", message, None)),
-        Load::Ready(pairing) => {
-            let narrow = is_narrow();
+        Load::Ready((pairing, pixels)) => {
+            let narrow = k.narrow;
             let code = col()
                 .key("apple-home-code")
                 .gap(10.0)
@@ -1056,7 +1054,7 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, _dark: bool) -> El {
                     .w_full()
                     .wrap(),
                 );
-            let qr = qr_tile(k, &pairing.setup_uri);
+            let qr = pixels.as_ref().map(|pixels| qr_tile(k, pixels));
             let layout = if narrow {
                 col().w_full().gap(18.0).children(qr).child(code)
             } else {
@@ -1069,51 +1067,14 @@ pub(super) fn apple_home_page(s: &State, k: &Kit, _dark: bool) -> El {
 }
 
 /// The QR code as dark modules on a white tile (scanners need the light quiet zone).
-fn qr_tile(k: &Kit, uri: &str) -> Option<El> {
-    let pixels = qr_pixels(uri)?;
-    Some(
-        el().key("apple-home-qr")
-            .role("img")
-            .label("QR code for pairing with Apple Home")
-            .size(168.0, 168.0)
-            .radius(10.0)
-            .border(1.0, k.c.border_muted)
-            .clip_rounded(10.0)
-            .pixels(&pixels)
-            .image_filter(ImageFilter::Nearest),
-    )
+fn qr_tile(k: &Kit, pixels: &rune::Pixels) -> El {
+    el().key("apple-home-qr")
+        .role("img")
+        .label("QR code for pairing with Apple Home")
+        .size(168.0, 168.0)
+        .radius(10.0)
+        .border(1.0, k.c.border_muted)
+        .clip_rounded(10.0)
+        .pixels(pixels)
+        .image_filter(ImageFilter::Nearest)
 }
-
-thread_local! {
-    static QR_CACHE: std::cell::RefCell<Option<(String, rune::Pixels)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// One pixel per module, four modules of quiet zone, built once per link.
-fn qr_pixels(uri: &str) -> Option<rune::Pixels> {
-    QR_CACHE.with(|cache| {
-        if let Some((cached, pixels)) = cache.borrow().as_ref()
-            && cached == uri
-        {
-            return Some(pixels.clone());
-        }
-        let code = crate::manage::qr::QrCode::encode(uri.as_bytes())?;
-        let quiet = 4;
-        let side = code.size() + quiet * 2;
-        let mut rgba = Vec::with_capacity(side * side * 4);
-        for y in 0..side {
-            for x in 0..side {
-                let dark = x >= quiet
-                    && y >= quiet
-                    && code.dark(x - quiet, y - quiet);
-                let v = if dark { 0 } else { 255 };
-                rgba.extend_from_slice(&[v, v, v, 255]);
-            }
-        }
-        let pixels = rune::Pixels::new();
-        pixels.set(side as u32, side as u32, rgba);
-        *cache.borrow_mut() = Some((uri.to_owned(), pixels.clone()));
-        Some(pixels)
-    })
-}
-

@@ -5,7 +5,7 @@
 //! passed or failed, and which triggers were skipped. Raw payloads never reach the screen.
 
 use rune::{El, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 use rune_theme_opencode::icons;
 
 use crate::protocol::summarize_payload;
@@ -15,7 +15,7 @@ use crate::state::{
 use crate::view::controls::pill_action_button_compact;
 use crate::view::routines::choice_chip;
 use crate::view::{
-    signal_danger, signal_ok, ty_device_title, ty_mono_sm, ty_overline, ty_section_title,
+    Kit, signal_danger, signal_ok, ty_device_title, ty_mono_sm, ty_overline, ty_section_title,
 };
 
 /// Rows rendered per report list before an "and N more" note takes over.

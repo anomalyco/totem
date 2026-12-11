@@ -3,21 +3,21 @@
 //! the raw message stay inside its Technical details.
 
 use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
 /// What the routines engine says when a routine did not run as planned.
 const ROUTINE_RUN_SCHEMA: &str = "routine.run@1";
 
 use crate::protocol::{
-    Event, EventKind, format_wrapped_json, human_schema_label, human_time_12h,
+    Event, EventKind, format_wrapped_json, human_schema_label,
 };
 use crate::state::{
     EventFilter, Msg, State, dispatch, human_actor_name, human_event_context, human_event_headline,
     human_thing_name,
 };
 use crate::view::{
-    HEADER_HEIGHT, INSPECTOR_WIDTH, TITLEBAR_INSET, error_banner, signal_danger,
+    Kit, HEADER_HEIGHT, INSPECTOR_WIDTH, TITLEBAR_INSET, error_banner, signal_danger,
     signal_warn,
     ty_device_title, ty_mono, ty_mono_sm, ty_section_title, workspace_header,
 };
@@ -47,7 +47,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         |r, f| {
             let active = s.event_filter == f;
             // A phone-width header has room for the short name only.
-            let label = if super::is_narrow() && f == EventFilter::Activity {
+            let label = if k.narrow && f == EventFilter::Activity {
                 "Devices"
             } else {
                 f.label()
@@ -92,7 +92,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             TextInput::new(&s.event_search)
                 .label("Search activity")
                 .placeholder("Search activity…")
-                .width(Some(if super::is_narrow() { 150.0 } else { 190.0 }))
+                .width(Some(if k.narrow { 150.0 } else { 190.0 }))
                 .on_edit(|s: &mut State| &mut s.event_search)
                 .build(k)
                 .key("timeline-search"),
@@ -105,7 +105,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
-        .px(super::page_gutter())
+        .px(k.page_gutter())
         .py(20.0);
 
     if let Some(note) = &s.timeline_lag_note {
@@ -123,10 +123,10 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
     } else {
         let pending_new = s.pending_timeline_count();
         // Days are the home's: the hub's time zone, the one routines run by.
-        let offset = crate::protocol::local_utc_offset_minutes();
+        let offset = s.utc_offset_minutes;
         let zone = s.home_zone.as_ref();
         let stamps: Vec<&str> = filtered.iter().map(|ev| ev.timestamp.as_str()).collect();
-        let headers = crate::activity::day_headers(&stamps, crate::store::now_ms(), zone, offset);
+        let headers = crate::activity::day_headers(&stamps, s.clock_ms, zone, offset);
         let day_of = |ts: &str| crate::activity::home_day(ts, zone, offset);
         let mut first_header = true;
         let total = filtered.len();
@@ -303,12 +303,9 @@ fn timeline_node_row(
 ) -> El {
     let id = ev.id.clone();
     let dot_col = node_color(k, dark, ev);
-    let narrow = super::is_narrow();
+    let narrow = k.narrow;
     // The time in the home's zone, like the day it sits under.
-    let time_label = match s.home_zone.as_ref() {
-        Some(zone) => crate::protocol::human_time_12h_at(&ev.timestamp, zone.offset_for(&ev.timestamp)),
-        None => human_time_12h(&ev.timestamp),
-    };
+    let time_label = s.clock_at_home(&ev.timestamp);
     // A routine that did not run as planned is told under its own name.
     // A scene a device refused part of is told under the scene's name, each device by its own.
     let subject = match ev.payload.get("routine_name").and_then(serde_json::Value::as_str) {

@@ -2,12 +2,12 @@
 //! stopped accepting is replaced. The demo home is an explicit second choice here.
 
 use rune::{El, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::state::{Msg, State, dispatch};
 use crate::view::controls::pill_action_button;
-use crate::view::{TITLEBAR_INSET, signal_danger, totem_mark, ty_mono_strong, ty_page_title};
+use crate::view::{Kit, TITLEBAR_INSET, signal_danger, totem_mark, ty_mono_strong, ty_page_title};
 
 const FORM_WIDTH: f32 = 380.0;
 /// What a person types on the hub's computer to see the access token.
@@ -52,7 +52,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
             row()
                 .center_y()
                 .gap(10.0)
-                .child(totem_mark(k, dark))
+                .child(totem_mark(k))
                 .child(text("Totem").font(ty_page_title()).color(k.c.text_base)),
         )
         .child(

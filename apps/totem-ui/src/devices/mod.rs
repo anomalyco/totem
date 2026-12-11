@@ -41,6 +41,7 @@ pub fn facts_for<'a>(s: &'a State, thing: &'a ThingRecord) -> DeviceFacts<'a> {
         level_override: s.effective_dimmer_level(path).map(f64::from),
         unit: s.devices.unit,
         zone: s.home_zone.as_ref(),
+        utc_offset_minutes: s.utc_offset_minutes,
         ..DeviceFacts::default()
     };
     for ((p, schema), value) in s.values.range((path.to_owned(), String::new())..) {

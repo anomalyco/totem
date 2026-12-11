@@ -21,7 +21,7 @@ mod timeline;
 
 use rune::{Color, ColorScheme, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, Kit, TextInput,
+    Button, ButtonVariant, ControlSize, Dialog, IconButton, IconButtonVariant, TextInput,
 };
 use rune_theme_opencode::icons;
 
@@ -34,12 +34,6 @@ pub(super) const INSPECTOR_WIDTH: f32 = 388.0;
 pub(super) const GUTTER: f32 = 28.0;
 /// The side margin of a narrow window, its header's and its pages' alike.
 pub(super) const NARROW_GUTTER: f32 = 14.0;
-
-/// The side margin of a page: [`GUTTER`], or [`NARROW_GUTTER`] in a narrow window, so the
-/// content lines up with the header above it.
-pub(super) fn page_gutter() -> f32 {
-    if is_narrow() { NARROW_GUTTER } else { GUTTER }
-}
 
 /// Top inset reserved for the macOS window controls.
 ///
@@ -76,7 +70,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn screen(s: &State, cx: &mut Cx<State>) -> El {
     let dark = is_dark(s, cx);
-    let k = rune_theme_opencode::kit(dark);
+    let window_w = cx.window_size().0;
+    let k = &Kit {
+        theme: rune_theme_opencode::kit(dark),
+        narrow: window_w < home::NARROW_WIDTH,
+        dark,
+        demo: s.preview_mode,
+        room_picker: room_filter_applies(s.section),
+        room_picker_open: s.room_picker_open,
+    };
     let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
 
     if s.connect.open {
@@ -92,18 +94,6 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         return rune_kit::root(screen, Vec::new());
     }
 
-    let window_w = cx.window_size().0;
-    let narrow = window_w < home::NARROW_WIDTH;
-    CHROME.with(|c| {
-        c.set(Chrome {
-            narrow,
-            dark,
-            demo: s.preview_mode,
-            room_picker: room_filter_applies(s.section),
-            room_picker_open: s.room_picker_open,
-        });
-    });
-
     let mut overlays = Vec::new();
     let main_pane = match s.section {
         Section::Home => home::view(s, k, dark, window_w),
@@ -117,10 +107,10 @@ fn screen(s: &State, cx: &mut Cx<State>) -> El {
         build_home_switcher_dialog(s, k, dark, &mut overlays);
     }
 
-    if narrow {
+    if k.narrow {
         // A phone-width window: no rail. Sections move to a bar along the bottom, and the
         // header's title opens the room list (see `workspace_header`).
-        if s.room_picker_open && room_filter_applies(s.section) {
+        if k.room_picker_open && k.room_picker {
             build_room_picker_dialog(s, k, window_w, &mut overlays);
         }
         let shell = col()
@@ -183,7 +173,7 @@ fn left_rail(s: &State, k: &Kit, dark: bool) -> El {
                 .key("brand")
                 .center_y()
                 .gap(9.0)
-                .child(totem_mark(k, dark))
+                .child(totem_mark(k))
                 .child(
                     text("Totem")
                         .key("brand-name")
@@ -359,10 +349,9 @@ fn room_filter_applies(section: Section) -> bool {
     matches!(section, Section::Home | Section::Requests | Section::Timeline)
 }
 
-/// What the current frame's chrome looks like, set once at the top of [`view`] so the shared
-/// header can switch to its compact form without every view passing the window size along.
-#[derive(Debug, Clone, Copy, Default)]
-struct Chrome {
+/// The Rune theme and the chrome for this frame, shared by the pages and their headers.
+pub(super) struct Kit {
+    theme: &'static rune_kit::Kit,
     narrow: bool,
     dark: bool,
     demo: bool,
@@ -370,21 +359,18 @@ struct Chrome {
     room_picker_open: bool,
 }
 
-thread_local! {
-    static CHROME: std::cell::Cell<Chrome> = const {
-        std::cell::Cell::new(Chrome {
-            narrow: false,
-            dark: true,
-            demo: false,
-            room_picker: false,
-            room_picker_open: false,
-        })
-    };
+impl std::ops::Deref for Kit {
+    type Target = rune_kit::Kit;
+
+    fn deref(&self) -> &Self::Target {
+        self.theme
+    }
 }
 
-/// `true` while the current frame is laid out for a phone-width window.
-pub(super) fn is_narrow() -> bool {
-    CHROME.with(|c| c.get().narrow)
+impl Kit {
+    fn page_gutter(&self) -> f32 {
+        if self.narrow { NARROW_GUTTER } else { GUTTER }
+    }
 }
 
 /// The section bar along the bottom of a narrow window: the rail's four sections.
@@ -757,7 +743,7 @@ fn build_home_switcher_dialog(s: &State, k: &Kit, dark: bool, overlays: &mut Vec
         .build(k, overlays);
 }
 
-pub(super) fn totem_mark(k: &Kit, _dark: bool) -> El {
+fn totem_mark(k: &Kit) -> El {
     static MARK_PIXELS: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
     let pixels = MARK_PIXELS.get_or_init(|| {
         let p = rune::Pixels::new();
@@ -892,10 +878,9 @@ fn room_row(
 
 /// Shared top header bar, the same total height as the left rail header so both bottom rules
 /// meet on one continuous line.
-pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
-    let chrome = CHROME.with(std::cell::Cell::get);
-    if chrome.narrow {
-        return compact_header(k, chrome, title, trailing);
+fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
+    if k.narrow {
+        return compact_header(k, title, trailing);
     }
     let left = row()
         .key("hdr-left")
@@ -930,7 +915,7 @@ pub(super) fn workspace_header(k: &Kit, title: &str, trailing: El) -> El {
 
 /// The header of a narrow window: the app bar (brand, Demo tag, theme), then the page title,
 /// which opens the room list wherever lists follow the selected room.
-fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
+fn compact_header(k: &Kit, title: &str, trailing: El) -> El {
     let app_bar = row()
         .key("compact-app-bar")
         .w_full()
@@ -945,18 +930,18 @@ fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
                 .key("brand")
                 .center_y()
                 .gap(9.0)
-                .child(totem_mark(k, chrome.dark))
+                .child(totem_mark(k))
                 .child(
                     text("Totem")
                         .key("brand-name")
                         .font(ty_page_title())
                         .color(k.c.text_base),
                 )
-                .children(chrome.demo.then(|| demo_tag(k))),
+                .children(k.demo.then(|| demo_tag(k))),
         )
         .child(
             IconButton::new(&icons::APPEARANCE)
-                .label(if chrome.dark {
+                .label(if k.dark {
                     "Switch to light theme"
                 } else {
                     "Switch to dark theme"
@@ -968,12 +953,12 @@ fn compact_header(k: &Kit, chrome: Chrome, title: &str, trailing: El) -> El {
                 .key("theme-toggle"),
         );
 
-    let title_el = if chrome.room_picker {
+    let title_el = if k.room_picker {
         row()
             .key("room-picker-btn")
             .role("button")
             .label(format!("{title}. Choose a room"))
-            .expanded(chrome.room_picker_open)
+            .expanded(k.room_picker_open)
             .focusable(true)
             .h(30.0)
             .px(8.0)
@@ -1068,7 +1053,7 @@ fn offline_banner(s: &State, k: &Kit) -> Option<El> {
             .child(
                 row()
                     .w_full()
-                    .px(page_gutter())
+                    .px(k.page_gutter())
                     .py(10.0)
                     .center_y()
                     .justify_between()
@@ -1121,7 +1106,7 @@ fn error_strip(k: &Kit, msg: &str) -> El {
         .child(
             row()
                 .w_full()
-                .px(page_gutter())
+                .px(k.page_gutter())
                 .py(8.0)
                 .center_y()
                 .justify_between()
