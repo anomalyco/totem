@@ -4448,82 +4448,45 @@ mod tests {
             lights: vec![taklampa, light("light-plain", "Plain", None)],
         });
 
+        let scene = |id: &str, name: &str, rid: &str, kind: &str, active: &str| {
+            clip_item(serde_json::json!({
+                "id": id, "type": "scene", "metadata": {"name": name},
+                "group": {"rid": rid, "rtype": kind}, "status": {"active": active}
+            }))
+        };
+        let zone = |id: &str, name: &str, archetype: &str, light: &str, group: &str| {
+            clip_item(serde_json::json!({
+                "id": id, "type": "zone", "metadata": {"name": name, "archetype": archetype},
+                "children": [{"rid": light, "rtype": "light"}],
+                "services": [{"rid": group, "rtype": "grouped_light"}]
+            }))
+        };
         let effects = reducer.reduce(HueInput::DiscoveredServices {
             resources: vec![
-                // Zones discovered alongside scenes (even if a scene appears before its zone,
-                // zones must be indexed first).
-                clip_item(serde_json::json!({
-                    "id": "scene-up-dimrad",
-                    "type": "scene",
-                    "metadata": { "name": "Dimrad" },
-                    "group": { "rid": "zone-upstairs", "rtype": "zone" },
-                    "status": { "active": "inactive" }
-                })),
-                clip_item(serde_json::json!({
-                    "id": "zone-upstairs",
-                    "type": "zone",
-                    "metadata": { "name": "Övervåning", "archetype": "upstairs" },
-                    "children": [{ "rid": "light-1", "rtype": "light" }],
-                    "services": [{ "rid": "gl-zone-up", "rtype": "grouped_light" }]
-                })),
-                clip_item(serde_json::json!({
-                    "id": "zone-home",
-                    "type": "zone",
-                    "metadata": { "name": "Hela huset", "archetype": "home" },
-                    "children": [{ "rid": "light-plain", "rtype": "light" }],
-                    "services": [{ "rid": "gl-zone-home", "rtype": "grouped_light" }]
-                })),
-                clip_item(serde_json::json!({
-                    "id": "scene-gastrum-dimrad",
-                    "type": "scene",
-                    "metadata": { "name": "Dimrad" },
-                    "group": { "rid": "room-gastrum", "rtype": "room" },
-                    "status": { "active": "inactive" }
-                })),
-                clip_item(serde_json::json!({
-                    "id": "scene-home-dimrad",
-                    "type": "scene",
-                    "metadata": { "name": "Dimrad" },
-                    "group": { "rid": "zone-home", "rtype": "zone" },
-                    "status": { "active": "static" }
-                })),
-                clip_item(serde_json::json!({
-                    "id": "scene-legacy",
-                    "type": "scene",
-                    "metadata": { "name": "Kväll" },
-                    "group": { "rid": "room-gastrum", "rtype": "room" },
-                    "status": { "active": "inactive" }
-                })),
+                // A scene can precede its zone on the wire.
+                scene("scene-up-dimrad", "Dimrad", "zone-upstairs", "zone", "inactive"),
+                zone("zone-upstairs", "Övervåning", "upstairs", "light-1", "gl-zone-up"),
+                zone("zone-home", "Hela huset", "home", "light-plain", "gl-zone-home"),
+                scene("scene-gastrum-dimrad", "Dimrad", "room-gastrum", "room", "inactive"),
+                scene("scene-home-dimrad", "Dimrad", "zone-home", "zone", "static"),
+                scene("scene-legacy", "Kväll", "room-gastrum", "room", "inactive"),
             ],
         });
 
-        // Room scene mounts under /hue/rooms/<room_slug>/scenes/<scene_slug> with clean name@1.
-        assert_eq!(
-            reducer.state().scene_path("scene-gastrum-dimrad"),
-            Some("/hue/rooms/g-strum/scenes/dimrad")
-        );
-        assert_eq!(
-            facts_at(&effects, "/hue/rooms/g-strum/scenes/dimrad"),
-            vec![
-                HueFact::Name("Dimrad".to_string()),
-                HueFact::Switch(SwitchState { on: false }),
-            ]
-        );
-
-        // Persisted legacy scene path from hue-paths.json is preserved untouched, and because
-        // it sits outside /hue/rooms/g-strum/ its name@1 keeps its room prefix so upgraded
-        // hubs do not collapse room scenes into bare duplicate names in No room.
-        assert_eq!(
-            reducer.state().scene_path("scene-legacy"),
-            Some("/hue/scenes/g-strum-legacy")
-        );
-        assert_eq!(
-            facts_at(&effects, "/hue/scenes/g-strum-legacy"),
-            vec![
-                HueFact::Name("Gästrum: Kväll".to_string()),
-                HueFact::Switch(SwitchState { on: false }),
-            ]
-        );
+        // Only room-nested scenes can omit their group from the display name.
+        for (id, path, name, on) in [
+            ("scene-gastrum-dimrad", "/hue/rooms/g-strum/scenes/dimrad", "Dimrad", false),
+            ("scene-legacy", "/hue/scenes/g-strum-legacy", "Gästrum: Kväll", false),
+            ("scene-up-dimrad", "/hue/zones/verv-ning/scenes/dimrad", "Övervåning: Dimrad", false),
+            ("scene-home-dimrad", "/hue/zones/hela-huset/scenes/dimrad", "Hela huset: Dimrad", true),
+        ] {
+            assert_eq!(reducer.state().scene_path(id), Some(path));
+            assert_eq!(
+                facts_at(&effects, path),
+                vec![HueFact::Name(name.to_string()), HueFact::Switch(SwitchState { on })],
+                "{id}"
+            );
+        }
 
         // Zone group Things mount with their UTF-8 name@1 and support grouped_light control.
         for (path, name) in [
@@ -4550,14 +4513,15 @@ mod tests {
 
         // Zone group color follows member capability: the color member's zone takes
         // grouped_light color, the plain member's zone rejects it.
-        let zone_color = reducer.reduce(HueInput::ColorRequest {
-            path: "/hue/zones/verv-ning".to_string(),
+        let color = |path: &str| HueInput::ColorRequest {
+            path: path.to_string(),
             hue: Some(120.0),
             saturation: Some(0.8),
             r: None,
             g: None,
             b: None,
-        });
+        };
+        let zone_color = reducer.reduce(color("/hue/zones/verv-ning"));
         assert!(
             matches!(
                 zone_color.first(),
@@ -4574,41 +4538,10 @@ mod tests {
                 fact: HueFact::Color(_)
             })
         ));
-        let plain_color = reducer.reduce(HueInput::ColorRequest {
-            path: "/hue/zones/hela-huset".to_string(),
-            hue: Some(120.0),
-            saturation: Some(0.8),
-            r: None,
-            g: None,
-            b: None,
-        });
+        let plain_color = reducer.reduce(color("/hue/zones/hela-huset"));
         assert_eq!(
             rejection(&plain_color).map(|(code, _)| code),
             Some(CODE_UNSUPPORTED.to_string())
-        );
-
-        // Zone scenes carry their zone UTF-8 name in name@1 and never collide as bare "Dimrad".
-        assert_eq!(
-            reducer.state().scene_path("scene-up-dimrad"),
-            Some("/hue/zones/verv-ning/scenes/dimrad")
-        );
-        assert_eq!(
-            facts_at(&effects, "/hue/zones/verv-ning/scenes/dimrad"),
-            vec![
-                HueFact::Name("Övervåning: Dimrad".to_string()),
-                HueFact::Switch(SwitchState { on: false }),
-            ]
-        );
-        assert_eq!(
-            reducer.state().scene_path("scene-home-dimrad"),
-            Some("/hue/zones/hela-huset/scenes/dimrad")
-        );
-        assert_eq!(
-            facts_at(&effects, "/hue/zones/hela-huset/scenes/dimrad"),
-            vec![
-                HueFact::Name("Hela huset: Dimrad".to_string()),
-                HueFact::Switch(SwitchState { on: true }),
-            ]
         );
 
         // Live SSE rename of a zone updates both the zone Thing and its zone scenes.
