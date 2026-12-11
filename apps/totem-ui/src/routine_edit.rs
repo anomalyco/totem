@@ -529,6 +529,9 @@ impl Home for MadeUp<'_> {
     fn layout(&self) -> &totem_routines::rooms::HomeLayout {
         self.0.layout()
     }
+    fn room_names(&self) -> std::collections::BTreeMap<String, String> {
+        self.0.room_names()
+    }
 }
 
 /// Adds an action that sets a saved scene. The routine refers to the scene, so changing the

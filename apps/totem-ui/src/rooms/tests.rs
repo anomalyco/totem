@@ -915,3 +915,59 @@ fn a_refused_device_rename_says_names_cant_change_not_only_rooms() {
     let reason = s.rooms.access.reason().expect("the reason names and rooms are locked");
     assert!(reason.contains("device names"), "{reason}");
 }
+#[test]
+fn hue_room_group_name_fact_displays_non_ascii_room_verbatim_in_ui() {
+    let mut s = loaded();
+    s.things.push(thing("hue-room", "/hue/rooms/g-strum", "/adapters/hue"));
+    s.things.push(thing("hue-lamp", "/hue/rooms/g-strum/taklampa", "/adapters/hue"));
+    let _ = app_update(
+        &mut s,
+        fact_event("/hue/rooms/g-strum", "name@1", json!({ "name": "Gästrum" })),
+    );
+    let _ = app_update(
+        &mut s,
+        fact_event("/hue/rooms/g-strum/taklampa", "name@1", json!({ "name": "Taklampa" })),
+    );
+
+    assert_eq!(s.room_label_of("/hue/rooms/g-strum/taklampa"), "Gästrum");
+    assert_eq!(s.room_name("g-strum"), "Gästrum");
+    assert_eq!(s.device_label("/hue/rooms/g-strum/taklampa"), "Gästrum Taklampa");
+    let room_names: Vec<String> = s.room_list().into_iter().map(|r| r.name).collect();
+    assert!(
+        room_names.iter().any(|name| name == "Gästrum"),
+        "expected Gästrum in room_list, got {room_names:?}"
+    );
+    assert!(
+        !room_names.iter().any(|name| name == "G Strum"),
+        "must not reconstruct ASCII slug as G Strum: {room_names:?}"
+    );
+}
+#[test]
+fn duplicate_device_names_in_the_same_room_disambiguate_even_after_name_facts() {
+    let mut s = loaded();
+    s.things.push(thing("hue-room", "/hue/rooms/g-strum", "/adapters/hue"));
+    s.things.push(thing("hue-spot-b", "/hue/rooms/g-strum/spot-b", "/adapters/hue"));
+    s.things.push(thing("hue-spot-a", "/hue/rooms/g-strum/spot-a", "/adapters/hue"));
+    s.things.push(thing("hue-scene", "/hue/rooms/g-strum/scenes/dimrad", "/adapters/hue"));
+    let _ = app_update(
+        &mut s,
+        fact_event("/hue/rooms/g-strum", "name@1", json!({ "name": "Gästrum" })),
+    );
+    let _ = app_update(
+        &mut s,
+        fact_event("/hue/rooms/g-strum/spot-a", "name@1", json!({ "name": "Spot" })),
+    );
+    let _ = app_update(
+        &mut s,
+        fact_event("/hue/rooms/g-strum/spot-b", "name@1", json!({ "name": "Spot" })),
+    );
+    let _ = app_update(
+        &mut s,
+        fact_event("/hue/rooms/g-strum/scenes/dimrad", "name@1", json!({ "name": "Dimrad" })),
+    );
+
+    assert_eq!(s.room_label_of("/hue/rooms/g-strum/scenes/dimrad"), "Gästrum");
+    assert_eq!(s.device_name("/hue/rooms/g-strum/scenes/dimrad"), "Dimrad");
+    assert_eq!(s.device_name("/hue/rooms/g-strum/spot-a"), "Spot 1");
+    assert_eq!(s.device_name("/hue/rooms/g-strum/spot-b"), "Spot 2");
+}

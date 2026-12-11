@@ -350,15 +350,16 @@ fn condition_from_value(value: &Value) -> Option<RoutineCondition> {
 /// by its own name instead ([`read_in_home`] reads it back that way), so a routine whose room
 /// was removed keeps watching the same sensor when it is saved again.
 fn first_thing_emitting<'a>(home: &'a dyn Home, schema: &str, room: Option<&str>) -> Option<&'a str> {
+    let room_names = home.room_names();
     home
         .things()
         .iter()
         .find(|thing| {
             thing.schemas_emitted.iter().any(|s| s == schema)
                 && room.is_none_or(|room| {
-                    match crate::rooms::room_of(thing, home.layout()) {
-                        Some(name) => name.eq_ignore_ascii_case(room),
-                        None => crate::rooms::name_of(thing, home.layout()).eq_ignore_ascii_case(room),
+                    match crate::rooms::room_of_with_names(thing, home.layout(), &room_names) {
+                        Some(name) => crate::same_name::same(&name, room),
+                        None => crate::same_name::same(&crate::rooms::name_of(thing, home.layout()), room),
                     }
                 })
         })
@@ -597,6 +598,7 @@ fn action_request(home: &dyn Home, index: usize, action: &RoutineAction) -> Resu
 /// the room its sensor is in ([`crate::rooms`]), or the sensor's name when it is in no room.
 pub fn read_in_home(raw: &Value, home: &dyn Home) -> Option<RoutineSpec> {
     let mut spec = read(raw)?;
+    let room_names = home.room_names();
     if matches!(spec.trigger_kind, TriggerKind::Motion | TriggerKind::VacantFor) {
         let target = raw
             .get("trigger_route")
@@ -606,7 +608,7 @@ pub fn read_in_home(raw: &Value, home: &dyn Home) -> Option<RoutineSpec> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         if let Some(thing) = home.things().iter().find(|thing| thing.primary_path == target) {
-            spec.room = crate::rooms::room_of(thing, home.layout())
+            spec.room = crate::rooms::room_of_with_names(thing, home.layout(), &room_names)
                 .unwrap_or_else(|| crate::rooms::name_of(thing, home.layout()));
         }
     }
@@ -616,7 +618,7 @@ pub fn read_in_home(raw: &Value, home: &dyn Home) -> Option<RoutineSpec> {
         home.things()
             .iter()
             .find(|thing| thing.primary_path == path)
-            .map(|thing| crate::build::thing_label_in(thing, home.layout()))
+            .map(|thing| crate::build::thing_label_in_with_room_names(thing, home.layout(), &room_names))
     };
     if let Some(subject) = spec.subject.as_mut()
         && !subject.change.is_presence()

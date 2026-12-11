@@ -386,8 +386,35 @@ fn add_stored(layout: &mut Layout, room: RoomRef) {
 }
 
 impl State {
-    /// Where `thing` is, by the hub's shared rule ([`rooms::place`]) over what the person set,
-    /// with a move in flight winning.
+    /// Authoritative UTF-8 room display names collected from room group Things (such as
+    /// `/hue/rooms/g-strum` publishing `name@1` = `"Gästrum"`), falling back to room names
+    /// reported by `GET /v1/rooms`.
+    pub fn room_names(&self) -> BTreeMap<String, String> {
+        let mut names = rooms::extract_room_names(
+            self.rooms
+                .layout
+                .devices
+                .iter()
+                .filter(|(_, dev)| !dev.own_name.trim().is_empty())
+                .map(|(path, dev)| {
+                    let owner = self
+                        .things
+                        .iter()
+                        .find(|t| t.primary_path == *path)
+                        .and_then(|t| t.owner.as_deref());
+                    (path.as_str(), owner, dev.own_name.as_str())
+                }),
+        );
+        for room in self.listed_rooms() {
+            names
+                .entry(room.id.clone())
+                .or_insert_with(|| room.name.clone());
+        }
+        names
+    }
+
+    /// Where `thing` is, by the hub's shared rule ([`rooms::place_with_room_names`]) over what
+    /// the person set, with a move in flight winning.
     pub fn placement_of(&self, thing: &ThingRecord) -> Placement {
         let path = thing.primary_path.as_str();
         if let Some(target) = self.rooms.pending.get(path) {
@@ -396,7 +423,8 @@ impl State {
                 source: Some(RoomSource::Assigned),
             };
         }
-        rooms::place(path, thing.owner.as_deref(), &self.rooms.layout.home)
+        let room_names = self.room_names();
+        rooms::place_with_room_names(path, thing.owner.as_deref(), &self.rooms.layout.home, &room_names)
     }
 
     /// The id of the room `thing` is in, or `None` for no room.
@@ -409,7 +437,12 @@ impl State {
     pub fn room_id_of(&self, path: &str) -> Option<String> {
         match self.things.iter().find(|t| t.primary_path == path) {
             Some(thing) => self.room_id_for(thing),
-            None => rooms::place(path, None, &self.rooms.layout.home).room.map(|room| room.id),
+            None => {
+                let room_names = self.room_names();
+                rooms::place_with_room_names(path, None, &self.rooms.layout.home, &room_names)
+                    .room
+                    .map(|room| room.id)
+            }
         }
     }
 
@@ -424,9 +457,18 @@ impl State {
         if let Some(room) = self.rooms.provisional.as_ref().filter(|r| r.id == id) {
             return room.name.clone();
         }
+        let room_names = self.room_names();
         self.things
             .iter()
-            .filter_map(|t| rooms::place(&t.primary_path, t.owner.as_deref(), &self.rooms.layout.home).room)
+            .filter_map(|t| {
+                rooms::place_with_room_names(
+                    &t.primary_path,
+                    t.owner.as_deref(),
+                    &self.rooms.layout.home,
+                    &room_names,
+                )
+                .room
+            })
             .find(|r| r.id == id)
             .map(|r| r.name)
             .unwrap_or_else(|| rooms::words_from_segment(id))
@@ -544,10 +586,48 @@ impl State {
             .map(|r| r.id.clone())
     }
 
-    /// The name a device shows: the person's, else its own ([`rooms::device_name`]).
-    pub fn device_name(&self, path: &str) -> String {
+    /// The device's un-disambiguated display name: the person's, else its own
+    /// ([`rooms::device_name`]).
+    fn raw_device_name(&self, path: &str) -> String {
         let own = self.own_device_name(path);
         rooms::device_name(path, &own, &self.rooms.layout.home).to_owned()
+    }
+
+    /// The name a device shows: the person's, else its own ([`rooms::device_name`]),
+    /// disambiguated deterministically by path when another home device in the same room
+    /// (or also in no room) has the same display name.
+    pub fn device_name(&self, path: &str) -> String {
+        let raw = self.raw_device_name(path);
+        let Some(me) = self.things.iter().find(|t| t.primary_path == path && self.is_home_row(t)) else {
+            return raw;
+        };
+        let target_key = totem_routines::same_name::key(&raw);
+        if target_key.is_empty() {
+            return raw;
+        }
+        let my_room = self.room_id_for(me);
+        let siblings: Vec<(&str, String)> = self
+            .things
+            .iter()
+            .filter(|t| self.is_home_row(t) && self.room_id_for(t) == my_room)
+            .map(|t| (t.primary_path.as_str(), self.raw_device_name(&t.primary_path)))
+            .collect();
+        let has_collision = siblings.iter().any(|(other_path, other_name)| {
+            *other_path != path && totem_routines::same_name::key(other_name) == target_key
+        });
+        if !has_collision {
+            return raw;
+        }
+        let entries: Vec<((), &str, &str)> = siblings
+            .iter()
+            .map(|(p, n)| ((), *p, n.as_str()))
+            .collect();
+        let disambiguated = totem_routines::same_name::disambiguate_in_scope(&entries);
+        siblings
+            .iter()
+            .zip(disambiguated)
+            .find(|((p, _), _)| *p == path)
+            .map_or(raw, |(_, name)| name)
     }
 
     /// The device's name, or `"{Room} {Name}"` when another device on Home has the same name,
@@ -568,7 +648,7 @@ impl State {
     pub fn device_label(&self, path: &str) -> String {
         let name = self.device_name(path);
         match self.room_id_of(path) {
-            Some(id) => format!("{} {name}", self.room_name(&id)),
+            Some(id) => rooms::room_and_name(&self.room_name(&id), &name),
             None => name,
         }
     }

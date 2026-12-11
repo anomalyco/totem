@@ -309,7 +309,7 @@ const LAMP: &str = "/hue/rooms/living-room/color-lamp";
 const ROOM: &str = "/hue/rooms/living-room";
 const HALL: &str = "/hue/sensors/hall-sensor";
 const DIMMER: &str = "/hue/sensors/bedside-dimmer";
-const SCENE: &str = "/hue/scenes/living-room-relax";
+const SCENE: &str = "/hue/rooms/living-room/scenes/relax";
 
 #[tokio::test]
 async fn color_ct_sensors_buttons_and_scenes_end_to_end() {

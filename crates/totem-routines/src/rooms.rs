@@ -268,6 +268,47 @@ pub fn suggested_room_path(integration: Option<&str>, path: &str) -> Option<Stri
     Some(format!("/{}", segments[..=idx].join("/")))
 }
 
+/// Extracts authoritative UTF-8 room display names from `(path, owner, name)` entries, such as
+/// room group Things mounted at `/hue/rooms/<slug>` that publish a retained `name@1` fact.
+///
+/// Only entries whose `path` is itself a canonical room path (where [`suggested_room_path`]
+/// equals `path`) contribute a display name; child devices below a room path
+/// (`/hue/rooms/g-strum/taklampa`) are ignored so a device's name never overwrites its room's.
+pub fn extract_room_names<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a str>, &'a str)>,
+) -> BTreeMap<String, String> {
+    let mut room_names = BTreeMap::new();
+    for (path, owner, raw_name) in entries {
+        let Some(room_path) = suggested_room_path(integration_of(owner), path) else {
+            continue;
+        };
+        if room_path != path {
+            continue;
+        }
+        if let Ok(name) = check_name(raw_name) {
+            room_names.insert(room_path, name);
+        }
+    }
+    room_names
+}
+
+/// Extracts authoritative UTF-8 room display names from `things` and `layout.device_names`
+/// (for example when a room group Thing at `/hue/rooms/g-strum` carries its `name@1` display
+/// name in `layout.device_names`).
+pub fn extract_room_names_from_layout(
+    things: &[crate::ThingRecord],
+    layout: &HomeLayout,
+) -> BTreeMap<String, String> {
+    extract_room_names(things.iter().filter_map(|thing| {
+        let name = layout.device_names.get(&thing.primary_path)?;
+        Some((
+            thing.primary_path.as_str(),
+            thing.owner.as_deref(),
+            name.as_str(),
+        ))
+    }))
+}
+
 /// Like [`suggested_room`], but preserves an explicit room display name (such as a room Thing's
 /// retained `name@1` fact keyed by its room path or path segment) instead of overwriting it
 /// with ASCII-slug reconstruction via [`words_from_segment`].
@@ -1550,5 +1591,25 @@ mod tests {
         assert_eq!(words_from_segment("café"), "Café");
         assert_eq!(words_from_segment("kök"), "Kök");
         assert_eq!(words_from_segment("åsa_rum"), "Åsa Rum");
+
+        // extract_room_names collects room group Things and ignores child devices.
+        let extracted = extract_room_names([
+            ("/hue/rooms/g-strum", Some("/adapters/hue"), "Gästrum"),
+            ("/hue/rooms/g-strum/taklampa", Some("/adapters/hue"), "Taklampa"),
+            ("/hue/lights/hall", Some("/adapters/hue"), "Hall Lamp"),
+        ]);
+        assert_eq!(
+            extracted.get("/hue/rooms/g-strum").map(String::as_str),
+            Some("Gästrum")
+        );
+        assert_eq!(extracted.len(), 1);
+        let placed_gastrum = place_with_room_names(
+            "/hue/rooms/g-strum/taklampa",
+            Some("/adapters/hue"),
+            &HomeLayout::EMPTY,
+            &extracted,
+        );
+        assert_eq!(placed_gastrum.room_name(), Some("Gästrum"));
+        assert_eq!(placed_gastrum.room_id(), Some("g-strum"));
     }
 }

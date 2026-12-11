@@ -63,6 +63,10 @@ impl totem_routines::Home for State {
         self.rooms.layout.for_routines.as_ref().unwrap_or(&self.rooms.layout.home)
     }
 
+    fn room_names(&self) -> std::collections::BTreeMap<String, String> {
+        State::room_names(self)
+    }
+
     /// Connected to a hub, the devices are the hub's whole list (each connection reads it
     /// afresh), so a routine needing an integration the hub lacks is refused when it is saved,
     /// with what to add, just as `totem routines add` refuses it. The demo home is made up.
@@ -4780,7 +4784,13 @@ fn build_routine_proposal(state: &State) -> Option<RoutineProposal> {
         .map(|scene| (scene.id.clone(), scene.name.clone()))
         .collect();
     let outcome =
-        crate::nl_parser::parse_in_home(&sentence, &state.things, &scenes, totem_routines::Home::layout(state));
+        crate::nl_parser::parse_in_home_with_room_names(
+            &sentence,
+            &state.things,
+            &scenes,
+            totem_routines::Home::layout(state),
+            &state.room_names(),
+        );
     let mut proposal = crate::routine_edit::proposal_from(
         &state.routine_builder.spec,
         sentence,
