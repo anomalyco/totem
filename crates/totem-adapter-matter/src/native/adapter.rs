@@ -1214,9 +1214,9 @@ async fn handle_commission(
             .await;
         match result {
             Ok(id) => break (id, addr),
-            Err(NativeMatterError::Timeout(_) | NativeMatterError::Io(_)
-                | NativeMatterError::AddressFamilyMismatch(_)
-                | NativeMatterError::Controller(ControllerError::Timeout | ControllerError::Unreachable))
+            // A shell timeout abandons the reply, not the operation. Retry only
+            // when the controller itself has finished the previous attempt.
+            Err(NativeMatterError::Controller(ControllerError::Timeout | ControllerError::Unreachable))
                 if targets.peek().is_some() => continue,
             Err(err) => return Err(map_matter_err(err)),
         }
@@ -2131,7 +2131,7 @@ fn emit_endpoint_fact(
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn hostless_commission_retries_scoped_addresses_and_stops_on_refusal() {
         use totem_adapter_discovery::mdns::{encode_mdns_response, MdnsAnswers, MdnsServiceRecord};
         let record = MdnsServiceRecord {
@@ -2152,6 +2152,19 @@ mod tests {
         let handle = adapter.handle();
         let (tx, mut rx) = mpsc::channel(1);
         *handle.shared.action_tx.write() = Some(tx);
+        // The controller may still persist a successful commission after the shell times out.
+        let body = serde_json::from_value(serde_json::json!({"code":"34970112332"})).unwrap();
+        let mut request = std::pin::pin!(handle_commission(handle.clone(), body, async |_| {
+            Ok(vec![(7, records[0].clone())])
+        }));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let ShellAction::Commission { reply, .. } = rx.try_recv().unwrap() else { panic!() };
+        tokio::time::advance(handle.shared.config.commission_timeout).await;
+        let result = futures_util::poll!(&mut request);
+        assert!(reply.send(Ok(ControllerReply::Commissioned { node: NodeId::new(1).unwrap() })).is_err());
+        assert!(rx.try_recv().is_err(), "a second attempt overlaps the first");
+        assert!(matches!(result, std::task::Poll::Ready(Err(SdkError::Timeout(_)))));
+
         for refused in [false, true] {
             let body = serde_json::from_value(serde_json::json!({
                 "code": "34970112332", "name": " Lamp ", "port": 5541

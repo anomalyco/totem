@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Totem integration for Matter devices through a Matter server."
 
+[package.metadata.totem]
+stacks-on = ["totem-adapter-discovery"]
+
 [dependencies]
 totem-adapter-discovery = { path = "../totem-adapter-discovery" }
 totem-adapter-sdk = { path = "../totem-adapter-sdk" }
@@ -31,6 +34,7 @@ uuid.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 totem-core = { path = "../totem-core" }
 
 [lints]

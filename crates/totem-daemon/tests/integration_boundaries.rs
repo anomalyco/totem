@@ -56,8 +56,8 @@ const OWNED_PROTOCOL_CORE: &[(&str, &str)] = &[
 const PLATFORM_ITSELF: &[(&str, &[&str], &str)] = &[
     (
         "totem-adapter-sdk",
-        &["totem-core", "totem-adapter-vault"],
-        "the SDK wraps the core and brokers secrets through the vault",
+        &["totem-core", "totem-adapter-vault", "totem-protocol"],
+        "the SDK wraps the core, brokers vault secrets and shares the protocol color codec",
     ),
     (
         "totem-adapter-vault",
@@ -942,6 +942,11 @@ fn production_violations(root: &Path, dir: &Path) -> Vec<String> {
     for file in all_rust_files(&dir.join("src")) {
         let name = relative(root, &file);
         for line in production(&lex(&read(&file))) {
+            if contains_name(&line.code, "totem_protocol")
+                && line.code.replace(char::is_whitespace, "") != "pubusetotem_protocol::color::{parse_color_str,rgb_to_hs,ParsedColor};"
+            {
+                found.push(format!("{name}:{}: only the shared color codec belongs in the SDK", line.number));
+            }
             for (token, why) in NEVER_IN_PRODUCTION {
                 if contains_name(&line.code, token) {
                     found.push(format!("{name}:{}: `{token}`: {why}", line.number));

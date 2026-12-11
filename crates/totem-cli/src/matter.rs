@@ -812,65 +812,28 @@ fn sentence(message: &str) -> String {
     out
 }
 
-async fn discover_controller_path(hub: &Hub) -> Option<Path> {
-    let paths = hub.client.list_paths().await.ok()?;
-    let target = SchemaName::parse(SCHEMA_NODES).ok()?;
-    paths
-        .paths
-        .into_iter()
-        .find(|rec| rec.schemas_accepted.contains(&target))
-        .map(|rec| rec.primary_path)
-}
-
 async fn send_matter_request(
     hub: &Hub,
     schema_name: &str,
     payload: Value,
     deadline_ms: u64,
 ) -> Result<Value, Problem> {
-    let default_path = Path::new(DEFAULT_CONTROLLER_PATH).expect("static path valid");
-    match send_to_path(hub, default_path.clone(), schema_name, payload.clone(), deadline_ms).await {
-        Err(ControllerCall::Unavailable) => {
-            if let Some(found) = discover_controller_path(hub).await {
-                if found != default_path {
-                    return send_to_path(hub, found, schema_name, payload, deadline_ms)
-                        .await
-                        .map_err(ControllerCall::into_problem);
-                }
-            }
-            Err(ControllerCall::Unavailable.into_problem())
-        }
-        other => other.map_err(ControllerCall::into_problem),
-    }
-}
-
-enum ControllerCall {
-    Unavailable,
-    Problem(Problem),
-}
-
-impl ControllerCall {
-    fn into_problem(self) -> Problem {
-        match self {
-            Self::Unavailable => Problem::failed(
-                "matter_unavailable",
-                "Native Matter is not running on this hub. Enable [matter] with mode = \"native\" in totem.toml.",
-            ),
-            Self::Problem(p) => p,
-        }
-    }
-}
-
-async fn send_to_path(
-    hub: &Hub,
-    path: Path,
-    schema_name: &str,
-    payload: Value,
-    deadline_ms: u64,
-) -> Result<Value, ControllerCall> {
+    let schema = SchemaName::parse(schema_name).expect("static schema valid");
+    let nodes = SchemaName::parse(SCHEMA_NODES).expect("static schema valid");
+    // Resolve before sending: never replay a pairing code on an unavailable route.
+    let path = hub.client.list_paths().await.ok().and_then(|paths| {
+        paths.paths.into_iter()
+            .filter(|rec| rec.schemas_accepted.contains(&nodes) && rec.schemas_accepted.contains(&schema))
+            .map(|rec| rec.primary_path)
+            .min_by_key(|path| path.as_str() != DEFAULT_CONTROLLER_PATH)
+    }).unwrap_or_else(|| Path::new(DEFAULT_CONTROLLER_PATH).expect("static path valid"));
+    let unavailable = || Problem::failed(
+        "matter_unavailable",
+        "Native Matter is not running on this hub. Enable [matter] with mode = \"native\" in totem.toml.",
+    );
     let body = SubmitRequestBody {
         path,
-        schema: SchemaName::parse(schema_name).expect("static schema valid"),
+        schema,
         payload,
         deadline_ms,
         caused_by: None,
@@ -885,31 +848,31 @@ async fn send_to_path(
     let reply = match hub.client.send_request(&body).await {
         Ok(reply) => reply,
         Err(ClientError::Api { status: 403, .. }) => {
-            return Err(ControllerCall::Problem(not_allowed()));
+            return Err(not_allowed());
         }
         Err(ClientError::Api {
             status: 400 | 404,
             code,
             ..
         }) if code == "unknown_path" || code == "unknown_device" => {
-            return Err(ControllerCall::Unavailable);
+            return Err(unavailable());
         }
-        Err(err) => return Err(ControllerCall::Problem(hub.problem(&err))),
+        Err(err) => return Err(hub.problem(&err)),
     };
 
     match &reply.outcome.kind {
         EventKind::Rejection {
             reason: RejectionReason::NoRoute,
             ..
-        } => Err(ControllerCall::Unavailable),
+        } => Err(unavailable()),
         EventKind::Rejection {
             reason: RejectionReason::Denied { .. },
             ..
-        } => Err(ControllerCall::Problem(not_allowed())),
-        EventKind::Rejection { .. } => Err(ControllerCall::Problem(Problem::failed(
+        } => Err(not_allowed()),
+        EventKind::Rejection { .. } => Err(Problem::failed(
             "matter_busy",
             "The Matter controller did not answer in time. Try again.",
-        ))),
+        )),
         _ => {
             if reply.outcome.schema.as_str() == SCHEMA_ADAPTER_ERROR {
                 let code = reply
@@ -941,7 +904,7 @@ async fn send_to_path(
                     | "invalid_node_id" => Problem::usage(code, sentence(raw_msg)),
                     _ => Problem::failed(code, sentence(raw_msg)),
                 };
-                return Err(ControllerCall::Problem(problem));
+                return Err(problem);
             }
             Ok(reply.outcome.payload)
         }

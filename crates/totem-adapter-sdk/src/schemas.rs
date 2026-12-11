@@ -273,7 +273,7 @@ pub fn color_schema() -> Schema {
 }
 
 /// Color parsing lives in totem-protocol; re-exported here so existing paths keep working.
-pub use totem_protocol::{parse_color_str, rgb_to_hs, ParsedColor};
+pub use totem_protocol::color::{parse_color_str, rgb_to_hs, ParsedColor};
 
 fn parse_u8_channel(value: &serde_json::Value, name: &str) -> Result<u8, String> {
     let Some(num) = value.as_number() else {

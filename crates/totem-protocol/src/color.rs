@@ -46,7 +46,7 @@ pub fn rgb_to_hs(r: u8, g: u8, b: u8) -> (f64, f64) {
 }
 
 fn parse_hex_rgb(digits: &str) -> Option<(u8, u8, u8)> {
-    if !digits.is_ascii() {
+    if !digits.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     let expanded: String = match digits.len() {
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn parse_color_str_rejects_invalid_strings() {
-        let bad = "# #12 #1234 #12345 #1234567 #GGGGGG rgb(256,0,0) rgb(-1,0,0) rgb(255,0) rgb(255,0,0,0) 256,0,0 10,20 not-a-color blurple";
+        let bad = "# #12 #1234 #12345 #1234567 #GGGGGG #+1+2+3 +1+2+3 #ab+1cd ab+1cd rgb(256,0,0) rgb(-1,0,0) rgb(255,0) rgb(255,0,0,0) 256,0,0 10,20 not-a-color blurple";
         for raw in ["", "   "].into_iter().chain(bad.split_whitespace()) {
             assert!(parse_color_str(raw).is_err(), "expected error for {raw:?}");
         }

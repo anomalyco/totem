@@ -6,7 +6,6 @@
 //!   plus refusal of family, guest and agent tokens on all management operations.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,19 +44,11 @@ fn totem_bin() -> &'static str {
     env!("CARGO_BIN_EXE_totem")
 }
 
-struct Scratch(PathBuf);
+struct Scratch(tempfile::TempDir);
 
 impl Scratch {
     fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("totem-matter-cli-{label}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self(tempfile::Builder::new().prefix(label).tempdir().unwrap())
     }
 }
 
@@ -256,9 +247,9 @@ async fn run_offline(scratch: &Scratch, args: &[&str]) -> Output {
     Command::new(totem_bin())
         .args(args)
         .env_clear()
-        .env("HOME", &scratch.0)
+        .env("HOME", scratch.0.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .current_dir(&scratch.0)
+        .current_dir(scratch.0.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -272,11 +263,11 @@ async fn run_online(scratch: &Scratch, url: &str, token: &str, args: &[&str]) ->
     Command::new(totem_bin())
         .args(args)
         .env_clear()
-        .env("HOME", &scratch.0)
+        .env("HOME", scratch.0.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("TOTEM_URL", url)
         .env("TOTEM_TOKEN", token)
-        .current_dir(&scratch.0)
+        .current_dir(scratch.0.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -410,6 +401,38 @@ async fn offline_matter_parse_accepts_qr_and_manual_and_rejects_bad_checksum_and
             .contains("forbidden"),
         "expected forbidden passcode error, got {forb_doc}"
     );
+}
+
+#[tokio::test]
+async fn commission_posts_once_to_the_advertised_controller() {
+    use axum::{http::StatusCode, Json, Router};
+    let scratch = Scratch::new("controller");
+    for path in ["/matter/controller", "/custom/controller"] {
+        let (posts, mut received) = tokio::sync::mpsc::channel(2);
+        let app = Router::new()
+            .route("/v1/paths", axum::routing::get(async move || Json(json!({"paths":[{
+                "thing_id":{"id":"00000000-0000-7000-8000-000000000001","generation":1},
+                "primary_path":path, "aliases":[], "schemas_emitted":[],
+                "schemas_accepted":["matter.nodes@1","matter.commission@1"],
+                "created_at":"2026-01-01T00:00:00Z", "mount_timestamps":{}
+            }]}))))
+            .route("/v1/requests", axum::routing::post(async move |Json(body): Json<Value>| {
+                posts.try_send(body).unwrap();
+                (StatusCode::NOT_FOUND, Json(json!({"code":"unknown_path","message":"gone"})))
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let args = ["--json", "matter", "add", "34970112332", "--port", "5541", "--name", "Lamp"];
+        let output = tokio::time::timeout(Duration::from_secs(5), run_online(&scratch, &url, "test", &args)).await.unwrap();
+        server.abort();
+        assert!(!output.status.success());
+        let body = received.try_recv().unwrap();
+        assert!(received.try_recv().is_err(), "commission posted twice");
+        assert_eq!(body["path"], path);
+        assert_eq!(body["schema"], "matter.commission@1");
+        assert_eq!(body["payload"], json!({"code":"34970112332","port":5541,"name":"Lamp"}));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

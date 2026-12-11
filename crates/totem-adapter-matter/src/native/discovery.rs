@@ -128,12 +128,27 @@ async fn probe(ip: IpAddr, index: u32, query: &[u8]) -> io::Result<Answers> {
             if record.host.is_none() || record.txt.is_empty() {
                 ask(&record.instance_name, [TYPE_SRV, TYPE_TXT]);
             }
-            if let Some(host) = record.host.filter(|_| record.addresses.is_empty()) {
-                ask(&host, [TYPE_AAAA, TYPE_A]);
+            if let Some(host) = unresolved(&record, index) {
+                ask(host, [TYPE_AAAA, TYPE_A]);
             }
         }
     }
     Ok(answers.services().into_iter().filter(is_matter).map(|r| (index, r)).collect())
+}
+
+fn peers(record: &MdnsServiceRecord, index: u32, port: Option<u16>) -> impl Iterator<Item = LocalPeerAddr> + '_ {
+    let port = port.or(record.port.filter(|p| *p != 0)).unwrap_or(DEFAULT_MATTER_UDP_PORT);
+    record.addresses.iter().filter_map(move |raw| {
+        let addr = match raw.parse().ok()? {
+            IpAddr::V6(ip) if ip.is_unicast_link_local() => SocketAddrV6::new(ip, port, 0, index).into(),
+            ip => SocketAddr::new(ip, port),
+        };
+        LocalPeerAddr::parse(addr).ok()
+    })
+}
+
+fn unresolved(record: &MdnsServiceRecord, index: u32) -> Option<&str> {
+    record.host.as_deref().filter(|_| peers(record, index, None).next().is_none())
 }
 
 fn is_matter(r: &MdnsServiceRecord) -> bool {
@@ -158,18 +173,11 @@ pub(super) fn select(
         let preferred = expected.zip(txt.vendor_product).is_some_and(|((v, p), vp)| {
             v == vp.vendor_id && (p.get() == 0 || vp.product_id.is_none_or(|pid| pid == p))
         });
-        let port = port.or(record.port.filter(|p| *p != 0)).unwrap_or(DEFAULT_MATTER_UDP_PORT);
-        for ip in record.addresses.iter().filter_map(|s| s.parse().ok()) {
-            let addr = match ip {
-                IpAddr::V6(ip) if ip.is_unicast_link_local() => SocketAddrV6::new(ip, port, 0, index).into(),
-                _ => SocketAddr::new(ip, port),
-            };
-            if let Ok(peer) = LocalPeerAddr::parse(addr) {
-                let (matches, peers) = nodes.entry(record.instance_name.to_ascii_lowercase())
-                    .or_insert((false, Vec::new()));
-                *matches |= preferred;
-                peers.push(peer);
-            }
+        for peer in peers(&record, index, port) {
+            let (matches, candidates) = nodes.entry(record.instance_name.to_ascii_lowercase())
+                .or_insert((false, Vec::new()));
+            *matches |= preferred;
+            candidates.push(peer);
         }
     }
     if nodes.values().any(|(preferred, _)| *preferred) {
@@ -253,6 +261,19 @@ mod tests {
             txt: [("D".into(), id.into()), ("CM".into(), mode.into()), ("VP".into(), vendor.into())].into(),
         });
         let a = device("3840", "1", "123+1");
+        let mut partial = a.1.clone();
+        partial.addresses = vec!["8.8.8.8".into(), "169.254.169.254".into()];
+        let mut answers = MdnsAnswers::default();
+        let mut ingest = |record| {
+            answers.ingest(&totem_adapter_discovery::mdns::encode_mdns_response(record)).unwrap();
+            answers.services().remove(0)
+        };
+        assert_eq!(unresolved(&ingest(&partial), 3), Some("lamp.local"));
+        let complete = ingest(&a.1);
+        assert_eq!(unresolved(&complete, 3), None);
+        let peers = select(vec![(3, complete)], &qr, None).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].socket_addr(), "[fe80::1%3]:5555".parse().unwrap());
         let b = device("3841", "2", "124+1");
         let nodes = vec![a.clone(), b.clone()];
         assert_eq!(select(nodes.clone(), &qr, None).unwrap()[0].socket_addr(), "[fe80::1%3]:5555".parse().unwrap());

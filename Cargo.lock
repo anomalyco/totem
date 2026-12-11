@@ -4707,6 +4707,7 @@ name = "totem-cli"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "chrono",
  "clap",
  "clap_complete",
