@@ -862,11 +862,11 @@ pub enum Effect {
     /// One call to the hub's integration routes (Settings > Integrations).
     Admin(crate::manage::AdminCall),
     /// Reads `GET /v1/admin/error-logs` (Settings > General).
-    LoadErrorLogs,
+    LoadErrorLogs { generation: u64 },
     /// Updates `PUT /v1/admin/error-logs/settings` (Settings > General).
-    SetErrorLogsEnabled(bool),
+    SetErrorLogsEnabled { enabled: bool, generation: u64 },
     /// Clears `DELETE /v1/admin/error-logs` (Settings > General).
-    ClearErrorLogs,
+    ClearErrorLogs { generation: u64 },
     /// Desktop only: asks whether a hub answers on this computer, at the address its own
     /// configuration names (127.0.0.1:8787 by default). Delivers [`Msg::LocalHubFound`].
     FindLocalHub,
@@ -1090,19 +1090,26 @@ pub enum Msg {
     /// Settings > General: loads or refreshes local error log status from the hub.
     LoadErrorLogs,
     /// Settings > General: `GET /v1/admin/error-logs` answered.
-    ErrorLogsLoaded(Box<crate::error_logs::ErrorLogsSnapshot>),
+    ErrorLogsLoaded {
+        snapshot: Box<crate::error_logs::ErrorLogsSnapshot>,
+        generation: u64,
+    },
     /// Settings > General: `GET /v1/admin/error-logs` failed (hidden when 401/403/501).
-    ErrorLogsLoadFailed { message: String, hidden: bool },
+    ErrorLogsLoadFailed {
+        message: String,
+        hidden: bool,
+        generation: u64,
+    },
     /// Settings > General: toggles whether the hub keeps local error logs.
     SetErrorLogsEnabled(bool),
     /// Settings > General: `PUT /v1/admin/error-logs/settings` succeeded.
-    ErrorLogsSettingSaved { enabled: bool },
+    ErrorLogsSettingSaved { enabled: bool, generation: u64 },
     /// Settings > General: clears saved local error log files on the hub.
     ClearErrorLogs,
     /// Settings > General: `DELETE /v1/admin/error-logs` succeeded.
-    ErrorLogsCleared,
+    ErrorLogsCleared { generation: u64 },
     /// Settings > General: toggle or clear failed.
-    ErrorLogsActionFailed(String),
+    ErrorLogsActionFailed { message: String, generation: u64 },
     /// Settings > General: user copied the redacted export text to the clipboard.
     ErrorLogsCopied,
     /// Settings > Integrations: adding, changing and removing integrations.
@@ -2009,25 +2016,43 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             maybe_load_error_logs(state)
         }
-        Msg::ErrorLogsLoaded(snap) => {
+        Msg::ErrorLogsLoaded {
+            snapshot,
+            generation,
+        } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
             state.error_logs.loading = false;
-            state.error_logs.busy = false;
-            state.error_logs.pending_toggle_rollback = None;
-            state.error_logs.status = crate::error_logs::ErrorLogsStatus::Ready(*snap);
+            if state.error_logs.busy {
+                return Vec::new();
+            }
+            state.error_logs.status = crate::error_logs::ErrorLogsStatus::Ready(*snapshot);
             Vec::new()
         }
-        Msg::ErrorLogsLoadFailed { message, hidden } => {
+        Msg::ErrorLogsLoadFailed {
+            message,
+            hidden,
+            generation,
+        } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
             state.error_logs.loading = false;
             if hidden {
+                state.error_logs.busy = false;
+                state.error_logs.pending_toggle_rollback = None;
                 state.error_logs.status = crate::error_logs::ErrorLogsStatus::Unavailable;
                 state.error_logs.notice = None;
-            } else if !matches!(
-                state.error_logs.status,
-                crate::error_logs::ErrorLogsStatus::Ready(_)
-            ) {
-                state.error_logs.status = crate::error_logs::ErrorLogsStatus::Failed(message);
-            } else {
-                state.error_logs.notice = Some(message);
+            } else if !state.error_logs.busy {
+                if !matches!(
+                    state.error_logs.status,
+                    crate::error_logs::ErrorLogsStatus::Ready(_)
+                ) {
+                    state.error_logs.status = crate::error_logs::ErrorLogsStatus::Failed(message);
+                } else {
+                    state.error_logs.notice = Some(message);
+                }
             }
             Vec::new()
         }
@@ -2043,9 +2068,18 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             snap.enabled = enabled;
             state.error_logs.busy = true;
             state.error_logs.notice = None;
-            vec![Effect::SetErrorLogsEnabled(enabled)]
+            vec![Effect::SetErrorLogsEnabled {
+                enabled,
+                generation: state.reconnect.generation,
+            }]
         }
-        Msg::ErrorLogsSettingSaved { enabled } => {
+        Msg::ErrorLogsSettingSaved {
+            enabled,
+            generation,
+        } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
             state.error_logs.busy = false;
             state.error_logs.pending_toggle_rollback = None;
             if let crate::error_logs::ErrorLogsStatus::Ready(snap) = &mut state.error_logs.status {
@@ -2062,9 +2096,14 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             }
             state.error_logs.busy = true;
             state.error_logs.notice = None;
-            vec![Effect::ClearErrorLogs]
+            vec![Effect::ClearErrorLogs {
+                generation: state.reconnect.generation,
+            }]
         }
-        Msg::ErrorLogsCleared => {
+        Msg::ErrorLogsCleared { generation } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
             state.error_logs.busy = false;
             state.error_logs.pending_toggle_rollback = None;
             if let crate::error_logs::ErrorLogsStatus::Ready(snap) = &mut state.error_logs.status {
@@ -2076,7 +2115,13 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.error_logs.notice = Some("Local error logs cleared.".to_owned());
             Vec::new()
         }
-        Msg::ErrorLogsActionFailed(message) => {
+        Msg::ErrorLogsActionFailed {
+            message,
+            generation,
+        } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
             state.error_logs.busy = false;
             if let Some(prev) = state.error_logs.pending_toggle_rollback.take()
                 && let crate::error_logs::ErrorLogsStatus::Ready(snap) =
@@ -3692,6 +3737,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.flow_rollback.clear();
             state.flow_removed.clear();
             state.selected_event_id = None;
+            state.error_logs.clear_hub_state();
             let mut effects = vec![Effect::StartSse];
             let rooms = crate::rooms::on_connected(state);
             if let Some(selected) = state.selected_room.as_deref()
@@ -3704,6 +3750,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             effects.extend(rooms);
             if crate::manage::is_shown(state) {
                 effects.extend(crate::manage::on_shown(state));
+            }
+            if state.section == Section::System && state.system_tab == SystemTab::General {
+                effects.extend(maybe_load_error_logs(state));
             }
             if state.persist_connection {
                 effects.push(Effect::SaveConnection(SavedConnection {
@@ -4371,11 +4420,18 @@ fn begin_connecting(state: &mut State) {
 /// A switch that fails to reach the new hub must not keep showing the old hub's routines,
 /// scenes, grants or adapter list under the new hub's name, and no stale fact may satisfy a
 /// lock precondition or a compare-and-set confirmation on the new hub.
+fn is_current_error_logs_generation(state: &State, generation: u64) -> bool {
+    generation == state.reconnect.generation
+        && state.connection.is_connected()
+        && !state.preview_mode
+}
+
 fn maybe_load_error_logs(state: &mut State) -> Vec<Effect> {
     if state.preview_mode || !state.connection.is_connected() || !state.may_manage_routines() {
         return Vec::new();
     }
     if state.error_logs.loading
+        || state.error_logs.busy
         || matches!(
             state.error_logs.status,
             crate::error_logs::ErrorLogsStatus::Unavailable
@@ -4390,7 +4446,9 @@ fn maybe_load_error_logs(state: &mut State) -> Vec<Effect> {
     ) {
         state.error_logs.status = crate::error_logs::ErrorLogsStatus::Loading;
     }
-    vec![Effect::LoadErrorLogs]
+    vec![Effect::LoadErrorLogs {
+        generation: state.reconnect.generation,
+    }]
 }
 
 fn clear_hub_derived_state(state: &mut State) {

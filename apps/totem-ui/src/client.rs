@@ -115,18 +115,32 @@ pub fn run_effects(
                 let _ = crate::store::save_preferences(&prefs);
             }
             Effect::Admin(call) => spawn_admin(handle.clone(), config.clone(), call),
-            Effect::LoadErrorLogs => {
-                spawn_error_logs(handle.clone(), config.clone(), ErrorLogsCall::Load);
+            Effect::LoadErrorLogs { generation } => {
+                spawn_error_logs(
+                    handle.clone(),
+                    config.clone(),
+                    ErrorLogsCall::Load,
+                    generation,
+                );
             }
-            Effect::SetErrorLogsEnabled(enabled) => {
+            Effect::SetErrorLogsEnabled {
+                enabled,
+                generation,
+            } => {
                 spawn_error_logs(
                     handle.clone(),
                     config.clone(),
                     ErrorLogsCall::SetEnabled(enabled),
+                    generation,
                 );
             }
-            Effect::ClearErrorLogs => {
-                spawn_error_logs(handle.clone(), config.clone(), ErrorLogsCall::Clear);
+            Effect::ClearErrorLogs { generation } => {
+                spawn_error_logs(
+                    handle.clone(),
+                    config.clone(),
+                    ErrorLogsCall::Clear,
+                    generation,
+                );
             }
             // The web build never looks at the computer it runs on.
             #[cfg(not(target_arch = "wasm32"))]
@@ -175,37 +189,59 @@ fn deliver_error_logs(
     handle: &AppHandle<State>,
     config: &ConnectionConfig,
     call: ErrorLogsCall,
+    generation: u64,
     result: Result<(u16, String), HubError>,
 ) {
     let msg = match result {
         Ok((status, text)) if (200..300).contains(&status) => match call {
-            ErrorLogsCall::Load => match serde_json::from_str::<crate::error_logs::ErrorLogsSnapshot>(&text) {
-                Ok(snap) => Msg::ErrorLogsLoaded(Box::new(snap)),
-                Err(_) => Msg::ErrorLogsLoadFailed {
-                    message: config.sentence(&HubError::UnexpectedReply),
-                    hidden: false,
-                },
-            },
+            ErrorLogsCall::Load => {
+                match serde_json::from_str::<crate::error_logs::ErrorLogsSnapshot>(&text) {
+                    Ok(snap) => Msg::ErrorLogsLoaded {
+                        snapshot: Box::new(snap),
+                        generation,
+                    },
+                    Err(_) => Msg::ErrorLogsLoadFailed {
+                        message: config.sentence(&HubError::UnexpectedReply),
+                        hidden: false,
+                        generation,
+                    },
+                }
+            }
             ErrorLogsCall::SetEnabled(requested) => {
                 match serde_json::from_str::<crate::error_logs::ErrorLogSettingsResponse>(&text) {
                     Ok(resp) => Msg::ErrorLogsSettingSaved {
                         enabled: resp.enabled,
+                        generation,
                     },
-                    Err(_) => Msg::ErrorLogsSettingSaved { enabled: requested },
+                    Err(_) => Msg::ErrorLogsSettingSaved {
+                        enabled: requested,
+                        generation,
+                    },
                 }
             }
-            ErrorLogsCall::Clear => Msg::ErrorLogsCleared,
+            ErrorLogsCall::Clear => Msg::ErrorLogsCleared { generation },
         },
         Ok((status, text)) => {
             let hidden = matches!(status, 401 | 403 | 501);
             let message = config.sentence(&classify_status(status, &text));
             match call {
-                ErrorLogsCall::Load => Msg::ErrorLogsLoadFailed { message, hidden },
+                ErrorLogsCall::Load => Msg::ErrorLogsLoadFailed {
+                    message,
+                    hidden,
+                    generation,
+                },
                 ErrorLogsCall::SetEnabled(_) | ErrorLogsCall::Clear => {
                     if hidden {
-                        Msg::ErrorLogsLoadFailed { message, hidden: true }
+                        Msg::ErrorLogsLoadFailed {
+                            message,
+                            hidden: true,
+                            generation,
+                        }
                     } else {
-                        Msg::ErrorLogsActionFailed(message)
+                        Msg::ErrorLogsActionFailed {
+                            message,
+                            generation,
+                        }
                     }
                 }
             }
@@ -216,9 +252,13 @@ fn deliver_error_logs(
                 ErrorLogsCall::Load => Msg::ErrorLogsLoadFailed {
                     message,
                     hidden: false,
+                    generation,
                 },
                 ErrorLogsCall::SetEnabled(_) | ErrorLogsCall::Clear => {
-                    Msg::ErrorLogsActionFailed(message)
+                    Msg::ErrorLogsActionFailed {
+                        message,
+                        generation,
+                    }
                 }
             }
         }
@@ -663,6 +703,7 @@ mod native {
         handle: AppHandle<State>,
         config: ConnectionConfig,
         call: ErrorLogsCall,
+        generation: u64,
     ) {
         let _ = rune::task::spawn("totem-error-logs", move || {
             let http = agent(Duration::from_secs(20));
@@ -686,7 +727,7 @@ mod native {
                 }
                 Err(ureq::Error::Transport(t)) => Err(transport_error(&t)),
             };
-            deliver_error_logs(&handle, &config, call, result);
+            deliver_error_logs(&handle, &config, call, generation, result);
         });
     }
 
@@ -879,11 +920,12 @@ mod web {
         handle: AppHandle<State>,
         config: ConnectionConfig,
         call: ErrorLogsCall,
+        generation: u64,
     ) {
         wasm_bindgen_futures::spawn_local(async move {
             let url = format!("{}{}", config.base_url.trim_end_matches('/'), call.path());
             let result = fetch_text(call.method(), &url, config.token.as_deref(), call.body()).await;
-            deliver_error_logs(&handle, &config, call, result);
+            deliver_error_logs(&handle, &config, call, generation, result);
         });
     }
 
