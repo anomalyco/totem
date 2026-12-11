@@ -496,10 +496,11 @@ impl RunningDaemon {
             .checkpoint_wal()
             .err()
             .map(DaemonError::from);
+        let flushed = self.error_log_store.flush().await;
         if let Some(err) = first_err.or(checkpoint_err) {
             return Err(err);
         }
-        Ok(())
+        flushed.map_err(|err| DaemonError::Io(std::io::Error::other(err)))
     }
 }
 
@@ -6065,10 +6066,10 @@ impl Adapter for DaemonHttpAdapter {
             root_token_sha256: self.root_token_sha256,
             access_records: Arc::default(),
         };
-        let error_logs = self.error_log_store.clone().map(|store| {
-            Arc::new(crate::admin::HubErrorLogAdmin::new(store))
-                as Arc<dyn totem_server::ErrorLogAdmin>
-        });
+        let error_logs = self
+            .error_log_store
+            .clone()
+            .map(|store| store as Arc<dyn totem_server::ErrorLogAdmin>);
         let router = totem_server::build_hub_router(
             ctx,
             self.ui.clone(),

@@ -622,11 +622,12 @@ impl FoundCache {
 }
 
 /// Writes `bytes` to `file` in one step, readable by the hub's user only.
-fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let folder = file.parent().unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(folder)?;
-    let temporary = folder.join(format!(".{FOUND_FILE}.tmp.{}", uuid::Uuid::now_v7()));
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = folder.join(format!(".{name}.tmp.{}", uuid::Uuid::now_v7()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -634,8 +635,8 @@ fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
+    let mut out = options.open(&temporary)?;
     let written = (|| {
-        let mut out = options.open(&temporary)?;
         out.write_all(bytes)?;
         out.sync_all()?;
         drop(out);
@@ -2339,60 +2340,23 @@ pub use totem_protocol::{
     ErrorLogsResponse,
 };
 
-/// Hub-side backing implementation of [`totem_server::ErrorLogAdmin`] over
-/// [`crate::error_log::LocalErrorLogStore`].
-pub(crate) struct HubErrorLogAdmin {
-    store: Arc<crate::error_log::LocalErrorLogStore>,
-}
-
-impl HubErrorLogAdmin {
-    /// Wraps `store` for the hub HTTP admin API.
-    pub(crate) fn new(store: Arc<crate::error_log::LocalErrorLogStore>) -> Self {
-        Self { store }
-    }
-}
-
 #[async_trait]
-impl totem_server::ErrorLogAdmin for HubErrorLogAdmin {
+impl totem_server::ErrorLogAdmin for crate::error_log::LocalErrorLogStore {
     async fn read_recent(&self, limit: Option<usize>) -> AdminResult<ErrorLogsResponse> {
-        let limit = limit.unwrap_or(crate::error_log::DEFAULT_READ_LIMIT);
-        let store = Arc::clone(&self.store);
-        let (snapshot, text) = tokio::task::spawn_blocking(move || {
-            let snapshot = store.read_recent(limit)?;
-            let text = crate::error_log::format_export_text(&snapshot, limit);
-            Ok::<_, crate::error_log::ErrorLogError>((snapshot, text))
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-
-        Ok(ErrorLogsResponse {
-            enabled: snapshot.enabled,
-            path: snapshot.path,
-            bytes: snapshot.bytes,
-            total_entries: snapshot.total_entries,
-            entries: snapshot.entries,
-            text,
-        })
+        self.read_recent(limit.unwrap_or(crate::error_log::DEFAULT_READ_LIMIT))
+            .await
+            .map_err(internal)
     }
 
     async fn set_enabled(&self, enabled: bool) -> AdminResult<ErrorLogSettingsResponse> {
-        let store = Arc::clone(&self.store);
-        let updated = tokio::task::spawn_blocking(move || store.set_enabled(enabled))
+        self.set_enabled(enabled)
             .await
-            .map_err(internal)?
-            .map_err(|err| not_kept(self.store.logs_dir(), err))?;
-
-        Ok(ErrorLogSettingsResponse { enabled: updated })
+            .map(|enabled| ErrorLogSettingsResponse { enabled })
+            .map_err(|err| not_kept(self.logs_dir(), err))
     }
 
     async fn clear(&self) -> AdminResult<ErrorLogsClearResponse> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.clear())
-            .await
-            .map_err(internal)?
-            .map_err(|err| not_kept(self.store.logs_dir(), err))?;
-
+        self.clear().await.map_err(|err| not_kept(self.logs_dir(), err))?;
         Ok(ErrorLogsClearResponse {
             cleared: true,
             bytes: 0,
