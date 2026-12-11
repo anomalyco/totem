@@ -33,6 +33,7 @@ pub(super) const NARROW_WIDTH: f32 = 720.0;
 const ONE_COLUMN_WIDTH: f32 = 1000.0;
 
 pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
+    let room_index = s.room_index();
     let groups = s.grouped_things();
     let pending = s.filtered_approvals();
     let narrow = window_w < NARROW_WIDTH;
@@ -187,7 +188,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
 
         for (room_prefix, items) in sorted {
             let weight = items.len() + 1;
-            let section_el = room_section(s, k, dark, &room_prefix, &items, CONTROL_SLOT_GRID);
+            let section_el =
+                room_section(s, &room_index, k, dark, &room_prefix, &items, CONTROL_SLOT_GRID);
             if left_weight <= right_weight {
                 left_col = left_col.child(section_el);
                 left_weight += weight;
@@ -198,7 +200,8 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         }
 
         if let Some((label, items)) = no_room {
-            let section_el = room_section(s, k, dark, &label, &items, CONTROL_SLOT_GRID);
+            let section_el =
+                room_section(s, &room_index, k, dark, &label, &items, CONTROL_SLOT_GRID);
             if left_weight <= right_weight {
                 left_col = left_col.child(section_el);
             } else {
@@ -218,6 +221,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         for (room_prefix, items) in groups {
             body = body.child(room_section(
                 s,
+                &room_index,
                 k,
                 dark,
                 &room_prefix,
@@ -425,6 +429,7 @@ fn inline_request_banner(
 
 fn room_section(
     s: &State,
+    room_index: &crate::rooms::RoomIndex,
     k: &Kit,
     dark: bool,
     prefix: &str,
@@ -438,7 +443,7 @@ fn room_section(
     let items: Vec<&ThingRecord> = items
         .iter()
         .copied()
-        .filter(|t| !crate::devices::is_folded_into_sibling(s, t))
+        .filter(|t| room_index.is_home_row(&t.primary_path))
         .collect();
     let items = items.as_slice();
     let mut card = col()
@@ -449,7 +454,7 @@ fn room_section(
         .border(1.0, k.c.border_muted);
 
     for (idx, thing) in items.iter().enumerate() {
-        card = card.child(device_row(s, k, dark, thing, control_slot_w));
+        card = card.child(device_row(s, room_index, k, dark, thing, control_slot_w));
         if idx + 1 < items.len() {
             card = card.child(
                 el().key(format!("room-sep-{}", thing.thing_id.id))
@@ -475,16 +480,17 @@ fn room_section(
 
 fn device_row(
     s: &State,
+    room_index: &crate::rooms::RoomIndex,
     k: &Kit,
     dark: bool,
     thing: &ThingRecord,
     control_slot_w: f32,
 ) -> El {
     let path = &thing.primary_path;
-    let shown = s.device_name(path);
+    let shown = room_index.device_name(s, path);
     // Its controls are reached one by one, away from the room heading, so they carry the room
     // too when another device has the same name.
-    let name = s.distinct_device_name(path);
+    let name = room_index.distinct_device_name(s, path);
     let view = crate::devices::view_for(s, thing);
     let pending = s.devices.pending_label(path);
     let subtitle = pending.clone().or_else(|| match (view.kind, &view.presence) {

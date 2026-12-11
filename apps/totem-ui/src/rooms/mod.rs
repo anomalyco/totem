@@ -73,6 +73,112 @@ pub struct HubDevice {
     pub id: String,
     /// The device's own name, restored when the person clears theirs.
     pub own_name: String,
+    /// The authoritative un-disambiguated room the hub's integration suggested for this device
+    /// (`room_source == "suggested"`), kept separately from disambiguated `own_name`.
+    pub suggested_room: Option<RoomRef>,
+}
+
+/// Precomputed room names, placements, and disambiguated display names for all home things.
+/// Rebuilt on demand in O(N log N) whenever any input affecting rooms or names changes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RoomIndex {
+    fingerprint: u64,
+    pub(crate) room_names: BTreeMap<String, String>,
+    placements: BTreeMap<String, Placement>,
+    home_rows: BTreeSet<String>,
+    device_names: BTreeMap<String, String>,
+    distinct_counts: BTreeMap<String, usize>,
+    room_name_by_id: BTreeMap<String, String>,
+    no_room_count: usize,
+}
+
+impl RoomIndex {
+    pub(crate) fn is_home_row(&self, path: &str) -> bool {
+        self.home_rows.contains(path)
+    }
+
+    pub(crate) fn room_id_for_path(&self, path: &str) -> Option<&str> {
+        self.placements
+            .get(path)
+            .and_then(|p| p.room.as_ref())
+            .map(|r| r.id.as_str())
+    }
+
+    pub(crate) fn room_id_of(&self, state: &State, path: &str) -> Option<String> {
+        match self.placements.get(path) {
+            Some(placement) => placement.room.as_ref().map(|r| r.id.clone()),
+            None => rooms::place_with_room_names(
+                path,
+                None,
+                &state.rooms.layout.home,
+                &self.room_names,
+            )
+            .room
+            .map(|r| r.id),
+        }
+    }
+
+    pub(crate) fn room_name(&self, id: &str) -> String {
+        self.room_name_by_id
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| rooms::words_from_segment(id))
+    }
+
+    pub(crate) fn device_name(&self, state: &State, path: &str) -> String {
+        self.device_names
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| state.raw_device_name(path))
+    }
+
+    pub(crate) fn device_label(&self, state: &State, path: &str) -> String {
+        let name = self.device_name(state, path);
+        match self.room_id_of(state, path) {
+            Some(id) => rooms::room_and_name(&self.room_name(&id), &name),
+            None => name,
+        }
+    }
+
+    pub(crate) fn distinct_device_name(&self, state: &State, path: &str) -> String {
+        let name = self.device_name(state, path);
+        let key = crate::state::search_key(&name);
+        let count = self.distinct_counts.get(&key).copied().unwrap_or(0);
+        let shared = if self.home_rows.contains(path) {
+            count > 1
+        } else {
+            count > 0
+        };
+        if shared {
+            self.device_label(state, path)
+        } else {
+            name
+        }
+    }
+}
+
+#[derive(Default)]
+struct RoomIndexCache {
+    inner: std::sync::Mutex<Option<std::sync::Arc<RoomIndex>>>,
+}
+
+impl Clone for RoomIndexCache {
+    fn clone(&self) -> Self {
+        let cached = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            inner: std::sync::Mutex::new(cached),
+        }
+    }
+}
+
+impl std::fmt::Debug for RoomIndexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoomIndexCache").finish_non_exhaustive()
+    }
 }
 
 /// The rooms of the home and where each device is, as the hub last said.
@@ -83,6 +189,10 @@ pub struct Layout {
     pub home: HomeLayout,
     /// What `GET /v1/devices` said, by path.
     pub devices: BTreeMap<String, HubDevice>,
+    /// Raw un-disambiguated names received directly from `name@1` facts on the bus, keyed by path.
+    /// Kept separate from `devices[path].own_name` so disambiguated device names from
+    /// `GET /v1/devices` never overwrite authoritative room names.
+    pub fact_names: BTreeMap<String, String>,
     /// What `GET /v1/rooms` listed, until the first layout fact says which rooms are stored.
     pub listed: Vec<RoomRef>,
     /// `true` once the hub shows it keeps rooms (devices carry `room_id`, or the layout fact
@@ -93,6 +203,8 @@ pub struct Layout {
     /// "客厅灯"), for the routines code, which names and finds devices only through a layout
     /// ([`routine_layout`]). Made again whenever the rooms or names change.
     pub for_routines: Option<HomeLayout>,
+    /// Derived room/name cache shared across lookups and frames until inputs change.
+    cache: RoomIndexCache,
 }
 
 /// What the routines code reads as the home's layout: what the person set, and every name a
@@ -313,9 +425,26 @@ pub fn apply_name_fact(state: &mut State, path: &str, payload: &Value) {
     else {
         return;
     };
+    let fact_changed = state
+        .rooms
+        .layout
+        .fact_names
+        .get(path)
+        .map(String::as_str)
+        != Some(name);
+    if fact_changed {
+        state
+            .rooms
+            .layout
+            .fact_names
+            .insert(path.to_owned(), name.to_owned());
+    }
     let device = state.rooms.layout.devices.entry(path.to_owned()).or_default();
-    if device.own_name != name {
+    let own_changed = device.own_name != name;
+    if own_changed {
         device.own_name = name.to_owned();
+    }
+    if fact_changed || own_changed {
         crate::state::refresh_routine_rooms(state);
     }
 }
@@ -376,6 +505,9 @@ fn apply_device(layout: &mut Layout, device: DeviceLayout) {
     if !device.own_name.is_empty() {
         entry.own_name = device.own_name;
     }
+    if device.suggested_room.is_some() || device.has_rooms {
+        entry.suggested_room = device.suggested_room;
+    }
 }
 
 fn add_stored(layout: &mut Layout, room: RoomRef) {
@@ -385,112 +517,361 @@ fn add_stored(layout: &mut Layout, room: RoomRef) {
     }
 }
 
+/// Lightweight deterministic 64-bit FNV-1a hasher for validating [`RoomIndex`] inputs.
+struct Fingerprint(u64);
+
+impl Fingerprint {
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    fn write_byte(&mut self, byte: u8) {
+        self.0 ^= u64::from(byte);
+        self.0 = self.0.wrapping_mul(0x100000001b3);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        for byte in (value as u64).to_le_bytes() {
+            self.write_byte(byte);
+        }
+    }
+
+    fn write_str(&mut self, text: &str) {
+        self.write_usize(text.len());
+        for byte in text.as_bytes() {
+            self.write_byte(*byte);
+        }
+    }
+
+    fn write_opt_str(&mut self, text: Option<&str>) {
+        match text {
+            Some(s) => {
+                self.write_byte(1);
+                self.write_str(s);
+            }
+            None => self.write_byte(0),
+        }
+    }
+
+    fn write_room_ref(&mut self, room: &RoomRef) {
+        self.write_str(&room.id);
+        self.write_str(&room.name);
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
 impl State {
-    /// Authoritative UTF-8 room display names collected from room group Things (such as
-    /// `/hue/rooms/g-strum` publishing `name@1` = `"Gästrum"`), falling back to room names
-    /// reported by `GET /v1/rooms`.
-    pub fn room_names(&self) -> BTreeMap<String, String> {
-        let mut names = rooms::extract_room_names(
+    fn room_index_fingerprint(&self) -> u64 {
+        let mut h = Fingerprint::new();
+        h.write_usize(self.things.len());
+        for t in &self.things {
+            h.write_str(&t.primary_path);
+            h.write_opt_str(t.owner.as_deref());
+            h.write_usize(t.schemas_emitted.len());
+            for s in &t.schemas_emitted {
+                h.write_str(s);
+            }
+            h.write_usize(t.schemas_accepted.len());
+            for s in &t.schemas_accepted {
+                h.write_str(s);
+            }
+        }
+        let layout = &self.rooms.layout;
+        h.write_usize(layout.home.rooms.len());
+        for room in &layout.home.rooms {
+            h.write_room_ref(room);
+        }
+        h.write_usize(layout.home.device_rooms.len());
+        for (path, room) in &layout.home.device_rooms {
+            h.write_str(path);
+            h.write_opt_str(room.as_deref());
+        }
+        h.write_usize(layout.home.device_names.len());
+        for (path, name) in &layout.home.device_names {
+            h.write_str(path);
+            h.write_str(name);
+        }
+        h.write_usize(layout.devices.len());
+        for (path, dev) in &layout.devices {
+            h.write_str(path);
+            h.write_str(&dev.own_name);
+            match &dev.suggested_room {
+                Some(room) => {
+                    h.write_byte(1);
+                    h.write_room_ref(room);
+                }
+                None => h.write_byte(0),
+            }
+        }
+        h.write_usize(layout.fact_names.len());
+        for (path, name) in &layout.fact_names {
+            h.write_str(path);
+            h.write_str(name);
+        }
+        h.write_byte(u8::from(layout.hub_rooms));
+        h.write_usize(layout.listed.len());
+        for room in &layout.listed {
+            h.write_room_ref(room);
+        }
+        h.write_usize(self.rooms.pending.len());
+        for (path, target) in &self.rooms.pending {
+            h.write_str(path);
+            h.write_opt_str(target.as_deref());
+        }
+        match &self.rooms.provisional {
+            Some(room) => {
+                h.write_byte(1);
+                h.write_room_ref(room);
+            }
+            None => h.write_byte(0),
+        }
+        h.finish()
+    }
+
+    fn build_room_index(&self, fingerprint: u64) -> RoomIndex {
+        let owner_by_path: BTreeMap<&str, Option<&str>> = self
+            .things
+            .iter()
+            .map(|t| (t.primary_path.as_str(), t.owner.as_deref()))
+            .collect();
+
+        // Authoritative UTF-8 room names:
+        // 1. Raw un-disambiguated `name@1` facts on canonical room group Things (live).
+        // 2. Un-disambiguated suggested rooms reported by `GET /v1/devices` (`room_id`/`room`).
+        // 3. Fallback to `GET /v1/rooms` while listed.
+        // Disambiguated `HubDevice.own_name` never feeds into room-name extraction.
+        let mut room_names = rooms::extract_room_names(
             self.rooms
                 .layout
-                .devices
+                .fact_names
                 .iter()
-                .filter(|(_, dev)| !dev.own_name.trim().is_empty())
-                .map(|(path, dev)| {
-                    let owner = self
-                        .things
-                        .iter()
-                        .find(|t| t.primary_path == *path)
-                        .and_then(|t| t.owner.as_deref());
-                    (path.as_str(), owner, dev.own_name.as_str())
+                .filter(|(_, name)| !name.trim().is_empty())
+                .map(|(path, name)| {
+                    let owner = owner_by_path.get(path.as_str()).copied().flatten();
+                    (path.as_str(), owner, name.as_str())
                 }),
         );
+        for (path, dev) in &self.rooms.layout.devices {
+            if let Some(room) = &dev.suggested_room {
+                let owner = owner_by_path.get(path.as_str()).copied().flatten();
+                if let Some(room_path) =
+                    rooms::suggested_room_path(rooms::integration_of(owner), path)
+                {
+                    room_names
+                        .entry(room_path)
+                        .or_insert_with(|| room.name.clone());
+                }
+                room_names
+                    .entry(room.id.clone())
+                    .or_insert_with(|| room.name.clone());
+            }
+        }
         for room in self.listed_rooms() {
-            names
+            room_names
                 .entry(room.id.clone())
                 .or_insert_with(|| room.name.clone());
         }
-        names
+
+        let mut room_name_by_id: BTreeMap<String, String> = BTreeMap::new();
+        for room in &self.rooms.layout.home.rooms {
+            room_name_by_id
+                .entry(room.id.clone())
+                .or_insert_with(|| room.name.clone());
+        }
+        for room in self.listed_rooms() {
+            room_name_by_id
+                .entry(room.id.clone())
+                .or_insert_with(|| room.name.clone());
+        }
+        if let Some(room) = &self.rooms.provisional {
+            room_name_by_id
+                .entry(room.id.clone())
+                .or_insert_with(|| room.name.clone());
+        }
+
+        let mut placements: BTreeMap<String, Placement> = BTreeMap::new();
+        for thing in &self.things {
+            let placement = rooms::place_with_room_names(
+                &thing.primary_path,
+                thing.owner.as_deref(),
+                &self.rooms.layout.home,
+                &room_names,
+            );
+            if let Some(room) = &placement.room {
+                room_name_by_id
+                    .entry(room.id.clone())
+                    .or_insert_with(|| room.name.clone());
+            }
+            placements.insert(thing.primary_path.clone(), placement);
+        }
+        for (path, target) in &self.rooms.pending {
+            if let Some(slot) = placements.get_mut(path) {
+                *slot = Placement {
+                    room: target.as_ref().map(|id| RoomRef {
+                        id: id.clone(),
+                        name: room_name_by_id
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| rooms::words_from_segment(id)),
+                    }),
+                    source: Some(RoomSource::Assigned),
+                };
+            }
+        }
+
+        let fold_parents = crate::devices::sibling_fold_parents(&self.things);
+        let mut home_rows = BTreeSet::new();
+        let mut no_room_count = 0usize;
+        let mut home_items: Vec<(&str, Option<&str>, String)> = Vec::new();
+        for thing in &self.things {
+            if !crate::state::is_home_thing(thing)
+                || crate::devices::is_folded_with_parents(thing, &fold_parents)
+            {
+                continue;
+            }
+            let path = thing.primary_path.as_str();
+            if !home_rows.insert(thing.primary_path.clone()) {
+                continue;
+            }
+            let room_id = placements
+                .get(path)
+                .and_then(|p| p.room.as_ref())
+                .map(|r| r.id.as_str());
+            if room_id.is_none() {
+                no_room_count += 1;
+            }
+            home_items.push((path, room_id, self.raw_device_name(path)));
+        }
+
+        let entries: Vec<(Option<&str>, &str, &str)> = home_items
+            .iter()
+            .map(|(path, room_id, raw)| (*room_id, *path, raw.as_str()))
+            .collect();
+        let disambiguated = totem_routines::same_name::disambiguate_in_scope(&entries);
+
+        let mut device_names = BTreeMap::new();
+        let mut distinct_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for ((path, _, _), name) in home_items.iter().zip(disambiguated) {
+            let key = crate::state::search_key(&name);
+            *distinct_counts.entry(key).or_default() += 1;
+            device_names.insert((*path).to_owned(), name);
+        }
+
+        RoomIndex {
+            fingerprint,
+            room_names,
+            placements,
+            home_rows,
+            device_names,
+            distinct_counts,
+            room_name_by_id,
+            no_room_count,
+        }
+    }
+
+    /// Returns the cached [`RoomIndex`], rebuilding it in O(N log N) only when inputs changed.
+    pub(crate) fn room_index(&self) -> std::sync::Arc<RoomIndex> {
+        let fingerprint = self.room_index_fingerprint();
+        {
+            let guard = self
+                .rooms
+                .layout
+                .cache
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.fingerprint == fingerprint
+            {
+                return std::sync::Arc::clone(cached);
+            }
+        }
+        let built = std::sync::Arc::new(self.build_room_index(fingerprint));
+        let mut guard = self
+            .rooms
+            .layout
+            .cache
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(std::sync::Arc::clone(&built));
+        built
+    }
+
+    /// Authoritative UTF-8 room display names collected from room group Things (such as
+    /// `/hue/rooms/g-strum` publishing `name@1` = `"Gästrum"`), `GET /v1/devices`'s suggested
+    /// rooms, and `GET /v1/rooms`.
+    pub fn room_names(&self) -> BTreeMap<String, String> {
+        self.room_index().room_names.clone()
     }
 
     /// Where `thing` is, by the hub's shared rule ([`rooms::place_with_room_names`]) over what
     /// the person set, with a move in flight winning.
     pub fn placement_of(&self, thing: &ThingRecord) -> Placement {
+        let index = self.room_index();
+        if let Some(placement) = index.placements.get(&thing.primary_path) {
+            return placement.clone();
+        }
         let path = thing.primary_path.as_str();
         if let Some(target) = self.rooms.pending.get(path) {
             return Placement {
-                room: target.as_ref().map(|id| RoomRef { id: id.clone(), name: self.room_name(id) }),
+                room: target
+                    .as_ref()
+                    .map(|id| RoomRef { id: id.clone(), name: index.room_name(id) }),
                 source: Some(RoomSource::Assigned),
             };
         }
-        let room_names = self.room_names();
-        rooms::place_with_room_names(path, thing.owner.as_deref(), &self.rooms.layout.home, &room_names)
+        rooms::place_with_room_names(
+            path,
+            thing.owner.as_deref(),
+            &self.rooms.layout.home,
+            &index.room_names,
+        )
     }
 
     /// The id of the room `thing` is in, or `None` for no room.
     pub fn room_id_for(&self, thing: &ThingRecord) -> Option<String> {
+        let index = self.room_index();
+        if let Some(placement) = index.placements.get(&thing.primary_path) {
+            return placement.room.as_ref().map(|room| room.id.clone());
+        }
         self.placement_of(thing).room.map(|room| room.id)
     }
 
     /// The id of the room the device at `path` is in, or `None` for no room. A path that is not
     /// a device (an event's) goes by the rule alone.
     pub fn room_id_of(&self, path: &str) -> Option<String> {
-        match self.things.iter().find(|t| t.primary_path == path) {
-            Some(thing) => self.room_id_for(thing),
-            None => {
-                let room_names = self.room_names();
-                rooms::place_with_room_names(path, None, &self.rooms.layout.home, &room_names)
-                    .room
-                    .map(|room| room.id)
-            }
-        }
+        self.room_index().room_id_of(self, path)
     }
 
     /// The name of the room with this id.
     pub fn room_name(&self, id: &str) -> String {
-        if let Some(room) = self.rooms.layout.home.room(id) {
-            return room.name.clone();
-        }
-        if let Some(room) = self.listed_rooms().find(|r| r.id == id) {
-            return room.name.clone();
-        }
-        if let Some(room) = self.rooms.provisional.as_ref().filter(|r| r.id == id) {
-            return room.name.clone();
-        }
-        let room_names = self.room_names();
-        self.things
-            .iter()
-            .filter_map(|t| {
-                rooms::place_with_room_names(
-                    &t.primary_path,
-                    t.owner.as_deref(),
-                    &self.rooms.layout.home,
-                    &room_names,
-                )
-                .room
-            })
-            .find(|r| r.id == id)
-            .map(|r| r.name)
-            .unwrap_or_else(|| rooms::words_from_segment(id))
+        self.room_index().room_name(id)
     }
 
     /// The room `path` is in, in words: its name, or "No room".
     pub fn room_label_of(&self, path: &str) -> String {
-        self.room_id_of(path)
-            .map_or_else(|| NO_ROOM.to_owned(), |id| self.room_name(&id))
+        let index = self.room_index();
+        index
+            .room_id_of(self, path)
+            .map_or_else(|| NO_ROOM.to_owned(), |id| index.room_name(&id))
     }
 
     /// Every room in the order the app shows them: the hub's stored rooms in the person's
     /// order (empty ones included), then rooms only a device's layout suggests, by name. Each
     /// with the number of rows Home shows in it.
     pub fn room_list(&self) -> Vec<RoomEntry> {
-        let placements: Vec<Placement> = self
+        let index = self.room_index();
+        let placements: Vec<&Placement> = self
             .things
             .iter()
-            .filter(|t| self.is_home_row(t))
-            .map(|t| self.placement_of(t))
+            .filter(|t| index.is_home_row(&t.primary_path))
+            .filter_map(|t| index.placements.get(&t.primary_path))
             .collect();
-        let listed = rooms::list_rooms(&self.rooms.layout.home, &placements);
+        let listed = rooms::list_rooms(&self.rooms.layout.home, placements);
         let count_of = |id: &str| listed.iter().find(|r| r.id == id).map_or(0, |r| r.device_count);
         let mut out: Vec<RoomEntry> = Vec::new();
         // The person's rooms in their order, and a room being made on the way to a move. Until
@@ -526,11 +907,7 @@ impl State {
 
     /// Home rows in no room.
     pub fn no_room_count(&self) -> usize {
-        self.things
-            .iter()
-            .filter(|t| self.is_home_row(t))
-            .filter(|t| self.placement_of(t).room.is_none())
-            .count()
+        self.room_index().no_room_count
     }
 
     /// `true` when the home has devices and every one of them is in no room.
@@ -542,12 +919,13 @@ impl State {
     /// `true` when `path` is in the room `key` names: a room id, [`NO_ROOM_KEY`], or a room's
     /// name in any case.
     pub fn path_in_room(&self, path: &str, key: &str) -> bool {
-        let room = self.room_id_of(path);
+        let index = self.room_index();
+        let room = index.room_id_of(self, path);
         if key == NO_ROOM_KEY {
             return room.is_none();
         }
         match room {
-            Some(id) => id == key || self.room_name(&id).eq_ignore_ascii_case(key),
+            Some(id) => id == key || index.room_name(&id).eq_ignore_ascii_case(key),
             None => false,
         }
     }
@@ -597,60 +975,19 @@ impl State {
     /// disambiguated deterministically by path when another home device in the same room
     /// (or also in no room) has the same display name.
     pub fn device_name(&self, path: &str) -> String {
-        let raw = self.raw_device_name(path);
-        let Some(me) = self.things.iter().find(|t| t.primary_path == path && self.is_home_row(t)) else {
-            return raw;
-        };
-        let target_key = totem_routines::same_name::key(&raw);
-        if target_key.is_empty() {
-            return raw;
-        }
-        let my_room = self.room_id_for(me);
-        let siblings: Vec<(&str, String)> = self
-            .things
-            .iter()
-            .filter(|t| self.is_home_row(t) && self.room_id_for(t) == my_room)
-            .map(|t| (t.primary_path.as_str(), self.raw_device_name(&t.primary_path)))
-            .collect();
-        let has_collision = siblings.iter().any(|(other_path, other_name)| {
-            *other_path != path && totem_routines::same_name::key(other_name) == target_key
-        });
-        if !has_collision {
-            return raw;
-        }
-        let entries: Vec<((), &str, &str)> = siblings
-            .iter()
-            .map(|(p, n)| ((), *p, n.as_str()))
-            .collect();
-        let disambiguated = totem_routines::same_name::disambiguate_in_scope(&entries);
-        siblings
-            .iter()
-            .zip(disambiguated)
-            .find(|((p, _), _)| *p == path)
-            .map_or(raw, |(_, name)| name)
+        self.room_index().device_name(self, path)
     }
 
     /// The device's name, or `"{Room} {Name}"` when another device on Home has the same name,
     /// so each can be told apart where it is named on its own (a control's accessible name).
     pub fn distinct_device_name(&self, path: &str) -> String {
-        let name = self.device_name(path);
-        let key = crate::state::search_key(&name);
-        let shared = self.things.iter().any(|thing| {
-            thing.primary_path != path
-                && self.is_home_row(thing)
-                && crate::state::search_key(&self.device_name(&thing.primary_path)) == key
-        });
-        if shared { self.device_label(path) } else { name }
+        self.room_index().distinct_device_name(self, path)
     }
 
     /// `"{Room} {Name}"` for the device at `path`, with the room it is really in and the name
     /// the person gave it, or its name alone when it is in no room.
     pub fn device_label(&self, path: &str) -> String {
-        let name = self.device_name(path);
-        match self.room_id_of(path) {
-            Some(id) => rooms::room_and_name(&self.room_name(&id), &name),
-            None => name,
-        }
+        self.room_index().device_label(self, path)
     }
 
     /// The device's own name, as its integration gives it.
@@ -671,13 +1008,14 @@ impl State {
 
     /// Home rows in the room `id` (or in no room), sorted by name.
     pub fn devices_in_room(&self, id: Option<&str>) -> Vec<&ThingRecord> {
+        let index = self.room_index();
         let mut rows: Vec<&ThingRecord> = self
             .things
             .iter()
-            .filter(|t| self.is_home_row(t))
-            .filter(|t| self.room_id_for(t).as_deref() == id)
+            .filter(|t| index.is_home_row(&t.primary_path))
+            .filter(|t| index.room_id_for_path(&t.primary_path) == id)
             .collect();
-        rows.sort_by_key(|t| self.device_name(&t.primary_path).to_lowercase());
+        rows.sort_by_key(|t| index.device_name(self, &t.primary_path).to_lowercase());
         rows
     }
 

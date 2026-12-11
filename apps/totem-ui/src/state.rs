@@ -1484,13 +1484,14 @@ impl State {
     /// the rail lists rooms, with the devices in no room together last.
     pub fn grouped_things(&self) -> Vec<(String, Vec<&ThingRecord>)> {
         let query = search_key(self.thing_search.text.trim());
+        let index = self.room_index();
         let rooms = self.room_list();
         let mut groups: BTreeMap<Option<String>, Vec<&ThingRecord>> = BTreeMap::new();
         for thing in &self.things {
-            if !self.is_home_row(thing) {
+            if !index.is_home_row(&thing.primary_path) {
                 continue;
             }
-            let room = self.room_id_for(thing);
+            let room = index.room_id_for_path(&thing.primary_path).map(str::to_owned);
             if let Some(key) = &self.selected_room {
                 let in_room = match room.as_deref() {
                     None => key == crate::rooms::NO_ROOM_KEY,
@@ -1507,9 +1508,10 @@ impl State {
             }
             let room_label = room
                 .as_deref()
-                .map_or_else(|| crate::rooms::NO_ROOM.to_owned(), |id| self.room_name(id));
+                .map_or_else(|| crate::rooms::NO_ROOM.to_owned(), |id| index.room_name(id));
             if !query.is_empty() {
-                let name_hit = search_key(&self.device_name(&thing.primary_path)).contains(&query);
+                let name_hit =
+                    search_key(&index.device_name(self, &thing.primary_path)).contains(&query);
                 let room_hit = search_key(&room_label).contains(&query);
                 let path_hit = thing.primary_path.to_ascii_lowercase().contains(&query);
                 let schema_hit = thing

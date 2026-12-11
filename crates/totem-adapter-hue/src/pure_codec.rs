@@ -1400,11 +1400,16 @@ impl HueState {
     }
 
     /// Computes the UTF-8 display name of a scene:
-    /// - Room scenes keep their clean UTF-8 scene name because they mount inside their room.
+    /// - Room scenes mounted under their room path (`/hue/rooms/<room>/...`) keep their clean
+    ///   UTF-8 scene name because the room itself supplies context.
+    /// - Legacy persisted room scenes mounted outside their room path (for example
+    ///   `/hue/scenes/<legacy>`) prefix their room's UTF-8 display name (`"<Room>: <Scene>"`)
+    ///   so they do not collapse into bare duplicate names in No room after upgrade.
     /// - Zone scenes prefix their zone's UTF-8 display name (`"<Zone Name>: <Scene Name>"`)
     ///   so identically named scenes across different zones stay distinct.
     fn resolve_scene_display_name(
         &self,
+        path: &str,
         group: Option<&SceneGroup>,
         raw_scene_name: &str,
     ) -> Option<String> {
@@ -1420,7 +1425,22 @@ impl HueState {
                     None => Some(scene_name),
                 }
             }
-            Some(SceneGroup::Room(_)) | None => Some(scene_name),
+            Some(SceneGroup::Room(room_id)) => {
+                let room = self.rooms.get(room_id);
+                let mounted_under_room = room.is_some_and(|room| {
+                    path.strip_prefix(room.path.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                });
+                if mounted_under_room {
+                    Some(scene_name)
+                } else {
+                    match room.and_then(|room| room.name.as_deref()) {
+                        Some(room_name) => clean_display_name(&format!("{room_name}: {scene_name}")),
+                        None => Some(scene_name),
+                    }
+                }
+            }
+            None => Some(scene_name),
         }
     }
 
@@ -1458,7 +1478,7 @@ impl HueState {
             let path = existing.path.clone();
             let group = existing.group.clone();
             let raw_name = existing.raw_name.clone();
-            let display_name = self.resolve_scene_display_name(group.as_ref(), &raw_name);
+            let display_name = self.resolve_scene_display_name(&path, group.as_ref(), &raw_name);
             effects.push(HueEffect::MountThing {
                 path: path.clone(),
                 schemas: vec![HueSchema::Switch, HueSchema::Name],
@@ -1481,8 +1501,9 @@ impl HueState {
                 .unwrap_or_else(|| format!("{}/{SCENES_SEGMENT}", self.owned_prefix)),
             None => format!("{}/{SCENES_SEGMENT}", self.owned_prefix),
         };
-        let display_name = self.resolve_scene_display_name(scene_group.as_ref(), &scene_name);
         let path = self.path_for_new(SCENE_PATH_KEY, &item.id, &parent, &scene_name)?;
+        let display_name =
+            self.resolve_scene_display_name(&path, scene_group.as_ref(), &scene_name);
         effects.push(HueEffect::MountThing {
             path: path.clone(),
             schemas: vec![HueSchema::Switch, HueSchema::Name],
@@ -1586,7 +1607,7 @@ impl HueState {
             };
             if let Some((path, group, updated_name)) = scene_update {
                 if let Some(raw_name) = updated_name {
-                    if let Some(name) = self.resolve_scene_display_name(group.as_ref(), &raw_name) {
+                    if let Some(name) = self.resolve_scene_display_name(&path, group.as_ref(), &raw_name) {
                         effects.push(HueEffect::EmitFact {
                             path: path.clone(),
                             fact: HueFact::Name(name),
@@ -1792,12 +1813,52 @@ impl HueState {
                             ROOM_RTYPE => {
                                 if let Some(meta) = &item.metadata {
                                     if let Some(name) = clean_display_name(&meta.name) {
-                                        if let Some(room) = self.rooms.get_mut(&item.id) {
-                                            room.name = Some(name.clone());
+                                        let room_path =
+                                            if let Some(room) = self.rooms.get_mut(&item.id) {
+                                                room.name = Some(name.clone());
+                                                Some(room.path.clone())
+                                            } else {
+                                                None
+                                            };
+                                        if let Some(room_path) = room_path {
                                             effects.push(HueEffect::EmitFact {
-                                                path: room.path.clone(),
+                                                path: room_path.clone(),
                                                 fact: HueFact::Name(name),
                                             });
+                                            // Refresh legacy persisted room scenes mounted outside
+                                            // the room path so their "<Room>: <Scene>" name@1
+                                            // follows live room renames.
+                                            let affected: Vec<(String, String)> = self
+                                                .scenes
+                                                .values()
+                                                .filter(|scene| {
+                                                    matches!(
+                                                        &scene.group,
+                                                        Some(SceneGroup::Room(rid)) if rid == &item.id
+                                                    ) && !scene
+                                                        .path
+                                                        .strip_prefix(room_path.as_str())
+                                                        .is_some_and(|rest| rest.starts_with('/'))
+                                                })
+                                                .map(|scene| {
+                                                    (scene.path.clone(), scene.raw_name.clone())
+                                                })
+                                                .collect();
+                                            let group = Some(SceneGroup::Room(item.id.clone()));
+                                            for (scene_path, raw_name) in affected {
+                                                if let Some(scene_display) = self
+                                                    .resolve_scene_display_name(
+                                                        &scene_path,
+                                                        group.as_ref(),
+                                                        &raw_name,
+                                                    )
+                                                {
+                                                    effects.push(HueEffect::EmitFact {
+                                                        path: scene_path,
+                                                        fact: HueFact::Name(scene_display),
+                                                    });
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1831,7 +1892,11 @@ impl HueState {
                                             let group = Some(SceneGroup::Zone(item.id.clone()));
                                             for (scene_path, raw_name) in affected {
                                                 if let Some(scene_display) =
-                                                    self.resolve_scene_display_name(group.as_ref(), &raw_name)
+                                                    self.resolve_scene_display_name(
+                                                        &scene_path,
+                                                        group.as_ref(),
+                                                        &raw_name,
+                                                    )
                                                 {
                                                     effects.push(HueEffect::EmitFact {
                                                         path: scene_path,
@@ -2566,12 +2631,17 @@ fn plan_color(
             ]
         }
         PlannedTarget::RoomGrouped { grouped_light_id } => {
-            let room_has_color = state
-                .rooms
-                .values()
-                .find(|room| room.grouped_light_id.as_deref() == Some(grouped_light_id.as_str()))
-                .is_some_and(|room| room.schemas.contains(&HueSchema::Color));
-            if !room_has_color {
+            let group_has_color = state
+                .grouped_light_to_room
+                .get(&grouped_light_id)
+                .and_then(|room_id| state.rooms.get(room_id))
+                .is_some_and(|room| room.schemas.contains(&HueSchema::Color))
+                || state
+                    .grouped_light_to_zone
+                    .get(&grouped_light_id)
+                    .and_then(|zone_id| state.zones.get(zone_id))
+                    .is_some_and(|zone| zone.schemas.contains(&HueSchema::Color));
+            if !group_has_color {
                 return vec![reject(
                     CODE_UNSUPPORTED,
                     format!("room at '{path}' has no color capable lights"),
@@ -4704,10 +4774,19 @@ mod tests {
             ]
         );
 
-        // Persisted legacy scene path from hue-paths.json is preserved untouched.
+        // Persisted legacy scene path from hue-paths.json is preserved untouched, and because
+        // it sits outside /hue/rooms/g-strum/ its name@1 keeps its room prefix so upgraded
+        // hubs do not collapse room scenes into bare duplicate names in No room.
         assert_eq!(
             reducer.state().scene_path("scene-legacy"),
             Some("/hue/scenes/g-strum-legacy")
+        );
+        assert_eq!(
+            facts_at(&effects, "/hue/scenes/g-strum-legacy"),
+            vec![
+                HueFact::Name("Gästrum: Kväll".to_string()),
+                HueFact::Switch(SwitchState { on: false }),
+            ]
         );
 
         // Zone group Things mount with their UTF-8 name@1 and support grouped_light control.
@@ -4770,6 +4849,104 @@ mod tests {
         assert_eq!(
             facts_at(&rename_effects, "/hue/zones/verv-ning/scenes/dimrad"),
             vec![HueFact::Name("Vind: Dimrad".to_string())]
+        );
+
+        // Live SSE rename of a room refreshes both the room Thing and any legacy persisted
+        // room scenes outside the room path, without touching room-mounted scenes.
+        let room_rename_frame = r#"[{"type":"update","data":[{"id":"room-gastrum","type":"room","metadata":{"name":"Bäddrum"}}]}]"#;
+        let room_rename_effects = reducer.reduce(HueInput::SseFrame {
+            containers: decode_sse_frame(room_rename_frame).expect("frame decodes"),
+        });
+        assert_eq!(
+            facts_at(&room_rename_effects, "/hue/rooms/g-strum"),
+            vec![HueFact::Name("Bäddrum".to_string())]
+        );
+        assert_eq!(
+            facts_at(&room_rename_effects, "/hue/scenes/g-strum-legacy"),
+            vec![HueFact::Name("Bäddrum: Kväll".to_string())]
+        );
+        assert!(
+            facts_at(&room_rename_effects, "/hue/rooms/g-strum/scenes/dimrad").is_empty(),
+            "room-mounted scenes keep their bare scene name"
+        );
+    }
+
+    #[test]
+    fn zone_with_grouped_light_supports_color_when_members_have_color() {
+        let mut color_light = light("light-color", "Color Spot", Some("dev-color"));
+        color_light.color = Some(ClipColor {
+            xy: Some(crate::clip::ClipXy { x: 0.3127, y: 0.329 }),
+            gamut: None,
+            gamut_type: None,
+        });
+        let plain_light = light("light-plain", "Plain Bulb", Some("dev-plain"));
+
+        let mut reducer = HueReducer::new("/hue");
+        reducer.reduce(HueInput::Discovered {
+            devices: vec![
+                device("dev-color", "Color Spot", Some("light-color")),
+                device("dev-plain", "Plain Bulb", Some("light-plain")),
+            ],
+            rooms: vec![],
+            lights: vec![color_light, plain_light],
+        });
+        reducer.reduce(HueInput::DiscoveredServices {
+            resources: vec![
+                clip_item(serde_json::json!({
+                    "id": "zone-color",
+                    "type": "zone",
+                    "metadata": { "name": "Upstairs" },
+                    "children": [{ "rid": "light-color", "rtype": "light" }],
+                    "services": [{ "rid": "gl-zone-color", "rtype": "grouped_light" }]
+                })),
+                clip_item(serde_json::json!({
+                    "id": "zone-plain",
+                    "type": "zone",
+                    "metadata": { "name": "Hallway" },
+                    "children": [{ "rid": "light-plain", "rtype": "light" }],
+                    "services": [{ "rid": "gl-zone-plain", "rtype": "grouped_light" }]
+                })),
+            ],
+        });
+
+        let color_effects = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/zones/upstairs".to_string(),
+            hue: Some(120.0),
+            saturation: Some(0.8),
+            r: None,
+            g: None,
+            b: None,
+        });
+        assert!(
+            matches!(
+                color_effects.first(),
+                Some(HueEffect::PutClip {
+                    resource_type: HueResourceType::GroupedLight,
+                    resource_id,
+                    ..
+                }) if resource_id == "gl-zone-color"
+            ),
+            "expected GroupedLight PutClip for color-capable zone, got {color_effects:?}"
+        );
+        assert!(
+            matches!(
+                color_effects.get(1),
+                Some(HueEffect::Confirmed { fact: HueFact::Color(_) })
+            ),
+            "expected Confirmed Color fact for color-capable zone, got {color_effects:?}"
+        );
+
+        let rejected = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/zones/hallway".to_string(),
+            hue: Some(120.0),
+            saturation: Some(0.8),
+            r: None,
+            g: None,
+            b: None,
+        });
+        assert_eq!(
+            rejection(&rejected).map(|(code, _)| code),
+            Some(CODE_UNSUPPORTED.to_string())
         );
     }
 }

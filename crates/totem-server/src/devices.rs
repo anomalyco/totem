@@ -2483,4 +2483,50 @@ mod tests {
         assert_eq!((na.name.as_str(), na.own_name.as_str()), ("Dimrad 1", "Dimrad 1"));
         assert_eq!((nb.name.as_str(), nb.own_name.as_str()), ("Dimrad 2", "Dimrad 2"));
     }
+
+    #[test]
+    fn room_group_sharing_name_with_child_light_preserves_unnumbered_room_name_and_id() {
+        let room_group = record(
+            "/hue/rooms/g-strum",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let lamp = record(
+            "/hue/rooms/g-strum/lamp",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let mut retained = RetainedState::new();
+        retained.insert(room_group.thing_id, facts(&[("name", json!({ "name": "Gästrum" }))]));
+        retained.insert(lamp.thing_id, facts(&[("name", json!({ "name": "Gästrum" }))]));
+
+        let devices = derive_devices(
+            &[room_group, lamp],
+            &retained,
+            &NotAnswering::new(),
+            &["hue".to_string()],
+            &HomeLayout::EMPTY,
+        );
+        let by_path = |p: &str| devices.iter().find(|d| d.path.as_str() == p).unwrap();
+
+        let group = by_path("/hue/rooms/g-strum");
+        let child = by_path("/hue/rooms/g-strum/lamp");
+        assert_eq!(group.name, "Gästrum 1");
+        assert_eq!(child.name, "Gästrum 2");
+        assert_eq!(group.room.as_deref(), Some("Gästrum"));
+        assert_eq!(group.room_id.as_deref(), Some("g-strum"));
+        assert_eq!(child.room.as_deref(), Some("Gästrum"));
+        assert_eq!(child.room_id.as_deref(), Some("g-strum"));
+
+        let rooms = derive_rooms(&devices, &HomeLayout::EMPTY);
+        assert_eq!(
+            rooms
+                .iter()
+                .map(|r| (r.id.as_str(), r.name.as_str(), r.device_count))
+                .collect::<Vec<_>>(),
+            vec![("g-strum", "Gästrum", 2)]
+        );
+    }
 }

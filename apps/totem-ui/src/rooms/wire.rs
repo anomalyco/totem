@@ -17,6 +17,10 @@ pub struct DeviceLayout {
     pub person_name: Option<String>,
     /// What the person set: `Some(None)` for an explicit no room, `Some(Some(room))` for a room.
     pub assigned: Option<Option<RoomRef>>,
+    /// The authoritative un-disambiguated room the hub's integration suggested for this device
+    /// (`room_source == "suggested"`), kept separately so disambiguated device names never feed
+    /// into room-name extraction.
+    pub suggested_room: Option<RoomRef>,
     /// `false` for a hub that does not report `room_id` (no room routes).
     pub has_rooms: bool,
 }
@@ -61,11 +65,19 @@ pub fn device_layout(value: &Value) -> Option<DeviceLayout> {
     let name = text(value, "name").unwrap_or_default();
     let own = text(value, "own_name");
     let has_rooms = value.get("room_id").is_some();
-    let assigned = match value.get("room_source").and_then(Value::as_str) {
+    let source = value.get("room_source").and_then(Value::as_str);
+    let assigned = match source {
         Some("assigned") if has_rooms => Some(text(value, "room_id").map(|id| {
             let name = text(value, "room").unwrap_or_else(|| words_from_segment(&id));
             RoomRef { id, name }
         })),
+        _ => None,
+    };
+    let suggested_room = match source {
+        Some("suggested") if has_rooms => text(value, "room_id").map(|id| {
+            let name = text(value, "room").unwrap_or_else(|| words_from_segment(&id));
+            RoomRef { id, name }
+        }),
         _ => None,
     };
     let person_name = match &own {
@@ -78,6 +90,7 @@ pub fn device_layout(value: &Value) -> Option<DeviceLayout> {
         own_name: own.unwrap_or(name),
         person_name,
         assigned,
+        suggested_room,
         has_rooms,
     })
 }
