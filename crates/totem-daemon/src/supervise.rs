@@ -33,33 +33,27 @@ use totem_core::kernel::principal_is_or_descends_from;
 
 /// The latest `adapter.health@1` each Adapter published, keyed by the Adapter's principal.
 /// Filled by [`HealthWatcher`], read by [`supervise_integration`] while an integration runs.
-pub type HealthInbox = Arc<StdMutex<BTreeMap<PrincipalId, HealthReport>>>;
+pub type HealthInbox = watch::Sender<Arc<BTreeMap<PrincipalId, HealthReport>>>;
+
+fn belongs_to(emitter: &PrincipalId, principals: &[PrincipalId]) -> bool {
+    principals
+        .iter()
+        .any(|principal| principal_is_or_descends_from(emitter, principal))
+}
 
 fn reports_for(inbox: &HealthInbox, principals: &[PrincipalId]) -> Vec<HealthReport> {
-    inbox
-        .lock()
-        .map(|reports| {
-            reports
-                .iter()
-                .filter(|(emitter, _)| {
-                    principals
-                        .iter()
-                        .any(|principal| principal_is_or_descends_from(emitter, principal))
-                })
-                .map(|(_, report)| report.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+    let reports = inbox.borrow().clone();
+    reports
+        .iter()
+        .filter(|(emitter, _)| belongs_to(emitter, principals))
+        .map(|(_, report)| report.clone())
+        .collect()
 }
 
 fn forget_health(inbox: &HealthInbox, principals: &[PrincipalId]) {
-    if let Ok(mut reports) = inbox.lock() {
-        reports.retain(|emitter, _| {
-            !principals
-                .iter()
-                .any(|principal| principal_is_or_descends_from(emitter, principal))
-        });
-    }
+    inbox.send_modify(|reports| {
+        Arc::make_mut(reports).retain(|emitter, _| !belongs_to(emitter, principals));
+    });
 }
 
 /// Live status of every configured integration, keyed by id.
@@ -423,11 +417,9 @@ impl Adapter for HealthWatcher {
             // The core accepts a Fact on an owned Thing only from its owner, so the emitter is
             // the Adapter whose connection this is.
             match serde_json::from_value::<HealthReport>(event.payload) {
-                Ok(report) => {
-                    if let Ok(mut inbox) = self.inbox.lock() {
-                        inbox.insert(event.emitter, report);
-                    }
-                }
+                Ok(report) => self.inbox.send_modify(|reports| {
+                    Arc::make_mut(reports).insert(event.emitter, report);
+                }),
                 Err(err) => tracing::debug!(error = %err, "ignoring an unreadable health report"),
             }
         }
@@ -640,6 +632,22 @@ mod tests {
 
     use totem_core::EventBus;
 
+    #[test]
+    fn stopping_one_integration_only_forgets_its_own_health_subtree() {
+        let id = |name| PrincipalId::new(format!("/adapters/{name}")).unwrap();
+        let inbox = HealthInbox::new(Arc::new(BTreeMap::from([
+            (id("one"), HealthReport::running("one")),
+            (id("one/child"), HealthReport::running("child")),
+            (id("one-more"), HealthReport::running("other")),
+        ])));
+        let snapshot = inbox.borrow().clone();
+        assert_eq!(reports_for(&inbox, &[id("one")]).len(), 2);
+        forget_health(&inbox.clone(), &[id("one")]);
+        assert_eq!(snapshot.len(), 3);
+        assert!(reports_for(&inbox, &[id("one")]).is_empty());
+        assert_eq!(reports_for(&inbox, &[id("one-more")]), [HealthReport::running("other")]);
+    }
+
     fn failing_start(attempts: Arc<AtomicUsize>) -> StartFn {
         Arc::new(move |_id, _started| {
             let attempts = Arc::clone(&attempts);
@@ -734,7 +742,7 @@ mod tests {
             start,
             Arc::clone(&supervisor),
             board_tx,
-            HealthInbox::default(),
+            HealthInbox::new(Arc::default()),
             stop_rx,
         ));
 
@@ -829,7 +837,7 @@ mod tests {
             start,
             Arc::clone(&supervisor),
             board_tx,
-            HealthInbox::default(),
+            HealthInbox::new(Arc::default()),
             stop_rx,
         ));
         board_rx
@@ -894,7 +902,7 @@ mod tests {
             failing_start(Arc::clone(&attempts)),
             Arc::clone(&supervisor),
             board_tx,
-            HealthInbox::default(),
+            HealthInbox::new(Arc::default()),
             stop_rx,
         ));
 

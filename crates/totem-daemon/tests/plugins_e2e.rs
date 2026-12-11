@@ -25,9 +25,8 @@ use tokio::net::{TcpListener, UdpSocket};
 use totem_adapter_state::PrincipalRole;
 use totem_core::{PrincipalId, SafetyClass, SchemaName};
 use totem_daemon::config::DaemonConfig;
-use totem_daemon::plugins::PluginNetwork;
+use totem_daemon::plugins::{PluginNetwork, PluginSettings};
 use totem_daemon::runtime::{DaemonOptions, DaemonRuntime, RunningDaemon};
-use uuid::Uuid;
 
 const ROOT_TOKEN: &str = "totem_e2e_root_token_plugins_0123456789";
 const VAULT_KEY: &str = "plugins-e2e-vault-passphrase-0123456789";
@@ -37,8 +36,11 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("totem-plugins-e2e-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&path).expect("create temporary directory");
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("totem-plugins-{}-{id}", std::process::id()));
+        std::fs::create_dir(&path).expect("create temporary directory");
         Self(path)
     }
 }
@@ -544,6 +546,23 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
     daemon.shutdown().await.expect("the hub stops");
 }
 
+#[test]
+fn overlapping_scan_cannot_refuse_an_already_loaded_plugin() {
+    let dir = TempDir::new();
+    install(&dir.0, "wiz", "port = 38899", "port = 38899");
+    let plugins = totem_daemon::plugins::Plugins::new(&dir.0, None);
+    plugins.scan(&|_| true);
+    assert!(plugins.refused().contains_key("wiz"));
+
+    // Finish a successful scan while the older scan is still checking for a conflict.
+    plugins.scan(&|_| {
+        plugins.scan(&|_| false);
+        true
+    });
+    assert!(plugins.get("wiz").is_some());
+    assert!(!plugins.refused().contains_key("wiz"));
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_plugins_root_is_refused_fail_closed() {
@@ -955,94 +974,29 @@ function encodeCommand(dev, cmd) {
 
 #[test]
 fn missing_folder_for_saved_plugin_logs_plain_warning_and_records_problem() {
-    use std::io::Write;
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    struct Guard(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Guard {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
+    for other_plugin in [false, true] {
+        let dir = TempDir::new();
+        if other_plugin {
+            install(&dir.0, "nuki", "port = 8080", "port = 8080");
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Capture {
-        type Writer = Guard;
-        fn make_writer(&'a self) -> Self::Writer {
-            Guard(Arc::clone(&self.0))
-        }
-    }
-
-    // Case 1: plugins/ exists (with another plugin) while saved plugin wiz's folder is gone.
-    let dir = TempDir::new();
-    install(&dir.0, "nuki", "port = 8080", "port = 8080");
-    std::fs::create_dir_all(dir.0.join("plugin-settings")).unwrap();
-    std::fs::write(
-        dir.0.join("plugin-settings/wiz.json"),
-        r#"{"enabled":true,"values":{},"secrets":[]}"#,
-    )
-    .unwrap();
-
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(capture.clone())
-        .finish();
-
-    tracing::subscriber::with_default(subscriber, || {
         let plugins = totem_daemon::plugins::Plugins::new(&dir.0, None);
-        plugins.scan(&|_| false);
-        assert!(
-            plugins.refused().get("wiz").is_some_and(|msg| msg.contains("missing")),
-            "refused should record missing folder for wiz: {:?}",
-            plugins.refused()
-        );
-    });
+        let saved = PluginSettings { enabled: true, ..Default::default() };
+        plugins.keep_settings("wiz", &saved).unwrap();
+        let log = dir.0.join("warnings");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
 
-    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        logs.contains("the saved plugin wiz was not loaded because its folder is missing"),
-        "expected plain WARN naming wiz, got: {logs}"
-    );
-
-    // Case 2: plugins/ folder itself does not exist at all, while plugin-settings/wiz.json does.
-    let dir2 = TempDir::new();
-    std::fs::create_dir_all(dir2.0.join("plugin-settings")).unwrap();
-    std::fs::write(
-        dir2.0.join("plugin-settings/wiz.json"),
-        r#"{"enabled":true,"values":{},"secrets":[]}"#,
-    )
-    .unwrap();
-
-    let capture2 = Capture::default();
-    let subscriber2 = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(capture2.clone())
-        .finish();
-
-    tracing::subscriber::with_default(subscriber2, || {
-        let plugins = totem_daemon::plugins::Plugins::new(&dir2.0, None);
-        plugins.scan(&|_| false);
-        assert!(
-            plugins.refused().get("wiz").is_some_and(|msg| msg.contains("missing")),
-            "refused should record missing folder even when plugins/ is absent: {:?}",
-            plugins.refused()
-        );
-    });
-
-    let logs2 = String::from_utf8(capture2.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        logs2.contains("the saved plugin wiz was not loaded because its folder is missing"),
-        "expected plain WARN when plugins/ root is absent, got: {logs2}"
-    );
+        tracing::subscriber::with_default(subscriber, || {
+            plugins.scan(&|_| false);
+            plugins.scan(&|_| false);
+        });
+        assert!(plugins.refused()["wiz"].contains("missing"));
+        let logs = std::fs::read_to_string(log).unwrap();
+        let warning = "the saved plugin wiz was not loaded because its folder is missing";
+        assert_eq!(logs.matches(warning).count(), 1, "{logs}");
+    }
 }
-
