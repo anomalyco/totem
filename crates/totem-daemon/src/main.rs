@@ -408,7 +408,14 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
         }
     };
     let config = load_config(&config_path)?;
-    logging::init(&config.daemon.log_level, config.daemon.log_format);
+    let error_log_store = std::sync::Arc::new(
+        totem_daemon::error_log::LocalErrorLogStore::from_config(&config),
+    );
+    logging::init_with_error_log(
+        &config.daemon.log_level,
+        config.daemon.log_format,
+        Some(std::sync::Arc::clone(&error_log_store)),
+    );
     settle_earlier_data(&config_path, &config)?;
 
     let uses_vault_key = config.vault.as_ref().is_some_and(|vault| {
@@ -436,6 +443,7 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
         config.clone(),
         totem_daemon::runtime::DaemonOptions {
             answer_at_once: true,
+            error_log_store: Some(error_log_store),
             ..Default::default()
         },
     );

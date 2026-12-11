@@ -9,6 +9,7 @@ pub mod approval_words;
 pub mod client;
 pub mod connection;
 pub mod devices;
+pub mod error_logs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod first_frame;
 pub mod fixtures;
@@ -26,6 +27,8 @@ pub mod routine_choices;
 pub mod routine_edit;
 #[cfg(test)]
 mod approval_flow_tests;
+#[cfg(test)]
+mod error_logs_tests;
 #[cfg(test)]
 mod hub_catchup_tests;
 #[cfg(test)]

@@ -25,6 +25,10 @@ pub mod sse;
 
 /// The public Totem API contract, re-exported for convenience.
 pub use totem_protocol;
+pub use totem_protocol::{
+    ErrorLogEntry, ErrorLogSettingsRequest, ErrorLogSettingsResponse, ErrorLogsClearResponse,
+    ErrorLogsQuery, ErrorLogsResponse,
+};
 
 pub use client::{
     clamp_deadline_ms, AdminCallError, EventFrameStream, SseStream, TotemClient, TotemClientBuilder,

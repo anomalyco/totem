@@ -312,6 +312,10 @@ pub const LEFT_OUT_OF_BACKUPS: &[(&str, &str)] = &[
         "config/.lock",
         "it only marks that the configuration is being changed",
     ),
+    (
+        "logs/",
+        "local error logs are diagnostic output kept on this computer and are not needed to restore the hub",
+    ),
 ];
 
 /// Where an integration added from the app keeps its pairings with Apple Home accessories.

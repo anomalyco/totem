@@ -861,6 +861,12 @@ pub enum Effect {
     SavePreferences(crate::connection::Preferences),
     /// One call to the hub's integration routes (Settings > Integrations).
     Admin(crate::manage::AdminCall),
+    /// Reads `GET /v1/admin/error-logs` (Settings > General).
+    LoadErrorLogs { generation: u64 },
+    /// Updates `PUT /v1/admin/error-logs/settings` (Settings > General).
+    SetErrorLogsEnabled { enabled: bool, generation: u64 },
+    /// Clears `DELETE /v1/admin/error-logs` (Settings > General).
+    ClearErrorLogs { generation: u64 },
     /// Desktop only: asks whether a hub answers on this computer, at the address its own
     /// configuration names (127.0.0.1:8787 by default). Delivers [`Msg::LocalHubFound`].
     FindLocalHub,
@@ -1081,6 +1087,31 @@ pub enum Msg {
     Device(crate::devices::ui::DeviceMsg),
     /// Settings > General: the unit every temperature is shown in. Saved for the next launch.
     SetTempUnit(crate::devices::format::TempUnit),
+    /// Settings > General: loads or refreshes local error log status from the hub.
+    LoadErrorLogs,
+    /// Settings > General: `GET /v1/admin/error-logs` answered.
+    ErrorLogsLoaded {
+        snapshot: Box<crate::error_logs::ErrorLogsSnapshot>,
+        generation: u64,
+    },
+    /// Settings > General: `GET /v1/admin/error-logs` failed (hidden when 401/403/501).
+    ErrorLogsLoadFailed {
+        message: String,
+        hidden: bool,
+        generation: u64,
+    },
+    /// Settings > General: toggles whether the hub keeps local error logs.
+    SetErrorLogsEnabled(bool),
+    /// Settings > General: `PUT /v1/admin/error-logs/settings` succeeded.
+    ErrorLogsSettingSaved { enabled: bool, generation: u64 },
+    /// Settings > General: clears saved local error log files on the hub.
+    ClearErrorLogs,
+    /// Settings > General: `DELETE /v1/admin/error-logs` succeeded.
+    ErrorLogsCleared { generation: u64 },
+    /// Settings > General: toggle or clear failed.
+    ErrorLogsActionFailed { message: String, generation: u64 },
+    /// Settings > General: user copied the redacted export text to the clipboard.
+    ErrorLogsCopied,
     /// Settings > Integrations: adding, changing and removing integrations.
     Manage(crate::manage::ManageMsg),
     /// A sign-in link (`#token=`) was opened in a tab that already runs the app.
@@ -1215,6 +1246,8 @@ pub struct State {
     pub manage: crate::manage::ManageUi,
     /// The home's rooms, where each device is, and the room controls.
     pub rooms: crate::rooms::Rooms,
+    /// Settings > General: strictly local-only redacted hub error logs.
+    pub error_logs: crate::error_logs::LocalErrorLogsUi,
 }
 
 impl Default for State {
@@ -1348,6 +1381,7 @@ impl State {
             devices: crate::devices::ui::DeviceUi::default(),
             manage: crate::manage::ManageUi::default(),
             rooms: crate::rooms::Rooms::default(),
+            error_logs: crate::error_logs::LocalErrorLogsUi::default(),
         }
     }
 
@@ -1920,6 +1954,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             if crate::manage::is_shown(state) {
                 return crate::manage::on_shown(state);
             }
+            if sec == Section::System && state.system_tab == SystemTab::General {
+                return maybe_load_error_logs(state);
+            }
             // Each routine's last run as the hub has it now.
             if opened && sec == Section::Routines && state.connection.is_connected() {
                 return routines_list_effects();
@@ -1953,6 +1990,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             if crate::manage::is_shown(state) {
                 return crate::manage::on_shown(state);
             }
+            if state.section == Section::System && tab == SystemTab::General {
+                return maybe_load_error_logs(state);
+            }
             Vec::new()
         }
         Msg::ToggleColorScheme => {
@@ -1966,6 +2006,135 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::SetTempUnit(unit) => {
             state.devices.unit = unit;
             vec![Effect::SavePreferences(state.preferences())]
+        }
+        Msg::LoadErrorLogs => {
+            if matches!(
+                state.error_logs.status,
+                crate::error_logs::ErrorLogsStatus::Failed(_)
+            ) {
+                state.error_logs.status = crate::error_logs::ErrorLogsStatus::Idle;
+            }
+            maybe_load_error_logs(state)
+        }
+        Msg::ErrorLogsLoaded {
+            snapshot,
+            generation,
+        } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
+            state.error_logs.loading = false;
+            if state.error_logs.busy {
+                return Vec::new();
+            }
+            state.error_logs.status = crate::error_logs::ErrorLogsStatus::Ready(*snapshot);
+            Vec::new()
+        }
+        Msg::ErrorLogsLoadFailed {
+            message,
+            hidden,
+            generation,
+        } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
+            state.error_logs.loading = false;
+            if hidden {
+                state.error_logs.busy = false;
+                state.error_logs.pending_toggle_rollback = None;
+                state.error_logs.status = crate::error_logs::ErrorLogsStatus::Unavailable;
+                state.error_logs.notice = None;
+            } else if !state.error_logs.busy {
+                if !matches!(
+                    state.error_logs.status,
+                    crate::error_logs::ErrorLogsStatus::Ready(_)
+                ) {
+                    state.error_logs.status = crate::error_logs::ErrorLogsStatus::Failed(message);
+                } else {
+                    state.error_logs.notice = Some(message);
+                }
+            }
+            Vec::new()
+        }
+        Msg::SetErrorLogsEnabled(enabled) => {
+            if state.error_logs.busy || state.preview_mode || !state.connection.is_connected() {
+                return Vec::new();
+            }
+            let crate::error_logs::ErrorLogsStatus::Ready(snap) = &mut state.error_logs.status
+            else {
+                return Vec::new();
+            };
+            state.error_logs.pending_toggle_rollback = Some(snap.enabled);
+            snap.enabled = enabled;
+            state.error_logs.busy = true;
+            state.error_logs.notice = None;
+            vec![Effect::SetErrorLogsEnabled {
+                enabled,
+                generation: state.reconnect.generation,
+            }]
+        }
+        Msg::ErrorLogsSettingSaved {
+            enabled,
+            generation,
+        } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
+            state.error_logs.busy = false;
+            state.error_logs.pending_toggle_rollback = None;
+            if let crate::error_logs::ErrorLogsStatus::Ready(snap) = &mut state.error_logs.status {
+                snap.enabled = enabled;
+            }
+            Vec::new()
+        }
+        Msg::ClearErrorLogs => {
+            if !state.error_logs.can_clear()
+                || state.preview_mode
+                || !state.connection.is_connected()
+            {
+                return Vec::new();
+            }
+            state.error_logs.busy = true;
+            state.error_logs.notice = None;
+            vec![Effect::ClearErrorLogs {
+                generation: state.reconnect.generation,
+            }]
+        }
+        Msg::ErrorLogsCleared { generation } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
+            state.error_logs.busy = false;
+            state.error_logs.pending_toggle_rollback = None;
+            if let crate::error_logs::ErrorLogsStatus::Ready(snap) = &mut state.error_logs.status {
+                snap.bytes = 0;
+                snap.total_entries = 0;
+                snap.entries.clear();
+                snap.text = "Totem Local Error Log Export\nLocal log export (never sent automatically)\n\n(no error or warning entries recorded)\n".to_owned();
+            }
+            state.error_logs.notice = Some("Local error logs cleared.".to_owned());
+            Vec::new()
+        }
+        Msg::ErrorLogsActionFailed {
+            message,
+            generation,
+        } => {
+            if !is_current_error_logs_generation(state, generation) {
+                return Vec::new();
+            }
+            state.error_logs.busy = false;
+            if let Some(prev) = state.error_logs.pending_toggle_rollback.take()
+                && let crate::error_logs::ErrorLogsStatus::Ready(snap) =
+                    &mut state.error_logs.status
+            {
+                snap.enabled = prev;
+            }
+            state.error_logs.notice = Some(message);
+            Vec::new()
+        }
+        Msg::ErrorLogsCopied => {
+            state.error_logs.notice = Some("Copied redacted logs to clipboard.".to_owned());
+            Vec::new()
         }
         Msg::SetEventFilter(filter) => {
             state.event_filter = filter;
@@ -3568,6 +3737,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             state.flow_rollback.clear();
             state.flow_removed.clear();
             state.selected_event_id = None;
+            state.error_logs.clear_hub_state();
             let mut effects = vec![Effect::StartSse];
             let rooms = crate::rooms::on_connected(state);
             if let Some(selected) = state.selected_room.as_deref()
@@ -3580,6 +3750,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             effects.extend(rooms);
             if crate::manage::is_shown(state) {
                 effects.extend(crate::manage::on_shown(state));
+            }
+            if state.section == Section::System && state.system_tab == SystemTab::General {
+                effects.extend(maybe_load_error_logs(state));
             }
             if state.persist_connection {
                 effects.push(Effect::SaveConnection(SavedConnection {
@@ -4247,6 +4420,37 @@ fn begin_connecting(state: &mut State) {
 /// A switch that fails to reach the new hub must not keep showing the old hub's routines,
 /// scenes, grants or adapter list under the new hub's name, and no stale fact may satisfy a
 /// lock precondition or a compare-and-set confirmation on the new hub.
+fn is_current_error_logs_generation(state: &State, generation: u64) -> bool {
+    generation == state.reconnect.generation
+        && state.connection.is_connected()
+        && !state.preview_mode
+}
+
+fn maybe_load_error_logs(state: &mut State) -> Vec<Effect> {
+    if state.preview_mode || !state.connection.is_connected() || !state.may_manage_routines() {
+        return Vec::new();
+    }
+    if state.error_logs.loading
+        || state.error_logs.busy
+        || matches!(
+            state.error_logs.status,
+            crate::error_logs::ErrorLogsStatus::Unavailable
+        )
+    {
+        return Vec::new();
+    }
+    state.error_logs.loading = true;
+    if matches!(
+        state.error_logs.status,
+        crate::error_logs::ErrorLogsStatus::Idle | crate::error_logs::ErrorLogsStatus::Failed(_)
+    ) {
+        state.error_logs.status = crate::error_logs::ErrorLogsStatus::Loading;
+    }
+    vec![Effect::LoadErrorLogs {
+        generation: state.reconnect.generation,
+    }]
+}
+
 fn clear_hub_derived_state(state: &mut State) {
     state.things.clear();
     state.values.clear();
@@ -4278,6 +4482,7 @@ fn clear_hub_derived_state(state: &mut State) {
     state.devices.clear_hub_state();
     state.manage.clear_hub_state();
     state.rooms.clear_hub_state();
+    state.error_logs.clear_hub_state();
     state.expanded_adapters.clear();
     state.scene_activate_armed = None;
     state.expanded_request_traces.clear();

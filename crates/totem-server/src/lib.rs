@@ -4,6 +4,7 @@
 mod envelope_io;
 pub mod approvals;
 pub mod devices;
+pub mod error_logs;
 pub mod guard;
 pub mod integration_admin;
 pub mod integrations;
@@ -56,6 +57,7 @@ use totem_protocol::{
 use uuid::Uuid;
 
 use crate::approvals::{ApprovalIndex, InFlightRequests};
+pub use crate::error_logs::ErrorLogAdmin;
 pub use crate::integration_admin::{AdminError, AdminResult, IntegrationAdmin};
 pub use crate::envelope_io::{EnvelopeIo, EnvelopeListener};
 pub use crate::rooms::RoomsStore;
@@ -238,6 +240,7 @@ struct AppState {
     approvals: Arc<ApprovalTracker>,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
     rooms: Option<Arc<dyn RoomsStore>>,
+    error_logs: Option<Arc<dyn ErrorLogAdmin>>,
     /// Serializes changes to rooms: each reads the layout, changes it and keeps it.
     rooms_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -396,12 +399,12 @@ pub fn hub_view_grants() -> Vec<Grant> {
 
 /// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`, with no web app.
 pub fn build_router(ctx: AdapterContext) -> Router {
-    build_router_inner(ctx, None, UiAssets::None, None, None)
+    build_router_inner(ctx, None, UiAssets::None, None, None, None)
 }
 
 /// Builds the router and serves the web app from `ui` on every non-`/v1` GET.
 pub fn build_router_with_ui(ctx: AdapterContext, ui: UiAssets) -> Router {
-    build_router_inner(ctx, None, ui, None, None)
+    build_router_inner(ctx, None, ui, None, None, None)
 }
 
 /// Builds the router with the web app and the routes that add, change and remove
@@ -411,18 +414,20 @@ pub fn build_router_with_integration_admin(
     ui: UiAssets,
     admin: Arc<dyn IntegrationAdmin>,
 ) -> Router {
-    build_router_inner(ctx, None, ui, Some(admin), None)
+    build_router_inner(ctx, None, ui, Some(admin), None, None)
 }
 
-/// Builds the router the hub serves: the web app, the integration routes backed by `admin`
-/// and the room routes backed by `rooms`, each when given.
+/// Builds the router the hub serves: the web app, the integration routes backed by `admin`,
+/// the room routes backed by `rooms`, and the local error log routes backed by `error_logs`,
+/// each when given.
 pub fn build_hub_router(
     ctx: AdapterContext,
     ui: UiAssets,
     admin: Option<Arc<dyn IntegrationAdmin>>,
     rooms: Option<Arc<dyn RoomsStore>>,
+    error_logs: Option<Arc<dyn ErrorLogAdmin>>,
 ) -> Router {
-    build_router_inner(ctx, None, ui, admin, rooms)
+    build_router_inner(ctx, None, ui, admin, rooms, error_logs)
 }
 
 fn build_router_inner(
@@ -431,6 +436,7 @@ fn build_router_inner(
     ui: UiAssets,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
     rooms: Option<Arc<dyn RoomsStore>>,
+    error_logs: Option<Arc<dyn ErrorLogAdmin>>,
 ) -> Router {
     let approvals = Arc::new(ApprovalTracker::start(&ctx));
     let state = AppState {
@@ -440,6 +446,7 @@ fn build_router_inner(
         approvals,
         integration_admin,
         rooms,
+        error_logs,
         rooms_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     // Every route but the three open ones checks the access token before it reads a path,
@@ -457,6 +464,7 @@ fn build_router_inner(
         .route("/v1/approvals/{id}", post(handle_submit_approval))
         .merge(integration_admin::routes())
         .merge(rooms::routes())
+        .merge(error_logs::routes())
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token));
     Router::new()
         .route("/v1/hub", get(handle_hub))
@@ -480,6 +488,7 @@ pub struct ServerAdapter {
     ui: UiAssets,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
     rooms: Option<Arc<dyn RoomsStore>>,
+    error_logs: Option<Arc<dyn ErrorLogAdmin>>,
     serve_limits: ServeLimits,
     host_policy: HostPolicy,
 }
@@ -498,6 +507,7 @@ impl ServerAdapter {
             ui: UiAssets::None,
             integration_admin: None,
             rooms: None,
+            error_logs: None,
             serve_limits: ServeLimits::default(),
             host_policy: HostPolicy::loopback_only(),
         }
@@ -517,6 +527,7 @@ impl ServerAdapter {
             ui: UiAssets::None,
             integration_admin: None,
             rooms: None,
+            error_logs: None,
             serve_limits: ServeLimits::default(),
             host_policy: HostPolicy::loopback_only(),
         })
@@ -545,6 +556,12 @@ impl ServerAdapter {
     /// Keeps rooms, where devices were put and their names in `rooms`.
     pub fn with_rooms(mut self, rooms: Arc<dyn RoomsStore>) -> Self {
         self.rooms = Some(rooms);
+        self
+    }
+
+    /// Exposes strictly local-only redacted error logs backed by `error_logs`.
+    pub fn with_error_logs(mut self, error_logs: Arc<dyn ErrorLogAdmin>) -> Self {
+        self.error_logs = Some(error_logs);
         self
     }
 
@@ -613,6 +630,7 @@ impl Adapter for ServerAdapter {
             self.ui.clone(),
             self.integration_admin.clone(),
             self.rooms.clone(),
+            self.error_logs.clone(),
         );
         let stopped = async move {
             loop {

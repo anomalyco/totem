@@ -3,7 +3,7 @@
 //! disclosures.
 
 use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
 use rune_theme_opencode::icons;
 
 use crate::devices::format::TempUnit;
@@ -176,6 +176,188 @@ fn general_section(s: &State, k: &Kit) -> El {
                 .font(k.ty.text_xsmall)
                 .color(k.c.text_muted),
         )
+        .children(local_error_logs_section(s, k))
+}
+
+/// Strictly local-only hub error log controls shown to the hub owner or an admin.
+fn local_error_logs_section(s: &State, k: &Kit) -> Option<El> {
+    use crate::error_logs::ErrorLogsStatus;
+
+    if s.preview_mode || !s.connection.is_connected() {
+        return None;
+    }
+
+    let body = match &s.error_logs.status {
+        ErrorLogsStatus::Idle | ErrorLogsStatus::Unavailable => return None,
+        ErrorLogsStatus::Loading => card(k, "general-error-logs-card").child(
+            row()
+                .key("general-error-logs-loading")
+                .w_full()
+                .min_h(52.0)
+                .px(18.0)
+                .py(12.0)
+                .center_y()
+                .child(
+                    text("Loading local error logs...")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted),
+                ),
+        ),
+        ErrorLogsStatus::Failed(message) => card(k, "general-error-logs-card").child(
+            row()
+                .key("general-error-logs-failed")
+                .w_full()
+                .min_h(52.0)
+                .px(18.0)
+                .py(12.0)
+                .center_y()
+                .justify_between()
+                .gap(16.0)
+                .child(
+                    text(message)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::LoadErrorLogs, tx))
+                        .build(k)
+                        .key("error-logs-retry"),
+                ),
+        ),
+        ErrorLogsStatus::Ready(snap) => {
+            let enabled = snap.enabled;
+            let busy = s.error_logs.busy;
+            let summary = s
+                .error_logs
+                .status_summary()
+                .unwrap_or_else(|| "No errors recorded yet".to_owned());
+            let can_copy = s.error_logs.export_text_to_copy().is_some();
+            let can_clear = s.error_logs.can_clear();
+
+            let mut status_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(summary)
+                        .key("error-logs-status")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .wrap(),
+                );
+            if let Some(notice) = s.error_logs.notice.as_deref() {
+                status_col = status_col.child(
+                    text(notice)
+                        .key("error-logs-notice")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .wrap(),
+                );
+            }
+
+            let actions = row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    Button::new("Copy logs")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(!can_copy)
+                        .on_press_tx(|s: &mut State, tx| {
+                            if let Some(exported) = s.error_logs.export_text_to_copy() {
+                                tx.copy(exported.to_owned());
+                                dispatch(s, Msg::ErrorLogsCopied, tx);
+                            }
+                        })
+                        .build(k)
+                        .key("error-logs-copy"),
+                )
+                .child(
+                    Button::new("Clear")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(!can_clear)
+                        .on_press_tx(|s: &mut State, tx| dispatch(s, Msg::ClearErrorLogs, tx))
+                        .build(k)
+                        .key("error-logs-clear"),
+                );
+
+            card(k, "general-error-logs-card")
+                .child(
+                    row()
+                        .key("general-error-logs-toggle-row")
+                        .w_full()
+                        .min_h(56.0)
+                        .px(18.0)
+                        .py(12.0)
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text("Keep local error logs")
+                                        .font(k.ty.ui_medium)
+                                        .color(k.c.text_base),
+                                )
+                                .child(
+                                    text("Saved only on this hub so you can share them if something goes wrong. Never sent anywhere automatically.")
+                                        .font(k.ty.text_xsmall)
+                                        .color(k.c.text_muted)
+                                        .w_full()
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            Switch::new(enabled)
+                                .label("Keep local error logs")
+                                .hide_label()
+                                .on_toggle_tx(move |s: &mut State, tx| {
+                                    if !busy {
+                                        dispatch(s, Msg::SetErrorLogsEnabled(!enabled), tx);
+                                    }
+                                })
+                                .build(k)
+                                .key("error-logs-toggle"),
+                        ),
+                )
+                .child(hairline(k, "general-error-logs-sep"))
+                .child(
+                    row()
+                        .key("general-error-logs-status-row")
+                        .w_full()
+                        .min_h(52.0)
+                        .px(18.0)
+                        .py(10.0)
+                        .center_y()
+                        .justify_between()
+                        .gap(16.0)
+                        .child(status_col)
+                        .child(actions),
+                )
+        }
+    };
+
+    Some(
+        col()
+            .key("general-error-logs-section")
+            .w_full()
+            .pt(12.0)
+            .gap(12.0)
+            .child(section_heading(k, "Local error logs"))
+            .child(body),
+    )
 }
 
 /// The hub's identity and the way out (sign out, or leave the demo).

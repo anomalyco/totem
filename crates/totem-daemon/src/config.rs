@@ -118,6 +118,39 @@ pub const CONTROLLER_PAIRINGS_FILE: &str = "homekit-controller-pairings.json";
 /// only stops an endless or runaway file from filling the memory.
 pub const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Default maximum bytes per local error log file (2 MiB).
+pub const DEFAULT_ERROR_LOG_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Minimum allowed value for `[error_logs] max_file_bytes` (64 KiB).
+pub const MIN_ERROR_LOG_MAX_FILE_BYTES: usize = 64 * 1024;
+
+/// Maximum allowed value for `[error_logs] max_file_bytes` (50 MiB).
+pub const MAX_ERROR_LOG_MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
+
+/// Optional local-only error log collection settings (`[error_logs]`).
+///
+/// Controls redacted `WARN` and `ERROR` collection into `<data_dir>/logs/errors.jsonl`.
+/// Nothing is ever transmitted over the network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ErrorLogsSection {
+    /// Initial default for local error log collection when no persisted
+    /// `<data_dir>/logs/settings.json` preference exists yet.
+    pub enabled: bool,
+    /// Maximum bytes per log file before rotating to `errors.1.jsonl`.
+    /// Must be in `65_536..=52_428_800` (64 KiB to 50 MiB).
+    pub max_file_bytes: usize,
+}
+
+impl Default for ErrorLogsSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_file_bytes: DEFAULT_ERROR_LOG_MAX_FILE_BYTES,
+        }
+    }
+}
+
 /// Which storage files a document names itself; the rest go inside the data folder.
 #[derive(Debug, Default)]
 struct NamedFiles {
@@ -729,6 +762,8 @@ where
 pub struct DaemonConfig {
     /// Core daemon identity and storage settings.
     pub daemon: DaemonSection,
+    /// Optional local-only error log collection settings.
+    pub error_logs: Option<ErrorLogsSection>,
     /// Optional encrypted Vault section.
     pub vault: Option<VaultSection>,
     /// Optional Event recorder section.
@@ -1171,6 +1206,11 @@ max_active_candidates = 128
         Ok(())
     }
 
+    /// Returns the effective `[error_logs]` settings, applying defaults when omitted.
+    pub fn error_logs_settings(&self) -> ErrorLogsSection {
+        self.error_logs.clone().unwrap_or_default()
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         require_non_empty(&self.daemon.bus_id, "daemon.bus_id")?;
         if self.daemon.bus_id.len() > 128 {
@@ -1212,6 +1252,16 @@ max_active_candidates = 128
         }
         self.daemon.host_policy()?;
         self.daemon.home_zone()?;
+
+        if let Some(error_logs) = &self.error_logs {
+            if !(MIN_ERROR_LOG_MAX_FILE_BYTES..=MAX_ERROR_LOG_MAX_FILE_BYTES)
+                .contains(&error_logs.max_file_bytes)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "error_logs.max_file_bytes must be in {MIN_ERROR_LOG_MAX_FILE_BYTES}..={MAX_ERROR_LOG_MAX_FILE_BYTES}"
+                )));
+            }
+        }
 
         if let Some(vault) = &self.vault {
             // No passphrase is fine: the hub then seals the vault with its own

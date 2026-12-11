@@ -115,6 +115,9 @@ example: totem set \"House mode\" option away"
     /// Follow what happens in the home as it happens (Ctrl-C to stop)
     Watch(HomeWatchArgs),
 
+    /// Show, export, clear or toggle the hub's local error logs
+    Logs(crate::logs::LogsArgs),
+
     /// Print a shell completion script, for example: totem completions zsh
     Completions(CompletionsArgs),
 

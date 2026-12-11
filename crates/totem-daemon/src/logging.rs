@@ -141,6 +141,24 @@ impl tracing::field::Visit for Sentence {
 /// `RUST_LOG` overrides `level` for troubleshooting. An invalid level falls back to
 /// `info` with a warning instead of failing silently.
 pub fn init(level: &str, format: LogFormat) {
+    init_with_error_log(level, format, None);
+}
+
+/// Installs the global log subscriber, optionally attaching a local-only
+/// [`crate::error_log::LocalErrorLogStore`] layer alongside the stderr formatter.
+///
+/// `RUST_LOG` overrides `level` for stderr output. When `error_log` is supplied,
+/// redacted `WARN` and `ERROR` events are also recorded locally under
+/// `<data_dir>/logs/errors.jsonl` whenever collection is enabled.
+pub fn init_with_error_log(
+    level: &str,
+    format: LogFormat,
+    error_log: Option<std::sync::Arc<crate::error_log::LocalErrorLogStore>>,
+) {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    use tracing_subscriber::Layer as _;
+
     let (filter, bad_level) = match EnvFilter::try_from_default_env() {
         Ok(filter) => (filter, false),
         Err(_) => match EnvFilter::try_new(level) {
@@ -148,20 +166,29 @@ pub fn init(level: &str, format: LogFormat) {
             Err(_) => (EnvFilter::new("info"), true),
         },
     };
+    let error_layer = error_log.map(|store| store.tracing_layer());
     let installed = match format {
-        LogFormat::Json => tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .try_init()
-            .is_ok(),
+        LogFormat::Json => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(std::io::stderr)
+                .with_filter(filter);
+            tracing_subscriber::registry()
+                .with(fmt_layer)
+                .with(error_layer)
+                .try_init()
+                .is_ok()
+        }
         LogFormat::Human => {
             let ansi = std::io::stderr().is_terminal();
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
+            let fmt_layer = tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_ansi(ansi)
                 .event_format(HumanFormat::new(ansi))
+                .with_filter(filter);
+            tracing_subscriber::registry()
+                .with(fmt_layer)
+                .with(error_layer)
                 .try_init()
                 .is_ok()
         }
@@ -242,5 +269,67 @@ mod tests {
         assert_eq!(level_label(Level::WARN, false), "WARN ");
         assert!(!level_label(Level::ERROR, false).contains('\u{1b}'));
         assert!(level_label(Level::ERROR, true).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn human_format_composes_cleanly_with_local_error_log_layer() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::Layer as _;
+
+        let scratch = std::env::temp_dir().join(format!(
+            "totem-logging-compose-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let store = std::sync::Arc::new(crate::error_log::LocalErrorLogStore::new(
+            &scratch,
+            true,
+            65_536,
+        ));
+
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().map_or(Ok(bytes.len()), |mut kept| {
+                    kept.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                })
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_writer(move || writer.clone())
+            .event_format(HumanFormat::new(false))
+            .with_filter(EnvFilter::new("info"));
+        let subscriber = tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(store.tracing_layer());
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("hub ready");
+            tracing::error!(password = "hunter2", "bridge unreachable");
+        });
+
+        let stderr_text = String::from_utf8_lossy(
+            &buffer.0.lock().map(|kept| kept.clone()).unwrap_or_default(),
+        )
+        .into_owned();
+        assert!(stderr_text.contains("INFO  hub ready"), "{stderr_text:?}");
+        assert!(stderr_text.contains("ERROR bridge unreachable"), "{stderr_text:?}");
+
+        let snapshot = store.read_recent(10).expect("read");
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].message, "bridge unreachable");
+        assert_eq!(
+            snapshot.entries[0].fields.get("password").map(String::as_str),
+            Some("[redacted]")
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -15,6 +15,7 @@
 //! - The capability token is validated at construction time and always redacted from
 //!   `Debug` output.
 
+mod error_logs;
 mod integrations_admin;
 mod rooms;
 

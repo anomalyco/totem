@@ -21,6 +21,7 @@ pub mod cert_pin;
 pub mod closed_pipe;
 pub mod config;
 pub mod config_report;
+pub mod error_log;
 pub(crate) mod helpers_check;
 pub mod connect;
 pub mod ha_readonly;
