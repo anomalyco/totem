@@ -98,7 +98,7 @@ use zeroize::{Zeroize, Zeroizing};
 use totem_adapter_homekit::tlv8::TlvErrorCode;
 use totem_adapter_sdk::schemas;
 use totem_adapter_sdk::{
-    AdapterApp, AdapterRuntime, HandlerResponse, LastWord, RequestContext, SdkError, SdkResult,
+    AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
 };
 use totem_adapter_sdk::totem_core::{Path, PrincipalKind, SchemaName, SchemaPattern};
 
@@ -301,12 +301,11 @@ struct Session {
     active: Arc<ActiveSession>,
     inbox: mpsc::Receiver<ProjectionOp>,
     projection: Projection,
-    words: LastWord,
 }
 
 // Each encrypted connection gets a fresh inbox. A late reply can never
 // update the next generation's projection.
-type ProjectionOp = Box<dyn FnOnce(&mut Projection, &LastWord) + Send>;
+type ProjectionOp = Box<dyn FnOnce(&mut Projection) + Send>;
 
 struct ActiveSession {
     client: HapClient,
@@ -316,12 +315,12 @@ struct ActiveSession {
 impl ActiveSession {
     async fn project<T: Send + 'static>(
         &self,
-        op: impl FnOnce(&mut Projection, &LastWord) -> T + Send + 'static,
+        op: impl FnOnce(&mut Projection) -> T + Send + 'static,
     ) -> Option<T> {
         let (reply, result) = oneshot::channel();
         self.ops
-            .send(Box::new(move |projection, words| {
-                let _ = reply.send(op(projection, words));
+            .send(Box::new(move |projection| {
+                let _ = reply.send(op(projection));
             }))
             .await
             .ok()?;
@@ -808,10 +807,10 @@ fn not_synced() -> SdkError {
 async fn handle_request(shared: &ControllerShared, request: RequestContext) -> SdkResult<HandlerResponse> {
     let active = shared.active_session()?;
     let input = request.clone();
-    let (plan, command) = active
-        .project(move |projection, words| {
+    let plan = active
+        .project(move |projection| {
             let path = input.path();
-            let plan = projection
+            projection
                 .write_plan(path, input.schema(), input.payload())
                 .ok_or_else(|| {
                     SdkError::handler(
@@ -821,8 +820,7 @@ async fn handle_request(shared: &ControllerShared, request: RequestContext) -> S
                             projection.thing_name(path)
                         ),
                     )
-                })?;
-            Ok::<_, SdkError>((plan, words.command_started(path.as_str())))
+                })
         })
         .await
         .ok_or_else(not_synced)??;
@@ -833,7 +831,7 @@ async fn handle_request(shared: &ControllerShared, request: RequestContext) -> S
         Ok(position) => position,
         Err(ControllerError::CharacteristicStatus { aid, iid, status }) => {
             return Err(active
-                .project(move |projection, _| {
+                .project(move |projection| {
                     let (code, words) = projection.refusal_words(request.path(), aid, iid, status);
                     SdkError::handler(code, words)
                 })
@@ -856,20 +854,18 @@ async fn handle_request(shared: &ControllerShared, request: RequestContext) -> S
     let response = HandlerResponse::json(plan.normalized.clone());
     let confirmed = request.clone();
     let ids = active
-        .project(move |projection, words| {
+        .project(move |projection| {
             let path = confirmed.path();
             let schema = confirmed.schema();
-            // A failed read-back must not leave stale fields in the next partial Fact.
+            // Never echo a stale whole payload. Even a late confirmation can
+            // contribute a field that the accessory did not push back to us.
+            let echo = projection.record_position(path.clone(), position) && emits_write_fact(schema, plan.complete);
             let updates = projection.apply_at(position, &plan.body);
-            let _ = words.confirm_in_order(path.as_str(), command, position, || {
-                if emits_write_fact(schema, plan.complete) {
-                    emit_confirmed(&confirmed, schema.clone(), plan.normalized);
-                } else {
-                    for update in updates.into_iter().filter(|u| &u.path == path) {
-                        emit_confirmed(&confirmed, update.schema, update.payload);
-                    }
-                }
-            });
+            if echo {
+                emit_confirmed(&confirmed, schema.clone(), plan.normalized);
+            } else {
+                emit_composed(&confirmed, updates);
+            }
             projection.readable_ids(path)
         })
         .await
@@ -883,8 +879,8 @@ async fn handle_request(shared: &ControllerShared, request: RequestContext) -> S
     match active.client.get_characteristics_positioned(&ids).await {
         Ok((at, value)) => {
             active
-                .project(move |projection, words| {
-                    emit_read_back(&request, words, at, projection.apply_at(at, &value));
+                .project(move |projection| {
+                    emit_composed(&request, projection.apply_at(at, &value));
                 })
                 .await;
         }
@@ -907,26 +903,9 @@ fn emit_confirmed(request: &RequestContext, schema: SchemaName, payload: serde_j
     }
 }
 
-/// Emits what was read again after a write, for the written Thing only, in the reader's
-/// order: a push read after it wins over it.
-fn emit_read_back(
-    request: &RequestContext,
-    words: &LastWord,
-    read_at: u64,
-    updates: Vec<FactUpdate>,
-) {
-    let path = request.path();
-    for update in updates.into_iter().filter(|update| &update.path == path) {
-        let emitted = words.device_said_in_order(
-            update.path.as_str(),
-            update.schema.as_str(),
-            &update.payload,
-            read_at,
-            || request.emit_fact_caused_by(update.schema.clone(), update.payload.clone()),
-        );
-        if let Some((Err(error), _)) = emitted {
-            tracing::debug!(path = %path, error = %error, "A HomeKit reading was not recorded");
-        }
+fn emit_composed(request: &RequestContext, updates: Vec<FactUpdate>) {
+    for update in updates.into_iter().filter(|update| &update.path == request.path()) {
+        emit_confirmed(request, update.schema, update.payload);
     }
 }
 
@@ -1282,8 +1261,7 @@ async fn mount_and_subscribe(
             })?;
     }
     // The snapshot was read before any push, so it comes first in the session's order.
-    let words = LastWord::new();
-    emit_updates(runtime, &words, 0, projection.initial_updates());
+    emit_updates(runtime, projection.initial_updates());
 
     client
         .subscribe_characteristics(projection.subscription_ids())
@@ -1295,7 +1273,6 @@ async fn mount_and_subscribe(
         active: Arc::new(ActiveSession { client, ops }),
         inbox,
         projection,
-        words,
     })
 }
 
@@ -1336,10 +1313,10 @@ async fn stream_events(
             // Keep control signals first, then choose fairly between pushes and requests.
             result = async {
                 tokio::select! {
-                    op = session.inbox.recv() => op.map(|op| op(&mut session.projection, &session.words)),
+                    op = session.inbox.recv() => op.map(|op| op(&mut session.projection)),
                     event = events.recv() => event.map(|(position, value)| {
                         let updates = session.projection.apply_at(position, &value);
-                        emit_updates(runtime, &session.words, position, updates);
+                        emit_updates(runtime, updates);
                     }),
                 }
             } => if result.is_none() { return StreamExit::Closed; }
@@ -1347,12 +1324,7 @@ async fn stream_events(
     }
 }
 
-fn emit_updates(
-    runtime: &AdapterRuntime,
-    words: &LastWord,
-    position: u64,
-    updates: Vec<FactUpdate>,
-) {
+fn emit_updates(runtime: &AdapterRuntime, updates: Vec<FactUpdate>) {
     for update in updates {
         let Some(thing) = runtime.thing(update.path.as_str()) else {
             tracing::debug!(
@@ -1362,14 +1334,7 @@ fn emit_updates(
             );
             continue;
         };
-        let emitted = words.device_said_in_order(
-            update.path.as_str(),
-            update.schema.as_str(),
-            &update.payload,
-            position,
-            || thing.emit(update.schema.clone(), update.payload.clone()),
-        );
-        if let Some((Err(error), _)) = emitted {
+        if let Err(error) = thing.emit(update.schema, update.payload) {
             tracing::debug!(
                 path = %update.path,
                 error = %error,

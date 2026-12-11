@@ -1514,6 +1514,7 @@ pub struct Projection {
     // Last reader position per characteristic. A late reply must not undo a
     // newer push when the next partial change recomposes a multi-field Fact.
     values: BTreeMap<(u64, u64), (u64, Value)>,
+    latest: BTreeMap<Path, u64>,
 }
 
 impl Projection {
@@ -1598,6 +1599,14 @@ impl Projection {
         self.apply_at(u64::MAX, event)
     }
 
+    // Only an unmodified whole write needs a path-wide ordering check.
+    // Recomposition instead rejects stale fields individually in apply_at.
+    pub(crate) fn record_position(&mut self, path: Path, position: u64) -> bool {
+        let latest = self.latest.entry(path).or_default();
+        *latest = (*latest).max(position);
+        *latest == position
+    }
+
     pub(crate) fn apply_at(&mut self, position: u64, event: &Value) -> Vec<FactUpdate> {
         let Some(changes) = event.get("characteristics").and_then(Value::as_array) else {
             return Vec::new();
@@ -1626,7 +1635,11 @@ impl Projection {
         }
         affected
             .into_iter()
-            .filter_map(|index| self.compose(self.bindings.get(index)?))
+            .filter_map(|index| {
+                let path = self.things[self.bindings[index].thing].path.clone();
+                self.record_position(path, position);
+                self.compose(&self.bindings[index])
+            })
             .collect()
     }
 
@@ -4377,7 +4390,7 @@ fn schema_name(raw: &str) -> SchemaName {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use totem_adapter_sdk::totem_core::SafetyClass;
 
@@ -5036,7 +5049,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing Fact for {schema}"))
     }
 
-    fn ceiling_fan() -> Projection {
+    pub(crate) fn ceiling_fan() -> Projection {
         let accessories = accessory(
             5,
             "Ceiling Fan",
