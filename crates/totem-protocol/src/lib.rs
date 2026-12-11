@@ -14,6 +14,8 @@ pub mod answer;
 pub mod deadlines;
 pub mod integration_admin;
 pub use integration_admin::*;
+pub mod error_logs;
+pub use error_logs::*;
 pub mod rooms;
 pub use rooms::*;
 
@@ -709,6 +711,9 @@ impl Modify for BearerSecurityAddon {
         integration_admin::paths::cancel_pairing,
         integration_admin::paths::homekit_pairing,
         integration_admin::paths::start_homekit_pairing,
+        error_logs::paths::get_error_logs,
+        error_logs::paths::clear_error_logs,
+        error_logs::paths::put_error_log_settings,
     ),
     components(schemas(
         // Protocol envelopes
@@ -773,6 +778,13 @@ impl Modify for BearerSecurityAddon {
         ContinuePairingRequest,
         HomekitPairingResponse,
         RemovedIntegrationResponse,
+        // Local-only redacted error logs
+        ErrorLogEntry,
+        ErrorLogsQuery,
+        ErrorLogsResponse,
+        ErrorLogSettingsRequest,
+        ErrorLogSettingsResponse,
+        ErrorLogsClearResponse,
         // Core primitives (derived directly from totem-core, zero duplication)
         ThingId,
         totem_core::Path,

@@ -6064,21 +6064,19 @@ impl Adapter for DaemonHttpAdapter {
             root_token_sha256: self.root_token_sha256,
             access_records: Arc::default(),
         };
-        let mut router = totem_server::build_hub_router(
+        let error_logs = self.error_log_store.clone().map(|store| {
+            Arc::new(crate::admin::HubErrorLogAdmin::new(store))
+                as Arc<dyn totem_server::ErrorLogAdmin>
+        });
+        let router = totem_server::build_hub_router(
             ctx,
             self.ui.clone(),
             self.integration_admin.clone(),
             self.rooms.clone(),
-        );
-        if let Some(store) = self.error_log_store.clone() {
-            router = router.merge(crate::admin::error_log_routes(
-                store,
-                Arc::clone(&self.grants),
-            ));
-        }
-        let router = router
-            .layer(from_fn_with_state(auth_state, authorize_request))
-            .layer(ConcurrencyLimitLayer::new(256));
+            error_logs,
+        )
+        .layer(from_fn_with_state(auth_state, authorize_request))
+        .layer(ConcurrencyLimitLayer::new(256));
 
         let stopped = async move {
             loop {

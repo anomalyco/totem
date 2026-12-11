@@ -73,7 +73,7 @@ fn redacts_secrets_and_sets_private_permissions_at_write_time() {
     let subscriber = tracing_subscriber::registry().with(store.tracing_layer());
 
     let pem_secret = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD90vcNLYLInFEX6Ppy1tPf9Cnzj4p4WGeKLs1Pt8Qu\n-----END RSA PRIVATE KEY-----";
-    let api_key = "sk-AbCdEf1234567890SecretApiKeyValue";
+    let api_key = "sk-test-EXAMPLE1234567890ApiKeyValue";
 
     tracing::subscriber::with_default(subscriber, || {
         tracing::error!(
@@ -580,7 +580,7 @@ async fn admin_http_api_auth_toggle_persist_and_clear_e2e() {
         .send()
         .await
         .expect("bad body");
-    assert_eq!(bad_body.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(bad_body.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let unauth_bad_body = client
         .put(format!("{base}/v1/admin/error-logs/settings"))

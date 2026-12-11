@@ -824,6 +824,150 @@
         ],
         "type": "object"
       },
+      "ErrorLogEntry": {
+        "description": "One redacted `WARN` or `ERROR` entry stored in `errors.jsonl`.",
+        "properties": {
+          "fields": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Redacted structured fields (excluding `message`).",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "level": {
+            "description": "Severity level (`\"WARN\"` or `\"ERROR\"`).",
+            "type": "string"
+          },
+          "message": {
+            "description": "Redacted event message.",
+            "type": "string"
+          },
+          "target": {
+            "description": "Redacted tracing target.",
+            "type": "string"
+          },
+          "timestamp": {
+            "description": "UTC timestamp in RFC 3339 format (millisecond precision, `Z` suffix).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "timestamp",
+          "level",
+          "target",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ErrorLogSettingsRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `PUT /v1/admin/error-logs/settings`.",
+        "properties": {
+          "enabled": {
+            "description": "Whether local error log collection should be enabled.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "ErrorLogSettingsResponse": {
+        "description": "Response body for `PUT /v1/admin/error-logs/settings`.",
+        "properties": {
+          "enabled": {
+            "description": "Updated live setting value.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "ErrorLogsClearResponse": {
+        "description": "Response body for `DELETE /v1/admin/error-logs`.",
+        "properties": {
+          "bytes": {
+            "description": "Bytes remaining on disk after clearing (always `0`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cleared": {
+            "description": "Always `true` once the log files are cleared.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cleared",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "ErrorLogsQuery": {
+        "additionalProperties": false,
+        "description": "Query parameters for `GET /v1/admin/error-logs`.",
+        "properties": {
+          "limit": {
+            "description": "Maximum number of recent entries to return (default 200, capped at 500).",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ErrorLogsResponse": {
+        "description": "Response body for `GET /v1/admin/error-logs`.",
+        "properties": {
+          "bytes": {
+            "description": "Total bytes currently stored across `errors.jsonl` and `errors.1.jsonl`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "description": "Whether local error log collection is currently enabled.",
+            "type": "boolean"
+          },
+          "entries": {
+            "description": "Recent entries in oldest-to-newest order.",
+            "items": {
+              "$ref": "#/components/schemas/ErrorLogEntry"
+            },
+            "type": "array"
+          },
+          "path": {
+            "description": "Local path of `<data_dir>/logs/errors.jsonl`.",
+            "type": "string"
+          },
+          "text": {
+            "description": "Shareable redacted plain-text export.",
+            "type": "string"
+          },
+          "total_entries": {
+            "description": "Total number of valid entries currently stored across both files.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "path",
+          "bytes",
+          "total_entries",
+          "entries",
+          "text"
+        ],
+        "type": "object"
+      },
       "Event": {
         "description": "Core Event primitive: an immutable fact routed by `EventBus`.",
         "properties": {
@@ -2931,6 +3075,261 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/v1/admin/error-logs": {
+      "delete": {
+        "operationId": "clear_error_logs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorLogsClearResponse"
+                }
+              }
+            },
+            "description": "Local error log files cleared on disk"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`: only the hub owner or an admin may clear local error logs"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`: this hub does not expose local error logs"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_kept`: the hub could not write to its data folder"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "admin"
+        ]
+      },
+      "get": {
+        "operationId": "get_error_logs",
+        "parameters": [
+          {
+            "description": "Maximum number of recent entries to return (default 200, capped at 500).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorLogsResponse"
+                }
+              }
+            },
+            "description": "Recent redacted local error log entries and plain-text export"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_query`: limit is not a valid whole number"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`: only the hub owner or an admin may read local error logs"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`: this hub does not expose local error logs"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/v1/admin/error-logs/settings": {
+      "put": {
+        "operationId": "put_error_log_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ErrorLogSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorLogSettingsResponse"
+                }
+              }
+            },
+            "description": "Updated local error log collection setting"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing, expired or revoked access token"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`root_only`: only the hub owner or an admin may change local error log settings"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_available`: this hub does not expose local error logs"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`not_kept`: the hub could not write to its data folder"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "admin"
+        ]
+      }
+    },
     "/v1/approvals": {
       "get": {
         "operationId": "list_approvals",

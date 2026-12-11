@@ -2334,234 +2334,70 @@ impl Adapter for FoundWatcher {
     }
 }
 
-/// Query parameters for `GET /v1/admin/error-logs`.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ErrorLogsQuery {
-    /// Maximum number of recent entries to return (default 200, capped at 500).
-    pub limit: Option<usize>,
-}
+pub use totem_protocol::{
+    ErrorLogSettingsRequest, ErrorLogSettingsResponse, ErrorLogsClearResponse, ErrorLogsQuery,
+    ErrorLogsResponse,
+};
 
-/// Response body for `GET /v1/admin/error-logs`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ErrorLogsResponse {
-    /// Whether local error log collection is currently enabled.
-    pub enabled: bool,
-    /// Local path of `<data_dir>/logs/errors.jsonl`.
-    pub path: String,
-    /// Total bytes currently stored across `errors.jsonl` and `errors.1.jsonl`.
-    pub bytes: u64,
-    /// Total number of valid entries currently stored across both files.
-    pub total_entries: usize,
-    /// Recent entries in oldest-to-newest order.
-    pub entries: Vec<crate::error_log::ErrorLogEntry>,
-    /// Shareable redacted plain-text export.
-    pub text: String,
-}
-
-/// Request body for `PUT /v1/admin/error-logs/settings`.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ErrorLogSettingsRequest {
-    /// Whether local error log collection should be enabled.
-    pub enabled: bool,
-}
-
-/// Response body for `PUT /v1/admin/error-logs/settings`.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ErrorLogSettingsResponse {
-    /// Updated live setting value.
-    pub enabled: bool,
-}
-
-/// Response body for `DELETE /v1/admin/error-logs`.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ErrorLogsClearResponse {
-    /// Always `true` once the log files are cleared.
-    pub cleared: bool,
-    /// Bytes remaining on disk after clearing (always `0`).
-    pub bytes: u64,
-}
-
-#[derive(Clone)]
-struct ErrorLogApiState {
+/// Hub-side backing implementation of [`totem_server::ErrorLogAdmin`] over
+/// [`crate::error_log::LocalErrorLogStore`].
+pub(crate) struct HubErrorLogAdmin {
     store: Arc<crate::error_log::LocalErrorLogStore>,
-    grants: Arc<totem_core::GrantTable>,
 }
 
-/// Builds the authenticated local error-log admin routes mounted on the hub HTTP server.
-///
-/// Every route requires an owner or admin bearer token verified through `grants`.
-pub(crate) fn error_log_routes(
-    store: Arc<crate::error_log::LocalErrorLogStore>,
-    grants: Arc<totem_core::GrantTable>,
-) -> axum::Router {
-    let state = ErrorLogApiState { store, grants };
-    axum::Router::new()
-        .route(
-            "/v1/admin/error-logs",
-            axum::routing::get(handle_get_error_logs).delete(handle_clear_error_logs),
-        )
-        .route(
-            "/v1/admin/error-logs/settings",
-            axum::routing::put(handle_put_error_log_settings),
-        )
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            require_error_log_owner,
-        ))
-        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
-        .with_state(state)
-}
-
-fn error_log_unauthorized(code: &str, message: &str) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-    let mut response = (
-        StatusCode::UNAUTHORIZED,
-        axum::Json(totem_protocol::ApiErrorResponse {
-            code: code.to_string(),
-            message: message.to_string(),
-        }),
-    )
-        .into_response();
-    response.headers_mut().insert(
-        axum::http::header::WWW_AUTHENTICATE,
-        axum::http::HeaderValue::from_static("Bearer"),
-    );
-    response
-}
-
-fn error_log_forbidden() -> axum::response::Response {
-    use axum::response::IntoResponse as _;
-    AdminError::new(
-        StatusCode::FORBIDDEN,
-        "root_only",
-        "Only the hub's owner or an admin can read or change local error logs. Sign in as one, or ask the hub owner.",
-    )
-    .into_response()
-}
-
-/// Enforces owner/admin authentication on `/v1/admin/error-logs*` before any query or body runs.
-async fn require_error_log_owner(
-    axum::extract::State(state): axum::extract::State<ErrorLogApiState>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let Some(raw_header) = request
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return error_log_unauthorized(
-            "missing_token",
-            "Sign in first: this request needs an access token.",
-        );
-    };
-    let Some(bearer) = raw_header
-        .strip_prefix("Bearer ")
-        .or_else(|| raw_header.strip_prefix("bearer "))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return error_log_unauthorized(
-            "invalid_authorization",
-            "Send the access token in the Authorization header as: Bearer <token>.",
-        );
-    };
-
-    let Ok(token) = totem_core::StreamCapabilityToken::decode_bearer(bearer) else {
-        return error_log_unauthorized(
-            "invalid_token",
-            "That access token is not valid. Check it, or sign in again.",
-        );
-    };
-    if state.grants.verify_stream_token(&token).is_err() {
-        return error_log_unauthorized(
-            "invalid_token",
-            "That access token is not valid. Check it, or sign in again.",
-        );
+impl HubErrorLogAdmin {
+    /// Wraps `store` for the hub HTTP admin API.
+    pub(crate) fn new(store: Arc<crate::error_log::LocalErrorLogStore>) -> Self {
+        Self { store }
     }
-    if !state.grants.acts_as_owner(&token.principal) {
-        return error_log_forbidden();
-    }
-    next.run(request).await
 }
 
-async fn handle_get_error_logs(
-    axum::extract::State(state): axum::extract::State<ErrorLogApiState>,
-    query: Result<
-        axum::extract::Query<ErrorLogsQuery>,
-        axum::extract::rejection::QueryRejection,
-    >,
-) -> Result<axum::Json<ErrorLogsResponse>, AdminError> {
-    let query = query.map_err(|_| {
-        AdminError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_query",
-            "Use a whole number for limit, for example ?limit=200.",
-        )
-    })?;
-    let limit = query
-        .0
-        .limit
-        .unwrap_or(crate::error_log::DEFAULT_READ_LIMIT);
-    let store = Arc::clone(&state.store);
-    let (snapshot, text) = tokio::task::spawn_blocking(move || {
-        let snapshot = store.read_recent(limit)?;
-        let text = crate::error_log::format_export_text(&snapshot, limit);
-        Ok::<_, crate::error_log::ErrorLogError>((snapshot, text))
-    })
-    .await
-    .map_err(internal)?
-    .map_err(internal)?;
-
-    Ok(axum::Json(ErrorLogsResponse {
-        enabled: snapshot.enabled,
-        path: snapshot.path,
-        bytes: snapshot.bytes,
-        total_entries: snapshot.total_entries,
-        entries: snapshot.entries,
-        text,
-    }))
-}
-
-async fn handle_put_error_log_settings(
-    axum::extract::State(state): axum::extract::State<ErrorLogApiState>,
-    body: Result<
-        axum::Json<ErrorLogSettingsRequest>,
-        axum::extract::rejection::JsonRejection,
-    >,
-) -> Result<axum::Json<ErrorLogSettingsResponse>, AdminError> {
-    let body = body.map_err(|_| {
-        AdminError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_body",
-            "Send a JSON object with a boolean enabled field, for example {\"enabled\": false}.",
-        )
-    })?;
-    let desired = body.0.enabled;
-    let store = Arc::clone(&state.store);
-    let enabled = tokio::task::spawn_blocking(move || store.set_enabled(desired))
+#[async_trait]
+impl totem_server::ErrorLogAdmin for HubErrorLogAdmin {
+    async fn read_recent(&self, limit: Option<usize>) -> AdminResult<ErrorLogsResponse> {
+        let limit = limit.unwrap_or(crate::error_log::DEFAULT_READ_LIMIT);
+        let store = Arc::clone(&self.store);
+        let (snapshot, text) = tokio::task::spawn_blocking(move || {
+            let snapshot = store.read_recent(limit)?;
+            let text = crate::error_log::format_export_text(&snapshot, limit);
+            Ok::<_, crate::error_log::ErrorLogError>((snapshot, text))
+        })
         .await
         .map_err(internal)?
-        .map_err(|err| not_kept(state.store.logs_dir(), err))?;
+        .map_err(internal)?;
 
-    Ok(axum::Json(ErrorLogSettingsResponse { enabled }))
-}
+        Ok(ErrorLogsResponse {
+            enabled: snapshot.enabled,
+            path: snapshot.path,
+            bytes: snapshot.bytes,
+            total_entries: snapshot.total_entries,
+            entries: snapshot.entries,
+            text,
+        })
+    }
 
-async fn handle_clear_error_logs(
-    axum::extract::State(state): axum::extract::State<ErrorLogApiState>,
-) -> Result<axum::Json<ErrorLogsClearResponse>, AdminError> {
-    let store = Arc::clone(&state.store);
-    tokio::task::spawn_blocking(move || store.clear())
-        .await
-        .map_err(internal)?
-        .map_err(|err| not_kept(state.store.logs_dir(), err))?;
+    async fn set_enabled(&self, enabled: bool) -> AdminResult<ErrorLogSettingsResponse> {
+        let store = Arc::clone(&self.store);
+        let updated = tokio::task::spawn_blocking(move || store.set_enabled(enabled))
+            .await
+            .map_err(internal)?
+            .map_err(|err| not_kept(self.store.logs_dir(), err))?;
 
-    Ok(axum::Json(ErrorLogsClearResponse {
-        cleared: true,
-        bytes: 0,
-    }))
+        Ok(ErrorLogSettingsResponse { enabled: updated })
+    }
+
+    async fn clear(&self) -> AdminResult<ErrorLogsClearResponse> {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || store.clear())
+            .await
+            .map_err(internal)?
+            .map_err(|err| not_kept(self.store.logs_dir(), err))?;
+
+        Ok(ErrorLogsClearResponse {
+            cleared: true,
+            bytes: 0,
+        })
+    }
 }
 
 #[cfg(test)]

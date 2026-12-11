@@ -109,21 +109,7 @@ pub enum ErrorLogError {
     Encode(#[from] serde_json::Error),
 }
 
-/// One redacted `WARN` or `ERROR` entry stored in `errors.jsonl`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ErrorLogEntry {
-    /// UTC timestamp in RFC 3339 format (millisecond precision, `Z` suffix).
-    pub timestamp: String,
-    /// Severity level (`"WARN"` or `"ERROR"`).
-    pub level: String,
-    /// Redacted tracing target.
-    pub target: String,
-    /// Redacted event message.
-    pub message: String,
-    /// Redacted structured fields (excluding `message`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub fields: BTreeMap<String, String>,
-}
+pub use totem_protocol::ErrorLogEntry;
 
 /// Snapshot returned by [`LocalErrorLogStore::read_recent`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -847,8 +833,8 @@ mod tests {
         assert_eq!(redact_target("::1"), REDACTED);
         assert_eq!(redact_target("fe80::abcd"), REDACTED);
         assert_eq!(redact_target("hue_192.0.2.99"), "hue_[redacted]");
-        let with_key = redact_target("totem_daemon::sk-AbCdEf1234567890Secret");
-        assert!(!with_key.contains("AbCdEf1234567890Secret"), "{with_key}");
+        let with_key = redact_target("totem_daemon::sk-test-EXAMPLE1234567890");
+        assert!(!with_key.contains("EXAMPLE1234567890"), "{with_key}");
         assert!(with_key.contains(REDACTED), "{with_key}");
     }
 }
