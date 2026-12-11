@@ -281,6 +281,16 @@ pub struct MatterEndpointSummary {
     pub schemas: Vec<String>,
 }
 
+/// Summary of one commissioned Matter fabric entry reported by a node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MatterFabricSummary {
+    pub fabric_index: u8,
+    pub fabric_id: u64,
+    pub node_id: u64,
+    pub vendor_id: u16,
+    pub label: String,
+}
+
 /// Summary of one commissioned Matter node returned by `matter.nodes@1`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MatterNodeSummary {
@@ -297,6 +307,12 @@ pub struct MatterNodeSummary {
     pub reachable: bool,
     pub subscribed: bool,
     pub endpoints: Vec<MatterEndpointSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_fabrics: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commissioned_fabrics: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fabrics: Vec<MatterFabricSummary>,
 }
 
 /// Response payload for `matter.nodes@1`.

@@ -541,6 +541,89 @@ async fn color_ct_sensors_buttons_and_scenes_end_to_end() {
     harness.shutdown();
 }
 
+#[tokio::test]
+async fn hue_color_accepts_rgb_and_pure_orange_ff6a00() {
+    let (base_url, bridge) = start_bridge().await;
+    let harness = TestHarness::new();
+    let hue = HueAdapter::build(
+        HueAdapterConfig::new(base_url, KEY)
+            .with_sse_backoff(Duration::from_millis(20), Duration::from_millis(100)),
+    )
+    .unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    bridge.wait_sse_connected().await;
+    harness.drain_events();
+
+    // Send #FF6A00 as sRGB channels without hue/saturation.
+    let rgb_resp = harness
+        .request(
+            LAMP,
+            schemas::color(),
+            json!({ "r": 255, "g": 106, "b": 0 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(rgb_resp.kind, EventKind::Response { .. }));
+    assert_eq!(rgb_resp.schema, schemas::color());
+    let rgb_hue = rgb_resp.payload["hue"].as_f64().expect("hue");
+    let rgb_sat = rgb_resp.payload["saturation"].as_f64().expect("saturation");
+    assert!((rgb_hue - 24.94).abs() < 0.1, "unexpected hue: {rgb_resp:?}");
+    assert!((rgb_sat - 1.0).abs() < 1e-4, "unexpected sat: {rgb_resp:?}");
+
+    // Send pure orange as hue=25, sat=1.0 while the light is off.
+    let _ = harness
+        .request(LAMP, schemas::switch(), json!({ "on": false }))
+        .await
+        .unwrap();
+    let hs_resp = harness
+        .request(
+            LAMP,
+            schemas::color(),
+            json!({ "hue": 25.0, "saturation": 1.0 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(hs_resp.kind, EventKind::Response { .. }));
+    assert_eq!(hs_resp.schema, schemas::color());
+    assert_eq!(hs_resp.payload, json!({ "hue": 25.0, "saturation": 1.0 }));
+
+    // Send #FF6A00 to the room grouped_light as RGB.
+    let room_resp = harness
+        .request(
+            ROOM,
+            schemas::color(),
+            json!({ "r": 255, "g": 106, "b": 0 }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(room_resp.kind, EventKind::Response { .. }));
+    assert_eq!(room_resp.schema, schemas::color());
+
+    let puts = bridge.take_puts();
+    assert_eq!(puts.len(), 4, "{puts:?}");
+    assert_eq!(puts[0].collection, "light");
+    assert_eq!(puts[0].id, LIGHT_COLOR);
+    assert_unit_xy(&puts[0].body);
+    assert_eq!(puts[0].body.as_object().unwrap().len(), 1);
+    let x0 = puts[0].body["color"]["xy"]["x"].as_f64().unwrap();
+    let y0 = puts[0].body["color"]["xy"]["y"].as_f64().unwrap();
+    assert!((x0 - 0.5684).abs() < 0.01 && (y0 - 0.3868).abs() < 0.01, "xy0=({x0}, {y0})");
+
+    assert_eq!(puts[1].body, json!({ "on": { "on": false } }));
+
+    assert_eq!(puts[2].collection, "light");
+    assert_eq!(puts[2].id, LIGHT_COLOR);
+    assert_unit_xy(&puts[2].body);
+    assert_eq!(puts[2].body.as_object().unwrap().len(), 1);
+
+    assert_eq!(puts[3].collection, "grouped_light");
+    assert_eq!(puts[3].id, GROUPED_LIVING);
+    assert_unit_xy(&puts[3].body);
+
+    harness.shutdown();
+}
+
 #[test]
 fn lan_bridges_must_pin_their_certificate_and_cleartext_needs_an_opt_in() {
     // An unpinned LAN bridge over https is refused at build time: its certificate chains to

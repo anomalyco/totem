@@ -639,3 +639,63 @@ async fn an_ungranted_principal_cannot_switch_the_light() {
         .await;
     harness.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn color_accepts_hex_rgb_and_hs_for_ff6a00_and_preserves_dimming() {
+    let device = FakeDevice::start(COLOR_MAC, "ESP01_SHRGB_03").await;
+    let (harness, _adapter) = boot(&device).await;
+
+    // Dim to 20% first, matching the real-home scenario.
+    let dim = harness
+        .request(COLOR_PATH, brightness(), json!({ "level": 0.2 }))
+        .await
+        .expect("brightness response");
+    assert!((dim.payload["level"].as_f64().expect("level") - 0.2).abs() < 0.01);
+    assert_eq!(device.snapshot().dimming, 20);
+
+    // 1. Canonical HS payload for #FF6A00 (hue=24.94, saturation=1.0).
+    let hs_resp = harness
+        .request(
+            COLOR_PATH,
+            color(),
+            json!({ "hue": 24.94, "saturation": 1.0 }),
+        )
+        .await
+        .expect("hs color response");
+    assert_eq!(device.snapshot().rgb, Some((255, 106, 0)));
+    assert_eq!(device.snapshot().dimming, 20, "dimming must stay at 20%");
+    assert!((hs_resp.payload["hue"].as_f64().expect("hue") - 24.94).abs() < 0.1);
+    assert!((hs_resp.payload["saturation"].as_f64().expect("sat") - 1.0).abs() < 0.01);
+
+    // 2. Direct RGB payload { r: 255, g: 106, b: 0 } on color@1.
+    let rgb_resp = harness
+        .request(
+            COLOR_PATH,
+            color(),
+            json!({ "r": 255, "g": 106, "b": 0 }),
+        )
+        .await
+        .expect("rgb color response");
+    assert_eq!(rgb_resp.payload["ok"], Value::Null, "must not be an error: {}", rgb_resp.payload);
+    assert_eq!(device.snapshot().rgb, Some((255, 106, 0)));
+    assert!((rgb_resp.payload["hue"].as_f64().expect("hue") - 24.94).abs() < 0.1);
+
+    // 3. Hex payload { hex: "#FF6A00" } on color@1.
+    let hex_resp = harness
+        .request(COLOR_PATH, color(), json!({ "hex": "#FF6A00" }))
+        .await
+        .expect("hex color response");
+    assert_eq!(hex_resp.payload["ok"], Value::Null, "must not be an error: {}", hex_resp.payload);
+    assert_eq!(device.snapshot().rgb, Some((255, 106, 0)));
+    assert!((hex_resp.payload["hue"].as_f64().expect("hue") - 24.94).abs() < 0.1);
+
+    // 4. Partial update { saturation: 0.5 } keeps current hue (~24.94) and updates saturation.
+    let partial_resp = harness
+        .request(COLOR_PATH, color(), json!({ "saturation": 0.5 }))
+        .await
+        .expect("partial color response");
+    assert!((partial_resp.payload["hue"].as_f64().expect("hue") - 24.94).abs() < 1.0);
+    assert!((partial_resp.payload["saturation"].as_f64().expect("sat") - 0.5).abs() < 0.05);
+
+    harness.shutdown();
+}

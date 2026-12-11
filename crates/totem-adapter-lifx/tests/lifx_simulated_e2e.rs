@@ -800,3 +800,71 @@ async fn an_entered_light_that_answers_keeps_the_place_it_was_listed_at() {
     assert!(!listed(&harness, DEVICE_PATH), "the light is listed once, where it was entered");
     harness.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn color_accepts_rgb_hex_hs_and_partial_updates_for_ff6a00() {
+    let device = FakeDevice::start_with(FakeDeviceConfig::default()).await;
+    let adapter = LifxAdapter::build(config(&device)).expect("adapter builds");
+    let harness = TestHarness::new();
+    harness
+        .mount_app(adapter.app())
+        .await
+        .expect("adapter becomes ready");
+    adapter
+        .wait_discovered()
+        .await
+        .expect("device discovered");
+
+    // 1. Canonical HS payload for #FF6A00.
+    let hs_resp = harness
+        .request(
+            DEVICE_PATH,
+            color(),
+            json!({ "hue": 24.94, "saturation": 1.0 }),
+        )
+        .await
+        .expect("hs color response");
+    assert!((hs_resp.payload["hue"].as_f64().expect("hue") - 24.94).abs() < 0.1);
+    assert!((hs_resp.payload["saturation"].as_f64().expect("sat") - 1.0).abs() < 0.01);
+
+    // 2. Direct RGB payload { r: 255, g: 106, b: 0 } on color@1.
+    let rgb_resp = harness
+        .request(
+            DEVICE_PATH,
+            color(),
+            json!({ "r": 255, "g": 106, "b": 0 }),
+        )
+        .await
+        .expect("rgb color response");
+    assert_eq!(
+        rgb_resp.payload["ok"],
+        serde_json::Value::Null,
+        "must not be an error: {}",
+        rgb_resp.payload
+    );
+    assert!((rgb_resp.payload["hue"].as_f64().expect("hue") - 24.94).abs() < 0.1);
+    assert!((rgb_resp.payload["saturation"].as_f64().expect("sat") - 1.0).abs() < 0.01);
+
+    // 3. Hex payload { hex: "#FF6A00" } on color@1.
+    let hex_resp = harness
+        .request(DEVICE_PATH, color(), json!({ "hex": "#FF6A00" }))
+        .await
+        .expect("hex color response");
+    assert_eq!(
+        hex_resp.payload["ok"],
+        serde_json::Value::Null,
+        "must not be an error: {}",
+        hex_resp.payload
+    );
+    assert!((hex_resp.payload["hue"].as_f64().expect("hue") - 24.94).abs() < 0.1);
+
+    // 4. Partial update { saturation: 0.5 } keeps current hue (~24.94).
+    let partial_resp = harness
+        .request(DEVICE_PATH, color(), json!({ "saturation": 0.5 }))
+        .await
+        .expect("partial color response");
+    assert!((partial_resp.payload["hue"].as_f64().expect("hue") - 24.94).abs() < 0.2);
+    assert!((partial_resp.payload["saturation"].as_f64().expect("sat") - 0.5).abs() < 0.02);
+
+    harness.shutdown();
+}

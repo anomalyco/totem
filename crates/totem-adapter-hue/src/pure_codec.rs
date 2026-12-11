@@ -27,7 +27,7 @@ use crate::clip::{
     ClipDevice, ClipDeviceIdentifyUpdate, ClipDimming, ClipEventContainer, ClipEventItem,
     ClipLight, ClipLightUpdate, ClipMirekSchema, ClipOn, ClipRoom, ClipSceneUpdate,
 };
-use crate::color::{hs_to_xy, xy_to_hs, ColorGamut, HueSaturation, Mirek};
+use crate::color::{hs_to_xy, srgb_to_hs, xy_to_hs, ColorGamut, HueSaturation, Mirek};
 use crate::readings::{
     battery_reading, button_press, color_reading, contact_reading, illuminance_reading,
     motion_reading, parse_gamut, parse_xy, scene_active, temperature_reading, BatteryReading,
@@ -301,12 +301,15 @@ pub enum HueEffect {
         /// Request body.
         update: ClipLightUpdate,
     },
-    /// `PUT /clip/v2/resource/device/{id}` identify request against the bridge.
+    /// `PUT /clip/v2/resource/device/{id}` identify request against the bridge, with an optional
+    /// light-level `alert.breathe` fallback when the bridge rejects device identify.
     PutDeviceIdentify {
         /// CLIP v2 device id.
         resource_id: String,
         /// Request body.
         update: ClipDeviceIdentifyUpdate,
+        /// Optional `(light_id, alert_update)` fallback for lights whose owner device rejects identify.
+        fallback_light: Option<Box<(String, ClipLightUpdate)>>,
     },
     /// `PUT /clip/v2/resource/scene/{id}` against the bridge.
     PutScene {
@@ -369,7 +372,8 @@ pub enum HueInput {
         /// Desired colour temperature in mireds, when the caller supplied one.
         mireds: Option<u32>,
     },
-    /// An outbound `color@1` request; a missing value keeps the light's last known one.
+    /// An outbound `color@1` request; accepts `hue`/`saturation` (keeping the light's last
+    /// known value for a missing half) and/or 8-bit sRGB channels `r`, `g`, `b`.
     ColorRequest {
         /// Totem path the request targets.
         path: String,
@@ -377,6 +381,12 @@ pub enum HueInput {
         hue: Option<f64>,
         /// Desired saturation, `0.0..=1.0`.
         saturation: Option<f64>,
+        /// Desired sRGB red channel, `0..=255`.
+        r: Option<u8>,
+        /// Desired sRGB green channel, `0..=255`.
+        g: Option<u8>,
+        /// Desired sRGB blue channel, `0..=255`.
+        b: Option<u8>,
     },
     /// An outbound `identify.request@1` request.
     IdentifyRequest {
@@ -2168,16 +2178,45 @@ fn plan_color_temp(
     }
 }
 
-/// Fills in the half of a `color@1` request the caller left out from the last known colour,
-/// then parses the pair onto the colour scale.
+/// Resolves a `color@1` request from `hue`/`saturation` and/or 8-bit sRGB channels `r`, `g`, `b`.
+///
+/// When all three sRGB channels are given without `hue` or `saturation`, converts sRGB to
+/// `(hue, saturation)`. When explicit `hue`/`saturation` are given, fills any missing half from
+/// the RGB channels (if complete) or the light's last known colour.
 fn requested_color(
     path: &str,
     hue: Option<f64>,
     saturation: Option<f64>,
+    r: Option<u8>,
+    g: Option<u8>,
+    b: Option<u8>,
     last: Option<HueSaturation>,
 ) -> Result<HueSaturation, HueEffect> {
-    let hue = hue.or(last.map(HueSaturation::hue));
-    let saturation = saturation.or(last.map(HueSaturation::saturation));
+    let rgb_hs = match (r, g, b) {
+        (Some(r), Some(g), Some(b)) => Some(srgb_to_hs(r, g, b)),
+        (None, None, None) => None,
+        _ => {
+            if hue.is_none() && saturation.is_none() {
+                return Err(reject(
+                    CODE_INVALID_COLOR,
+                    format!("a color@1 RGB request for '{path}' needs all three of r, g and b"),
+                ));
+            }
+            None
+        }
+    };
+    if hue.is_none() && saturation.is_none() {
+        if let Some(color) = rgb_hs {
+            return Ok(color);
+        }
+        return Err(reject(
+            CODE_INVALID_COLOR,
+            format!("a color@1 request for '{path}' needs hue and saturation, or r, g and b"),
+        ));
+    }
+    let fallback = rgb_hs.or(last);
+    let hue = hue.or(fallback.map(HueSaturation::hue));
+    let saturation = saturation.or(fallback.map(HueSaturation::saturation));
     let (Some(hue), Some(saturation)) = (hue, saturation) else {
         return Err(reject(
             CODE_INVALID_COLOR,
@@ -2215,6 +2254,9 @@ fn plan_color(
     path: &str,
     hue: Option<f64>,
     saturation: Option<f64>,
+    r: Option<u8>,
+    g: Option<u8>,
+    b: Option<u8>,
 ) -> Vec<HueEffect> {
     let target = match plan_target(state, path) {
         Ok(target) => target,
@@ -2228,7 +2270,7 @@ fn plan_color(
                     format!("light at '{path}' does not support color"),
                 )];
             };
-            let color = match requested_color(path, hue, saturation, light_color.last) {
+            let color = match requested_color(path, hue, saturation, r, g, b, light_color.last) {
                 Ok(color) => color,
                 Err(rejected) => return vec![rejected],
             };
@@ -2256,7 +2298,7 @@ fn plan_color(
                     format!("room at '{path}' has no color capable lights"),
                 )];
             }
-            let color = match requested_color(path, hue, saturation, None) {
+            let color = match requested_color(path, hue, saturation, r, g, b, None) {
                 Ok(color) => color,
                 Err(rejected) => return vec![rejected],
             };
@@ -2285,7 +2327,7 @@ fn plan_color(
                 )];
             }
             // Validated once before any effect, so a bad request never half-applies.
-            let color = match requested_color(path, hue, saturation, None) {
+            let color = match requested_color(path, hue, saturation, r, g, b, None) {
                 Ok(color) => color,
                 Err(rejected) => return vec![rejected],
             };
@@ -2328,6 +2370,7 @@ fn plan_identify(state: &HueState, path: &str, payload: &serde_json::Value) -> V
                 Some(device_id) => HueEffect::PutDeviceIdentify {
                     resource_id: device_id,
                     update: ClipDeviceIdentifyUpdate::identify(),
+                    fallback_light: Some(Box::new((id, ClipLightUpdate::alert_breathe()))),
                 },
                 None => HueEffect::PutClip {
                     resource_type: HueResourceType::Light,
@@ -2346,6 +2389,7 @@ fn plan_identify(state: &HueState, path: &str, payload: &serde_json::Value) -> V
             HueEffect::PutDeviceIdentify {
                 resource_id: device_id,
                 update: ClipDeviceIdentifyUpdate::identify(),
+                fallback_light: None,
             },
             HueEffect::Confirmed {
                 fact: HueFact::Identify(IdentifyRequest { duration_s }),
@@ -2376,7 +2420,10 @@ fn apply(state: &mut HueState, input: HueInput) -> Vec<HueEffect> {
             path,
             hue,
             saturation,
-        } => plan_color(state, &path, hue, saturation),
+            r,
+            g,
+            b,
+        } => plan_color(state, &path, hue, saturation, r, g, b),
         HueInput::IdentifyRequest { path, payload } => plan_identify(state, &path, &payload),
         HueInput::DiscoveredServices { resources } => state.reduce_discovered_services(resources),
         HueInput::Forget { path } => {
@@ -3549,6 +3596,9 @@ mod tests {
                 path: path.clone(),
                 hue: Some(10.0),
                 saturation: Some(0.5),
+                r: None,
+                g: None,
+                b: None,
             }),
         ] {
             assert_eq!(
@@ -3801,6 +3851,9 @@ mod tests {
             path: "/hue/lights/old-bulb".to_string(),
             hue: Some(30.0),
             saturation: Some(0.6),
+            r: None,
+            g: None,
+            b: None,
         });
         assert_eq!(put_ids(&orange), vec!["lamp-b".to_string()]);
         let (x, y) = put_xy(&orange)[0];
@@ -3821,6 +3874,9 @@ mod tests {
             path: "/hue/lights/old-bulb".to_string(),
             hue: Some(120.0),
             saturation: Some(1.0),
+            r: None,
+            g: None,
+            b: None,
         });
         let (x, y) = put_xy(&green)[0];
         let sent = crate::color::CieXy::new(x, y).unwrap();
@@ -3842,8 +3898,69 @@ mod tests {
             path: "/hue/lights/old-bulb".to_string(),
             hue: Some(200.0),
             saturation: None,
+            r: None,
+            g: None,
+            b: None,
         });
         assert_eq!(put_ids(&hue_only).len(), 1);
+
+        // #FF6A00 as sRGB (255, 106, 0) and as (hue=25, sat=1.0) both drive the light cleanly.
+        let rgb_orange = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/lights/old-bulb".to_string(),
+            hue: None,
+            saturation: None,
+            r: Some(255),
+            g: Some(106),
+            b: Some(0),
+        });
+        assert_eq!(put_ids(&rgb_orange), vec!["lamp-b".to_string()]);
+        let (rx, ry) = put_xy(&rgb_orange)[0];
+        assert!(ColorGamut::gamut_b().contains(crate::color::CieXy::new(rx, ry).unwrap()));
+        assert_eq!(
+            rgb_orange.last(),
+            Some(&HueEffect::Confirmed {
+                fact: HueFact::Color(ColorReading {
+                    hue: 24.94,
+                    saturation: 1.0,
+                })
+            })
+        );
+
+        let hs_orange = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/lights/old-bulb".to_string(),
+            hue: Some(25.0),
+            saturation: Some(1.0),
+            r: None,
+            g: None,
+            b: None,
+        });
+        assert_eq!(put_ids(&hs_orange), vec!["lamp-b".to_string()]);
+        let (ox, oy) = put_xy(&hs_orange)[0];
+        assert!(ColorGamut::gamut_b().contains(crate::color::CieXy::new(ox, oy).unwrap()));
+        assert_eq!(
+            hs_orange.last(),
+            Some(&HueEffect::Confirmed {
+                fact: HueFact::Color(ColorReading {
+                    hue: 25.0,
+                    saturation: 1.0,
+                })
+            })
+        );
+
+        // Partial RGB without hue/saturation is rejected before any PUT.
+        let partial_rgb = reducer.reduce(HueInput::ColorRequest {
+            path: "/hue/lights/old-bulb".to_string(),
+            hue: None,
+            saturation: None,
+            r: Some(255),
+            g: Some(106),
+            b: None,
+        });
+        assert!(put_ids(&partial_rgb).is_empty());
+        assert_eq!(
+            rejection(&partial_rgb).map(|(code, _)| code),
+            Some(CODE_INVALID_COLOR.to_string())
+        );
 
         // Off-scale values are rejected before any PUT.
         for (hue, saturation) in [(Some(10.0), Some(1.5)), (Some(-1.0), Some(0.5)), (Some(f64::NAN), Some(0.5))] {
@@ -3851,6 +3968,9 @@ mod tests {
                 path: "/hue/lights/old-bulb".to_string(),
                 hue,
                 saturation,
+                r: None,
+                g: None,
+                b: None,
             });
             assert!(put_ids(&bad).is_empty());
             assert_eq!(
@@ -3863,6 +3983,9 @@ mod tests {
             path: "/hue/lights/plain".to_string(),
             hue: Some(10.0),
             saturation: Some(0.5),
+            r: None,
+            g: None,
+            b: None,
         });
         assert_eq!(
             rejection(&plain).map(|(code, _)| code),
@@ -3886,6 +4009,9 @@ mod tests {
             path: "/hue/rooms/den".to_string(),
             hue: Some(240.0),
             saturation: Some(1.0),
+            r: None,
+            g: None,
+            b: None,
         });
         assert!(matches!(
             grouped.first(),
@@ -3899,6 +4025,9 @@ mod tests {
             path: "/hue/rooms/den".to_string(),
             hue: Some(240.0),
             saturation: None,
+            r: None,
+            g: None,
+            b: None,
         });
         assert_eq!(
             rejection(&partial).map(|(code, _)| code),
@@ -3915,6 +4044,9 @@ mod tests {
             path: "/hue/rooms/den".to_string(),
             hue: Some(240.0),
             saturation: Some(1.0),
+            r: None,
+            g: None,
+            b: None,
         });
         assert_eq!(put_ids(&fanned), vec!["lamp-1".to_string()]);
     }
@@ -4094,6 +4226,7 @@ mod tests {
             .is_some_and(|s| s.contains(&HueSchema::Identify)));
 
         // 1. Light with explicit owner device RID -> PUT /clip/v2/resource/device/<owner_rid>
+        // with light-level alert.breathe fallback attached for third-party bulbs.
         let owned = reducer.reduce(HueInput::IdentifyRequest {
             path: "/hue/rooms/living/desk-lamp".to_string(),
             payload: serde_json::json!({ "duration_s": 15 }),
@@ -4104,6 +4237,10 @@ mod tests {
                 HueEffect::PutDeviceIdentify {
                     resource_id: "dev-owned".to_string(),
                     update: ClipDeviceIdentifyUpdate::identify(),
+                    fallback_light: Some(Box::new((
+                        "light-owned".to_string(),
+                        ClipLightUpdate::alert_breathe(),
+                    ))),
                 },
                 HueEffect::Confirmed {
                     fact: HueFact::Identify(IdentifyRequest {
@@ -4124,6 +4261,10 @@ mod tests {
                 HueEffect::PutDeviceIdentify {
                     resource_id: "dev-claimed".to_string(),
                     update: ClipDeviceIdentifyUpdate::identify(),
+                    fallback_light: Some(Box::new((
+                        "light-claimed".to_string(),
+                        ClipLightUpdate::alert_breathe(),
+                    ))),
                 },
                 HueEffect::Confirmed {
                     fact: HueFact::Identify(IdentifyRequest::default()),
@@ -4163,6 +4304,7 @@ mod tests {
                 HueEffect::PutDeviceIdentify {
                     resource_id: "dev-sensor".to_string(),
                     update: ClipDeviceIdentifyUpdate::identify(),
+                    fallback_light: None,
                 },
                 HueEffect::Confirmed {
                     fact: HueFact::Identify(IdentifyRequest {

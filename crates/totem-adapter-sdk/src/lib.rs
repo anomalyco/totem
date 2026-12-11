@@ -95,9 +95,10 @@ pub use fence::{FenceStamp, StateFence};
 pub use last_word::{Answer, Heard, LastWord, WordStamp};
 pub use panic::{catch_panic, panic_detail, panic_failure, panic_message, PANIC_REASON};
 pub use schemas::{
-    AdapterErrorPayload, BrightnessState, ClockTick, ColorTempState, CoverState, HumidityReading,
-    IdentifyDuration, IdentifyDurationError, IdentifyRequest, OccupancyState, SunPosition,
-    SwitchState, TemperatureReading, ThermostatState, TypedSchema,
+    parse_color_payload, parse_color_str, rgb_to_hs, AdapterErrorPayload, BrightnessState,
+    ClockTick, ColorRequest, ColorTempState, CoverState, HumidityReading, IdentifyDuration,
+    IdentifyDurationError, IdentifyRequest, OccupancyState, ParsedColor, SunPosition, SwitchState,
+    TemperatureReading, ThermostatState, TypedSchema,
 };
 pub use serial::{
     AsyncIoByteTransport, ByteChannel, ByteTransport, FrameCodec, ReplyAction, SerialFrameClient,

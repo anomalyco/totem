@@ -74,6 +74,12 @@ pub enum MatterCommand {
     },
     /// List commissioned Matter devices and their connection state
     List,
+    /// Inspect one commissioned Matter node, its endpoints and its fabrics
+    Inspect {
+        /// The Matter node id shown by `totem matter list`
+        #[arg(value_name = "NODE")]
+        node_id: u64,
+    },
     /// Open a timed commissioning window to share a device with Apple Home or Google Home
     Share {
         /// The Matter node id shown by `totem matter list`
@@ -224,6 +230,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             name,
         } => add_node(hub, code, host.as_deref(), *port, name.as_deref(), out).await,
         MatterCommand::List => list_nodes(hub, out).await,
+        MatterCommand::Inspect { node_id } => inspect_node(hub, *node_id, out).await,
         MatterCommand::Share {
             node_id,
             timeout_secs,
@@ -454,6 +461,202 @@ async fn list_nodes<W: Write>(hub: &Hub, out: &mut W) -> Done {
         ));
     }
     print(out, &text_out)
+}
+
+async fn inspect_node<W: Write>(hub: &Hub, node_id: u64, out: &mut W) -> Done {
+    validate_node_id(node_id)?;
+    let reply = send_matter_request(hub, SCHEMA_NODES, json!({}), 15_000).await?;
+    let nodes = reply
+        .get("nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let Some(node) = nodes
+        .into_iter()
+        .find(|n| n.get("node_id").and_then(Value::as_u64) == Some(node_id))
+    else {
+        return Err(Problem::not_found(
+            "unknown_matter_node",
+            format!(
+                "No commissioned Matter node has id {node_id}. Run `totem matter list` to see commissioned devices."
+            ),
+        ));
+    };
+
+    if hub.json {
+        return json_out(out, &with_ok_true(node));
+    }
+
+    print(out, &format_node_inspect(&node))
+}
+
+/// Formats one commissioned Matter node summary from `matter.nodes@1` for `totem matter inspect`.
+pub fn format_node_inspect(node: &Value) -> String {
+    let node_id = node
+        .get("node_id")
+        .and_then(Value::as_u64)
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let label = node
+        .get("label")
+        .and_then(Value::as_str)
+        .map(sanitize_terminal)
+        .filter(|s| !s.is_empty());
+    let product_id = node.get("product_id").and_then(Value::as_u64).unwrap_or(0);
+    let product_name = node
+        .get("product_name")
+        .and_then(Value::as_str)
+        .map(sanitize_terminal)
+        .filter(|s| !s.is_empty());
+    let vendor_id = node.get("vendor_id").and_then(Value::as_u64).unwrap_or(0);
+    let vendor_name = node
+        .get("vendor_name")
+        .and_then(Value::as_str)
+        .map(sanitize_terminal)
+        .filter(|s| !s.is_empty());
+    let address = node
+        .get("address")
+        .and_then(Value::as_str)
+        .map(sanitize_terminal)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let reachable = node
+        .get("reachable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let subscribed = node
+        .get("subscribed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let state = match (reachable, subscribed) {
+        (true, true) => "Online (subscribed)",
+        (true, false) => "Online",
+        (false, _) => "Offline",
+    };
+
+    let product_line = match product_name {
+        Some(name) if product_id != 0 => format!("{name} (0x{product_id:04X})"),
+        Some(name) => name,
+        None => format!("0x{product_id:04X}"),
+    };
+    let vendor_line = match vendor_name {
+        Some(name) if vendor_id != 0 => format!("{name} (0x{vendor_id:04X})"),
+        Some(name) => name,
+        None => format!("0x{vendor_id:04X}"),
+    };
+
+    let mut body = String::new();
+    body.push_str(&format!("Node        {node_id}\n"));
+    if let Some(label) = label {
+        body.push_str(&format!("Name        {label}\n"));
+    }
+    body.push_str(&format!("Product     {product_line}\n"));
+    body.push_str(&format!("Vendor      {vendor_line}\n"));
+    body.push_str(&format!("Address     {address}\n"));
+    body.push_str(&format!("State       {state}\n"));
+
+    let endpoints = node
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    body.push_str(&format!("\nEndpoints ({}):\n", endpoints.len()));
+    if endpoints.is_empty() {
+        body.push_str("  None\n");
+    } else {
+        for ep in endpoints {
+            let ep_id = ep
+                .get("endpoint_id")
+                .and_then(Value::as_u64)
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            let ep_path = ep
+                .get("path")
+                .and_then(Value::as_str)
+                .map(sanitize_terminal)
+                .unwrap_or_else(|| "-".to_string());
+            let ep_name = ep
+                .get("name")
+                .and_then(Value::as_str)
+                .map(sanitize_terminal)
+                .filter(|s| !s.is_empty());
+            let avail = ep
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let bridged = ep.get("bridged").and_then(Value::as_bool).unwrap_or(false);
+            let schemas: Vec<String> = ep
+                .get("schemas")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(sanitize_terminal)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut status_parts = vec![if avail { "available" } else { "unavailable" }];
+            if bridged {
+                status_parts.push("bridged");
+            }
+            let status_text = status_parts.join(", ");
+            match ep_name {
+                Some(name) => {
+                    body.push_str(&format!("  Endpoint {ep_id} ({name}) - {ep_path} [{status_text}]\n"));
+                }
+                None => {
+                    body.push_str(&format!("  Endpoint {ep_id} - {ep_path} [{status_text}]\n"));
+                }
+            }
+            if !schemas.is_empty() {
+                body.push_str(&format!("    Schemas: {}\n", schemas.join(", ")));
+            }
+        }
+    }
+
+    let fabrics = node
+        .get("fabrics")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let commissioned = node
+        .get("commissioned_fabrics")
+        .and_then(Value::as_u64)
+        .or_else(|| (!fabrics.is_empty()).then_some(fabrics.len() as u64));
+    let supported = node.get("supported_fabrics").and_then(Value::as_u64);
+    let fabric_header = match (commissioned, supported) {
+        (Some(c), Some(s)) => format!("Fabrics ({c}/{s}):"),
+        (Some(c), None) => format!("Fabrics ({c}):"),
+        (None, Some(s)) => format!("Fabrics (0/{s}):"),
+        (None, None) => "Fabrics:".to_string(),
+    };
+    body.push_str(&format!("\n{fabric_header}\n"));
+    if fabrics.is_empty() {
+        body.push_str("  None reported\n");
+    } else {
+        for fabric in fabrics {
+            let idx = fabric
+                .get("fabric_index")
+                .and_then(Value::as_u64)
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            let flabel = fabric
+                .get("label")
+                .and_then(Value::as_str)
+                .map(sanitize_terminal)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "(unlabeled)".to_string());
+            let fvid = fabric.get("vendor_id").and_then(Value::as_u64).unwrap_or(0);
+            let fid = fabric.get("fabric_id").and_then(Value::as_u64).unwrap_or(0);
+            let fnid = fabric.get("node_id").and_then(Value::as_u64).unwrap_or(0);
+            body.push_str(&format!(
+                "  #{idx} {flabel} (vendor 0x{fvid:04X}, fabric 0x{fid:016X}, node {fnid})\n"
+            ));
+        }
+    }
+
+    body
 }
 
 async fn share_node<W: Write>(
@@ -1528,6 +1731,86 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // `totem matter --help` advertises `add` (with optional --name) and `inspect`.
+        use clap::CommandFactory;
+        let mut root_cmd = Cli::command();
+        let matter_cmd = root_cmd.find_subcommand_mut("matter").unwrap();
+        let help = matter_cmd.render_help().to_string();
+        assert!(help.contains("--name"), "help did not mention --name:\n{help}");
+        assert!(help.contains("inspect"), "help did not mention inspect:\n{help}");
+        assert!(!help.contains('\u{2014}'));
+        assert!(!help.contains('\u{00b7}'));
+    }
+
+    #[test]
+    fn cli_parses_matter_inspect_and_formats_node_endpoints_and_fabrics() {
+        use clap::Parser;
+        use crate::cli::{Cli, Command};
+
+        let cli = Cli::try_parse_from(["totem", "matter", "inspect", "42"])
+            .expect("matter inspect must parse");
+        match cli.command {
+            Command::Matter(MatterArgs {
+                command: MatterCommand::Inspect { node_id },
+            }) => assert_eq!(node_id, 42),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let sample = json!({
+            "node_id": 42,
+            "address": "192.168.1.40:5540",
+            "vendor_id": 0xFFF1,
+            "product_id": 0x8000,
+            "vendor_name": "Acme Matter",
+            "product_name": "Desk Lamp",
+            "label": "Office Lamp",
+            "reachable": true,
+            "subscribed": true,
+            "supported_fabrics": 5,
+            "commissioned_fabrics": 2,
+            "endpoints": [
+                {
+                    "endpoint_id": 1,
+                    "path": "/matter/node-42/ep-1",
+                    "name": "Office Lamp",
+                    "available": true,
+                    "bridged": false,
+                    "schemas": ["brightness@1", "color@1", "switch@1"]
+                }
+            ],
+            "fabrics": [
+                {
+                    "fabric_index": 1,
+                    "fabric_id": 1,
+                    "node_id": 42,
+                    "vendor_id": 0xFFF1,
+                    "label": "Totem"
+                },
+                {
+                    "fabric_index": 2,
+                    "fabric_id": 2,
+                    "node_id": 99,
+                    "vendor_id": 0x1349,
+                    "label": "Apple Home"
+                }
+            ]
+        });
+
+        let rendered = format_node_inspect(&sample);
+        assert!(rendered.contains("42"), "{rendered}");
+        assert!(rendered.contains("Office Lamp"), "{rendered}");
+        assert!(rendered.contains("Acme Matter"), "{rendered}");
+        assert!(rendered.contains("Desk Lamp"), "{rendered}");
+        assert!(rendered.contains("192.168.1.40:5540"), "{rendered}");
+        assert!(rendered.contains("Online (subscribed)"), "{rendered}");
+        assert!(rendered.contains("/matter/node-42/ep-1"), "{rendered}");
+        assert!(rendered.contains("color@1"), "{rendered}");
+        assert!(rendered.contains("Totem"), "{rendered}");
+        assert!(rendered.contains("Apple Home"), "{rendered}");
+        assert!(rendered.contains("2/5"), "{rendered}");
+        assert!(!rendered.contains('\u{2014}'), "no em dash: {rendered}");
+        assert!(!rendered.contains('\u{00b7}'), "no middle dot: {rendered}");
     }
 
     #[test]

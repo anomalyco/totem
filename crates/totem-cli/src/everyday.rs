@@ -874,12 +874,25 @@ pub async fn identify<W: Write, E: Write>(
 
 /// The settings `totem set` knows, for messages.
 const SET_WORDS: &str =
-    "brightness, temperature, position, volume, speed, color-temp, value, option, count or timer";
+    "brightness, color, temperature, position, volume, speed, color-temp, value, option, count or timer";
 
 /// What `totem set <device> <setting> <value>` asks for, from the last two words.
 fn set_action(setting: &str, value: &str, device: &str) -> Result<Action, Problem> {
     let word = setting.to_ascii_lowercase().replace(['-', '_'], "");
     match word.as_str() {
+        "color" | "colour" => control::parse_color(value)
+            .map(|c| Action::SetColor {
+                hue: c.hue,
+                saturation: c.saturation,
+            })
+            .map_err(|err| {
+                Problem::usage(
+                    "bad_value",
+                    format!(
+                        "\"{value}\" is not a valid color ({err}). For example: totem set \"{device}\" color #FF6A00 or totem set \"{device}\" color orange"
+                    ),
+                )
+            }),
         // A number that lives in the hub.
         "value" | "number" | "to" => control::parse_value(value).map(Action::SetValue).ok_or_else(|| {
             Problem::usage(
@@ -2521,7 +2534,7 @@ mod tests {
         assert_eq!(set_action("mode", "Off", "Thermostat").unwrap(), Action::Mode(control::ThermostatMode::Off));
         assert!(set_action("mode", "warm", "Thermostat").unwrap_err().message.contains("heat, cool, auto or off"));
         assert_eq!(set_action("brightness", "40", "Lamp").unwrap(), Action::Set(Setting::Brightness, 40.0));
-        let unknown = set_action("colour", "red", "Lamp").unwrap_err();
+        let unknown = set_action("sparkle", "high", "Lamp").unwrap_err();
         assert!(unknown.message.contains("value, option, count or timer"), "{}", unknown.message);
         assert!(set_action("count", "sideways", "Visits").unwrap_err().message.contains("up, down"));
     }
@@ -3022,5 +3035,28 @@ mod tests {
             problem.message,
             "Front Doorbell may still be changing. Check it before trying again."
         );
+    }
+
+    #[test]
+    fn set_action_parses_color_hex_rgb_and_names() {
+        let hex = set_action("color", "#FF6A00", "Office 1").expect("hex color");
+        match hex {
+            Action::SetColor { hue, saturation } => {
+                assert!((hue - 24.94).abs() < 0.01, "hue={hue}");
+                assert!((saturation - 1.0).abs() < 1e-6);
+            }
+            other => panic!("expected Action::SetColor, got {other:?}"),
+        }
+
+        let named = set_action("color", "orange", "Office 1").expect("named color");
+        assert!(matches!(named, Action::SetColor { .. }));
+
+        let rgb = set_action("colour", "rgb(255, 106, 0)", "Office 1").expect("rgb color");
+        assert!(matches!(rgb, Action::SetColor { .. }));
+
+        let bad = set_action("color", "not-a-color", "Office 1").unwrap_err();
+        assert_eq!(bad.code, "bad_value");
+        assert!(!bad.message.contains('\u{2014}'));
+        assert!(!bad.message.contains('\u{00b7}'));
     }
 }

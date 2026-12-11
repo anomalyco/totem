@@ -45,6 +45,9 @@ use totem_matter::clusters::level_control::{
 };
 use totem_matter::clusters::occupancy_sensing::{self, OccupancySensingAttribute};
 use totem_matter::clusters::on_off::{self, OnOffAttribute};
+use totem_matter::clusters::operational_credentials::{
+    self, FabricDescriptor, OperationalCredentialsAttribute,
+};
 use totem_matter::clusters::power_source::{
     self, BatChargeLevel, BatChargeState, PowerSourceAttribute,
 };
@@ -306,9 +309,19 @@ impl EndpointRawState {
     }
 
     fn color_feature_map(&self) -> Option<u32> {
-        self.attr(color_control::ID, global::FEATURE_MAP)
+        let fm = self
+            .attr(color_control::ID, global::FEATURE_MAP)
             .and_then(TlvValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
+            .and_then(|v| u32::try_from(v).ok());
+        let caps = self
+            .attr(color_control::ID, color_control::COLOR_CAPABILITIES)
+            .and_then(TlvValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        match (fm, caps) {
+            (Some(f), Some(c)) if f == 0 && c != 0 => Some(c),
+            (Some(f), _) => Some(f),
+            (None, c) => c,
+        }
     }
 
     fn color_supports_temp(&self) -> bool {
@@ -399,6 +412,9 @@ pub struct NodeProjectionState {
     root_label: Option<String>,
     root_vendor_name: Option<String>,
     root_product_name: Option<String>,
+    root_fabrics: Vec<FabricDescriptor>,
+    supported_fabrics: Option<u8>,
+    commissioned_fabrics: Option<u8>,
     custom_label: Option<String>,
     endpoints: BTreeMap<EndpointId, EndpointRawState>,
     mounted: BTreeMap<EndpointId, (Vec<SchemaName>, Vec<SchemaName>)>,
@@ -420,6 +436,9 @@ impl NodeProjectionState {
             root_label: None,
             root_vendor_name: None,
             root_product_name: None,
+            root_fabrics: Vec::new(),
+            supported_fabrics: None,
+            commissioned_fabrics: None,
             custom_label: None,
             endpoints: BTreeMap::new(),
             mounted: BTreeMap::new(),
@@ -476,6 +495,21 @@ impl NodeProjectionState {
         self.root_label
             .as_deref()
             .or(self.custom_label.as_deref())
+    }
+
+    /// Returns the node's reported OperationalCredentials fabrics list, if any.
+    pub fn fabrics(&self) -> &[FabricDescriptor] {
+        &self.root_fabrics
+    }
+
+    /// Returns the node's reported `SupportedFabrics` count, if known.
+    pub fn supported_fabrics(&self) -> Option<u8> {
+        self.supported_fabrics
+    }
+
+    /// Returns the node's reported `CommissionedFabrics` count, if known.
+    pub fn commissioned_fabrics(&self) -> Option<u8> {
+        self.commissioned_fabrics
     }
 
     /// Updates node-level reachability and returns `availability@1` Facts for every mounted
@@ -676,6 +710,24 @@ impl NodeProjectionState {
                                 self.root_product_name = next;
                                 root_name_changed = true;
                             }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Root endpoint OperationalCredentials fabric metadata.
+            if ep.get() == 0 && cluster == operational_credentials::ID {
+                if let Ok(Some(decoded)) = OperationalCredentialsAttribute::decode(attr, &value) {
+                    match decoded {
+                        OperationalCredentialsAttribute::Fabrics(fabrics) => {
+                            self.root_fabrics = fabrics;
+                        }
+                        OperationalCredentialsAttribute::SupportedFabrics(count) => {
+                            self.supported_fabrics = Some(count);
+                        }
+                        OperationalCredentialsAttribute::CommissionedFabrics(count) => {
+                            self.commissioned_fabrics = Some(count);
                         }
                         _ => {}
                     }
@@ -1678,13 +1730,29 @@ pub fn color_request_to_command(
     desired: &ColorState,
     spec: &EndpointProjection,
 ) -> SdkResult<(NodeCommand, ColorState)> {
-    if desired.hue.is_none() && desired.saturation.is_none() {
-        return Err(SdkError::handler(
-            "invalid_color",
-            "color@1 request must provide hue and/or saturation",
-        ));
-    }
-    let hue = match desired.hue {
+    let (resolved_hue, resolved_sat) = if desired.hue.is_some() || desired.saturation.is_some() {
+        (desired.hue, desired.saturation)
+    } else {
+        match (desired.r, desired.g, desired.b) {
+            (Some(r), Some(g), Some(b)) => {
+                let (h, s) = schemas::rgb_to_hs(r, g, b);
+                (Some(h), Some(s))
+            }
+            (None, None, None) => {
+                return Err(SdkError::handler(
+                    "invalid_color",
+                    "color@1 request must provide hue/saturation, r/g/b, or hex",
+                ));
+            }
+            _ => {
+                return Err(SdkError::handler(
+                    "invalid_color",
+                    "color@1 RGB request must provide all three channels: r, g, and b",
+                ));
+            }
+        }
+    };
+    let hue = match resolved_hue {
         Some(h) => {
             if !h.is_finite() || !(0.0..=360.0).contains(&h) {
                 return Err(SdkError::handler(
@@ -1699,7 +1767,7 @@ pub fn color_request_to_command(
             .map(|h| (f64::from(h) / 254.0) * 360.0)
             .unwrap_or(0.0),
     };
-    let saturation = match desired.saturation {
+    let saturation = match resolved_sat {
         Some(s) => {
             if !s.is_finite() || !(0.0..=1.0).contains(&s) {
                 return Err(SdkError::handler(
@@ -1736,7 +1804,9 @@ pub fn color_request_to_command(
             },
         )
     } else {
-        let raw_h = ((hue % 360.0) / 360.0 * 254.0).round().clamp(0.0, 254.0) as u8;
+        let raw_h = (hue.rem_euclid(360.0) / 360.0 * 254.0)
+            .round()
+            .clamp(0.0, 254.0) as u8;
         let raw_s = (saturation * 254.0).round().clamp(0.0, 254.0) as u8;
         let mh = Hue::new(raw_h)
             .ok_or_else(|| SdkError::handler("invalid_hue", "hue out of Matter range"))?;
@@ -2033,9 +2103,10 @@ fn cie_xy_to_hsv(x: f64, y: f64) -> Option<(f64, f64)> {
     if max_c <= 1e-9 {
         return Some((0.0, 0.0));
     }
-    r /= max_c;
-    g /= max_c;
-    b /= max_c;
+    let gamma = |u: f64| u.clamp(0.0, 1.0).powf(1.0 / 2.2);
+    r = gamma(r / max_c);
+    g = gamma(g / max_c);
+    b = gamma(b / max_c);
     let min_c = r.min(g).min(b);
     let delta = 1.0 - min_c;
     let sat = delta.clamp(0.0, 1.0);
@@ -3049,5 +3120,83 @@ mod tests {
             let err = identify_request_to_command(ep, &bad).unwrap_err();
             assert_eq!(err.error_code(), "invalid_duration", "for payload {bad}");
         }
+    }
+
+    #[test]
+    fn color_request_to_command_accepts_rgb_and_falls_back_to_xy_via_capabilities_for_ff6a00() {
+        let ep = EndpointId::new(1);
+
+        // 1. HS-capable bulb accepting { r: 255, g: 106, b: 0 } (#FF6A00).
+        let mut hs_node = NodeProjectionState::new();
+        hs_node.apply_reports([
+            (
+                at(1, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[on_off::ID, level_control::ID, color_control::ID]),
+            ),
+            (
+                at(1, color_control::ID, global::FEATURE_MAP),
+                TlvValue::UInt(u64::from(FEATURE_HUE_SATURATION | FEATURE_XY)),
+            ),
+        ]);
+        let hs_spec = hs_node.project_endpoint(ep).unwrap();
+        let rgb_desired = ColorState {
+            hue: None,
+            saturation: None,
+            r: Some(255),
+            g: Some(106),
+            b: Some(0),
+        };
+        let (cmd, confirmed) = color_request_to_command(ep, &rgb_desired, &hs_spec).unwrap();
+        assert!((confirmed.hue.unwrap() - 24.94).abs() < 0.05, "{confirmed:?}");
+        assert!((confirmed.saturation.unwrap() - 1.0).abs() < 0.01, "{confirmed:?}");
+        let NodeCommand::Invoke { command, .. } = cmd else {
+            panic!("expected Invoke");
+        };
+        assert_eq!(command.path.cluster, color_control::ID);
+        assert_eq!(command.path.command, MoveToHueAndSaturation::COMMAND);
+
+        // 2. XY-only bulb advertising capabilities via COLOR_CAPABILITIES (no FEATURE_MAP).
+        let mut xy_node = NodeProjectionState::new();
+        xy_node.apply_reports([
+            (
+                at(1, descriptor::ID, descriptor::SERVER_LIST),
+                server_list_tlv(&[on_off::ID, color_control::ID]),
+            ),
+            (
+                at(1, color_control::ID, color_control::COLOR_CAPABILITIES),
+                TlvValue::UInt(u64::from(FEATURE_XY)),
+            ),
+        ]);
+        let xy_spec = xy_node.project_endpoint(ep).unwrap();
+        assert!(xy_spec.accepted.contains(&schemas::color()));
+        let (xy_cmd, xy_confirmed) = color_request_to_command(ep, &rgb_desired, &xy_spec).unwrap();
+        assert!((xy_confirmed.hue.unwrap() - 24.94).abs() < 0.05);
+        let NodeCommand::Invoke { command: xy_c, .. } = xy_cmd else {
+            panic!("expected Invoke");
+        };
+        assert_eq!(xy_c.path.cluster, color_control::ID);
+        assert_eq!(xy_c.path.command, MoveToColor::COMMAND);
+
+        // 3. CIE XY round-trip for #FF6A00 must not shift hue by ~16 degrees due to missing gamma.
+        let (x, y) = hsv_to_cie_xy(24.94, 1.0);
+        let (back_h, back_s) = cie_xy_to_hsv(x, y).expect("valid xy");
+        assert!(
+            (back_h - 24.94).abs() < 1.0,
+            "expected hue near 24.94, got {back_h} (x={x}, y={y})"
+        );
+        assert!(
+            (back_s - 1.0).abs() < 0.05,
+            "expected saturation near 1.0, got {back_s}"
+        );
+
+        // 4. Incomplete RGB triple is rejected cleanly.
+        let partial_rgb = ColorState {
+            hue: None,
+            saturation: None,
+            r: Some(255),
+            g: Some(106),
+            b: None,
+        };
+        assert!(color_request_to_command(ep, &partial_rgb, &hs_spec).is_err());
     }
 }

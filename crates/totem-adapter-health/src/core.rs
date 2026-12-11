@@ -301,17 +301,17 @@ impl HealthAuditorReducer {
         let mut shopping: BTreeMap<String, (u32, Vec<String>)> = BTreeMap::new();
 
         for (path, entry) in &self.batteries {
-            let Some(percent) = entry.percent else {
+            if entry.last_seen.is_none() {
                 unseen.push(path.clone());
                 continue;
-            };
+            }
             if !entry.low {
                 continue;
             }
             low_devices.push(BatterySummaryEntry {
                 path: path.clone(),
                 name: entry.name.clone(),
-                percent,
+                percent: entry.percent,
                 battery_type: entry.battery_type.clone(),
                 quantity: entry.quantity,
                 low: true,
@@ -350,8 +350,8 @@ impl HealthAuditorReducer {
         }
     }
 
-    /// Records one `battery@1` reading and returns any alerts, summary changes and watchdog
-    /// recovery caused by it.
+    /// Records one numeric `battery@1` percentage reading and returns any alerts, summary
+    /// changes and watchdog recovery caused by it.
     ///
     /// # Errors
     ///
@@ -363,10 +363,43 @@ impl HealthAuditorReducer {
         percent: f64,
         at: DateTime<Utc>,
     ) -> HealthResult<Vec<HealthOutput>> {
-        if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+        self.observe_battery_reading(
+            path,
+            BatteryReading {
+                percent: Some(percent),
+                low: None,
+            },
+            at,
+        )
+    }
+
+    /// Records one normalized `battery@1` reading (numeric percentage, explicit low-battery
+    /// signal, or both) and returns any alerts, summary changes and watchdog recovery caused
+    /// by it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HealthError::InvalidReading`] when a percentage is outside `0..=100` or
+    /// non-finite, or when the reading carries neither a percentage nor a low-battery signal,
+    /// and [`HealthError::TooMany`] when an unconfigured battery would exceed the cap.
+    pub fn observe_battery_reading(
+        &mut self,
+        path: &str,
+        reading: BatteryReading,
+        at: DateTime<Utc>,
+    ) -> HealthResult<Vec<HealthOutput>> {
+        if let Some(percent) = reading.percent {
+            if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+                return Err(HealthError::InvalidReading {
+                    path: path.to_owned(),
+                    reason: format!("{percent} is not a finite percentage in 0..=100"),
+                });
+            }
+        } else if reading.low.is_none() {
             return Err(HealthError::InvalidReading {
                 path: path.to_owned(),
-                reason: format!("{percent} is not a finite percentage in 0..=100"),
+                reason: "battery reading carries neither a percentage nor a low-battery status"
+                    .to_owned(),
             });
         }
 
@@ -415,17 +448,26 @@ impl HealthAuditorReducer {
                 .get_mut(path)
                 .expect("battery entry was just inserted");
             let previous_percent = entry.percent;
+            let was_unseen = entry.last_seen.is_none();
             let was_low = entry.low;
-            entry.percent = Some(percent);
+            entry.percent = reading.percent;
             entry.last_seen = Some(at);
-            entry.low = percent <= entry.threshold_percent;
+            entry.low = match (reading.percent, reading.low) {
+                (Some(percent), Some(low_flag)) => percent <= entry.threshold_percent || low_flag,
+                (Some(percent), None) => percent <= entry.threshold_percent,
+                (None, Some(low_flag)) => low_flag,
+                (None, None) => unreachable!("validated above"),
+            };
 
-            changed = created || previous_percent != Some(percent) || was_low != entry.low;
+            changed = created
+                || was_unseen
+                || previous_percent != entry.percent
+                || was_low != entry.low;
             if was_low != entry.low {
                 outputs.push(HealthOutput::BatteryAlert(BatteryAlert {
                     path: path.to_owned(),
                     name: entry.name.clone(),
-                    percent,
+                    percent: entry.percent,
                     threshold_percent: entry.threshold_percent,
                     battery_type: entry.battery_type.clone(),
                     quantity: entry.quantity,
@@ -753,6 +795,16 @@ pub struct BatterySnapshot {
     pub low: bool,
 }
 
+/// Normalized battery observation extracted from a `battery@1` payload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatteryReading {
+    /// Numeric battery percentage in `0.0..=100.0`, when reported.
+    pub percent: Option<f64>,
+    /// Explicit low-battery signal (`low`, `battery_low`, `charge_level`, `state`,
+    /// `replace`), when reported.
+    pub low: Option<bool>,
+}
+
 /// Extracts a battery percentage from a `battery@1` payload.
 ///
 /// `level` is the normalized field used by the workspace's battery schema; `percent`,
@@ -775,6 +827,67 @@ pub fn battery_percent_from_payload(payload: &Value) -> Option<f64> {
         }
     }
     None
+}
+
+/// Extracts an explicit low-battery status from a `battery@1` payload.
+///
+/// Accepts canonical boolean `low` (and alias `battery_low`), qualitative `charge_level` /
+/// `bat_charge_level` strings (`warning`, `critical`, `low` vs `ok`, `normal`, `good`,
+/// `full`, `high`, `healthy`) or Matter `BatChargeLevel` integers (`0` = ok, `1` = warning,
+/// `2` = critical), qualitative `state` strings, and boolean `replace`.
+pub fn battery_low_from_payload(payload: &Value) -> Option<bool> {
+    for key in ["low", "battery_low"] {
+        if let Some(flag) = payload.get(key).and_then(Value::as_bool) {
+            return Some(flag);
+        }
+    }
+    for key in ["charge_level", "bat_charge_level"] {
+        let Some(value) = payload.get(key) else {
+            continue;
+        };
+        if let Some(raw) = value.as_str() {
+            if let Some(flag) = low_from_status_word(raw) {
+                return Some(flag);
+            }
+        }
+        if let Some(code) = value.as_u64() {
+            match code {
+                0 => return Some(false),
+                1 | 2 => return Some(true),
+                _ => {}
+            }
+        }
+    }
+    if let Some(raw) = payload.get("state").and_then(Value::as_str) {
+        if let Some(flag) = low_from_status_word(raw) {
+            return Some(flag);
+        }
+    }
+    if let Some(replace) = payload.get("replace").and_then(Value::as_bool) {
+        return Some(replace);
+    }
+    None
+}
+
+fn low_from_status_word(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "warning" | "critical" | "low" | "empty" | "replace" => Some(true),
+        "ok" | "normal" | "good" | "full" | "high" | "healthy" => Some(false),
+        _ => None,
+    }
+}
+
+/// Extracts a normalized [`BatteryReading`] from a `battery@1` payload.
+///
+/// Returns `None` only when the payload carries neither a usable percentage nor a usable
+/// low-battery status.
+pub fn battery_reading_from_payload(payload: &Value) -> Option<BatteryReading> {
+    let percent = battery_percent_from_payload(payload);
+    let low = battery_low_from_payload(payload);
+    if percent.is_none() && low.is_none() {
+        return None;
+    }
+    Some(BatteryReading { percent, low })
 }
 
 /// Extracts a stable state key from a state-bearing Fact payload.
@@ -1152,6 +1265,249 @@ mod tests {
             Some("level:0.500")
         );
         assert!(state_key_from_payload(&json!({"unrelated": 1})).is_none());
+    }
+
+    #[test]
+    fn battery_low_flag_without_percent_raises_alert_updates_summary_and_recovers() {
+        let mut reducer =
+            HealthAuditorReducer::new(&base_config(), at("2026-01-01T00:00:00Z")).expect("new");
+
+        let reading = battery_reading_from_payload(&json!({"low": true})).expect("reading");
+        assert_eq!(reading.percent, None);
+        assert_eq!(reading.low, Some(true));
+
+        let outputs = reducer
+            .observe_battery_reading("/home/hallway/sensor", reading, at("2026-01-01T01:00:00Z"))
+            .expect("observe");
+        let alert = alert_of(&outputs);
+        assert_eq!(alert.kind, BatteryAlertKind::Low);
+        assert_eq!(alert.percent, None);
+        let summary = summary_of(&outputs);
+        assert_eq!(summary.low_total, 1);
+        assert_eq!(summary.low_devices[0].percent, None);
+        assert_eq!(summary.shopping_list[0].quantity, 1);
+        assert_eq!(summary.unseen, vec!["/home/kitchen/sensor".to_owned()]);
+
+        // Repeating the same flag-only low state is a heartbeat.
+        let repeat = reducer
+            .observe_battery_reading("/home/hallway/sensor", reading, at("2026-01-01T01:05:00Z"))
+            .expect("repeat");
+        assert!(repeat.is_empty());
+
+        // Clearing low without a percentage emits a recovery alert and clears low_devices.
+        let ok = battery_reading_from_payload(&json!({"low": false})).expect("reading");
+        let outputs = reducer
+            .observe_battery_reading("/home/hallway/sensor", ok, at("2026-01-01T01:10:00Z"))
+            .expect("recover");
+        let alert = alert_of(&outputs);
+        assert_eq!(alert.kind, BatteryAlertKind::Recovered);
+        assert_eq!(alert.percent, None);
+        let summary = summary_of(&outputs);
+        assert_eq!(summary.low_total, 0);
+        assert!(summary.low_devices.is_empty());
+        assert_eq!(summary.unseen, vec!["/home/kitchen/sensor".to_owned()]);
+
+        let ok_repeat = reducer
+            .observe_battery_reading("/home/hallway/sensor", ok, at("2026-01-01T01:15:00Z"))
+            .expect("repeat ok");
+        assert!(ok_repeat.is_empty());
+    }
+
+    #[test]
+    fn battery_charge_level_and_state_without_percent_drive_alerts_and_recovery() {
+        let mut reducer =
+            HealthAuditorReducer::new(&base_config(), at("2026-01-01T00:00:00Z")).expect("new");
+
+        let warn =
+            battery_reading_from_payload(&json!({"charge_level": "warning"})).expect("warning");
+        let outputs = reducer
+            .observe_battery_reading("/home/living/trv", warn, at("2026-01-01T01:00:00Z"))
+            .expect("warn");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Low);
+        assert_eq!(alert_of(&outputs).percent, None);
+        assert_eq!(summary_of(&outputs).low_total, 1);
+        assert_eq!(summary_of(&outputs).shopping_list[0].battery_type, "unknown");
+        assert!(reducer.is_watched("/home/living/trv"));
+
+        // Escalating from Warning to Critical stays low without emitting a duplicate alert.
+        let critical =
+            battery_reading_from_payload(&json!({"charge_level": "Critical"})).expect("critical");
+        let outputs = reducer
+            .observe_battery_reading("/home/living/trv", critical, at("2026-01-01T01:05:00Z"))
+            .expect("critical");
+        assert!(outputs.is_empty());
+
+        // Returning to Ok clears cleanly.
+        let ok = battery_reading_from_payload(&json!({"charge_level": "ok"})).expect("ok");
+        let outputs = reducer
+            .observe_battery_reading("/home/living/trv", ok, at("2026-01-01T01:10:00Z"))
+            .expect("ok");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Recovered);
+        assert_eq!(summary_of(&outputs).low_total, 0);
+
+        // Matter numeric BatChargeLevel enum (2 = Critical, 0 = Ok).
+        let raw_crit = battery_reading_from_payload(&json!({"charge_level": 2})).expect("code 2");
+        let outputs = reducer
+            .observe_battery_reading("/home/living/trv", raw_crit, at("2026-01-01T01:20:00Z"))
+            .expect("code 2");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Low);
+
+        let raw_ok = battery_reading_from_payload(&json!({"charge_level": 0})).expect("code 0");
+        let outputs = reducer
+            .observe_battery_reading("/home/living/trv", raw_ok, at("2026-01-01T01:25:00Z"))
+            .expect("code 0");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Recovered);
+
+        // Qualitative `state` field (warning -> normal).
+        let state_warn =
+            battery_reading_from_payload(&json!({"state": "warning"})).expect("state warning");
+        let outputs = reducer
+            .observe_battery_reading("/home/living/trv", state_warn, at("2026-01-01T01:30:00Z"))
+            .expect("state warning");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Low);
+
+        let state_normal =
+            battery_reading_from_payload(&json!({"state": "normal"})).expect("state normal");
+        let outputs = reducer
+            .observe_battery_reading("/home/living/trv", state_normal, at("2026-01-01T01:35:00Z"))
+            .expect("state normal");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Recovered);
+    }
+
+    #[test]
+    fn flag_only_low_battery_respects_mark_replaced_and_first_healthy_leaves_unseen() {
+        let mut reducer =
+            HealthAuditorReducer::new(&base_config(), at("2026-01-01T00:00:00Z")).expect("new");
+
+        // First-ever reading is healthy flag-only: device leaves `unseen` without raising an alert.
+        let healthy = battery_reading_from_payload(&json!({"low": false})).expect("healthy");
+        let outputs = reducer
+            .observe_battery_reading(
+                "/home/kitchen/sensor",
+                healthy,
+                at("2026-01-01T00:10:00Z"),
+            )
+            .expect("healthy");
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            summary_of(&outputs).unseen,
+            vec!["/home/hallway/sensor".to_owned()]
+        );
+
+        let low = battery_reading_from_payload(&json!({"low": true})).expect("low");
+        reducer
+            .observe_battery_reading("/home/hallway/sensor", low, at("2026-01-01T01:00:00Z"))
+            .expect("low");
+        let replaced = reducer
+            .mark_replaced("/home/hallway/sensor", at("2026-01-01T02:00:00Z"))
+            .expect("replace");
+        assert_eq!(summary_of(&replaced).low_total, 0);
+        assert_eq!(reducer.is_low("/home/hallway/sensor"), Some(false));
+
+        // Still reporting `low: true` after replacement re-alerts.
+        let outputs = reducer
+            .observe_battery_reading("/home/hallway/sensor", low, at("2026-01-01T02:05:00Z"))
+            .expect("still low");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Low);
+        assert_eq!(alert_of(&outputs).percent, None);
+    }
+
+    #[test]
+    fn explicit_low_flag_with_percent_honors_both_flag_and_threshold() {
+        let mut reducer =
+            HealthAuditorReducer::new(&base_config(), at("2026-01-01T00:00:00Z")).expect("new");
+
+        // High percentage with explicit `low: true` still raises a low alert.
+        let high_but_low =
+            battery_reading_from_payload(&json!({"level": 75.0, "low": true})).expect("reading");
+        let outputs = reducer
+            .observe_battery_reading(
+                "/home/hallway/sensor",
+                high_but_low,
+                at("2026-01-01T01:00:00Z"),
+            )
+            .expect("observe");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Low);
+        assert_eq!(alert_of(&outputs).percent, Some(75.0));
+
+        // Clearing `low: false` while percentage is above threshold recovers.
+        let high_ok =
+            battery_reading_from_payload(&json!({"level": 75.0, "low": false})).expect("reading");
+        let outputs = reducer
+            .observe_battery_reading("/home/hallway/sensor", high_ok, at("2026-01-01T01:05:00Z"))
+            .expect("observe");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Recovered);
+        assert_eq!(alert_of(&outputs).percent, Some(75.0));
+
+        // Below threshold with `low: false` still raises a low alert from the numeric threshold.
+        let below_threshold =
+            battery_reading_from_payload(&json!({"level": 15.0, "low": false})).expect("reading");
+        let outputs = reducer
+            .observe_battery_reading(
+                "/home/hallway/sensor",
+                below_threshold,
+                at("2026-01-01T01:10:00Z"),
+            )
+            .expect("observe");
+        assert_eq!(alert_of(&outputs).kind, BatteryAlertKind::Low);
+        assert_eq!(alert_of(&outputs).percent, Some(15.0));
+    }
+
+    #[test]
+    fn empty_battery_reading_is_refused_and_low_extractor_handles_aliases() {
+        let mut reducer =
+            HealthAuditorReducer::new(&base_config(), at("2026-01-01T00:00:00Z")).expect("new");
+        assert!(matches!(
+            reducer.observe_battery_reading(
+                "/home/hallway/sensor",
+                BatteryReading {
+                    percent: None,
+                    low: None,
+                },
+                at("2026-01-01T01:00:00Z"),
+            ),
+            Err(HealthError::InvalidReading { .. })
+        ));
+
+        assert_eq!(battery_low_from_payload(&json!({"low": true})), Some(true));
+        assert_eq!(
+            battery_low_from_payload(&json!({"battery_low": false})),
+            Some(false)
+        );
+        assert_eq!(
+            battery_low_from_payload(&json!({"charge_level": "WARNING"})),
+            Some(true)
+        );
+        assert_eq!(
+            battery_low_from_payload(&json!({"charge_level": "critical"})),
+            Some(true)
+        );
+        assert_eq!(
+            battery_low_from_payload(&json!({"charge_level": "ok"})),
+            Some(false)
+        );
+        assert_eq!(
+            battery_low_from_payload(&json!({"charge_level": 1})),
+            Some(true)
+        );
+        assert_eq!(
+            battery_low_from_payload(&json!({"charge_level": 0})),
+            Some(false)
+        );
+        assert_eq!(
+            battery_low_from_payload(&json!({"state": "low"})),
+            Some(true)
+        );
+        assert_eq!(
+            battery_low_from_payload(&json!({"state": "normal"})),
+            Some(false)
+        );
+        assert_eq!(
+            battery_low_from_payload(&json!({"replace": true})),
+            Some(true)
+        );
+        assert_eq!(battery_low_from_payload(&json!({"charging": true})), None);
+        assert_eq!(battery_reading_from_payload(&json!({"charging": true})), None);
     }
 
     #[test]
