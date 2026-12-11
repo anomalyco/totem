@@ -4787,6 +4787,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "getrandom 0.4.3",
+ "if-addrs",
  "regex",
  "reqwest",
  "rumqttc",

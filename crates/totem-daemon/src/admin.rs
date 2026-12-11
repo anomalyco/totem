@@ -2400,6 +2400,864 @@ impl totem_server::ErrorLogAdmin for HubErrorLogAdmin {
     }
 }
 
+/// Path for hub-side active Matter commissionable discovery.
+pub const MATTER_DISCOVER_PATH: &str = "/v1/admin/matter/discover";
+
+const MATTERC_SERVICE_LOWER: &str = "_matterc._udp.local";
+const MATTERC_SUBTYPE_SUFFIX: &str = "._sub._matterc._udp.local";
+const DEFAULT_MATTER_PORT: u16 = 5540;
+const MDNS_PORT: u16 = 5353;
+const MDNS_MULTICAST_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(224, 0, 0, 251);
+const MDNS_MULTICAST_V6: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb);
+const DNS_TYPE_A: u16 = 1;
+const DNS_TYPE_PTR: u16 = 12;
+const DNS_TYPE_TXT: u16 = 16;
+const DNS_TYPE_AAAA: u16 = 28;
+const DNS_TYPE_SRV: u16 = 33;
+const DEFAULT_MATTER_DISCOVER_TIMEOUT_MS: u64 = 3_000;
+const MIN_MATTER_DISCOVER_TIMEOUT_MS: u64 = 200;
+const MAX_MATTER_DISCOVER_TIMEOUT_MS: u64 = 10_000;
+const MAX_MATTER_DISCRIMINATOR: u16 = 4095;
+const MAX_MDNS_INSTANCES: usize = 256;
+const MAX_MDNS_HOSTS: usize = 256;
+const MAX_MDNS_FOLLOWUP_QUERIES: usize = 64;
+const MAX_MDNS_PACKETS: usize = 4096;
+
+const BLOCKED_METADATA_V4: [std::net::Ipv4Addr; 3] = [
+    std::net::Ipv4Addr::new(169, 254, 169, 254),
+    std::net::Ipv4Addr::new(169, 254, 170, 2),
+    std::net::Ipv4Addr::new(169, 254, 170, 23),
+];
+const BLOCKED_METADATA_V6: std::net::Ipv6Addr =
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
+/// State shared with the Matter commissionable discovery middleware.
+#[derive(Clone)]
+pub(crate) struct MatterDiscoverState {
+    pub(crate) grants: Arc<totem_core::GrantTable>,
+}
+
+/// Query parameters for `GET /v1/admin/matter/discover`.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatterDiscoverQuery {
+    /// Optional 12-bit Matter discriminator (`0..=4095`).
+    pub discriminator: Option<u16>,
+    /// Discovery listen window in milliseconds (default 3000, clamped 200..=10000).
+    pub timeout_ms: Option<u64>,
+}
+
+/// One commissionable Matter node returned by `GET /v1/admin/matter/discover`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MatterDiscoveredNode {
+    pub instance: String,
+    pub host: String,
+    pub addresses: Vec<String>,
+    pub port: u16,
+    pub discriminator: u16,
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+    pub commissioning_mode: u8,
+    pub device_name: Option<String>,
+}
+
+/// Response body returned by `GET /v1/admin/matter/discover`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MatterDiscoverResponse {
+    pub nodes: Vec<MatterDiscoveredNode>,
+    pub warnings: Vec<String>,
+}
+
+fn api_error_response(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (
+        status,
+        axum::Json(totem_protocol::ApiErrorResponse {
+            code: code.to_string(),
+            message: message.into(),
+        }),
+    )
+        .into_response()
+}
+
+/// Middleware serving owner/admin-authenticated `GET /v1/admin/matter/discover`.
+///
+/// Runs inside `DaemonHttpAdapter` after `authorize_request` so root tokens and
+/// durable principal tokens have already been translated into verified capability tokens.
+pub(crate) async fn handle_matter_discover_middleware(
+    axum::extract::State(state): axum::extract::State<MatterDiscoverState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{header, HeaderValue, Method};
+    use axum::response::IntoResponse as _;
+
+    if request.uri().path() != MATTER_DISCOVER_PATH {
+        return next.run(request).await;
+    }
+
+    if request.method() != Method::GET {
+        let mut response = api_error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "That route does not accept this method.",
+        );
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return response;
+    }
+
+    let Some(raw_auth) = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return api_error_response(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "This route needs an access token. Send it in the Authorization header as: Bearer <token>.",
+        );
+    };
+
+    let Some(bearer) = raw_auth
+        .strip_prefix("Bearer ")
+        .or_else(|| raw_auth.strip_prefix("bearer "))
+        .map(str::trim)
+    else {
+        return api_error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_authorization",
+            "Send the access token in the Authorization header as: Bearer <token>.",
+        );
+    };
+
+    let Ok(token) = totem_core::StreamCapabilityToken::decode_bearer(bearer) else {
+        return api_error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "That access token is not valid. Check it, or sign in again.",
+        );
+    };
+
+    if state.grants.verify_stream_token(&token).is_err() {
+        return api_error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "That access token is not valid. Check it, or sign in again.",
+        );
+    }
+
+    if !state.grants.acts_as_owner(&token.principal) {
+        tracing::info!("refused a Matter discovery request from a non-admin token");
+        return api_error_response(
+            StatusCode::FORBIDDEN,
+            "root_only",
+            "Only the hub's owner or an admin can scan for Matter devices. Sign in as one, or ask the hub owner.",
+        );
+    }
+
+    let query = match axum::extract::Query::<MatterDiscoverQuery>::try_from_uri(request.uri()) {
+        Ok(axum::extract::Query(params)) => params,
+        Err(rejection) => {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                format!("Invalid query parameters: {rejection}"),
+            );
+        }
+    };
+
+    if let Some(discriminator) = query.discriminator {
+        if discriminator > MAX_MATTER_DISCRIMINATOR {
+            return api_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_discriminator",
+                "Discriminator must be between 0 and 4095.",
+            );
+        }
+    }
+
+    let timeout_ms = query
+        .timeout_ms
+        .unwrap_or(DEFAULT_MATTER_DISCOVER_TIMEOUT_MS)
+        .clamp(MIN_MATTER_DISCOVER_TIMEOUT_MS, MAX_MATTER_DISCOVER_TIMEOUT_MS);
+
+    let response =
+        discover_matter_commissionable(query.discriminator, Duration::from_millis(timeout_ms))
+            .await;
+    (StatusCode::OK, axum::Json(response)).into_response()
+}
+
+fn push_unique_warning(warnings: &mut Vec<String>, message: String) {
+    if !warnings.contains(&message) {
+        warnings.push(message);
+    }
+}
+
+fn is_allowed_matter_local_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            !BLOCKED_METADATA_V4.contains(&v4)
+                && (v4.is_loopback() || v4.is_private() || v4.is_link_local())
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_allowed_matter_local_ip(std::net::IpAddr::V4(mapped));
+            }
+            if v6 == BLOCKED_METADATA_V6 {
+                return false;
+            }
+            if v6.is_loopback() {
+                return true;
+            }
+            let first = v6.segments()[0];
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            is_link_local || is_ula
+        }
+    }
+}
+
+fn matter_address_priority(ip: std::net::IpAddr) -> u8 {
+    match ip {
+        std::net::IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => 0,
+        std::net::IpAddr::V4(v4) if v4.is_private() => 1,
+        std::net::IpAddr::V4(v4) if v4.is_loopback() => 2,
+        std::net::IpAddr::V6(v6) if v6.is_loopback() => 3,
+        std::net::IpAddr::V4(v4) if v4.is_link_local() => 4,
+        std::net::IpAddr::V6(_) => 5,
+        std::net::IpAddr::V4(_) => 6,
+    }
+}
+
+/// Builds a standard RFC 6762 DNS-SD query for `qname` and `qtype`.
+pub fn build_matter_mdns_query(qname: &str, qtype: u16, unicast_response: bool) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    for label in qname.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            continue;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    let qclass: u16 = if unicast_response { 0x8001 } else { 0x0001 };
+    pkt.extend_from_slice(&qclass.to_be_bytes());
+    pkt
+}
+
+#[derive(Debug, Default)]
+struct PendingMatterService {
+    port: Option<u16>,
+    target_host: Option<String>,
+    txt_entries: Vec<(String, String)>,
+    has_txt: bool,
+}
+
+/// Stateful accumulator merging `_matterc._udp` PTR, SRV, TXT, A, and AAAA records across packets.
+#[derive(Debug, Default)]
+pub struct MatterMdnsAccumulator {
+    instances: BTreeSet<String>,
+    services: BTreeMap<String, PendingMatterService>,
+    host_ips: BTreeMap<String, BTreeSet<std::net::IpAddr>>,
+}
+
+impl MatterMdnsAccumulator {
+    /// Creates an empty accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses one raw mDNS UDP datagram and merges any `_matterc._udp` records into state.
+    pub fn feed_packet(&mut self, packet: &[u8]) {
+        if packet.len() < 12 {
+            return;
+        }
+        let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+        let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+        let nscount = u16::from_be_bytes([packet[8], packet[9]]) as usize;
+        let arcount = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+
+        let mut pos = 12usize;
+        for _ in 0..qdcount {
+            let Some((_, next)) = read_dns_name(packet, pos) else {
+                return;
+            };
+            if next.saturating_add(4) > packet.len() {
+                return;
+            }
+            pos = next + 4;
+        }
+
+        let instance_suffix = format!(".{MATTERC_SERVICE_LOWER}");
+        let total_rrs = ancount.saturating_add(nscount).saturating_add(arcount);
+        for _ in 0..total_rrs {
+            let Some((raw_name, next)) = read_dns_name(packet, pos) else {
+                return;
+            };
+            if next.saturating_add(10) > packet.len() {
+                return;
+            }
+            let rtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
+            let ttl = u32::from_be_bytes([
+                packet[next + 4],
+                packet[next + 5],
+                packet[next + 6],
+                packet[next + 7],
+            ]);
+            let rdlen = u16::from_be_bytes([packet[next + 8], packet[next + 9]]) as usize;
+            let rdata_start = next + 10;
+            let rdata_end = rdata_start.saturating_add(rdlen);
+            if rdata_end > packet.len() {
+                return;
+            }
+            pos = rdata_end;
+
+            if ttl == 0 {
+                continue;
+            }
+
+            let norm_name = normalize_dns_name(&raw_name);
+            match rtype {
+                DNS_TYPE_PTR => {
+                    if norm_name == MATTERC_SERVICE_LOWER
+                        || norm_name.ends_with(MATTERC_SUBTYPE_SUFFIX)
+                    {
+                        if let Some((target, _)) = read_dns_name(packet, rdata_start) {
+                            let norm_target = normalize_dns_name(&target);
+                            if norm_target.ends_with(&instance_suffix)
+                                && !norm_target.ends_with(MATTERC_SUBTYPE_SUFFIX)
+                                && (self.instances.contains(&norm_target)
+                                    || self.instances.len() < MAX_MDNS_INSTANCES)
+                            {
+                                self.instances.insert(norm_target.clone());
+                                self.services.entry(norm_target).or_default();
+                            }
+                        }
+                    }
+                }
+                DNS_TYPE_SRV => {
+                    if norm_name.ends_with(&instance_suffix)
+                        && !norm_name.ends_with(MATTERC_SUBTYPE_SUFFIX)
+                        && rdlen >= 6
+                        && (self.instances.contains(&norm_name)
+                            || self.instances.len() < MAX_MDNS_INSTANCES)
+                    {
+                        let port =
+                            u16::from_be_bytes([packet[rdata_start + 4], packet[rdata_start + 5]]);
+                        if let Some((target, _)) = read_dns_name(packet, rdata_start + 6) {
+                            self.instances.insert(norm_name.clone());
+                            let svc = self.services.entry(norm_name).or_default();
+                            svc.port = Some(port);
+                            svc.target_host = Some(normalize_dns_name(&target));
+                        }
+                    }
+                }
+                DNS_TYPE_TXT => {
+                    if norm_name.ends_with(&instance_suffix)
+                        && !norm_name.ends_with(MATTERC_SUBTYPE_SUFFIX)
+                        && (self.instances.contains(&norm_name)
+                            || self.instances.len() < MAX_MDNS_INSTANCES)
+                    {
+                        let entries = parse_txt_rdata(&packet[rdata_start..rdata_end]);
+                        self.instances.insert(norm_name.clone());
+                        let svc = self.services.entry(norm_name).or_default();
+                        svc.txt_entries = entries;
+                        svc.has_txt = true;
+                    }
+                }
+                DNS_TYPE_A if rdlen == 4 => {
+                    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                        packet[rdata_start],
+                        packet[rdata_start + 1],
+                        packet[rdata_start + 2],
+                        packet[rdata_start + 3],
+                    ));
+                    if is_allowed_matter_local_ip(ip)
+                        && (self.host_ips.contains_key(&norm_name)
+                            || self.host_ips.len() < MAX_MDNS_HOSTS)
+                    {
+                        self.host_ips.entry(norm_name).or_default().insert(ip);
+                    }
+                }
+                DNS_TYPE_AAAA if rdlen == 16 => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&packet[rdata_start..rdata_end]);
+                    let raw = std::net::Ipv6Addr::from(octets);
+                    let normalized = match raw.to_ipv4_mapped() {
+                        Some(v4) => std::net::IpAddr::V4(v4),
+                        None => std::net::IpAddr::V6(raw),
+                    };
+                    if is_allowed_matter_local_ip(normalized)
+                        && (self.host_ips.contains_key(&norm_name)
+                            || self.host_ips.len() < MAX_MDNS_HOSTS)
+                    {
+                        self.host_ips
+                            .entry(norm_name)
+                            .or_default()
+                            .insert(normalized);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn unresolved_instances(&self) -> Vec<String> {
+        self.instances
+            .iter()
+            .filter(|name| {
+                self.services
+                    .get(*name)
+                    .is_none_or(|s| s.target_host.is_none() || !s.has_txt)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn unresolved_hosts(&self) -> Vec<String> {
+        self.services
+            .values()
+            .filter_map(|s| s.target_host.as_ref())
+            .filter(|host| self.host_ips.get(*host).is_none_or(BTreeSet::is_empty))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// Produces resolved `_matterc._udp` nodes matching the optional `discriminator` filter.
+    pub fn nodes(&self, discriminator_filter: Option<u16>) -> Vec<MatterDiscoveredNode> {
+        let mut out = Vec::new();
+        for (instance, svc) in &self.services {
+            if !svc.has_txt {
+                continue;
+            }
+            let Ok(txt) = totem_matter::discovery::CommissionableTxt::parse(
+                svc.txt_entries
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            ) else {
+                continue;
+            };
+            let discriminator = txt.discriminator.get();
+            if discriminator_filter.is_some_and(|want| want != discriminator) {
+                continue;
+            }
+
+            let mut ips: Vec<std::net::IpAddr> = svc
+                .target_host
+                .as_ref()
+                .and_then(|host| self.host_ips.get(host))
+                .map(|set| set.iter().copied().collect())
+                .unwrap_or_default();
+            ips.sort_by_key(|ip| (matter_address_priority(*ip), ip.to_string()));
+            ips.dedup();
+            let addresses = ips.into_iter().map(|ip| ip.to_string()).collect();
+
+            let port = svc
+                .port
+                .filter(|&p| p != 0)
+                .unwrap_or(DEFAULT_MATTER_PORT);
+            let commissioning_mode = match txt.commissioning_mode {
+                totem_matter::discovery::CommissioningMode::Disabled => 0,
+                totem_matter::discovery::CommissioningMode::Basic => 1,
+                totem_matter::discovery::CommissioningMode::Enhanced => 2,
+            };
+            let vendor_id = txt.vendor_product.map(|vp| vp.vendor_id.get());
+            let product_id = txt
+                .vendor_product
+                .and_then(|vp| vp.product_id.map(|p| p.get()));
+            let device_name = txt.device_name.map(|n| n.as_str().to_string());
+
+            out.push(MatterDiscoveredNode {
+                instance: instance.clone(),
+                host: svc.target_host.clone().unwrap_or_default(),
+                addresses,
+                port,
+                discriminator,
+                vendor_id,
+                product_id,
+                commissioning_mode,
+                device_name,
+            });
+        }
+        out.sort_by(|a, b| {
+            (a.discriminator, a.instance.as_str()).cmp(&(b.discriminator, b.instance.as_str()))
+        });
+        out
+    }
+}
+
+fn normalize_dns_name(raw: &str) -> String {
+    raw.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut next_after_name: Option<usize> = None;
+    let mut jumps = 0usize;
+
+    loop {
+        if pos >= packet.len() {
+            return None;
+        }
+        let len = packet[pos];
+        if len == 0 {
+            let end = next_after_name.unwrap_or(pos + 1);
+            return Some((labels.join("."), end));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= packet.len() || jumps >= 32 {
+                return None;
+            }
+            let ptr = ((usize::from(len & 0x3F)) << 8) | usize::from(packet[pos + 1]);
+            if ptr >= packet.len() {
+                return None;
+            }
+            if next_after_name.is_none() {
+                next_after_name = Some(pos + 2);
+            }
+            pos = ptr;
+            jumps += 1;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        let label_len = usize::from(len);
+        let label_start = pos + 1;
+        let label_end = label_start.checked_add(label_len)?;
+        if label_end > packet.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&packet[label_start..label_end]).ok()?;
+        labels.push(label.to_string());
+        pos = label_end;
+    }
+}
+
+fn parse_txt_rdata(rdata: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < rdata.len() {
+        let len = usize::from(rdata[pos]);
+        pos += 1;
+        let end = pos.saturating_add(len);
+        if end > rdata.len() {
+            break;
+        }
+        if let Ok(entry) = std::str::from_utf8(&rdata[pos..end]) {
+            if let Some((k, v)) = entry.split_once('=') {
+                out.push((k.to_string(), v.to_string()));
+            }
+        }
+        pos = end;
+    }
+    out
+}
+
+fn active_ipv6_interfaces(warnings: &mut Vec<String>) -> Vec<(u32, String)> {
+    let ifaces = match if_addrs::get_if_addrs() {
+        Ok(list) => list,
+        Err(err) => {
+            push_unique_warning(
+                warnings,
+                format!("Could not enumerate network interfaces for IPv6 mDNS: {err}"),
+            );
+            return Vec::new();
+        }
+    };
+    let mut by_scope: BTreeMap<u32, String> = BTreeMap::new();
+    for iface in ifaces {
+        if iface.is_loopback() || !iface.is_oper_up() {
+            continue;
+        }
+        if !matches!(iface.addr, if_addrs::IfAddr::V6(_)) {
+            continue;
+        }
+        if let Some(scope_id) = iface.index.filter(|&id| id != 0) {
+            by_scope.entry(scope_id).or_insert(iface.name);
+        }
+    }
+    by_scope.into_iter().collect()
+}
+
+async fn send_matter_mdns_query(
+    sock_v4: Option<&tokio::net::UdpSocket>,
+    sock_v6: Option<&tokio::net::UdpSocket>,
+    v6_interfaces: &[(u32, String)],
+    qname: &str,
+    qtype: u16,
+    warnings: &mut Vec<String>,
+) {
+    let pkt = build_matter_mdns_query(qname, qtype, true);
+    if let Some(s4) = sock_v4 {
+        let target_v4 = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+            MDNS_MULTICAST_V4,
+            MDNS_PORT,
+        ));
+        if let Err(err) = s4.send_to(&pkt, target_v4).await {
+            push_unique_warning(
+                warnings,
+                format!("IPv4 mDNS query to {target_v4} failed: {err}"),
+            );
+        }
+    }
+    if let Some(s6) = sock_v6 {
+        for (scope_id, iface_name) in v6_interfaces {
+            let target_v6 = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                MDNS_MULTICAST_V6,
+                MDNS_PORT,
+                0,
+                *scope_id,
+            ));
+            if let Err(err) = s6.send_to(&pkt, target_v6).await {
+                push_unique_warning(
+                    warnings,
+                    format!(
+                        "IPv6 mDNS query on interface {iface_name} (scope {scope_id}) failed: {err}"
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Runs bounded active `_matterc._udp.local.` mDNS discovery over IPv4 multicast and each
+/// active non-loopback IPv6 interface with its real `sin6_scope_id`.
+pub async fn discover_matter_commissionable(
+    discriminator: Option<u16>,
+    timeout: Duration,
+) -> MatterDiscoverResponse {
+    let mut warnings = Vec::new();
+
+    let mut sock_v4 = match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(
+        std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+    ))
+    .await
+    {
+        Ok(sock) => Some(sock),
+        Err(err) => {
+            push_unique_warning(
+                &mut warnings,
+                format!("Could not bind IPv4 UDP socket for Matter mDNS discovery: {err}"),
+            );
+            None
+        }
+    };
+
+    let mut sock_v6 = match tokio::net::UdpSocket::bind(std::net::SocketAddr::V6(
+        std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, 0, 0, 0),
+    ))
+    .await
+    {
+        Ok(sock) => Some(sock),
+        Err(err) => {
+            push_unique_warning(
+                &mut warnings,
+                format!("Could not bind IPv6 UDP socket for Matter mDNS discovery: {err}"),
+            );
+            None
+        }
+    };
+
+    if sock_v4.is_none() && sock_v6.is_none() {
+        return MatterDiscoverResponse {
+            nodes: Vec::new(),
+            warnings,
+        };
+    }
+
+    let v6_interfaces = if sock_v6.is_some() {
+        active_ipv6_interfaces(&mut warnings)
+    } else {
+        Vec::new()
+    };
+
+    send_matter_mdns_query(
+        sock_v4.as_ref(),
+        sock_v6.as_ref(),
+        &v6_interfaces,
+        MATTERC_SERVICE_LOWER,
+        DNS_TYPE_PTR,
+        &mut warnings,
+    )
+    .await;
+
+    let subtype_qname = discriminator.map(|d| format!("_L{d}{MATTERC_SUBTYPE_SUFFIX}"));
+    if let Some(ref sub) = subtype_qname {
+        send_matter_mdns_query(
+            sock_v4.as_ref(),
+            sock_v6.as_ref(),
+            &v6_interfaces,
+            sub,
+            DNS_TYPE_PTR,
+            &mut warnings,
+        )
+        .await;
+    }
+
+    let mut acc = MatterMdnsAccumulator::new();
+    let mut queried_instances: BTreeSet<String> = BTreeSet::new();
+    let mut queried_hosts: BTreeSet<String> = BTreeSet::new();
+    let mut buf4 = vec![0u8; 4096];
+    let mut buf6 = vec![0u8; 4096];
+    let mut packets_seen = 0usize;
+
+    let start = tokio::time::Instant::now();
+    let deadline = start + timeout;
+    let deadline_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(deadline_sleep);
+
+    let mut requery_armed = timeout >= Duration::from_millis(800);
+    let requery_sleep = tokio::time::sleep_until(start + timeout / 2);
+    tokio::pin!(requery_sleep);
+
+    loop {
+        if (sock_v4.is_none() && sock_v6.is_none()) || packets_seen >= MAX_MDNS_PACKETS {
+            break;
+        }
+
+        let received_len = tokio::select! {
+            _ = &mut deadline_sleep => break,
+            _ = &mut requery_sleep, if requery_armed => {
+                requery_armed = false;
+                send_matter_mdns_query(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &v6_interfaces,
+                    MATTERC_SERVICE_LOWER,
+                    DNS_TYPE_PTR,
+                    &mut warnings,
+                ).await;
+                if let Some(ref sub) = subtype_qname {
+                    send_matter_mdns_query(
+                        sock_v4.as_ref(),
+                        sock_v6.as_ref(),
+                        &v6_interfaces,
+                        sub,
+                        DNS_TYPE_PTR,
+                        &mut warnings,
+                    ).await;
+                }
+                continue;
+            }
+            res = async {
+                match sock_v4.as_ref() {
+                    Some(s) => s.recv_from(&mut buf4).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match res {
+                    Ok((len, _)) => Some((true, len)),
+                    Err(err) => {
+                        push_unique_warning(
+                            &mut warnings,
+                            format!("IPv4 mDNS receive failed: {err}"),
+                        );
+                        sock_v4 = None;
+                        None
+                    }
+                }
+            }
+            res = async {
+                match sock_v6.as_ref() {
+                    Some(s) => s.recv_from(&mut buf6).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match res {
+                    Ok((len, _)) => Some((false, len)),
+                    Err(err) => {
+                        push_unique_warning(
+                            &mut warnings,
+                            format!("IPv6 mDNS receive failed: {err}"),
+                        );
+                        sock_v6 = None;
+                        None
+                    }
+                }
+            }
+        };
+
+        let Some((is_v4, len)) = received_len else {
+            continue;
+        };
+        packets_seen += 1;
+        let slice = if is_v4 { &buf4[..len] } else { &buf6[..len] };
+        acc.feed_packet(slice);
+
+        for inst in acc.unresolved_instances() {
+            if queried_instances.len() >= MAX_MDNS_FOLLOWUP_QUERIES {
+                break;
+            }
+            if queried_instances.insert(inst.clone()) {
+                send_matter_mdns_query(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &v6_interfaces,
+                    &inst,
+                    DNS_TYPE_SRV,
+                    &mut warnings,
+                )
+                .await;
+                send_matter_mdns_query(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &v6_interfaces,
+                    &inst,
+                    DNS_TYPE_TXT,
+                    &mut warnings,
+                )
+                .await;
+            }
+        }
+
+        for host in acc.unresolved_hosts() {
+            if queried_hosts.len() >= MAX_MDNS_FOLLOWUP_QUERIES {
+                break;
+            }
+            if queried_hosts.insert(host.clone()) {
+                send_matter_mdns_query(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &v6_interfaces,
+                    &host,
+                    DNS_TYPE_A,
+                    &mut warnings,
+                )
+                .await;
+                send_matter_mdns_query(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &v6_interfaces,
+                    &host,
+                    DNS_TYPE_AAAA,
+                    &mut warnings,
+                )
+                .await;
+            }
+        }
+    }
+
+    MatterDiscoverResponse {
+        nodes: acc.nodes(discriminator),
+        warnings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2609,5 +3467,219 @@ mod tests {
         assert_ne!(found_id("abc"), found_id("abd"));
         let id = new_pairing_id();
         assert!(id.starts_with("p_") && id.len() == 14);
+    }
+
+    fn push_dns_name(buf: &mut Vec<u8>, name: &str) {
+        for label in name.trim_end_matches('.').split('.') {
+            if label.is_empty() {
+                continue;
+            }
+            buf.push(label.len() as u8);
+            buf.extend_from_slice(label.as_bytes());
+        }
+        buf.push(0);
+    }
+
+    fn push_dns_rr(buf: &mut Vec<u8>, name: &str, rtype: u16, ttl: u32, rdata: &[u8]) {
+        push_dns_name(buf, name);
+        buf.extend_from_slice(&rtype.to_be_bytes());
+        buf.extend_from_slice(&0x0001u16.to_be_bytes());
+        buf.extend_from_slice(&ttl.to_be_bytes());
+        buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        buf.extend_from_slice(rdata);
+    }
+
+    struct MattercPacketFixture<'a> {
+        ptr_owner: &'a str,
+        instance: &'a str,
+        host: &'a str,
+        port: u16,
+        txt_items: &'a [&'a str],
+        ipv4s: &'a [std::net::Ipv4Addr],
+        ipv6s: &'a [std::net::Ipv6Addr],
+        ttl: u32,
+    }
+
+    fn build_matterc_response_packet(f: &MattercPacketFixture<'_>) -> Vec<u8> {
+        let full_instance = format!("{}._matterc._udp.local", f.instance);
+        let answer_count = 3usize + f.ipv4s.len() + f.ipv6s.len();
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&[0x00, 0x00, 0x84, 0x00, 0x00, 0x00]);
+        pkt.extend_from_slice(&(answer_count as u16).to_be_bytes());
+        pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+        let mut ptr_rdata = Vec::new();
+        push_dns_name(&mut ptr_rdata, &full_instance);
+        push_dns_rr(&mut pkt, f.ptr_owner, DNS_TYPE_PTR, f.ttl, &ptr_rdata);
+
+        let mut srv_rdata = Vec::new();
+        srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&0u16.to_be_bytes());
+        srv_rdata.extend_from_slice(&f.port.to_be_bytes());
+        push_dns_name(&mut srv_rdata, f.host);
+        push_dns_rr(&mut pkt, &full_instance, DNS_TYPE_SRV, f.ttl, &srv_rdata);
+
+        let mut txt_rdata = Vec::new();
+        for item in f.txt_items {
+            txt_rdata.push(item.len() as u8);
+            txt_rdata.extend_from_slice(item.as_bytes());
+        }
+        push_dns_rr(&mut pkt, &full_instance, DNS_TYPE_TXT, f.ttl, &txt_rdata);
+
+        for ip in f.ipv4s {
+            push_dns_rr(&mut pkt, f.host, DNS_TYPE_A, f.ttl, &ip.octets());
+        }
+        for ip in f.ipv6s {
+            push_dns_rr(&mut pkt, f.host, DNS_TYPE_AAAA, f.ttl, &ip.octets());
+        }
+        pkt
+    }
+
+    #[test]
+    fn matter_mdns_accumulator_parses_records_strips_non_local_ips_and_serializes_dto() {
+        let query = build_matter_mdns_query("_matterc._udp.local", DNS_TYPE_PTR, true);
+        assert!(query.len() > 12);
+
+        let pkt = build_matterc_response_packet(&MattercPacketFixture {
+            ptr_owner: "_matterc._udp.local",
+            instance: "3840-bulb",
+            host: "matter-bulb.local",
+            port: 5540,
+            txt_items: &["D=3840", "VP=4937+1", "CM=2", "DN=Kitchen Bulb"],
+            ipv4s: &[
+                std::net::Ipv4Addr::new(192, 168, 1, 42),
+                std::net::Ipv4Addr::new(8, 8, 8, 8),
+                std::net::Ipv4Addr::new(169, 254, 169, 254),
+            ],
+            ipv6s: &[
+                "fd11:22::1".parse().unwrap(),
+                "fe80::1".parse().unwrap(),
+                "2001:4860:4860::8888".parse().unwrap(),
+                "fd00:ec2::254".parse().unwrap(),
+            ],
+            ttl: 120,
+        });
+
+        let mut acc = MatterMdnsAccumulator::new();
+        acc.feed_packet(&pkt);
+        let nodes = acc.nodes(None);
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[0];
+        assert_eq!(node.instance, "3840-bulb._matterc._udp.local");
+        assert_eq!(node.host, "matter-bulb.local");
+        assert_eq!(node.port, 5540);
+        assert_eq!(node.discriminator, 3840);
+        assert_eq!(node.vendor_id, Some(4937));
+        assert_eq!(node.product_id, Some(1));
+        assert_eq!(node.commissioning_mode, 2);
+        assert_eq!(node.device_name.as_deref(), Some("Kitchen Bulb"));
+        assert_eq!(
+            node.addresses,
+            vec![
+                "fd11:22::1".to_string(),
+                "192.168.1.42".to_string(),
+                "fe80::1".to_string(),
+            ]
+        );
+
+        let dto = MatterDiscoverResponse {
+            nodes,
+            warnings: vec![],
+        };
+        let encoded = serde_json::to_value(&dto).expect("serialize MatterDiscoverResponse");
+        assert_eq!(
+            encoded,
+            json!({
+                "nodes": [
+                    {
+                        "instance": "3840-bulb._matterc._udp.local",
+                        "host": "matter-bulb.local",
+                        "addresses": ["fd11:22::1", "192.168.1.42", "fe80::1"],
+                        "port": 5540,
+                        "discriminator": 3840,
+                        "vendor_id": 4937,
+                        "product_id": 1,
+                        "commissioning_mode": 2,
+                        "device_name": "Kitchen Bulb"
+                    }
+                ],
+                "warnings": []
+            })
+        );
+    }
+
+    #[test]
+    fn matter_mdns_accumulator_filters_by_discriminator_and_accepts_subtypes() {
+        let mut acc = MatterMdnsAccumulator::new();
+        acc.feed_packet(&build_matterc_response_packet(&MattercPacketFixture {
+            ptr_owner: "_L3840._sub._matterc._udp.local",
+            instance: "node-a",
+            host: "node-a.local",
+            port: 5540,
+            txt_items: &["D=3840", "VP=4937+1", "CM=2", "DN=Lamp A"],
+            ipv4s: &[std::net::Ipv4Addr::new(192, 168, 1, 50)],
+            ipv6s: &[],
+            ttl: 120,
+        }));
+        acc.feed_packet(&build_matterc_response_packet(&MattercPacketFixture {
+            ptr_owner: "_matterc._udp.local",
+            instance: "node-b",
+            host: "node-b.local",
+            port: 5541,
+            txt_items: &["D=1234", "VP=4937", "CM=1"],
+            ipv4s: &[std::net::Ipv4Addr::new(192, 168, 1, 51)],
+            ipv6s: &[],
+            ttl: 120,
+        }));
+        // Goodbye packet (ttl = 0) must be ignored.
+        acc.feed_packet(&build_matterc_response_packet(&MattercPacketFixture {
+            ptr_owner: "_matterc._udp.local",
+            instance: "node-gone",
+            host: "gone.local",
+            port: 5540,
+            txt_items: &["D=999", "CM=1"],
+            ipv4s: &[std::net::Ipv4Addr::new(192, 168, 1, 52)],
+            ipv6s: &[],
+            ttl: 0,
+        }));
+
+        let all = acc.nodes(None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].discriminator, 1234);
+        assert_eq!(all[0].vendor_id, Some(4937));
+        assert_eq!(all[0].product_id, None);
+        assert_eq!(all[0].device_name, None);
+        assert_eq!(all[1].discriminator, 3840);
+
+        let only_3840 = acc.nodes(Some(3840));
+        assert_eq!(only_3840.len(), 1);
+        assert_eq!(only_3840[0].instance, "node-a._matterc._udp.local");
+
+        let none = acc.nodes(Some(2222));
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn matter_mdns_accumulator_ignores_truncated_and_looping_packets() {
+        let mut acc = MatterMdnsAccumulator::new();
+        acc.feed_packet(&[]);
+        acc.feed_packet(&[0u8; 8]);
+        // Compression pointer loop pointing back to offset 12.
+        let looping = vec![
+            0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C,
+        ];
+        acc.feed_packet(&looping);
+        // Missing D= key in TXT must not produce a node.
+        acc.feed_packet(&build_matterc_response_packet(&MattercPacketFixture {
+            ptr_owner: "_matterc._udp.local",
+            instance: "bad-txt",
+            host: "bad.local",
+            port: 5540,
+            txt_items: &["VP=4937+1", "CM=1"],
+            ipv4s: &[std::net::Ipv4Addr::new(192, 168, 1, 60)],
+            ipv6s: &[],
+            ttl: 120,
+        }));
+        assert!(acc.nodes(None).is_empty());
     }
 }
