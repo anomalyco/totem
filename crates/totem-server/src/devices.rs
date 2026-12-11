@@ -1270,13 +1270,60 @@ fn follow_renamed_parents(devices: &mut [Device]) {
     }
 }
 
-/// Derives one device. `retained` holds the latest retained payload per schema family.
-pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Value>>) -> Device {
-    derive_listed_device(record, retained, None, &BTreeMap::new(), &[], &HomeLayout::EMPTY)
+/// Separate devices or scenes in the same room (or both in no room) that end up with the same
+/// display name are numbered deterministically by path (`"Spot 1"`, `"Spot 2"`), skipping any
+/// candidate already taken in that room.
+fn disambiguate_same_name_devices(devices: &mut [Device]) {
+    let entries: Vec<(Option<&str>, &str, &str)> = devices
+        .iter()
+        .map(|device| {
+            (
+                device.room_id.as_deref(),
+                device.path.as_str(),
+                device.name.as_str(),
+            )
+        })
+        .collect();
+    let disambiguated = totem_routines::same_name::disambiguate_in_scope(&entries);
+    for (device, next_name) in devices.iter_mut().zip(disambiguated) {
+        if device.name != next_name {
+            if device.name == device.own_name {
+                device.own_name = next_name.clone();
+            }
+            device.name = next_name;
+        }
+    }
 }
 
-/// Derives one device of a listing: `channels` holds every device's channel numbers and
-/// `integrations` the ids of the integrations the hub runs.
+/// Derives one device. `retained` holds the latest retained payload per schema family.
+pub fn derive_device(record: &ThingRecord, retained: Option<&BTreeMap<String, Value>>) -> Device {
+    let room_names = rooms::extract_room_names(
+        retained
+            .and_then(|facts| facts.get("name"))
+            .and_then(|payload| payload.get("name"))
+            .and_then(Value::as_str)
+            .map(|name| {
+                (
+                    record.primary_path.as_str(),
+                    record.owner.as_ref().map(|owner| owner.as_str()),
+                    name,
+                )
+            }),
+    );
+    derive_listed_device(
+        record,
+        retained,
+        None,
+        &BTreeMap::new(),
+        &[],
+        &HomeLayout::EMPTY,
+        &room_names,
+    )
+}
+
+/// Derives one device of a listing: `channels` holds every device's channel numbers,
+/// `integrations` the ids of the integrations the hub runs, and `room_names` authoritative
+/// UTF-8 room display names collected from room group Things.
 fn derive_listed_device(
     record: &ThingRecord,
     retained: Option<&BTreeMap<String, Value>>,
@@ -1284,6 +1331,7 @@ fn derive_listed_device(
     channels: &BTreeMap<String, Vec<u32>>,
     integrations: &[String],
     layout: &HomeLayout,
+    room_names: &BTreeMap<String, String>,
 ) -> Device {
     let facts = Facts {
         by_family: retained,
@@ -1340,7 +1388,7 @@ fn derive_listed_device(
     let path = record.primary_path.as_str();
     let owner = record.owner.as_ref().map(|o| o.as_str());
     let own_name = display_name(record, &facts, channels);
-    let placement = rooms::place(path, owner, layout);
+    let placement = rooms::place_with_room_names(path, owner, layout, room_names);
     Device {
         id: record.thing_id.id,
         path: record.primary_path.clone(),
@@ -1380,6 +1428,18 @@ pub fn derive_devices(
     layout: &HomeLayout,
 ) -> Vec<Device> {
     let channels = channels_by_device(records);
+    let room_names = rooms::extract_room_names(records.iter().filter_map(|record| {
+        let name = retained
+            .get(&record.thing_id)
+            .and_then(|facts| facts.get("name"))
+            .and_then(|payload| payload.get("name"))
+            .and_then(Value::as_str)?;
+        Some((
+            record.primary_path.as_str(),
+            record.owner.as_ref().map(|owner| owner.as_str()),
+            name,
+        ))
+    }));
     let mut devices: Vec<Device> = records
         .iter()
         .filter(|record| is_device(record))
@@ -1392,11 +1452,13 @@ pub fn derive_devices(
                 &channels,
                 integrations,
                 layout,
+                &room_names,
             )
         })
         .collect();
     number_channels_sharing_a_name(&mut devices, &channels);
     follow_renamed_parents(&mut devices);
+    disambiguate_same_name_devices(&mut devices);
     // Rooms and names are compared the way a person reads them, whatever their capitals
     // ("guest WiFi" before "Sun"); the exact text and the path only break ties.
     let folded = |text: Option<&str>| text.map(str::to_lowercase);
@@ -2243,4 +2305,228 @@ mod tests {
         assert_eq!(channel_of("/switch/0"), None);
     }
 
+    #[test]
+    fn hue_room_group_name_fact_displays_non_ascii_room_verbatim_in_devices_and_rooms() {
+        let room_group = record(
+            "/hue/rooms/g-strum",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let light = record(
+            "/hue/rooms/g-strum/taklampa",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let mut retained = RetainedState::new();
+        retained.insert(
+            room_group.thing_id,
+            facts(&[
+                ("switch", json!({ "on": true })),
+                ("name", json!({ "name": "Gästrum" })),
+            ]),
+        );
+        retained.insert(
+            light.thing_id,
+            facts(&[
+                ("switch", json!({ "on": true })),
+                ("name", json!({ "name": "Taklampa" })),
+            ]),
+        );
+
+        let devices = derive_devices(
+            &[room_group, light],
+            &retained,
+            &NotAnswering::new(),
+            &["hue".to_string()],
+            &HomeLayout::EMPTY,
+        );
+        let lamp = devices
+            .iter()
+            .find(|d| d.path.as_str() == "/hue/rooms/g-strum/taklampa")
+            .expect("light listed");
+        assert_eq!(lamp.room.as_deref(), Some("Gästrum"));
+        assert_eq!(lamp.room_id.as_deref(), Some("g-strum"));
+        assert_eq!(lamp.name, "Taklampa");
+
+        let group = devices
+            .iter()
+            .find(|d| d.path.as_str() == "/hue/rooms/g-strum")
+            .expect("room group listed");
+        assert_eq!(group.room.as_deref(), Some("Gästrum"));
+        assert_eq!(group.room_id.as_deref(), Some("g-strum"));
+        assert_eq!(group.name, "Gästrum");
+
+        let rooms = derive_rooms(&devices, &HomeLayout::EMPTY);
+        assert_eq!(
+            rooms
+                .iter()
+                .map(|r| (r.id.as_str(), r.name.as_str(), r.device_count))
+                .collect::<Vec<_>>(),
+            vec![("g-strum", "Gästrum", 2)]
+        );
+    }
+
+    #[test]
+    fn hue_room_scenes_belong_to_utf8_room_and_duplicate_names_disambiguate_deterministically() {
+        let room_gastrum = record(
+            "/hue/rooms/g-strum",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let room_kok = record(
+            "/hue/rooms/k-k",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let scene_gastrum = record(
+            "/hue/rooms/g-strum/scenes/dimrad",
+            &["switch@1", "name@1"],
+            &["switch@1"],
+            Some("/adapters/hue"),
+        );
+        let scene_kok = record(
+            "/hue/rooms/k-k/scenes/dimrad",
+            &["switch@1", "name@1"],
+            &["switch@1"],
+            Some("/adapters/hue"),
+        );
+        // Two separate lights in the same room with identical display names.
+        let spot_a = record(
+            "/hue/rooms/g-strum/spot",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let spot_b = record(
+            "/hue/rooms/g-strum/spot-a1b2c3",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        // Existing "Spot 2" in the same room forces secondary-collision avoidance.
+        let spot_existing = record(
+            "/hue/rooms/g-strum/spot-2",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        // Two separate ungrouped devices with identical display names.
+        let no_room_a = record(
+            "/hue/scenes/dimrad",
+            &["switch@1", "name@1"],
+            &["switch@1"],
+            Some("/adapters/hue"),
+        );
+        let no_room_b = record(
+            "/hue/scenes/dimrad-c71235",
+            &["switch@1", "name@1"],
+            &["switch@1"],
+            Some("/adapters/hue"),
+        );
+
+        let mut retained = RetainedState::new();
+        retained.insert(room_gastrum.thing_id, facts(&[("name", json!({ "name": "Gästrum" }))]));
+        retained.insert(room_kok.thing_id, facts(&[("name", json!({ "name": "Kök" }))]));
+        retained.insert(scene_gastrum.thing_id, facts(&[("name", json!({ "name": "Dimrad" }))]));
+        retained.insert(scene_kok.thing_id, facts(&[("name", json!({ "name": "Dimrad" }))]));
+        retained.insert(spot_a.thing_id, facts(&[("name", json!({ "name": "Spot" }))]));
+        retained.insert(spot_b.thing_id, facts(&[("name", json!({ "name": "Spot" }))]));
+        retained.insert(spot_existing.thing_id, facts(&[("name", json!({ "name": "Spot 2" }))]));
+        retained.insert(no_room_a.thing_id, facts(&[("name", json!({ "name": "Dimrad" }))]));
+        retained.insert(no_room_b.thing_id, facts(&[("name", json!({ "name": "Dimrad" }))]));
+
+        let devices = derive_devices(
+            &[
+                room_gastrum,
+                room_kok,
+                scene_gastrum,
+                scene_kok,
+                spot_b,
+                spot_a,
+                spot_existing,
+                no_room_b,
+                no_room_a,
+            ],
+            &retained,
+            &NotAnswering::new(),
+            &["hue".to_string()],
+            &HomeLayout::EMPTY,
+        );
+        let by_path = |path: &str| devices.iter().find(|d| d.path.as_str() == path).unwrap();
+
+        // Room scenes belong to their real UTF-8 rooms and keep "Dimrad" (distinct rooms).
+        let gs = by_path("/hue/rooms/g-strum/scenes/dimrad");
+        assert_eq!(gs.room.as_deref(), Some("Gästrum"));
+        assert_eq!(gs.name, "Dimrad");
+        let ks = by_path("/hue/rooms/k-k/scenes/dimrad");
+        assert_eq!(ks.room.as_deref(), Some("Kök"));
+        assert_eq!(ks.name, "Dimrad");
+
+        // Duplicate lights in the same room are disambiguated deterministically by path,
+        // avoiding collision with the existing "Spot 2".
+        let sa = by_path("/hue/rooms/g-strum/spot");
+        let sb = by_path("/hue/rooms/g-strum/spot-a1b2c3");
+        let s2 = by_path("/hue/rooms/g-strum/spot-2");
+        assert_eq!((sa.name.as_str(), sa.own_name.as_str()), ("Spot 1", "Spot 1"));
+        assert_eq!((sb.name.as_str(), sb.own_name.as_str()), ("Spot 3", "Spot 3"));
+        assert_eq!((s2.name.as_str(), s2.own_name.as_str()), ("Spot 2", "Spot 2"));
+
+        // Duplicate ungrouped devices are also disambiguated deterministically by path.
+        let na = by_path("/hue/scenes/dimrad");
+        let nb = by_path("/hue/scenes/dimrad-c71235");
+        assert_eq!(na.room, None);
+        assert_eq!(nb.room, None);
+        assert_eq!((na.name.as_str(), na.own_name.as_str()), ("Dimrad 1", "Dimrad 1"));
+        assert_eq!((nb.name.as_str(), nb.own_name.as_str()), ("Dimrad 2", "Dimrad 2"));
+    }
+
+    #[test]
+    fn room_group_sharing_name_with_child_light_preserves_unnumbered_room_name_and_id() {
+        let room_group = record(
+            "/hue/rooms/g-strum",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let lamp = record(
+            "/hue/rooms/g-strum/lamp",
+            &["switch@1", "brightness@1", "name@1"],
+            &["switch@1", "brightness@1"],
+            Some("/adapters/hue"),
+        );
+        let mut retained = RetainedState::new();
+        retained.insert(room_group.thing_id, facts(&[("name", json!({ "name": "Gästrum" }))]));
+        retained.insert(lamp.thing_id, facts(&[("name", json!({ "name": "Gästrum" }))]));
+
+        let devices = derive_devices(
+            &[room_group, lamp],
+            &retained,
+            &NotAnswering::new(),
+            &["hue".to_string()],
+            &HomeLayout::EMPTY,
+        );
+        let by_path = |p: &str| devices.iter().find(|d| d.path.as_str() == p).unwrap();
+
+        let group = by_path("/hue/rooms/g-strum");
+        let child = by_path("/hue/rooms/g-strum/lamp");
+        assert_eq!(group.name, "Gästrum 1");
+        assert_eq!(child.name, "Gästrum 2");
+        assert_eq!(group.room.as_deref(), Some("Gästrum"));
+        assert_eq!(group.room_id.as_deref(), Some("g-strum"));
+        assert_eq!(child.room.as_deref(), Some("Gästrum"));
+        assert_eq!(child.room_id.as_deref(), Some("g-strum"));
+
+        let rooms = derive_rooms(&devices, &HomeLayout::EMPTY);
+        assert_eq!(
+            rooms
+                .iter()
+                .map(|r| (r.id.as_str(), r.name.as_str(), r.device_count))
+                .collect::<Vec<_>>(),
+            vec![("g-strum", "Gästrum", 2)]
+        );
+    }
 }

@@ -1132,7 +1132,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                 "/adapters/hue",
                 &hue.application_key,
             )?;
-            start_hue_adapter(supervisor, grants, &hue).await
+            start_hue_adapter(supervisor, grants, &hue, &config.daemon.data_dir).await
         }
         "lutron" => start_lutron_adapter(supervisor, grants, section!(lutron), vault).await,
         "insteon" => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
@@ -2595,9 +2595,11 @@ async fn start_hue_adapter(
     supervisor: &Arc<Supervisor>,
     grants: &GrantTable,
     hue: &crate::config::HueSection,
+    data_dir: &FsPath,
 ) -> Result<(), DaemonError> {
     let mut config = HueAdapterConfig::new(hue.base_url.clone(), hue.application_key.clone())
         .with_owned_prefix(hue.owned_prefix.clone())
+        .with_state_dir(data_dir)
         .with_allow_insecure_http(hue.allow_insecure_http);
     if !hue.allowed_cidrs.is_empty() {
         config = config.with_allowed_cidrs(hue.allowed_cidrs.clone());
@@ -6068,6 +6070,9 @@ impl Adapter for DaemonHttpAdapter {
             Arc::new(crate::admin::HubErrorLogAdmin::new(store))
                 as Arc<dyn totem_server::ErrorLogAdmin>
         });
+        let matter_discover_state = crate::admin::MatterDiscoverState {
+            grants: Arc::clone(&self.grants),
+        };
         let router = totem_server::build_hub_router(
             ctx,
             self.ui.clone(),
@@ -6075,6 +6080,10 @@ impl Adapter for DaemonHttpAdapter {
             self.rooms.clone(),
             error_logs,
         )
+        .layer(from_fn_with_state(
+            matter_discover_state,
+            crate::admin::handle_matter_discover_middleware,
+        ))
         .layer(from_fn_with_state(auth_state, authorize_request))
         .layer(ConcurrencyLimitLayer::new(256));
 

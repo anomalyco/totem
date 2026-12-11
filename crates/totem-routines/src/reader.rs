@@ -21,6 +21,8 @@
 //!   checked against the target's accepted schemas, so an incompatible inheritance becomes a
 //!   question.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -304,6 +306,19 @@ pub fn parse_in_home(
     scenes: &[(String, String)],
     layout: &HomeLayout,
 ) -> ParseOutcome {
+    let room_names = rooms::extract_room_names_from_layout(things, layout);
+    parse_in_home_with_room_names(sentence, things, scenes, layout, &room_names)
+}
+
+/// Like [`parse_in_home`], preferring explicit room display names (such as retained `name@1`
+/// facts on room group Things) over ASCII-slug reconstruction.
+pub fn parse_in_home_with_room_names(
+    sentence: &str,
+    things: &[ThingRecord],
+    scenes: &[(String, String)],
+    layout: &HomeLayout,
+    room_names: &BTreeMap<String, String>,
+) -> ParseOutcome {
     let count = sentence.chars().count();
     if count > MAX_SENTENCE_CHARS {
         let text = clip(
@@ -341,7 +356,7 @@ pub fn parse_in_home(
         };
     }
 
-    let index = Index::build(things, layout);
+    let index = Index::build(things, layout, room_names);
     let known = known_names(&index, scenes);
     let spans = name_spans(&cleaned, &known);
     // A name the home has wins over the words the sentence is read with: every way of reading
@@ -351,7 +366,7 @@ pub fn parse_in_home(
     let mut best: Option<(usize, usize, ParseOutcome)> = None;
     for marks in name_readings(&spans) {
         let named = marks.iter().filter(|m| **m).count();
-        let outcome = read_once(&cleaned, &spans, &marks, &known, things, scenes, layout, &index);
+        let outcome = read_once(&cleaned, &spans, &marks, &known, things, scenes, layout, room_names, &index);
         let asked = outcome.unresolved.len();
         if asked == 0 {
             return outcome;
@@ -373,6 +388,7 @@ fn read_once(
     things: &[ThingRecord],
     scenes: &[(String, String)],
     layout: &HomeLayout,
+    room_names: &BTreeMap<String, String>,
     index: &Index,
 ) -> ParseOutcome {
     let (mut cleaned, names) = mark_names(cleaned, spans, marks, known);
@@ -385,6 +401,7 @@ fn read_once(
         index,
         things,
         layout,
+        room_names,
         trigger: None,
         trigger_detail: None,
         conditions: Vec::new(),
@@ -526,6 +543,18 @@ pub fn describe_condition_in(
     things: &[ThingRecord],
     layout: &HomeLayout,
 ) -> String {
+    let room_names = rooms::extract_room_names_from_layout(things, layout);
+    describe_condition_in_with_room_names(condition, things, layout, &room_names)
+}
+
+/// Like [`describe_condition_in`], preferring explicit room display names over ASCII-slug
+/// reconstruction.
+pub fn describe_condition_in_with_room_names(
+    condition: &ParsedCondition,
+    things: &[ThingRecord],
+    layout: &HomeLayout,
+    room_names: &BTreeMap<String, String>,
+) -> String {
     match condition {
         ParsedCondition::TimeWindow {
             from_hour,
@@ -556,7 +585,7 @@ pub fn describe_condition_in(
             value,
             ..
         } => {
-            let label = label_for_path(target, things, layout);
+            let label = label_for_path(target, things, layout, room_names);
             format!("{label} is {}", describe_state(field, value))
         }
     }
@@ -964,12 +993,17 @@ fn room_display(room: &str) -> String {
     }
 }
 
-fn label_for_path(path: &str, things: &[ThingRecord], layout: &HomeLayout) -> String {
+fn label_for_path(
+    path: &str,
+    things: &[ThingRecord],
+    layout: &HomeLayout,
+    room_names: &BTreeMap<String, String>,
+) -> String {
     let Some(thing) = things.iter().find(|t| t.primary_path == path) else {
         return human_thing_name(path);
     };
     let name = rooms::name_of(thing, layout);
-    match rooms::room_of(thing, layout) {
+    match rooms::room_of_with_names(thing, layout, room_names) {
         Some(room) => rooms::room_and_name(&room, &name),
         None => name,
     }
@@ -1951,7 +1985,11 @@ fn root_room_of(things: &[Indexed]) -> Option<String> {
 }
 
 impl Index {
-    fn build(things: &[ThingRecord], layout: &HomeLayout) -> Self {
+    fn build(
+        things: &[ThingRecord],
+        layout: &HomeLayout,
+        room_names: &BTreeMap<String, String>,
+    ) -> Self {
         let mut out: Vec<Indexed> = Vec::new();
         let mut rooms: Vec<String> = Vec::new();
         for thing in things {
@@ -1963,7 +2001,7 @@ impl Index {
             }
             // The room and name every other place shows (see `crate::rooms`): a device in
             // no room is named by its name alone.
-            let room = rooms::room_of(thing, layout).unwrap_or_default();
+            let room = rooms::room_of_with_names(thing, layout, room_names).unwrap_or_default();
             if is_noise_room(&room) {
                 continue;
             }
@@ -2365,6 +2403,8 @@ struct Parser<'a> {
     things: &'a [ThingRecord],
     /// What the person set: rooms and names.
     layout: &'a HomeLayout,
+    /// Authoritative room display names from room group Things.
+    room_names: &'a BTreeMap<String, String>,
     trigger: Option<ParsedTrigger>,
     trigger_detail: Option<String>,
     conditions: Vec<ParsedCondition>,
@@ -2534,7 +2574,7 @@ impl Parser<'_> {
         for (condition, detail) in self.conditions.iter().zip(self.cond_details.iter()) {
             out.push(ParsedClause {
                 kind: ClauseKind::OnlyIf,
-                label: describe_condition_in(condition, self.things, self.layout),
+                label: describe_condition_in_with_room_names(condition, self.things, self.layout, self.room_names),
                 detail: detail.clone(),
             });
         }
@@ -3419,7 +3459,7 @@ impl Parser<'_> {
             .things
             .iter()
             .filter(|thing| thing.schemas_emitted.iter().any(|s| s == schema))
-            .filter_map(|thing| rooms::room_of(thing, self.layout))
+            .filter_map(|thing| rooms::room_of_with_names(thing, self.layout, self.room_names))
             .filter(|room| !room.is_empty() && !is_noise_room(room))
             .collect();
         rooms.sort();

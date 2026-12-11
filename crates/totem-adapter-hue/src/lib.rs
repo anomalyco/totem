@@ -24,7 +24,10 @@
 //!   `button` services mounted as one Thing per device under `<prefix>/sensors/<device>`,
 //!   publishing the standard `motion@1`, `contact@1`, `temperature@1`, `illuminance@1`,
 //!   `battery@1` and `button@1` schemas ([`readings`] parses each block).
-//! - Scenes: bridge scenes mounted at `<prefix>/scenes/<room>-<scene>` as `switch@1`; switching
+//! - Zones: CLIP v2 zones mounted at `<prefix>/zones/<zone>` with their UTF-8 `name@1`.
+//! - Scenes: room scenes mounted at `<prefix>/rooms/<room>/scenes/<scene>`, zone scenes at
+//!   `<prefix>/zones/<zone>/scenes/<scene>` (with `"<Zone>: <Scene>"` display names), and
+//!   ungrouped scenes at `<prefix>/scenes/<scene>` as `switch@1`; switching
 //!   one on recalls it with `PUT /clip/v2/resource/scene/<id>`.
 //! - Transport: [`transport`] refuses an unpinned `https` LAN bridge and cleartext `http` to the
 //!   LAN unless explicitly opted into; TLS verification is never turned off.

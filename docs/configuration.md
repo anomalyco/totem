@@ -196,21 +196,42 @@ twice. If it is missing or cannot be read, no time counts as missed on that star
 
 ## Device discovery
 
-`[discovery]`. Looks for supported devices on your network with mDNS and SSDP. It only listens and
-reports what it finds; it does not add anything.
+`[discovery]`. Looks for supported devices on your network with mDNS and SSDP. Active search is on
+by default (`search = true`), so the hub sends bounded local queries and reports what it finds; set
+`search = false` to listen passively only. It never adds anything automatically.
 
 ```toml
 [discovery]
 enabled = true
 mdns = true
 ssdp = true
+search = true
 ```
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `mdns` | `true` | Look for devices that announce themselves with mDNS (Bonjour). |
 | `ssdp` | `true` | Look for devices that announce themselves with SSDP (UPnP). The starter turns it off. |
-| `max_active_candidates` | `64` | How many found devices to keep track of. |
+| `search` | `true` | Send bounded active mDNS and SSDP queries on the local network so quiet devices answer sooner. Set to `false` to listen passively only. |
+| `max_active_candidates` | `128` | How many found devices to keep track of. |
+
+## Matter
+
+`[matter]`. Trust directories for the hub's built-in native Matter controller (`mode = "native"`).
+For sidecar mode and general Matter settings, see [Matter](integrations.md#matter).
+
+```toml
+[matter]
+enabled = true
+mode = "native"
+paa_trust_dir = "/var/lib/totem/matter/paa"
+cd_trust_dir = "/var/lib/totem/matter/cd"
+```
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `paa_trust_dir` | built-in roots | Folder of Matter Product Attestation Authority (PAA) root certificates (`.der` and `.pem`) verified when commissioning devices in `"native"` mode. Relative paths resolve from `totem.toml`'s folder, and `totemd check` verifies that every certificate loads cleanly. |
+| `cd_trust_dir` | none | Optional folder of Matter Certification Declaration (CD) signing certificates (`.der` and `.pem`) for `"native"` mode. Relative paths resolve from `totem.toml`'s folder. |
 
 ## Guided setup
 

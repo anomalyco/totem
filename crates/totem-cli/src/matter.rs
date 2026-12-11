@@ -13,11 +13,15 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 use tokio::net::UdpSocket;
-use totem_client::ClientError;
+use totem_client::{ClientError, MatterDiscoveredNode};
 use totem_matter::clusters::administrator_commissioning::CommissioningTimeout;
-use totem_matter::discovery::{CommissionableTxt, CommissioningMode};
-use totem_matter::ids::NodeId;
-use totem_matter::onboarding::{CommissioningFlow, OnboardingPayload, RendezvousFlags};
+use totem_matter::discovery::{
+    AdvertisedMrp, CommissionableTxt, CommissioningMode, DeviceName, VendorProduct,
+};
+use totem_matter::ids::{NodeId, ProductId, VendorId};
+use totem_matter::onboarding::{
+    CommissioningFlow, Discriminator, OnboardingPayload, RendezvousFlags,
+};
 use totem_protocol::{EventKind, Path, RejectionReason, SchemaName, SubmitRequestBody};
 
 use crate::everyday::{json_out, print, Hub};
@@ -265,10 +269,13 @@ async fn add_node<W: Write>(
     let targets: Vec<SocketAddr> = match host {
         Some(raw_host) => vec![parse_host_and_port(raw_host, port)?],
         None => {
-            let discovered =
-                discover_commissionable_nodes(&parsed_code, MDNS_DISCOVERY_TIMEOUT).await;
-            let resolved = select_commissionable_target(&parsed_code, &discovered, port)?;
-            resolved.addresses
+            resolve_commission_targets_with_local_fallback(
+                hub,
+                &parsed_code,
+                port,
+                || discover_commissionable_nodes(&parsed_code, MDNS_DISCOVERY_TIMEOUT),
+            )
+            .await?
         }
     };
 
@@ -1317,48 +1324,291 @@ pub fn select_commissionable_target(
     }
 }
 
+/// Builds link-local IPv6 mDNS multicast targets (`[ff02::fb%<if_index>]:5353`) for every
+/// active, non-loopback, non-point-to-point IPv6 interface on this host.
+///
+/// Sending to `ff02::fb` with `scope_id = 0` fails with `EHOSTUNREACH` on macOS, so each
+/// active IPv6 interface must be queried with its concrete interface index.
+pub fn ipv6_mdns_targets_from_interfaces(interfaces: &[if_addrs::Interface]) -> Vec<SocketAddrV6> {
+    let mut indices = BTreeSet::new();
+    for iface in interfaces {
+        if iface.is_loopback() || !iface.is_oper_up() || iface.is_p2p() {
+            continue;
+        }
+        if matches!(iface.addr, if_addrs::IfAddr::V6(_)) {
+            if let Some(index) = iface.index.filter(|&idx| idx != 0) {
+                indices.insert(index);
+            }
+        }
+    }
+    indices
+        .into_iter()
+        .map(|scope_id| SocketAddrV6::new(MDNS_MULTICAST_V6, MDNS_PORT, 0, scope_id))
+        .collect()
+}
+
+/// One failed local mDNS multicast probe send attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsSendError {
+    pub target: SocketAddr,
+    pub kind: std::io::ErrorKind,
+    pub raw_os_error: Option<i32>,
+    pub detail: String,
+}
+
+impl MdnsSendError {
+    pub fn from_io(target: SocketAddr, err: &std::io::Error) -> Self {
+        Self {
+            target,
+            kind: err.kind(),
+            raw_os_error: err.raw_os_error(),
+            detail: err.to_string(),
+        }
+    }
+
+    fn looks_like_local_network_block(&self) -> bool {
+        matches!(
+            self.kind,
+            std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkUnreachable
+        ) || matches!(self.raw_os_error, Some(1 | 13 | 65 | 113))
+    }
+}
+
+/// Formats a clear, actionable error when zero local mDNS discovery probes could be sent.
+pub fn format_mdns_send_failure(errors: &[MdnsSendError]) -> Problem {
+    let summary = if errors.is_empty() {
+        "no local IPv4 or active IPv6 network interface was available".to_string()
+    } else {
+        errors
+            .iter()
+            .take(3)
+            .map(|e| format!("{} ({})", e.target, sanitize_terminal(&e.detail)))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let blocked = errors
+        .iter()
+        .any(MdnsSendError::looks_like_local_network_block);
+    let hint = if blocked {
+        "On macOS, the app or terminal running totem may not have Local Network permission (System Settings > Privacy & Security > Local Network). Make sure the Totem hub is running so discovery can run through it, or pass --host <IP> directly."
+    } else {
+        "Make sure this computer is on the same local network as the device, let the running Totem hub handle discovery, or pass --host <IP> directly."
+    };
+    Problem::failed(
+        "matter_discovery_failed",
+        format!("Could not send local Matter discovery (mDNS) queries: {summary}. {hint}"),
+    )
+}
+
+/// Converts hub-discovered DTOs (`GET /v1/admin/matter/discover`) into local
+/// [`CommissionableNode`] records with non-local/metadata IPs filtered and addresses prioritized.
+fn commissionable_nodes_from_hub(nodes: &[MatterDiscoveredNode]) -> Vec<CommissionableNode> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Ok(discriminator) = Discriminator::new(node.discriminator) else {
+            continue;
+        };
+        let commissioning_mode = match node.commissioning_mode {
+            Some(1) => CommissioningMode::Basic,
+            Some(2) => CommissioningMode::Enhanced,
+            _ => CommissioningMode::Disabled,
+        };
+        let vendor_product = node
+            .vendor_id
+            .filter(|&vid| vid != 0)
+            .map(|vid| VendorProduct {
+                vendor_id: VendorId::new(vid),
+                product_id: node.product_id.filter(|&pid| pid != 0).map(ProductId::new),
+            });
+        let device_name = node.device_name.as_deref().and_then(DeviceName::new);
+        let mut addresses: Vec<IpAddr> = node
+            .addresses
+            .iter()
+            .filter_map(|raw| raw.trim().parse::<IpAddr>().ok())
+            .map(|ip| match ip {
+                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                    Some(v4) => IpAddr::V4(v4),
+                    None => IpAddr::V6(v6),
+                },
+                other => other,
+            })
+            .filter(|ip| is_allowed_local_ip(*ip))
+            .collect();
+        addresses.sort_by_key(|ip| (address_priority(*ip), ip.to_string()));
+        addresses.dedup();
+        let port = if node.port == 0 {
+            DEFAULT_MATTER_PORT
+        } else {
+            node.port
+        };
+        out.push(CommissionableNode {
+            instance_name: node.instance.clone(),
+            target_host: (!node.host.trim().is_empty()).then(|| node.host.clone()),
+            port,
+            addresses,
+            txt: CommissionableTxt {
+                discriminator,
+                commissioning_mode,
+                vendor_product,
+                device_type: None,
+                device_name,
+                pairing_hint: None,
+                mrp: AdvertisedMrp::default(),
+            },
+        });
+    }
+    out
+}
+
+/// Resolves commissioning target addresses hub-first via `GET /v1/admin/matter/discover`,
+/// falling back cleanly to local mDNS discovery only when an older hub returns 404 or 501.
+async fn resolve_commission_targets_with_local_fallback<F, Fut>(
+    hub: &Hub,
+    parsed_code: &OnboardingPayload,
+    port: Option<u16>,
+    local_discover: F,
+) -> Result<Vec<SocketAddr>, Problem>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<CommissionableNode>, Problem>>,
+{
+    // QR codes carry a full 12-bit discriminator; manual codes carry only a 4-bit short
+    // discriminator (0..=15), so request all commissionable nodes and match locally by short
+    // discriminator and vendor/product ID.
+    let query_discriminator = match parsed_code {
+        OnboardingPayload::Qr(qr) => Some(qr.discriminator.get()),
+        OnboardingPayload::Manual(_) => None,
+    };
+
+    match hub
+        .client
+        .discover_matter_commissionable(query_discriminator, None)
+        .await
+    {
+        Ok(resp) => {
+            let nodes = commissionable_nodes_from_hub(&resp.nodes);
+            match select_commissionable_target(parsed_code, &nodes, port) {
+                Ok(resolved) => Ok(resolved.addresses),
+                Err(problem)
+                    if problem.code == "matter_not_found" && !resp.warnings.is_empty() =>
+                {
+                    let warnings: Vec<String> = resp
+                        .warnings
+                        .iter()
+                        .map(|w| sanitize_terminal(w).trim().to_string())
+                        .filter(|w| !w.is_empty())
+                        .collect();
+                    if warnings.is_empty() {
+                        Err(problem)
+                    } else {
+                        Err(Problem::failed(
+                            "matter_discovery_failed",
+                            format!(
+                                "{} Hub discovery warnings: {}",
+                                problem.message,
+                                warnings.join("; ")
+                            ),
+                        ))
+                    }
+                }
+                Err(problem) => Err(problem),
+            }
+        }
+        Err(ClientError::Api {
+            status: 404 | 501, ..
+        }) => {
+            let discovered = local_discover().await?;
+            let resolved = select_commissionable_target(parsed_code, &discovered, port)?;
+            Ok(resolved.addresses)
+        }
+        Err(ClientError::Api { status: 403, .. }) => Err(Problem::new(
+            Exit::NotAllowed,
+            "not_allowed",
+            "Only the hub's owner can manage Matter devices. Ask the hub's owner for access.",
+        )),
+        Err(err) => Err(hub.problem(&err)),
+    }
+}
+
+async fn send_mdns_probe(
+    sock_v4: Option<&UdpSocket>,
+    sock_v6: Option<&UdpSocket>,
+    ipv6_targets: &[SocketAddrV6],
+    qname: &str,
+    qtype: u16,
+) -> (usize, Vec<MdnsSendError>) {
+    let pkt = build_mdns_query(qname, qtype, true);
+    let mut sent = 0usize;
+    let mut errors = Vec::new();
+
+    if let Some(s) = sock_v4 {
+        let target = SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT));
+        match s.send_to(&pkt, target).await {
+            Ok(_) => sent += 1,
+            Err(err) => errors.push(MdnsSendError::from_io(target, &err)),
+        }
+    }
+    if let Some(s) = sock_v6 {
+        for &target_v6 in ipv6_targets {
+            let target = SocketAddr::V6(target_v6);
+            match s.send_to(&pkt, target).await {
+                Ok(_) => sent += 1,
+                Err(err) => errors.push(MdnsSendError::from_io(target, &err)),
+            }
+        }
+    }
+
+    (sent, errors)
+}
+
 async fn discover_commissionable_nodes(
     payload: &OnboardingPayload,
     timeout: Duration,
-) -> Vec<CommissionableNode> {
-    let sock_v4 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
-        .await
-        .ok();
-    let sock_v6 = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-        Ipv6Addr::UNSPECIFIED,
-        0,
-        0,
-        0,
-    )))
-    .await
-    .ok();
-
-    if sock_v4.is_none() && sock_v6.is_none() {
-        return Vec::new();
-    }
-
-    let send_query = |qname: &str, qtype: u16| {
-        let pkt = build_mdns_query(qname, qtype, true);
-        let s4 = sock_v4.as_ref();
-        let s6 = sock_v6.as_ref();
-        async move {
-            if let Some(s) = s4 {
-                let _ = s
-                    .send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT)))
-                    .await;
-            }
-            if let Some(s) = s6 {
-                let _ = s
-                    .send_to(
-                        &pkt,
-                        SocketAddr::V6(SocketAddrV6::new(MDNS_MULTICAST_V6, MDNS_PORT, 0, 0)),
-                    )
-                    .await;
-            }
+) -> Result<Vec<CommissionableNode>, Problem> {
+    let mut bind_errors = Vec::new();
+    let v4_bind = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    let sock_v4 = match UdpSocket::bind(v4_bind).await {
+        Ok(s) => Some(s),
+        Err(err) => {
+            bind_errors.push(MdnsSendError::from_io(v4_bind, &err));
+            None
+        }
+    };
+    let v6_bind = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0));
+    let sock_v6 = match UdpSocket::bind(v6_bind).await {
+        Ok(s) => Some(s),
+        Err(err) => {
+            bind_errors.push(MdnsSendError::from_io(v6_bind, &err));
+            None
         }
     };
 
-    send_query(MATTERC_SERVICE_LOWER, DNS_TYPE_PTR).await;
+    if sock_v4.is_none() && sock_v6.is_none() {
+        return Err(format_mdns_send_failure(&bind_errors));
+    }
+
+    let ipv6_targets = if_addrs::get_if_addrs()
+        .map(|ifaces| ipv6_mdns_targets_from_interfaces(&ifaces))
+        .unwrap_or_default();
+
+    let (initial_sent, initial_errors) = send_mdns_probe(
+        sock_v4.as_ref(),
+        sock_v6.as_ref(),
+        &ipv6_targets,
+        MATTERC_SERVICE_LOWER,
+        DNS_TYPE_PTR,
+    )
+    .await;
+
+    if initial_sent == 0 {
+        let mut combined = initial_errors;
+        if combined.is_empty() {
+            combined = bind_errors;
+        }
+        return Err(format_mdns_send_failure(&combined));
+    }
 
     let mut acc = MdnsAccumulator::new();
     let mut queried_instances: BTreeSet<String> = BTreeSet::new();
@@ -1404,7 +1654,14 @@ async fn discover_commissionable_nodes(
             () = tokio::time::sleep(wait) => {
                 let now = tokio::time::Instant::now();
                 if now >= requery_at && settle_deadline.is_none() {
-                    send_query(MATTERC_SERVICE_LOWER, DNS_TYPE_PTR).await;
+                    let _ = send_mdns_probe(
+                        sock_v4.as_ref(),
+                        sock_v6.as_ref(),
+                        &ipv6_targets,
+                        MATTERC_SERVICE_LOWER,
+                        DNS_TYPE_PTR,
+                    )
+                    .await;
                     requery_at = deadline;
                 }
             }
@@ -1412,14 +1669,42 @@ async fn discover_commissionable_nodes(
 
         for inst in acc.unresolved_instances() {
             if queried_instances.insert(inst.clone()) {
-                send_query(&inst, DNS_TYPE_SRV).await;
-                send_query(&inst, DNS_TYPE_TXT).await;
+                let _ = send_mdns_probe(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &ipv6_targets,
+                    &inst,
+                    DNS_TYPE_SRV,
+                )
+                .await;
+                let _ = send_mdns_probe(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &ipv6_targets,
+                    &inst,
+                    DNS_TYPE_TXT,
+                )
+                .await;
             }
         }
         for host in acc.unresolved_hosts() {
             if queried_hosts.insert(host.clone()) {
-                send_query(&host, DNS_TYPE_AAAA).await;
-                send_query(&host, DNS_TYPE_A).await;
+                let _ = send_mdns_probe(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &ipv6_targets,
+                    &host,
+                    DNS_TYPE_AAAA,
+                )
+                .await;
+                let _ = send_mdns_probe(
+                    sock_v4.as_ref(),
+                    sock_v6.as_ref(),
+                    &ipv6_targets,
+                    &host,
+                    DNS_TYPE_A,
+                )
+                .await;
             }
         }
 
@@ -1431,7 +1716,7 @@ async fn discover_commissionable_nodes(
         }
     }
 
-    acc.commissionable_nodes()
+    Ok(acc.commissionable_nodes())
 }
 
 fn validate_node_id(node_id: u64) -> Result<NodeId, Problem> {
@@ -2106,5 +2391,415 @@ mod tests {
         .unwrap_err();
         assert_eq!(tried, targets);
         assert_eq!(err.code, "timeout");
+    }
+
+    async fn spawn_http_once(
+        status_line: &'static str,
+        body: String,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_tx, req_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let _ = req_tx.send(req_line);
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), req_rx)
+    }
+
+    fn test_hub(url: &str) -> Hub {
+        Hub {
+            client: totem_client::TotemClient::new(url, Some("totem_test_token_12345".into()))
+                .unwrap(),
+            conn: crate::connect::Connection {
+                url: url.to_string(),
+                token: Some("totem_test_token_12345".into()),
+                source: None,
+                problem: None,
+                config_problem: None,
+            },
+            json: false,
+        }
+    }
+
+    fn test_iface(
+        name: &str,
+        addr: if_addrs::IfAddr,
+        index: Option<u32>,
+        oper_status: if_addrs::IfOperStatus,
+        is_p2p: bool,
+    ) -> if_addrs::Interface {
+        if_addrs::Interface {
+            name: name.to_string(),
+            addr,
+            index,
+            oper_status,
+            is_p2p,
+            #[cfg(windows)]
+            adapter_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn ipv6_mdns_targets_uses_real_scope_ids_for_active_non_loopback_interfaces() {
+        let interfaces = vec![
+            // Loopback IPv6 -> skipped
+            test_iface(
+                "lo0",
+                if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                    ip: Ipv6Addr::LOCALHOST,
+                    netmask: Ipv6Addr::from(u128::MAX),
+                    prefixlen: 128,
+                    broadcast: None,
+                }),
+                Some(1),
+                if_addrs::IfOperStatus::Up,
+                false,
+            ),
+            // Down interface -> skipped
+            test_iface(
+                "en1",
+                if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                    ip: "fe80::2".parse().unwrap(),
+                    netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+                    prefixlen: 64,
+                    broadcast: None,
+                }),
+                Some(7),
+                if_addrs::IfOperStatus::Down,
+                false,
+            ),
+            // Point-to-point VPN tunnel -> skipped
+            test_iface(
+                "utun0",
+                if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                    ip: "fe80::3".parse().unwrap(),
+                    netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+                    prefixlen: 64,
+                    broadcast: None,
+                }),
+                Some(12),
+                if_addrs::IfOperStatus::Up,
+                true,
+            ),
+            // IPv4-only interface -> skipped
+            test_iface(
+                "en2",
+                if_addrs::IfAddr::V4(if_addrs::Ifv4Addr {
+                    ip: Ipv4Addr::new(192, 168, 1, 10),
+                    netmask: Ipv4Addr::new(255, 255, 255, 0),
+                    prefixlen: 24,
+                    broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
+                }),
+                Some(9),
+                if_addrs::IfOperStatus::Up,
+                false,
+            ),
+            // Active en0 with two IPv6 addresses -> deduplicated to one target with scope_id=14
+            test_iface(
+                "en0",
+                if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                    ip: "fe80::10".parse().unwrap(),
+                    netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+                    prefixlen: 64,
+                    broadcast: None,
+                }),
+                Some(14),
+                if_addrs::IfOperStatus::Up,
+                false,
+            ),
+            test_iface(
+                "en0",
+                if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                    ip: "fd12:3456::10".parse().unwrap(),
+                    netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+                    prefixlen: 64,
+                    broadcast: None,
+                }),
+                Some(14),
+                if_addrs::IfOperStatus::Up,
+                false,
+            ),
+            // Active bridge0 with scope_id=22
+            test_iface(
+                "bridge0",
+                if_addrs::IfAddr::V6(if_addrs::Ifv6Addr {
+                    ip: "fe80::22".parse().unwrap(),
+                    netmask: "ffff:ffff:ffff:ffff::".parse().unwrap(),
+                    prefixlen: 64,
+                    broadcast: None,
+                }),
+                Some(22),
+                if_addrs::IfOperStatus::Up,
+                false,
+            ),
+        ];
+
+        let targets = ipv6_mdns_targets_from_interfaces(&interfaces);
+        assert_eq!(
+            targets,
+            vec![
+                SocketAddrV6::new(MDNS_MULTICAST_V6, MDNS_PORT, 0, 14),
+                SocketAddrV6::new(MDNS_MULTICAST_V6, MDNS_PORT, 0, 22),
+            ]
+        );
+        for target in &targets {
+            assert_ne!(target.scope_id(), 0, "must never use scope_id = 0 for ff02::fb");
+        }
+    }
+
+    #[test]
+    fn mdns_send_failure_reports_os_error_and_macos_local_network_hint() {
+        let ehostunreach = std::io::Error::from_raw_os_error(65);
+        let errors = vec![
+            MdnsSendError::from_io(
+                SocketAddr::V4(SocketAddrV4::new(MDNS_MULTICAST_V4, MDNS_PORT)),
+                &ehostunreach,
+            ),
+            MdnsSendError::from_io(
+                SocketAddr::V6(SocketAddrV6::new(MDNS_MULTICAST_V6, MDNS_PORT, 0, 14)),
+                &ehostunreach,
+            ),
+        ];
+
+        let problem = format_mdns_send_failure(&errors);
+        assert_eq!(problem.code, "matter_discovery_failed");
+        assert!(
+            !problem.message.contains("No Matter device in pairing mode was found"),
+            "must never misreport send failures as not found: {}",
+            problem.message
+        );
+        assert!(
+            problem.message.contains("224.0.0.251:5353"),
+            "must include target/OS error detail: {}",
+            problem.message
+        );
+        assert!(
+            problem.message.contains("Local Network"),
+            "must mention macOS Local Network permission: {}",
+            problem.message
+        );
+        assert!(
+            problem.message.contains("--host"),
+            "must suggest --host workaround: {}",
+            problem.message
+        );
+        assert!(!problem.message.contains('\u{2014}'), "no em dash");
+        assert!(!problem.message.contains('\u{00b7}'), "no middle dot");
+    }
+
+    #[tokio::test]
+    async fn hub_first_discovery_uses_hub_endpoint_surfaces_warnings_and_falls_back_on_404() {
+        let passcode = Passcode::new(2020_2021).unwrap();
+        let disc = Discriminator::new(3840).unwrap();
+        let qr_payload = OnboardingPayload::Qr(QrPayload {
+            vendor_id: VendorId::new(4937),
+            product_id: ProductId::new(1),
+            commissioning_flow: CommissioningFlow::Standard,
+            rendezvous: RendezvousFlags::ON_NETWORK,
+            discriminator: disc,
+            passcode,
+            extensions: Vec::new(),
+        });
+
+        // 1. Hub returns a matching node -> local discovery is NEVER called.
+        let hub_body = json!({
+            "nodes": [{
+                "instance": "AABB._matterc._udp.local",
+                "host": "thermo.local",
+                "addresses": ["fe80::5", "fd12::42", "192.168.1.40", "8.8.8.8"],
+                "port": 5540,
+                "discriminator": 3840,
+                "vendor_id": 4937,
+                "product_id": 1,
+                "commissioning_mode": 2,
+                "device_name": "Living Room Valve"
+            }],
+            "warnings": []
+        })
+        .to_string();
+        let (url, req_rx) = spawn_http_once("200 OK", hub_body).await;
+        let hub = test_hub(&url);
+        let mut local_called = false;
+        let targets = resolve_commission_targets_with_local_fallback(
+            &hub,
+            &qr_payload,
+            None,
+            || {
+                local_called = true;
+                async { Ok(Vec::new()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!local_called, "hub discovery succeeded so local fallback must not run");
+        let req_line = req_rx.await.unwrap();
+        assert!(
+            req_line.starts_with("GET /v1/admin/matter/discover?discriminator=3840 "),
+            "unexpected request line: {req_line}"
+        );
+        // Public 8.8.8.8 dropped; ULA first, private IPv4 second, link-local last.
+        assert_eq!(
+            targets,
+            vec![
+                "[fd12::42]:5540".parse::<SocketAddr>().unwrap(),
+                "192.168.1.40:5540".parse::<SocketAddr>().unwrap(),
+                "[fe80::5]:5540".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+
+        // 2. Hub returns 0 nodes + warnings -> warnings are surfaced clearly.
+        let warn_body = json!({
+            "nodes": [],
+            "warnings": ["en0: Local Network multicast blocked (os error 65)"]
+        })
+        .to_string();
+        let (warn_url, _warn_rx) = spawn_http_once("200 OK", warn_body).await;
+        let warn_hub = test_hub(&warn_url);
+        let warn_err = resolve_commission_targets_with_local_fallback(
+            &warn_hub,
+            &qr_payload,
+            None,
+            || async { panic!("local fallback must not run when hub answered 200") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(warn_err.code, "matter_discovery_failed");
+        assert!(
+            warn_err.message.contains("Local Network multicast blocked"),
+            "expected hub warning in error: {}",
+            warn_err.message
+        );
+        assert!(!warn_err.message.contains('\u{2014}'));
+        assert!(!warn_err.message.contains('\u{00b7}'));
+
+        // 3. Older hub returns 404 -> falls back cleanly to local discovery.
+        let not_found_body = json!({
+            "error": { "code": "not_found", "message": "route not found" }
+        })
+        .to_string();
+        let (old_url, _old_rx) = spawn_http_once("404 Not Found", not_found_body).await;
+        let old_hub = test_hub(&old_url);
+        let mut fallback_ran = false;
+        let fallback_targets = resolve_commission_targets_with_local_fallback(
+            &old_hub,
+            &qr_payload,
+            None,
+            || {
+                fallback_ran = true;
+                async {
+                    let mut acc = MdnsAccumulator::new();
+                    acc.feed_packet(&build_matterc_response_packet(
+                        "LOCAL-1",
+                        "local-dev.local",
+                        5542,
+                        &["D=3840", "CM=1"],
+                        &["192.168.1.99".parse().unwrap()],
+                    ));
+                    Ok(acc.commissionable_nodes())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(fallback_ran, "404 from older hub must trigger local discovery fallback");
+        assert_eq!(
+            fallback_targets,
+            vec!["192.168.1.99:5542".parse::<SocketAddr>().unwrap()]
+        );
+
+        // 4. Manual pairing code omits ?discriminator= (only 4-bit short discriminator is known)
+        //    and matches the 12-bit discriminator returned by the hub.
+        let manual_payload = OnboardingPayload::Manual(ManualPairingCode {
+            discriminator: disc.short(),
+            passcode,
+            vendor_product: None,
+        });
+        let manual_hub_body = json!({
+            "nodes": [{
+                "instance": "MAN1._matterc._udp.local",
+                "host": "plug.local",
+                "addresses": ["192.168.1.77"],
+                "port": 5540,
+                "discriminator": 3840,
+                "vendor_id": null,
+                "product_id": null,
+                "commissioning_mode": 1,
+                "device_name": null
+            }],
+            "warnings": []
+        })
+        .to_string();
+        let (manual_url, manual_rx) = spawn_http_once("200 OK", manual_hub_body).await;
+        let manual_hub = test_hub(&manual_url);
+        let manual_targets = resolve_commission_targets_with_local_fallback(
+            &manual_hub,
+            &manual_payload,
+            None,
+            || async { panic!("local fallback must not run when hub returned matching node") },
+        )
+        .await
+        .unwrap();
+        let manual_req = manual_rx.await.unwrap();
+        assert!(
+            manual_req.starts_with("GET /v1/admin/matter/discover "),
+            "manual code must omit 12-bit discriminator query param, got: {manual_req}"
+        );
+        assert_eq!(
+            manual_targets,
+            vec!["192.168.1.77:5540".parse::<SocketAddr>().unwrap()]
+        );
+
+        // 5. 501 Not Implemented from hub also falls back cleanly to local discovery.
+        let not_impl_body = json!({
+            "error": { "code": "not_available", "message": "not implemented" }
+        })
+        .to_string();
+        let (ni_url, _ni_rx) = spawn_http_once("501 Not Implemented", not_impl_body).await;
+        let ni_hub = test_hub(&ni_url);
+        let mut ni_fallback = false;
+        let ni_targets = resolve_commission_targets_with_local_fallback(
+            &ni_hub,
+            &qr_payload,
+            None,
+            || {
+                ni_fallback = true;
+                async {
+                    let mut acc = MdnsAccumulator::new();
+                    acc.feed_packet(&build_matterc_response_packet(
+                        "LOCAL-2",
+                        "local-dev2.local",
+                        5543,
+                        &["D=3840", "CM=1"],
+                        &["192.168.1.100".parse().unwrap()],
+                    ));
+                    Ok(acc.commissionable_nodes())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ni_fallback);
+        assert_eq!(
+            ni_targets,
+            vec!["192.168.1.100:5543".parse::<SocketAddr>().unwrap()]
+        );
     }
 }

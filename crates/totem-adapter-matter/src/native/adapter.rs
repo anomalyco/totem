@@ -63,7 +63,7 @@ use crate::native::project::{
     brightness_request_to_command, color_request_to_command, color_temp_request_to_command,
     cover_request_to_commands, identify_request_to_command, is_critical_schema,
     lock_request_to_command, native_matter_schemas, switch_request_to_command,
-    thermostat_request_to_commands, ColorState, EndpointProjection,
+    thermostat_request_to_commands, AvailabilityState, ColorState, EndpointProjection,
     NodeProjectionState,
 };
 use crate::native::vault_fabric::{VaultFabricError, VaultFabricStore};
@@ -539,6 +539,7 @@ struct NativeShared {
     topology: RwLock<NativeTopology>,
     local_addr: RwLock<Option<SocketAddr>>,
     action_tx: RwLock<Option<mpsc::Sender<ShellAction>>>,
+    controller_thing: RwLock<Option<ThingHandle>>,
     initialized: Mutex<Option<InitializedShell>>,
     next_request_id: AtomicU64,
 }
@@ -795,6 +796,7 @@ impl NativeMatterAdapter {
             topology: RwLock::new(NativeTopology::default()),
             local_addr: RwLock::new(None),
             action_tx: RwLock::new(None),
+            controller_thing: RwLock::new(None),
             initialized: Mutex::new(None),
             next_request_id: AtomicU64::new(0),
         });
@@ -843,7 +845,7 @@ impl NativeMatterAdapter {
             ])
             .mount_thing(
                 &controller_path,
-                Vec::new(),
+                vec![schemas::availability(), names::name()],
                 vec![
                     matter_commission(),
                     matter_nodes(),
@@ -1073,7 +1075,9 @@ impl Adapter for NativeMatterAdapter {
         ctx: AdapterContext,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
-        self.app.run(ctx, shutdown).await
+        let res = self.app.run(ctx, shutdown).await;
+        mark_controller_down(&self.handle.shared);
+        res
     }
 }
 
@@ -1481,6 +1485,15 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
     });
 
     rt.connected();
+    if let Some(ctrl) = rt.thing(shared.config.controller_path()) {
+        if let Err(err) = names::publish(&ctrl, "Matter Controller") {
+            warn!(error = %err, "could not publish name for Matter controller");
+        }
+        if let Err(err) = ctrl.emit_typed(&AvailabilityState::up()) {
+            warn!(error = %err, "could not publish availability for Matter controller");
+        }
+        *shared.controller_thing.write() = Some(ctrl);
+    }
     info!(
         local_addr = %bound,
         dual_stack = socket_is_v6,
@@ -1489,11 +1502,35 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
     Ok(())
 }
 
+fn mark_controller_down(shared: &NativeShared) {
+    if let Some(ctrl) = shared.controller_thing.write().take() {
+        if let Err(err) = ctrl.emit_typed(&AvailabilityState::down()) {
+            debug!(
+                error = %err,
+                "could not publish down availability for Matter controller on shutdown"
+            );
+        }
+    }
+}
+
+struct ControllerAvailabilityGuard {
+    shared: Arc<NativeShared>,
+}
+
+impl Drop for ControllerAvailabilityGuard {
+    fn drop(&mut self) {
+        mark_controller_down(&self.shared);
+    }
+}
+
 async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkResult<()> {
     let Some(shell) = shared.initialized.lock().take() else {
         return Err(SdkError::Protocol(
             "native Matter shell was not initialized".to_string(),
         ));
+    };
+    let _controller_avail_guard = ControllerAvailabilityGuard {
+        shared: Arc::clone(&shared),
     };
 
     let InitializedShell {
@@ -1710,7 +1747,8 @@ async fn run_native_shell(rt: AdapterRuntime, shared: Arc<NativeShared>) -> SdkR
         }
     }
 
-    // Clean shutdown: detach channel, clear live topology, and wake any waiting callers.
+    // Clean shutdown: detach channel, clear live topology, and wake waiting callers.
+    // (_controller_avail_guard emits availability@1 = down on drop, including task abort.)
     *shared.action_tx.write() = None;
     *shared.local_addr.write() = None;
     {
@@ -1830,22 +1868,40 @@ async fn process_outputs(
                 }
                 if let Ok(ControllerReply::Removed { node }) = &result {
                     projectors.remove(node);
-                    let mut guard = shared.topology.write();
-                    let removed_keys: Vec<(NodeId, EndpointId)> = guard
-                        .by_key
-                        .keys()
-                        .copied()
-                        .filter(|(n, _)| n == node)
-                        .collect();
-                    for key in removed_keys {
-                        if let Some(mounted) = guard.by_key.remove(&key) {
-                            let _ = mounted.handle.emit(
-                                schemas::availability(),
-                                serde_json::json!({ "status": "down" }),
+                    let removed_mounts: Vec<MountedEndpoint> = {
+                        let mut guard = shared.topology.write();
+                        let removed_keys: Vec<(NodeId, EndpointId)> = guard
+                            .by_key
+                            .keys()
+                            .copied()
+                            .filter(|(n, _)| n == node)
+                            .collect();
+                        let mut mounts = Vec::with_capacity(removed_keys.len());
+                        for key in removed_keys {
+                            if let Some(mounted) = guard.by_key.remove(&key) {
+                                mounts.push(mounted);
+                            }
+                        }
+                        guard.key_by_path.retain(|_, (n, _)| n != node);
+                        mounts
+                    };
+                    for mounted in removed_mounts {
+                        if let Err(err) = rt.ctx().unmount_owned(mounted.handle.path()) {
+                            warn!(
+                                node = %node,
+                                path = %mounted.handle.path(),
+                                error = %err,
+                                "failed to unmount removed Matter endpoint"
                             );
                         }
                     }
-                    guard.key_by_path.retain(|_, (n, _)| n != node);
+                    if let Err(err) = fabric_store.delete_node(*node) {
+                        warn!(
+                            node = %node,
+                            error = %err,
+                            "failed to delete removed Matter node record from vault"
+                        );
+                    }
                 }
                 refresh_node_snapshots(shared, controller, projectors);
                 if let Some(tx) = pending.remove(&request) {
@@ -1990,7 +2046,7 @@ fn ensure_mounted(
                 );
                 return Ok(());
             }
-            if rt.thing(&path).is_none() && rt.things().len() >= shared.config.max_things {
+            if guard.by_key.len() >= shared.config.max_things {
                 warn!(
                     path = %path,
                     cap = shared.config.max_things,

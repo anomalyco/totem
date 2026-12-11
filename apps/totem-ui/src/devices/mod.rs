@@ -128,3 +128,21 @@ pub fn is_folded_into_sibling(s: &State, thing: &ThingRecord) -> bool {
             && !SIBLING_LEAVES.contains(&leaf(&other.primary_path))
     })
 }
+
+/// Parent prefixes that have at least one non-sibling-leaf Thing, for O(log N) sibling-fold checks.
+pub(crate) fn sibling_fold_parents(things: &[ThingRecord]) -> std::collections::BTreeSet<String> {
+    things
+        .iter()
+        .filter(|other| !SIBLING_LEAVES.contains(&leaf(&other.primary_path)))
+        .map(|other| parent_prefix(&other.primary_path))
+        .collect()
+}
+
+/// Same check as [`is_folded_into_sibling`], using a precomputed [`sibling_fold_parents`] set.
+pub(crate) fn is_folded_with_parents(
+    thing: &ThingRecord,
+    parents: &std::collections::BTreeSet<String>,
+) -> bool {
+    let path = thing.primary_path.as_str();
+    SIBLING_LEAVES.contains(&leaf(path)) && parents.contains(&parent_prefix(path))
+}
