@@ -34,7 +34,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("totem-admin-e2e-{}", uuid::Uuid::now_v7()));
+        let path = std::env::temp_dir().join(format!("totem-admin-e2e-{}", getrandom::u64().unwrap()));
         std::fs::create_dir_all(&path).expect("temporary directory");
         Self(path)
     }
@@ -181,16 +181,15 @@ impl Api {
 
     /// Polls a pairing the way the app does, until it leaves `pairing`.
     async fn settle(&self, pairing_id: &str) -> Value {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let (status, body) = self.get(&format!("/v1/integrations/pairing/{pairing_id}")).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            if body["status"] != "pairing" {
-                return body;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let (status, body) = self.get(&format!("/v1/integrations/pairing/{pairing_id}")).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                if body["status"] != "pairing" {
+                    return body;
+                }
             }
-            assert!(tokio::time::Instant::now() < deadline, "pairing never finished: {body}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        }).await.expect("admin response did not settle")
     }
 }
 
@@ -298,7 +297,7 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
             PrincipalId::root(),
         ))
         .expect("discovery may emit");
-    let now = Utc::now();
+    let now = chrono::DateTime::<Utc>::from_timestamp(4_102_444_800, 0).unwrap();
     let announce = |fingerprint: &str, name: &str, address: &str| DiscoveryFoundPayload {
         fingerprint: fingerprint.into(),
         transport: DiscoveryTransport::Mdns,
@@ -332,15 +331,14 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
             .expect("announce");
     }
     let found = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let (_, body) = api.get("/v1/integrations/found").await;
-            if !body["found"].as_array().unwrap().is_empty() {
-                break body;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, body) = api.get("/v1/integrations/found").await;
+                if !body["found"].as_array().unwrap().is_empty() {
+                    break body;
+                }
             }
-            assert!(tokio::time::Instant::now() < deadline, "nothing found");
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        }).await.expect("admin response did not settle")
     };
     let found = found["found"].as_array().unwrap().clone();
     assert_eq!(found.len(), 1, "{found:?}");
@@ -405,10 +403,24 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert_eq!(catalog_entry(&catalog, "sun")["state"], "added");
     assert_eq!(catalog_entry(&catalog, "hue")["state"], "added");
 
+    // An independent backup read cannot accept a hand edit for the running hub.
+    let file = dir.0.join("integrations/sun.toml");
+    let edited = format!("{saved}# hand edit\n");
+    std::fs::write(&file, &edited).unwrap();
+    assert_eq!(totem_daemon::managed::read_files(&dir.0).len(), 2);
+    let (_, rooms) = api.get("/v1/rooms").await;
+    assert!(rooms["notes"].to_string().contains("changed by hand since"), "{rooms}");
+
     // Change, then turn off and on again.
     let (status, changed) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"values":{"latitude":48.85}}))).await;
     assert_eq!(status, StatusCode::OK, "{changed}");
     assert_eq!(changed["integration"]["state"], "running");
+    assert!(changed["kept"].is_string());
+    let copies = totem_daemon::managed::kept_copies(&dir.0);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), edited);
+    let (_, rooms) = api.get("/v1/rooms").await;
+    assert!(!rooms["notes"].to_string().contains("changed by hand since"), "{rooms}");
     assert!(std::fs::read_to_string(dir.0.join("integrations/sun.toml")).unwrap().contains("latitude = 48.85"));
     let (status, off) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"enabled":false}))).await;
     assert_eq!((status, off["integration"]["state"].as_str()), (StatusCode::OK, Some("stopped")));
@@ -615,15 +627,18 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
         .await;
     assert_eq!(status, StatusCode::CREATED, "{added}");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let fact = loop {
-        let fact = api.status_of("shelly").await.expect("status fact");
-        if fact["state"] == "retrying" {
-            break fact;
+    let fact = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut board = daemon.integration_watcher();
+        board.wait_for(|statuses| statuses.get("shelly").is_some_and(|status| {
+            status.state == totem_daemon::integrations::IntegrationState::Retrying
+        })).await.unwrap();
+        loop {
+            let fact = api.status_of("shelly").await.expect("status fact");
+            if fact["state"] == "retrying" {
+                break fact;
+            }
         }
-        assert!(tokio::time::Instant::now() < deadline, "never read as not working: {fact}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    }).await.expect("never read as not working");
     assert_eq!(
         fact["message"],
         "Kitchen and Porch light are not answering: check that they are switched on and connected to the network, and that their addresses in the integration's settings are right"
@@ -680,7 +695,9 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
 /// Stands in for one connection to each printer: answers with a fixed certificate fingerprint
 /// for the addresses it knows and fails for the rest, counting what it was asked.
 struct FixedCertificates {
-    asked: std::sync::Mutex<Vec<String>>,
+    asked: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 const PRINTER_PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -688,11 +705,14 @@ const PRINTER_PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01234
 #[async_trait]
 impl totem_daemon::cert_pin::CertificateLearner for FixedCertificates {
     async fn learn(&self, host: &str, port: u16, allowed_cidrs: &[String]) -> Result<String, String> {
-        self.asked.lock().unwrap().push(format!("{host}:{port}"));
+        assert_eq!(port, totem_adapter_bambu::DEFAULT_MQTT_TLS_PORT);
+        self.asked.fetch_add(1, Ordering::Relaxed);
         assert_eq!(allowed_cidrs, [format!("{host}/32")], "learning stays on the printer's address");
         if host == "127.0.0.9" {
             Ok(PRINTER_PIN.to_string())
         } else {
+            self.entered.notify_one();
+            tokio::time::timeout(Duration::from_secs(10), self.release.notified()).await.unwrap();
             Err("connection refused".to_string())
         }
     }
@@ -701,7 +721,7 @@ impl totem_daemon::cert_pin::CertificateLearner for FixedCertificates {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_first() {
     let dir = TempDir::new();
-    let learner = Arc::new(FixedCertificates { asked: std::sync::Mutex::new(Vec::new()) });
+    let learner = Arc::new(FixedCertificates { asked: 0.into(), entered: Default::default(), release: Default::default() });
     let daemon = DaemonRuntime::start_with_options(
         load(&dir.0),
         DaemonOptions {
@@ -719,12 +739,21 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     assert!(help.contains("saves the certificate"), "{help}");
 
     // A printer the hub cannot reach is not added, and nothing is saved.
-    let (status, refused) = api
-        .post(
-            "/v1/integrations/bambu",
-            json!({"values":{"devices":[{"name":"P1","host":"127.0.0.8","serial":"01S00A000000002","access_code":"e2ebambu"}]}}),
-        )
-        .await;
+    let adding = api.post(
+        "/v1/integrations/bambu",
+        json!({"values":{"devices":[{"name":"P1","host":"127.0.0.8","serial":"01S00A000000002","access_code":"e2ebambu"}]}}),
+    );
+    let reads = async {
+        learner.entered.notified().await;
+        let (_, catalog) = api.get("/v1/integrations/catalog").await;
+        assert_eq!(catalog_entry(&catalog, "bambu")["state"], "not_added");
+        assert_eq!(api.get("/v1/integrations/bambu/settings").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(api.get("/v1/integrations/found").await.0, StatusCode::OK);
+        learner.release.notify_one();
+    };
+    let ((status, refused), ()) = tokio::join!(adding, async {
+        tokio::time::timeout(Duration::from_secs(3), reads).await.expect("reads must not wait for the printer");
+    });
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["error"]["code"], "device_unreachable");
     assert!(refused["error"]["message"].as_str().unwrap_or_default().starts_with("The hub could not reach the printer at 127.0.0.8"));
@@ -744,14 +773,48 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     assert!(!saved.contains("e2ebambu"), "the access code stays in the vault");
 
     // Changing the same printer keeps its pin without connecting again.
-    let asked_before = learner.asked.lock().unwrap().len();
+    let asked_before = learner.asked.load(Ordering::Relaxed);
     let (status, changed) = api
         .call(reqwest::Method::PATCH, "/v1/integrations/bambu", Some(json!({"enabled": false})))
         .await;
     assert_eq!(status, StatusCode::OK, "{changed}");
-    assert_eq!(learner.asked.lock().unwrap().len(), asked_before);
+    assert_eq!(learner.asked.load(Ordering::Relaxed), asked_before);
     let saved = std::fs::read_to_string(dir.0.join("integrations/bambu.toml")).expect("saved file");
     assert!(saved.contains(PRINTER_PIN), "{saved}");
 
     daemon.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn shutdown_joins_pending_bridge_pairing() {
+    struct PendingBridge(watch::Sender<()>, tokio::sync::Notify);
+
+    #[async_trait]
+    impl HuePairer for PendingBridge {
+        async fn pair(
+            &self,
+            _: totem_adapter_hue::HuePairingConfig,
+            _: watch::Receiver<bool>,
+        ) -> Result<HueCredentials, String> {
+            let _active = self.0.subscribe();
+            self.1.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let dir = TempDir::new();
+    let bridge = Arc::new(PendingBridge(watch::channel(()).0, Default::default()));
+    let daemon = DaemonRuntime::start_with_options(
+        load(&dir.0),
+        DaemonOptions { hue_pairer: Some(bridge.clone()), ..Default::default() },
+    ).await.unwrap();
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    let (_, session) = api.post("/v1/integrations/hue/pairing", json!({"values":{"host":"127.0.0.1"}})).await;
+    let id = session["pairing_id"].as_str().unwrap();
+    let (status, _) = api.post(&format!("/v1/integrations/pairing/{id}"), json!({"values":{}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(3), bridge.1.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()).await.unwrap().unwrap();
+    assert_eq!(bridge.0.receiver_count(), 0);
+    assert!(!dir.0.join("integrations/hue.toml").exists());
 }

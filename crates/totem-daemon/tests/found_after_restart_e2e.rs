@@ -21,7 +21,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("totem-found-e2e-{}", uuid::Uuid::now_v7()));
+        let path = std::env::temp_dir().join(format!("totem-found-e2e-{}", getrandom::u64().unwrap()));
         std::fs::create_dir_all(&path).expect("temporary directory");
         Self(path)
     }
@@ -139,31 +139,33 @@ fn bridge(fingerprint: &str, name: &str, address: &str, seen: chrono::DateTime<U
 async fn what_was_found_is_still_listed_after_a_restart_with_its_age() {
     let dir = TempDir::new();
     let daemon = start(&dir.0).await;
-    let seen = Utc::now() - chrono::Duration::seconds(30);
+    let seen = chrono::DateTime::<Utc>::from_timestamp(4_102_444_800, 0).unwrap();
     announce(
         &daemon,
         &[
             bridge("fp-hall", "Hall Bridge", "192.168.1.30", seen, 3600),
-            // Expires a moment after it is announced: gone by the time the hub is back.
             bridge("fp-short", "Short Bridge", "192.168.1.31", seen, 31),
         ],
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let before = loop {
-        let listed = found(&daemon).await;
-        if listed.iter().any(|item| item["name"] == "Hall Bridge") {
-            break listed;
+    let before = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let listed = found(&daemon).await;
+            if listed.len() == 2 {
+                break listed;
+            }
         }
-        assert!(tokio::time::Instant::now() < deadline, "nothing found: {listed:?}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
+    }).await.expect("both bridges should be listed");
     let hall = |list: &[Value]| list.iter().find(|item| item["name"] == "Hall Bridge").cloned();
     let before = hall(&before).expect("the bridge is listed");
     assert_eq!(before["last_seen_ms"], seen.timestamp_millis());
     daemon.shutdown().await.expect("clean shutdown");
 
-    // Let the short one expire while the hub is down.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Age only the short-lived entry while the hub is down.
+    let path = dir.0.join(totem_daemon::admin::FOUND_FILE);
+    let mut saved: Vec<DiscoveryFoundPayload> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let short = saved.iter_mut().find(|p| p.fingerprint == "fp-short").unwrap();
+    short.expires_at = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
     let daemon = start(&dir.0).await;
     let after = found(&daemon).await;
     assert_eq!(hall(&after), Some(before), "listed after the restart: {after:?}");

@@ -254,6 +254,7 @@ pub struct RunningDaemon {
     ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
     integrations: watch::Receiver<StatusBoard>,
     integration_runtime: Arc<IntegrationRuntime>,
+    admin_done: tokio::sync::oneshot::Receiver<()>,
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
     _hub_lock: std::fs::File,
@@ -474,6 +475,10 @@ impl RunningDaemon {
             task.finish(Duration::from_secs(2)).await;
         }
 
+        // Finish the current admin change before tearing down the tasks it can start.
+        if (&mut self.admin_done).await.is_err() {
+            tracing::error!("integration admin stopped unexpectedly");
+        }
         // Stop the integration retry loops first so nothing restarts while Adapters stop.
         self.integration_runtime.shutdown_all().await;
         let _ = self.revocation_stop_tx.send(true);
@@ -805,6 +810,10 @@ impl IntegrationRuntime {
             all.extend(forgotten);
         }
         all
+    }
+
+    pub(crate) fn status(&self, id: &str) -> Option<IntegrationStatus> {
+        self.board.borrow().get(id).cloned()
     }
 
     /// Waits until `id` leaves `starting`, for at most `limit`, and returns its status.
@@ -1406,8 +1415,10 @@ impl DaemonRuntime {
     ) -> Result<RunningDaemon, DaemonError> {
         config.validate()?;
         config.check_folders_are_folders()?;
-        let base_config = config;
-        let merge = crate::managed::merge_managed(&base_config);
+        let (base_config, merge) = tokio::task::spawn_blocking(move || {
+            let merge = crate::managed::merge_managed(&config);
+            (config, merge)
+        }).await.map_err(std::io::Error::other)?;
         let config = merge.config.clone();
 
         ensure_private_dir(&config.daemon.data_dir).map_err(|err| {
@@ -1740,6 +1751,7 @@ impl DaemonRuntime {
                 None
             }
         };
+        let admin_view = crate::admin::AdminSnapshot::channel(base_config, merge);
         // A rooms.toml the hub cannot use leaves the rooms part running with no rooms loaded
         // and says why (see `HubRooms::open`); it never makes the rooms vanish silently.
         let hub_rooms = match config_store.as_ref() {
@@ -1747,7 +1759,7 @@ impl DaemonRuntime {
                 let (rooms, layout) = crate::rooms::HubRooms::open(
                     Arc::clone(store),
                     Arc::clone(&state_store),
-                    config.clone(),
+                    admin_view.subscribe(),
                 );
                 start_guarded_root_adapter(
                     &supervisor,
@@ -1765,9 +1777,11 @@ impl DaemonRuntime {
             &config.daemon.data_dir,
             options.plugin_network.clone(),
         ));
-        plugins.scan(&|id| {
-            crate::managed::has_section(&base_config, id) || merge.managed.contains_key(id)
-        });
+        let books = admin_view.borrow().books.clone();
+        let plugins = tokio::task::spawn_blocking(move || {
+            books.scan(&plugins);
+            plugins
+        }).await.map_err(std::io::Error::other)?;
         // The hub's own definition of every trait a plugin may name, before any plugin mounts.
         if !plugins.all().is_empty() {
             crate::plugins::schemas::register(&bus)?;
@@ -1845,15 +1859,14 @@ impl DaemonRuntime {
         });
 
         // The app's integration routes, and the found-on-network table they read.
-        let admin = crate::admin::HubIntegrationAdmin::new(
+        let (admin, admin_done) = crate::admin::HubIntegrationAdmin::new(
             Arc::clone(&integration_runtime),
-            base_config.clone(),
-            merge.managed.clone(),
-            options.hue_pairer.clone(),
-            options.lutron_pairer.clone(),
-            options.certificate_learner.clone(),
-        );
-        let found_watcher = Arc::new(crate::admin::FoundWatcher::new(admin.found_sink())?);
+            admin_view,
+            &options,
+            hub_rooms.clone(),
+            hub_parts_stop_tx.subscribe(),
+        ).await?;
+        let found_watcher = Arc::new(crate::admin::FoundWatcher::new(&admin)?);
         start_guarded_root_adapter(
             &supervisor,
             grants.as_ref(),
@@ -1875,7 +1888,7 @@ impl DaemonRuntime {
             .map_err(|err| http_failed(bind_addr, err.into()))?
             .with_ui(web_app.assets())
             .with_host_policy(config.daemon.host_policy()?)
-            .with_integration_admin(Arc::new(admin.with_rooms(hub_rooms.clone())))
+            .with_integration_admin(Arc::new(admin))
             .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>))
             .with_error_log_store(Arc::clone(&error_log_store)),
         );
@@ -2002,6 +2015,7 @@ impl DaemonRuntime {
             ha_bridge,
             integrations: board_rx,
             integration_runtime,
+            admin_done,
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
             hub_parts_stop_tx,

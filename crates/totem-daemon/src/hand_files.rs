@@ -168,7 +168,7 @@ pub fn start_notes(config: &DaemonConfig) -> Vec<String> {
 /// Short sentences for `totem status` about the hub's files: files it cannot use, saved
 /// integration files changed since it read them (used at the next start), and kept copies.
 /// No sentence quotes a file's contents.
-pub fn status_notes(config: &DaemonConfig, store: Option<&ConfigStore>) -> Vec<String> {
+pub(crate) fn status_notes(config: &DaemonConfig, store: Option<&ConfigStore>, known: &crate::managed::KnownFiles) -> Vec<String> {
     let mut notes = Vec::new();
     let root = config_root(config);
     let tree = match store {
@@ -188,10 +188,10 @@ pub fn status_notes(config: &DaemonConfig, store: Option<&ConfigStore>) -> Vec<S
             ));
         }
     }
-    for id in crate::managed::changed_since_read(&config.daemon.data_dir) {
+    for id in known.changed_since_read() {
         notes.push(format!(
             "The saved settings of {} were changed by hand since the hub read them; restart the hub to use them (`totemd check` first)",
-            display_name(&id)
+            display_name(id)
         ));
     }
     let kept = kept_copies(config).len();
@@ -213,7 +213,7 @@ mod tests {
 
     impl TempDir {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("totem-hand-files-{}", uuid::Uuid::now_v7()));
+            let dir = std::env::temp_dir().join(format!("totem-hand-files-{}", getrandom::u64().unwrap()));
             std::fs::create_dir_all(&dir).expect("dir");
             Self(dir)
         }
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("rooms.toml"), "{notes:?}");
         assert!(notes[0].contains("No room"), "{notes:?}");
-        let status = status_notes(&config_in(dir.path()), None);
+        let status = status_notes(&config_in(dir.path()), None, &Default::default());
         assert!(status[0].contains("rooms are not loaded"), "{status:?}");
     }
 
