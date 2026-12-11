@@ -5,8 +5,8 @@
 //! - [`ZigbeeConfig`] expresses a deployment as one value: the adapter's name, the prefix it
 //!   owns, the MQTT topic prefix it reads, the egress rule its transport may use, the bounds
 //!   the codec enforces and the devices that must exist before readiness.
-//! - [`ZigbeeShared`] owns the two pieces of mutable state a run needs — the pure
-//!   [`ZigbeeState`] and the registry of mounted things — behind one lock.
+//! - The message pump publishes the codec state and mounted things together. Commands
+//!   read one [`ZigbeeShared`] snapshot and publish independently of the pump.
 //! - [`ZigbeeAdapter`] is the [`totem_core::Adapter`] a host mounts. Its whole job is to move
 //!   messages from a [`ZigbeeTransport`] into [`ZigbeeCodec::decode_frame`], apply the
 //!   resulting deltas, and turn an inbound request into
@@ -20,29 +20,24 @@
 //! must be able to emit has to be declared with [`ZigbeeConfig::with_declared_devices`] and
 //! pinned by the host before the bridge reports it.
 //!
-//! # Schema registration is tolerant
-//!
-//! Several descriptors this adapter speaks (`lock@1`, `motion@1`, `availability@1`) are also
-//! declared by other adapters in this workspace. Registration therefore treats a
-//! `SchemaConflict` — and a `Denied` on a Critical descriptor the host has not registered — as
-//! "the host already owns this descriptor" and keeps running, rather than failing the adapter.
+//! A conflicting or refused schema stops startup so the host sees the missing definition.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::json;
-use tokio::sync::Mutex;
+use serde_json::{json, Value};
+use tokio::sync::watch;
 
 use totem_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingDelta, ThingKey};
 use totem_adapter_sdk::totem_core::{
-    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
-    Grant, GrantEffect, GrantTarget, Path, PrincipalId, SchemaName, SchemaPattern,
+    Adapter, AdapterContext, AdapterManifest, CoreError, DeliveryClass, EgressRule, Path,
+    SchemaName, SchemaPattern,
 };
 use totem_adapter_sdk::{
-    adapter_ack_name, adapter_ack_schema, adapter_error_schema, AdapterApp, AdapterRuntime,
-    HandlerResponse, RequestContext, SdkError, SdkResult,
+    adapter_ack_name, adapter_ack_schema, AdapterApp, AdapterRuntime, HandlerResponse,
+    RequestContext, SdkError, SdkResult, ThingHandle,
 };
 
 use crate::codec::{
@@ -81,9 +76,6 @@ pub const DEFAULT_BROKER_CIDRS: &[&str] = &[
 
 /// Prefix roots an adapter must never claim as its owned subtree.
 const RESERVED_PREFIXES: &[&str] = &["/system", "/adapters", "/principals", "/agents"];
-
-/// The bus path a schema registration grant targets.
-const BUS_PATH: &str = "/system/bus";
 
 /// One device a host declares before readiness.
 ///
@@ -379,17 +371,27 @@ impl ZigbeeConfig {
     }
 }
 
-/// One mounted thing the shell tracks.
-struct MountedThing {
-    handle: totem_adapter_sdk::ThingHandle,
-    last: Option<serde_json::Value>,
+/// Mounts are shared unchanged across ordinary device reports.
+#[derive(Clone, Default)]
+struct Snapshot {
+    pure: ZigbeeState,
+    mounted: Arc<BTreeMap<ThingKey, ThingHandle>>,
+    replay: Option<BTreeMap<ThingKey, Value>>,
 }
 
-/// The two pieces of mutable state one run needs.
-#[derive(Default)]
-struct ShellState {
-    pure: ZigbeeState,
-    mounted: BTreeMap<String, MountedThing>,
+/// Keep successful emits local on the hot path. Hand them back on shutdown or
+/// cancellation so a restarted pump still suppresses retained duplicates.
+struct Pump {
+    updates: watch::Sender<Arc<Snapshot>>,
+    last: BTreeMap<ThingKey, Value>,
+}
+
+impl Drop for Pump {
+    fn drop(&mut self) {
+        self.updates.send_modify(|current| {
+            Arc::make_mut(current).replay = Some(std::mem::take(&mut self.last));
+        });
+    }
 }
 
 /// State shared by the run loop and every request handler.
@@ -397,7 +399,7 @@ pub struct ZigbeeShared {
     codec: ZigbeeCodec,
     transport: Arc<dyn ZigbeeTransport>,
     publish_timeout: Duration,
-    shell: Mutex<ShellState>,
+    snapshot: watch::Receiver<Arc<Snapshot>>,
 }
 
 impl ZigbeeShared {
@@ -415,12 +417,14 @@ impl ZigbeeShared {
 
     /// A snapshot of the pure state, for tests and hosts that inspect it.
     pub async fn state(&self) -> ZigbeeState {
-        self.shell.lock().await.pure.clone()
+        let snapshot = self.snapshot.borrow().clone();
+        snapshot.pure.clone()
     }
 
     /// The keys currently mounted, in sorted order.
     pub async fn mounted_keys(&self) -> Vec<String> {
-        self.shell.lock().await.mounted.keys().cloned().collect()
+        let snapshot = self.snapshot.borrow().clone();
+        snapshot.mounted.keys().map(ToString::to_string).collect()
     }
 }
 
@@ -441,54 +445,38 @@ impl ZigbeeAdapter {
     /// cannot be mounted.
     pub fn new(config: ZigbeeConfig, transport: Arc<dyn ZigbeeTransport>) -> SdkResult<Self> {
         let codec = config.codec()?;
+        let (updates, snapshot) = watch::channel(Arc::new(Snapshot {
+            replay: Some(BTreeMap::new()),
+            ..Snapshot::default()
+        }));
         let shared = ZigbeeShared {
             codec,
             transport,
             publish_timeout: config.publish_timeout,
-            shell: Mutex::new(ShellState::default()),
+            snapshot,
         };
-
-        let principal = PrincipalId::new(format!("/adapters/{}", config.name.trim()))?;
-        let bus_path = Path::new(BUS_PATH)?;
 
         let mut builder = AdapterApp::builder(config.name.trim(), config.owned_prefix.as_str())?
             .version(env!("CARGO_PKG_VERSION"))
             .egress(config.egress_rule.clone())
+            .register_schemas(zigbee_schemas())
+            .register_schema(adapter_ack_schema())
             .emit_schemas(emitted_schema_names())
             .emit_schema(adapter_ack_name())
             .accept_schemas(command_schema_names())
             .request_delivery(DeliveryClass::Reliable { capacity: 64 })
             .with_state(shared);
 
-        for schema in zigbee_schemas() {
-            builder = builder.grant(register_schema_grant(
-                &principal,
-                &bus_path,
-                schema.name.clone(),
-            ));
-        }
-        for schema in [adapter_ack_schema(), adapter_error_schema()] {
-            builder = builder.grant(register_schema_grant(
-                &principal,
-                &bus_path,
-                schema.name.clone(),
-            ));
-        }
-
         for (path, emitted, accepted) in config.declared_things()? {
             builder = builder.mount_thing(path, emitted, accepted)?;
         }
 
         let app = builder
-            .on_init(|rt: AdapterRuntime<ZigbeeShared>| async move {
-                register_descriptors(&rt)?;
-                Ok(())
-            })
-            .on_run(|rt: AdapterRuntime<ZigbeeShared>| async move { pump(rt).await })
+            .on_run(move |rt| pump(rt, updates.clone()))
             .on_request_json(
                 format!("{}/**", config.owned_prefix.trim_end_matches('/')),
                 SchemaPattern::Any,
-                |req: RequestContext<ZigbeeShared>| async move { handle_command(req).await },
+                handle_command,
             )?
             .build()?;
 
@@ -533,7 +521,7 @@ impl Adapter for ZigbeeAdapter {
     async fn run(
         &self,
         ctx: AdapterContext,
-        shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
         self.app.run(ctx, shutdown).await
     }
@@ -549,26 +537,6 @@ pub fn build_zigbee_adapter(
     transport: Arc<dyn ZigbeeTransport>,
 ) -> SdkResult<ZigbeeAdapter> {
     ZigbeeAdapter::new(config, transport)
-}
-
-/// A `RegisterSchema` grant on the bus path for one descriptor.
-fn register_schema_grant(principal: &PrincipalId, bus_path: &Path, schema: SchemaName) -> Grant {
-    Grant::new(
-        principal.clone(),
-        BusAction::RegisterSchema,
-        GrantTarget::ExactPath(bus_path.clone()),
-        SchemaPattern::Exact(schema),
-        GrantEffect::Allow,
-        PrincipalId::root(),
-    )
-    .with_follow_new(true)
-}
-
-/// Registers every definition this integration speaks. One that another part of the hub
-/// defines differently, or that the hub refuses and does not hold yet, stops the integration
-/// with a reason naming it, instead of leaving it running half working.
-fn register_descriptors(rt: &AdapterRuntime<ZigbeeShared>) -> Result<(), CoreError> {
-    totem_adapter_sdk::register_definitions(rt.ctx(), zigbee_schemas().into_iter().chain([adapter_ack_schema(), adapter_error_schema()]))
 }
 
 /// Why the hub cannot reach the MQTT broker Zigbee2MQTT uses, in words a person can act on.
@@ -599,8 +567,24 @@ fn broker_reason(err: &ZigbeeTransportError) -> &'static str {
 }
 
 /// Reads messages off the transport and applies the deltas they imply.
-async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
-    let shared = rt.state_arc();
+async fn pump(
+    rt: AdapterRuntime<ZigbeeShared>,
+    updates: watch::Sender<Arc<Snapshot>>,
+) -> SdkResult<()> {
+    let shared = rt.state();
+    // The SDK can start a new run while the previous runner is being cancelled.
+    let mut previous = shared.snapshot.clone();
+    previous
+        .wait_for(|s| s.replay.is_some())
+        .await
+        .expect("pump owns the sender");
+    let mut last = None;
+    updates.send_modify(|current| last = Arc::make_mut(current).replay.take());
+    let Some(last) = last else {
+        return Err(SdkError::Protocol("Zigbee pump already running".into()));
+    };
+    let mut pump = Pump { updates, last };
+    let mut snapshot = shared.snapshot.borrow().clone();
     for filter in shared.codec.subscription_filters() {
         if let Err(err) = shared.transport.subscribe(&filter).await {
             tracing::warn!(filter = %filter, error = %err, "The Zigbee server refused to send its updates");
@@ -617,31 +601,40 @@ async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
                 }
             }
             message = shared.transport.next_message() => {
-                let Some(message) = message else {
-                    tracing::warn!("The connection to the Zigbee server closed; Zigbee stops until the hub reconnects");
-                    break;
-                };
                 let message = match message {
-                    Ok(message) => {
-                        rt.connected();
-                        message
+                    None => {
+                        tracing::warn!("The connection to the Zigbee server closed; Zigbee stops until the hub reconnects");
+                        break;
                     }
-                    Err(err) => {
+                    Some(Ok(message)) => message,
+                    Some(Err(err)) => {
                         tracing::warn!(error = %err, "The connection to the Zigbee server failed");
                         rt.not_connected(broker_reason(&err));
                         continue;
                     }
                 };
+                rt.connected();
                 let frame = ZigbeeFrame {
                     topic: message.topic,
                     payload: message.payload,
                     retained: message.retained,
                 };
-                let mut shell = shared.shell.lock().await;
-                match shared.codec.decode_frame(&shell.pure, frame) {
-                    Ok((next, deltas)) => {
-                        shell.pure = next;
-                        apply_deltas(&rt, &mut shell, &deltas);
+                match shared.codec.decode_frame(&snapshot.pure, frame) {
+                    Ok((pure, deltas)) => {
+                        let mut next = Snapshot {
+                            pure,
+                            mounted: snapshot.mounted.clone(),
+                            replay: None,
+                        };
+                        for delta in &deltas {
+                            update_mount(&rt, &mut next, &mut pump.last, delta);
+                        }
+                        // A handler reacting to the first fact must see the whole batch.
+                        snapshot = Arc::new(next);
+                        pump.updates.send_replace(snapshot.clone());
+                        for delta in deltas {
+                            emit_delta(&snapshot, &mut pump.last, delta);
+                        }
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "zigbee frame rejected");
@@ -653,120 +646,88 @@ async fn pump(rt: AdapterRuntime<ZigbeeShared>) -> SdkResult<()> {
     Ok(())
 }
 
-/// Applies one batch of deltas, mounting things on first sight and suppressing unchanged state.
-fn apply_deltas(rt: &AdapterRuntime<ZigbeeShared>, shell: &mut ShellState, deltas: &[ThingDelta]) {
-    for delta in deltas {
-        match delta {
-            ThingDelta::Upsert {
-                key,
-                schemas,
-                state,
-            } => {
-                let Some(primary) = schemas.first() else {
-                    continue;
-                };
-                let Ok(schema_name) = SchemaName::parse(primary.as_str()) else {
-                    continue;
-                };
-                let Some(mounted) = ensure_mounted(rt, shell, key, schemas) else {
-                    continue;
-                };
-                if mounted.last.as_ref() == Some(state) {
-                    continue;
-                }
-                match mounted.handle.emit(schema_name, state.clone()) {
-                    Ok(_) => mounted.last = Some(state.clone()),
-                    Err(err) => {
-                        tracing::warn!(
-                            key = %key,
-                            error = %err,
-                            "The hub refused a Zigbee update: a protected device must be approved on the hub first"
-                        );
-                    }
-                }
-            }
-            ThingDelta::Emit {
-                key,
-                schema,
-                payload,
-            } => {
-                let Ok(schema_name) = SchemaName::parse(schema.as_str()) else {
-                    continue;
-                };
-                let Some(mounted) = ensure_mounted(rt, shell, key, std::slice::from_ref(schema))
-                else {
-                    continue;
-                };
-                if let Err(err) = mounted.handle.emit(schema_name, payload.clone()) {
-                    tracing::warn!(key = %key, error = %err, "The hub refused a Zigbee event");
-                }
-            }
-            ThingDelta::Remove { key } => {
-                shell.mounted.remove(key.as_str());
-            }
+fn update_mount(
+    rt: &AdapterRuntime<ZigbeeShared>,
+    next: &mut Snapshot,
+    last: &mut BTreeMap<ThingKey, Value>,
+    delta: &ThingDelta,
+) {
+    let key = delta.key();
+    let schemas = match delta {
+        ThingDelta::Remove { .. } => {
+            last.remove(key);
+            Arc::make_mut(&mut next.mounted).remove(key);
+            return;
+        }
+        ThingDelta::Upsert { schemas, .. } => schemas.as_slice(),
+        ThingDelta::Emit { schema, .. } => std::slice::from_ref(schema),
+    };
+    if next.mounted.contains_key(key) {
+        return;
+    }
+    let Ok(emitted) = schemas
+        .iter()
+        .map(|tag| SchemaName::parse(tag.as_str()))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return;
+    };
+    if emitted.is_empty() {
+        return;
+    }
+    let accepted = accepted_schemas(key, &emitted);
+    let prefix = rt.ctx().manifest().owned_prefix.as_str();
+    let path = format!("{}/{key}", prefix.trim_end_matches('/'));
+    match rt.mount_thing(path, emitted, accepted) {
+        Ok(handle) => {
+            Arc::make_mut(&mut next.mounted).insert(key.clone(), handle);
+        }
+        Err(err) => {
+            tracing::warn!(key = %key, error = %err, "Could not add a Zigbee device to the hub")
         }
     }
 }
 
-/// Mounts `key` on first sight and returns its tracked thing.
-fn ensure_mounted<'a>(
-    rt: &AdapterRuntime<ZigbeeShared>,
-    shell: &'a mut ShellState,
-    key: &ThingKey,
-    schemas: &[SchemaTag],
-) -> Option<&'a mut MountedThing> {
-    if !shell.mounted.contains_key(key.as_str()) {
-        let emitted: Vec<SchemaName> = schemas
-            .iter()
-            .filter_map(|tag| SchemaName::parse(tag.as_str()).ok())
-            .collect();
-        if emitted.is_empty() {
-            return None;
+fn emit_delta(snapshot: &Snapshot, last: &mut BTreeMap<ThingKey, Value>, delta: ThingDelta) {
+    let key = delta.key();
+    let Some(handle) = snapshot.mounted.get(key) else {
+        return;
+    };
+    let (tag, payload) = match &delta {
+        ThingDelta::Upsert { schemas, state, .. } if last.get(key) != Some(state) => {
+            (schemas.first(), state)
         }
-        let accepted = accepted_schemas(key, &emitted);
-        let path = thing_path(rt, key)?;
-        match rt.mount_thing(path, emitted, accepted) {
-            Ok(handle) => {
-                shell.mounted.insert(
-                    key.as_str().to_string(),
-                    MountedThing { handle, last: None },
-                );
-            }
-            Err(err) => {
-                tracing::warn!(key = %key, error = %err, "Could not add a Zigbee device to the hub");
-                return None;
-            }
+        ThingDelta::Emit {
+            schema, payload, ..
+        } => (Some(schema), payload),
+        _ => return,
+    };
+    let Some(schema) = tag.and_then(|tag| SchemaName::parse(tag.as_str()).ok()) else {
+        return;
+    };
+    match (handle.emit(schema, payload.clone()), delta) {
+        (Ok(_), ThingDelta::Upsert { key, state, .. }) => {
+            last.insert(key, state);
         }
+        (Err(err), ThingDelta::Upsert { key, .. }) => tracing::warn!(
+            key = %key, error = %err,
+            "The hub refused a Zigbee update: a protected device must be approved on the hub first"
+        ),
+        (Err(err), ThingDelta::Emit { key, .. }) => {
+            tracing::warn!(key = %key, error = %err, "The hub refused a Zigbee event");
+        }
+        _ => {}
     }
-    shell.mounted.get_mut(key.as_str())
 }
 
 /// The schemas a thing accepts a command on.
 fn accepted_schemas(key: &ThingKey, emitted: &[SchemaName]) -> Vec<SchemaName> {
-    let Some((_, capability)) = parse_capability_key(key) else {
-        return Vec::new();
-    };
-    if !capability.is_commandable() {
-        return Vec::new();
-    }
-    let schema = SchemaName::parse(capability.schema_tag()).ok();
-    match schema {
-        Some(schema) if emitted.contains(&schema) => vec![schema],
-        _ => Vec::new(),
-    }
-}
-
-/// The absolute path of one thing under the adapter's owned prefix.
-fn thing_path(rt: &AdapterRuntime<ZigbeeShared>, key: &ThingKey) -> Option<String> {
-    let prefix = rt
-        .ctx()
-        .manifest()
-        .owned_prefix
-        .as_str()
-        .trim_end_matches('/');
-    let path = format!("{prefix}/{key}");
-    Path::new(path.as_str()).ok()?;
-    Some(path)
+    parse_capability_key(key)
+        .filter(|(_, capability)| capability.is_commandable())
+        .and_then(|(_, capability)| SchemaName::parse(capability.schema_tag()).ok())
+        .filter(|schema| emitted.contains(schema))
+        .into_iter()
+        .collect()
 }
 
 /// Recovers the relative key of an inbound request path.
@@ -781,15 +742,9 @@ fn key_from_path(prefix: &str, path: &str) -> Option<ThingKey> {
 
 /// Turns one inbound request into a publish, or into a correlated error.
 async fn handle_command(req: RequestContext<ZigbeeShared>) -> SdkResult<HandlerResponse> {
-    let shared = req.state_arc();
-    let prefix = req
-        .runtime
-        .ctx()
-        .manifest()
-        .owned_prefix
-        .as_str()
-        .to_string();
-    let key = key_from_path(&prefix, req.path().as_str())
+    let shared = req.state();
+    let prefix = req.runtime.ctx().manifest().owned_prefix.as_str();
+    let key = key_from_path(prefix, req.path().as_str())
         .ok_or_else(|| SdkError::handler("invalid_key", "request path names no thing"))?;
     let command = ZigbeeCommand {
         schema: SchemaTag::new(req.schema().as_str())
@@ -798,8 +753,8 @@ async fn handle_command(req: RequestContext<ZigbeeShared>) -> SdkResult<HandlerR
     };
 
     let frame = {
-        let shell = shared.shell.lock().await;
-        if !shell.mounted.contains_key(key.as_str()) {
+        let snapshot = shared.snapshot.borrow().clone();
+        if !snapshot.mounted.contains_key(&key) {
             return Err(SdkError::handler(
                 "unknown_thing",
                 format!("thing '{key}' is not mounted"),
@@ -807,7 +762,7 @@ async fn handle_command(req: RequestContext<ZigbeeShared>) -> SdkResult<HandlerR
         }
         shared
             .codec
-            .encode_command(&shell.pure, &key, command)
+            .encode_command(&snapshot.pure, &key, command)
             .map_err(|err| SdkError::handler(algebra_code(&err), err.to_string()))?
     };
 
