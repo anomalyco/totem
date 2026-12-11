@@ -34,9 +34,6 @@ const FRESH_TIMER_PATH: &str = "/helpers/brew";
 /// Path the synthetic clock schedule emits its ticks on.
 const CLOCK_PATH: &str = "/clock/tick";
 
-/// Short bounded settle time: long enough for an already-emitted tick to be processed by the
-/// adapter's observer subscription, short enough to keep the suite fast.
-const SETTLE: Duration = Duration::from_millis(250);
 /// Short bounded quiet window for "nothing must arrive" assertions.
 const QUIET: Duration = Duration::from_millis(400);
 
@@ -187,11 +184,6 @@ fn assert_sink_triggered(payload: &Value) {
     );
 }
 
-/// Gives an already-emitted event a bounded moment to reach its subscriber.
-async fn settle() {
-    tokio::time::sleep(SETTLE).await;
-}
-
 // ---------------------------------------------------------------------------
 // 1. Initial state
 // ---------------------------------------------------------------------------
@@ -278,12 +270,9 @@ async fn timer_start_pause_resume_lifecycle() {
 async fn timer_finish_emits_timer_finished_and_triggers_a_downstream_subscriber() {
     let harness = harness_with_sink().await.expect("harness with sink");
 
-    state_response(
-        &send(&harness, TIMER_PATH, TimerAction::Start, None)
-            .await
-            .expect("start request"),
-    );
-    let before_finish = Utc::now();
+    let start = send(&harness, TIMER_PATH, TimerAction::Start, None).await.expect("start request");
+    state_response(&start);
+    let before_finish = start.timestamp;
     state_response(
         &send(&harness, TIMER_PATH, TimerAction::Finish, None)
             .await
@@ -432,16 +421,12 @@ async fn timer_rejects_invalid_transitions() {
 async fn timer_advances_on_clock_ticks_and_finishes_when_time_runs_out() {
     let harness = harness_with_sink().await.expect("harness with sink");
 
-    state_response(
-        &send(&harness, TIMER_PATH, TimerAction::Start, None)
-            .await
-            .expect("start request"),
-    );
+    let start = send(&harness, TIMER_PATH, TimerAction::Start, None).await.expect("start request");
+    state_response(&start);
 
     // Half-way through the 60s run: still active, no completion.
-    let half_way = Utc::now() + ChronoDuration::seconds(30);
+    let half_way = start.timestamp + ChronoDuration::seconds(30);
     common::emit_tick_at(&harness, CLOCK_PATH, half_way, 1).expect("tick at +30s");
-    settle().await;
     common::assert_no_fact(&harness, TIMER_PATH, timer_finished(), QUIET).await;
     assert_eq!(
         phase(&retained_state(&harness, TIMER_PATH)),
@@ -450,7 +435,7 @@ async fn timer_advances_on_clock_ticks_and_finishes_when_time_runs_out() {
     );
 
     // Well past the deadline: the timer finishes and the downstream subscriber triggers.
-    let past_deadline = Utc::now() + ChronoDuration::seconds(120);
+    let past_deadline = start.timestamp + ChronoDuration::seconds(120);
     common::emit_tick_at(&harness, CLOCK_PATH, past_deadline, 2).expect("tick at +120s");
 
     let finished = common::expect_fact(&harness, TIMER_PATH, timer_finished()).await;
@@ -484,17 +469,14 @@ async fn timer_advances_on_clock_ticks_and_finishes_when_time_runs_out() {
 async fn timer_does_not_rewind_on_a_backwards_tick() {
     let harness = harness_with_sink().await.expect("harness with sink");
 
-    state_response(
-        &send(&harness, TIMER_PATH, TimerAction::Start, None)
-            .await
-            .expect("start request"),
-    );
+    let start = send(&harness, TIMER_PATH, TimerAction::Start, None).await.expect("start request");
+    state_response(&start);
 
     // Finish the run with a tick far past the deadline.
     common::emit_tick_at(
         &harness,
         CLOCK_PATH,
-        Utc::now() + ChronoDuration::seconds(120),
+        start.timestamp + ChronoDuration::seconds(120),
         1,
     )
     .expect("tick at +120s");
@@ -509,11 +491,10 @@ async fn timer_does_not_rewind_on_a_backwards_tick() {
     common::emit_tick_at(
         &harness,
         CLOCK_PATH,
-        Utc::now() - ChronoDuration::seconds(3_600),
+        start.timestamp - ChronoDuration::seconds(3_600),
         2,
     )
     .expect("backwards tick");
-    settle().await;
 
     common::assert_no_fact(&harness, TIMER_PATH, timer_finished(), QUIET).await;
     common::assert_no_fact(&harness, SINK_PATH, switch(), QUIET).await;
@@ -579,11 +560,8 @@ async fn timer_emits_no_state_fact_on_every_tick() {
     let harness = harness_with_sink().await.expect("harness with sink");
 
     // The lifecycle change emits exactly one state Fact, which this consumes.
-    state_response(
-        &send(&harness, TIMER_PATH, TimerAction::Start, None)
-            .await
-            .expect("start request"),
-    );
+    let start = send(&harness, TIMER_PATH, TimerAction::Start, None).await.expect("start request");
+    state_response(&start);
     harness.drain_events();
 
     // Five ticks, each well inside the 60s run: none changes the phase, so none may emit.
@@ -591,12 +569,11 @@ async fn timer_emits_no_state_fact_on_every_tick() {
         common::emit_tick_at(
             &harness,
             CLOCK_PATH,
-            Utc::now() + ChronoDuration::seconds(5 * sequence),
+            start.timestamp + ChronoDuration::seconds(5 * sequence),
             sequence as u64,
         )
         .expect("tick inside the duration");
     }
-    settle().await;
 
     // Asserted: ZERO further helper.timer@1 Facts (and zero timer.finished@1 Facts) after the
     // single start Fact, i.e. the timer never spams one state Fact per tick.
@@ -608,7 +585,7 @@ async fn timer_emits_no_state_fact_on_every_tick() {
     common::emit_tick_at(
         &harness,
         CLOCK_PATH,
-        Utc::now() + ChronoDuration::seconds(120),
+        start.timestamp + ChronoDuration::seconds(120),
         6,
     )
     .expect("tick past the deadline");

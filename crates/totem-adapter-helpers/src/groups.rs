@@ -36,12 +36,7 @@
 //!   triggering event. A member Fact that arrives with an exhausted hop budget therefore
 //!   cannot produce a group Fact at all — the bus refuses it — which is the intended
 //!   fail-closed outcome: a group may never launder a spent hop budget into a fresh one.
-//! - **Compute, compare and emit under one lock.** The observer holds the group mutex for the
-//!   whole update — apply the member Fact, recompute, compare with `last_emitted`, emit, and
-//!   only then record `last_emitted` — so no two tasks can emit the same snapshot and no
-//!   stale retained Fact can survive a failed emit. Emitting is synchronous and
-//!   non-blocking and the bus never re-enters adapter code, so holding the guard across it is
-//!   safe; the guard is never held across an `.await`.
+//! - The engine compares and publishes each snapshot in order, recording successful emits only.
 //! - **Cycle guard.** A group never fans out to its own path, and the whole group graph is
 //!   proven acyclic at startup by [`crate::config::validate_group_graph`]. Forwarded member
 //!   Requests inherit the caller's causality, so `totem-core`'s hop budget, `visited_buses`
@@ -70,7 +65,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use crate::store::{Helper, HelperStore};
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -777,10 +772,7 @@ impl MemberState {
     }
 }
 
-/// Shared mutable state of one group, guarded by a [`Mutex`].
-///
-/// `last_emitted` is stored under the same lock that computes the next payload, so two
-/// observer tasks can never both decide to emit the same snapshot.
+/// State of one group, owned by the engine.
 #[derive(Debug, Default)]
 struct GroupState {
     /// One entry per configured member, in configuration order.
@@ -1188,9 +1180,7 @@ fn snapshot_payload(kind: GroupKind, members: &[MemberState]) -> Option<Value> {
 ///
 /// This function is deliberately pure: it does **not** record the payload. The caller must
 /// emit first and only then call [`mark_emitted`], so a failed emit never suppresses the
-/// retry that would publish the snapshot the group still owes its subscribers. Comparing
-/// under the same lock the caller holds for the whole update is what guarantees a given
-/// snapshot is emitted by exactly one task.
+/// retry that would publish the snapshot the group still owes its subscribers.
 fn next_payload(state: &GroupState, kind: GroupKind) -> Option<Value> {
     let payload = snapshot_payload(kind, &state.members)?;
     if state.last_emitted.as_ref() == Some(&payload) {
@@ -1217,7 +1207,7 @@ fn next_switch(state: &GroupState, kind: GroupKind) -> Option<bool> {
 
 /// Records `payload` as the snapshot most recently emitted successfully.
 ///
-/// Called only after the emit returned `Ok`, while the group lock is still held, so
+/// Called only after the emit returned `Ok`, so
 /// `last_emitted` can never claim a Fact that never reached the bus.
 fn mark_emitted(state: &mut GroupState, payload: Value) {
     state.last_emitted = Some(payload);
@@ -1267,7 +1257,7 @@ fn apply_fact(state: &mut GroupState, target: &ObserverTarget, event: &Event) {
 /// Returns `None` when a token cannot be minted or the session cannot be opened, in which
 /// case every member that still needs resolving is reported as not mounted. Minting exactly
 /// one token per fan-out (instead of one per member) keeps a fan-out from minting a token per
-/// member and keeps the minting outside the group mutex.
+/// member and keeps the minting outside the engine.
 fn open_resolver(ctx: &AdapterContext) -> Option<PrincipalSession> {
     let token = ctx
         .mint_stream_token(
@@ -1589,7 +1579,7 @@ async fn run_fanout_job(job: FanoutJob) -> MemberOutcome {
 /// per-principal pending-request cap.
 async fn handle_command(
     req: RequestContext<()>,
-    state: Arc<Mutex<GroupState>>,
+    state: Arc<Helper<GroupState>>,
     group_path: Path,
     command: CommandKind,
     fanout: Arc<Semaphore>,
@@ -1614,81 +1604,69 @@ async fn handle_command(
         .checked_add(Duration::from_millis(deadline_ms))
         .unwrap_or(started);
 
-    let mut outcomes: Vec<MemberOutcome> = Vec::new();
-    let mut jobs: Vec<FanoutJob> = Vec::new();
-    let mut unresolved: Vec<(usize, Path)> = Vec::new();
-    {
-        let guard = state.lock();
-        let (targets, skipped) = fanout_plan(&guard.members, &group_path, command);
+    let path = group_path.clone();
+    let (mut outcomes, targets) = state
+        .update(move |group, _| {
+            let (targets, skipped) = fanout_plan(&group.members, &path, command);
+            let outcomes: Vec<_> = skipped
+                .into_iter()
+                .filter_map(|(index, reason)| {
+                    Some(MemberOutcome::skipped(group.members.get(index)?.path.as_str(), reason))
+                })
+                .collect();
+            let targets: Vec<_> = targets
+                .into_iter()
+                .filter_map(|index| {
+                    let member = group.members.get(index)?;
+                    Some((index, member.path.clone(), member.thing_id))
+                })
+                .collect();
+            Ok((outcomes, targets))
+        })
+        .await?;
 
-        for (index, reason) in skipped {
-            if let Some(member) = guard.members.get(index) {
-                outcomes.push(MemberOutcome::skipped(member.path.as_str(), reason));
+    // Resolve outside the engine. A fan-out can call another helper on this adapter.
+    let mut jobs = Vec::new();
+    let mut resolved = Vec::new();
+    let mut resolver = None;
+    for (index, path, known) in targets {
+        let thing_id = match known {
+            Some(id) => id,
+            None => {
+                let session = resolver.get_or_insert_with(|| open_resolver(&ctx));
+                let Some(id) = session.as_ref().and_then(|s| s.resolve_path(&path)) else {
+                    outcomes.push(MemberOutcome::failed(path.as_str(), NOT_MOUNTED));
+                    continue;
+                };
+                resolved.push((index, id));
+                id
             }
-        }
-
-        for index in targets {
-            let Some(member) = guard.members.get(index) else {
-                continue;
-            };
-            match member.thing_id {
-                Some(thing_id) => jobs.push(FanoutJob {
-                    path: member.path.clone(),
-                    thing_id,
-                    schema: schema.clone(),
-                    payload: payload.clone(),
-                    ctx: ctx.clone(),
-                    parent: parent.clone(),
-                    principal: principal.clone(),
-                    origin,
-                    deadline_ms,
-                    permits: Arc::clone(&fanout),
-                    attempted: Arc::new(AtomicBool::new(false)),
-                }),
-                // Resolving needs the bus, so the paths are collected here and resolved
-                // outside the group mutex: no token is ever minted under the lock.
-                None => unresolved.push((index, member.path.clone())),
-            }
-        }
+        };
+        jobs.push(FanoutJob {
+            path,
+            thing_id,
+            schema: schema.clone(),
+            payload: payload.clone(),
+            ctx: ctx.clone(),
+            parent: parent.clone(),
+            principal: principal.clone(),
+            origin,
+            deadline_ms,
+            permits: Arc::clone(&fanout),
+            attempted: Arc::new(AtomicBool::new(false)),
+        });
     }
-
-    if !unresolved.is_empty() {
-        // At most one stream token per fan-out, minted outside the lock.
-        let resolver = open_resolver(&ctx);
-        let resolved: Vec<(usize, Option<ThingId>)> = unresolved
-            .iter()
-            .map(|(index, path)| (*index, resolver.as_ref().and_then(|s| s.resolve_path(path))))
-            .collect();
-
-        // Short second lock: write the resolved identities back so later fan-outs and the
-        // observer share them.
-        {
-            let mut guard = state.lock();
-            for (index, thing_id) in &resolved {
-                if let (Some(member), Some(thing_id)) = (guard.members.get_mut(*index), *thing_id) {
-                    member.thing_id = Some(thing_id);
+    if !resolved.is_empty() {
+        state
+            .update(move |group, _| {
+                for (index, id) in resolved {
+                    if let Some(member) = group.members.get_mut(index) {
+                        member.thing_id.get_or_insert(id);
+                    }
                 }
-            }
-        }
-
-        for ((_, path), (_, thing_id)) in unresolved.into_iter().zip(resolved) {
-            match thing_id {
-                Some(thing_id) => jobs.push(FanoutJob {
-                    path,
-                    thing_id,
-                    schema: schema.clone(),
-                    payload: payload.clone(),
-                    ctx: ctx.clone(),
-                    parent: parent.clone(),
-                    principal: principal.clone(),
-                    origin,
-                    deadline_ms,
-                    permits: Arc::clone(&fanout),
-                    attempted: Arc::new(AtomicBool::new(false)),
-                }),
-                None => outcomes.push(MemberOutcome::failed(path.as_str(), NOT_MOUNTED)),
-            }
-        }
+                Ok(())
+            })
+            .await?;
     }
 
     let mut set: JoinSet<MemberOutcome> = JoinSet::new();
@@ -1757,7 +1735,7 @@ async fn handle_command(
 /// Observes one `(member path, schema)` pair and keeps the group Fact up to date.
 async fn observe(
     rt: AdapterRuntime<()>,
-    state: Arc<Mutex<GroupState>>,
+    state: Arc<Helper<GroupState>>,
     kind: GroupKind,
     group_path: Path,
     target: ObserverTarget,
@@ -1801,45 +1779,42 @@ async fn observe(
                 if delivery.event.kind != EventKind::Fact {
                     continue;
                 }
-                // The group lock is held for the WHOLE update: apply the member Fact,
-                // recompute the aggregate, build and compare the payload, emit, and only then
-                // record `last_emitted`. Emitting is synchronous and non-blocking and the bus
-                // never calls back into adapter code, so nothing can deadlock here; the guard
-                // is dropped before the next `.await` on the subscription.
-                let mut guard = state.lock();
-                apply_fact(&mut guard, &target, &delivery.event);
-                if let Some(payload) = next_payload(&guard, kind) {
-                    // Derived from the member Fact, never a fresh root: `trace_id`,
-                    // `caused_by`, the remaining hop budget, `visited_buses` and monotonic
-                    // provenance all flow through, so a tainted-LLM member Fact stays tainted
-                    // and a `deny_tainted_llm` grant downstream still matches.
-                    match thing.emit_caused_by(&delivery.event, kind.state_schema(), payload.clone())
-                    {
-                        Ok(_) => mark_emitted(&mut guard, payload),
-                        Err(err) => tracing::warn!(
-                            group = %group_path,
-                            member = %target.path,
-                            error = %err,
-                            "Could not publish a group's state"
-                        ),
+                let (thing, target, group_path) = (thing.clone(), target.clone(), group_path.clone());
+                state.update(move |guard, _| {
+                    apply_fact(guard, &target, &delivery.event);
+                    if let Some(payload) = next_payload(guard, kind) {
+                        // Derived from the member Fact, never a fresh root: `trace_id`,
+                        // `caused_by`, the remaining hop budget, `visited_buses` and monotonic
+                        // provenance all flow through, so a tainted-LLM member Fact stays tainted
+                        // and a `deny_tainted_llm` grant downstream still matches.
+                        match thing.emit_caused_by(&delivery.event, kind.state_schema(), payload.clone())
+                        {
+                            Ok(_) => mark_emitted(guard, payload),
+                            Err(err) => tracing::warn!(
+                                group = %group_path,
+                                member = %target.path,
+                                error = %err,
+                                "Could not publish a group's state"
+                            ),
+                        }
                     }
-                }
-                if let Some(on) = next_switch(&guard, kind) {
-                    match thing.emit_caused_by(
-                        &delivery.event,
-                        sdk_schemas::switch(),
-                        serde_json::json!({ "on": on }),
-                    ) {
-                        Ok(_) => guard.last_switch = Some(on),
-                        Err(err) => tracing::warn!(
-                            group = %group_path,
-                            member = %target.path,
-                            error = %err,
-                            "Could not say whether a group is on"
-                        ),
+                    if let Some(on) = next_switch(guard, kind) {
+                        match thing.emit_caused_by(
+                            &delivery.event,
+                            sdk_schemas::switch(),
+                            serde_json::json!({ "on": on }),
+                        ) {
+                            Ok(_) => guard.last_switch = Some(on),
+                            Err(err) => tracing::warn!(
+                                group = %group_path,
+                                member = %target.path,
+                                error = %err,
+                                "Could not say whether a group is on"
+                            ),
+                        }
                     }
-                }
-                drop(guard);
+                    Ok(())
+                }).await?;
             }
         }
     }
@@ -1906,6 +1881,7 @@ pub fn install_with_limiter(
     builder: AdapterAppBuilder,
     cfg: &GroupConfig,
     fanout: Arc<Semaphore>,
+    store: &Arc<HelperStore>,
 ) -> SdkResult<AdapterAppBuilder> {
     if cfg.members.len() > MAX_GROUP_MEMBERS {
         return Err(HelpersError::TooMany {
@@ -1918,16 +1894,8 @@ pub fn install_with_limiter(
 
     let group_path = parse_path(&cfg.path)?;
     let kind = cfg.kind;
-    // The member states never change after install, so everything derived from them is
-    // computed before the state is wrapped in its mutex: no lock is needed to plan routes
-    // or grants.
     let members = member_states(cfg)?;
     let targets = observer_targets(&members);
-    let state = Arc::new(Mutex::new(GroupState {
-        members,
-        last_emitted: None,
-        last_switch: None,
-    }));
 
     let (emitted, accepted) = match kind {
         // A switchable group also says whether it is on, the way a switch does: see
@@ -1958,8 +1926,7 @@ pub fn install_with_limiter(
         // or a read-only leaf, is never sent a Request and so can never answer with an error,
         // and asking for the grant anyway would widen this adapter's privileges for nothing.
         {
-            let guard = state.lock();
-            for path in commandable_paths(&guard.members, &group_path, kind) {
+            for path in commandable_paths(&members, &group_path, kind) {
                 builder = builder.allow_receive(
                     path.as_str(),
                     SchemaPattern::Exact(sdk_schemas::adapter_error()),
@@ -1970,20 +1937,18 @@ pub fn install_with_limiter(
             // member and a read-only leaf never get a `switch@1` grant, and a member with no
             // level schema never gets a `brightness@1` grant, so it is reported as skipped
             // instead of commanded.
-            for path in command_target_paths(&guard.members, &group_path, CommandKind::Switch) {
+            for path in command_target_paths(&members, &group_path, CommandKind::Switch) {
                 builder = builder.grant(fanout_request_grant(&path, sdk_schemas::switch())?);
             }
             if kind == GroupKind::Light {
-                for path in
-                    command_target_paths(&guard.members, &group_path, CommandKind::Brightness)
-                {
-                    builder =
-                        builder.grant(fanout_request_grant(&path, sdk_schemas::brightness())?);
+                for path in command_target_paths(&members, &group_path, CommandKind::Brightness) {
+                    builder = builder.grant(fanout_request_grant(&path, sdk_schemas::brightness())?);
                 }
             }
         }
     }
 
+    let state = store.helper(&cfg.path, GroupState { members, ..GroupState::default() });
     let init_state = Arc::clone(&state);
     let init_path = group_path.clone();
     builder = builder.on_init(move |rt: AdapterRuntime<()>| {
@@ -2001,19 +1966,21 @@ pub fn install_with_limiter(
             // member Fact arrives: this is exactly what a new subscriber sees first. This
             // initial Fact is the one Fact a group emits as a plain root: it has no
             // triggering event to be derived from.
-            let mut guard = state.lock();
-            if let Some(payload) = next_payload(&guard, kind) {
-                match thing.emit(kind.state_schema(), payload.clone()) {
-                    Ok(_) => mark_emitted(&mut guard, payload),
-                    Err(err) => tracing::warn!(
-                        group = %group_path,
-                        error = %err,
-                        "Could not publish a group's first state"
-                    ),
-                }
-            }
-            drop(guard);
-            Ok(())
+            state
+                .update(move |guard, _| {
+                    if let Some(payload) = next_payload(guard, kind) {
+                        match thing.emit(kind.state_schema(), payload.clone()) {
+                            Ok(_) => mark_emitted(guard, payload),
+                            Err(err) => tracing::warn!(
+                                group = %group_path,
+                                error = %err,
+                                "Could not publish a group's first state"
+                            ),
+                        }
+                    }
+                    Ok(())
+                })
+                .await
         }
     });
 
@@ -2085,6 +2052,7 @@ pub fn install(builder: AdapterAppBuilder, cfg: &GroupConfig) -> SdkResult<Adapt
         builder,
         cfg,
         Arc::new(Semaphore::new(MAX_FANOUT_CONCURRENCY.max(1))),
+        &Arc::new(HelperStore::in_memory()),
     )
 }
 

@@ -9,7 +9,7 @@ mod common;
 
 use std::time::Duration;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Duration as ChronoDuration;
 use serde_json::{json, Value};
 use totem_adapter_helpers::aggregate_sensor::{AggregateSensorConfig, AggregateSource};
 use totem_adapter_helpers::config::MAX_CLOCK_SKEW_SECS_CEILING;
@@ -199,8 +199,10 @@ async fn first_source_reading_only_establishes_the_baseline() {
         .expect("meter must mount");
     let _initial = common::expect_fact(&harness, DAILY, utility_meter()).await;
 
-    let state = prime_meter(&harness, DAILY, 100.0).await;
-
+    emit_kwh(&harness, 100.0);
+    let fact = common::expect_event_where(&harness, DAILY, utility_meter(), |p| p["samples"] == 1).await;
+    let state = as_meter(fact.payload);
+    assert!((state.cycle_start..state.cycle_end).contains(&fact.timestamp));
     assert_close(state.total, 0.0, "total after baseline");
     assert_eq!(state.last_source_value, Some(100.0));
     assert_eq!(state.samples, 1);
@@ -330,7 +332,7 @@ async fn daily_rollover_resets_the_total_but_keeps_the_baseline() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::days(2),
+        before.cycle_start + ChronoDuration::days(2),
         1,
     )
     .expect("tick must be accepted");
@@ -393,7 +395,7 @@ async fn a_weekly_cycle_rolls_over_only_past_its_own_boundary() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::days(8),
+        before.cycle_start + ChronoDuration::days(8),
         2,
     )
     .expect("tick must be accepted");
@@ -432,7 +434,7 @@ async fn a_monthly_cycle_rolls_over_only_past_its_own_boundary() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::days(40),
+        before.cycle_start + ChronoDuration::days(40),
         2,
     )
     .expect("tick must be accepted");

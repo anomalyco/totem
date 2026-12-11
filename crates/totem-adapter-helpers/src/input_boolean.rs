@@ -11,20 +11,11 @@
 //!   payload, which the SDK turns into a correlated `adapter.error@1` before this module runs.
 //! - A Request that does not change the value emits nothing. The retained state already
 //!   carries it, so repeating a no-op write cannot start an event storm.
-//! - One critical section covers the whole write: read → compute → emit → store, all while the
-//!   per-helper `parking_lot` guard is held. Emitting under the guard is safe (`emit` is
-//!   synchronous and non-blocking, the bus only enqueues into route queues and never calls back
-//!   into adapter code, and no `.await` is involved) and it is what guarantees that two
-//!   concurrent writes can never leave the retained Fact opposite to the stored value. The
-//!   value is stored only after both emits succeeded, so a refused emit (rate limit, exhausted
-//!   hop budget) leaves the stored value unchanged and a caller retry re-emits instead of
-//!   double-applying; if only the second mirror is refused, the next write re-emits both and
-//!   heals the divergence.
-//! - Both mirrors are always emitted together, so the two views can never disagree.
+//! - The engine applies Requests in order. Only a successful save and publication
+//!   commit the new value, so a retry applies a refused step exactly once.
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{
@@ -32,7 +23,7 @@ use totem_adapter_sdk::{
 };
 
 use crate::error::HelpersResult;
-use crate::store::HelperStore;
+use crate::store::{Helper, HelperStore};
 use crate::{config, names, schemas};
 
 /// Configuration for one input boolean helper.
@@ -97,96 +88,47 @@ enum Write {
     Toggle,
 }
 
-/// Applies one validated Request to the shared state inside a single critical section.
-///
-/// The guard is taken once and held across read → compute → emit → store. Emitting while the
-/// guard is held is deliberate and safe: `emit` is synchronous and non-blocking (the bus only
-/// validates the event and enqueues it into route queues), it never re-enters adapter code, and
-/// no `.await` happens while the guard is held, so there is no deadlock and no lock-ordering
-/// hazard. What it buys is ordering: with a split critical section two concurrent writes could
-/// emit their retained Facts in the opposite order to the values they stored, leaving
-/// `helper.boolean@1` and its `switch@1` mirror reporting the older value — and, because a later
-/// identical write would then look "unchanged", nothing would ever correct it.
-///
-/// `emit` runs before the store and the value is stored only when both emits succeeded, so a
-/// refused emit (rate limit, exhausted hop budget) leaves the stored value unchanged and a
-/// caller retry re-emits instead of silently double-applying. If only the *second* mirror is
-/// refused the first is already on the bus; keeping the value unstored is precisely what lets
-/// the next write re-emit both mirrors and heal the divergence.
-///
-/// # Errors
-///
-/// Returns the error `emit` reported; the stored value is left untouched in that case.
-fn commit_write<F>(state: &Mutex<bool>, write: Write, emit: F) -> SdkResult<bool>
-where
-    F: FnOnce(bool) -> SdkResult<()>,
-{
-    let mut guard = state.lock();
-    // A toggle is decided here, from the value held under the guard, never from a value a
-    // caller read earlier: two toggles arriving together flip the switch twice.
-    let (next, changed) = apply_request(*guard, requested(*guard, write));
-    if changed {
-        // Causal link back to the Request keeps the fact traceable in the provenance chain.
-        emit(next)?;
-    }
-    // Stored only now that the retained Facts carry `next`; an unchanged write stores the value
-    // it already holds.
-    *guard = next;
-    Ok(next)
+async fn commit_write(
+    state: &Helper<bool>,
+    write: Write,
+    emit: impl FnOnce(bool) -> SdkResult<()> + Send + 'static,
+) -> SdkResult<bool> {
+    state
+        .change(
+            move |on, kept| {
+                let latest = restored(kept).unwrap_or(*on);
+                let (next, changed) = apply_request(
+                    latest,
+                    match write {
+                        Write::Set(value) => value,
+                        Write::Toggle => !latest,
+                    },
+                );
+                let changed = changed || *on != next;
+                *on = next;
+                Ok((next, changed.then(|| state_payload(next))))
+            },
+            move |on| emit(*on),
+        )
+        .await
 }
 
-/// What a write leaves the switch holding, decided from the value it holds now.
-fn requested(current: bool, write: Write) -> bool {
-    match write {
-        Write::Set(on) => on,
-        Write::Toggle => !current,
-    }
-}
-
-/// The parts of one switch its handlers share.
-#[derive(Clone)]
-struct Shared {
-    state: Arc<Mutex<bool>>,
-    /// Changes take turns, so the value kept on disk is the one the switch then takes.
-    turn: Arc<tokio::sync::Mutex<()>>,
-    store: Arc<HelperStore>,
-    path: String,
-}
-
-/// Applies one validated Request to the shared state, emits the mirrored Facts and answers.
-///
-/// The new value is kept on disk first: a change that could not be kept is refused and the
-/// switch keeps its value (see [`crate::store::kept_change`]). The update itself happens inside
-/// [`commit_write`]'s critical section, so the guard is never held across an `.await`.
-async fn handle_write(req: RequestContext<()>, shared: Shared, write: Write) -> SdkResult<HandlerResponse> {
-    let on = crate::store::kept_change(
-        &shared.turn,
-        &shared.store,
-        &shared.path,
-        || {
-            let current = *shared.state.lock();
-            let next = requested(current, write);
-            Ok((next != current).then(|| state_payload(next)))
-        },
-        || {
-            commit_write(&shared.state, write, |on| {
-                req.emit_fact_caused_by(schemas::helper_boolean(), state_payload(on))?;
-                req.emit_fact_caused_by(sdk_schemas::switch(), state_payload(on))?;
-                Ok(())
-            })
-        },
-    )
+async fn handle_write(
+    req: RequestContext<()>,
+    state: Arc<Helper<bool>>,
+    write: Write,
+) -> SdkResult<HandlerResponse> {
+    let on = commit_write(&state, write, move |on| {
+        req.emit_fact_caused_by(schemas::helper_boolean(), state_payload(on))?;
+        req.emit_fact_caused_by(sdk_schemas::switch(), state_payload(on))?;
+        Ok(())
+    })
     .await?;
-
     Ok(HandlerResponse::json(state_payload(on)))
 }
 
-/// The value an input boolean starts with: what it held before the restart, else its setting.
-fn starting_value(cfg: &InputBooleanConfig, store: &HelperStore) -> bool {
-    store
-        .saved(&cfg.path)
-        .and_then(|saved| saved.get("on").and_then(Value::as_bool))
-        .unwrap_or(cfg.initial)
+fn restored(kept: Option<&Value>) -> Option<bool> {
+    kept?.get("on")?.as_bool()
 }
 
 /// Registers one input boolean helper on `builder`, keeping its value only while it runs.
@@ -216,7 +158,7 @@ pub fn install_with_store(
     cfg: &InputBooleanConfig,
     store: Arc<HelperStore>,
 ) -> SdkResult<AdapterAppBuilder> {
-    let state: Arc<Mutex<bool>> = Arc::new(Mutex::new(starting_value(cfg, &store)));
+    let state = store.helper(&cfg.path, restored(store.saved(&cfg.path).as_ref()).unwrap_or(cfg.initial));
 
     let init_state = Arc::clone(&state);
     let init_path = cfg.path.clone();
@@ -240,56 +182,35 @@ pub fn install_with_store(
                     return Ok(());
                 };
                 names::publish(&thing, &name)?;
-                // Seeded while the guard is held, so a Request that is already in flight during
-                // startup can never be overtaken by the initial Facts. `emit` is synchronous and
-                // never re-enters adapter code.
-                let guard = state.lock();
-                let on = *guard;
-                thing.emit(schemas::helper_boolean(), state_payload(on))?;
-                thing.emit(sdk_schemas::switch(), state_payload(on))?;
-                drop(guard);
-                Ok(())
+                state
+                    .update(move |on, _| {
+                        thing.emit(schemas::helper_boolean(), state_payload(*on))?;
+                        thing.emit(sdk_schemas::switch(), state_payload(*on))?;
+                        Ok(())
+                    })
+                    .await
             }
         });
 
     // The `switch@1` handler deliberately parses into this crate's strict `InputBooleanState`
     // rather than the SDK's `SwitchState`: both are `{ "on": bool }`, but only ours rejects
     // unknown fields, so a typo in a `switch@1` Request can never be silently ignored.
-    let shared = Shared {
-        state,
-        turn: Arc::new(tokio::sync::Mutex::new(())),
-        store,
-        path: cfg.path.clone(),
-    };
-    let switch_shared = shared.clone();
-    let builder = builder.on_request::<schemas::InputBooleanState, _, _>(
-        &cfg.path,
-        sdk_schemas::switch(),
-        move |req: RequestContext<()>, payload: schemas::InputBooleanState| {
-            let shared = switch_shared.clone();
-            async move { handle_write(req, shared, Write::Set(payload.on)).await }
-        },
-    )?;
+    let mut builder = builder;
+    for schema in [sdk_schemas::switch(), schemas::helper_boolean()] {
+        let state = state.clone();
+        builder = builder.on_request::<schemas::InputBooleanState, _, _>(
+            &cfg.path,
+            schema,
+            move |req, payload| handle_write(req, state.clone(), Write::Set(payload.on)),
+        )?;
+    }
 
-    let helper_shared = shared.clone();
-    let builder = builder.on_request::<schemas::InputBooleanState, _, _>(
-        &cfg.path,
-        schemas::helper_boolean(),
-        move |req: RequestContext<()>, payload: schemas::InputBooleanState| {
-            let shared = helper_shared.clone();
-            async move { handle_write(req, shared, Write::Set(payload.on)).await }
-        },
-    )?;
-
-    // `switch.toggle.request@1`: the flip is decided under the guard, so toggles arriving together
+    // `switch.toggle.request@1`: the flip is decided by the engine, so toggles arriving together
     // each flip the switch once.
     builder.on_request::<schemas::SwitchToggleRequest, _, _>(
         &cfg.path,
         schemas::switch_toggle_request(),
-        move |req: RequestContext<()>, _payload: schemas::SwitchToggleRequest| {
-            let shared = shared.clone();
-            async move { handle_write(req, shared, Write::Toggle).await }
-        },
+        move |req, _| handle_write(req, state.clone(), Write::Toggle),
     )
 }
 
@@ -364,11 +285,17 @@ mod tests {
     fn starts_from_the_value_kept_before_a_restart() {
         let store = HelperStore::in_memory();
         let porch = InputBooleanConfig::new("/helpers/porch-light", "Porch light", false);
-        assert!(!starting_value(&porch, &store), "nothing kept: its setting");
+        assert!(
+            !restored(store.saved(&porch.path).as_ref()).unwrap_or(porch.initial),
+            "nothing kept: its setting"
+        );
         store.save("/helpers/porch-light", state_payload(true));
-        assert!(starting_value(&porch, &store));
+        assert!(restored(store.saved(&porch.path).as_ref()).unwrap_or(porch.initial));
         store.save("/helpers/porch-light", json!({ "on": "yes" }));
-        assert!(!starting_value(&porch, &store), "a kept value of the wrong shape is ignored");
+        assert!(
+            !restored(store.saved(&porch.path).as_ref()).unwrap_or(porch.initial),
+            "a kept value of the wrong shape is ignored"
+        );
     }
 
     #[test]
@@ -404,106 +331,45 @@ mod tests {
         .is_err());
     }
 
-    // ----- commit_write ---------------------------------------------------
-
-    /// Sink of every value handed to the emit closure, in the order it was emitted.
-    type Recorded = Arc<Mutex<Vec<bool>>>;
-
-    /// Returns a fresh sink plus an emit closure that appends to it and asserts the state guard
-    /// is still held while it runs.
-    fn recorder(state: &Arc<Mutex<bool>>) -> (Recorded, impl Fn(bool) -> SdkResult<()>) {
-        let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let probe = Arc::clone(state);
-        (seen, move |on: bool| -> SdkResult<()> {
-            assert!(
-                probe.try_lock().is_none(),
-                "the emit must happen while the state guard is still held"
-            );
-            sink.lock().push(on);
+    #[tokio::test]
+    async fn repeated_writes_stay_quiet_and_refused_mirrors_can_retry() {
+        let state = Arc::new(HelperStore::in_memory()).helper("switch", false);
+        let err = commit_write(&state, Write::Set(true), |_| {
+            Err(totem_adapter_sdk::SdkError::handler("rate_limited", "bus refused the Fact"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), "rate_limited");
+        assert!(!state.current().await);
+        let (sent, seen) = std::sync::mpsc::sync_channel(1);
+        assert!(commit_write(&state, Write::Set(true), move |on| {
+            sent.try_send(on).unwrap();
             Ok(())
         })
+        .await
+        .unwrap());
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [true]);
+        assert!(commit_write(&state, Write::Set(true), |_| panic!("no-op emitted")).await.unwrap());
+        assert!(state.current().await);
     }
 
-    #[test]
-    fn commit_write_emits_inside_the_guard_and_stores_the_new_value() {
-        let state = Arc::new(Mutex::new(false));
-        let (seen, emit) = recorder(&state);
-
-        let on = commit_write(&state, Write::Set(true), emit).expect("write");
-
-        assert!(on, "the answered value is the requested one");
-        assert!(*state.lock(), "the requested value must be stored");
-        assert_eq!(*seen.lock(), vec![true], "exactly one pair of Facts");
-    }
-
-    #[test]
-    fn commit_write_stays_silent_when_the_value_does_not_change() {
-        let state = Arc::new(Mutex::new(true));
-        let (seen, emit) = recorder(&state);
-
-        let on = commit_write(&state, Write::Set(true), emit).expect("no-op write");
-
-        assert!(on);
-        assert!(seen.lock().is_empty(), "a repeated write must emit nothing");
-    }
-
-    #[test]
-    fn commit_write_leaves_the_stored_value_untouched_when_the_emit_is_refused() {
-        let state = Arc::new(Mutex::new(false));
-
-        let err = commit_write(&state, Write::Set(true), |_on| {
-            Err(totem_adapter_sdk::SdkError::handler(
-                "rate_limited",
-                "bus refused the Fact",
-            ))
+    #[tokio::test]
+    async fn concurrent_writes_never_publish_out_of_order() {
+        let state = Arc::new(HelperStore::in_memory()).helper("switch", false);
+        let seen = crate::store::race(400, |n, sent| {
+            let state = state.clone();
+            async move {
+                commit_write(&state, Write::Set(n % 2 == 0), move |on| {
+                    sent.try_send(on).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
         })
-        .unwrap_err();
-
-        assert_eq!(err.error_code(), "rate_limited");
-        assert!(
-            !*state.lock(),
-            "a refused emit must leave the stored value and the retained Fact in agreement"
-        );
-        // A retry therefore still sees a change and re-emits instead of double-applying.
-        let (seen, emit) = recorder(&state);
-        commit_write(&state, Write::Set(true), emit).expect("retry");
-        assert_eq!(*seen.lock(), vec![true]);
-        assert!(*state.lock());
-    }
-
-    #[test]
-    fn commit_write_is_atomic_so_concurrent_writes_never_publish_out_of_order() {
-        // Each Fact is emitted inside the critical section that stored its value, so the last
-        // Fact recorded is always the value the state ended on.
-        let state = Arc::new(Mutex::new(false));
-        let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
-
-        let mut workers = Vec::new();
-        for worker in 0..8 {
-            let state = Arc::clone(&state);
-            let seen = Arc::clone(&seen);
-            workers.push(std::thread::spawn(move || {
-                for _ in 0..50 {
-                    let sink = Arc::clone(&seen);
-                    commit_write(&state, Write::Set(worker % 2 == 0), move |on| {
-                        sink.lock().push(on);
-                        Ok(())
-                    })
-                    .expect("write");
-                }
-            }));
-        }
-        for worker in workers {
-            worker.join().expect("worker");
-        }
-
-        let recorded = seen.lock();
-        let last = *recorded.last().expect("at least one Fact");
-        assert_eq!(
-            last,
-            *state.lock(),
-            "the retained Fact must never trail the stored value"
-        );
+        .await;
+        assert_eq!(seen.first(), Some(&true));
+        assert!(seen.windows(2).all(|pair| pair[0] != pair[1]));
+        assert_eq!(seen.last(), Some(&state.current().await));
     }
 }

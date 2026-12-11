@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use totem_adapter_helpers::{build_adapter, HelpersConfig};
 use totem_adapter_sdk::schemas::{
@@ -68,24 +67,19 @@ pub async fn expect_event_where<F>(
 where
     F: Fn(&Value) -> bool,
 {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            panic!("no {schema} Fact on {path} matched the predicate within {WAIT:?}");
-        }
-        match harness
-            .next_fact_matching(path, schema.clone(), remaining)
-            .await
-        {
-            Ok(event) => {
-                if predicate(&event.payload) {
-                    return event;
-                }
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let event = harness
+                .next_fact_matching(path, schema.clone(), WAIT)
+                .await
+                .unwrap_or_else(|err| panic!("no {schema} Fact on {path} matched the predicate: {err}"));
+            if predicate(&event.payload) {
+                return event;
             }
-            Err(err) => panic!("no {schema} Fact on {path} matched the predicate: {err}"),
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {schema} Fact on {path} matched the predicate within {WAIT:?}"))
 }
 
 /// Awaits the next Fact matching `path` and `schema` whose payload satisfies `predicate`,
@@ -193,57 +187,27 @@ impl StubCounters {
     }
 }
 
-/// Shared record of everything a stub device was asked to do.
-#[derive(Debug, Clone)]
+/// Only the test owns the log. The handlers enqueue their observations before replying.
 pub struct StubDeviceState {
-    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    received: std::sync::mpsc::Receiver<RecordedRequest>,
+    requests: Vec<RecordedRequest>,
     counters: Arc<StubCounters>,
-    delay: Duration,
-}
-
-impl Default for StubDeviceState {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl StubDeviceState {
-    /// Creates an empty recorder with no artificial handler delay.
-    pub fn new() -> Self {
-        Self {
-            requests: Arc::new(Mutex::new(Vec::new())),
-            counters: Arc::new(StubCounters::default()),
-            delay: Duration::ZERO,
-        }
-    }
-
-    /// Creates an empty recorder whose handlers sleep `delay` before answering, so a test can
-    /// observe real concurrency.
-    pub fn with_delay(delay: Duration) -> Self {
-        Self {
-            delay,
-            ..Self::new()
-        }
-    }
-
-    /// Returns every recorded request in arrival order.
-    pub fn recorded(&self) -> Vec<RecordedRequest> {
-        self.requests.lock().clone()
+    pub fn recorded(&mut self) -> &[RecordedRequest] {
+        self.requests.extend(self.received.try_iter());
+        &self.requests
     }
 
     /// Returns how many requests targeted `path`.
-    pub fn count_for(&self, path: &str) -> usize {
-        self.requests
-            .lock()
-            .iter()
-            .filter(|r| r.path == path)
-            .count()
+    pub fn count_for(&mut self, path: &str) -> usize {
+        self.recorded().iter().filter(|r| r.path == path).count()
     }
 
     /// Returns the payloads of every request targeting `path` with `schema`.
-    pub fn payloads_for(&self, path: &str, schema: &str) -> Vec<Value> {
-        self.requests
-            .lock()
+    pub fn payloads_for(&mut self, path: &str, schema: &str) -> Vec<Value> {
+        self.recorded()
             .iter()
             .filter(|r| r.path == path && r.schema == schema)
             .map(|r| r.payload.clone())
@@ -253,17 +217,6 @@ impl StubDeviceState {
     /// Returns the highest number of requests this stub was handling at the same moment.
     pub fn peak_concurrency(&self) -> usize {
         self.counters.peak.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn record(&self, req: &RequestContext<()>) {
-        self.requests.lock().push(RecordedRequest {
-            path: req.path().as_str().to_owned(),
-            schema: req.schema().as_str().to_owned(),
-            payload: req.payload().clone(),
-            trace_id: req.event.causality.trace_id.to_string(),
-            caused_by: req.event.causality.caused_by.map(|id| id.to_string()),
-            hop_count: req.event.causality.hop_count,
-        });
     }
 }
 
@@ -277,7 +230,7 @@ pub fn stub_device(
     prefix: &str,
     things: &[&str],
 ) -> SdkResult<(Arc<AdapterApp>, StubDeviceState, PrincipalId)> {
-    stub_device_with_state(name, prefix, things, StubDeviceState::new())
+    stub_device_with_delay(name, prefix, things, Duration::ZERO)
 }
 
 /// Like [`stub_device`], but every handler sleeps `delay` before answering so a test can
@@ -288,15 +241,8 @@ pub fn stub_device_with_delay(
     things: &[&str],
     delay: Duration,
 ) -> SdkResult<(Arc<AdapterApp>, StubDeviceState, PrincipalId)> {
-    stub_device_with_state(name, prefix, things, StubDeviceState::with_delay(delay))
-}
-
-fn stub_device_with_state(
-    name: &str,
-    prefix: &str,
-    things: &[&str],
-    state: StubDeviceState,
-) -> SdkResult<(Arc<AdapterApp>, StubDeviceState, PrincipalId)> {
+    let (record, received) = std::sync::mpsc::sync_channel(totem_adapter_helpers::config::MAX_GROUP_MEMBERS);
+    let counters = Arc::new(StubCounters::default());
     let principal = PrincipalId::new(format!("/adapters/{name}"))?;
 
     let mut builder = AdapterApp::builder(name, prefix)?.egress_none();
@@ -308,70 +254,63 @@ fn stub_device_with_state(
         )?;
     }
 
-    let recorder = state.clone();
-    builder = builder.on_request_json(
-        format!("{prefix}/**"),
-        SchemaPattern::Exact(switch()),
-        move |req: RequestContext<()>| {
-            let recorder = recorder.clone();
-            async move {
-                recorder.counters.enter();
-                recorder.record(&req);
-                let on = req
-                    .payload()
-                    .get("on")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| {
-                        totem_adapter_sdk::SdkError::handler(
-                            "invalid_payload",
-                            "switch@1 requires a boolean 'on'",
-                        )
-                    })?;
-                if !recorder.delay.is_zero() {
-                    tokio::time::sleep(recorder.delay).await;
+    for schema in [switch(), brightness()] {
+        let record = record.clone();
+        let counters = counters.clone();
+        builder = builder.on_request_json(
+            format!("{prefix}/**"),
+            SchemaPattern::Exact(schema),
+            move |req: RequestContext<()>| {
+                let counters = counters.clone();
+                let record = record.clone();
+                async move {
+                    counters.enter();
+                    record
+                        .try_send(RecordedRequest {
+                            path: req.path().as_str().to_owned(),
+                            schema: req.schema().as_str().to_owned(),
+                            payload: req.payload().clone(),
+                            trace_id: req.event.causality.trace_id.to_string(),
+                            caused_by: req.event.causality.caused_by.map(|id| id.to_string()),
+                            hop_count: req.event.causality.hop_count,
+                        })
+                        .expect("stub recording capacity");
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let response = if req.schema() == &switch() {
+                        let on = req.payload().get("on").and_then(Value::as_bool).ok_or_else(|| {
+                            totem_adapter_sdk::SdkError::handler(
+                                "invalid_payload",
+                                "switch@1 requires a boolean 'on'",
+                            )
+                        })?;
+                        let fact = SwitchState { on };
+                        req.emit_typed_fact_caused_by(&fact)?;
+                        HandlerResponse::typed(&fact)
+                    } else {
+                        let level = req
+                            .payload()
+                            .get("level")
+                            .and_then(Value::as_f64)
+                            .filter(|level| level.is_finite())
+                            .ok_or_else(|| {
+                                totem_adapter_sdk::SdkError::handler(
+                                    "invalid_payload",
+                                    "brightness@1 requires a finite 'level'",
+                                )
+                            })?;
+                        let fact = BrightnessState { level: level.clamp(0.0, 1.0) };
+                        req.emit_typed_fact_caused_by(&fact)?;
+                        HandlerResponse::typed(&fact)
+                    };
+                    counters.leave();
+                    response
                 }
-                let fact = SwitchState { on };
-                let emitted = req.emit_typed_fact_caused_by(&fact);
-                recorder.counters.leave();
-                emitted?;
-                HandlerResponse::typed(&fact)
-            }
-        },
-    )?;
-
-    let recorder = state.clone();
-    builder = builder.on_request_json(
-        format!("{prefix}/**"),
-        SchemaPattern::Exact(brightness()),
-        move |req: RequestContext<()>| {
-            let recorder = recorder.clone();
-            async move {
-                recorder.counters.enter();
-                recorder.record(&req);
-                let level = req
-                    .payload()
-                    .get("level")
-                    .and_then(Value::as_f64)
-                    .filter(|level| level.is_finite())
-                    .map(|level| level.clamp(0.0, 1.0))
-                    .ok_or_else(|| {
-                        totem_adapter_sdk::SdkError::handler(
-                            "invalid_payload",
-                            "brightness@1 requires a finite 'level'",
-                        )
-                    })?;
-                if !recorder.delay.is_zero() {
-                    tokio::time::sleep(recorder.delay).await;
-                }
-                let fact = BrightnessState { level };
-                let emitted = req.emit_typed_fact_caused_by(&fact);
-                recorder.counters.leave();
-                emitted?;
-                HandlerResponse::typed(&fact)
-            }
-        },
-    )?;
-
+            },
+        )?;
+    }
+    let state = StubDeviceState { received, requests: Vec::new(), counters };
     Ok((Arc::new(builder.build()?), state, principal))
 }
 
