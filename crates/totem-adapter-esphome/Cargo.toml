@@ -25,6 +25,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 totem-core = { path = "../totem-core" }
 
 [lints]
