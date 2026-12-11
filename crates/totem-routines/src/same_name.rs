@@ -120,7 +120,7 @@ pub fn closest<'a>(query: &str, names: impl IntoIterator<Item = &'a str>, max: u
 /// Each colliding group of two or more entries is ordered deterministically by its tie-breaker
 /// key (typically the device path) and given a 1-based numeric suffix (`"Lamp 1"`, `"Lamp 2"`),
 /// skipping any candidate already taken in the same scope so no secondary collision is created.
-/// Entries whose name is already unique in their scope (or empty) are returned unchanged.
+/// A canonical room switch keeps its name. Only its children get suffixes.
 pub fn disambiguate_in_scope<S>(entries: &[(S, &str, &str)]) -> Vec<String>
 where
     S: Ord,
@@ -154,7 +154,10 @@ where
         let taken = taken_by_scope.entry(scope).or_default();
         let mut next_num: usize = 1;
         for idx in indices {
-            let base = entries[idx].2;
+            let (_, path, base) = &entries[idx];
+            if crate::rooms::suggested_room_path(None, path).as_deref() == Some(*path) {
+                continue;
+            }
             loop {
                 let candidate = format!("{base} {next_num}");
                 next_num += 1;

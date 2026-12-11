@@ -3025,6 +3025,7 @@ mod tests {
                 id: Uuid::nil(),
                 path: Path::new("/home/thing").unwrap(),
                 name: "Thing".to_owned(),
+                user_name: None,
                 own_name: String::new(),
                 room: None,
                 room_id: None,

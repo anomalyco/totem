@@ -133,6 +133,7 @@ fn all_unplaced(s: &mut State, dark: bool) {
     for path in paths {
         s.rooms.layout.home.device_rooms.insert(path, None);
     }
+    s.refresh_room_index();
 }
 
 /// A room the person made, holding one device whose details are open, beside a device in no
@@ -149,6 +150,7 @@ fn one_room_grid(s: &mut State, dark: bool) {
         let room = (path == paths::GUEST_MODE).then(|| study.clone()).flatten();
         s.rooms.layout.home.device_rooms.insert(path, room);
     }
+    s.refresh_room_index();
     let _ = update(s, Msg::Device(DeviceMsg::ToggleExpanded(paths::GUEST_MODE.to_owned())));
 }
 

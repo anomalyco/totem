@@ -42,6 +42,7 @@ fn hub_state() -> State {
     s.approvals.clear();
     s.events.clear();
     s.values.clear();
+    s.refresh_room_index();
     s
 }
 
@@ -356,6 +357,7 @@ fn settings_add_rename_and_remove_follow_the_contract() {
     );
     hub(&mut s, RoomOp::Rename("kitchen".into()), json!({"room":{"id":"kitchen","name":"Dining room","device_count":2}}));
     assert_eq!(s.room_label_of("/home/kitchen/pendants"), "Dining room");
+    assert_eq!(s.rooms()[0].label, "Dining room");
     assert!(s.rooms.settings.editing.is_none());
 
     r(&mut s, RoomsMsg::ArmRemove("kitchen".into()));
@@ -365,6 +367,7 @@ fn settings_add_rename_and_remove_follow_the_contract() {
     hub(&mut s, RoomOp::Remove("kitchen".into()), json!({"id":"kitchen","removed":true,"devices_unassigned":2}));
     assert_eq!(s.room_label_of("/home/kitchen/pendants"), NO_ROOM, "its devices go to no room");
     assert!(!s.rooms().iter().any(|r| r.key == "kitchen"), "and the suggestion does not bring it back");
+    s.refresh_room_index();
     assert!(s.every_device_in_no_room());
 }
 
@@ -403,6 +406,7 @@ fn home_offers_rooms_only_while_every_device_is_in_no_room() {
         thing("d3", "/helpers/guest-mode", "/adapters/helpers"),
         thing("d4", "/shelly/porch-plug", "/adapters/shelly"),
     ];
+    s.refresh_room_index();
     assert!(s.every_device_in_no_room());
     let _ = app_update(&mut s, layout_event(json!({
         "rooms": [{"id": "porch", "name": "Porch"}],
@@ -411,6 +415,7 @@ fn home_offers_rooms_only_while_every_device_is_in_no_room() {
     })));
     assert!(!s.every_device_in_no_room(), "one device with a room ends it");
     s.things.clear();
+    s.refresh_room_index();
     assert!(!s.every_device_in_no_room(), "a home without devices has other help");
 }
 
@@ -915,57 +920,23 @@ fn a_refused_device_rename_says_names_cant_change_not_only_rooms() {
     let reason = s.rooms.access.reason().expect("the reason names and rooms are locked");
     assert!(reason.contains("device names"), "{reason}");
 }
-#[test]
-fn hue_room_group_name_fact_displays_non_ascii_room_verbatim_in_ui() {
-    let mut s = loaded();
-    s.things.push(thing("hue-room", "/hue/rooms/g-strum", "/adapters/hue"));
-    s.things.push(thing("hue-lamp", "/hue/rooms/g-strum/taklampa", "/adapters/hue"));
-    let _ = app_update(
-        &mut s,
-        fact_event("/hue/rooms/g-strum", "name@1", json!({ "name": "Gästrum" })),
-    );
-    let _ = app_update(
-        &mut s,
-        fact_event("/hue/rooms/g-strum/taklampa", "name@1", json!({ "name": "Taklampa" })),
-    );
 
+#[test]
+fn live_facts_preserve_the_room_name_and_number_only_duplicates() {
+    let mut s = loaded();
+    for (suffix, name) in [
+        ("", "Gästrum"), ("/taklampa", "Taklampa"), ("/spot-b", "Spot"),
+        ("/spot-a", "Spot"), ("/scenes/dimrad", "Dimrad"),
+    ] {
+        let path = format!("/hue/rooms/g-strum{suffix}");
+        s.things.push(thing(&path, &path, "/adapters/hue"));
+        app_update(&mut s, fact_event(&path, "name@1", json!({"name":name})));
+    }
     assert_eq!(s.room_label_of("/hue/rooms/g-strum/taklampa"), "Gästrum");
     assert_eq!(s.room_name("g-strum"), "Gästrum");
     assert_eq!(s.device_label("/hue/rooms/g-strum/taklampa"), "Gästrum Taklampa");
-    let room_names: Vec<String> = s.room_list().into_iter().map(|r| r.name).collect();
-    assert!(
-        room_names.iter().any(|name| name == "Gästrum"),
-        "expected Gästrum in room_list, got {room_names:?}"
-    );
-    assert!(
-        !room_names.iter().any(|name| name == "G Strum"),
-        "must not reconstruct ASCII slug as G Strum: {room_names:?}"
-    );
-}
-#[test]
-fn duplicate_device_names_in_the_same_room_disambiguate_even_after_name_facts() {
-    let mut s = loaded();
-    s.things.push(thing("hue-room", "/hue/rooms/g-strum", "/adapters/hue"));
-    s.things.push(thing("hue-spot-b", "/hue/rooms/g-strum/spot-b", "/adapters/hue"));
-    s.things.push(thing("hue-spot-a", "/hue/rooms/g-strum/spot-a", "/adapters/hue"));
-    s.things.push(thing("hue-scene", "/hue/rooms/g-strum/scenes/dimrad", "/adapters/hue"));
-    let _ = app_update(
-        &mut s,
-        fact_event("/hue/rooms/g-strum", "name@1", json!({ "name": "Gästrum" })),
-    );
-    let _ = app_update(
-        &mut s,
-        fact_event("/hue/rooms/g-strum/spot-a", "name@1", json!({ "name": "Spot" })),
-    );
-    let _ = app_update(
-        &mut s,
-        fact_event("/hue/rooms/g-strum/spot-b", "name@1", json!({ "name": "Spot" })),
-    );
-    let _ = app_update(
-        &mut s,
-        fact_event("/hue/rooms/g-strum/scenes/dimrad", "name@1", json!({ "name": "Dimrad" })),
-    );
-
+    assert!(s.room_list().iter().any(|r| r.name == "Gästrum" && r.device_count == 5));
+    assert!(!s.room_list().iter().any(|r| r.name == "G Strum"));
     assert_eq!(s.room_label_of("/hue/rooms/g-strum/scenes/dimrad"), "Gästrum");
     assert_eq!(s.device_name("/hue/rooms/g-strum/scenes/dimrad"), "Dimrad");
     assert_eq!(s.device_name("/hue/rooms/g-strum/spot-a"), "Spot 1");
@@ -1019,7 +990,7 @@ fn disambiguated_room_group_own_name_from_devices_endpoint_never_corrupts_room_n
 
     let rooms = s.room_list();
     assert!(
-        rooms.iter().any(|r| r.id == "g-strum" && r.name == "Gästrum" && r.count == 2),
+        rooms.iter().any(|r| r.id == "g-strum" && r.name == "Gästrum" && r.device_count == 2),
         "expected Gästrum (g-strum, count 2), got {rooms:?}"
     );
     assert!(
@@ -1036,7 +1007,7 @@ fn disambiguated_room_group_own_name_from_devices_endpoint_never_corrupts_room_n
 }
 
 #[test]
-fn cached_room_index_scales_across_large_hue_home_and_tracks_direct_mutations() {
+fn room_index_scales_across_large_hue_home_and_tracks_layout_changes() {
     let mut s = hub_state();
     s.things.clear();
 
@@ -1076,11 +1047,12 @@ fn cached_room_index_scales_across_large_hue_home_and_tracks_direct_mutations() 
 
     let rooms = s.room_list();
     assert_eq!(rooms.len(), 10);
-    assert!(rooms.iter().any(|r| r.name == "Gästrum" && r.count == 12));
-    assert!(rooms.iter().any(|r| r.name == "Kök" && r.count == 12));
+    assert!(rooms.iter().any(|r| r.name == "Gästrum" && r.device_count == 12));
+    assert!(rooms.iter().any(|r| r.name == "Kök" && r.device_count == 12));
     assert_eq!(s.no_room_count(), 10);
 
     // Query distinct_device_name for every rendered row (the hot path in view/home.rs).
+    let index = s.rooms.layout.room_index.clone().unwrap();
     let groups = s.grouped_things();
     let mut rendered = 0usize;
     for (_, items) in &groups {
@@ -1091,17 +1063,63 @@ fn cached_room_index_scales_across_large_hue_home_and_tracks_direct_mutations() 
         }
     }
     assert_eq!(rendered, 130);
+    assert!(Arc::ptr_eq(&index, s.rooms.layout.room_index.as_ref().unwrap()));
     assert_eq!(s.device_name("/hue/rooms/g-strum/spot-0"), "Spot 1");
     assert_eq!(s.device_name("/hue/rooms/g-strum/spot-5"), "Spot 6");
     // Shared across rooms, so distinct_device_name includes the UTF-8 room prefix.
     assert_eq!(s.distinct_device_name("/hue/rooms/g-strum/spot-0"), "Gästrum Spot 1");
 
-    // Direct mutation to State fields invalidates the cache immediately.
-    s.rooms.layout.home.device_names.insert(
-        "/hue/rooms/g-strum/spot-0".to_owned(),
-        "Läslampa".to_owned(),
-    );
+    app_update(&mut s, layout_event(json!({
+        "device_names": {"/hue/rooms/g-strum/spot-0": "Läslampa"}
+    })));
     assert_eq!(s.device_name("/hue/rooms/g-strum/spot-0"), "Läslampa");
     assert_eq!(s.distinct_device_name("/hue/rooms/g-strum/spot-0"), "Läslampa");
     assert_eq!(s.device_name("/hue/rooms/g-strum/spot-1"), "Spot 1");
+}
+
+#[test]
+fn display_numbers_are_not_user_names_and_cloned_layouts_refresh_independently() {
+    let mut s = hub_state();
+    let group = "/hue/rooms/g-strum";
+    let lamp = "/hue/rooms/g-strum/lamp";
+    s.things.extend([thing("g", group, "/adapters/hue"), thing("l", lamp, "/adapters/hue")]);
+    hub(&mut s, RoomOp::Devices, json!({"devices":[
+        {"id":"g","path":group,"name":"Gästrum","own_name":"Gästrum","user_name":null,
+         "room":"Gästrum","room_id":"g-strum","room_source":"suggested"},
+        {"id":"l","path":lamp,"name":"Gästrum 1","own_name":"Gästrum","user_name":null,
+         "room":"Gästrum","room_id":"g-strum","room_source":"suggested"}
+    ]}));
+    assert!(!s.device_renamed(lamp));
+    assert_eq!(s.device_name(group), "Gästrum");
+    assert_eq!(s.device_name(lamp), "Gästrum 1");
+    let mut copy = hub_state();
+    copy.things.clone_from(&s.things);
+    copy.rooms = s.rooms.clone();
+    app_update(&mut copy, layout_event(json!({"device_names":{(group):"Main lights"}})));
+    assert_eq!(copy.device_name(group), "Main lights");
+    assert_eq!(copy.room_label_of(lamp), "Gästrum");
+    assert_eq!(copy.device_name(lamp), "Gästrum");
+    app_update(&mut copy, fact_event(group, "name@1", json!({"name":"Kök"})));
+    assert_eq!(copy.room_label_of(lamp), "Kök");
+    hub(&mut copy, RoomOp::Devices, json!({"devices":[
+        {"id":"g","path":group,"name":"Gästrum","own_name":"Gästrum","user_name":null,
+         "room":"Gästrum","room_id":"g-strum","room_source":"suggested"}
+    ]}));
+    assert_eq!(copy.device_name(group), "Main lights");
+    assert_eq!(copy.own_device_name(group), "Kök");
+    assert_eq!(totem_routines::rooms::room_of(copy.things.last().unwrap(), copy.layout()).as_deref(), Some("Kök"));
+    assert_eq!(s.room_label_of(lamp), "Gästrum");
+    assert_eq!(s.device_name(lamp), "Gästrum 1");
+}
+
+#[test]
+fn a_group_fact_before_the_paths_reply_already_names_its_children() {
+    let mut s = hub_state();
+    let lamp = "/hue/rooms/kitchen/lamp";
+    s.things.push(thing("l", lamp, "/adapters/hue"));
+    app_update(&mut s, fact_event("/hue/rooms/kitchen", "name@1", json!({"name":"Kök"})));
+    assert_eq!(s.room_label_of(lamp), "Kök");
+    hub(&mut s, RoomOp::Paths, json!({"paths":[]}));
+    assert!(s.room_list().is_empty());
+    assert_eq!(s.home_things_count(), 0);
 }

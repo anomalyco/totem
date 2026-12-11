@@ -448,12 +448,12 @@ pub(super) fn settings_section(s: &State, k: &Kit, dark: bool) -> El {
     }
     let mut body = card(k, "rooms-card");
     let mut first = true;
-    for room in &rooms {
+    for room in rooms {
         if !first {
             body = body.child(hairline(k, &format!("rooms-sep-{}", room.id)));
         }
         first = false;
-        body = body.child(room_block(s, k, dark, Some(&room.id), &room.name, room.count, editable));
+        body = body.child(room_block(s, k, dark, Some(&room.id), &room.name, room.device_count, editable));
     }
     let none = s.no_room_count();
     if none > 0 || rooms.is_empty() {

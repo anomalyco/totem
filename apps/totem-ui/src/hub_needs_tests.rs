@@ -32,7 +32,7 @@ fn things(home: &Value) -> Vec<ThingRecord> {
 
 /// The app connected to a hub that lists exactly `things`.
 fn connected_to(things: Vec<ThingRecord>) -> State {
-    State {
+    let mut state = State {
         connection: ConnectionStatus::Connected {
             bus_id: "bus-1".to_owned(),
             principal: "/principals/root".to_owned(),
@@ -42,7 +42,9 @@ fn connected_to(things: Vec<ThingRecord>) -> State {
         things,
         flows: Vec::new(),
         ..State::default()
-    }
+    };
+    state.refresh_room_index();
+    state
 }
 
 /// What the app does with `sentence`: `None` when it sends the routine to the hub, otherwise

@@ -258,7 +258,7 @@ async fn rooms_are_created_renamed_filled_and_deleted() {
     assert_eq!(error(&reply), (404, "unknown_room", None));
     let reply = send(hub.addr, "PUT", &route, &hub.root, Some("{}")).await;
     assert_eq!(error(&reply), (422, "invalid_field", Some("room")));
-    let nobody = uuid::Uuid::now_v7();
+    let nobody = uuid::Uuid::nil();
     let reply = send(
         hub.addr,
         "PUT",
@@ -280,11 +280,13 @@ async fn rooms_are_created_renamed_filled_and_deleted() {
     let device_route = format!("/v1/devices/{helper_id}");
     let named = send(hub.addr, "PATCH", &device_route, &hub.root, Some(r#"{"name":"Guest mode"}"#)).await;
     assert_eq!(named.status, 200);
+    assert_eq!(named.body["device"]["user_name"], "Guest mode");
     assert_eq!((named.body["device"]["name"].clone(), named.body["device"]["own_name"].clone()), (json!("Guest mode"), json!("Guest Mode")));
     let reply = send(hub.addr, "PATCH", &device_route, &hub.root, Some(r#"{"name":""}"#)).await;
     assert_eq!(error(&reply), (422, "invalid_field", Some("name")));
     let restored = send(hub.addr, "PATCH", &device_route, &hub.root, Some(r#"{"name":null}"#)).await;
     assert_eq!(restored.body["device"]["name"], "Guest Mode");
+    assert_eq!(restored.body["device"].get("user_name"), Some(&Value::Null));
 
     assert_eq!(hub.rooms().await, [room("office", "Study", 1), room("kitchen", "Kitchen", 1)]);
 
@@ -413,4 +415,19 @@ async fn hue_utf8_room_names_and_room_scenes_flow_through_http_devices_and_rooms
         !rooms.iter().any(|(_, name, _)| name == "G Strum"),
         "must not leak ASCII-slug G Strum: {rooms:?}"
     );
+}
+
+#[tokio::test]
+async fn simultaneous_room_edits_preserve_both_writes_and_reject_duplicates() {
+    let hub = start(true).await;
+    let create = |name| send(hub.addr, "POST", "/v1/rooms", &hub.family, Some(name));
+    let (a, b, c) = tokio::join!(
+        create(r#"{"name":"Study"}"#),
+        create(r#"{"name":"Den"}"#),
+        create(r#"{"name":"Study"}"#),
+    );
+    assert_eq!(b.status, 201);
+    assert!(matches!((a.status, c.status), (201, 409) | (409, 201)));
+    let layout = hub.store.load().await.unwrap();
+    assert!(layout.room("study").is_some() && layout.room("den").is_some());
 }

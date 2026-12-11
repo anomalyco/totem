@@ -168,8 +168,7 @@ pub fn action_targets(state: &State) -> Vec<ActionTarget> {
     let mut out: Vec<ActionTarget> = state
         .things
         .iter()
-        .filter(|thing| is_home_thing(thing) && !is_namespace_noise(&thing.primary_path))
-        .filter(|thing| !crate::devices::is_folded_into_sibling(state, thing))
+        .filter(|thing| state.is_home_row(thing) && !is_namespace_noise(&thing.primary_path))
         .filter_map(|thing| {
             let target = ActionTarget {
                 path: thing.primary_path.clone(),
