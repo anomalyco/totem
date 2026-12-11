@@ -162,18 +162,9 @@ impl StateLookup for ObservedStates {
     }
 }
 
-/// Whether `condition` holds at `now`, given the triggering event and the observed state.
+/// Whether `condition` holds at `now`, given the triggering event and the observed state,
+/// reading local times in `zone`.
 pub fn evaluate_condition(
-    condition: &StateCondition,
-    trigger: &Event,
-    now: DateTime<Utc>,
-    lookup: &dyn StateLookup,
-) -> bool {
-    evaluate_condition_in(condition, trigger, now, lookup, &crate::eval::default_home_zone())
-}
-
-/// [`evaluate_condition`], reading local times in `zone`.
-pub fn evaluate_condition_in(
     condition: &StateCondition,
     trigger: &Event,
     now: DateTime<Utc>,
@@ -184,7 +175,7 @@ pub fn evaluate_condition_in(
         StateCondition::Time { predicate } => {
             let clock = json!({ "emitted_at": now.to_rfc3339() });
             is_time_only(predicate, 0)
-                && crate::eval::evaluate_predicate_on_payload_in(predicate, trigger, &clock, zone)
+                && crate::eval::evaluate_predicate_on_payload(predicate, trigger, &clock, zone)
         }
         StateCondition::Sun { daytime } => sun_is_up(lookup, now).is_some_and(|up| up == *daytime),
         StateCondition::State {
@@ -192,7 +183,7 @@ pub fn evaluate_condition_in(
             schema,
             predicate,
         } => lookup.latest(path, schema).is_some_and(|payload| {
-            crate::eval::evaluate_predicate_on_payload_in(predicate, trigger, &payload, zone)
+            crate::eval::evaluate_predicate_on_payload(predicate, trigger, &payload, zone)
         }),
     }
 }
@@ -239,18 +230,9 @@ pub fn reading_missing_at(condition: &StateCondition, lookup: &dyn StateLookup, 
     }
 }
 
-/// The index of the first condition that does not hold, or `None` when they all do.
+/// The index of the first condition that does not hold, or `None` when they all do,
+/// reading local times in `zone`.
 pub fn first_unmet_condition(
-    conditions: &[StateCondition],
-    trigger: &Event,
-    now: DateTime<Utc>,
-    lookup: &dyn StateLookup,
-) -> Option<usize> {
-    first_unmet_condition_in(conditions, trigger, now, lookup, &crate::eval::default_home_zone())
-}
-
-/// [`first_unmet_condition`], reading local times in `zone`.
-pub fn first_unmet_condition_in(
     conditions: &[StateCondition],
     trigger: &Event,
     now: DateTime<Utc>,
@@ -259,7 +241,7 @@ pub fn first_unmet_condition_in(
 ) -> Option<usize> {
     conditions
         .iter()
-        .position(|condition| !evaluate_condition_in(condition, trigger, now, lookup, zone))
+        .position(|condition| !evaluate_condition(condition, trigger, now, lookup, zone))
 }
 
 #[cfg(test)]
@@ -316,11 +298,11 @@ mod tests {
         let day = StateCondition::Sun { daytime: true };
         // Before it sets, the report still holds.
         assert!(!reading_missing_at(&night, &stale, at(15, 0)));
-        assert!(evaluate_condition(&day, &trigger(), at(15, 0), &stale));
+        assert!(evaluate_condition(&day, &trigger(), at(15, 0), &stale, &crate::zone::HomeZone::System));
         // After, nothing tells whether it is dark: neither "it isn't dark" nor "it is day".
         assert!(reading_missing_at(&night, &stale, at(17, 55)));
-        assert!(!evaluate_condition(&day, &trigger(), at(17, 55), &stale));
-        assert!(!evaluate_condition(&night, &trigger(), at(17, 55), &stale));
+        assert!(!evaluate_condition(&day, &trigger(), at(17, 55), &stale, &crate::zone::HomeZone::System));
+        assert!(!evaluate_condition(&night, &trigger(), at(17, 55), &stale, &crate::zone::HomeZone::System));
     }
 
     #[test]
@@ -350,13 +332,13 @@ mod tests {
         let states = home();
         let day = StateCondition::Sun { daytime: true };
         let night = StateCondition::Sun { daytime: false };
-        assert!(evaluate_condition(&day, &trigger(), at(12, 0), &states));
-        assert!(!evaluate_condition(&night, &trigger(), at(12, 0), &states));
+        assert!(evaluate_condition(&day, &trigger(), at(12, 0), &states, &crate::zone::HomeZone::System));
+        assert!(!evaluate_condition(&night, &trigger(), at(12, 0), &states, &crate::zone::HomeZone::System));
 
         let mut dark = states.clone();
         dark.set(&path("/astronomy/sun"), &schema("sun@1"), json!({ "above_horizon": false }));
-        assert!(evaluate_condition(&night, &trigger(), at(23, 0), &dark));
-        assert!(!evaluate_condition(&day, &trigger(), at(23, 0), &dark));
+        assert!(evaluate_condition(&night, &trigger(), at(23, 0), &dark, &crate::zone::HomeZone::System));
+        assert!(!evaluate_condition(&day, &trigger(), at(23, 0), &dark, &crate::zone::HomeZone::System));
     }
 
     #[test]
@@ -374,7 +356,7 @@ mod tests {
                 },
             },
         ] {
-            assert!(!evaluate_condition(&condition, &trigger(), at(12, 0), &empty));
+            assert!(!evaluate_condition(&condition, &trigger(), at(12, 0), &empty, &crate::zone::HomeZone::System));
         }
     }
 
@@ -405,14 +387,14 @@ mod tests {
                 value: json!(true),
             },
         };
-        assert!(evaluate_condition(&locked, &trigger(), at(8, 0), &states));
-        assert!(!evaluate_condition(&warm, &trigger(), at(8, 0), &states));
-        assert!(!evaluate_condition(&someone_home, &trigger(), at(8, 0), &states));
+        assert!(evaluate_condition(&locked, &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System));
+        assert!(!evaluate_condition(&warm, &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System));
+        assert!(!evaluate_condition(&someone_home, &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System));
         assert_eq!(
-            first_unmet_condition(&[locked.clone(), warm, someone_home], &trigger(), at(8, 0), &states),
+            first_unmet_condition(&[locked.clone(), warm, someone_home], &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System),
             Some(1)
         );
-        assert_eq!(first_unmet_condition(&[locked], &trigger(), at(8, 0), &states), None);
+        assert_eq!(first_unmet_condition(&[locked], &trigger(), at(8, 0), &states, &crate::zone::HomeZone::System), None);
     }
 
     #[test]
@@ -434,11 +416,11 @@ mod tests {
             },
         };
         let states = ObservedStates::new();
-        assert!(evaluate_condition(&window, &trigger(), at(23, 30), &states));
-        assert!(!evaluate_condition(&window, &trigger(), at(12, 0), &states));
-        assert!(evaluate_condition(&weekdays, &trigger(), at(12, 0), &states));
+        assert!(evaluate_condition(&window, &trigger(), at(23, 30), &states, &crate::zone::HomeZone::System));
+        assert!(!evaluate_condition(&window, &trigger(), at(12, 0), &states, &crate::zone::HomeZone::System));
+        assert!(evaluate_condition(&weekdays, &trigger(), at(12, 0), &states, &crate::zone::HomeZone::System));
         let saturday = Utc.with_ymd_and_hms(2026, 12, 12, 12, 0, 0).unwrap();
-        assert!(!evaluate_condition(&weekdays, &trigger(), saturday, &states));
+        assert!(!evaluate_condition(&weekdays, &trigger(), saturday, &states, &crate::zone::HomeZone::System));
     }
 
     #[test]
@@ -450,7 +432,7 @@ mod tests {
             },
         };
         assert!(bad.validate().is_err());
-        assert!(!evaluate_condition(&bad, &trigger(), at(12, 0), &ObservedStates::new()));
+        assert!(!evaluate_condition(&bad, &trigger(), at(12, 0), &ObservedStates::new(), &crate::zone::HomeZone::System));
         let good = StateCondition::Time {
             predicate: FilterPredicate::Not {
                 predicate: Box::new(FilterPredicate::time_window(1, 0, 5, 0, TimeZoneSpec::Local)),

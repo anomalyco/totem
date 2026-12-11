@@ -44,6 +44,7 @@ use crate::script::{
     MAX_SCRIPT_TOTAL_STEPS,
 };
 use crate::conditions::{evaluate_condition, ObservedStates, StateCondition};
+use crate::zone::HomeZone;
 use crate::scene::{build_scene_activation_events, SceneSpec};
 use crate::spec::{flow_has_script, FilterPredicate, FlowSpec, TransformSpec};
 
@@ -298,8 +299,8 @@ pub struct SimulationReport {
 /// Input is capped at [`MAX_SIMULATION_EVENTS`], sorted by timestamp (stable), and replayed
 /// against a single [`FlowRuntimeState`] shared by the whole replay so debounce, hold and
 /// coalesce windows behave exactly as they would live.
-pub fn simulate(spec: &FlowSpec, events: &[Event], options: &SimulationOptions) -> SimulationReport {
-    simulate_in_world(spec, events, options, &SimulationWorld::default())
+pub fn simulate(spec: &FlowSpec, events: &[Event], options: &SimulationOptions, zone: &HomeZone) -> SimulationReport {
+    simulate_in_world(spec, events, options, &SimulationWorld::default(), zone)
 }
 
 /// [`simulate`] with the home's state and Scenes, so conditions and Scene steps are
@@ -309,6 +310,7 @@ pub fn simulate_in_world(
     events: &[Event],
     options: &SimulationOptions,
     world: &SimulationWorld,
+    zone: &HomeZone,
 ) -> SimulationReport {
     let mut truncated = false;
     let capped: &[Event] = if events.len() > MAX_SIMULATION_EVENTS {
@@ -341,7 +343,7 @@ pub fn simulate_in_world(
         .map(|event| elapsed_ms(event.timestamp, anchor))
         .collect();
 
-    let mut sim = Sim::new(spec, &sorted, &elapsed, options, truncated);
+    let mut sim = Sim::new(spec, &sorted, &elapsed, options, truncated, zone);
     sim.anchor = anchor;
     for state in &world.states {
         sim.world.set(&state.path, &state.schema, state.payload.clone());
@@ -354,7 +356,7 @@ pub fn simulate_in_world(
 /// Validates the spec, caps the input, then delegates to [`simulate`].
 ///
 /// On an invalid spec returns `ok = false` with the validation message in `error` and no actions.
-pub fn simulate_request(req: &SimulationRequest) -> SimulationReport {
+pub fn simulate_request(req: &SimulationRequest, zone: &HomeZone) -> SimulationReport {
     if let Err(message) = req.spec.validate() {
         return SimulationReport {
             ok: false,
@@ -372,7 +374,7 @@ pub fn simulate_request(req: &SimulationRequest) -> SimulationReport {
         states: req.initial_states.clone(),
         scenes: req.scenes.clone(),
     };
-    simulate_in_world(&req.spec, &req.events, &req.options, &world)
+    simulate_in_world(&req.spec, &req.events, &req.options, &world, zone)
 }
 
 fn elapsed_ms(later: DateTime<Utc>, earlier: DateTime<Utc>) -> u64 {
@@ -545,6 +547,7 @@ struct Sim<'a> {
     events: &'a [Event],
     elapsed: &'a [u64],
     options: &'a SimulationOptions,
+    zone: &'a HomeZone,
     unresolved: Vec<String>,
     state: FlowRuntimeState,
     pending: BTreeMap<String, PendingEntry>,
@@ -577,6 +580,7 @@ impl<'a> Sim<'a> {
         elapsed: &'a [u64],
         options: &'a SimulationOptions,
         truncated: bool,
+        zone: &'a HomeZone,
     ) -> Self {
         let (unresolved, truncated) = if options.unresolved_paths.len()
             > MAX_SIMULATION_UNRESOLVED_PATHS
@@ -593,6 +597,7 @@ impl<'a> Sim<'a> {
             events,
             elapsed,
             options,
+            zone,
             unresolved,
             state: FlowRuntimeState::new(),
             pending: BTreeMap::new(),
@@ -712,7 +717,7 @@ impl<'a> Sim<'a> {
             .unwrap_or(self.anchor);
         let spec = self.spec;
         for condition in &spec.conditions {
-            let holds = evaluate_condition(condition, trigger, now, &self.world);
+            let holds = evaluate_condition(condition, trigger, now, &self.world, self.zone);
             let detail = match condition {
                 StateCondition::Time { predicate } => {
                     format!("time {}", describe_predicate(predicate, 0))
@@ -774,7 +779,7 @@ impl<'a> Sim<'a> {
         }
 
         for predicate in &self.spec.filter_predicates {
-            let outcome = evaluate_predicate(predicate, event);
+            let outcome = evaluate_predicate(predicate, event, self.zone);
             self.trace(
                 event,
                 now_ms,
@@ -784,7 +789,7 @@ impl<'a> Sim<'a> {
             );
         }
 
-        if !evaluate_predicates(&self.spec.filter_predicates, event) {
+        if !evaluate_predicates(&self.spec.filter_predicates, event, self.zone) {
             self.suppress(event, now_ms, "filter");
             return;
         }
@@ -820,6 +825,7 @@ impl<'a> Sim<'a> {
             event.payload.clone(),
             event.provenance,
             Duration::from_millis(start_ms),
+            self.zone,
         );
         self.handle_outcome(outcome, event, index, start_ms, run_id, 0);
 
@@ -994,6 +1000,7 @@ impl<'a> Sim<'a> {
             payload,
             provenance,
             Duration::from_millis(now_ms),
+            self.zone,
         );
         self.handle_outcome(outcome, trigger, trigger_idx, now_ms, run_id, depth);
     }
@@ -1424,7 +1431,7 @@ impl<'a> Sim<'a> {
                 then_steps,
                 else_steps,
             } => {
-                let outcome = evaluate_predicate_on_payload(predicate, trigger, &env.payload);
+                let outcome = evaluate_predicate_on_payload(predicate, trigger, &env.payload, self.zone);
                 self.trace(
                     trigger,
                     env.now_ms,
@@ -1832,6 +1839,34 @@ mod tests {
     }
 
     #[test]
+    fn the_same_replay_reads_local_times_in_the_zone_it_is_given() {
+        let spec = flow(
+            TransformSpec::Identity,
+            vec![FilterPredicate::time_window(
+                22,
+                0,
+                23,
+                0,
+                crate::spec::TimeZoneSpec::Local,
+            )],
+        );
+        let mut trigger = event_at(ThingId::mint(), 0, "/sensors/zone-a", "reading@1", json!({}));
+        trigger.timestamp = DateTime::parse_from_rfc3339("2026-06-21T20:00:00Z")
+            .expect("static rfc3339")
+            .with_timezone(&Utc);
+
+        let amsterdam = crate::zone::HomeZone::named("Europe/Amsterdam").unwrap();
+        let new_york = crate::zone::HomeZone::named("America/New_York").unwrap();
+        // 20:00 UTC is 22:00 in Amsterdam and 16:00 in New York, read in the other order too.
+        for zone in [&new_york, &amsterdam, &new_york] {
+            let report = simulate(&spec, std::slice::from_ref(&trigger), &SimulationOptions::default(), zone);
+            let acted = zone == &amsterdam;
+            assert_eq!(report.triggers_matched, usize::from(acted), "{zone:?}");
+            assert_eq!(report.actions.len(), usize::from(acted), "{zone:?}");
+        }
+    }
+
+    #[test]
     fn route_mismatch_and_filter_rejection_are_recorded_without_actions() {
         let spec = flow(
             TransformSpec::Identity,
@@ -1847,7 +1882,7 @@ mod tests {
         let report = simulate(
             &spec,
             &[wrong_schema.clone(), filtered.clone()],
-            &SimulationOptions::default(),
+            &SimulationOptions::default(), &HomeZone::System
         );
 
         assert!(report.ok);
@@ -1870,7 +1905,7 @@ mod tests {
             include_suppressed: false,
             ..SimulationOptions::default()
         };
-        let quiet_report = simulate(&spec, &[wrong_schema, filtered], &quiet);
+        let quiet_report = simulate(&spec, &[wrong_schema, filtered], &quiet, &HomeZone::System);
         assert!(quiet_report.traces.is_empty());
         assert!(quiet_report.suppressed.is_empty());
     }
@@ -1886,7 +1921,7 @@ mod tests {
             json!({ "level": 3 }),
         );
 
-        let report = simulate(&spec, std::slice::from_ref(&trigger), &SimulationOptions::default());
+        let report = simulate(&spec, std::slice::from_ref(&trigger), &SimulationOptions::default(), &HomeZone::System);
 
         assert!(report.ok);
         assert_eq!(report.actions.len(), 1);
@@ -1924,7 +1959,7 @@ mod tests {
             event_at(thing, 200, "/sensors/zone-a", "reading@1", json!({ "n": 3 })),
         ];
 
-        let report = simulate(&spec, &events, &SimulationOptions::default());
+        let report = simulate(&spec, &events, &SimulationOptions::default(), &HomeZone::System);
 
         assert_eq!(report.triggers_matched, 3);
         assert_eq!(report.actions.len(), 1);
@@ -1985,7 +2020,7 @@ mod tests {
         let report = simulate(
             &spec,
             &[trigger.clone(), awaited],
-            &SimulationOptions::default(),
+            &SimulationOptions::default(), &HomeZone::System
         );
 
         assert_eq!(report.actions.len(), 2);
@@ -2045,7 +2080,7 @@ mod tests {
         );
         awaited.provenance = Provenance::from_origin(Origin::ExternalUntrusted);
 
-        let report = simulate(&spec, &[trigger, awaited], &SimulationOptions::default());
+        let report = simulate(&spec, &[trigger, awaited], &SimulationOptions::default(), &HomeZone::System);
 
         assert_eq!(report.actions.len(), 3);
         let tainted_branch = &report.actions[0];
@@ -2079,7 +2114,7 @@ mod tests {
             ..SimulationOptions::default()
         };
 
-        let report = simulate(&spec, &[trigger], &options);
+        let report = simulate(&spec, &[trigger], &options, &HomeZone::System);
 
         assert_eq!(report.actions.len(), 1);
         assert!(report.actions[0].unresolved);
@@ -2120,7 +2155,7 @@ mod tests {
         let report = simulate(
             &mode_spec(ExecutionMode::Single),
             &mode_events(),
-            &SimulationOptions::default(),
+            &SimulationOptions::default(), &HomeZone::System
         );
         assert_eq!(reasons(&report), vec!["mode_single_busy", "mode_single_busy"]);
         assert_eq!(report.actions.len(), 4);
@@ -2134,7 +2169,7 @@ mod tests {
         let report = simulate(
             &mode_spec(ExecutionMode::Restart),
             &events,
-            &SimulationOptions::default(),
+            &SimulationOptions::default(), &HomeZone::System
         );
         assert!(report.suppressed.is_empty());
         assert!(report.traces.iter().any(|trace| trace.stage == "mode"
@@ -2159,7 +2194,7 @@ mod tests {
         let report = simulate(
             &mode_spec(ExecutionMode::Queued { max_depth: 1 }),
             &mode_events(),
-            &SimulationOptions::default(),
+            &SimulationOptions::default(), &HomeZone::System
         );
         assert_eq!(reasons(&report), vec!["mode_queue_full"]);
         // run at 0ms, queued run started at 500ms, final trigger at 1000ms.
@@ -2173,7 +2208,7 @@ mod tests {
         let capped = simulate(
             &mode_spec(ExecutionMode::Parallel { max_concurrent: 1 }),
             &mode_events(),
-            &SimulationOptions::default(),
+            &SimulationOptions::default(), &HomeZone::System
         );
         assert_eq!(
             reasons(&capped),
@@ -2184,7 +2219,7 @@ mod tests {
         let roomy = simulate(
             &mode_spec(ExecutionMode::Parallel { max_concurrent: 2 }),
             &mode_events(),
-            &SimulationOptions::default(),
+            &SimulationOptions::default(), &HomeZone::System
         );
         assert_eq!(reasons(&roomy), vec!["mode_parallel_cap"]);
         assert_eq!(roomy.actions.len(), 6);
@@ -2206,7 +2241,7 @@ mod tests {
             })
             .collect();
 
-        let report = simulate(&spec, &events, &SimulationOptions::default());
+        let report = simulate(&spec, &events, &SimulationOptions::default(), &HomeZone::System);
 
         assert!(report.truncated);
         assert_eq!(report.events_considered, MAX_SIMULATION_EVENTS);
@@ -2230,8 +2265,8 @@ mod tests {
         ];
         let options = SimulationOptions::default();
 
-        let first = simulate(&spec, &events, &options);
-        let second = simulate(&spec, &events, &options);
+        let first = simulate(&spec, &events, &options, &HomeZone::System);
+        let second = simulate(&spec, &events, &options, &HomeZone::System);
 
         assert_eq!(first, second);
     }
@@ -2248,7 +2283,7 @@ mod tests {
             scenes: Vec::new(),
         };
 
-        let report = simulate_request(&req);
+        let report = simulate_request(&req, &HomeZone::System);
 
         assert!(!report.ok);
         assert!(report.actions.is_empty());
@@ -2338,7 +2373,7 @@ mod tests {
             .into_iter()
             .map(|day| event_at(clock, day * DAY + 7 * 60 * MINUTE, "/clock/minute", "clock.tick@1", json!({})))
             .collect();
-        let report = simulate(&spec, &events, &SimulationOptions::default());
+        let report = simulate(&spec, &events, &SimulationOptions::default(), &HomeZone::System);
         let days: Vec<String> = report
             .actions
             .iter()
@@ -2383,7 +2418,7 @@ mod tests {
                 )
             })
             .collect();
-        let report = simulate(&spec, &events, &SimulationOptions::default());
+        let report = simulate(&spec, &events, &SimulationOptions::default(), &HomeZone::System);
         assert_eq!(report.actions.len(), 1, "{:?}", report.actions);
         assert_eq!(
             report.actions[0].at_timestamp.as_deref(),
@@ -2415,7 +2450,7 @@ mod tests {
             }],
             scenes: Vec::new(),
         };
-        let report = simulate_in_world(&spec, &events, &SimulationOptions::default(), &world);
+        let report = simulate_in_world(&spec, &events, &SimulationOptions::default(), &world, &HomeZone::System);
         assert_eq!(report.actions.len(), 1);
         assert_eq!(report.actions[0].at_ms, 2 * MINUTE as u64);
         assert_eq!(
@@ -2438,7 +2473,7 @@ mod tests {
         );
 
         // Without any known sun state, the condition never holds.
-        let blind = simulate(&spec, &events[..1], &SimulationOptions::default());
+        let blind = simulate(&spec, &events[..1], &SimulationOptions::default(), &HomeZone::System);
         assert!(blind.actions.is_empty());
     }
 
@@ -2485,7 +2520,7 @@ mod tests {
             states: Vec::new(),
             scenes: vec![scene],
         };
-        let report = simulate_in_world(&spec, &events, &SimulationOptions::default(), &world);
+        let report = simulate_in_world(&spec, &events, &SimulationOptions::default(), &world, &HomeZone::System);
         let targets: Vec<(&str, &str)> = report
             .actions
             .iter()
@@ -2495,7 +2530,7 @@ mod tests {
         assert!(report.actions[0].step.contains("activate_scene"));
 
         // A scene the replay does not know is reported, not invented.
-        let unknown = simulate(&spec, &events, &SimulationOptions::default());
+        let unknown = simulate(&spec, &events, &SimulationOptions::default(), &HomeZone::System);
         assert!(unknown.actions.is_empty());
         assert!(unknown
             .traces
