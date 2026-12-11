@@ -78,7 +78,7 @@ async fn three_failures(
         start,
         supervisor,
         board_tx,
-        HealthInbox::default(),
+        HealthInbox::new(Arc::default()),
         stop_rx,
     ));
     let state_of = |board: &StatusBoard| board.get(id).map(|status| status.state);
