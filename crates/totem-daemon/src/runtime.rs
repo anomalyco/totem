@@ -274,6 +274,8 @@ pub struct RunningDaemon {
     esphome_discovered_nodes: Arc<StdMutex<BTreeMap<String, DiscoveredEsphomeNode>>>,
     /// Parses mDNS `_esphomelib._tcp` sightings into validated local ESPHome nodes; ends with the hub.
     _esphome_mdns_bridge: AbortOnDrop,
+    /// Strictly local-only redacted error log store shared with the HTTP admin API.
+    error_log_store: Arc<crate::error_log::LocalErrorLogStore>,
 }
 
 impl RunningDaemon {
@@ -304,6 +306,11 @@ impl RunningDaemon {
     /// Returns the durable state store.
     pub fn state_store(&self) -> &Arc<StateStore> {
         &self.state_store
+    }
+
+    /// Returns the strictly local-only error log store.
+    pub fn error_log_store(&self) -> &Arc<crate::error_log::LocalErrorLogStore> {
+        &self.error_log_store
     }
 
     /// Returns the actual address the HTTP/SSE surface bound to.
@@ -847,6 +854,8 @@ pub struct DaemonOptions {
     pub answer_at_once: bool,
     /// Lets plugins reach a test rig's fake devices on loopback ([`crate::plugins::PluginNetwork`]).
     pub plugin_network: Option<crate::plugins::PluginNetwork>,
+    /// Shared local error log store already wired into the tracing subscriber.
+    pub error_log_store: Option<Arc<crate::error_log::LocalErrorLogStore>>,
 }
 
 /// Builds a hub-part failure that names the part, the config key and the fix.
@@ -1852,6 +1861,11 @@ impl DaemonRuntime {
             found_watcher as Arc<dyn Adapter>,
         )?;
 
+        let error_log_store = options
+            .error_log_store
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::error_log::LocalErrorLogStore::from_config(&config)));
+
         let http_adapter = Arc::new(
             DaemonHttpAdapter::new(
                 bind_addr,
@@ -1863,7 +1877,8 @@ impl DaemonRuntime {
             .with_ui(web_app.assets())
             .with_host_policy(config.daemon.host_policy()?)
             .with_integration_admin(Arc::new(admin.with_rooms(hub_rooms.clone())))
-            .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>)),
+            .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>))
+            .with_error_log_store(Arc::clone(&error_log_store)),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
         let http_principal = start_guarded_root_adapter(
@@ -1998,6 +2013,7 @@ impl DaemonRuntime {
             _homekit_mdns_bridge: homekit_mdns_bridge,
             esphome_discovered_nodes,
             _esphome_mdns_bridge: esphome_mdns_bridge,
+            error_log_store,
             _hub_lock: hub_lock,
         })
     }
@@ -5931,6 +5947,7 @@ pub struct DaemonHttpAdapter {
     ui: UiAssets,
     integration_admin: Option<Arc<dyn totem_server::IntegrationAdmin>>,
     rooms: Option<Arc<dyn totem_server::RoomsStore>>,
+    error_log_store: Option<Arc<crate::error_log::LocalErrorLogStore>>,
     host_policy: totem_server::HostPolicy,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
     bound_addr_rx: watch::Receiver<Option<SocketAddr>>,
@@ -5977,6 +5994,7 @@ impl DaemonHttpAdapter {
             ui: UiAssets::None,
             integration_admin: None,
             rooms: None,
+            error_log_store: None,
             host_policy: totem_server::HostPolicy::loopback_only(),
             bound_addr_tx,
             bound_addr_rx,
@@ -5998,6 +6016,15 @@ impl DaemonHttpAdapter {
     /// Keeps rooms in `rooms`, when the hub could open them.
     pub(crate) fn with_rooms(mut self, rooms: Option<Arc<dyn totem_server::RoomsStore>>) -> Self {
         self.rooms = rooms;
+        self
+    }
+
+    /// Exposes the authenticated local error-log admin routes backed by `store`.
+    pub(crate) fn with_error_log_store(
+        mut self,
+        store: Arc<crate::error_log::LocalErrorLogStore>,
+    ) -> Self {
+        self.error_log_store = Some(store);
         self
     }
 
@@ -6037,13 +6064,20 @@ impl Adapter for DaemonHttpAdapter {
             root_token_sha256: self.root_token_sha256,
             access_records: Arc::default(),
         };
-        let router = totem_server::build_hub_router(
+        let mut router = totem_server::build_hub_router(
             ctx,
             self.ui.clone(),
             self.integration_admin.clone(),
             self.rooms.clone(),
-        )
-        .layer(from_fn_with_state(auth_state, authorize_request))
+        );
+        if let Some(store) = self.error_log_store.clone() {
+            router = router.merge(crate::admin::error_log_routes(
+                store,
+                Arc::clone(&self.grants),
+            ));
+        }
+        let router = router
+            .layer(from_fn_with_state(auth_state, authorize_request))
             .layer(ConcurrencyLimitLayer::new(256));
 
         let stopped = async move {
