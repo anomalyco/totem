@@ -132,51 +132,23 @@ pub fn resolve_field<'a>(value: &'a Value, pointer: &str) -> Option<&'a Value> {
     Some(current)
 }
 
-/// Evaluates all [`FilterPredicate`]s (logical AND) purely over `event`, reading local times
-/// in the hub's default home zone ([`default_home_zone`]).
-pub fn evaluate_predicates(predicates: &[FilterPredicate], event: &Event) -> bool {
-    evaluate_predicates_in(predicates, event, &default_home_zone())
-}
-
 /// Evaluates all [`FilterPredicate`]s (logical AND) over `event`, reading local times in
 /// `zone`.
-pub fn evaluate_predicates_in(predicates: &[FilterPredicate], event: &Event, zone: &HomeZone) -> bool {
+pub fn evaluate_predicates(predicates: &[FilterPredicate], event: &Event, zone: &HomeZone) -> bool {
     predicates
         .iter()
-        .all(|pred| evaluate_predicate_on_payload_in(pred, event, &event.payload, zone))
+        .all(|pred| evaluate_predicate_on_payload(pred, event, &event.payload, zone))
 }
 
-/// Evaluates a single [`FilterPredicate`] purely over `event`.
-pub fn evaluate_predicate(pred: &FilterPredicate, event: &Event) -> bool {
-    evaluate_predicate_on_payload(pred, event, &event.payload)
+/// Evaluates a single [`FilterPredicate`] over `event`, reading local times in `zone`.
+pub fn evaluate_predicate(pred: &FilterPredicate, event: &Event, zone: &HomeZone) -> bool {
+    evaluate_predicate_on_payload(pred, event, &event.payload, zone)
 }
 
 /// Evaluates a single [`FilterPredicate`] over `event` using an explicit `payload` view
-/// (useful when `TransformSpec::Hold` follows an earlier transform in a `Pipeline`).
+/// (useful when `TransformSpec::Hold` follows an earlier transform in a `Pipeline`),
+/// reading local times in `zone`.
 pub fn evaluate_predicate_on_payload(
-    pred: &FilterPredicate,
-    event: &Event,
-    payload: &Value,
-) -> bool {
-    evaluate_predicate_on_payload_in(pred, event, payload, &default_home_zone())
-}
-
-static HOME_ZONE: parking_lot::RwLock<HomeZone> = parking_lot::RwLock::new(HomeZone::System);
-
-/// Sets the zone local times are read in where no zone is passed (the hub sets its home's
-/// zone once, at start).
-pub fn set_default_home_zone(zone: HomeZone) {
-    *HOME_ZONE.write() = zone;
-}
-
-/// The zone local times are read in where no zone is passed: the computer's own until the
-/// hub sets its home's.
-pub fn default_home_zone() -> HomeZone {
-    *HOME_ZONE.read()
-}
-
-/// [`evaluate_predicate_on_payload`], reading local times in `zone`.
-pub fn evaluate_predicate_on_payload_in(
     pred: &FilterPredicate,
     event: &Event,
     payload: &Value,
@@ -260,14 +232,14 @@ pub fn evaluate_predicate_on_payload_in(
             ahead >= *from_ms && ahead < *to_ms
         }
         FilterPredicate::Not { predicate } => {
-            !evaluate_predicate_on_payload_in(predicate, event, payload, zone)
+            !evaluate_predicate_on_payload(predicate, event, payload, zone)
         }
         FilterPredicate::Any { predicates } => predicates
             .iter()
-            .any(|p| evaluate_predicate_on_payload_in(p, event, payload, zone)),
+            .any(|p| evaluate_predicate_on_payload(p, event, payload, zone)),
         FilterPredicate::All { predicates } => predicates
             .iter()
-            .all(|p| evaluate_predicate_on_payload_in(p, event, payload, zone)),
+            .all(|p| evaluate_predicate_on_payload(p, event, payload, zone)),
     }
 }
 
@@ -535,6 +507,7 @@ pub fn apply_transform(
     state: &mut FlowRuntimeState,
     event: &Event,
     input_payload: Value,
+    zone: &HomeZone,
 ) -> TransformOutcome {
     apply_transform_at_instant(
         spec,
@@ -543,6 +516,7 @@ pub fn apply_transform(
         input_payload,
         event.provenance,
         Instant::now(),
+        zone,
     )
 }
 
@@ -554,6 +528,7 @@ pub fn apply_transform_at_instant(
     input_payload: Value,
     base_provenance: Provenance,
     now: Instant,
+    zone: &HomeZone,
 ) -> TransformOutcome {
     apply_transform_inner(
         spec,
@@ -563,6 +538,7 @@ pub fn apply_transform_at_instant(
         input_payload,
         base_provenance,
         MonotonicMark::Instant(now),
+        zone,
     )
 }
 
@@ -574,6 +550,7 @@ pub fn apply_transform_at_elapsed(
     input_payload: Value,
     base_provenance: Provenance,
     elapsed: Duration,
+    zone: &HomeZone,
 ) -> TransformOutcome {
     apply_transform_inner(
         spec,
@@ -583,9 +560,11 @@ pub fn apply_transform_at_elapsed(
         input_payload,
         base_provenance,
         MonotonicMark::Elapsed(elapsed),
+        zone,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_transform_inner(
     spec: &TransformSpec,
     step_idx: usize,
@@ -594,6 +573,7 @@ fn apply_transform_inner(
     input_payload: Value,
     base_provenance: Provenance,
     now: MonotonicMark,
+    zone: &HomeZone,
 ) -> TransformOutcome {
     match spec {
         TransformSpec::Identity => TransformOutcome::Emit {
@@ -737,7 +717,7 @@ fn apply_transform_inner(
             let deferred_key = format!("hold:{step_idx}:{group_key}");
             let bucket_key = (step_idx, group_key.clone());
 
-            if evaluate_predicate_on_payload(predicate, event, &input_payload) {
+            if evaluate_predicate_on_payload(predicate, event, &input_payload, zone) {
                 let current = state
                     .hold_states
                     .get_mut(&bucket_key)
@@ -804,6 +784,7 @@ fn apply_transform_inner(
                     current_payload,
                     current_provenance,
                     now,
+                    zone,
                 ) {
                     TransformOutcome::Emit {
                         payload,

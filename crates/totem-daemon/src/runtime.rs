@@ -1627,7 +1627,6 @@ impl DaemonRuntime {
 
         // The home's one time zone: routines, weekdays, day headers and meter cycles read it.
         let home_zone = config.daemon.home_zone()?;
-        totem_adapter_flow::set_default_home_zone(home_zone);
         if let Err(err) = start_guarded_root_adapter(
             &supervisor,
             grants.as_ref(),

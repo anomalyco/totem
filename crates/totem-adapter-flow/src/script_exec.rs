@@ -38,6 +38,7 @@ use totem_adapter_sdk::totem_core::{
 use crate::clock::FlowClock;
 use crate::scene::{build_scene_activation_events, SceneSpec};
 use crate::eval::{evaluate_predicate_on_payload, render_string_template, render_template};
+use crate::zone::HomeZone;
 use crate::script::{
     ScriptStep, MAX_SCRIPT_BACKOFF_MS, MAX_SCRIPT_BRANCHES, MAX_SCRIPT_DELAY_MS,
     MAX_SCRIPT_DEPTH, MAX_SCRIPT_RETRY_ATTEMPTS, MAX_SCRIPT_RUN_MS, MAX_SCRIPT_TOTAL_STEPS,
@@ -209,6 +210,7 @@ struct RunCtx<'c> {
     trigger: &'c Event,
     emitter: &'c PrincipalId,
     extra: &'c [Provenance],
+    zone: &'c HomeZone,
     clock: Arc<dyn FlowClock>,
     started_at: Duration,
     deadline: Duration,
@@ -587,7 +589,7 @@ fn run_step<'a, 'c: 'a>(
                 then_steps,
                 else_steps,
             } => {
-                let outcome = evaluate_predicate_on_payload(predicate, ctx.trigger, payload);
+                let outcome = evaluate_predicate_on_payload(predicate, ctx.trigger, payload, ctx.zone);
                 ctx.trace(
                     index,
                     step.label(),
@@ -881,6 +883,7 @@ pub async fn execute_script(
     emitter: &PrincipalId,
     extra_provenances: &[Provenance],
     cancel: &mut watch::Receiver<bool>,
+    zone: &HomeZone,
 ) -> ScriptRunOutcome {
     let clock = host.clock();
     let started_at = clock.now();
@@ -896,6 +899,7 @@ pub async fn execute_script(
         trigger,
         emitter,
         extra: extra_provenances,
+        zone,
         clock,
         started_at,
         deadline,
@@ -1193,7 +1197,7 @@ mod tests {
                 trigger.provenance,
                 &emitter(),
                 extra,
-                &mut rx,
+                &mut rx, &crate::zone::HomeZone::System
             ),
         )
         .await
@@ -1412,7 +1416,7 @@ mod tests {
             trigger.provenance,
             &run_emitter,
             &[],
-            &mut rx,
+            &mut rx, &crate::zone::HomeZone::System
         ));
         let mut outcome = None;
         for _ in 0..64 {

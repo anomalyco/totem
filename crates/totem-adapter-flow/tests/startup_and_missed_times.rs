@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use totem_adapter_flow::{
     flow_list_request_schema_name, EmitAction, FilterPredicate, FlowEngineAdapter,
     FlowEngineConfig, FlowListResponse, FlowSpec, HomeZone, RoutineRun, RoutineStore, RunOutcome,
-    SceneSpec, ScheduleMarks, TransformSpec, TriggerRoute,
+    SceneSpec, ScheduleMarks, StateCondition, TimeZoneSpec, TransformSpec, TriggerRoute,
 };
 use totem_core::{
     Adapter, BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget,
@@ -321,6 +321,37 @@ impl Hub {
 
 fn kept_through(when: DateTime<Utc>) -> Option<ScheduleMarks> {
     Some(ScheduleMarks { hub_through: Some(when), ..ScheduleMarks::default() })
+}
+
+/// A routine gated by a condition on the local time the flow acts: between 22:00 and 23:00
+/// where the hub reads its times.
+fn porch_between_22_and_23() -> FlowSpec {
+    let mut spec = porch_at(0, 0);
+    spec.filter_predicates.clear();
+    spec.conditions = vec![StateCondition::Time {
+        predicate: FilterPredicate::time_window(22, 0, 23, 0, TimeZoneSpec::Local),
+    }];
+    spec
+}
+
+#[tokio::test]
+async fn two_hubs_in_different_zones_each_act_at_their_own_local_time() {
+    // Both hubs run at once, in one process. 20:00 UTC is 22:00 in Amsterdam and 16:00 in
+    // New York; 02:00 UTC is 22:00 in New York the day before and 04:00 in Amsterdam.
+    let amsterdam = start(vec![porch_between_22_and_23()], "Europe/Amsterdam", None, true, true).await;
+    let new_york = start(vec![porch_between_22_and_23()], "America/New_York", None, true, true).await;
+
+    amsterdam.tick(at(2026, 6, 21, 20, 0, 9)).await;
+    new_york.tick(at(2026, 6, 21, 20, 0, 9)).await;
+    eventually("the Amsterdam hub to act", || amsterdam.porch_requests() == 1).await;
+    new_york.tick(at(2026, 6, 21, 21, 0, 9)).await;
+    assert_eq!(new_york.porch_requests(), 0, "16:00 to 17:00 in New York is outside its window");
+
+    new_york.tick(at(2026, 6, 22, 2, 0, 9)).await;
+    amsterdam.tick(at(2026, 6, 22, 2, 0, 9)).await;
+    eventually("the New York hub to act", || new_york.porch_requests() == 1).await;
+    amsterdam.tick(at(2026, 6, 22, 3, 0, 9)).await;
+    assert_eq!(amsterdam.porch_requests(), 1, "04:00 to 05:00 in Amsterdam is outside its window");
 }
 
 #[tokio::test]
