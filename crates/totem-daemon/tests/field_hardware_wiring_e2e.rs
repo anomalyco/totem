@@ -1,9 +1,10 @@
 //! End-to-end tests for field hardware wiring and documentation guarantees:
 //!
-//! 1. Hue adapter state_dir wiring in `totem-daemon`:
-//!    `<data_dir>/hue-paths.json` is written on disk and preserves a Hue light's exact
-//!    Totem path and Thing ID across daemon restarts even after renaming the light on the
-//!    bridge (including UTF-8 names), while `name@1` updates to the new name.
+//! 1. Hue adapter state_dir wiring and UTF-8 room display in `totem-daemon`:
+//!    `<data_dir>/hue-paths.json` is written on disk and preserves Hue paths and Thing IDs
+//!    across daemon restarts even after renaming on the bridge (including UTF-8 names),
+//!    while `name@1` updates to the new name and a Hue room named "Gästrum" appears verbatim
+//!    as "Gästrum" (never "G Strum") in `GET /v1/devices` and `GET /v1/rooms`.
 //! 2. Hub-side Matter commissionable discovery (`GET /v1/admin/matter/discover`):
 //!    owner/admin auth enforcement (`401` unauth/invalid, `403` non-owner), query validation
 //!    (`discriminator > 4095` -> `400`), `timeout_ms` adherence, and exact JSON response DTO.
@@ -37,6 +38,12 @@ const HUE_APP_KEY: &str = "totem-e2e-hue-application-key-1234";
 
 const DEV_LAMP_ID: &str = "40000000-0000-4000-8000-000000000001";
 const LIGHT_LAMP_ID: &str = "40000000-0000-4000-8000-000000000301";
+
+const DEV_GASTRUM_LAMP_ID: &str = "40000000-0000-4000-8000-000000000011";
+const ROOM_GASTRUM_ID: &str = "40000000-0000-4000-8000-000000000111";
+const GROUPED_GASTRUM_ID: &str = "40000000-0000-4000-8000-000000000211";
+const LIGHT_GASTRUM_LAMP_ID: &str = "40000000-0000-4000-8000-000000000311";
+const SCENE_GASTRUM_DIMRAD_ID: &str = "40000000-0000-4000-8000-000000000511";
 
 struct TempDir(PathBuf);
 
@@ -78,6 +85,7 @@ impl MockHueBridge {
             }]),
         );
         collections.insert("room".to_string(), json!([]));
+        collections.insert("zone".to_string(), json!([]));
         collections.insert(
             "light".to_string(),
             json!([{
@@ -99,6 +107,81 @@ impl MockHueBridge {
         Self {
             collections: Arc::new(Mutex::new(collections)),
         }
+    }
+
+    fn with_gastrum_room(light_name: &str) -> Self {
+        let mut collections = BTreeMap::new();
+        collections.insert(
+            "device".to_string(),
+            json!([{
+                "id": DEV_GASTRUM_LAMP_ID,
+                "metadata": { "name": format!("{light_name} Device") },
+                "services": [{ "rid": LIGHT_GASTRUM_LAMP_ID, "rtype": "light" }]
+            }]),
+        );
+        collections.insert(
+            "room".to_string(),
+            json!([{
+                "id": ROOM_GASTRUM_ID,
+                "metadata": { "name": "Gästrum", "archetype": "bedroom" },
+                "children": [{ "rid": DEV_GASTRUM_LAMP_ID, "rtype": "device" }],
+                "services": [{ "rid": GROUPED_GASTRUM_ID, "rtype": "grouped_light" }]
+            }]),
+        );
+        collections.insert("zone".to_string(), json!([]));
+        collections.insert(
+            "light".to_string(),
+            json!([{
+                "id": LIGHT_GASTRUM_LAMP_ID,
+                "type": "light",
+                "owner": { "rid": DEV_GASTRUM_LAMP_ID, "rtype": "device" },
+                "metadata": { "name": light_name, "archetype": "ceiling_round" },
+                "on": { "on": true },
+                "dimming": { "brightness": 80.0 }
+            }]),
+        );
+        collections.insert("motion".to_string(), json!([]));
+        collections.insert("temperature".to_string(), json!([]));
+        collections.insert("light_level".to_string(), json!([]));
+        collections.insert("contact".to_string(), json!([]));
+        collections.insert("button".to_string(), json!([]));
+        collections.insert("device_power".to_string(), json!([]));
+        collections.insert(
+            "scene".to_string(),
+            json!([{
+                "id": SCENE_GASTRUM_DIMRAD_ID,
+                "type": "scene",
+                "metadata": { "name": "Dimrad" },
+                "group": { "rid": ROOM_GASTRUM_ID, "rtype": "room" },
+                "status": { "active": "inactive" }
+            }]),
+        );
+        Self {
+            collections: Arc::new(Mutex::new(collections)),
+        }
+    }
+
+    fn rename_gastrum_light(&self, new_name: &str) {
+        let mut guard = self.collections.lock().expect("lock mock hue collections");
+        guard.insert(
+            "device".to_string(),
+            json!([{
+                "id": DEV_GASTRUM_LAMP_ID,
+                "metadata": { "name": format!("{new_name} Device") },
+                "services": [{ "rid": LIGHT_GASTRUM_LAMP_ID, "rtype": "light" }]
+            }]),
+        );
+        guard.insert(
+            "light".to_string(),
+            json!([{
+                "id": LIGHT_GASTRUM_LAMP_ID,
+                "type": "light",
+                "owner": { "rid": DEV_GASTRUM_LAMP_ID, "rtype": "device" },
+                "metadata": { "name": new_name, "archetype": "ceiling_round" },
+                "on": { "on": true },
+                "dimming": { "brightness": 80.0 }
+            }]),
+        );
     }
 
     fn rename_light(&self, new_name: &str) {
@@ -133,7 +216,10 @@ impl MockHueBridge {
 }
 
 async fn start_mock_hue_bridge(light_name: &str) -> (String, MockHueBridge) {
-    let bridge = MockHueBridge::new(light_name);
+    start_mock_hue_bridge_with(MockHueBridge::new(light_name)).await
+}
+
+async fn start_mock_hue_bridge_with(bridge: MockHueBridge) -> (String, MockHueBridge) {
     let router = Router::new()
         .route(
             "/clip/v2/resource/{collection}",
@@ -341,6 +427,225 @@ allowed_cidrs = ["127.0.0.1/32"]
         hue_lights.len(),
         1,
         "must not duplicate light on rename: {hue_lights:?}"
+    );
+
+    second_daemon
+        .shutdown()
+        .await
+        .expect("second daemon shuts down cleanly");
+}
+
+async fn wait_for_gastrum_devices(
+    daemon: &RunningDaemon,
+    expected_light_name: &str,
+) -> (Value, Value, Value, Value) {
+    let client = reqwest::Client::new();
+    let devices_url = format!("http://{}/v1/devices", daemon.http_addr());
+    let rooms_url = format!("http://{}/v1/rooms", daemon.http_addr());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let dev_resp = client
+            .get(&devices_url)
+            .bearer_auth(ROOT_TOKEN)
+            .send()
+            .await
+            .expect("GET /v1/devices");
+        assert_eq!(dev_resp.status(), StatusCode::OK);
+        let dev_body: Value = dev_resp.json().await.expect("devices json");
+        let devices = dev_body["devices"].as_array().expect("devices array");
+
+        let room_dev = devices
+            .iter()
+            .find(|d| d["path"].as_str() == Some("/hue/rooms/g-strum"));
+        let light_dev = devices
+            .iter()
+            .find(|d| d["path"].as_str() == Some("/hue/rooms/g-strum/taklampa"));
+        let scene_dev = devices
+            .iter()
+            .find(|d| d["path"].as_str() == Some("/hue/rooms/g-strum/scenes/dimrad"));
+
+        if let (Some(room_dev), Some(light_dev), Some(scene_dev)) = (room_dev, light_dev, scene_dev)
+        {
+            if room_dev["own_name"].as_str() == Some("Gästrum")
+                && light_dev["own_name"].as_str() == Some(expected_light_name)
+                && scene_dev["own_name"].as_str() == Some("Dimrad")
+            {
+                let rooms_resp = client
+                    .get(&rooms_url)
+                    .bearer_auth(ROOT_TOKEN)
+                    .send()
+                    .await
+                    .expect("GET /v1/rooms");
+                assert_eq!(rooms_resp.status(), StatusCode::OK);
+                let rooms_body: Value = rooms_resp.json().await.expect("rooms json");
+                let room_dev = room_dev.clone();
+                let light_dev = light_dev.clone();
+                return (dev_body, room_dev, light_dev, rooms_body);
+            }
+        }
+
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Gästrum Hue room/light/scene; devices={devices:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hue_utf8_room_gastrum_appears_verbatim_in_daemon_api_and_persists_paths() {
+    let dir = TempDir::new("hue-gastrum-e2e");
+    let (hue_base_url, bridge) =
+        start_mock_hue_bridge_with(MockHueBridge::with_gastrum_room("Taklampa")).await;
+    let hue_section = format!(
+        r#"
+[hue]
+enabled = true
+base_url = "{hue_base_url}"
+application_key = "${{TOTEM_HUE_KEY}}"
+allow_insecure_http = true
+allowed_cidrs = ["127.0.0.1/32"]
+"#
+    );
+    let config = daemon_config(dir.path(), &hue_section);
+
+    // 1. Start real RunningDaemon against mock Hue bridge containing room "Gästrum".
+    let first_daemon = DaemonRuntime::start(config.clone())
+        .await
+        .expect("first daemon starts");
+    let (first_devices_body, first_room_dev, first_light_dev, first_rooms_body) =
+        wait_for_gastrum_devices(&first_daemon, "Taklampa").await;
+
+    let first_devices = first_devices_body["devices"]
+        .as_array()
+        .expect("devices array");
+    let first_scene_dev = first_devices
+        .iter()
+        .find(|d| d["path"].as_str() == Some("/hue/rooms/g-strum/scenes/dimrad"))
+        .expect("Gästrum scene present");
+
+    // Verify /v1/devices exposes "Gästrum" verbatim and never leaks "G Strum".
+    assert_eq!(first_room_dev["name"], json!("Gästrum"));
+    assert_eq!(first_room_dev["own_name"], json!("Gästrum"));
+    assert_eq!(first_room_dev["room"], json!("Gästrum"));
+    assert_eq!(first_room_dev["room_id"], json!("g-strum"));
+
+    assert_eq!(first_light_dev["name"], json!("Taklampa"));
+    assert_eq!(first_light_dev["own_name"], json!("Taklampa"));
+    assert_eq!(first_light_dev["room"], json!("Gästrum"));
+    assert_eq!(first_light_dev["room_id"], json!("g-strum"));
+
+    assert_eq!(first_scene_dev["name"], json!("Dimrad"));
+    assert_eq!(first_scene_dev["own_name"], json!("Dimrad"));
+    assert_eq!(first_scene_dev["room"], json!("Gästrum"));
+    assert_eq!(first_scene_dev["room_id"], json!("g-strum"));
+
+    for dev in first_devices {
+        assert_ne!(dev["name"], json!("G Strum"), "must not leak G Strum: {dev}");
+        assert_ne!(
+            dev["own_name"],
+            json!("G Strum"),
+            "must not leak G Strum: {dev}"
+        );
+        assert_ne!(dev["room"], json!("G Strum"), "must not leak G Strum: {dev}");
+    }
+
+    // Verify /v1/rooms exposes "Gästrum" verbatim and never "G Strum".
+    let first_rooms = first_rooms_body["rooms"].as_array().expect("rooms array");
+    assert!(
+        first_rooms.iter().any(|r| {
+            r["id"] == json!("g-strum")
+                && r["name"] == json!("Gästrum")
+                && r["device_count"] == json!(3)
+        }),
+        "expected Gästrum with 3 devices in GET /v1/rooms, got {first_rooms:?}"
+    );
+    assert!(
+        !first_rooms.iter().any(|r| r["name"] == json!("G Strum")),
+        "GET /v1/rooms must not contain G Strum: {first_rooms:?}"
+    );
+
+    let first_room_id = first_room_dev["id"].as_str().expect("room id").to_string();
+    let first_light_id = first_light_dev["id"]
+        .as_str()
+        .expect("light id")
+        .to_string();
+    let first_scene_id = first_scene_dev["id"]
+        .as_str()
+        .expect("scene id")
+        .to_string();
+
+    // 2. Verify <data_dir>/hue-paths.json persists room, light, and scene paths.
+    let paths_file = dir.path().join("hue-paths.json");
+    assert!(
+        paths_file.exists(),
+        "expected {} to be written by totem-daemon Hue wiring",
+        paths_file.display()
+    );
+    let saved_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(&paths_file).expect("read hue-paths.json"),
+    )
+    .expect("valid JSON in hue-paths.json");
+    assert_eq!(
+        saved_json["paths"][format!("room/{ROOM_GASTRUM_ID}")],
+        json!("/hue/rooms/g-strum"),
+        "hue-paths.json must persist room rid -> path: {saved_json}"
+    );
+    assert_eq!(
+        saved_json["paths"][format!("light/{LIGHT_GASTRUM_LAMP_ID}")],
+        json!("/hue/rooms/g-strum/taklampa"),
+        "hue-paths.json must persist light rid -> path: {saved_json}"
+    );
+    assert_eq!(
+        saved_json["paths"][format!("scene/{SCENE_GASTRUM_DIMRAD_ID}")],
+        json!("/hue/rooms/g-strum/scenes/dimrad"),
+        "hue-paths.json must persist scene rid -> path: {saved_json}"
+    );
+
+    // 3. Restart daemon after renaming the room's light to "Sänglampa"; verify paths,
+    //    Thing IDs, and verbatim "Gästrum" room display are preserved across restart.
+    first_daemon
+        .shutdown()
+        .await
+        .expect("first daemon shuts down cleanly");
+    bridge.rename_gastrum_light("Sänglampa");
+
+    let second_daemon = DaemonRuntime::start(config)
+        .await
+        .expect("second daemon starts");
+    let (second_devices_body, second_room_dev, second_light_dev, second_rooms_body) =
+        wait_for_gastrum_devices(&second_daemon, "Sänglampa").await;
+
+    let second_devices = second_devices_body["devices"]
+        .as_array()
+        .expect("devices array");
+    let second_scene_dev = second_devices
+        .iter()
+        .find(|d| d["path"].as_str() == Some("/hue/rooms/g-strum/scenes/dimrad"))
+        .expect("Gästrum scene preserved across restart");
+
+    assert_eq!(second_room_dev["id"], json!(first_room_id));
+    assert_eq!(second_light_dev["id"], json!(first_light_id));
+    assert_eq!(second_scene_dev["id"], json!(first_scene_id));
+    assert_eq!(second_light_dev["path"], json!("/hue/rooms/g-strum/taklampa"));
+    assert_eq!(second_light_dev["name"], json!("Sänglampa"));
+    assert_eq!(second_light_dev["room"], json!("Gästrum"));
+    assert_eq!(second_light_dev["room_id"], json!("g-strum"));
+    assert_eq!(second_room_dev["name"], json!("Gästrum"));
+    assert_eq!(second_scene_dev["room"], json!("Gästrum"));
+
+    let second_rooms = second_rooms_body["rooms"].as_array().expect("rooms array");
+    assert!(
+        second_rooms.iter().any(|r| {
+            r["id"] == json!("g-strum")
+                && r["name"] == json!("Gästrum")
+                && r["device_count"] == json!(3)
+        }),
+        "expected Gästrum with 3 devices after restart, got {second_rooms:?}"
+    );
+    assert!(
+        !second_rooms.iter().any(|r| r["name"] == json!("G Strum")),
+        "GET /v1/rooms must not contain G Strum after restart: {second_rooms:?}"
     );
 
     second_daemon
