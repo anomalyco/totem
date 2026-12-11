@@ -47,12 +47,14 @@ fn hub_state() -> State {
 }
 
 fn hub(s: &mut State, op: RoomOp, body: Value) -> Vec<Effect> {
-    app_update(s, Msg::Rooms(RoomsMsg::Answer { op, result: Ok(body) }))
+    let serial = s.rooms.requests.get(&op).copied().unwrap_or_default();
+    app_update(s, Msg::Rooms(RoomsMsg::Answer { serial, op, result: Ok(body) }))
 }
 
 fn refuse(s: &mut State, op: RoomOp, status: u16, body: &str) -> Vec<Effect> {
     let failure = failure_from(status, body, || "The hub turned down that request.".to_owned());
-    app_update(s, Msg::Rooms(RoomsMsg::Answer { op, result: Err(failure) }))
+    let serial = s.rooms.requests.get(&op).copied().unwrap_or_default();
+    app_update(s, Msg::Rooms(RoomsMsg::Answer { serial, op, result: Err(failure) }))
 }
 
 fn r(s: &mut State, msg: RoomsMsg) -> Vec<Effect> {
@@ -63,7 +65,7 @@ fn calls(effects: &[Effect]) -> Vec<(RoomOp, &'static str, String, Option<Value>
     effects
         .iter()
         .filter_map(|e| match e {
-            Effect::Admin(AdminCall { op: AdminOp::Rooms(op), method, path, body, .. }) => {
+            Effect::Admin(AdminCall { op: AdminOp::Rooms(op, _), method, path, body, .. }) => {
                 Some((op.clone(), method.as_str(), path.clone(), body.clone()))
             }
             _ => None,
@@ -1122,4 +1124,67 @@ fn a_group_fact_before_the_paths_reply_already_names_its_children() {
     hub(&mut s, RoomOp::Paths, json!({"paths":[]}));
     assert!(s.room_list().is_empty());
     assert_eq!(s.home_things_count(), 0);
+}
+
+#[test]
+fn reconnect_removes_absent_group_names_but_keeps_new_facts_before_paths() {
+    let mut s = hub_state();
+    let group = "/hue/rooms/kitchen";
+    let lamp = "/hue/rooms/kitchen/lamp";
+    s.things = vec![thing("l", lamp, "/adapters/hue")];
+    on_connected(&mut s);
+    let stale = s.rooms.requests[&RoomOp::Devices];
+    apply_name_fact(&mut s, group, &json!({"name":"Kök"}));
+    assert_eq!(s.room_label_of(lamp), "Kök");
+    let listing = json!({"devices":[{"id":"l","path":lamp,"own_name":"Lamp",
+        "room":"Kitchen","room_id":"kitchen","room_source":"suggested"}]});
+    on_connected(&mut s);
+    hub(&mut s, RoomOp::Devices, listing.clone());
+    r(&mut s, RoomsMsg::Answer {
+        op: RoomOp::Devices, serial: stale,
+        result: Ok(json!({"devices":[{"id":"g","path":group,"own_name":"Kök","room_id":"k-k"}]})),
+    });
+    assert_eq!(s.room_label_of(lamp), "Kitchen");
+    assert_eq!(totem_routines::rooms::room_of(&s.things[0], s.layout()).as_deref(), Some("Kitchen"));
+    on_connected(&mut s);
+    apply_name_fact(&mut s, group, &json!({"name":"Gästrum"}));
+    hub(&mut s, RoomOp::Devices, listing);
+    assert_eq!(s.room_label_of(lamp), "Gästrum");
+}
+
+#[test]
+fn late_device_replies_never_restore_old_layout_fields() {
+    let path = "/shelly/porch-plug";
+    let reply = json!({"device":{"path":path,"id":"d4","own_name":"Porch Plug",
+        "name":"Lamp","room":"Kitchen","room_id":"kitchen","room_source":"assigned"}});
+    for first in [true, false] {
+        let mut s = loaded();
+        let name = calls(&name_device(&mut s, path, Some("Lamp".into())))[0].0.clone();
+        let moved = calls(&move_device(&mut s, path, Some("kitchen".into()), true))[0].0.clone();
+        if first {
+            hub(&mut s, name.clone(), reply.clone());
+            hub(&mut s, moved.clone(), reply.clone());
+        }
+        app_update(&mut s, layout_event(json!({
+            "rooms":[{"id":"hallway","name":"Hallway"}],
+            "device_names":{(path):"New name"}, "device_rooms":{(path):"hallway"}
+        })));
+        if !first {
+            hub(&mut s, moved, reply.clone());
+            hub(&mut s, name, reply.clone());
+        }
+        assert_eq!(s.room_label_of(path), "Hallway");
+        assert_eq!(s.device_name(path), "New name");
+        // A newer edit must still apply even though a layout has been received.
+        let name = calls(&name_device(&mut s, path, Some("Lamp".into())))[0].0.clone();
+        hub(&mut s, name, reply.clone());
+        assert_eq!(s.room_label_of(path), "Hallway");
+        assert_eq!(s.device_name(path), "Lamp");
+        let moved = calls(&move_device(&mut s, path, Some("kitchen".into()), true))[0].0.clone();
+        let mut old_name = reply.clone();
+        old_name["device"]["name"] = json!("Old name");
+        hub(&mut s, moved, old_name);
+        assert_eq!(s.device_name(path), "Lamp");
+        assert_eq!(s.room_label_of(path), "Kitchen");
+    }
 }

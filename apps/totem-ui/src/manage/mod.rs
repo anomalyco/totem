@@ -87,7 +87,7 @@ pub enum AdminOp {
     /// them now (the serial ports plugged into it).
     Options(FormTarget),
     /// A room call; its answer goes to [`crate::rooms`].
-    Rooms(crate::rooms::RoomOp),
+    Rooms(crate::rooms::RoomOp, u64),
 }
 
 /// One call to `/v1/integrations/...`.
@@ -1164,9 +1164,9 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
             Vec::new()
         }
         // Room answers are delivered to the rooms state machine, never here.
-        AdminOp::Rooms(op) => crate::rooms::update(
+        AdminOp::Rooms(op, serial) => crate::rooms::update(
             state,
-            crate::rooms::RoomsMsg::Answer { op, result },
+            crate::rooms::RoomsMsg::Answer { op, serial, result },
         ),
         AdminOp::Homekit => {
             state.manage.homekit = match result {

@@ -289,7 +289,7 @@ fn deliver_admin(handle: &AppHandle<State>, op: AdminOp, result: Result<Value, A
 /// The message a hub answer is delivered as: room answers go to the rooms state machine.
 fn admin_answer(op: AdminOp, result: Result<Value, AdminFailure>) -> Msg {
     match op {
-        AdminOp::Rooms(op) => Msg::Rooms(crate::rooms::RoomsMsg::Answer { op, result }),
+        AdminOp::Rooms(op, serial) => Msg::Rooms(crate::rooms::RoomsMsg::Answer { op, serial, result }),
         op => Msg::Manage(ManageMsg::Answer { op, result }),
     }
 }

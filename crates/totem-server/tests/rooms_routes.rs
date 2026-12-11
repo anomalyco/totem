@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::Notify;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -57,21 +59,44 @@ struct MemoryRooms {
     layout: Mutex<HomeLayout>,
     saves: Mutex<Vec<String>>,
     allowed: BTreeSet<String>,
+    gate: OnceLock<SaveGate>,
+}
+
+#[derive(Default)]
+struct SaveGate {
+    saving: Notify,
+    queued: Notify,
+    release: Notify,
+    loads: AtomicUsize,
 }
 
 #[async_trait]
 impl RoomsStore for MemoryRooms {
     async fn load(&self) -> Result<HomeLayout, String> {
+        if let Some(gate) = self.gate.get() {
+            gate.loads.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(self.layout.lock().unwrap().clone())
     }
 
     async fn save(&self, layout: HomeLayout, by: &PrincipalId) -> Result<(), String> {
+        if let Some(gate) = self.gate.get() {
+            if self.saves.lock().unwrap().is_empty() {
+                gate.saving.notify_one();
+                gate.release.notified().await;
+            }
+        }
         *self.layout.lock().unwrap() = layout;
         self.saves.lock().unwrap().push(by.to_string());
         Ok(())
     }
 
     async fn may_change(&self, principal: &PrincipalId) -> bool {
+        if let Some(gate) = self.gate.get() {
+            if gate.loads.load(Ordering::SeqCst) != 0 {
+                gate.queued.notify_one();
+            }
+        }
         self.allowed.contains(principal.as_str())
     }
 }
@@ -421,13 +446,24 @@ async fn hue_utf8_room_names_and_room_scenes_flow_through_http_devices_and_rooms
 async fn simultaneous_room_edits_preserve_both_writes_and_reject_duplicates() {
     let hub = start(true).await;
     let create = |name| send(hub.addr, "POST", "/v1/rooms", &hub.family, Some(name));
-    let (a, b, c) = tokio::join!(
-        create(r#"{"name":"Study"}"#),
-        create(r#"{"name":"Den"}"#),
-        create(r#"{"name":"Study"}"#),
-    );
-    assert_eq!(b.status, 201);
-    assert!(matches!((a.status, c.status), (201, 409) | (409, 201)));
+    let gate = hub.store.gate.get_or_init(SaveGate::default);
+    let (a, (b, c), ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            create(r#"{"name":"Study"}"#),
+            async {
+                gate.saving.notified().await;
+                tokio::join!(create(r#"{"name":"Den"}"#), create(r#"{"name":"Study"}"#))
+            },
+            async {
+                // On this current-thread runtime the next handler has submitted its
+                // change and yielded before this task resumes.
+                gate.queued.notified().await;
+                assert_eq!(gate.loads.load(Ordering::SeqCst), 1);
+                gate.release.notify_one();
+            }
+        )
+    }).await.expect("room writer stalled");
+    assert_eq!((a.status, b.status, c.status), (201, 201, 409));
     let layout = hub.store.load().await.unwrap();
     assert!(layout.room("study").is_some() && layout.room("den").is_some());
 }

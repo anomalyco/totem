@@ -80,7 +80,7 @@ fn refused(s: &mut State, dark: bool) {
         r#"{"error":{"code":"internal","message":"The hub could not save the change."}}"#,
         String::new,
     );
-    rooms(s, RoomsMsg::Answer { op: RoomOp::Move(paths::FLOOR_LAMP.to_owned()), result: Err(failure) });
+    rooms(s, RoomsMsg::Answer { serial: 0, op: RoomOp::Move(paths::FLOOR_LAMP.to_owned()), result: Err(failure) });
 }
 
 /// A guest's access token: the hub refuses room changes, so the controls are not offered.
@@ -92,7 +92,7 @@ fn not_allowed(s: &mut State, dark: bool) {
         r#"{"error":{"code":"not_allowed","message":"Guests can't change rooms."}}"#,
         String::new,
     );
-    rooms(s, RoomsMsg::Answer { op: RoomOp::Move(paths::FLOOR_LAMP.to_owned()), result: Err(failure) });
+    rooms(s, RoomsMsg::Answer { serial: 0, op: RoomOp::Move(paths::FLOOR_LAMP.to_owned()), result: Err(failure) });
 }
 
 fn renaming(s: &mut State, dark: bool) {
