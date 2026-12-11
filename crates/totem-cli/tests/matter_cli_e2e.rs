@@ -533,6 +533,7 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
                 "--port",
                 &port_str,
             ],
+            vec!["--json", "matter", "add", &qr_str],
             vec!["--json", "matter", "list"],
             vec!["--json", "matter", "share", "2"],
             vec!["--json", "matter", "remove", "2", "--yes"],
@@ -541,7 +542,8 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
             assert_eq!(
                 out.status.code(),
                 Some(4),
-                "{who} must get exit 4 on {args:?}, stdout={} stderr={}",
+                "{who} must get exit 4 on {}, stdout={} stderr={}",
+                args[2],
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
@@ -586,6 +588,8 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
             &host_str,
             "--port",
             &port_str,
+            "--name",
+            "  Desk Lamp  ",
         ],
     )
     .await;
@@ -597,6 +601,7 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
     );
     let add_doc: Value = serde_json::from_slice(&add_out.stdout).expect("valid JSON");
     assert_eq!(add_doc["ok"], json!(true));
+    assert_eq!(add_doc["label"], json!("Desk Lamp"));
     let node_id_num = add_doc["node_id"].as_u64().expect("node_id");
     assert_eq!(add_doc["vendor_id"], json!(0xFFF1));
     assert_eq!(add_doc["product_id"], json!(0x8000));

@@ -10,7 +10,7 @@
 //! - `matter.remove_node@1` - run `RemoveFabric` and remove local node state
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -60,7 +60,7 @@ pub fn matter_commission_schema() -> Schema {
         matter_commission(),
         json!({
             "type": "object",
-            "required": ["code", "host"],
+            "required": ["code"],
             "additionalProperties": false,
             "properties": {
                 "code": { "type": "string" },
@@ -167,8 +167,9 @@ pub fn ensure_owner_request(req: &RequestContext) -> SdkResult<()> {
 pub struct MatterCommissionRequest {
     /// `MT:` QR payload or 11/21-digit manual pairing code.
     pub code: String,
-    /// Local IPv4 or IPv6 address of the Matter device (no DNS lookups).
-    pub host: String,
+    /// Local IP literal, optionally scoped. Omit to discover on the hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Optional UDP port (defaults to `5540`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
@@ -194,7 +195,7 @@ pub struct ParsedCommissionRequest {
     /// Parsed onboarding payload (QR or manual code) with verified Verhoeff/passcode bounds.
     pub payload: OnboardingPayload,
     /// Strictly local, non-metadata UDP peer address.
-    pub address: LocalPeerAddr,
+    pub address: Option<LocalPeerAddr>,
     /// Optional sanitized user-assigned friendly name.
     pub name: Option<String>,
 }
@@ -204,11 +205,11 @@ impl ParsedCommissionRequest {
     pub fn parse(req: &MatterCommissionRequest) -> SdkResult<Self> {
         let payload = OnboardingPayload::parse(&req.code)
             .map_err(|err| SdkError::handler("invalid_code", format!("invalid Matter pairing code: {err}")))?;
-        let ip = parse_ip_literal(&req.host)?;
         let port = req.port.unwrap_or(DEFAULT_MATTER_UDP_PORT);
-        let address = LocalPeerAddr::parse(SocketAddr::new(ip, port)).map_err(|err| {
-            SdkError::handler("non_local_address", err.to_string())
-        })?;
+        if port == 0 {
+            return Err(SdkError::handler("invalid_port", "Matter port must be nonzero"));
+        }
+        let address = req.host.as_deref().map(|raw| parse_ip_literal(raw, port)).transpose()?;
         let name = match &req.name {
             None => None,
             Some(raw) => {
@@ -234,19 +235,16 @@ impl ParsedCommissionRequest {
 }
 
 /// Parses a literal IPv4 or IPv6 address (allowing bracketed `[::1]` form), refusing hostnames.
-pub fn parse_ip_literal(raw: &str) -> SdkResult<IpAddr> {
-    let trimmed = raw.trim();
-    let candidate = if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    candidate.parse::<IpAddr>().map_err(|_| {
-        SdkError::handler(
-            "invalid_address",
-            format!("invalid IP address '{trimmed}': give an IPv4 or IPv6 address"),
-        )
-    })
+fn parse_ip_literal(raw: &str, port: u16) -> SdkResult<LocalPeerAddr> {
+    let raw = raw.trim();
+    let host = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(raw);
+    let addr = host.parse().map(|ip| SocketAddr::new(ip, port))
+        .or_else(|_| format!("[{host}]:{port}").parse())
+        .map_err(|_| SdkError::handler("invalid_address", "Give a local IPv4 or IPv6 address"))?;
+    if matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0) {
+        return Err(SdkError::handler("invalid_address", "Include a numeric interface index, e.g. fe80::1%4, or omit --host"));
+    }
+    LocalPeerAddr::parse(addr).map_err(|err| SdkError::handler("non_local_address", err.to_string()))
 }
 
 /// Response payload for `matter.commission@1`.
@@ -472,6 +470,16 @@ mod tests {
     }
 
     #[test]
+    fn hostless_commission_request_keeps_the_pairing_code_ephemeral() {
+        let req: MatterCommissionRequest = serde_json::from_value(json!({
+            "code": "34970112332", "port": 5541, "name": "Lamp"
+        })).unwrap();
+        assert!(!format!("{req:?}").contains(&req.code));
+        assert!(serde_json::to_value(&req).unwrap().get("host").is_none());
+        assert!(ParsedCommissionRequest::parse(&req).is_ok());
+    }
+
+    #[test]
     fn parsed_commission_request_rejects_public_and_metadata_ips_and_bad_codes() {
         let valid_code = ManualPairingCode {
             discriminator: Discriminator::new(3840).unwrap().short(),
@@ -483,7 +491,7 @@ mod tests {
         for host in ["8.8.8.8", "169.254.169.254", "fd00:ec2::254", "example.com"] {
             let req = MatterCommissionRequest {
                 code: valid_code.clone(),
-                host: host.to_string(),
+                host: Some(host.to_string()),
                 port: Some(5540),
                 name: None,
             };
@@ -492,7 +500,7 @@ mod tests {
 
         let bad_code = MatterCommissionRequest {
             code: "11111111111".to_string(),
-            host: "127.0.0.1".to_string(),
+            host: Some("127.0.0.1".to_string()),
             port: Some(5540),
             name: None,
         };
@@ -500,11 +508,14 @@ mod tests {
 
         let ok = MatterCommissionRequest {
             code: valid_code,
-            host: "[::1]".to_string(),
+            host: Some("[::1]".to_string()),
             port: None,
             name: Some("Wohnzimmer Heizkörper".to_string()),
         };
         let parsed = ParsedCommissionRequest::parse(&ok).unwrap();
-        assert_eq!(parsed.address.socket_addr().port(), DEFAULT_MATTER_UDP_PORT);
+        assert_eq!(parsed.address.unwrap().socket_addr().port(), DEFAULT_MATTER_UDP_PORT);
+        assert!(parse_ip_literal("fe80::2", 5540).is_err());
+        let scoped = parse_ip_literal("fe80::2%7", 5555).unwrap();
+        assert_eq!(scoped.socket_addr(), "[fe80::2%7]:5555".parse().unwrap());
     }
 }
