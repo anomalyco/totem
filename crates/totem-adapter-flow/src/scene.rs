@@ -17,6 +17,7 @@
 //!   activating a Scene captured from untrusted input can never launder taint.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -481,11 +482,12 @@ struct ObservedState {
 /// Keys on `(path, schema)`, stores the observed `ThingId` (so capture can match
 /// a [`GrantTarget`] that pins identity) plus payload and provenance, and evicts
 /// the least-recently-observed key once `capacity` is reached.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SceneStateCache {
     capacity: usize,
     sequence: u64,
-    entries: BTreeMap<(String, String), ObservedState>,
+    // Concurrent snapshot readers share unchanged payloads across revisions.
+    entries: BTreeMap<(String, String), Arc<ObservedState>>,
     /// Schema names that must never be cached (ephemeral schemas are live-only).
     blocked_schemas: BTreeSet<String>,
 }
@@ -531,6 +533,26 @@ impl SceneStateCache {
         self.entries.retain(|_, state| mounted(&state.path, state.thing_id));
     }
 
+    /// A condition may only read a report if its Thing is still mounted at that path.
+    pub(crate) fn mounted<'a>(
+        &'a self,
+        mounted: impl Fn(&Path, ThingId) -> bool + 'a,
+    ) -> impl crate::conditions::StateLookup + 'a {
+        struct Mounted<'a, F>(&'a SceneStateCache, F);
+        impl<F: Fn(&Path, ThingId) -> bool> crate::conditions::StateLookup for Mounted<'_, F> {
+            fn latest(&self, path: &Path, schema: &SchemaName) -> Option<Value> {
+                self.0.entries.get(&(path.to_string(), schema.to_string()))
+                    .filter(|s| self.1(&s.path, s.thing_id)).map(|s| s.payload.clone())
+            }
+
+            fn latest_of_schema(&self, schema: &SchemaName) -> Option<Value> {
+                self.0.entries.values().find(|s| &s.schema == schema && self.1(&s.path, s.thing_id))
+                    .map(|s| s.payload.clone())
+            }
+        }
+        Mounted(self, mounted)
+    }
+
     /// Records the latest Fact payload per `(path, schema)` together with its provenance.
     /// Non-Fact events are ignored. Payloads larger than
     /// [`MAX_SCENE_ENTRY_PAYLOAD_BYTES`] are skipped.
@@ -565,14 +587,14 @@ impl SceneStateCache {
         }
 
         self.sequence = self.sequence.saturating_add(1);
-        let record = ObservedState {
+        let record = Arc::new(ObservedState {
             path: event.path.clone(),
             schema: event.schema.clone(),
             thing_id: event.thing_id,
             payload: event.payload.clone(),
             provenance: event.provenance,
             observed_seq: self.sequence,
-        };
+        });
 
         let key = (
             event.path.as_str().to_string(),
@@ -675,7 +697,7 @@ impl SceneStateCache {
 }
 
 /// Bounded in-memory Scene registry (insertion-ordered eviction when full).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SceneStore {
     capacity: usize,
     scenes: Vec<SceneSpec>,
