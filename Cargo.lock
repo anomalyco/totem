@@ -4719,6 +4719,7 @@ dependencies = [
  "totem-adapter-hue",
  "totem-adapter-matter",
  "totem-adapter-setup",
+ "totem-adapter-state",
  "totem-adapter-vault",
  "totem-client",
  "totem-core",
@@ -4728,6 +4729,8 @@ dependencies = [
  "totem-registry",
  "totem-routines",
  "totem-server",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

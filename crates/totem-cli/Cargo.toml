@@ -39,7 +39,10 @@ totem-adapter-setup = { path = "../totem-adapter-setup" }
 totem-adapter-vault = { path = "../totem-adapter-vault" }
 tempfile = "3"
 totem-adapter-flow = { path = "../totem-adapter-flow" }
+totem-adapter-state = { path = "../totem-adapter-state" }
 totem-server = { path = "../totem-server" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

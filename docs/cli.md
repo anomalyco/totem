@@ -480,6 +480,7 @@ Each option of `totem` and `totemd`, command by command. `totem <command> --help
 - `totem routines run <routine> --check-conditions`: run it only if its "only if" parts hold.
 - `totem scenes rename <scene> --to <name>`.
 - `totem watch --room <room>`: only activity in that room; `totem watch --limit <N>` stops after that many lines.
+- `totem logs --tail <N>`, `totem logs --export <PATH>`, `totem logs --clear`, `totem logs --enable` and `totem logs --disable`: inspect, export, clear or toggle the hub's local error logs (the same options work under `totem logs errors --tail <N>`, `totem logs errors --export <PATH>`, `totem logs errors --clear`, `totem logs errors --enable` and `totem logs errors --disable`).
 
 **Integrations**
 

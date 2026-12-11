@@ -13,6 +13,7 @@ pub mod everyday;
 pub mod format;
 pub mod home;
 pub mod home_time;
+pub mod logs;
 pub mod matter;
 pub mod plugins;
 pub mod problem;
@@ -237,6 +238,7 @@ pub async fn run<R: BufRead, W: Write, E: Write>(
             }
         },
         Command::Watch(args) => everyday::watch(&hub, args, out, err).await,
+        Command::Logs(args) => logs::run(&hub, args, out).await,
         Command::Matter(args) => {
             use std::io::IsTerminal as _;
             let interactive = !json && std::io::stdin().is_terminal();
