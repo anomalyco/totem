@@ -87,7 +87,7 @@ pub enum AdminOp {
     /// them now (the serial ports plugged into it).
     Options(FormTarget),
     /// A room call; its answer goes to [`crate::rooms`].
-    Rooms(crate::rooms::RoomOp),
+    Rooms(crate::rooms::RoomOp, u64),
 }
 
 /// One call to `/v1/integrations/...`.
@@ -223,7 +223,7 @@ pub struct ManageUi {
     pub search: TextEdit,
     pub adding: Option<Adding>,
     pub details: Option<Details>,
-    pub homekit: Load<HomekitPairing>,
+    pub homekit: Load<(HomekitPairing, Option<rune::Pixels>)>,
     /// Where Back on the Apple Home panel goes.
     pub apple_back: Page,
     /// One line at the top of the list after something changed ("Philips Hue was removed.").
@@ -890,8 +890,7 @@ fn submit_change(state: &mut State) -> Vec<Effect> {
 
 fn load_homekit(state: &mut State) -> Vec<Effect> {
     if state.preview_mode {
-        state.manage.homekit = Load::Ready(samples::homekit());
-        return Vec::new();
+        return answer(state, AdminOp::Homekit, Ok(samples::homekit_json()));
     }
     state.manage.homekit = Load::Loading;
     vec![call(
@@ -1165,15 +1164,18 @@ fn answer(state: &mut State, op: AdminOp, result: Result<Value, AdminFailure>) -
             Vec::new()
         }
         // Room answers are delivered to the rooms state machine, never here.
-        AdminOp::Rooms(op) => crate::rooms::update(
+        AdminOp::Rooms(op, serial) => crate::rooms::update(
             state,
-            crate::rooms::RoomsMsg::Answer { op, result },
+            crate::rooms::RoomsMsg::Answer { op, serial, result },
         ),
         AdminOp::Homekit => {
             state.manage.homekit = match result {
                 Ok(body) => wire::homekit_from(&body).map_or_else(
                     || Load::Failed("The hub sent no pairing code.".to_owned()),
-                    Load::Ready,
+                    |pairing| {
+                        let pixels = qr::QrCode::encode(pairing.setup_uri.as_bytes()).map(|qr| qr.pixels());
+                        Load::Ready((pairing, pixels))
+                    },
                 ),
                 Err(f) if f.not_available() => Load::Failed(
                     "This hub can't show the Apple Home code in the app. Run totemd homekit on the hub's computer to see it.".to_owned(),
@@ -1759,7 +1761,15 @@ mod tests {
         assert_eq!(s.manage.page, Page::AppleHome);
         assert_eq!(calls(&fx)[0].2, "/v1/integrations/homekit/pairing");
         hub(&mut s, AdminOp::Homekit, samples::homekit_json());
-        assert_eq!(s.manage.homekit.ready().unwrap().setup_code, "482-91-375");
+        let (pairing, pixels) = s.manage.homekit.ready().unwrap();
+        assert_eq!(pairing.setup_code, "482-91-375");
+        assert!(pixels.is_some());
+        let mut oversized = samples::homekit_json();
+        oversized["setup_uri"] = json!("x".repeat(107));
+        hub(&mut s, AdminOp::Homekit, oversized);
+        let (pairing, pixels) = s.manage.homekit.ready().unwrap();
+        assert_eq!(pairing.setup_code, "482-91-375");
+        assert!(pixels.is_none(), "no stale QR code beside a manual code");
     }
 
     #[test]

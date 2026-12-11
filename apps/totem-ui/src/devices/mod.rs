@@ -41,6 +41,7 @@ pub fn facts_for<'a>(s: &'a State, thing: &'a ThingRecord) -> DeviceFacts<'a> {
         level_override: s.effective_dimmer_level(path).map(f64::from),
         unit: s.devices.unit,
         zone: s.home_zone.as_ref(),
+        utc_offset_minutes: s.utc_offset_minutes,
         ..DeviceFacts::default()
     };
     for ((p, schema), value) in s.values.range((path.to_owned(), String::new())..) {
@@ -114,21 +115,6 @@ pub fn target_for<'a>(s: &'a State, thing: &'a ThingRecord) -> Target<'a> {
     }
 }
 
-/// `true` for a Thing Home folds into the device it belongs to instead of listing on its own.
-pub fn is_folded_into_sibling(s: &State, thing: &ThingRecord) -> bool {
-    let path = thing.primary_path.as_str();
-    let l = leaf(path);
-    if !SIBLING_LEAVES.contains(&l) {
-        return false;
-    }
-    let parent = parent_prefix(path);
-    s.things.iter().any(|other| {
-        other.primary_path != path
-            && parent_prefix(&other.primary_path) == parent
-            && !SIBLING_LEAVES.contains(&leaf(&other.primary_path))
-    })
-}
-
 /// Parent prefixes that have at least one non-sibling-leaf Thing, for O(log N) sibling-fold checks.
 pub(crate) fn sibling_fold_parents(things: &[ThingRecord]) -> std::collections::BTreeSet<String> {
     things
@@ -138,7 +124,7 @@ pub(crate) fn sibling_fold_parents(things: &[ThingRecord]) -> std::collections::
         .collect()
 }
 
-/// Same check as [`is_folded_into_sibling`], using a precomputed [`sibling_fold_parents`] set.
+/// Whether Home folds this Thing into the device it belongs to.
 pub(crate) fn is_folded_with_parents(
     thing: &ThingRecord,
     parents: &std::collections::BTreeSet<String>,

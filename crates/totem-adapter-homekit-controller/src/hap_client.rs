@@ -1627,6 +1627,65 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn late_confirmation_merges_with_a_newer_push_even_if_read_back_fails() {
+        use crate::{fan, ActiveSession, AdapterApp, HomeKitControllerAdapter, HomeKitControllerConfig};
+        use serde_json::json;
+        use totem_adapter_sdk::TestHarness;
+
+        const PATH: &str = "/homekit/ceiling-fan";
+        let harness = TestHarness::new();
+        let (client, _plain) = plaintext_client_with_peer(REQUEST_TIMEOUT).await;
+        let (session, mut peer) = session_with_peer().await;
+        let session = Arc::new(session);
+        *client.inner.session.lock() = Some(session.clone());
+        let store = crate::InMemoryControllerStore::new("fan-test").unwrap();
+        let shared = HomeKitControllerAdapter::build(
+            HomeKitControllerConfig::new(client.addr()), Arc::new(store),
+        ).unwrap().shared;
+        let (ops, mut inbox) = mpsc::channel(1);
+        shared.active.send_replace(Some(Arc::new(ActiveSession { client, ops })));
+        let (tx, mut rx) = mpsc::channel(1);
+        let app = AdapterApp::builder("fan-test", "/homekit").unwrap()
+            .register_schemas([crate::fan_schema()])
+            .mount_thing(PATH, vec![fan()], vec![fan()]).unwrap()
+            .on_request::<Value, _, _>(PATH, fan(), move |request, _| {
+                let shared = shared.clone();
+                async move { crate::handle_request(&shared, request).await }
+            }).unwrap()
+            .on_init(move |rt| {
+                tx.try_send(rt).unwrap();
+                async { Ok(()) }
+            }).build().unwrap();
+        harness.mount_app(Arc::new(app)).await.unwrap();
+        let rt = rx.try_recv().unwrap();
+        let mut projection = crate::projection::tests::ceiling_fan();
+        let mut reader = HapFrameReader::new(SymmetricKey([7; 32]));
+        let drive = async {
+            inbox.recv().await.unwrap()(&mut projection);
+            let put = reader.read_frame(&mut peer).await.unwrap().unwrap();
+            assert!(put.starts_with(b"PUT "));
+            session.pending.lock().take().unwrap().send((3, pairings_message(204, vec![]))).unwrap();
+            let confirm = inbox.recv().await.unwrap();
+            let push = json!({"characteristics":[{"aid":5,"iid":10,"value":80}]});
+            crate::emit_updates(&rt, projection.apply_at(4, &push));
+            confirm(&mut projection);
+            let get = reader.read_frame(&mut peer).await.unwrap().unwrap();
+            assert!(get.starts_with(b"GET "));
+            session.pending.lock().take().unwrap().send((5, pairings_message(500, vec![]))).unwrap();
+        };
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(async {
+                let reply = harness.request(PATH, fan(), json!({"on":true})).await.unwrap();
+                assert_eq!(reply.payload["on"], true, "{reply:?}");
+                reply
+            }, drive)
+        }).await.unwrap();
+        let id = reply.thing_id;
+        let retained = harness.bus().retained_event(id, &fan()).unwrap();
+        assert_eq!(retained.payload, json!({"on":true,"speed":80.0}));
+    }
+
     #[test]
     fn pairings_response_validation_maps_tlv_errors_and_statuses() {
         // An empty body is a valid `Remove Pairing` success.

@@ -51,8 +51,6 @@ pub use timing::{
 };
 pub use eval::{
     apply_transform, apply_transform_at_elapsed, apply_transform_at_instant, build_derived_events,
-    default_home_zone, evaluate_predicate_on_payload_in, evaluate_predicates_in,
-    set_default_home_zone,
     evaluate_predicate, evaluate_predicate_on_payload, evaluate_predicates, render_string_template,
     render_template, resolve_field, BoundedLru, BuiltOutputs, FlowRuntimeState, TransformOutcome,
     MAX_COALESCE_ENTRY_BYTES, MAX_COALESCE_FIELDS, MAX_STATE_KEYS,
@@ -644,7 +642,7 @@ impl FlowShared {
         }
         self.forget_gone_states();
         let states = self.states.lock();
-        conditions::first_unmet_condition_in(&spec.conditions, trigger, timing::time_of(trigger), &*states, &self.zone)
+        conditions::first_unmet_condition(&spec.conditions, trigger, timing::time_of(trigger), &*states, &self.zone)
     }
 
     /// Forgets what Things no longer in the hub last reported: a condition on a device (or the
@@ -2333,6 +2331,7 @@ fn spawn_script_run(
             &emitter,
             &[install_provenance],
             &mut cancel_rx,
+            &shared.zone,
         )
         .await;
 
@@ -2396,6 +2395,7 @@ fn spawn_script_run(
                     outcome.payload.clone(),
                     outcome.provenance,
                     clock.now(),
+                    &shared.zone,
                 ) {
                     TransformOutcome::Emit {
                         payload,
@@ -2764,6 +2764,7 @@ async fn run_flow_loop(
                                 entry.payload,
                                 entry.provenance,
                                 now,
+                                &shared.zone,
                             ) {
                                 TransformOutcome::Emit { payload, provenance } => {
                                     Some((payload, provenance))
@@ -2992,7 +2993,7 @@ async fn run_flow_loop(
                     continue;
                 }
 
-                if !evaluate_predicates_in(&spec.filter_predicates, &incoming, &shared.zone) {
+                if !evaluate_predicates(&spec.filter_predicates, &incoming, &shared.zone) {
                     stats.events_filtered_out.fetch_add(1, Ordering::Relaxed);
                     if let Some(ack) = delivery.ack {
                         ack.ack();
@@ -3017,6 +3018,7 @@ async fn run_flow_loop(
                     incoming.payload.clone(),
                     incoming.provenance,
                     now,
+                    &shared.zone,
                 );
                 match outcome {
                     TransformOutcome::Emit {
@@ -4329,6 +4331,7 @@ impl Adapter for FlowEngineAdapter {
                                                         req.clone(),
                                                         self.fill_simulation_world(parsed),
                                                         permit,
+                                                        self.config.zone,
                                                     );
                                                     // The response is emitted by the task,
                                                     // but this delivery must still be acked
@@ -4602,10 +4605,11 @@ fn spawn_simulation(
     req: Event,
     parsed: SimulationRequest,
     permit: tokio::sync::OwnedSemaphorePermit,
+    zone: HomeZone,
 ) {
     tokio::spawn(async move {
         let _permit = permit;
-        let report = match tokio::task::spawn_blocking(move || simulate_request(&parsed)).await {
+        let report = match tokio::task::spawn_blocking(move || simulate_request(&parsed, &zone)).await {
             Ok(report) => report,
             Err(err) => SimulationReport {
                 ok: false,

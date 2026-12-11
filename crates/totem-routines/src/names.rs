@@ -68,6 +68,118 @@ pub fn room_clause(target: &str) -> Option<String> {
     }
 }
 
+/// Returns the family of a schema name: `lock.request@1` -> `lock.request`.
+pub fn schema_family(schema: &str) -> &str {
+    schema.split_once('@').map_or(schema, |(family, _)| family)
+}
+
+/// The device family a schema belongs to, with request/command suffixes removed:
+/// `lock.request@1` -> `lock`, `switch@1` -> `switch`.
+pub fn device_family(schema: &str) -> &str {
+    let family = schema_family(schema);
+    for suffix in [".request", ".command", ".response", ".set"] {
+        if let Some(base) = family.strip_suffix(suffix) {
+            return base;
+        }
+    }
+    family
+}
+
+/// Path segments that name a kind of channel rather than a device (`switch` in
+/// `/shelly/kitchen/switch/0`).
+const CHANNEL_WORDS: &[&str] = &[
+    "switch", "switches", "light", "lights", "cover", "covers", "relay", "relays", "channel",
+    "channels", "outlet", "outlets", "plug", "plugs", "socket", "sockets", "input", "inputs",
+    "output", "outputs", "port", "ports", "charger", "chargers", "connector", "connectors",
+    "zone", "zones", "dimmer", "dimmers",
+];
+
+/// Longest channel number read from a path (a channel is never a long run of digits).
+const MAX_CHANNEL_DIGITS: usize = 4;
+
+/// A channel of a device: the path of the device it belongs to, that device's name segment
+/// and the channel number. `None` unless the path ends in a bare channel number.
+pub fn channel_of(path: &str) -> Option<(&str, &str, u32)> {
+    let (mut base, leaf) = path.rsplit_once('/')?;
+    if leaf.is_empty() || leaf.len() > MAX_CHANNEL_DIGITS || !leaf.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if crate::rooms::suggested_room_path(None, path).as_deref() == Some(path) {
+        return None;
+    }
+    let index: u32 = leaf.parse().ok()?;
+    loop {
+        let (parent, segment) = base.rsplit_once('/')?;
+        if segment.is_empty() {
+            return None;
+        }
+        if !CHANNEL_WORDS.contains(&segment.to_ascii_lowercase().as_str()) {
+            return Some((base, segment, index));
+        }
+        base = parent;
+    }
+}
+
+/// Which paths participate in naming on the hub and in the app, including folded sensors.
+pub fn listed_device<'a>(path: &str, schemas: impl Iterator<Item = &'a str>) -> bool {
+    let path = path.to_ascii_lowercase();
+    !matches!(path.split('/').nth(1), Some("adapters" | "clock" | "system" | "principals" | "net"
+        | "vault" | "recorder" | "flow" | "flows"))
+        && !matches!(path.rsplit('/').nth(1), Some("adapters" | "adapter" | "clock" | "system"
+            | "vault" | "recorder" | "flow" | "flows" | "principals" | "net" | "internal"
+            | "diagnostics" | "backup" | "update" | "updates" | "automation" | "automations"))
+        && schemas.map(device_family).any(|s| !matches!(s,
+            "adapter.health" | "adapter.error" | "clock.tick" | "state" | "command"))
+}
+
+/// Display labels in listing order. Channel numbers, inherited parent labels and
+/// collision suffixes are presentation only, never user names or integration names.
+pub fn display_names<'a>(
+    devices: impl Iterator<Item = (&'a str, Option<&'a str>, &'a str)>,
+    layout: &'a crate::rooms::HomeLayout,
+) -> Vec<String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut channels = BTreeMap::new();
+    let mut zero_based = BTreeSet::new();
+    let mut renamed = BTreeMap::new();
+    let entries: Vec<_> = devices.map(|(path, room, own)| {
+        let name = crate::rooms::device_name(path, own, layout);
+        if name != own && crate::rooms::suggested_room_path(None, path).as_deref() != Some(path) {
+            renamed.insert(path, (own, name));
+        }
+        let channel = channel_of(path);
+        if let Some((base, _, index)) = channel {
+            *channels.entry((base, name)).or_insert(0) += 1;
+            if index == 0 {
+                zero_based.insert(base);
+            }
+        }
+        (room, path, own, name, channel)
+    }).collect();
+
+    let labels: Vec<_> = entries.iter().map(|&(_, path, own, name, channel)| {
+        if let Some((base, _, index)) = channel
+            && channels[&(base, name)] > 1
+        {
+            return format!("{name} {}", index + u32::from(zero_based.contains(base)));
+        }
+        if own == name
+            && let Some(&(was, now)) = path.rmatch_indices('/').find_map(|(i, _)| renamed.get(&path[..i]))
+            && let Some(rest) = own.strip_prefix(was)
+            && (rest.is_empty() || rest.starts_with(' '))
+        {
+            return format!("{now}{rest}");
+        }
+        name.to_owned()
+    }).collect();
+    let scoped: Vec<_> = entries.iter().zip(&labels)
+        .map(|((room, path, ..), name)| (*room, *path, name.as_str()))
+        .collect();
+    crate::same_name::disambiguate_in_scope(&scoped)
+}
+
 /// Returns `true` when `thing` represents a consumer household device/sensor for the Home view.
 ///
 /// Filters out internal adapters, bus/system internals, Home Assistant diagnostic/utility

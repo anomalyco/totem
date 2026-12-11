@@ -8,11 +8,11 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use thiserror::Error;
 
-const TYPE_A: u16 = 1;
+pub const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
-const TYPE_TXT: u16 = 16;
-const TYPE_AAAA: u16 = 28;
-const TYPE_SRV: u16 = 33;
+pub const TYPE_TXT: u16 = 16;
+pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_SRV: u16 = 33;
 
 const CLASS_IN: u16 = 1;
 const CLASS_QU_BIT: u16 = 0x8000;
@@ -39,6 +39,8 @@ pub enum MdnsParseError {
     TruncatedHeader(usize),
     #[error("truncated DNS section or record at offset {0}")]
     TruncatedPacket(usize),
+    #[error("DNS label or name exceeds the wire length limit")]
+    InvalidName,
     #[error("DNS name compression pointer loop or excessive depth")]
     CompressionLoop,
     #[error("DNS name compression pointer out of bounds: {0}")]
@@ -88,6 +90,42 @@ struct RawRecord {
 ///
 /// Queries (QR bit = 0) yield an empty `Vec`.
 pub fn parse_mdns_packet(packet: &[u8]) -> Result<Vec<MdnsServiceRecord>, MdnsParseError> {
+    Ok(correlate_records(&parse_records(packet)?))
+}
+
+/// DNS-SD answers for one short browse on one link. A, AAAA and TXT answers
+/// can arrive separately from the PTR and SRV that give them meaning.
+#[derive(Default)]
+pub struct MdnsAnswers(Vec<RawRecord>);
+
+impl MdnsAnswers {
+    pub fn ingest(&mut self, packet: &[u8]) -> Result<(), MdnsParseError> {
+        for mut record in parse_records(packet)? {
+            if self.0.len() == 256 {
+                break;
+            }
+            if record.ttl == 0 {
+                continue;
+            }
+            // A subtype browse returns the same full service instance as a base browse.
+            if let RecordData::Ptr(instance) = &record.data {
+                if let Some((_, service)) = record.name.to_ascii_lowercase().split_once("._sub.") {
+                    if instance.to_ascii_lowercase().ends_with(&format!(".{service}")) {
+                        record.name = service.to_owned();
+                    }
+                }
+            }
+            self.0.push(record);
+        }
+        Ok(())
+    }
+
+    pub fn services(&self) -> Vec<MdnsServiceRecord> {
+        correlate_records(&self.0)
+    }
+}
+
+fn parse_records(packet: &[u8]) -> Result<Vec<RawRecord>, MdnsParseError> {
     if packet.len() < 12 {
         return Err(MdnsParseError::TruncatedHeader(packet.len()));
     }
@@ -172,7 +210,7 @@ pub fn parse_mdns_packet(packet: &[u8]) -> Result<Vec<MdnsServiceRecord>, MdnsPa
         offset = rdata_end;
     }
 
-    Ok(correlate_records(&records))
+    Ok(records)
 }
 
 fn correlate_records(records: &[RawRecord]) -> Vec<MdnsServiceRecord> {
@@ -351,6 +389,7 @@ fn read_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), MdnsPar
     let mut pos = start;
     let mut end_offset: Option<usize> = None;
     let mut jumps = 0usize;
+    let mut wire_len = 1;
 
     loop {
         if pos >= packet.len() {
@@ -383,6 +422,10 @@ fn read_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), MdnsPar
         }
 
         let label_len = len as usize;
+        wire_len += 1 + label_len;
+        if label_len > 63 || wire_len > 255 {
+            return Err(MdnsParseError::InvalidName);
+        }
         pos += 1;
         if pos + label_len > packet.len() {
             return Err(MdnsParseError::TruncatedPacket(pos + label_len));
@@ -399,7 +442,12 @@ fn read_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), MdnsPar
 ///
 /// Sets the RFC 6762 QU (unicast-response) bit on QCLASS when `unicast_response` is `true`.
 pub fn encode_mdns_ptr_query(service_types: &[&str], unicast_response: bool) -> Vec<u8> {
-    let qnames: Vec<String> = service_types
+    encode_mdns_query(service_types, TYPE_PTR, unicast_response)
+}
+
+/// Query the same record type for one or more local DNS-SD names.
+pub fn encode_mdns_query(names: &[&str], record_type: u16, unicast_response: bool) -> Vec<u8> {
+    let qnames: Vec<String> = names
         .iter()
         .map(|s| s.trim().trim_end_matches('.'))
         .filter(|s| !s.is_empty())
@@ -428,7 +476,7 @@ pub fn encode_mdns_ptr_query(service_types: &[&str], unicast_response: bool) -> 
     };
     for qname in qnames.iter().take(u16::MAX as usize) {
         write_dns_name(&mut buf, qname);
-        buf.extend_from_slice(&TYPE_PTR.to_be_bytes());
+        buf.extend_from_slice(&record_type.to_be_bytes());
         buf.extend_from_slice(&qclass.to_be_bytes());
     }
     buf
@@ -619,6 +667,34 @@ mod tests {
             "reverse lookups and _sub PTRs must be filtered; got: {parsed:?}"
         );
         assert_eq!(parsed[0].service_type, "_hue._tcp.local");
+    }
+
+    #[test]
+    fn browse_correlates_subtype_and_split_replies_on_one_link() {
+        let name = "lamp._matterc._udp.local";
+        let mut ptr = Vec::new();
+        write_dns_name(&mut ptr, name);
+        let mut srv = vec![0, 0, 0, 0, 0x15, 0xa4];
+        write_dns_name(&mut srv, "lamp.local");
+        let mut answers = MdnsAnswers::default();
+        for (owner, kind, data) in [
+            ("_L3840._sub._matterc._udp.local", TYPE_PTR, ptr),
+            (name, TYPE_SRV, srv),
+            ("lamp.local", TYPE_AAAA, Ipv6Addr::LOCALHOST.octets().to_vec()),
+            (name, TYPE_TXT, b"\x06D=3840\x04CM=1".to_vec()),
+        ] {
+            let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+            write_rr(&mut packet, owner, kind, 120, &data);
+            answers.ingest(&packet).unwrap();
+            if kind == TYPE_PTR {
+                assert_eq!(answers.services()[0].service_type, "_matterc._udp.local");
+            }
+        }
+        let services = answers.services();
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].addresses, ["::1"]);
+        assert_eq!(services[0].txt["D"], "3840");
+        assert_eq!(services[0].port, Some(5540));
     }
 
     #[test]

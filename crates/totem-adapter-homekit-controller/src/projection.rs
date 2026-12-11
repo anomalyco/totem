@@ -1495,8 +1495,15 @@ type FieldMap = BTreeMap<FieldRole, (u64, u64)>;
 /// `Schema -> (aid, iid)` fields planned for one HAP service.
 type FieldGroups = BTreeMap<SchemaName, BTreeMap<FieldRole, CharRef>>;
 
+pub(crate) fn protected(schema: &SchemaName) -> bool {
+    matches!(
+        schema.family(),
+        "lock" | "cover" | "door" | "valve" | "security_system"
+    )
+}
+
 /// Complete projection of one accessory database into Totem Things.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Projection {
     things: Vec<ProjectedThing>,
     bindings: Vec<ThingBinding>,
@@ -1504,7 +1511,10 @@ pub struct Projection {
     roles: BTreeMap<(u64, u64), FieldRole>,
     writes: BTreeMap<(String, SchemaName), Vec<WriteOp>>,
     subscribe_ids: Vec<(u64, u64)>,
-    values: parking_lot::Mutex<BTreeMap<(u64, u64), Value>>,
+    // Last reader position per characteristic. A late reply must not undo a
+    // newer push when the next partial change recomposes a multi-field Fact.
+    values: BTreeMap<(u64, u64), (u64, Value)>,
+    latest: BTreeMap<Path, u64>,
 }
 
 impl Projection {
@@ -1518,11 +1528,14 @@ impl Projection {
             return Err(ProjectionError::TooManyAccessories);
         }
 
-        let mut builder = ProjectionBuilder::new(owned_prefix.as_str());
+        let mut projection = Self::default();
+        let mut used_slugs = BTreeSet::new();
         for accessory in list {
-            builder.add_accessory(accessory)?;
+            projection.add_accessory(accessory, owned_prefix.as_str(), &mut used_slugs)?;
         }
-        Ok(builder.finish())
+        projection.subscribe_ids.sort_unstable();
+        projection.subscribe_ids.dedup();
+        Ok(projection)
     }
 
     /// All projected Things in deterministic accessory order.
@@ -1575,54 +1588,59 @@ impl Projection {
 
     /// Composes initial Facts from the values advertised in `GET /accessories`.
     pub fn initial_updates(&self) -> Vec<FactUpdate> {
-        let values = self.values.lock();
         self.bindings
             .iter()
-            .filter_map(|binding| self.compose(binding, &values))
+            .filter_map(|binding| self.compose(binding))
             .collect()
     }
 
     /// Applies one `EVENT/1.0` JSON payload, returning normalized Totem Facts.
-    pub fn event_updates(&self, event: &Value) -> Vec<FactUpdate> {
+    pub fn event_updates(&mut self, event: &Value) -> Vec<FactUpdate> {
+        self.apply_at(u64::MAX, event)
+    }
+
+    // Only an unmodified whole write needs a path-wide ordering check.
+    // Recomposition instead rejects stale fields individually in apply_at.
+    pub(crate) fn record_position(&mut self, path: Path, position: u64) -> bool {
+        let latest = self.latest.entry(path).or_default();
+        *latest = (*latest).max(position);
+        *latest == position
+    }
+
+    pub(crate) fn apply_at(&mut self, position: u64, event: &Value) -> Vec<FactUpdate> {
         let Some(changes) = event.get("characteristics").and_then(Value::as_array) else {
             return Vec::new();
         };
 
-        let mut affected: BTreeSet<usize> = BTreeSet::new();
-        {
-            let mut values = self.values.lock();
-            for change in changes.iter().take(MAX_UPDATES_PER_EVENT) {
-                let (Some(aid), Some(iid)) = (
-                    change.get("aid").and_then(Value::as_u64),
-                    change.get("iid").and_then(Value::as_u64),
-                ) else {
-                    continue;
-                };
-                let Some(raw) = change.get("value") else {
-                    continue;
-                };
-                let Some(role) = self.roles.get(&(aid, iid)).copied() else {
-                    continue;
-                };
-                let Some(normalized) = normalize_value(role, raw) else {
-                    continue;
-                };
-                values.insert((aid, iid), normalized);
-                if let Some(indices) = self.by_characteristic.get(&(aid, iid)) {
-                    affected.extend(indices.iter().copied());
-                }
+        let mut affected = BTreeSet::new();
+        for change in changes.iter().take(MAX_UPDATES_PER_EVENT) {
+            let (Some(aid), Some(iid), Some(raw)) = (
+                change.get("aid").and_then(Value::as_u64),
+                change.get("iid").and_then(Value::as_u64),
+                change.get("value"),
+            ) else {
+                continue;
+            };
+            let key = (aid, iid);
+            if self.values.get(&key).is_some_and(|(at, _)| *at > position) {
+                continue;
             }
-
-            let mut updates = Vec::with_capacity(affected.len());
-            for index in affected {
-                if let Some(binding) = self.bindings.get(index) {
-                    if let Some(update) = self.compose(binding, &values) {
-                        updates.push(update);
-                    }
-                }
+            let Some(value) = self.roles.get(&key).and_then(|role| normalize_value(*role, raw)) else {
+                continue;
+            };
+            self.values.insert(key, (position, value));
+            if let Some(indices) = self.by_characteristic.get(&key) {
+                affected.extend(indices.iter().copied());
             }
-            updates
         }
+        affected
+            .into_iter()
+            .filter_map(|index| {
+                let path = self.things[self.bindings[index].thing].path.clone();
+                self.record_position(path, position);
+                self.compose(&self.bindings[index])
+            })
+            .collect()
     }
 
     /// Builds the HAP `PUT /characteristics` body for a Totem Request payload,
@@ -1697,24 +1715,19 @@ impl Projection {
     /// what the accessory took is applied to the same values its pushes update. A write to a
     /// protected kind (lock, garage door, door, valve, alarm) never is: only the accessory's
     /// own report says a bolt or a barrier moved.
-    pub fn confirmed_write_updates(&self, schema: &SchemaName, plan: &WritePlan) -> Vec<FactUpdate> {
-        if matches!(
-            schema.family(),
-            "lock" | "cover" | "door" | "valve" | "security_system"
-        ) {
+    pub fn confirmed_write_updates(&mut self, schema: &SchemaName, plan: &WritePlan) -> Vec<FactUpdate> {
+        if protected(schema) {
             return Vec::new();
         }
         self.event_updates(&plan.body)
     }
 
-    fn compose(
-        &self,
-        binding: &ThingBinding,
-        values: &BTreeMap<(u64, u64), Value>,
-    ) -> Option<FactUpdate> {
+    fn compose(&self, binding: &ThingBinding) -> Option<FactUpdate> {
         let thing = self.things.get(binding.thing)?;
         let get = |role: FieldRole| -> Option<&Value> {
-            binding.fields.get(&role).and_then(|key| values.get(key))
+            self.values
+                .get(binding.fields.get(&role)?)
+                .map(|(_, value)| value)
         };
 
         let payload = match binding.schema.family() {
@@ -2267,48 +2280,13 @@ impl Projection {
             payload,
         })
     }
-}
 
-struct ProjectionBuilder<'a> {
-    prefix: &'a str,
-    things: Vec<ProjectedThing>,
-    bindings: Vec<ThingBinding>,
-    by_characteristic: BTreeMap<(u64, u64), Vec<usize>>,
-    roles: BTreeMap<(u64, u64), FieldRole>,
-    writes: BTreeMap<(String, SchemaName), Vec<WriteOp>>,
-    subscribe_ids: Vec<(u64, u64)>,
-    values: BTreeMap<(u64, u64), Value>,
-    used_slugs: BTreeSet<String>,
-}
-
-impl<'a> ProjectionBuilder<'a> {
-    fn new(prefix: &'a str) -> Self {
-        Self {
-            prefix,
-            things: Vec::new(),
-            bindings: Vec::new(),
-            by_characteristic: BTreeMap::new(),
-            roles: BTreeMap::new(),
-            writes: BTreeMap::new(),
-            subscribe_ids: Vec::new(),
-            values: BTreeMap::new(),
-            used_slugs: BTreeSet::new(),
-        }
-    }
-
-    fn finish(self) -> Projection {
-        Projection {
-            things: self.things,
-            bindings: self.bindings,
-            by_characteristic: self.by_characteristic,
-            roles: self.roles,
-            writes: self.writes,
-            subscribe_ids: dedup_pairs(self.subscribe_ids),
-            values: parking_lot::Mutex::new(self.values),
-        }
-    }
-
-    fn add_accessory(&mut self, accessory: &Value) -> Result<(), ProjectionError> {
+    fn add_accessory(
+        &mut self,
+        accessory: &Value,
+        prefix: &str,
+        used_slugs: &mut BTreeSet<String>,
+    ) -> Result<(), ProjectionError> {
         let aid = accessory
             .get("aid")
             .and_then(Value::as_u64)
@@ -2429,15 +2407,19 @@ impl<'a> ProjectionBuilder<'a> {
         // when at most one of them can be controlled and no reading repeats.
         let service_plans = merge_reporting_services(service_plans);
         let multi_service = service_plans.len() > 1;
-        let base = self.base_slug(name.as_deref(), aid);
+        let base = name
+            .as_deref()
+            .map(slugify)
+            .filter(|slug| !slug.is_empty())
+            .unwrap_or_else(|| format!("accessory-{aid}"));
 
         for plan in service_plans {
             let slug = if multi_service {
-                self.reserve_slug(&format!("{base}-svc{}", plan.service_iid), aid)
+                Self::reserve_slug(used_slugs, &format!("{base}-svc{}", plan.service_iid), aid)
             } else {
-                self.reserve_slug(&base, aid)
+                Self::reserve_slug(used_slugs, &base, aid)
             };
-            let path = self.thing_path(&slug)?;
+            let path = Path::new(format!("{}/{slug}", prefix.trim_end_matches('/')))?;
             let thing_index = self.things.len();
 
             let mut emitted = Vec::with_capacity(plan.groups.len());
@@ -2448,7 +2430,7 @@ impl<'a> ProjectionBuilder<'a> {
                     field_map.insert(role, key);
                     self.roles.entry(key).or_insert(role);
                     if let Some(normalized) = normalize_value(role, &reference.value) {
-                        self.values.insert(key, normalized);
+                        self.values.insert(key, (0, normalized));
                     }
                     if reference.ev {
                         self.subscribe_ids.push(key);
@@ -2499,25 +2481,9 @@ impl<'a> ProjectionBuilder<'a> {
         Ok(())
     }
 
-    fn thing_path(&self, slug: &str) -> Result<Path, ProjectionError> {
-        let raw = if self.prefix == "/" {
-            format!("/{slug}")
-        } else {
-            format!("{}/{slug}", self.prefix.trim_end_matches('/'))
-        };
-        Ok(Path::new(raw)?)
-    }
-
-    /// Base slug for an accessory name, falling back to the AID.
-    fn base_slug(&self, name: Option<&str>, aid: u64) -> String {
-        name.map(slugify)
-            .filter(|slug| !slug.is_empty())
-            .unwrap_or_else(|| format!("accessory-{aid}"))
-    }
-
     /// Reserves `base`, falling back to deterministic `-<aid>` suffixed variants.
-    fn reserve_slug(&mut self, base: &str, aid: u64) -> String {
-        if self.used_slugs.insert(base.to_string()) {
+    fn reserve_slug(used_slugs: &mut BTreeSet<String>, base: &str, aid: u64) -> String {
+        if used_slugs.insert(base.to_string()) {
             return base.to_string();
         }
         for suffix in 0..MAX_ACCESSORIES {
@@ -2526,7 +2492,7 @@ impl<'a> ProjectionBuilder<'a> {
             } else {
                 format!("{base}-{aid}-{suffix}")
             };
-            if self.used_slugs.insert(candidate.clone()) {
+            if used_slugs.insert(candidate.clone()) {
                 return candidate;
             }
         }
@@ -4419,20 +4385,12 @@ pub fn slugify(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn dedup_pairs(pairs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    let mut unique: BTreeSet<(u64, u64)> = BTreeSet::new();
-    for pair in pairs {
-        unique.insert(pair);
-    }
-    unique.into_iter().collect()
-}
-
 fn schema_name(raw: &str) -> SchemaName {
     SchemaName::parse(raw).expect("static schema name is valid")
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use totem_adapter_sdk::totem_core::SafetyClass;
 
@@ -4565,7 +4523,7 @@ mod tests {
             ]
         });
 
-        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let mut projection = Projection::parse(&accessories, &prefix()).expect("projection");
         // The bridge root (only 3E + A2) is skipped.
         assert_eq!(projection.things().len(), 2);
         assert_eq!(projection.things()[0].path.as_str(), "/homekit/living-lamp");
@@ -4721,7 +4679,7 @@ mod tests {
         }
 
         // A transitional EVENT/1.0 push must replace a previously "closed" Fact.
-        let projection =
+        let mut projection =
             Projection::parse(&garage_door_accessory(1), &prefix()).expect("projection");
         let facts = projection.event_updates(&json!({
             "characteristics": [{ "aid": 2, "iid": 9, "value": 3 }]
@@ -5091,8 +5049,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing Fact for {schema}"))
     }
 
-    #[test]
-    fn a_confirmed_fan_write_is_the_fans_state_since_the_accessory_never_echoes_it() {
+    pub(crate) fn ceiling_fan() -> Projection {
         let accessories = accessory(
             5,
             "Ceiling Fan",
@@ -5103,13 +5060,40 @@ mod tests {
                 { "iid": 10, "type": "29", "value": 40.0, "perms": ["pr", "pw", "ev"] }
             ]),
         );
-        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        Projection::parse(&accessories, &prefix()).expect("projection")
+    }
+
+    #[test]
+    fn a_confirmed_fan_write_is_the_fans_state_since_the_accessory_never_echoes_it() {
+        let mut projection = ceiling_fan();
         let path = Path::new("/homekit/ceiling-fan").expect("path");
         let plan = projection
             .write_plan(&path, &fan(), &json!({ "on": true }))
             .expect("fan on-only write");
         let updates = projection.confirmed_write_updates(&fan(), &plan);
         assert_eq!(fact(&updates, &fan()).payload, json!({ "on": true, "speed": 40.0 }));
+    }
+
+    #[test]
+    fn late_replies_cannot_roll_back_the_next_partial_fan_update() {
+        let mut projection = ceiling_fan();
+        let change = |iid, value| json!({ "characteristics": [{ "aid": 5, "iid": iid, "value": value }] });
+
+        projection.apply_at(4, &change(10, 80));
+        assert!(projection.apply_at(2, &change(10, 10)).is_empty());
+        // An earlier reply about a different characteristic still matters.
+        projection.apply_at(3, &change(9, 1));
+        let updates = projection.apply_at(5, &change(10, 60));
+        assert_eq!(
+            fact(&updates, &fan()).payload,
+            json!({ "on": true, "speed": 60.0 })
+        );
+        assert!(projection.apply_at(1, &change(10, 10)).is_empty());
+        let updates = projection.apply_at(6, &change(9, 0));
+        assert_eq!(
+            fact(&updates, &fan()).payload,
+            json!({ "on": false, "speed": 60.0 })
+        );
     }
 
     #[test]
@@ -5124,7 +5108,7 @@ mod tests {
                 { "iid": 10, "type": "1E", "value": 1, "perms": ["pr", "pw", "ev"] }
             ]),
         );
-        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let mut projection = Projection::parse(&accessories, &prefix()).expect("projection");
         let path = Path::new("/homekit/front-lock").expect("path");
         let plan = projection
             .write_plan(&path, &lock(), &json!({ "locked": false }))
@@ -5183,7 +5167,7 @@ mod tests {
 
     #[test]
     fn garage_door_projects_obstruction_and_target_state() {
-        let projection =
+        let mut projection =
             Projection::parse(&garage_door_accessory(1), &prefix()).expect("projection");
         let updates = projection.initial_updates();
         let cover = fact(&updates, &schemas::cover());
@@ -5240,7 +5224,7 @@ mod tests {
                 { "iid": 11, "type": "72", "value": 1, "perms": ["pr", "ev"] }
             ]),
         );
-        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let mut projection = Projection::parse(&accessories, &prefix()).expect("projection");
         let updates = projection.initial_updates();
         let blind_fact = fact(&updates, &blind());
         assert_eq!(
@@ -5522,7 +5506,7 @@ mod tests {
                 { "iid": 11, "type": "79", "value": 0, "perms": ["pr", "ev"] }
             ]),
         );
-        let projection = Projection::parse(&accessories, &prefix()).expect("projection");
+        let mut projection = Projection::parse(&accessories, &prefix()).expect("projection");
         let updates = projection.initial_updates();
         assert_eq!(
             fact(&updates, &battery()).payload,
@@ -5644,7 +5628,7 @@ mod tests {
 
     #[test]
     fn honours_only_the_bounded_prefix_of_one_event_payload() {
-        let projection = Projection::parse(
+        let mut projection = Projection::parse(
             &accessory(
                 9,
                 "Patio Temp",
@@ -6212,7 +6196,7 @@ mod tests {
         .expect("odd button projection");
         assert!(unknown.initial_updates().is_empty());
 
-        let doorbell = Projection::parse(
+        let mut doorbell = Projection::parse(
             &accessory(
                 72,
                 "Doorbell",

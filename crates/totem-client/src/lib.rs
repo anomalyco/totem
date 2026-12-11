@@ -31,8 +31,8 @@ pub use totem_protocol::{
 };
 
 pub use client::{
-    clamp_deadline_ms, AdminCallError, EventFrameStream, MatterDiscoverResponse,
-    MatterDiscoveredNode, SseStream, TotemClient, TotemClientBuilder, TotemClientConfig,
+    clamp_deadline_ms, AdminCallError, EventFrameStream, SseStream,
+    TotemClient, TotemClientBuilder, TotemClientConfig,
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_HTTP_RESPONSE_BYTES, DEFAULT_REQUEST_DEADLINE_GRACE,
     DEFAULT_REQUEST_TIMEOUT, MAX_DEADLINE_MS, MAX_HTTP_RESPONSE_BYTES,
 };

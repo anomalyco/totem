@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use totem_adapter_sdk::totem_core::{Event, Schema, SchemaName};
 
-use crate::eval::{evaluate_predicate_on_payload_in, resolve_field};
+use crate::eval::{evaluate_predicate_on_payload, resolve_field};
 use crate::spec::{FilterPredicate, FlowSpec, TimeZoneSpec};
 use crate::zone::{floor_minute, HomeZone};
 
@@ -261,7 +261,7 @@ pub fn latest_due(
         if spec
             .filter_predicates
             .iter()
-            .all(|predicate| evaluate_predicate_on_payload_in(predicate, &event, &event.payload, zone))
+            .all(|predicate| evaluate_predicate_on_payload(predicate, &event, &event.payload, zone))
         {
             return Some(minute);
         }

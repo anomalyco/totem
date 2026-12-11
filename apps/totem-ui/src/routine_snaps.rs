@@ -97,8 +97,8 @@ fn scenes(s: &mut State, dark: bool) {
 
 /// Moves the demo home's activity onto today and yesterday, keeping its order and times of day.
 fn recent_activity(s: &mut State) {
-    let offset = crate::protocol::local_utc_offset_minutes();
-    let today = crate::activity::today(crate::store::now_ms(), offset);
+    let offset = s.utc_offset_minutes;
+    let today = crate::activity::today(s.clock_ms, offset);
     let yesterday = crate::activity::add_days(today, -1);
     let sign = if offset < 0 { '-' } else { '+' };
     let zone = format!("{sign}{:02}:{:02}", offset.abs() / 60, offset.abs() % 60);

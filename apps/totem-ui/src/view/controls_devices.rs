@@ -5,7 +5,7 @@
 //! [`DeviceMsg`]s; nothing here decides what a payload means.
 
 use rune::{Align, Color, El, Icon, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::Kit;
+use super::Kit;
 use rune_theme_opencode::icons;
 
 use crate::devices::command::{ArmMode, DeviceAction};

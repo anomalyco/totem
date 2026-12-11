@@ -80,7 +80,7 @@ fn refused(s: &mut State, dark: bool) {
         r#"{"error":{"code":"internal","message":"The hub could not save the change."}}"#,
         String::new,
     );
-    rooms(s, RoomsMsg::Answer { op: RoomOp::Move(paths::FLOOR_LAMP.to_owned()), result: Err(failure) });
+    rooms(s, RoomsMsg::Answer { serial: 0, op: RoomOp::Move(paths::FLOOR_LAMP.to_owned()), result: Err(failure) });
 }
 
 /// A guest's access token: the hub refuses room changes, so the controls are not offered.
@@ -92,7 +92,7 @@ fn not_allowed(s: &mut State, dark: bool) {
         r#"{"error":{"code":"not_allowed","message":"Guests can't change rooms."}}"#,
         String::new,
     );
-    rooms(s, RoomsMsg::Answer { op: RoomOp::Move(paths::FLOOR_LAMP.to_owned()), result: Err(failure) });
+    rooms(s, RoomsMsg::Answer { serial: 0, op: RoomOp::Move(paths::FLOOR_LAMP.to_owned()), result: Err(failure) });
 }
 
 fn renaming(s: &mut State, dark: bool) {
@@ -133,6 +133,7 @@ fn all_unplaced(s: &mut State, dark: bool) {
     for path in paths {
         s.rooms.layout.home.device_rooms.insert(path, None);
     }
+    s.refresh_room_index();
 }
 
 /// A room the person made, holding one device whose details are open, beside a device in no
@@ -149,6 +150,7 @@ fn one_room_grid(s: &mut State, dark: bool) {
         let room = (path == paths::GUEST_MODE).then(|| study.clone()).flatten();
         s.rooms.layout.home.device_rooms.insert(path, room);
     }
+    s.refresh_room_index();
     let _ = update(s, Msg::Device(DeviceMsg::ToggleExpanded(paths::GUEST_MODE.to_owned())));
 }
 

@@ -2,7 +2,7 @@
 //! picker, Settings > Rooms, and the one line Home shows while every device is in no room.
 
 use rune::{Color, El, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::protocol::ThingRecord;
@@ -11,7 +11,7 @@ use crate::state::{Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::controls_devices::{labeled, strip};
 use crate::view::system::{card, hairline, section_heading};
-use crate::view::signal_danger;
+use crate::view::{Kit, signal_danger};
 
 fn send(msg: RoomsMsg) -> impl Fn(&mut State, &mut Tx) + 'static {
     move |s: &mut State, tx: &mut Tx| dispatch(s, Msg::Rooms(msg.clone()), tx)
@@ -448,12 +448,12 @@ pub(super) fn settings_section(s: &State, k: &Kit, dark: bool) -> El {
     }
     let mut body = card(k, "rooms-card");
     let mut first = true;
-    for room in &rooms {
+    for room in rooms {
         if !first {
             body = body.child(hairline(k, &format!("rooms-sep-{}", room.id)));
         }
         first = false;
-        body = body.child(room_block(s, k, dark, Some(&room.id), &room.name, room.count, editable));
+        body = body.child(room_block(s, k, dark, Some(&room.id), &room.name, room.device_count, editable));
     }
     let none = s.no_room_count();
     if none > 0 || rooms.is_empty() {
@@ -476,7 +476,7 @@ fn room_block(s: &State, k: &Kit, dark: bool, id: Option<&str>, name: &str, coun
     let armed = id.is_some() && ui.remove_armed.as_deref() == id;
 
     if armed {
-        let narrow = crate::view::is_narrow();
+        let narrow = k.narrow;
         let room_id = key.clone();
         let detail = match count {
             0 => "It has no devices.".to_owned(),

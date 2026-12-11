@@ -262,7 +262,7 @@ pub const SCENES: &[SceneEntry] = &[
         live_scene(s, ColorScheme::Dark);
         s.section = Section::System;
         s.system_tab = SystemTab::Integrations;
-        let list = sample_integrations(crate::store::now_ms());
+        let list = sample_integrations(s.clock_ms);
         let _ = update(s, Msg::IntegrationsLoaded(list));
     }),
     ("settings-integrations-empty-dark", |s| {
@@ -310,7 +310,7 @@ pub const SCENES: &[SceneEntry] = &[
             s,
             Msg::IntegrationsLoaded(vec![serde_json::json!({
                 "id": "zigbee", "name": "Zigbee", "state": "retrying",
-                "message": "Could not reach the coordinator.", "retry_at_ms": crate::store::now_ms() + 30_000
+                "message": "Could not reach the coordinator.", "retry_at_ms": s.clock_ms + 30_000
             })]),
         );
     }),
@@ -459,6 +459,14 @@ fn sample_hub_approvals() -> Vec<crate::integrations::HubApproval> {
 /// One snapshot to render: scene name, dark or light, window size in points.
 pub type Snapshot = (&'static str, bool, (u32, u32));
 
+const SCENE_GROUPS: &[&[devices::scenes::DeviceScene]] = &[
+    devices::scenes::SCENES,
+    manage::scenes::SCENES,
+    routine_snaps::SCENES,
+    rooms::scenes::SCENES,
+    hub_snaps::SCENES,
+];
+
 /// Every scene with the theme and window size it is rendered at by `totem-ui-snap`.
 ///
 /// Scenes named `narrow-*` render at phone width; device scenes carry their own size.
@@ -474,69 +482,40 @@ pub fn snapshot_plan() -> Vec<Snapshot> {
             };
             (*name, dark, size)
         })
-        .chain(
-            devices::scenes::SCENES
-                .iter()
-                .map(|(name, dark, size, _)| (*name, *dark, *size)),
-        )
-        .chain(
-            manage::scenes::SCENES
-                .iter()
-                .map(|(name, dark, size, _)| (*name, *dark, *size)),
-        )
-        .chain(
-            routine_snaps::SCENES
-                .iter()
-                .map(|(name, dark, size, _)| (*name, *dark, *size)),
-        )
-        .chain(
-            rooms::scenes::SCENES
-                .iter()
-                .map(|(name, dark, size, _)| (*name, *dark, *size)),
-        )
-        .chain(
-            hub_snaps::SCENES
-                .iter()
-                .map(|(name, dark, size, _)| (*name, *dark, *size)),
-        )
+        .chain(SCENE_GROUPS.iter().flat_map(|group| {
+            group.iter().map(|&(name, dark, size, _)| (name, dark, size))
+        }))
         .collect()
 }
 
-/// [`SCENES`] plus one scene per device control (`devices::scenes::SCENES`) and per
-/// Settings > Integrations state (`manage::scenes::SCENES`).
+/// Rune needs a single static slice. Flatten the groups at compile time in snapshot order.
 pub fn all_scenes() -> &'static [SceneEntry] {
-    static ALL: std::sync::OnceLock<Vec<SceneEntry>> = std::sync::OnceLock::new();
-    ALL.get_or_init(|| {
-        SCENES
-            .iter()
-            .copied()
-            .chain(
-                devices::scenes::SCENES
-                    .iter()
-                    .map(|(name, _, _, setup)| (*name, *setup)),
-            )
-            .chain(
-                manage::scenes::SCENES
-                    .iter()
-                    .map(|(name, _, _, setup)| (*name, *setup)),
-            )
-            .chain(
-                routine_snaps::SCENES
-                    .iter()
-                    .map(|(name, _, _, setup)| (*name, *setup)),
-            )
-            .chain(
-                rooms::scenes::SCENES
-                    .iter()
-                    .map(|(name, _, _, setup)| (*name, *setup)),
-            )
-            .chain(
-                hub_snaps::SCENES
-                    .iter()
-                    .map(|(name, _, _, setup)| (*name, *setup)),
-            )
-            .collect()
-    })
+    const COUNT: usize = {
+        let mut count = SCENES.len();
+        let mut groups = SCENE_GROUPS;
+        while let [group, rest @ ..] = groups {
+            count += group.len();
+            groups = rest;
+        }
+        count
+    };
+    static ALL: [SceneEntry; COUNT] = {
+        let mut all = [SCENES[0]; COUNT];
+        let mut i = SCENES.len();
+        all.split_at_mut(i).0.copy_from_slice(SCENES);
+        let mut groups = SCENE_GROUPS;
+        while let [group, rest @ ..] = groups {
+            let mut scenes = *group;
+            while let [(name, _, _, setup), tail @ ..] = scenes {
+                all[i] = (*name, *setup);
+                i += 1;
+                scenes = tail;
+            }
+            groups = rest;
+        }
+        all
+    };
+    &ALL
 }
 
 /// Builds the configured Rune `App<State>` shared across native, web, and headless runners.
@@ -580,6 +559,7 @@ pub fn build_app() -> App<State> {
 fn launch_state(handle: Option<rune::AppHandle<State>>, prefs: &crate::connection::Preferences) -> State {
     let startup = crate::store::startup();
     let mut s = State::new(startup.config, handle);
+    crate::store::refresh_clock(&mut s);
     s.persist_connection = !startup.from_env;
     s.apply_preferences(prefs);
     s.connect.fixed_address = crate::store::address_is_fixed();
@@ -601,12 +581,7 @@ fn watch_sign_in_links(handle: rune::AppHandle<State>) {
         let Some(config) = crate::store::take_sign_in_link() else {
             return;
         };
-        handle.update(move |s, _| {
-            let effects = update(s, Msg::SignInLink(config));
-            let app = s.app_handle.clone();
-            let current = s.config.clone();
-            run_effects(app.as_ref(), &current, effects);
-        });
+        handle.update(move |s, tx| crate::state::dispatch(s, Msg::SignInLink(config), tx));
     });
     window.set_onhashchange(Some(on_change.as_ref().unchecked_ref()));
     // The listener lives as long as the page.
@@ -1236,6 +1211,7 @@ mod tests {
             mk("u9", "/home/unassigned/weather.forecast_home", &[]),
         ]);
 
+        s.refresh_room_index();
         // System -> Paths still sees every Thing (all paths preserved).
         assert_eq!(s.things.len(), initial_things + 9);
 
@@ -1255,6 +1231,7 @@ mod tests {
         let before = s.no_room_count();
         s.things
             .push(mk("u10", "/home/unassigned/porch_plug", &["switch@1"]));
+        s.refresh_room_index();
         assert!(!s.rooms().iter().any(|r| r.label == "Unassigned"));
         assert_eq!(s.no_room_count(), before + 1);
     }
@@ -1581,6 +1558,7 @@ mod tests {
         notifier.schemas_emitted.clear();
         notifier.schemas_accepted = vec!["notify.send.request@1".to_owned()];
         rt.state.things.push(notifier);
+        rt.state.refresh_room_index();
         rt.state.routine_builder.notify_texts[1] = rune::TextEdit::new("Front door was left open");
         let _ = update(&mut rt.state, Msg::SaveRoutine);
         let saved = rt.state.flows.last().expect("saved routine");
@@ -1787,6 +1765,7 @@ mod tests {
             mk("m6", "/home/hue/rooms/office/desk", "/adapters/hue"),
         ]);
 
+        s.refresh_room_index();
         let rooms = s.rooms();
         let kitchen = rooms
             .iter()
@@ -2167,9 +2146,23 @@ mod tests {
     }
 
     #[test]
+    fn fallback_clock_tracks_offset_changes_without_overriding_the_home() {
+        let mut s = connected();
+        let ts = "2026-03-08T07:05:30Z";
+        s.utc_offset_minutes = -300;
+        assert_eq!(s.clock_at_home(ts), "2:05 AM");
+        s.utc_offset_minutes = -240;
+        assert_eq!(s.clock_secs_at_home(ts), "3:05:30 AM");
+        assert_eq!(s.clock_at_home_ms(7 * 3_600_000 + 300_000), "3:05 AM");
+        assert_eq!(s.clock_at_home("2026-03-08T12:35:30+05:30"), "12:35 PM");
+        s.home_zone = Some(activity::HomeZone { offset_now: 330, ..Default::default() });
+        assert_eq!(s.clock_at_home(ts), "12:35 PM");
+    }
+
+    #[test]
     fn an_answered_approval_is_listed_with_the_time_it_was_answered() {
-        assert_eq!(crate::protocol::human_time_12h_from_ms(13 * 3_600_000 + 5 * 60_000), "1:05 PM");
-        assert_eq!(crate::protocol::human_time_12h_from_ms(86_400_000 + 30_000), "12:00 AM");
+        assert_eq!(crate::protocol::human_time_12h_from_ms(13 * 3_600_000 + 5 * 60_000, 0), "1:05 PM");
+        assert_eq!(crate::protocol::human_time_12h_from_ms(86_400_000 + 30_000, 0), "12:00 AM");
         let mut s = connected();
         s.approvals.clear();
         let _ = update(&mut s, Msg::ApprovalsLoaded(vec![hub_approval("a1")]));
@@ -2525,6 +2518,7 @@ mod tests {
         rt.state.system_tab = crate::state::SystemTab::Rooms;
         rt.state.rooms.layout.home.rooms.push(totem_routines::rooms::LayoutRoom { id: "den".into(), name: "Den".into() });
         rt.state.rooms.layout.hub_rooms = true;
+        rt.state.refresh_room_index();
         let _ = update(&mut rt.state, Msg::Rooms(crate::rooms::RoomsMsg::ArmRemove("den".into())));
         rt.invalidate();
         rt.frame(1.0 / 60.0);
@@ -2691,6 +2685,7 @@ mod tests {
             ("/esphome/lamp-preset".to_owned(), "select@1".to_owned()),
             serde_json::json!({ "option": "eco", "options": ["eco", "comfort", "boost"] }),
         );
+        s.refresh_room_index();
         let mut rt = Runtime::new(s, view::view, (1280.0, 900.0), Env::new(true, 2.0));
         rt.frame(0.0);
         assert!(rt.find("number-/esphome/floor-target").is_some(), "number@1 stepper renders");

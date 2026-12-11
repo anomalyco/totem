@@ -291,6 +291,7 @@ pub(crate) mod tests {
             })
             .unwrap(),
             name: name.to_owned(),
+            user_name: None,
             own_name: name.to_owned(),
             room: (!room.is_empty()).then(|| room.to_owned()),
             room_id: (!room.is_empty()).then(|| slug(room)),

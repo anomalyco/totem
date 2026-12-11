@@ -177,7 +177,9 @@ impl LocalPeerAddr {
                     } else {
                         Err(NativeMatterError::NonLocalAddress(addr))
                     }
-                } else if is_allowed_local_v6(*v6.ip()) {
+                } else if is_allowed_local_v6(*v6.ip())
+                    && (!v6.ip().is_unicast_link_local() || v6.scope_id() != 0)
+                {
                     Ok(Self(SocketAddr::V6(v6)))
                 } else {
                     Err(NativeMatterError::NonLocalAddress(addr))
@@ -815,6 +817,7 @@ impl NativeMatterAdapter {
                 "fe80::/10",
                 "fc00::/7",
             ])
+            .hardware("mdns")
             .register_schemas(native_matter_schemas())
             .emit_schemas([
                 schemas::switch(),
@@ -861,7 +864,10 @@ impl NativeMatterAdapter {
             matter_commission(),
             move |req, body| {
                 let handle = h_commission.clone();
-                async move { handle_commission(handle, req, body).await }
+                async move {
+                    ensure_owner_request(&req)?;
+                    handle_commission(handle, body, super::discovery::browse).await
+                }
             },
         )?;
 
@@ -1192,16 +1198,29 @@ fn map_matter_err(err: NativeMatterError) -> SdkError {
 
 async fn handle_commission(
     handle: NativeMatterHandle,
-    req: RequestContext,
     body: MatterCommissionRequest,
+    browse: impl AsyncFnOnce(&OnboardingPayload) -> SdkResult<super::discovery::Answers>,
 ) -> SdkResult<HandlerResponse> {
-    ensure_owner_request(&req)?;
     let parsed = ParsedCommissionRequest::parse(&body)?;
-    let addr = parsed.address.socket_addr();
-    let node_id = handle
-        .commission_with_label(parsed.payload, addr, parsed.name)
-        .await
-        .map_err(map_matter_err)?;
+    let targets = match parsed.address {
+        Some(address) => vec![address],
+        None => super::discovery::select(browse(&parsed.payload).await?, &parsed.payload, body.port)?,
+    };
+    let mut targets = targets.into_iter().peekable();
+    let (node_id, addr) = loop {
+        let addr = targets.next().expect("nonempty commission targets").socket_addr();
+        let result = handle
+            .commission_with_label(parsed.payload.clone(), addr, parsed.name.clone())
+            .await;
+        match result {
+            Ok(id) => break (id, addr),
+            // A shell timeout abandons the reply, not the operation. Retry only
+            // when the controller itself has finished the previous attempt.
+            Err(NativeMatterError::Controller(ControllerError::Timeout | ControllerError::Unreachable))
+                if targets.peek().is_some() => continue,
+            Err(err) => return Err(map_matter_err(err)),
+        }
+    };
     let summary = handle.node_summary(node_id);
     let resp = MatterCommissionResponse {
         node_id: node_id.get(),
@@ -2112,6 +2131,79 @@ fn emit_endpoint_fact(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn hostless_commission_retries_scoped_addresses_and_stops_on_refusal() {
+        use totem_adapter_discovery::mdns::{encode_mdns_response, MdnsAnswers, MdnsServiceRecord};
+        let record = MdnsServiceRecord {
+            service_type: "_matterc._udp.local".into(),
+            instance_name: "lamp._matterc._udp.local".into(),
+            host: Some("lamp.local".into()),
+            port: Some(5555),
+            txt: [("D".into(), "3841".into()), ("CM".into(), "2".into())].into(),
+            addresses: ["8.8.8.8", "169.254.169.254", "fe80::2", "fd00::1"].map(String::from).into(),
+            ttl_secs: 120,
+        };
+        let mut answers = MdnsAnswers::default();
+        answers.ingest(&encode_mdns_response(&record)).unwrap();
+        let records = answers.services();
+        let config = NativeMatterConfig::new("/matter", PaaTrustStore::new())
+            .with_clock(Arc::new(FixedUnixClock::new(UnixTime::MATTER_EPOCH)));
+        let adapter = NativeMatterAdapter::new(config, Arc::new(VaultStore::in_memory())).unwrap();
+        let handle = adapter.handle();
+        let (tx, mut rx) = mpsc::channel(1);
+        *handle.shared.action_tx.write() = Some(tx);
+        // The controller may still persist a successful commission after the shell times out.
+        let body = serde_json::from_value(serde_json::json!({"code":"34970112332"})).unwrap();
+        let mut request = std::pin::pin!(handle_commission(handle.clone(), body, async |_| {
+            Ok(vec![(7, records[0].clone())])
+        }));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let ShellAction::Commission { reply, .. } = rx.try_recv().unwrap() else { panic!() };
+        tokio::time::advance(handle.shared.config.commission_timeout).await;
+        let result = futures_util::poll!(&mut request);
+        assert!(reply.send(Ok(ControllerReply::Commissioned { node: NodeId::new(1).unwrap() })).is_err());
+        assert!(rx.try_recv().is_err(), "a second attempt overlaps the first");
+        assert!(matches!(result, std::task::Poll::Ready(Err(SdkError::Timeout(_)))));
+
+        for refused in [false, true] {
+            let body = serde_json::from_value(serde_json::json!({
+                "code": "34970112332", "name": " Lamp ", "port": 5541
+            })).unwrap();
+            let request = handle_commission(handle.clone(), body, async |_| {
+                Ok(vec![(7, records[0].clone()), (9, records[0].clone())])
+            });
+            let controller = async {
+                for (i, target) in ["[fd00::1]:5541", "[fe80::2%7]:5541", "[fe80::2%9]:5541"].iter().enumerate() {
+                    let Some(ShellAction::Commission { address, label, reply, .. }) = rx.recv().await else {
+                        panic!("expected commission")
+                    };
+                    assert_eq!(label.as_deref(), Some("Lamp"));
+                    let peer = address.to_peer_address().unwrap();
+                    let wire = LocalPeerAddr::parse_str(peer.as_str()).unwrap().wire_target(true).unwrap();
+                    assert_eq!(wire, target.parse().unwrap());
+                    if refused {
+                        reply.send(Err(ControllerError::AttestationNonce.into())).unwrap();
+                        break;
+                    }
+                    if i == 2 {
+                        reply.send(Ok(ControllerReply::Commissioned { node: NodeId::new(2).unwrap() })).unwrap();
+                    } else {
+                        reply.send(Err(ControllerError::Timeout.into())).unwrap();
+                    }
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(request, controller)
+            }).await.unwrap();
+            if refused {
+                assert!(result.unwrap_err().to_string().contains("nonce"));
+            } else {
+                let HandlerResponse::Json(response) = result.unwrap() else { panic!() };
+                assert_eq!(response["address"], "[fe80::2%9]:5541");
+            }
+        }
+    }
+
     #[test]
     fn local_peer_addr_accepts_private_loopback_and_link_local_and_normalizes_v4_mapped() {
         let allowed = [
@@ -2121,7 +2213,7 @@ mod tests {
             "192.168.1.25:5540",
             "169.254.12.34:5540",
             "[::1]:5540",
-            "[fe80::1]:5540",
+            "[fe80::1%7]:5540",
             "[fd00:1234::1]:5540",
             "[fc00::5]:5540",
         ];
@@ -2129,6 +2221,9 @@ mod tests {
             let addr: SocketAddr = raw.parse().unwrap();
             let parsed = LocalPeerAddr::parse(addr).expect(raw);
             assert_eq!(parsed.socket_addr(), addr);
+            let peer = parsed.to_peer_address().unwrap();
+            let outbound = LocalPeerAddr::parse_str(peer.as_str()).unwrap();
+            assert_eq!(outbound.wire_target(addr.is_ipv6()).unwrap(), addr);
         }
 
         // IPv4-mapped IPv6 loopback normalizes to plain IPv4 so PeerAddress matches both ways.
@@ -2161,6 +2256,7 @@ mod tests {
             "[2002:0808:0808::1]:5540",
             "224.0.0.251:5353",
             "[ff02::1]:5540",
+            "[fe80::1]:5540",
             "255.255.255.255:5540",
             "0.0.0.0:5540",
             "[::]:5540",

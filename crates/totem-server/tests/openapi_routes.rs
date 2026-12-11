@@ -207,6 +207,41 @@ fn every_mounted_route_is_in_the_openapi_spec_and_every_operation_is_mounted() {
     );
 }
 
+// Check references, including renamed imports, before a middleware alias can
+// hide a path dispatcher. Only the daemon's authentication layer belongs here.
+fn unexpected_middleware(file: &str, source: &str) -> bool {
+    if !source.contains("from_fn") {
+        return false;
+    }
+    let compact = source.split_whitespace().collect::<String>();
+    let auth = ".layer(axum::middleware::from_fn_with_state(auth_state,authorize_request))";
+    let allowed_auth = file == "crates/totem-daemon/src/runtime.rs" && compact.contains(auth);
+    let references = source.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|token| matches!(*token, "from_fn" | "from_fn_with_state"))
+        .count();
+    let standard = ["std::iter::from_fn(", "std::array::from_fn("]
+        .iter().map(|name| compact.matches(name).count()).sum::<usize>();
+    references > standard + usize::from(allowed_auth)
+}
+
+#[test]
+fn middleware_cannot_add_undocumented_routes() {
+    let runtime = "crates/totem-daemon/src/runtime.rs";
+    let auth = ".layer(axum::middleware::from_fn_with_state(auth_state,\n authorize_request))";
+    assert!(!unexpected_middleware(runtime, auth));
+    assert!(!unexpected_middleware(runtime, "std::array::from_fn(|i| i)"));
+    assert!(unexpected_middleware("other.rs", auth));
+    assert!(unexpected_middleware(runtime, &auth.repeat(2)));
+    for dispatch in [
+        ".layer(axum::middleware::from_fn\n (route))",
+        "use axum::middleware::{from_fn as wrap}; router.layer(wrap(route))",
+        "use axum::middleware::from_fn_with_state\n as f; f(state, route)",
+        ".layer(from_fn_with_state(\nstate,\nother,\n))",
+    ] {
+        assert!(unexpected_middleware(runtime, &format!("{auth}{dispatch}")));
+    }
+}
+
 #[test]
 fn only_the_api_server_and_the_named_listeners_mount_http_routes() {
     let root = repo_root();
@@ -231,6 +266,10 @@ fn only_the_api_server_and_the_named_listeners_mount_http_routes() {
             continue;
         }
         let source = production_source(&std::fs::read_to_string(file).expect("source"));
+        if unexpected_middleware(&name, &source) {
+            unexpected.push(name);
+            continue;
+        }
         if !source.contains(".route(")
             && !source.contains(".nest(")
             && !source.contains("route_service(")

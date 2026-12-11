@@ -19,6 +19,7 @@
 //!    plaintext pairing file, and survive restarts without `MigrationConflict`.
 //! 8. Native Matter mode starts cleanly with `vault.enabled = true` and seals its fabric keys
 //!    in the vault as `SecretKind::RadioKey`.
+//! 9. Real daemon Hue wiring persists `hue-paths.json`; "Gästrum" appears verbatim in `GET /v1/rooms` across restart.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +39,14 @@ use totem_adapter_matter::native::{
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use axum::extract::{Path as AxumPath, State};
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use tokio::net::TcpListener;
+use totem_adapter_hue::HUE_APP_KEY_HEADER;
 
 use chrono::DateTime;
 use totem_adapter_discovery::{
@@ -45,16 +54,19 @@ use totem_adapter_discovery::{
 };
 use totem_adapter_esphome::ApiEncryption;
 use totem_adapter_vault::SecretKind;
-use totem_core::{Event, Origin, Path, PrincipalId, SchemaName};
+use totem_core::{
+    DeliveryClass, Event, GrantTarget, Origin, Path, PrincipalId, Route, RouteFilter,
+    SchemaName, SchemaPattern, SubscriberClass,
+};
 use totem_daemon::config::{DaemonConfig, MatterMode, ZigbeeMode};
 use totem_daemon::homekit_setup::controller_pairing_slot_name;
 use totem_daemon::runtime::{DaemonRuntime, RunningDaemon};
-use uuid::Uuid;
 
 const ROOT_TOKEN: &str = "totem_e2e_root_token_native_proto_0123456789";
 const VAULT_PASSPHRASE: &str = "totem-e2e-native-protocols-vault-pass";
 const HOMEKIT_SETUP_CODE: &str = "314-15-926";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const HUE_APP_KEY: &str = "totem-e2e-hue-application-key-1234";
 
 struct TempHome {
     dir: PathBuf,
@@ -62,9 +74,8 @@ struct TempHome {
 
 impl TempHome {
     fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("totem-native-wire-{tag}-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = std::env::temp_dir().join(format!("totem-native-wire-{tag}-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create temp dir");
         Self { dir }
     }
 
@@ -135,6 +146,7 @@ fn test_env(name: &str) -> Option<String> {
         "TOTEM_ROOT_TOKEN" => Some(ROOT_TOKEN.to_string()),
         "TOTEM_VAULT_KEY" => Some(VAULT_PASSPHRASE.to_string()),
         "TOTEM_HOMEKIT_CODE" => Some(HOMEKIT_SETUP_CODE.to_string()),
+        "TOTEM_HUE_KEY" => Some(HUE_APP_KEY.to_string()),
         _ => None,
     }
 }
@@ -171,35 +183,23 @@ async fn wait_for_retained(
     schema: &str,
     expected: &Value,
 ) -> Value {
-    let target_path = Path::new(path).expect("valid path");
-    let schema_name = SchemaName::parse(schema).expect("valid schema");
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(thing) = daemon.bus().paths().resolve(&target_path) {
-                if let Some(event) = daemon.bus().retained_event(thing, &schema_name) {
-                    if &event.payload == expected {
-                        return event.payload;
-                    }
-                }
+    let events = daemon.bus().subscribe(Route::observer(
+        PrincipalId::root(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(Path::new(path).unwrap()),
+            SchemaPattern::Exact(SchemaName::parse(schema).unwrap()),
+        ),
+        DeliveryClass::Latest { capacity: 8 },
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(delivery) = events.recv().await {
+            if &delivery.event.payload == expected {
+                return delivery.event.payload;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    })
-    .await;
-    match result {
-        Ok(payload) => payload,
-        Err(_) => {
-            let current = daemon
-                .bus()
-                .paths()
-                .resolve(&target_path)
-                .and_then(|thing| daemon.bus().retained_event(thing, &schema_name))
-                .map(|event| event.payload);
-            panic!(
-                "timed out waiting for {path} ({schema}) to equal {expected}; last value: {current:?}"
-            );
-        }
-    }
+        panic!("closed while waiting for {path} ({schema})")
+    }).await.unwrap_or_else(|_| panic!("missing {path} ({schema}) = {expected}"))
 }
 
 async fn send_request(
@@ -1373,6 +1373,112 @@ allow_insecure_http = true
         Some(0),
         "Hue config with allow_insecure_http = true must pass check:\n{output}"
     );
+}
+
+const DEVICE: &str = "40000000-0000-4000-8000-000000000011";
+const ROOM: &str = "40000000-0000-4000-8000-000000000111";
+const LIGHT: &str = "40000000-0000-4000-8000-000000000311";
+const SCENE: &str = "40000000-0000-4000-8000-000000000511";
+
+fn hue_collection(collection: &str, light: &str) -> Value {
+    match collection {
+        "device" => json!([{
+            "id": DEVICE, "metadata": {"name": format!("{light} Device")},
+            "services": [{"rid": LIGHT, "rtype": "light"}]
+        }]),
+        "room" => json!([{
+            "id": ROOM, "metadata": {"name": "Gästrum", "archetype": "bedroom"},
+            "children": [{"rid": DEVICE, "rtype": "device"}],
+            "services": [{"rid": "40000000-0000-4000-8000-000000000211", "rtype": "grouped_light"}]
+        }]),
+        "light" => json!([{
+            "id": LIGHT, "type": "light", "owner": {"rid": DEVICE, "rtype": "device"},
+            "metadata": {"name": light, "archetype": "ceiling_round"},
+            "on": {"on": true}, "dimming": {"brightness": 80.0}
+        }]),
+        "scene" => json!([{
+            "id": SCENE, "type": "scene", "metadata": {"name": "Dimrad"},
+            "group": {"rid": ROOM, "rtype": "room"}, "status": {"active": "inactive"}
+        }]),
+        _ => json!([]),
+    }
+}
+
+async fn start_mock_hue_bridge() -> (String, Arc<AtomicBool>) {
+    let renamed = Arc::new(AtomicBool::new(false));
+    let router = Router::new()
+        .route("/clip/v2/resource/{collection}", get(
+            |State(flag): State<Arc<AtomicBool>>, headers: HeaderMap, AxumPath(collection): AxumPath<String>| async move {
+                if headers.get(HUE_APP_KEY_HEADER).and_then(|v| v.to_str().ok()) != Some(HUE_APP_KEY) {
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
+                }
+                let light = if flag.load(Ordering::Relaxed) { "Sänglampa" } else { "Taklampa" };
+                Json(json!({"errors": [], "data": hue_collection(&collection, light)})).into_response()
+            },
+        ))
+        .route("/eventstream/clip/v2", get(|headers: HeaderMap| async move {
+            if headers.get(HUE_APP_KEY_HEADER).and_then(|v| v.to_str().ok()) != Some(HUE_APP_KEY) {
+                return axum::http::StatusCode::FORBIDDEN;
+            }
+            std::future::pending().await
+        }))
+        .with_state(renamed.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (format!("http://{addr}"), renamed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hue_paths_persist_gastrum_room_across_restart_and_rename() {
+    let home = TempHome::new("hue-gastrum");
+    let (base_url, renamed) = start_mock_hue_bridge().await;
+    let extra = format!(r#"
+[hue]
+enabled = true
+base_url = "{base_url}"
+application_key = "${{TOTEM_HUE_KEY}}"
+allow_insecure_http = true
+allowed_cidrs = ["127.0.0.1/32"]
+"#);
+    let config = parse_runtime_config(home.path(), false, &extra);
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+    let mut first_ids = None;
+    for light in ["Taklampa", "Sänglampa"] {
+        renamed.store(first_ids.is_some(), Ordering::Relaxed);
+        let daemon = DaemonRuntime::start(config.clone()).await.expect("daemon starts");
+        let expected = [
+            ("room", ROOM, "/hue/rooms/g-strum", "Gästrum"),
+            ("light", LIGHT, "/hue/rooms/g-strum/taklampa", light),
+            ("scene", SCENE, "/hue/rooms/g-strum/scenes/dimrad", "Dimrad"),
+        ];
+        for (_, _, path, name) in expected {
+            wait_for_retained(&daemon, path, "name@1", &json!({"name": name})).await;
+        }
+        let get = async |resource: &str| {
+            client.get(format!("http://{}/v1/{resource}", daemon.http_addr()))
+                .bearer_auth(ROOT_TOKEN).send().await.unwrap().error_for_status().unwrap()
+                .json::<Value>().await.unwrap()
+        };
+        let devices = get("devices").await;
+        let rooms = get("rooms").await;
+        let listed = rooms["rooms"].as_array().unwrap();
+        assert!(listed.iter().any(|r| r["id"] == "g-strum" && r["name"] == "Gästrum" && r["device_count"] == 3));
+        assert!(!listed.iter().any(|r| r["name"] == "G Strum"));
+        let saved: Value = serde_json::from_slice(&std::fs::read(home.path().join("hue-paths.json")).unwrap()).unwrap();
+        let ids = expected.map(|(kind, rid, path, name)| {
+            assert_eq!(saved["paths"][format!("{kind}/{rid}")], path);
+            let device = devices["devices"].as_array().unwrap().iter().find(|d| d["path"] == path).unwrap();
+            assert_eq!(device["room"], "Gästrum");
+            assert_eq!(device["own_name"], name);
+            assert_eq!(device["name"], name);
+            device["id"].as_str().unwrap().to_owned()
+        });
+        if let Some(first) = first_ids.replace(ids.clone()) {
+            assert_eq!(first, ids);
+        }
+        daemon.shutdown().await.expect("daemon stops");
+    }
 }
 
 fn test_paa_der(scalar_byte: u8, common_name: &str) -> Vec<u8> {

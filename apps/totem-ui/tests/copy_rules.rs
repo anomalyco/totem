@@ -6,6 +6,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "copy_rules/ui_purity_rules.rs"]
+mod ui_purity_rules;
+
 const EM_DASH: char = '\u{2014}';
 const MIDDLE_DOT: char = '\u{00B7}';
 

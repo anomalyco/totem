@@ -289,7 +289,7 @@ fn deliver_admin(handle: &AppHandle<State>, op: AdminOp, result: Result<Value, A
 /// The message a hub answer is delivered as: room answers go to the rooms state machine.
 fn admin_answer(op: AdminOp, result: Result<Value, AdminFailure>) -> Msg {
     match op {
-        AdminOp::Rooms(op) => Msg::Rooms(crate::rooms::RoomsMsg::Answer { op, result }),
+        AdminOp::Rooms(op, serial) => Msg::Rooms(crate::rooms::RoomsMsg::Answer { op, serial, result }),
         op => Msg::Manage(ManageMsg::Answer { op, result }),
     }
 }
@@ -299,10 +299,7 @@ fn deliver_msg(handle: &AppHandle<State>, msg: Msg, instant: bool) {
         if instant {
             tx.instant();
         }
-        let effects = crate::state::update(s, msg);
-        let h = s.app_handle.clone();
-        let cfg = s.config.clone();
-        run_effects(h.as_ref(), &cfg, effects);
+        crate::state::dispatch(s, msg, tx);
     });
 }
 
@@ -597,7 +594,7 @@ mod native {
     pub fn schedule_clock(handle: AppHandle<State>, delay_ms: u64) {
         let _ = rune::task::spawn("totem-clock", move || {
             std::thread::sleep(Duration::from_millis(delay_ms));
-            deliver_msg(&handle, Msg::ClockTick(crate::store::now_ms()), false);
+            deliver_msg(&handle, Msg::ClockTick, false);
         });
     }
 
@@ -1052,7 +1049,7 @@ mod web {
     pub fn schedule_clock(handle: AppHandle<State>, delay_ms: u64) {
         let Some(window) = web_sys::window() else { return };
         let fire = Closure::once_into_js(move || {
-            deliver_msg(&handle, Msg::ClockTick(crate::store::now_ms()), false);
+            deliver_msg(&handle, Msg::ClockTick, false);
         });
         let delay = i32::try_from(delay_ms).unwrap_or(i32::MAX);
         let _ = window

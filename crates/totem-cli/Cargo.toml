@@ -14,7 +14,6 @@ path = "src/main.rs"
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
-if-addrs = "0.15"
 qrcode = { version = "=0.14.1", default-features = false }
 semver = { version = "1", features = ["serde"] }
 serde.workspace = true
@@ -31,6 +30,7 @@ totem-routines = { path = "../totem-routines" }
 uuid.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 async-trait.workspace = true
 parking_lot.workspace = true
 rand_core = "0.10"

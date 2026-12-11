@@ -24,8 +24,6 @@ pub mod spec;
 pub mod thing;
 pub mod wire;
 
-use std::collections::BTreeMap;
-
 pub use thing::{ThingId, ThingRecord};
 
 use rooms::HomeLayout;
@@ -46,12 +44,6 @@ pub trait Home {
     /// devices are in the rooms their integrations suggest, or in none.
     fn layout(&self) -> &HomeLayout {
         &NOTHING_SET
-    }
-    /// Authoritative room display names learned from room group Things (keyed by room path
-    /// such as `/hue/rooms/g-strum`, or by path segment), so non-ASCII room names are
-    /// preserved verbatim instead of rebuilt from ASCII slugs.
-    fn room_names(&self) -> BTreeMap<String, String> {
-        rooms::extract_room_names_from_layout(self.things(), self.layout())
     }
     /// Whether [`Home::things`] is the hub's whole device list, read from the hub, so what is
     /// missing from it is missing from the hub. Only then is a routine that needs a missing

@@ -3,19 +3,19 @@
 //! disclosures.
 
 use rune::{Align, Color, El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
+use rune_kit::{Button, ButtonVariant, ControlSize, Switch};
 use rune_theme_opencode::icons;
 
 use crate::devices::format::TempUnit;
 use crate::state::{AdapterSummary, ConnectionStatus, DevPanel, Msg, State, SystemTab, dispatch};
 use crate::view::{
-    error_banner, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
+    Kit, error_banner, ty_mono, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
 };
 
 pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El>) -> El {
     // Five tabs fit a phone-width window only with tighter padding.
-    let tab_px = if super::is_narrow() { 9.0 } else { 12.0 };
+    let tab_px = if k.narrow { 9.0 } else { 12.0 };
     let tabs = SystemTab::ALL.into_iter().fold(
         row()
             .key("settings-tabs")
@@ -80,7 +80,7 @@ pub(super) fn system_view(s: &State, k: &Kit, dark: bool, _overlays: &mut Vec<El
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .px(super::page_gutter())
+                .px(k.page_gutter())
                 .py(20.0)
                 .child(content),
         )

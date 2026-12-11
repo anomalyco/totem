@@ -6,7 +6,6 @@
 //!   plus refusal of family, guest and agent tokens on all management operations.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,22 +42,6 @@ const DISCRIMINATOR: u16 = 3840;
 
 fn totem_bin() -> &'static str {
     env!("CARGO_BIN_EXE_totem")
-}
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(label: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("totem-matter-cli-{label}-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn fixed_unix() -> UnixTime {
@@ -166,58 +149,36 @@ impl UdpSimNode {
         let paa_der = node.paa_der().to_vec();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
-        let origin = tokio::time::Instant::now();
         let inner = Arc::new(Mutex::new(node));
         let task_inner = Arc::clone(&inner);
 
         let task = tokio::spawn(async move {
             let mut rng = DetRng::new(seed ^ 0xA5A5_5A5A);
             let mut buf = vec![0u8; 4096];
-            let mut last_peer: Option<SocketAddr> = None;
-
+            let mut now = MatterInstant::ZERO;
+            let mut last_peer = None;
             loop {
-                let next_sleep = {
-                    let guard = task_inner.lock();
-                    let now_ms =
-                        u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    match guard.next_deadline() {
-                        Some(at) => Duration::from_millis(at.as_millis().saturating_sub(now_ms)),
-                        None => Duration::from_millis(50),
-                    }
+                let deadline = task_inner.lock().next_deadline();
+                let timer = async {
+                    let Some(at) = deadline else { return std::future::pending().await };
+                    tokio::time::sleep(Duration::from_millis(at.as_millis().saturating_sub(now.as_millis()))).await;
+                    at
                 };
-
-                tokio::select! {
+                let replies = tokio::select! {
                     recv = socket.recv_from(&mut buf) => {
                         let Ok((len, peer)) = recv else { break };
                         last_peer = Some(peer);
-                        let now = MatterInstant::from_millis(
-                            u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        );
-                        let replies = {
-                            let mut guard = task_inner.lock();
-                            let mut out = guard.receive(now, &buf[..len], &mut rng);
-                            if guard.next_deadline() == Some(MatterInstant::ZERO) {
-                                out.extend(guard.tick(now, &mut rng));
-                            }
-                            out
-                        };
-                        for pkt in replies {
-                            let _ = socket.send_to(&pkt, peer).await;
-                        }
+                        now = now.saturating_add_millis(1);
+                        task_inner.lock().receive(now, &buf[..len], &mut rng)
                     }
-                    () = tokio::time::sleep(next_sleep) => {
-                        if let Some(peer) = last_peer {
-                            let now = MatterInstant::from_millis(
-                                u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX),
-                            );
-                            let out = {
-                                let mut guard = task_inner.lock();
-                                guard.tick(now, &mut rng)
-                            };
-                            for pkt in out {
-                                let _ = socket.send_to(&pkt, peer).await;
-                            }
-                        }
+                    at = timer => {
+                        now = now.max(at);
+                        task_inner.lock().tick(now, &mut rng)
+                    }
+                };
+                if let Some(peer) = last_peer {
+                    for pkt in replies {
+                        socket.send_to(&pkt, peer).await.unwrap();
                     }
                 }
             }
@@ -252,13 +213,13 @@ impl Drop for UdpSimNode {
     }
 }
 
-async fn run_offline(scratch: &Scratch, args: &[&str]) -> Output {
+async fn run_offline(scratch: &tempfile::TempDir, args: &[&str]) -> Output {
     Command::new(totem_bin())
         .args(args)
         .env_clear()
-        .env("HOME", &scratch.0)
+        .env("HOME", scratch.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .current_dir(&scratch.0)
+        .current_dir(scratch.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -268,15 +229,15 @@ async fn run_offline(scratch: &Scratch, args: &[&str]) -> Output {
         .expect("totem runs")
 }
 
-async fn run_online(scratch: &Scratch, url: &str, token: &str, args: &[&str]) -> Output {
+async fn run_online(scratch: &tempfile::TempDir, url: &str, token: &str, args: &[&str]) -> Output {
     Command::new(totem_bin())
         .args(args)
         .env_clear()
-        .env("HOME", &scratch.0)
+        .env("HOME", scratch.path())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("TOTEM_URL", url)
         .env("TOTEM_TOKEN", token)
-        .current_dir(&scratch.0)
+        .current_dir(scratch.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -303,7 +264,7 @@ fn raw_manual_code_with_valid_verhoeff(short_discriminator: u8, raw_passcode: u3
 #[tokio::test]
 async fn offline_matter_parse_accepts_qr_and_manual_and_rejects_bad_checksum_and_forbidden_passcode()
 {
-    let scratch = Scratch::new("parse");
+    let scratch = tempfile::tempdir().unwrap();
 
     // 1. Valid QR payload (`MT:...`), human and `--json`.
     let qr = QrPayload {
@@ -412,9 +373,41 @@ async fn offline_matter_parse_accepts_qr_and_manual_and_rejects_bad_checksum_and
     );
 }
 
+#[tokio::test]
+async fn commission_posts_once_to_the_advertised_controller() {
+    use axum::{http::StatusCode, Json, Router};
+    let scratch = tempfile::tempdir().unwrap();
+    for path in ["/matter/controller", "/custom/controller"] {
+        let (posts, mut received) = tokio::sync::mpsc::channel(2);
+        let app = Router::new()
+            .route("/v1/paths", axum::routing::get(async move || Json(json!({"paths":[{
+                "thing_id":{"id":"00000000-0000-7000-8000-000000000001","generation":1},
+                "primary_path":path, "aliases":[], "schemas_emitted":[],
+                "schemas_accepted":["matter.nodes@1","matter.commission@1"],
+                "created_at":"2026-01-01T00:00:00Z", "mount_timestamps":{}
+            }]}))))
+            .route("/v1/requests", axum::routing::post(async move |Json(body): Json<Value>| {
+                posts.try_send(body).unwrap();
+                (StatusCode::NOT_FOUND, Json(json!({"code":"unknown_path","message":"gone"})))
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let args = ["--json", "matter", "add", "34970112332", "--port", "5541", "--name", "Lamp"];
+        let output = tokio::time::timeout(Duration::from_secs(5), run_online(&scratch, &url, "test", &args)).await.unwrap();
+        server.abort();
+        assert!(!output.status.success());
+        let body = received.try_recv().unwrap();
+        assert!(received.try_recv().is_err(), "commission posted twice");
+        assert_eq!(body["path"], path);
+        assert_eq!(body["schema"], "matter.commission@1");
+        assert_eq!(body["payload"], json!({"code":"34970112332","port":5541,"name":"Lamp"}));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforcement() {
-    let scratch = Scratch::new("live");
+    let scratch = tempfile::tempdir().unwrap();
     let mut rng = DetRng::new(91);
     let sim = UdpSimNode::spawn(91, SimulatedNode::new(light_sim_config(), &mut rng).unwrap()).await;
 
@@ -456,7 +449,6 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
         .start_root_adapter(Arc::clone(&adapter) as Arc<dyn Adapter>)
         .unwrap();
     adapter.wait_ready().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
 
     let owner_token = bus
         .grants()
@@ -533,6 +525,7 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
                 "--port",
                 &port_str,
             ],
+            vec!["--json", "matter", "add", &qr_str],
             vec!["--json", "matter", "list"],
             vec!["--json", "matter", "share", "2"],
             vec!["--json", "matter", "remove", "2", "--yes"],
@@ -541,7 +534,8 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
             assert_eq!(
                 out.status.code(),
                 Some(4),
-                "{who} must get exit 4 on {args:?}, stdout={} stderr={}",
+                "{who} must get exit 4 on {}, stdout={} stderr={}",
+                args[2],
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
@@ -586,6 +580,8 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
             &host_str,
             "--port",
             &port_str,
+            "--name",
+            "  Desk Lamp  ",
         ],
     )
     .await;
@@ -597,26 +593,21 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
     );
     let add_doc: Value = serde_json::from_slice(&add_out.stdout).expect("valid JSON");
     assert_eq!(add_doc["ok"], json!(true));
+    assert_eq!(add_doc["label"], json!("Desk Lamp"));
     let node_id_num = add_doc["node_id"].as_u64().expect("node_id");
     assert_eq!(add_doc["vendor_id"], json!(0xFFF1));
     assert_eq!(add_doc["product_id"], json!(0x8000));
     assert!(sim.is_commissioned());
 
-    // Wait briefly until wildcard subscription populates endpoints and BasicInformation.
+    // The subscription and its initial report can land after the commission reply.
     let node_id = totem_matter::ids::NodeId::new(node_id_num).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        if adapter.is_subscribed(node_id)
-            && adapter
-                .handle()
-                .node_summary(node_id)
-                .is_some_and(|s| !s.endpoints.is_empty() && s.product_name.is_some())
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !adapter.is_subscribed(node_id) || !adapter.handle().node_summary(node_id)
+            .is_some_and(|s| !s.endpoints.is_empty() && s.product_name.is_some())
         {
-            break;
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(adapter.is_subscribed(node_id));
+    }).await.expect("subscription and initial report");
 
     // 4. `totem matter list` (human table + `--json`).
     let list_human = run_online(&scratch, &url, &owner_token, &["matter", "list"]).await;

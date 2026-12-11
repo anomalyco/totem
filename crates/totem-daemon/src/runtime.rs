@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::extract::{Request, State as AxumState};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::middleware::{from_fn_with_state, Next};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use sha2::{Digest, Sha256};
@@ -1627,7 +1627,6 @@ impl DaemonRuntime {
 
         // The home's one time zone: routines, weekdays, day headers and meter cycles read it.
         let home_zone = config.daemon.home_zone()?;
-        totem_adapter_flow::set_default_home_zone(home_zone);
         if let Err(err) = start_guarded_root_adapter(
             &supervisor,
             grants.as_ref(),
@@ -6070,9 +6069,6 @@ impl Adapter for DaemonHttpAdapter {
             Arc::new(crate::admin::HubErrorLogAdmin::new(store))
                 as Arc<dyn totem_server::ErrorLogAdmin>
         });
-        let matter_discover_state = crate::admin::MatterDiscoverState {
-            grants: Arc::clone(&self.grants),
-        };
         let router = totem_server::build_hub_router(
             ctx,
             self.ui.clone(),
@@ -6080,11 +6076,7 @@ impl Adapter for DaemonHttpAdapter {
             self.rooms.clone(),
             error_logs,
         )
-        .layer(from_fn_with_state(
-            matter_discover_state,
-            crate::admin::handle_matter_discover_middleware,
-        ))
-        .layer(from_fn_with_state(auth_state, authorize_request))
+        .layer(axum::middleware::from_fn_with_state(auth_state, authorize_request))
         .layer(ConcurrencyLimitLayer::new(256));
 
         let stopped = async move {

@@ -17,10 +17,7 @@ pub struct DeviceLayout {
     pub person_name: Option<String>,
     /// What the person set: `Some(None)` for an explicit no room, `Some(Some(room))` for a room.
     pub assigned: Option<Option<RoomRef>>,
-    /// The authoritative un-disambiguated room the hub's integration suggested for this device
-    /// (`room_source == "suggested"`), kept separately so disambiguated device names never feed
-    /// into room-name extraction.
-    pub suggested_room: Option<RoomRef>,
+    pub suggestion: Option<String>,
     /// `false` for a hub that does not report `room_id` (no room routes).
     pub has_rooms: bool,
 }
@@ -73,16 +70,17 @@ pub fn device_layout(value: &Value) -> Option<DeviceLayout> {
         })),
         _ => None,
     };
-    let suggested_room = match source {
-        Some("suggested") if has_rooms => text(value, "room_id").map(|id| {
-            let name = text(value, "room").unwrap_or_else(|| words_from_segment(&id));
-            RoomRef { id, name }
-        }),
-        _ => None,
-    };
-    let person_name = match &own {
-        Some(own) if has_rooms && *own != name && !name.is_empty() => Some(name.clone()),
-        _ => None,
+    let suggestion = text(value, "room").filter(|room| {
+        // A stored room rename must not change the group's suggested id.
+        let slug = totem_routines::rooms::room_slug(room);
+        source == Some("suggested") && has_rooms
+            && (slug == "room" || value["room_id"] == slug)
+    });
+    let person_name = if value.get("user_name").is_some() {
+        text(value, "user_name")
+    } else {
+        // Older hubs used the same numbered name for both fields.
+        own.as_ref().filter(|own| has_rooms && **own != name && !name.is_empty()).map(|_| name.clone())
     };
     Some(DeviceLayout {
         path,
@@ -90,7 +88,7 @@ pub fn device_layout(value: &Value) -> Option<DeviceLayout> {
         own_name: own.unwrap_or(name),
         person_name,
         assigned,
-        suggested_room,
+        suggestion,
         has_rooms,
     })
 }
@@ -141,7 +139,7 @@ pub fn layout_from(payload: &Value) -> Option<HomeLayout> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(HomeLayout { rooms, device_rooms, device_names })
+    Some(HomeLayout { rooms, device_rooms, device_names, group_names: None })
 }
 
 #[cfg(test)]

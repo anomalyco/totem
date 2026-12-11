@@ -2,7 +2,7 @@
 //! picker. The add flow, details and the Apple Home panel live in `integrations_add`.
 
 use rune::{Color, El, Tx, col, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Spinner, TextInput};
 use rune_theme_opencode::icons;
 
 use crate::integrations::{Health, IntegrationStatus};
@@ -12,7 +12,7 @@ use crate::manage::{Load, ManageMsg, Page, not_addable_reason};
 use crate::state::{ConnectionStatus, Msg, State, dispatch};
 use crate::view::controls::pill_action_button_compact;
 use crate::view::system::{card, hairline, section_heading};
-use crate::view::{integrations_add, is_narrow, signal_danger, ty_mono_sm, ty_overline};
+use crate::view::{Kit, integrations_add, signal_danger, ty_mono_sm, ty_overline};
 
 /// Sends one [`ManageMsg`] from a press.
 pub(super) fn send(msg: ManageMsg) -> impl Fn(&mut State, &mut Tx) + 'static {
@@ -81,7 +81,6 @@ fn add_blocked(s: &State) -> Option<String> {
 fn list_page(s: &State, k: &Kit, dark: bool) -> El {
     let list = crate::integrations::collect(&s.values);
     let problems = list.iter().filter(|i| i.health() == Health::NotWorking).count();
-    let now = crate::store::now_ms();
     let summary = match (list.len(), problems) {
         (0, _) => String::new(),
         (n, 0) => format!("{n} {}", if n == 1 { "integration" } else { "integrations" }),
@@ -141,7 +140,7 @@ fn list_page(s: &State, k: &Kit, dark: bool) -> El {
             if idx > 0 {
                 body = body.child(hairline(k, &format!("integration-sep-{}", status.id)));
             }
-            body = body.child(integration_row(k, status, now));
+            body = body.child(integration_row(k, status, s.clock_ms));
         }
     }
 
@@ -452,7 +451,7 @@ fn entry_row(k: &Kit, entry: &CatalogEntry, reason: Option<String>) -> El {
             .flatten()
     });
     // A phone has no room beside the name: the note takes the summary's line instead.
-    let narrow = is_narrow();
+    let narrow = k.narrow;
     let wraps = reason.is_some();
     let subtitle = match (narrow, note, reason) {
         (_, _, Some(r)) => r,

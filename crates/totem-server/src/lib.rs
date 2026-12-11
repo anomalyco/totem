@@ -241,8 +241,7 @@ struct AppState {
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
     rooms: Option<Arc<dyn RoomsStore>>,
     error_logs: Option<Arc<dyn ErrorLogAdmin>>,
-    /// Serializes changes to rooms: each reads the layout, changes it and keeps it.
-    rooms_lock: Arc<tokio::sync::Mutex<()>>,
+    room_changes: Option<tokio::sync::mpsc::Sender<rooms::Request>>,
 }
 
 /// Remembers announced `grant.ask@1` facts so `GET /v1/approvals` can list them later.
@@ -445,9 +444,9 @@ fn build_router_inner(
         ui: Arc::new(ui),
         approvals,
         integration_admin,
+        room_changes: rooms.as_ref().map(rooms::writer),
         rooms,
         error_logs,
-        rooms_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     // Every route but the three open ones checks the access token before it reads a path,
     // a query or a body, so a caller with no token is only ever told to sign in.

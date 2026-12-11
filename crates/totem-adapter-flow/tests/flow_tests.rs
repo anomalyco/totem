@@ -16,7 +16,7 @@ use totem_adapter_flow::{
     flow_upsert_request_schema_name, flow_upsert_response_schema_name, DebounceMode, EmitAction,
     EventKindMatch, FieldMapping, FilterPredicate, FlowEngineAdapter, FlowEngineConfig,
     FlowListResponse, FlowManagerPolicy, FlowRemoveRequest, FlowRemoveResponse, FlowRuntimeState,
-    FlowSpec, FlowUpsertRequest, FlowUpsertResponse, MapOp, TimeZoneSpec, TransformOutcome,
+    FlowSpec, FlowUpsertRequest, FlowUpsertResponse, HomeZone, MapOp, TimeZoneSpec, TransformOutcome,
     TransformSpec, TriggerRoute, VirtualFlowClock, MAX_DEBOUNCE_WINDOW_MS,
     MAX_FLOW_REQUEST_DEADLINE_MS, MAX_HOLD_DURATION_MS,
 };
@@ -150,10 +150,10 @@ fn flow_spec_serde_and_pure_transforms_work() {
         principal("/adapters/sensor"),
         Origin::Adapter,
     );
-    assert!(evaluate_predicates(&spec.filter_predicates, &ev));
+    assert!(evaluate_predicates(&spec.filter_predicates, &ev, &HomeZone::System));
 
     let mut state = FlowRuntimeState::new();
-    let out = apply_transform(&spec.transform, &mut state, &ev, ev.payload.clone());
+    let out = apply_transform(&spec.transform, &mut state, &ev, ev.payload.clone(), &HomeZone::System);
     assert_eq!(
         out,
         TransformOutcome::Emit {
@@ -197,7 +197,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
         Origin::Adapter,
     );
     let mut cstate = FlowRuntimeState::new();
-    let r1 = apply_transform(&coalesce, &mut cstate, &ev1, ev1.payload.clone());
+    let r1 = apply_transform(&coalesce, &mut cstate, &ev1, ev1.payload.clone(), &HomeZone::System);
     match r1 {
         TransformOutcome::Emit {
             payload,
@@ -208,7 +208,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
         }
         other => panic!("expected Emit, got {other:?}"),
     }
-    let r2 = apply_transform(&coalesce, &mut cstate, &ev2, ev2.payload.clone());
+    let r2 = apply_transform(&coalesce, &mut cstate, &ev2, ev2.payload.clone(), &HomeZone::System);
     match r2 {
         TransformOutcome::Emit {
             payload,
@@ -223,7 +223,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
         other => panic!("expected Emit, got {other:?}"),
     }
     assert_eq!(
-        apply_transform(&coalesce, &mut cstate, &ev3, ev3.payload.clone()),
+        apply_transform(&coalesce, &mut cstate, &ev3, ev3.payload.clone(), &HomeZone::System),
         TransformOutcome::Suppressed
     );
 
@@ -245,7 +245,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
             &ev1,
             ev1.payload.clone(),
             ev1.provenance,
-            t0,
+            t0, &HomeZone::System
         ),
         TransformOutcome::Emit { .. }
     ));
@@ -257,7 +257,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
             &forged_future_ev,
             forged_future_ev.payload.clone(),
             forged_future_ev.provenance,
-            t0 + Duration::from_millis(10),
+            t0 + Duration::from_millis(10), &HomeZone::System
         ),
         TransformOutcome::Suppressed
     );
@@ -269,7 +269,7 @@ fn flow_spec_serde_and_pure_transforms_work() {
             &forged_future_ev,
             forged_future_ev.payload.clone(),
             forged_future_ev.provenance,
-            t0 + Duration::from_millis(501),
+            t0 + Duration::from_millis(501), &HomeZone::System
         ),
         TransformOutcome::Emit { .. }
     ));
@@ -285,11 +285,48 @@ fn flow_spec_serde_and_pure_transforms_work() {
             principal("/adapters/sensor"),
             Origin::Adapter,
         );
-        let _ = apply_transform(&coalesce, &mut lru_state, &e, e.payload.clone());
-        let _ = apply_transform(&debounce, &mut lru_state, &e, e.payload.clone());
+        let _ = apply_transform(&coalesce, &mut lru_state, &e, e.payload.clone(), &HomeZone::System);
+        let _ = apply_transform(&debounce, &mut lru_state, &e, e.payload.clone(), &HomeZone::System);
     }
     assert_eq!(lru_state.coalesce_bucket_count(), 3);
     assert_eq!(lru_state.debounce_key_count(), 3);
+}
+
+fn make_tick(rfc3339: &str) -> Event {
+    Event {
+        id: totem_core::EventId(uuid::Uuid::from_u128(1)),
+        thing_id: ThingId { id: uuid::Uuid::from_u128(2), generation: 1 },
+        path: p("/adapters/clock/minute"),
+        schema: clock_tick_schema_name(),
+        timestamp: rfc3339.parse().unwrap(),
+        payload: json!({
+            "schedule":"minute", "interval_ms":60_000, "sequence":1, "emitted_at":rfc3339
+        }),
+        kind: EventKind::Fact,
+        causality: Causality {
+            trace_id: uuid::Uuid::from_u128(3), caused_by: None,
+            hop_count: totem_core::DEFAULT_HOP_COUNT, visited_buses: vec![],
+        },
+        provenance: Provenance::from_origin(Origin::Adapter),
+        emitter: principal("/adapters/clock"),
+        idempotency_key: None,
+    }
+}
+
+#[test]
+fn the_same_local_time_reads_differently_in_two_zones_at_once() {
+    let at_2200 = FilterPredicate::at_time_local(22, 0);
+    let amsterdam = HomeZone::named("Europe/Amsterdam").unwrap();
+    let new_york = HomeZone::named("America/New_York").unwrap();
+    for (timestamp, in_amsterdam) in [
+        ("2026-06-21T20:00:00Z", true),
+        ("2026-06-22T02:00:00Z", false),
+        ("2026-06-21T20:00:00Z", true),
+    ] {
+        let tick = make_tick(timestamp);
+        assert_eq!(evaluate_predicate(&at_2200, &tick, &amsterdam), in_amsterdam);
+        assert_eq!(evaluate_predicate(&at_2200, &tick, &new_york), !in_amsterdam);
+    }
 }
 
 #[test]
@@ -1622,60 +1659,42 @@ async fn security_fable_5_unresolved_target_path_is_skipped_without_fallback() {
     assert_eq!(engine.stats().facts_emitted, 0);
     assert_eq!(engine.stats().emit_errors, 0);
 
-    // Silence unused import warning if Provenance isn't directly named in tests.
-    let _ = Provenance::default();
     supervisor.shutdown_all();
 }
 
 #[test]
 fn time_of_day_predicate_supports_exact_utc_fixed_offset_and_overnight_windows() {
-    let make_tick = |rfc3339: &str| {
-        Event::fact(
-            ThingId::mint(),
-            p("/adapters/clock/minute"),
-            clock_tick_schema_name(),
-            json!({
-                "schedule": "minute",
-                "interval_ms": 60_000,
-                "sequence": 1,
-                "emitted_at": rfc3339
-            }),
-            principal("/adapters/clock"),
-            Origin::Adapter,
-        )
-    };
-
     // Exact 22:00 UTC schedule.
     let at_2200 = FilterPredicate::at_time_utc(22, 0);
-    assert!(evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:00:00Z")));
-    assert!(evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:00:45Z")));
-    assert!(!evaluate_predicate(&at_2200, &make_tick("2026-06-21T21:59:59Z")));
-    assert!(!evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:01:00Z")));
+    assert!(evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:00:00Z"), &HomeZone::System));
+    assert!(evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:00:45Z"), &HomeZone::System));
+    assert!(!evaluate_predicate(&at_2200, &make_tick("2026-06-21T21:59:59Z"), &HomeZone::System));
+    assert!(!evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:01:00Z"), &HomeZone::System));
 
     // Fixed offset: 22:00 UTC-5 == 03:00Z next day.
     let at_2200_est = FilterPredicate::at_time_offset(22, 0, -300);
     assert!(evaluate_predicate(
         &at_2200_est,
-        &make_tick("2026-06-22T03:00:12Z")
+        &make_tick("2026-06-22T03:00:12Z"), &HomeZone::System
     ));
     assert!(!evaluate_predicate(
         &at_2200_est,
-        &make_tick("2026-06-21T22:00:00Z")
+        &make_tick("2026-06-21T22:00:00Z"), &HomeZone::System
     ));
 
     // Overnight window 22:00..06:00 UTC.
     let overnight = FilterPredicate::time_window(22, 0, 6, 0, TimeZoneSpec::Utc);
-    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-21T22:00:00Z")));
-    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-22T02:30:00Z")));
-    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-22T05:59:00Z")));
-    assert!(!evaluate_predicate(&overnight, &make_tick("2026-06-22T06:00:00Z")));
-    assert!(!evaluate_predicate(&overnight, &make_tick("2026-06-21T15:00:00Z")));
+    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-21T22:00:00Z"), &HomeZone::System));
+    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-22T02:30:00Z"), &HomeZone::System));
+    assert!(evaluate_predicate(&overnight, &make_tick("2026-06-22T05:59:00Z"), &HomeZone::System));
+    assert!(!evaluate_predicate(&overnight, &make_tick("2026-06-22T06:00:00Z"), &HomeZone::System));
+    assert!(!evaluate_predicate(&overnight, &make_tick("2026-06-21T15:00:00Z"), &HomeZone::System));
 
     // Daytime window 08:00..17:00 UTC.
     let daytime = FilterPredicate::time_window(8, 0, 17, 0, TimeZoneSpec::Utc);
-    assert!(evaluate_predicate(&daytime, &make_tick("2026-06-21T08:00:00Z")));
-    assert!(evaluate_predicate(&daytime, &make_tick("2026-06-21T16:59:00Z")));
-    assert!(!evaluate_predicate(&daytime, &make_tick("2026-06-21T17:00:00Z")));
+    assert!(evaluate_predicate(&daytime, &make_tick("2026-06-21T08:00:00Z"), &HomeZone::System));
+    assert!(evaluate_predicate(&daytime, &make_tick("2026-06-21T16:59:00Z"), &HomeZone::System));
+    assert!(!evaluate_predicate(&daytime, &make_tick("2026-06-21T17:00:00Z"), &HomeZone::System));
 
     // Validation catches out-of-range hour, minute, offset, and unpaired end boundary.
     let base_flow = |pred: FilterPredicate| FlowSpec {
