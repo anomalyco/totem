@@ -219,8 +219,170 @@ pub enum Action {
     Timer(TimerCommand),
     /// Switch a thermostat to a mode.
     Mode(ThermostatMode),
+    /// Set a color light's hue (0.0..=360.0) and saturation (0.0..=1.0).
+    SetColor { hue: f64, saturation: f64 },
     /// Ask a physical device to blink, flash or beep so a person can locate it.
     Identify { seconds: Option<u16> },
+}
+
+/// A parsed color carrying canonical HSV hue/saturation and 8-bit sRGB channels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParsedColor {
+    pub hue: f64,
+    pub saturation: f64,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl ParsedColor {
+    #[must_use]
+    pub fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        let rf = f64::from(r) / 255.0;
+        let gf = f64::from(g) / 255.0;
+        let bf = f64::from(b) / 255.0;
+        let max = rf.max(gf).max(bf);
+        let min = rf.min(gf).min(bf);
+        let delta = max - min;
+        let (hue, saturation) = if delta <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            let saturation = if max <= 0.0 { 0.0 } else { delta / max };
+            let sector = if max == rf {
+                ((gf - bf) / delta).rem_euclid(6.0)
+            } else if max == gf {
+                (bf - rf) / delta + 2.0
+            } else {
+                (rf - gf) / delta + 4.0
+            };
+            (
+                (sector * 60.0).rem_euclid(360.0),
+                saturation.clamp(0.0, 1.0),
+            )
+        };
+        Self {
+            hue,
+            saturation,
+            r,
+            g,
+            b,
+        }
+    }
+}
+
+fn parse_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_rgb(digits: &str) -> Option<(u8, u8, u8)> {
+    match digits.as_bytes() {
+        [r, g, b] => {
+            let r = parse_hex_nibble(*r)?;
+            let g = parse_hex_nibble(*g)?;
+            let b = parse_hex_nibble(*b)?;
+            Some(((r << 4) | r, (g << 4) | g, (b << 4) | b))
+        }
+        [r1, r2, g1, g2, b1, b2] => {
+            let r = (parse_hex_nibble(*r1)? << 4) | parse_hex_nibble(*r2)?;
+            let g = (parse_hex_nibble(*g1)? << 4) | parse_hex_nibble(*g2)?;
+            let b = (parse_hex_nibble(*b1)? << 4) | parse_hex_nibble(*b2)?;
+            Some((r, g, b))
+        }
+        _ => None,
+    }
+}
+
+fn parse_rgb_triplet(raw: &str) -> Option<(u8, u8, u8)> {
+    let mut parts = raw.split(',');
+    let r = parts.next()?.trim().parse::<u8>().ok()?;
+    let g = parts.next()?.trim().parse::<u8>().ok()?;
+    let b = parts.next()?.trim().parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((r, g, b))
+}
+
+fn named_color_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let normalized: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "red" => Some((255, 0, 0)),
+        "orange" => Some((255, 165, 0)),
+        "darkorange" => Some((255, 140, 0)),
+        "amber" => Some((255, 191, 0)),
+        "yellow" => Some((255, 255, 0)),
+        "gold" => Some((255, 215, 0)),
+        "lime" => Some((0, 255, 0)),
+        "green" => Some((0, 128, 0)),
+        "teal" => Some((0, 128, 128)),
+        "cyan" | "aqua" => Some((0, 255, 255)),
+        "blue" => Some((0, 0, 255)),
+        "indigo" => Some((75, 0, 130)),
+        "purple" => Some((128, 0, 128)),
+        "violet" => Some((238, 130, 238)),
+        "magenta" | "fuchsia" => Some((255, 0, 255)),
+        "pink" => Some((255, 192, 203)),
+        "coral" => Some((255, 127, 80)),
+        "salmon" => Some((250, 128, 114)),
+        "white" => Some((255, 255, 255)),
+        "warmwhite" => Some((255, 235, 205)),
+        "coolwhite" => Some((230, 242, 255)),
+        "black" => Some((0, 0, 0)),
+        _ => None,
+    }
+}
+
+/// Parses a color string such as `#FF6A00`, `f60`, `rgb(255, 106, 0)`, `255,106,0`, or a color
+/// name like `orange` or `warm white`.
+pub fn parse_color(raw: &str) -> Result<ParsedColor, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "color cannot be empty; use hex (#FF6A00), rgb(255, 106, 0), or a color name"
+                .to_string(),
+        );
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        let (r, g, b) = parse_hex_rgb(hex)
+            .ok_or_else(|| format!("invalid hex color '{trimmed}'; expected #RGB or #RRGGBB"))?;
+        return Ok(ParsedColor::from_rgb(r, g, b));
+    }
+    if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rgb"))
+    {
+        let rest = trimmed.get(3..).unwrap_or_default().trim();
+        if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            let (r, g, b) = parse_rgb_triplet(inner).ok_or_else(|| {
+                format!("invalid rgb color '{trimmed}'; expected rgb(0..255, 0..255, 0..255)")
+            })?;
+            return Ok(ParsedColor::from_rgb(r, g, b));
+        }
+    }
+    if trimmed.contains(',') {
+        let (r, g, b) = parse_rgb_triplet(trimmed).ok_or_else(|| {
+            format!("invalid rgb color '{trimmed}'; expected r,g,b with values from 0 to 255")
+        })?;
+        return Ok(ParsedColor::from_rgb(r, g, b));
+    }
+    if let Some((r, g, b)) = named_color_rgb(trimmed) {
+        return Ok(ParsedColor::from_rgb(r, g, b));
+    }
+    if let Some((r, g, b)) = parse_hex_rgb(trimmed) {
+        return Ok(ParsedColor::from_rgb(r, g, b));
+    }
+    Err(format!(
+        "unrecognized color '{trimmed}'; use hex (#FF6A00), rgb(255, 106, 0), or a color name like orange"
+    ))
 }
 
 /// A thermostat's mode.
@@ -332,7 +494,7 @@ pub fn done_words(action: &Action) -> &'static str {
         Action::Choose(_) => "changed",
         Action::Count(_) => "counted",
         Action::Timer(_) => "changed",
-        Action::Mode(_) => "set",
+        Action::Mode(_) | Action::SetColor { .. } => "set",
         Action::Identify { .. } => "identified",
     }
 }
@@ -394,6 +556,9 @@ pub fn abilities(device: &Device, accepted: &[String]) -> Vec<&'static str> {
     }
     if a.pick("brightness").is_some() {
         out.push("set brightness");
+    }
+    if a.pick("color").is_some() {
+        out.push("set color");
     }
     if a.pick("color_temp").is_some() {
         out.push("set color-temp");
@@ -623,8 +788,45 @@ pub fn plan(device: &Device, accepted: &[String], action: Action) -> Result<Plan
             )),
             None => Err(cannot(device, accepted, "change mode")),
         },
+        Action::SetColor { hue, saturation } => plan_color(device, accepted, hue, saturation),
         Action::Identify { seconds } => plan_identify(device, accepted, seconds),
     }
+}
+
+fn plan_color(
+    device: &Device,
+    accepted: &[String],
+    hue: f64,
+    saturation: f64,
+) -> Result<Planned, CannotDo> {
+    let a = Accepts(accepted);
+    let name = device.name.as_str();
+    let Some(schema) = a.pick("color") else {
+        return Err(cannot(device, accepted, "change color"));
+    };
+    if !hue.is_finite() || !(0.0..=360.0).contains(&hue) {
+        return Err(CannotDo("Hue must be between 0 and 360 degrees.".to_owned()));
+    }
+    if !saturation.is_finite() || !(0.0..=1.0).contains(&saturation) {
+        return Err(CannotDo("Saturation must be between 0 and 1.".to_owned()));
+    }
+    let hue = round2(hue.rem_euclid(360.0));
+    let saturation = (saturation * 1000.0).round() / 1000.0;
+    Ok(Planned {
+        schema,
+        payload: json!({ "hue": hue, "saturation": saturation }),
+        doing: format!(
+            "Setting {name} color to hue {}°, saturation {}%",
+            trim_number(hue),
+            trim_number(saturation * 100.0)
+        ),
+        done: format!(
+            "{name} color is hue {}°, saturation {}%",
+            trim_number(hue),
+            trim_number(saturation * 100.0)
+        ),
+        via: None,
+    })
 }
 
 fn plan_identify(
@@ -1641,5 +1843,74 @@ mod tests {
         let unsupported = plan(&lamp, &accepts(&["switch@1"]), Action::Identify { seconds: None }).unwrap_err();
         assert!(unsupported.0.contains("Ceiling Lamp"), "{}", unsupported.0);
         assert!(unsupported.0.contains("identified"), "{}", unsupported.0);
+    }
+
+    #[test]
+    fn set_color_parses_plans_and_rejects_non_color_bulbs() {
+        let parsed = parse_color("#FF6A00").expect("#FF6A00");
+        assert_eq!((parsed.r, parsed.g, parsed.b), (255, 106, 0));
+        assert!((parsed.hue - 24.94).abs() < 0.01);
+        assert!((parsed.saturation - 1.0).abs() < 1e-6);
+
+        let named = parse_color("orange").expect("orange");
+        assert_eq!((named.r, named.g, named.b), (255, 165, 0));
+        let rgb = parse_color("rgb(255, 106, 0)").expect("rgb");
+        assert_eq!((rgb.r, rgb.g, rgb.b), (255, 106, 0));
+        assert!(parse_color("not-a-color").is_err());
+
+        let office = device("Office", "Office 1", DeviceKind::Light);
+        let color_accepted = accepts(&["switch@1", "brightness@1", "color@1", "color_temp@1"]);
+        assert!(abilities(&office, &color_accepted).contains(&"set color"));
+
+        let planned = plan(
+            &office,
+            &color_accepted,
+            Action::SetColor {
+                hue: parsed.hue,
+                saturation: parsed.saturation,
+            },
+        )
+        .expect("color light accepts set color");
+        assert_eq!(planned.schema, "color@1");
+        assert!((planned.payload["hue"].as_f64().unwrap() - 24.94).abs() < 0.01);
+        assert!((planned.payload["saturation"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(planned.via, None);
+        assert_eq!(
+            done_words(&Action::SetColor {
+                hue: parsed.hue,
+                saturation: parsed.saturation,
+            }),
+            "set"
+        );
+
+        let request_only = accepts(&["switch@1", "color.request@1"]);
+        assert!(abilities(&office, &request_only).contains(&"set color"));
+        let req_plan = plan(
+            &office,
+            &request_only,
+            Action::SetColor {
+                hue: parsed.hue,
+                saturation: parsed.saturation,
+            },
+        )
+        .expect("color.request@1 accepted");
+        assert_eq!(req_plan.schema, "color.request@1");
+
+        // A white-only bulb does not advertise set color and rejects cleanly.
+        let white_bulb = device("Hall", "Hall Bulb", DeviceKind::Light);
+        let white_accepted = accepts(&["switch@1", "brightness@1", "color_temp@1"]);
+        assert!(!abilities(&white_bulb, &white_accepted).contains(&"set color"));
+        let refused = plan(
+            &white_bulb,
+            &white_accepted,
+            Action::SetColor {
+                hue: parsed.hue,
+                saturation: parsed.saturation,
+            },
+        )
+        .unwrap_err();
+        assert!(refused.0.contains("Hall Bulb"), "{}", refused.0);
+        assert!(refused.0.contains("color"), "{}", refused.0);
+        assert!(refused.0.contains("set brightness"), "{}", refused.0);
     }
 }

@@ -114,6 +114,7 @@ fn with_what_it_needs(action: &str) -> Value {
         "set_value" => json!({ "action": action, "value": 30 }),
         "choose_option" => json!({ "action": action, "option": "away" }),
         "set_temperature" => json!({ "action": action, "value": 21 }),
+        "set_color" => json!({ "action": action, "color": "#FF6A00" }),
         "set_color_temperature" => json!({ "action": action, "value": 3000 }),
         "set_mode" => json!({ "action": action, "option": "heat" }),
         a if a.starts_with("set_") => json!({ "action": action, "value": 50 }),

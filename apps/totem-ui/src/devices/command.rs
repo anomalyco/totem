@@ -12,6 +12,9 @@ use serde_json::{Map, Value, json};
 
 use crate::devices::model::{RangeKeys, ThermoMode};
 
+/// Default duration in seconds sent with `identify.request@1`.
+pub const DEFAULT_IDENTIFY_DURATION_S: u16 = 10;
+
 /// The three arm modes a homeowner picks between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArmMode {
@@ -112,6 +115,8 @@ pub enum DeviceAction {
     TimerPause,
     TimerResume,
     TimerCancel,
+    /// Ask the device to identify itself (blink, flash or beep).
+    Identify,
 }
 
 impl DeviceAction {
@@ -206,6 +211,7 @@ impl DeviceAction {
             Self::TimerPause => "Pausing…".to_owned(),
             Self::TimerResume => "Resuming…".to_owned(),
             Self::TimerCancel => "Cancelling…".to_owned(),
+            Self::Identify => "Identifying…".to_owned(),
         }
     }
 
@@ -462,6 +468,16 @@ pub fn build_request(t: &Target<'_>, action: &DeviceAction, pin: Option<&str>) -
                 _ => "cancel",
             };
             helper_request(t, "helper.timer.request@1", json!({ "action": word }))
+        }
+        DeviceAction::Identify => {
+            if t.accepts("identify.request@1") {
+                req(
+                    "identify.request@1",
+                    json!({ "duration_s": DEFAULT_IDENTIFY_DURATION_S }),
+                )
+            } else {
+                None
+            }
         }
     }
 }
@@ -799,6 +815,7 @@ pub fn expected_facts(t: &Target<'_>, action: &DeviceAction) -> Vec<(String, Val
             };
             out.push(("helper.timer@1".to_owned(), merged(current, json!({ "state": phase }))));
         }
+        DeviceAction::Identify => {}
     }
     out
 }
@@ -1348,6 +1365,27 @@ mod tests {
         assert_eq!(
             facts[0].1,
             json!({ "state": "disarmed", "target_state": "disarmed", "mode": "disarmed", "sequence": 4 })
+        );
+    }
+
+    #[test]
+    fn identify_request_is_planned_only_for_devices_that_accept_it() {
+        let with_id = strings(&["switch@1", "identify.request@1"]);
+        assert_eq!(
+            build_request(&target(&with_id, &[]), &DeviceAction::Identify, None),
+            Some(DeviceRequest {
+                schema: "identify.request@1".to_owned(),
+                payload: json!({ "duration_s": 10 }),
+            })
+        );
+        assert!(!DeviceAction::Identify.is_critical());
+        assert!(!DeviceAction::Identify.is_optimistic());
+        assert_eq!(DeviceAction::Identify.pending_label(), "Identifying…");
+
+        let without_id = strings(&["switch@1"]);
+        assert_eq!(
+            build_request(&target(&without_id, &[]), &DeviceAction::Identify, None),
+            None
         );
     }
 }

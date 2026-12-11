@@ -636,8 +636,37 @@ async fn live_loopback_matter_cli_add_list_share_remove_and_owner_only_enforceme
     assert_eq!(list_doc["nodes"][0]["reachable"], json!(true));
     assert_eq!(list_doc["nodes"][0]["subscribed"], json!(true));
 
-    // 5. `totem matter share <node_id> --timeout-secs 180` opens a multi-admin window.
+    // 4b. `totem matter inspect <node_id>` (human + `--json` + unknown node).
     let node_str = node_id_num.to_string();
+    let inspect_human = run_online(&scratch, &url, &owner_token, &["matter", "inspect", &node_str]).await;
+    assert!(
+        inspect_human.status.success(),
+        "inspect failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&inspect_human.stdout),
+        String::from_utf8_lossy(&inspect_human.stderr)
+    );
+    let inspect_text = String::from_utf8_lossy(&inspect_human.stdout);
+    assert!(inspect_text.contains(&node_str), "{inspect_text}");
+    assert!(inspect_text.contains("Desk Lamp"), "{inspect_text}");
+    assert!(inspect_text.contains("Acme Matter"), "{inspect_text}");
+    assert!(inspect_text.contains("Endpoints ("), "{inspect_text}");
+    assert!(inspect_text.contains("Fabrics"), "{inspect_text}");
+    assert!(!inspect_text.contains('\u{2014}'), "no em dash: {inspect_text}");
+    assert!(!inspect_text.contains('\u{00b7}'), "no middle dot: {inspect_text}");
+
+    let inspect_json =
+        run_online(&scratch, &url, &owner_token, &["--json", "matter", "inspect", &node_str]).await;
+    assert!(inspect_json.status.success());
+    let inspect_doc: Value = serde_json::from_slice(&inspect_json.stdout).unwrap();
+    assert_eq!(inspect_doc["ok"], json!(true));
+    assert_eq!(inspect_doc["node_id"], json!(node_id_num));
+    assert!(inspect_doc["endpoints"].is_array());
+
+    let missing_inspect =
+        run_online(&scratch, &url, &owner_token, &["--json", "matter", "inspect", "999999"]).await;
+    assert_eq!(missing_inspect.status.code(), Some(5));
+
+    // 5. `totem matter share <node_id> --timeout-secs 180` opens a multi-admin window.
     let share_out = run_online(
         &scratch,
         &url,

@@ -28,6 +28,8 @@ pub const DEFAULT_VALVE_MINUTES: u32 = 10;
 /// State updates an in-flight marker survives without an answer before it quietly clears. A
 /// door, cover or lock change, or one held for approval, never ages out: it waits for the hub.
 pub const PENDING_TICKS: u32 = 600;
+/// State updates a confirmed identify indicator stays visible before quietly clearing.
+pub const IDENTIFIED_TICKS: u32 = 120;
 
 /// A command waiting for the device's answer.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +82,8 @@ pub struct DeviceUi {
     /// Rows showing their extra controls.
     pub expanded: BTreeSet<String>,
     pub pending: BTreeMap<String, PendingCommand>,
+    /// Devices whose recent identify request was confirmed, with ticks remaining.
+    pub identified: BTreeMap<String, u32>,
     /// One human sentence per device whose last command failed.
     pub failures: BTreeMap<String, String>,
     pub confirm: Option<DeviceConfirm>,
@@ -94,6 +98,18 @@ impl DeviceUi {
         self.pending.get(path).map(|p| {
             if p.awaiting_approval { "Waiting for approval".to_owned() } else { p.action.pending_label() }
         })
+    }
+
+    /// `true` while an identify request for `path` is in flight.
+    pub fn is_identifying(&self, path: &str) -> bool {
+        self.pending
+            .get(path)
+            .is_some_and(|p| p.action == DeviceAction::Identify)
+    }
+
+    /// `true` shortly after an identify request for `path` was confirmed.
+    pub fn is_identified(&self, path: &str) -> bool {
+        self.identified.contains_key(path)
     }
 
     pub fn valve_minutes(&self, path: &str) -> u32 {
@@ -120,6 +136,7 @@ impl DeviceUi {
     pub fn clear_hub_state(&mut self) {
         self.expanded.clear();
         self.pending.clear();
+        self.identified.clear();
         self.failures.clear();
         self.confirm = None;
         self.keypad = None;
@@ -335,6 +352,9 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
     let expected: Vec<(String, Value)> = expected_facts(&target, &action);
     let protected = action.needs_approval_for_family();
     state.devices.failures.remove(path);
+    if action == DeviceAction::Identify {
+        state.devices.identified.remove(path);
+    }
 
     if !state.connection.is_connected() {
         // Demo home: the panel asks a code to disarm, like most real ones.
@@ -346,6 +366,12 @@ fn send(state: &mut State, path: &str, action: DeviceAction, pin: Option<&str>) 
             state
                 .values
                 .insert((path.to_owned(), schema.clone()), payload.clone());
+        }
+        if action == DeviceAction::Identify {
+            state
+                .devices
+                .identified
+                .insert(path.to_owned(), IDENTIFIED_TICKS);
         }
         let mut logged = request.payload.clone();
         if let Some(obj) = logged.as_object_mut() {
@@ -456,6 +482,16 @@ pub fn observe_event(state: &mut State, event: &Event) -> bool {
             reject(state, &event.path, &pending.action, &code);
             true
         }
+        EventKind::Response { .. } if event.schema == "identify.request@1" => {
+            state.devices.pending.remove(&event.path);
+            if pending.action == DeviceAction::Identify {
+                state
+                    .devices
+                    .identified
+                    .insert(event.path.clone(), IDENTIFIED_TICKS);
+            }
+            false
+        }
         EventKind::Response { .. } | EventKind::Fact => {
             state.devices.pending.remove(&event.path);
             false
@@ -508,6 +544,10 @@ pub fn tick(state: &mut State) {
         }
         p.ticks_left = p.ticks_left.saturating_sub(1);
         p.ticks_left > 0
+    });
+    state.devices.identified.retain(|_, ticks| {
+        *ticks = ticks.saturating_sub(1);
+        *ticks > 0
     });
     let expired = state.devices.confirm.as_mut().is_some_and(|c| {
         c.ticks_left = c.ticks_left.saturating_sub(1);
@@ -786,5 +826,86 @@ mod tests {
         assert!(s.devices.confirm.is_some(), "valve run opens the two-step confirm");
         dev(&mut s, DeviceMsg::Confirm { path: path.clone(), action: DeviceAction::ValveRun { minutes: 1 } });
         assert_eq!(s.latest_value(&path, "valve@1").unwrap()["set_duration_secs"], json!(60));
+    }
+
+    #[test]
+    fn identify_dispatches_request_tracks_in_flight_and_confirms_on_response() {
+        let mut s = connected();
+        let path = "/home/den/floor-lamp".to_owned();
+        if let Some(thing) = s.things.iter_mut().find(|t| t.primary_path == path) {
+            thing.schemas_accepted.push("identify.request@1".to_owned());
+        }
+
+        let effects = dev(&mut s, DeviceMsg::Run { path: path.clone(), action: DeviceAction::Identify });
+        let [Effect::SendRequest { body, rollback }] = effects.as_slice() else {
+            panic!("expected one SendRequest effect, got {effects:?}");
+        };
+        assert_eq!(body.path, path);
+        assert_eq!(body.schema, "identify.request@1");
+        assert_eq!(body.payload, json!({ "duration_s": 10 }));
+        assert_eq!(rollback.as_ref().unwrap().path, path);
+        assert!(s.devices.is_identifying(&path));
+        assert!(!s.devices.is_identified(&path));
+        assert_eq!(s.devices.pending_label(&path).as_deref(), Some("Identifying…"));
+
+        // Response confirms identify and shows brief confirmed feedback.
+        let ok = response(&path, "identify.request@1", json!({ "duration_s": 10 }));
+        app_update(&mut s, Msg::EventReceived(Box::new(ok)));
+        assert!(!s.devices.is_identifying(&path));
+        assert!(s.devices.is_identified(&path));
+        assert!(s.devices.failures.is_empty());
+
+        // Confirmed indicator ages out cleanly.
+        for _ in 0..IDENTIFIED_TICKS {
+            tick(&mut s);
+        }
+        assert!(!s.devices.is_identified(&path));
+    }
+
+    #[test]
+    fn identify_button_renders_only_for_devices_accepting_identify_request() {
+        let mut s = connected();
+        let lamp = "/home/den/floor-lamp".to_owned();
+        let plug = "/shelly/porch-plug".to_owned();
+        if let Some(thing) = s.things.iter_mut().find(|t| t.primary_path == lamp) {
+            thing.schemas_accepted.push("identify.request@1".to_owned());
+        }
+        s.section = crate::state::Section::Home;
+        s.home_layout = crate::state::HomeLayout::List;
+        s.devices.expanded.insert(lamp.clone());
+        s.devices.expanded.insert(plug.clone());
+
+        let mut rt = rune::Runtime::new(s, crate::view::view, (1280.0, 900.0), rune::Env::new(true, 2.0));
+        rt.frame(0.0);
+        assert!(
+            rt.find(&format!("device-identify-{lamp}")).is_some(),
+            "device accepting identify.request@1 should render Identify button"
+        );
+        assert!(
+            rt.find(&format!("device-identify-{plug}")).is_none(),
+            "device without identify.request@1 must not render Identify button"
+        );
+        assert!(rt.find(&format!("device-identified-{lamp}")).is_none());
+
+        // Confirmed state renders the status indicator beside the button.
+        let mut s_confirmed = connected();
+        if let Some(thing) = s_confirmed.things.iter_mut().find(|t| t.primary_path == lamp) {
+            thing.schemas_accepted.push("identify.request@1".to_owned());
+        }
+        s_confirmed.section = crate::state::Section::Home;
+        s_confirmed.home_layout = crate::state::HomeLayout::List;
+        s_confirmed.devices.expanded.insert(lamp.clone());
+        s_confirmed.devices.identified.insert(lamp.clone(), IDENTIFIED_TICKS);
+        let mut rt_confirmed = rune::Runtime::new(
+            s_confirmed,
+            crate::view::view,
+            (1280.0, 900.0),
+            rune::Env::new(true, 2.0),
+        );
+        rt_confirmed.frame(0.0);
+        assert!(
+            rt_confirmed.find(&format!("device-identified-{lamp}")).is_some(),
+            "confirmed identify must render status feedback"
+        );
     }
 }

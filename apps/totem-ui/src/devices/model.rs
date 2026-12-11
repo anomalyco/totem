@@ -689,6 +689,7 @@ pub struct DeviceView {
     /// The loudest fact on the device, if any.
     pub alert: Option<Alert>,
     pub battery: Option<BatteryView>,
+    pub can_identify: bool,
     pub detail: Detail,
 }
 
@@ -749,6 +750,8 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
         Presence::Live => {}
     }
 
+    let can_identify = f.accepted.iter().any(|s| s == "identify.request@1");
+
     DeviceView {
         kind,
         presence,
@@ -756,6 +759,7 @@ pub fn device_view(f: &DeviceFacts<'_>, name: &str) -> DeviceView {
         readout,
         alert,
         battery,
+        can_identify,
         detail,
     }
 }
@@ -2343,5 +2347,27 @@ mod tests {
         for state in ["closing", "opening", "closed", "open"] {
             assert_eq!(cover_offer(Some(state), Some(0.5), false, false, true), CoverOffer::Both, "{state}");
         }
+    }
+
+    #[test]
+    fn can_identify_reflects_identify_request_capability() {
+        let identifiable = Fixture::new(
+            &["switch@1", "brightness@1"],
+            &["switch@1", "brightness@1", "identify.request@1"],
+        )
+        .with("switch@1", json!({ "on": true }))
+        .with("brightness@1", json!({ "level": 0.5 }))
+        .view("Desk Lamp");
+        assert!(identifiable.can_identify);
+
+        let sensor = Fixture::new(&["motion@1"], &["identify.request@1"])
+            .with("motion@1", json!({ "detected": false }))
+            .view("Hall Sensor");
+        assert!(sensor.can_identify);
+
+        let plain = Fixture::new(&["switch@1"], &["switch@1"])
+            .with("switch@1", json!({ "on": false }))
+            .view("Porch Switch");
+        assert!(!plain.can_identify);
     }
 }

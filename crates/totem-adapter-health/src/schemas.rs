@@ -115,7 +115,7 @@ pub fn battery_summary_schema() -> Schema {
                         "properties": {
                             "path": { "type": "string" },
                             "name": { "type": "string" },
-                            "percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                            "percent": { "type": ["number", "null"], "minimum": 0.0, "maximum": 100.0 },
                             "battery_type": { "type": "string" },
                             "quantity": { "type": "integer", "minimum": 1 },
                             "low": { "type": "boolean" },
@@ -156,7 +156,7 @@ pub fn battery_alert_schema() -> Schema {
             "properties": {
                 "path": { "type": "string" },
                 "name": { "type": "string" },
-                "percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "percent": { "type": ["number", "null"], "minimum": 0.0, "maximum": 100.0 },
                 "threshold_percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
                 "battery_type": { "type": "string" },
                 "quantity": { "type": "integer", "minimum": 1 },
@@ -291,8 +291,9 @@ pub struct BatterySummaryEntry {
     pub path: String,
     /// Display name.
     pub name: String,
-    /// Last reported percentage.
-    pub percent: f64,
+    /// Last reported percentage, when the device reports one.
+    #[serde(default)]
+    pub percent: Option<f64>,
     /// Battery type label used for grouping.
     pub battery_type: String,
     /// Number of cells the device needs.
@@ -354,8 +355,9 @@ pub struct BatteryAlert {
     pub path: String,
     /// Display name.
     pub name: String,
-    /// Reading that caused the crossing.
-    pub percent: f64,
+    /// Reading that caused the crossing, when the device reports a percentage.
+    #[serde(default)]
+    pub percent: Option<f64>,
     /// Threshold applied.
     pub threshold_percent: f64,
     /// Battery type.
@@ -588,20 +590,51 @@ mod tests {
 
     #[test]
     fn payloads_round_trip() {
+        let at = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
         let alert = BatteryAlert {
             path: "/home/hallway/sensor".to_owned(),
             name: "Hallway Sensor".to_owned(),
-            percent: 12.5,
+            percent: Some(12.5),
             threshold_percent: 20.0,
             battery_type: "CR2032".to_owned(),
             quantity: 1,
             kind: BatteryAlertKind::Low,
-            at: Utc::now(),
+            at,
         };
         let value = serde_json::to_value(&alert).expect("serialize");
         let back: BatteryAlert = serde_json::from_value(value.clone()).expect("deserialize");
         assert_eq!(back, alert);
         assert_eq!(value["kind"], json!("low"));
+        assert_eq!(value["percent"], json!(12.5));
+
+        let flag_only_alert = BatteryAlert {
+            percent: None,
+            ..alert
+        };
+        let flag_value = serde_json::to_value(&flag_only_alert).expect("serialize");
+        let flag_back: BatteryAlert =
+            serde_json::from_value(flag_value.clone()).expect("deserialize");
+        assert_eq!(flag_back, flag_only_alert);
+        assert_eq!(flag_value["percent"], json!(null));
+
+        let entry = BatterySummaryEntry {
+            path: "/home/living/thermostat".to_owned(),
+            name: "Living Thermostat".to_owned(),
+            percent: None,
+            battery_type: "AA".to_owned(),
+            quantity: 2,
+            low: true,
+            threshold_percent: 20.0,
+            last_replaced: None,
+            configured: true,
+        };
+        let entry_value = serde_json::to_value(&entry).expect("serialize");
+        let entry_back: BatterySummaryEntry =
+            serde_json::from_value(entry_value.clone()).expect("deserialize");
+        assert_eq!(entry_back, entry);
+        assert_eq!(entry_value["percent"], json!(null));
     }
 
     #[test]

@@ -53,7 +53,8 @@ use tracing::{debug, info, warn};
 use crate::native::manage::{
     ensure_owner_request, format_manual_code, matter_commission, matter_nodes, matter_open_window,
     matter_remove_node, parse_node_id, window_qr_payload, MatterCommissionRequest,
-    MatterCommissionResponse, MatterEndpointSummary, MatterNodeSummary, MatterNodesRequest,
+    MatterCommissionResponse, MatterEndpointSummary, MatterFabricSummary, MatterNodeSummary,
+    MatterNodesRequest,
     MatterNodesResponse, MatterOpenWindowRequest, MatterOpenWindowResponse,
     MatterRemoveNodeRequest, MatterRemoveNodeResponse, ParsedCommissionRequest,
     ParsedOpenWindowRequest,
@@ -512,6 +513,9 @@ struct NodeStatusSnapshot {
     node_label: Option<String>,
     reachable: bool,
     subscribed: bool,
+    supported_fabrics: Option<u8>,
+    commissioned_fabrics: Option<u8>,
+    fabrics: Vec<MatterFabricSummary>,
 }
 
 #[derive(Default)]
@@ -918,11 +922,22 @@ impl NativeMatterAdapter {
         )?;
 
         let h_color = handle.clone();
-        builder =
-            builder.on_request_typed::<ColorState, _, _>(&endpoint_glob, move |req, desired| {
+        builder = builder.on_request_typed::<schemas::ColorRequest, _, _>(
+            &endpoint_glob,
+            move |req, desired| {
                 let handle = h_color.clone();
-                async move { handle_color(handle, req, desired).await }
-            })?;
+                async move {
+                    let state = ColorState {
+                        hue: desired.hue,
+                        saturation: desired.saturation,
+                        r: None,
+                        g: None,
+                        b: None,
+                    };
+                    handle_color(handle, req, state).await
+                }
+            },
+        )?;
 
         let h_lock = handle.clone();
         builder =
@@ -1138,6 +1153,9 @@ fn build_node_summary(
         reachable: snap.reachable,
         subscribed: snap.subscribed,
         endpoints,
+        supported_fabrics: snap.supported_fabrics,
+        commissioned_fabrics: snap.commissioned_fabrics,
+        fabrics: snap.fabrics.clone(),
     })
 }
 
@@ -1445,6 +1463,9 @@ async fn init_native_shell(rt: &AdapterRuntime, shared: &NativeShared) -> SdkRes
                     node_label: record.and_then(|r| r.label.clone()),
                     reachable: controller.is_reachable(node_id),
                     subscribed: controller.is_subscribed(node_id),
+                    supported_fabrics: None,
+                    commissioned_fabrics: None,
+                    fabrics: Vec::new(),
                 },
             );
         }
@@ -1889,6 +1910,22 @@ fn refresh_node_snapshots(
                     .or_else(|| record.and_then(|r| r.label.clone())),
                 reachable: controller.is_reachable(node_id),
                 subscribed: controller.is_subscribed(node_id),
+                supported_fabrics: projector.and_then(|p| p.supported_fabrics()),
+                commissioned_fabrics: projector.and_then(|p| p.commissioned_fabrics()),
+                fabrics: projector
+                    .map(|p| {
+                        p.fabrics()
+                            .iter()
+                            .map(|f| MatterFabricSummary {
+                                fabric_index: f.fabric_index.get(),
+                                fabric_id: f.fabric_id.get(),
+                                node_id: f.node_id.get(),
+                                vendor_id: f.vendor_id.get(),
+                                label: f.label.as_str().to_string(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             },
         );
     }
