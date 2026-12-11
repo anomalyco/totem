@@ -1090,6 +1090,16 @@ impl WizState {
     pub fn entered_unanswered(&self, path: &str) -> bool {
         self.entered.values().any(|entered| entered == path) && !self.path_index.contains_key(path)
     }
+
+    /// Last reported hue/saturation for `path`, falling back to `(0.0, 1.0)` when unknown.
+    #[must_use]
+    pub fn current_color_hs(&self, path: &str) -> (f64, f64) {
+        self.device_for_path(path)
+            .and_then(|device| device.pilot.as_ref())
+            .and_then(|pilot| pilot.color)
+            .filter(|color| !color.is_black())
+            .map_or((0.0, 1.0), rgb_to_hs)
+    }
 }
 
 /// Stateful wrapper around [`reduce`].
@@ -1471,7 +1481,10 @@ pub fn intent_satisfied(pilot: &WizPilot, intent: &CommandIntent) -> bool {
                 0.0
             };
             let distance = (reported_hue - wanted_hue).abs().rem_euclid(360.0);
-            reported_saturation > 0.02 && distance.min(360.0 - distance) <= 5.0
+            let hue_tolerance = (120.0 / (wanted * 255.0).max(1.0)).clamp(5.0, 25.0);
+            reported_saturation > 0.02
+                && distance.min(360.0 - distance) <= hue_tolerance
+                && (reported_saturation - wanted).abs() <= 0.2
         }
     }
 }
@@ -1942,5 +1955,61 @@ mod tests {
         assert_eq!(unit_to_dimming(f64::NAN), Some(MIN_DIMMING));
         assert!((dimming_to_unit(80) - 0.8).abs() < 1e-9);
         assert!((dimming_to_unit(250) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ff6a00_round_trips_and_intent_satisfied_checks_saturation_and_pale_tints() {
+        let rgb = hs_to_rgb(24.94, 1.0);
+        assert_eq!(rgb, Rgb::new(255, 106, 0));
+        let (back_h, back_s) = rgb_to_hs(rgb);
+        assert!((back_h - 24.94).abs() < 0.02);
+        assert!((back_s - 1.0).abs() < 1e-6);
+
+        // Stale full-saturation reply must NOT satisfy a pastel saturation change at the same hue.
+        let stale_orange = WizPilot {
+            state: true,
+            dimming: Some(20),
+            temp: None,
+            color: Some(Rgb::new(255, 106, 0)),
+            scene_id: Some(0),
+        };
+        assert!(!intent_satisfied(
+            &stale_orange,
+            &CommandIntent::Color {
+                hue: 24.94,
+                saturation: 0.3,
+            }
+        ));
+
+        // Fresh pastel reply confirms cleanly.
+        let fresh_pastel = WizPilot {
+            state: true,
+            dimming: Some(20),
+            temp: None,
+            color: Some(hs_to_rgb(24.94, 0.3)),
+            scene_id: Some(0),
+        };
+        assert!(intent_satisfied(
+            &fresh_pastel,
+            &CommandIntent::Color {
+                hue: 24.94,
+                saturation: 0.3,
+            }
+        ));
+
+        // Very pale tint with 1-LSB 8-bit quantization still confirms.
+        let pale_intent = CommandIntent::Color {
+            hue: 24.94,
+            saturation: 0.03,
+        };
+        let pale_rgb = hs_to_rgb(24.94, 0.03);
+        let shifted_1lsb = WizPilot {
+            state: true,
+            dimming: Some(50),
+            temp: None,
+            color: Some(Rgb::new(pale_rgb.r, pale_rgb.g.saturating_add(1), pale_rgb.b)),
+            scene_id: Some(0),
+        };
+        assert!(intent_satisfied(&shifted_1lsb, &pale_intent));
     }
 }

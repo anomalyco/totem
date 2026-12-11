@@ -739,6 +739,24 @@ impl LifxState {
         self.transition_ms
     }
 
+    /// Last reported hue/saturation for `path`, falling back to `(0.0, 1.0)` when unknown.
+    #[must_use]
+    pub fn current_color_hs(&self, path: &str) -> (f64, f64) {
+        let hsbk = self.target_for_path(path).and_then(|target| match target {
+            LifxTarget::Device(mac) => self
+                .devices
+                .get(&mac)
+                .and_then(|device| device.light.map(|light| light.hsbk)),
+            LifxTarget::Zone(mac, index) => self
+                .devices
+                .get(&mac)
+                .and_then(|device| device.zones.get(&index).copied()),
+        });
+        hsbk.map_or((0.0, 1.0), |value| {
+            (raw_to_hue_degrees(value.hue), raw_to_unit(value.saturation))
+        })
+    }
+
     /// Returns every tracked device, ordered by address.
     pub fn devices(&self) -> &BTreeMap<MacAddress, LifxDevice> {
         &self.devices

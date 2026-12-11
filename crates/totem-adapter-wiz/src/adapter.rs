@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Mutex, RwLock};
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch, OnceCell};
-use totem_adapter_sdk::schemas::{BrightnessState, ColorTempState, SwitchState};
+use totem_adapter_sdk::schemas::{BrightnessState, ColorRequest, ColorTempState, SwitchState};
 use totem_adapter_sdk::totem_core::{is_strictly_local_cidr, SchemaName};
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, ThingHandle,
@@ -52,7 +52,7 @@ use crate::codec::{
 use crate::net_policy::{
     validate_bind_host, validate_broadcast_host, validate_port, WizEndpoint, MAX_DATAGRAM_BYTES,
 };
-use crate::schemas::{color, validate_schemas, wiz_schema_names, wiz_schemas, ColorState};
+use crate::schemas::{color, validate_schemas, wiz_schema_names, wiz_schemas};
 
 /// Default strictly local CIDRs permitted for WiZ LAN communication.
 pub const DEFAULT_LOCAL_CIDRS: &[&str] = &[
@@ -612,15 +612,17 @@ impl WizAdapter {
         }
         {
             let shell = Arc::clone(&shell);
-            builder = builder.on_request_typed::<ColorState, _, _>(
+            builder = builder.on_request_typed::<ColorRequest, _, _>(
                 &request_glob,
                 move |req, desired| {
                     let shell = Arc::clone(&shell);
                     async move {
+                        let path = req.path().as_str().to_string();
+                        let (cur_hue, cur_sat) = shell.codec.read().state().current_color_hs(&path);
                         let input = WizInput::ColorRequest {
-                            path: req.path().as_str().to_string(),
-                            hue: desired.hue,
-                            saturation: desired.saturation,
+                            path,
+                            hue: desired.hue.unwrap_or(cur_hue),
+                            saturation: desired.saturation.unwrap_or(cur_sat),
                         };
                         handle_request(req, input, &shell).await
                     }

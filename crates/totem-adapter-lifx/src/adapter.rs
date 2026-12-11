@@ -42,7 +42,9 @@ use std::time::Duration;
 use parking_lot::{Mutex, RwLock};
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch, OnceCell};
-use totem_adapter_sdk::schemas::{self as sdk_schemas, BrightnessState, ColorTempState, SwitchState};
+use totem_adapter_sdk::schemas::{
+    self as sdk_schemas, BrightnessState, ColorRequest, ColorTempState, SwitchState,
+};
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, FenceStamp, HandlerResponse, RequestContext, SdkError, SdkResult,
     StateFence, ThingHandle,
@@ -54,7 +56,7 @@ use crate::pure_codec::{
     input_from_frame, observed_from_payload, CommandFailure, CommandTicket, LifxEffect,
     LifxEndpoint, LifxFact, LifxInput, LifxReducer, LifxSchema, DEFAULT_TRANSITION_MS,
 };
-use crate::schemas::{color, lifx_schema_names, lifx_schemas, ColorState};
+use crate::schemas::{color, lifx_schema_names, lifx_schemas};
 
 /// Default strictly local/private CIDRs permitted for LIFX LAN communication.
 pub const DEFAULT_LOCAL_CIDRS: &[&str] = &[
@@ -578,15 +580,18 @@ impl LifxAdapter {
 
         {
             let shell = Arc::clone(&shell);
-            builder = builder.on_request_typed::<ColorState, _, _>(
+            builder = builder.on_request_typed::<ColorRequest, _, _>(
                 &request_glob,
                 move |req, desired| {
                     let shell = Arc::clone(&shell);
                     async move {
+                        let path = req.path().as_str().to_string();
+                        let (cur_hue, cur_sat) =
+                            shell.reducer.read().state().current_color_hs(&path);
                         let input = LifxInput::ColorRequest {
-                            path: req.path().as_str().to_string(),
-                            hue: desired.hue,
-                            saturation: desired.saturation,
+                            path,
+                            hue: desired.hue.unwrap_or(cur_hue),
+                            saturation: desired.saturation.unwrap_or(cur_sat),
                         };
                         handle_request(req, input, &shell).await
                     }

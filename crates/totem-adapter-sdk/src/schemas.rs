@@ -262,13 +262,320 @@ pub fn color_schema() -> Schema {
                 "saturation": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                 "r": channel,
                 "g": channel,
-                "b": channel
+                "b": channel,
+                "hex": { "type": "string" }
             }
         }),
     )
     .with_retained(true)
     .with_safety(SafetyClass::Standard)
     .with_description("Light colour: hue in degrees and saturation from 0.0 to 1.0")
+}
+
+/// A parsed color carrying both canonical HSV hue/saturation and 8-bit sRGB channels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParsedColor {
+    /// Hue in degrees (`0.0..360.0`).
+    pub hue: f64,
+    /// Saturation (`0.0..=1.0`).
+    pub saturation: f64,
+    /// Red channel (`0..=255`).
+    pub r: u8,
+    /// Green channel (`0..=255`).
+    pub g: u8,
+    /// Blue channel (`0..=255`).
+    pub b: u8,
+}
+
+impl ParsedColor {
+    /// Builds a [`ParsedColor`] from 8-bit sRGB channels.
+    #[must_use]
+    pub fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        let (hue, saturation) = rgb_to_hs(r, g, b);
+        Self {
+            hue,
+            saturation,
+            r,
+            g,
+            b,
+        }
+    }
+}
+
+/// Converts 8-bit sRGB channels to HSV `(hue, saturation)` with `hue` in `0.0..360.0`
+/// and `saturation` in `0.0..=1.0`.
+#[must_use]
+pub fn rgb_to_hs(r: u8, g: u8, b: u8) -> (f64, f64) {
+    let rf = f64::from(r) / 255.0;
+    let gf = f64::from(g) / 255.0;
+    let bf = f64::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    if delta <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let saturation = if max <= 0.0 { 0.0 } else { delta / max };
+    let sector = if max == rf {
+        ((gf - bf) / delta).rem_euclid(6.0)
+    } else if max == gf {
+        (bf - rf) / delta + 2.0
+    } else {
+        (rf - gf) / delta + 4.0
+    };
+    (
+        (sector * 60.0).rem_euclid(360.0),
+        saturation.clamp(0.0, 1.0),
+    )
+}
+
+fn parse_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_rgb(digits: &str) -> Option<(u8, u8, u8)> {
+    let bytes = digits.as_bytes();
+    match bytes {
+        [r, g, b] => {
+            let r = parse_hex_nibble(*r)?;
+            let g = parse_hex_nibble(*g)?;
+            let b = parse_hex_nibble(*b)?;
+            Some(((r << 4) | r, (g << 4) | g, (b << 4) | b))
+        }
+        [r1, r2, g1, g2, b1, b2] => {
+            let r = (parse_hex_nibble(*r1)? << 4) | parse_hex_nibble(*r2)?;
+            let g = (parse_hex_nibble(*g1)? << 4) | parse_hex_nibble(*g2)?;
+            let b = (parse_hex_nibble(*b1)? << 4) | parse_hex_nibble(*b2)?;
+            Some((r, g, b))
+        }
+        _ => None,
+    }
+}
+
+fn parse_rgb_triplet(raw: &str) -> Option<(u8, u8, u8)> {
+    let mut parts = raw.split(',');
+    let r = parts.next()?.trim().parse::<u8>().ok()?;
+    let g = parts.next()?.trim().parse::<u8>().ok()?;
+    let b = parts.next()?.trim().parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((r, g, b))
+}
+
+fn named_color_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let normalized: String = raw
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match normalized.as_str() {
+        "red" => Some((255, 0, 0)),
+        "orange" => Some((255, 165, 0)),
+        "darkorange" => Some((255, 140, 0)),
+        "amber" => Some((255, 191, 0)),
+        "yellow" => Some((255, 255, 0)),
+        "gold" => Some((255, 215, 0)),
+        "lime" => Some((0, 255, 0)),
+        "green" => Some((0, 128, 0)),
+        "teal" => Some((0, 128, 128)),
+        "cyan" | "aqua" => Some((0, 255, 255)),
+        "blue" => Some((0, 0, 255)),
+        "indigo" => Some((75, 0, 130)),
+        "purple" => Some((128, 0, 128)),
+        "violet" => Some((238, 130, 238)),
+        "magenta" | "fuchsia" => Some((255, 0, 255)),
+        "pink" => Some((255, 192, 203)),
+        "coral" => Some((255, 127, 80)),
+        "salmon" => Some((250, 128, 114)),
+        "white" => Some((255, 255, 255)),
+        "warmwhite" => Some((255, 235, 205)),
+        "coolwhite" => Some((230, 242, 255)),
+        "black" => Some((0, 0, 0)),
+        _ => None,
+    }
+}
+
+/// Parses a human-friendly color string into [`ParsedColor`].
+///
+/// Accepts:
+/// - Hex strings: `#RRGGBB`, `RRGGBB`, `#RGB`, `RGB`
+/// - RGB strings: `rgb(255, 106, 0)` or `255,106,0`
+/// - Common color names (case-insensitive, spaces and hyphens ignored): `red`, `orange`,
+///   `darkorange`, `amber`, `yellow`, `gold`, `lime`, `green`, `teal`, `cyan`, `aqua`,
+///   `blue`, `indigo`, `purple`, `violet`, `magenta`, `pink`, `coral`, `salmon`, `white`,
+///   `warmwhite`, `coolwhite`.
+pub fn parse_color_str(raw: &str) -> Result<ParsedColor, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "color cannot be empty; use hex (#FF6A00), rgb(255, 106, 0), or a color name"
+                .to_string(),
+        );
+    }
+
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        let (r, g, b) = parse_hex_rgb(hex).ok_or_else(|| {
+            format!("invalid hex color '{trimmed}'; expected #RGB or #RRGGBB")
+        })?;
+        return Ok(ParsedColor::from_rgb(r, g, b));
+    }
+
+    if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rgb"))
+    {
+        let rest = trimmed.get(3..).unwrap_or_default().trim();
+        if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            let (r, g, b) = parse_rgb_triplet(inner).ok_or_else(|| {
+                format!("invalid rgb color '{trimmed}'; expected rgb(0..255, 0..255, 0..255)")
+            })?;
+            return Ok(ParsedColor::from_rgb(r, g, b));
+        }
+    }
+
+    if trimmed.contains(',') {
+        let (r, g, b) = parse_rgb_triplet(trimmed).ok_or_else(|| {
+            format!("invalid rgb color '{trimmed}'; expected r,g,b with values from 0 to 255")
+        })?;
+        return Ok(ParsedColor::from_rgb(r, g, b));
+    }
+
+    if let Some((r, g, b)) = named_color_rgb(trimmed) {
+        return Ok(ParsedColor::from_rgb(r, g, b));
+    }
+
+    if let Some((r, g, b)) = parse_hex_rgb(trimmed) {
+        return Ok(ParsedColor::from_rgb(r, g, b));
+    }
+
+    Err(format!(
+        "unrecognized color '{trimmed}'; use hex (#FF6A00), rgb(255, 106, 0), or a color name like orange"
+    ))
+}
+
+fn parse_u8_channel(value: &serde_json::Value, name: &str) -> Result<u8, String> {
+    let Some(num) = value.as_number() else {
+        return Err(format!("color channel '{name}' must be an integer from 0 to 255"));
+    };
+    let Some(raw) = num.as_u64() else {
+        return Err(format!("color channel '{name}' must be an integer from 0 to 255"));
+    };
+    u8::try_from(raw)
+        .map_err(|_| format!("color channel '{name}' must be between 0 and 255, got {raw}"))
+}
+
+/// Parses a `color@1` request JSON payload into `(Option<hue>, Option<saturation>)`.
+///
+/// Accepts:
+/// - `{ "hue": 0..=360, "saturation": 0..=1 }` (either or both fields)
+/// - `{ "r": 0..=255, "g": 0..=255, "b": 0..=255 }`
+/// - `{ "hex": "#FF6A00" }` (any string accepted by [`parse_color_str`])
+pub fn parse_color_payload(value: &serde_json::Value) -> Result<(Option<f64>, Option<f64>), String> {
+    let Some(obj) = value.as_object() else {
+        return Err("color payload must be a JSON object".to_string());
+    };
+
+    let hue = match obj.get("hue") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => {
+            let Some(h) = v.as_f64() else {
+                return Err("color 'hue' must be a number between 0 and 360".to_string());
+            };
+            if !h.is_finite() || !(0.0..=360.0).contains(&h) {
+                return Err(format!("color 'hue' must be between 0 and 360, got {h}"));
+            }
+            Some(h)
+        }
+    };
+
+    let saturation = match obj.get("saturation") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => {
+            let Some(s) = v.as_f64() else {
+                return Err("color 'saturation' must be a number between 0 and 1".to_string());
+            };
+            if !s.is_finite() || !(0.0..=1.0).contains(&s) {
+                return Err(format!(
+                    "color 'saturation' must be between 0 and 1, got {s}"
+                ));
+            }
+            Some(s)
+        }
+    };
+
+    if hue.is_some() || saturation.is_some() {
+        return Ok((hue, saturation));
+    }
+
+    if let Some(hex_val) = obj.get("hex").filter(|v| !v.is_null()) {
+        let Some(raw) = hex_val.as_str() else {
+            return Err("color 'hex' must be a string such as #FF6A00".to_string());
+        };
+        let parsed = parse_color_str(raw)?;
+        return Ok((Some(parsed.hue), Some(parsed.saturation)));
+    }
+
+    let has_any_rgb = ["r", "g", "b"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+    if has_any_rgb {
+        let r = obj
+            .get("r")
+            .ok_or_else(|| "color RGB payload requires r, g, and b".to_string())
+            .and_then(|v| parse_u8_channel(v, "r"))?;
+        let g = obj
+            .get("g")
+            .ok_or_else(|| "color RGB payload requires r, g, and b".to_string())
+            .and_then(|v| parse_u8_channel(v, "g"))?;
+        let b = obj
+            .get("b")
+            .ok_or_else(|| "color RGB payload requires r, g, and b".to_string())
+            .and_then(|v| parse_u8_channel(v, "b"))?;
+        let parsed = ParsedColor::from_rgb(r, g, b);
+        return Ok((Some(parsed.hue), Some(parsed.saturation)));
+    }
+
+    Err("color@1 payload must provide hue/saturation, r/g/b, or hex".to_string())
+}
+
+/// Validated `color@1` request payload parsed from `{ hue, saturation }`, `{ r, g, b }`,
+/// or `{ hex }`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ColorRequest {
+    /// Requested hue in degrees (`0.0..=360.0`), if specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hue: Option<f64>,
+    /// Requested saturation (`0.0..=1.0`), if specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saturation: Option<f64>,
+}
+
+impl<'de> Deserialize<'de> for ColorRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let (hue, saturation) =
+            parse_color_payload(&value).map_err(serde::de::Error::custom)?;
+        Ok(Self { hue, saturation })
+    }
+}
+
+impl TypedSchema for ColorRequest {
+    fn schema_name() -> SchemaName {
+        color()
+    }
+
+    fn schema_descriptor() -> Schema {
+        color_schema()
+    }
 }
 
 /// Canonical schema name for `button@1` (a press a remote or a programmable switch reports).
@@ -1724,6 +2031,150 @@ mod tests {
             assert!(
                 serde_json::from_value::<IdentifyRequest>(bad_req.clone()).is_err(),
                 "expected serde error for {bad_req}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_color_str_parses_hex_rgb_and_named_colors() {
+        let orange_hex = parse_color_str("#FF6A00").expect("#FF6A00");
+        assert_eq!((orange_hex.r, orange_hex.g, orange_hex.b), (255, 106, 0));
+        assert!((orange_hex.hue - 24.94).abs() < 0.01, "hue={}", orange_hex.hue);
+        assert!((orange_hex.saturation - 1.0).abs() < 1e-6);
+
+        let bare_hex = parse_color_str("FF6A00").expect("bare 6-digit hex");
+        assert_eq!((bare_hex.r, bare_hex.g, bare_hex.b), (255, 106, 0));
+
+        let short_hex = parse_color_str("#f60").expect("#f60");
+        assert_eq!((short_hex.r, short_hex.g, short_hex.b), (255, 102, 0));
+        assert!((short_hex.hue - 24.0).abs() < 0.01);
+        assert!((short_hex.saturation - 1.0).abs() < 1e-6);
+
+        let short_bare = parse_color_str("f60").expect("f60");
+        assert_eq!((short_bare.r, short_bare.g, short_bare.b), (255, 102, 0));
+
+        let rgb_fn = parse_color_str("rgb(255, 106, 0)").expect("rgb(...)");
+        assert_eq!((rgb_fn.r, rgb_fn.g, rgb_fn.b), (255, 106, 0));
+        assert!((rgb_fn.hue - 24.94).abs() < 0.01);
+
+        let rgb_csv = parse_color_str("255,106,0").expect("255,106,0");
+        assert_eq!((rgb_csv.r, rgb_csv.g, rgb_csv.b), (255, 106, 0));
+
+        let named_orange = parse_color_str("orange").expect("orange");
+        assert_eq!((named_orange.r, named_orange.g, named_orange.b), (255, 165, 0));
+        assert!((named_orange.hue - 38.82).abs() < 0.02);
+        assert!((named_orange.saturation - 1.0).abs() < 1e-6);
+
+        for name in [
+            "red",
+            "orange",
+            "darkorange",
+            "dark-orange",
+            "dark orange",
+            "amber",
+            "yellow",
+            "gold",
+            "lime",
+            "green",
+            "teal",
+            "cyan",
+            "aqua",
+            "blue",
+            "indigo",
+            "purple",
+            "violet",
+            "magenta",
+            "pink",
+            "coral",
+            "salmon",
+            "white",
+            "warmwhite",
+            "warm white",
+            "warm-white",
+            "coolwhite",
+            "cool white",
+            "cool-white",
+        ] {
+            let parsed = parse_color_str(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(parsed.hue.is_finite() && (0.0..=360.0).contains(&parsed.hue));
+            assert!(parsed.saturation.is_finite() && (0.0..=1.0).contains(&parsed.saturation));
+        }
+
+        let black = parse_color_str("#000000").expect("black");
+        assert_eq!((black.r, black.g, black.b), (0, 0, 0));
+        assert_eq!(black.hue, 0.0);
+        assert_eq!(black.saturation, 0.0);
+
+        let white = parse_color_str("#FFFFFF").expect("white");
+        assert_eq!((white.r, white.g, white.b), (255, 255, 255));
+        assert_eq!(white.hue, 0.0);
+        assert_eq!(white.saturation, 0.0);
+    }
+
+    #[test]
+    fn parse_color_str_rejects_invalid_strings() {
+        for bad in [
+            "",
+            "   ",
+            "#",
+            "#12",
+            "#1234",
+            "#12345",
+            "#1234567",
+            "#GGGGGG",
+            "rgb(256, 0, 0)",
+            "rgb(-1, 0, 0)",
+            "rgb(255, 0)",
+            "rgb(255, 0, 0, 0)",
+            "256,0,0",
+            "10,20",
+            "not-a-color",
+            "blurple",
+        ] {
+            assert!(
+                parse_color_str(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_color_payload_supports_hs_rgb_and_hex() {
+        let (h, s) = parse_color_payload(&json!({ "hue": 24.94, "saturation": 1.0 })).unwrap();
+        assert_eq!(h, Some(24.94));
+        assert_eq!(s, Some(1.0));
+
+        let (h, s) = parse_color_payload(&json!({ "hue": 120.0 })).unwrap();
+        assert_eq!(h, Some(120.0));
+        assert_eq!(s, None);
+
+        let (h, s) = parse_color_payload(&json!({ "r": 255, "g": 106, "b": 0 })).unwrap();
+        assert!((h.unwrap() - 24.94).abs() < 0.01);
+        assert!((s.unwrap() - 1.0).abs() < 1e-6);
+
+        let (h, s) = parse_color_payload(&json!({ "hex": "#FF6A00" })).unwrap();
+        assert!((h.unwrap() - 24.94).abs() < 0.01);
+        assert!((s.unwrap() - 1.0).abs() < 1e-6);
+
+        let req: ColorRequest = serde_json::from_value(json!({ "r": 255, "g": 106, "b": 0 })).unwrap();
+        assert!((req.hue.unwrap() - 24.94).abs() < 0.01);
+        assert!((req.saturation.unwrap() - 1.0).abs() < 1e-6);
+
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({ "hue": -1.0 }),
+            json!({ "hue": 361.0 }),
+            json!({ "saturation": 1.5 }),
+            json!({ "r": 255, "g": 106 }),
+            json!({ "r": 256, "g": 0, "b": 0 }),
+            json!({ "r": 12.5, "g": 0, "b": 0 }),
+            json!({ "hex": "not-a-color" }),
+        ] {
+            assert!(
+                parse_color_payload(&bad).is_err(),
+                "expected error for {bad}"
             );
         }
     }
