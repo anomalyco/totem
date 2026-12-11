@@ -306,6 +306,12 @@ fn pure_modules_are_a_to_b_and_import_only_from_the_allowlist() {
 }
 
 #[test]
+fn bridge_state_belongs_to_the_message_pump() {
+    let module = "src/adapter.rs";
+    assert_absent(module, &read(module), &["Mutex", "RwLock", "RefCell"]);
+}
+
+#[test]
 fn no_source_file_performs_io_of_its_own() {
     let files = src_files();
     for module in PURE_MODULES {
