@@ -4333,6 +4333,7 @@ dependencies = [
  "tokio-rustls",
  "totem-adapter-vault",
  "totem-core",
+ "totem-protocol",
  "tracing",
  "url",
  "uuid",
