@@ -343,3 +343,74 @@ async fn without_a_store_rooms_are_listed_and_changes_say_not_available() {
     let reply = send(hub.addr, "POST", "/v1/rooms", &hub.root, Some(r#"{"name":"Den"}"#)).await;
     assert_eq!(error(&reply), (501, "not_available", None));
 }
+#[tokio::test]
+async fn hue_utf8_room_names_and_room_scenes_flow_through_http_devices_and_rooms() {
+    let hub = start(true).await;
+    let switch = SchemaName::parse("switch@1").unwrap();
+    let name_schema = SchemaName::parse("name@1").unwrap();
+    hub.bus
+        .schemas()
+        .register(totem_core::Schema::new(name_schema.clone(), json!({})).with_retained(true))
+        .unwrap();
+    let hue_owner = PrincipalId::new("/adapters/hue").unwrap();
+    hub.bus.grants().register_principal(hue_owner.clone(), PrincipalKind::Adapter, SubscriberClass::Standard);
+    hub.bus
+        .grants()
+        .add_grant(Grant::new(
+            hue_owner.clone(),
+            BusAction::Emit,
+            GrantTarget::PathGlob(PathGlob::new("/hue/**").unwrap()),
+            SchemaPattern::Any,
+            GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+
+    for (path, display) in [
+        ("/hue/rooms/g-strum", "Gästrum"),
+        ("/hue/rooms/g-strum/taklampa", "Taklampa"),
+        ("/hue/rooms/g-strum/scenes/dimrad", "Dimrad"),
+    ] {
+        let thing_id = hub
+            .bus
+            .paths()
+            .register_owned(
+                Path::new(path).unwrap(),
+                vec![switch.clone(), name_schema.clone()],
+                vec![switch.clone()],
+                hue_owner.clone(),
+            )
+            .unwrap();
+        let ev = totem_core::Event::fact(
+            thing_id,
+            Path::new(path).unwrap(),
+            name_schema.clone(),
+            json!({ "name": display }),
+            hue_owner.clone(),
+            totem_core::Origin::Adapter,
+        );
+        hub.bus.emit(ev).unwrap();
+    }
+
+    let lamp = hub.device("/hue/rooms/g-strum/taklampa").await;
+    assert_eq!(lamp["room"], "Gästrum");
+    assert_eq!(lamp["room_id"], "g-strum");
+    assert_eq!(lamp["name"], "Taklampa");
+
+    let scene = hub.device("/hue/rooms/g-strum/scenes/dimrad").await;
+    assert_eq!(scene["room"], "Gästrum");
+    assert_eq!(scene["room_id"], "g-strum");
+    assert_eq!(scene["name"], "Dimrad");
+
+    let rooms = hub.rooms().await;
+    assert!(
+        rooms
+            .iter()
+            .any(|(id, name, count)| id == "g-strum" && name == "Gästrum" && *count == 3),
+        "expected Gästrum with 3 devices in GET /v1/rooms, got {rooms:?}"
+    );
+    assert!(
+        !rooms.iter().any(|(_, name, _)| name == "G Strum"),
+        "must not leak ASCII-slug G Strum: {rooms:?}"
+    );
+}

@@ -167,7 +167,7 @@ async fn hue_publishes_utf8_name_facts_for_rooms_lights_sensors_and_scenes() {
     assert!(harness.bus().paths().resolve(&Path::new("/hue/rooms/k-k").unwrap()).is_some());
     assert!(harness.bus().paths().resolve(&Path::new("/hue/rooms/k-k/caf-lamp").unwrap()).is_some());
     assert!(harness.bus().paths().resolve(&Path::new("/hue/sensors/sa-motion").unwrap()).is_some());
-    assert!(harness.bus().paths().resolve(&Path::new("/hue/scenes/k-k-kv-ll").unwrap()).is_some());
+    assert!(harness.bus().paths().resolve(&Path::new("/hue/rooms/k-k/scenes/kv-ll").unwrap()).is_some());
 
     let room_name = harness
         .next_fact_matching("/hue/rooms/k-k", names::name(), Duration::from_millis(200))
@@ -188,10 +188,10 @@ async fn hue_publishes_utf8_name_facts_for_rooms_lights_sensors_and_scenes() {
     assert_eq!(sensor_name.payload, json!({ "name": "Åsa Motion" }));
 
     let scene_name = harness
-        .next_fact_matching("/hue/scenes/k-k-kv-ll", names::name(), Duration::from_millis(200))
+        .next_fact_matching("/hue/rooms/k-k/scenes/kv-ll", names::name(), Duration::from_millis(200))
         .await
         .expect("scene must publish exact UTF-8 name@1");
-    assert_eq!(scene_name.payload, json!({ "name": "Kök Kväll" }));
+    assert_eq!(scene_name.payload, json!({ "name": "Kväll" }));
 
     harness.shutdown();
 }
@@ -364,4 +364,145 @@ async fn hue_persists_rid_to_path_allocations_across_restart_and_rename() {
 
     harness.shutdown();
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+#[tokio::test]
+async fn hue_mounts_room_scenes_under_rooms_and_distinguishes_zone_scenes() {
+    const ROOM_GASTRUM: &str = "40000000-0000-4000-8000-000000000101";
+    const GL_GASTRUM: &str = "40000000-0000-4000-8000-000000000201";
+    const ZONE_UP: &str = "40000000-0000-4000-8000-000000000102";
+    const GL_UP: &str = "40000000-0000-4000-8000-000000000202";
+    const ZONE_DOWN: &str = "40000000-0000-4000-8000-000000000103";
+    const GL_DOWN: &str = "40000000-0000-4000-8000-000000000203";
+    const SCENE_ROOM_DIMRAD: &str = "40000000-0000-4000-8000-000000000501";
+    const SCENE_UP_DIMRAD: &str = "40000000-0000-4000-8000-000000000502";
+    const SCENE_DOWN_DIMRAD: &str = "40000000-0000-4000-8000-000000000503";
+
+    let mut map = BTreeMap::new();
+    map.insert("device".to_string(), json!([]));
+    map.insert("light".to_string(), json!([]));
+    map.insert(
+        "room".to_string(),
+        json!([{
+            "id": ROOM_GASTRUM,
+            "metadata": { "name": "Gästrum", "archetype": "bedroom" },
+            "children": [],
+            "services": [{ "rid": GL_GASTRUM, "rtype": "grouped_light" }]
+        }]),
+    );
+    map.insert(
+        "zone".to_string(),
+        json!([
+            {
+                "id": ZONE_UP,
+                "type": "zone",
+                "metadata": { "name": "Övervåning", "archetype": "upstairs" },
+                "children": [],
+                "services": [{ "rid": GL_UP, "rtype": "grouped_light" }]
+            },
+            {
+                "id": ZONE_DOWN,
+                "type": "zone",
+                "metadata": { "name": "Nedervåning", "archetype": "downstairs" },
+                "children": [],
+                "services": [{ "rid": GL_DOWN, "rtype": "grouped_light" }]
+            }
+        ]),
+    );
+    map.insert(
+        "scene".to_string(),
+        json!([
+            {
+                "id": SCENE_ROOM_DIMRAD,
+                "type": "scene",
+                "metadata": { "name": "Dimrad" },
+                "group": { "rid": ROOM_GASTRUM, "rtype": "room" },
+                "status": { "active": "inactive" }
+            },
+            {
+                "id": SCENE_UP_DIMRAD,
+                "type": "scene",
+                "metadata": { "name": "Dimrad" },
+                "group": { "rid": ZONE_UP, "rtype": "zone" },
+                "status": { "active": "inactive" }
+            },
+            {
+                "id": SCENE_DOWN_DIMRAD,
+                "type": "scene",
+                "metadata": { "name": "Dimrad" },
+                "group": { "rid": ZONE_DOWN, "rtype": "zone" },
+                "status": { "active": "inactive" }
+            }
+        ]),
+    );
+
+    let (base_url, _bridge) = start_dynamic_bridge(map).await;
+    let harness = TestHarness::new();
+    let hue = HueAdapter::build(HueAdapterConfig::new(base_url, APP_KEY)).unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+
+    for path in [
+        "/hue/rooms/g-strum",
+        "/hue/rooms/g-strum/scenes/dimrad",
+        "/hue/zones/verv-ning",
+        "/hue/zones/verv-ning/scenes/dimrad",
+        "/hue/zones/nederv-ning",
+        "/hue/zones/nederv-ning/scenes/dimrad",
+    ] {
+        assert!(
+            harness.bus().paths().resolve(&Path::new(path).unwrap()).is_some(),
+            "{path} must be mounted"
+        );
+    }
+
+    assert_eq!(
+        harness
+            .next_fact_matching(
+                "/hue/rooms/g-strum/scenes/dimrad",
+                names::name(),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("room scene name@1")
+            .payload,
+        json!({ "name": "Dimrad" })
+    );
+    assert_eq!(
+        harness
+            .next_fact_matching(
+                "/hue/zones/verv-ning",
+                names::name(),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("zone group name@1")
+            .payload,
+        json!({ "name": "Övervåning" })
+    );
+    assert_eq!(
+        harness
+            .next_fact_matching(
+                "/hue/zones/verv-ning/scenes/dimrad",
+                names::name(),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("upstairs zone scene name@1")
+            .payload,
+        json!({ "name": "Övervåning: Dimrad" })
+    );
+    assert_eq!(
+        harness
+            .next_fact_matching(
+                "/hue/zones/nederv-ning/scenes/dimrad",
+                names::name(),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("downstairs zone scene name@1")
+            .payload,
+        json!({ "name": "Nedervåning: Dimrad" })
+    );
+
+    harness.shutdown();
 }

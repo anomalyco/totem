@@ -114,6 +114,62 @@ pub fn closest<'a>(query: &str, names: impl IntoIterator<Item = &'a str>, max: u
     out
 }
 
+/// Disambiguates entries that share the same display name (by [`key`]) inside the same scope
+/// (such as a room id, or `None` for devices in no room).
+///
+/// Each colliding group of two or more entries is ordered deterministically by its tie-breaker
+/// key (typically the device path) and given a 1-based numeric suffix (`"Lamp 1"`, `"Lamp 2"`),
+/// skipping any candidate already taken in the same scope so no secondary collision is created.
+/// Entries whose name is already unique in their scope (or empty) are returned unchanged.
+pub fn disambiguate_in_scope<S>(entries: &[(S, &str, &str)]) -> Vec<String>
+where
+    S: Ord,
+{
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut out: Vec<String> = entries.iter().map(|(_, _, name)| (*name).to_owned()).collect();
+    let mut by_scope_and_name: BTreeMap<(&S, String), Vec<usize>> = BTreeMap::new();
+    let mut taken_by_scope: BTreeMap<&S, BTreeSet<String>> = BTreeMap::new();
+
+    for (idx, (scope, _, name)) in entries.iter().enumerate() {
+        let name_key = key(name);
+        if name_key.is_empty() {
+            continue;
+        }
+        taken_by_scope
+            .entry(scope)
+            .or_default()
+            .insert(name_key.clone());
+        by_scope_and_name
+            .entry((scope, name_key))
+            .or_default()
+            .push(idx);
+    }
+
+    for ((scope, _), mut indices) in by_scope_and_name {
+        if indices.len() < 2 {
+            continue;
+        }
+        indices.sort_by(|&a, &b| entries[a].1.cmp(entries[b].1));
+        let taken = taken_by_scope.entry(scope).or_default();
+        let mut next_num: usize = 1;
+        for idx in indices {
+            let base = entries[idx].2;
+            loop {
+                let candidate = format!("{base} {next_num}");
+                next_num += 1;
+                let candidate_key = key(&candidate);
+                if taken.insert(candidate_key) {
+                    out[idx] = candidate;
+                    break;
+                }
+            }
+        }
+    }
+
+    out
+}
+
 /// How many single-character changes turn `a` into `b`.
 fn edit_distance(a: &[char], b: &[char]) -> usize {
     let mut row: Vec<usize> = (0..=b.len()).collect();
@@ -171,5 +227,22 @@ mod tests {
         assert_eq!(closest("Bedd and Brekfast", names, 3), vec!["Bed and Breakfast"]);
         assert_eq!(closest("Lamb", names, 3), vec!["Lamp"]);
         assert!(closest("Garage", names, 3).is_empty());
+    }
+
+    #[test]
+    fn duplicate_names_in_the_same_scope_are_disambiguated_deterministically() {
+        let entries = vec![
+            (Some("g-strum"), "/hue/rooms/g-strum/spot-b", "Spot"),
+            (Some("g-strum"), "/hue/rooms/g-strum/spot-a", "Spot"),
+            (Some("g-strum"), "/hue/rooms/g-strum/spot-2", "Spot 2"),
+            (Some("k-k"), "/hue/rooms/k-k/spot", "Spot"),
+            (None, "/hue/scenes/dimrad-2", "Dimrad"),
+            (None, "/hue/scenes/dimrad-1", "Dimrad"),
+        ];
+        let result = disambiguate_in_scope(&entries);
+        assert_eq!(
+            result,
+            vec!["Spot 3", "Spot 1", "Spot 2", "Spot", "Dimrad 2", "Dimrad 1"]
+        );
     }
 }

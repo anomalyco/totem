@@ -156,3 +156,68 @@ fn a_routine_follows_its_room_through_a_rename_and_keeps_its_sensor_once_the_roo
     let again = compile(&home, &removed, "study-motion", true).expect("saves again");
     assert_eq!(again["trigger_route"], wire["trigger_route"]);
 }
+#[test]
+fn non_ascii_hue_room_name_displays_verbatim_in_routines_not_as_slug_words() {
+    let mut layout = HomeLayout::default();
+    layout
+        .device_names
+        .insert("/hue/rooms/g-strum".into(), "Gästrum".into());
+    layout
+        .device_names
+        .insert("/hue/rooms/g-strum/taklampa".into(), "Taklampa".into());
+    let home = HomeSnapshot {
+        things: vec![
+            thing(
+                "/hue/rooms/g-strum",
+                "/adapters/hue",
+                &["switch@1", "brightness@1", "name@1"],
+                &["switch@1", "brightness@1"],
+            ),
+            thing(
+                "/hue/rooms/g-strum/taklampa",
+                "/adapters/hue",
+                &["switch@1", "brightness@1", "name@1"],
+                &["switch@1", "brightness@1"],
+            ),
+            thing(
+                "/hue/rooms/g-strum/sensor",
+                "/adapters/hue",
+                &["motion@1"],
+                &[],
+            ),
+        ],
+        scene_ids: Vec::new(),
+        layout,
+    };
+
+    let outcome = parse_in_home(
+        "When motion is detected in Gästrum, turn on Gästrum Taklampa",
+        &home.things,
+        &[],
+        &home.layout,
+    );
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    assert!(
+        matches!(&outcome.routine.trigger, Some(ParsedTrigger::Motion { room }) if room == "Gästrum"),
+        "expected Gästrum trigger room, got {:?}",
+        outcome.routine.trigger
+    );
+    assert_eq!(
+        outcome.routine.actions[0].target_path.as_deref(),
+        Some("/hue/rooms/g-strum/taklampa")
+    );
+
+    let spec = overlay_parsed_routine(&RoutineSpec::default(), &outcome.routine);
+    let wire = compile(&home, &spec, "gastrum-motion", true).expect("compiles");
+    assert_eq!(
+        wire["trigger_route"]["filter"]["target"]["value"],
+        "/hue/rooms/g-strum/sensor"
+    );
+    let back = read_in_home(&wire, &home).expect("reads back");
+    assert_eq!(back.room, "Gästrum");
+    assert_eq!(back.actions()[0].target, "Gästrum Taklampa");
+    assert_eq!(
+        totem_routines::build::thing_label_in(&home.things[1], &home.layout),
+        "Gästrum Taklampa"
+    );
+}
