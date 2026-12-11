@@ -443,8 +443,8 @@ pub(crate) fn write_private(target: &Path, bytes: &[u8]) -> std::io::Result<()> 
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
+    let mut file = options.open(&temporary)?;
     let written = (|| {
-        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);

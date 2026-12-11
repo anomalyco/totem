@@ -16,26 +16,26 @@
 //! `settings.json` exists yet, `[error_logs] enabled` (default `true`) is used.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 use totem_adapter_diagnostics::redact::{
     contains_secret_like, is_sensitive_key, redact_text, REDACTED,
 };
+use totem_protocol::ErrorLogSettingsResponse as PersistedSettings;
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::Layer;
-use uuid::Uuid;
 
 use crate::config::{DaemonConfig, DEFAULT_ERROR_LOG_MAX_FILE_BYTES};
+use crate::logging::RepeatFilter;
 
 /// Folder name inside `<data_dir>` where local error logs and settings live.
 pub const LOGS_DIR_NAME: &str = "logs";
@@ -61,9 +61,6 @@ pub const MAX_READ_LIMIT: usize = 500;
 /// Default window for suppressing identical rapid-fire events.
 const DEFAULT_REPEAT_WINDOW: Duration = Duration::from_secs(5);
 
-/// Maximum distinct event fingerprints tracked for repeat suppression.
-const REPEAT_MEMORY: usize = 512;
-
 /// Maximum structured fields recorded per event to keep line size bounded.
 const MAX_FIELDS_PER_EVENT: usize = 32;
 
@@ -75,26 +72,26 @@ struct ReentrancyGuard;
 
 impl ReentrancyGuard {
     fn enter() -> Option<Self> {
-        IN_ERROR_LOG_WRITE.with(|flag| {
-            if flag.get() {
-                None
-            } else {
-                flag.set(true);
-                Some(Self)
-            }
-        })
+        if IN_ERROR_LOG_WRITE.replace(true) {
+            None
+        } else {
+            Some(Self)
+        }
     }
 }
 
 impl Drop for ReentrancyGuard {
     fn drop(&mut self) {
-        IN_ERROR_LOG_WRITE.with(|flag| flag.set(false));
+        IN_ERROR_LOG_WRITE.set(false);
     }
 }
 
 /// Errors produced while reading, clearing, or persisting local error log settings.
 #[derive(Debug, thiserror::Error)]
 pub enum ErrorLogError {
+    /// The writer stopped before completing the request.
+    #[error("local error log writer stopped")]
+    Stopped,
     /// A local filesystem operation failed.
     #[error("local error log I/O failed at {path}: {source}")]
     Io {
@@ -109,95 +106,68 @@ pub enum ErrorLogError {
     Encode(#[from] serde_json::Error),
 }
 
-pub use totem_protocol::ErrorLogEntry;
+pub use totem_protocol::{ErrorLogEntry, ErrorLogsResponse as ErrorLogSnapshot};
 
-/// Snapshot returned by [`LocalErrorLogStore::read_recent`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ErrorLogSnapshot {
-    /// Whether local error log collection is currently enabled.
-    pub enabled: bool,
-    /// Local path of the active `errors.jsonl` file.
-    pub path: String,
-    /// Combined size in bytes of `errors.jsonl` and `errors.1.jsonl`.
-    pub bytes: u64,
-    /// Total valid entries across `errors.1.jsonl` and `errors.jsonl`.
-    pub total_entries: usize,
-    /// Recent entries in oldest-to-newest order, capped by `limit`.
-    pub entries: Vec<ErrorLogEntry>,
+type Reply<T> = oneshot::Sender<Result<T, ErrorLogError>>;
+
+enum Command {
+    Record(ErrorLogEntry, Instant, Duration),
+    Read(usize, Reply<ErrorLogSnapshot>),
+    SetEnabled(bool, Reply<bool>),
+    Clear(Reply<()>),
+    Flush(Reply<()>),
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-struct PersistedSettings {
-    enabled: bool,
-}
-
-#[derive(Debug, Default)]
-struct RepeatState {
-    seen: HashMap<String, Instant>,
-}
-
-impl RepeatState {
-    fn admit(&mut self, fingerprint: &str, now: Instant, window: Duration) -> bool {
-        if window.is_zero() {
-            return true;
-        }
-        if let Some(last) = self.seen.get(fingerprint) {
-            if now.saturating_duration_since(*last) < window {
-                return false;
-            }
-        }
-        if self.seen.len() >= REPEAT_MEMORY {
-            self.seen
-                .retain(|_, last| now.saturating_duration_since(*last) < window);
-            if self.seen.len() >= REPEAT_MEMORY {
-                self.seen.clear();
-            }
-        }
-        self.seen.insert(fingerprint.to_string(), now);
-        true
-    }
-
-    fn clear(&mut self) {
-        self.seen.clear();
-    }
-}
-
-/// Strictly local, redacted `WARN`/`ERROR` log store with live enable toggle and 2-file rotation.
+/// Single FIFO for lossy tracing events and reliable admin requests. The global
+/// subscriber only holds a weak sender, so it cannot keep the writer alive.
+#[derive(Debug)]
 pub struct LocalErrorLogStore {
     logs_dir: PathBuf,
-    max_file_bytes: usize,
-    enabled: Arc<AtomicBool>,
+    enabled: watch::Receiver<bool>,
     repeat_window: Duration,
-    state: Mutex<RepeatState>,
+    worker: Option<(mpsc::Sender<Command>, std::thread::JoinHandle<()>)>,
 }
 
-impl fmt::Debug for LocalErrorLogStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LocalErrorLogStore")
-            .field("logs_dir", &self.logs_dir)
-            .field("max_file_bytes", &self.max_file_bytes)
-            .field("enabled", &self.is_enabled())
-            .finish()
+impl Drop for LocalErrorLogStore {
+    fn drop(&mut self) {
+        // Also drain on startup failure, before the normal async flush is reached.
+        if let Some((tx, worker)) = self.worker.take() {
+            drop(tx);
+            let _ = worker.join();
+        }
     }
 }
 
 impl LocalErrorLogStore {
-    /// Creates a store rooted at `<data_dir>/logs`.
-    ///
-    /// Does not create directories or files on disk. If `<data_dir>/logs/settings.json`
-    /// already exists and parses cleanly, its `enabled` value overrides
-    /// `config_default_enabled`; otherwise `config_default_enabled` is used.
+    /// Opens the store without creating files. A persisted toggle overrides the config.
     pub fn new(data_dir: &Path, config_default_enabled: bool, max_file_bytes: usize) -> Self {
-        let logs_dir = data_dir.join(LOGS_DIR_NAME);
-        let initial_enabled = read_persisted_settings(&logs_dir.join(SETTINGS_FILE))
-            .map_or(config_default_enabled, |persisted| persisted.enabled);
+        let actor = ErrorLogActor::open(data_dir, config_default_enabled, max_file_bytes);
+        let logs_dir = actor.logs_dir.clone();
+        let enabled = actor.enabled.subscribe();
+        let (tx, rx) = mpsc::channel(1024);
+        let worker = std::thread::spawn(move || actor.run(rx));
         Self {
             logs_dir,
-            max_file_bytes: max_file_bytes.max(512),
-            enabled: Arc::new(AtomicBool::new(initial_enabled)),
+            enabled,
             repeat_window: DEFAULT_REPEAT_WINDOW,
-            state: Mutex::new(RepeatState::default()),
+            worker: Some((tx, worker)),
         }
+    }
+
+    fn sender(&self) -> &mpsc::Sender<Command> {
+        &self.worker.as_ref().expect("worker present until drop").0
+    }
+
+    async fn request<T>(
+        &self,
+        command: impl FnOnce(Reply<T>) -> Command,
+    ) -> Result<T, ErrorLogError> {
+        let (reply, result) = oneshot::channel();
+        self.sender()
+            .send(command(reply))
+            .await
+            .map_err(|_| ErrorLogError::Stopped)?;
+        result.await.map_err(|_| ErrorLogError::Stopped)?
     }
 
     /// Builds a store from a loaded [`DaemonConfig`].
@@ -239,47 +209,103 @@ impl LocalErrorLogStore {
 
     /// Returns whether local error log collection is currently enabled.
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        *self.enabled.borrow()
     }
 
-    /// Returns the shared live toggle flag.
-    pub fn enabled_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.enabled)
-    }
-
-    /// Returns a [`tracing_subscriber::Layer`] wired to this store.
-    pub fn tracing_layer(self: &Arc<Self>) -> ErrorLogLayer {
+    /// The subscriber stops collecting when the store is dropped.
+    pub fn tracing_layer(&self) -> ErrorLogLayer {
         ErrorLogLayer {
-            store: Arc::clone(self),
+            tx: self.sender().downgrade(),
+            enabled: self.enabled.clone(),
+            repeat_window: self.repeat_window,
         }
     }
 
-    /// Persists `enabled` atomically to `<data_dir>/logs/settings.json` (mode `0600` on Unix)
-    /// and updates the live toggle flag immediately.
-    pub fn set_enabled(&self, enabled: bool) -> Result<bool, ErrorLogError> {
-        let _guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Persist the toggle before publishing it to tracing.
+    pub async fn set_enabled(&self, enabled: bool) -> Result<bool, ErrorLogError> {
+        self.request(|reply| Command::SetEnabled(enabled, reply))
+            .await
+    }
+
+    /// Read the newest entries in chronological order after all earlier writes.
+    pub async fn read_recent(&self, limit: usize) -> Result<ErrorLogSnapshot, ErrorLogError> {
+        self.request(|reply| Command::Read(limit, reply)).await
+    }
+
+    /// Export a shareable plain-text snapshot.
+    pub async fn export_text(&self, limit: usize) -> Result<String, ErrorLogError> {
+        Ok(self.read_recent(limit).await?.text)
+    }
+
+    /// Remove both logs and forget repeat suppression, retaining settings.
+    pub async fn clear(&self) -> Result<(), ErrorLogError> {
+        self.request(Command::Clear).await
+    }
+
+    /// Wait for every previously accepted write to finish.
+    pub async fn flush(&self) -> Result<(), ErrorLogError> {
+        self.request(Command::Flush).await
+    }
+}
+
+struct ErrorLogActor {
+    logs_dir: PathBuf,
+    max_file_bytes: usize,
+    enabled: watch::Sender<bool>,
+    repeats: RepeatFilter,
+}
+
+impl ErrorLogActor {
+    fn open(data_dir: &Path, default_enabled: bool, max_file_bytes: usize) -> Self {
+        let logs_dir = data_dir.join(LOGS_DIR_NAME);
+        let initial = read_persisted_settings(&logs_dir.join(SETTINGS_FILE))
+            .map_or(default_enabled, |settings| settings.enabled);
+        Self {
+            logs_dir,
+            max_file_bytes: max_file_bytes.max(512),
+            enabled: watch::Sender::new(initial),
+            repeats: RepeatFilter::default(),
+        }
+    }
+
+    fn run(mut self, mut rx: mpsc::Receiver<Command>) {
+        // Never feed diagnostics from the writer back into its own queue.
+        let _guard = ReentrancyGuard::enter();
+        while let Some(command) = rx.blocking_recv() {
+            match command {
+                Command::Record(entry, at, window) => self.record_entry(entry, at, window),
+                Command::Read(limit, reply) => {
+                    let _ = reply.send(self.read_recent(limit));
+                }
+                Command::SetEnabled(enabled, reply) => {
+                    let _ = reply.send(self.set_enabled(enabled));
+                }
+                Command::Clear(reply) => {
+                    let _ = reply.send(self.clear());
+                }
+                // Each append flushes and closes its file before the next command.
+                Command::Flush(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        }
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<bool, ErrorLogError> {
         ensure_private_logs_dir(&self.logs_dir)?;
-        let path = self.settings_path();
-        let bytes = serde_json::to_vec_pretty(&PersistedSettings { enabled })?;
-        write_private_atomic(&path, &bytes)?;
-        self.enabled.store(enabled, Ordering::SeqCst);
+        let path = self.logs_dir.join(SETTINGS_FILE);
+        let mut bytes = serde_json::to_vec_pretty(&PersistedSettings { enabled })?;
+        bytes.push(b'\n');
+        crate::managed::write_private(&path, &bytes)
+            .map_err(|source| ErrorLogError::Io { path, source })?;
+        self.enabled.send_replace(enabled);
         Ok(enabled)
     }
 
-    /// Reads up to `limit` most recent entries (capped at [`MAX_READ_LIMIT`]) in
-    /// oldest-to-newest order across `errors.1.jsonl` and `errors.jsonl`.
-    pub fn read_recent(&self, limit: usize) -> Result<ErrorLogSnapshot, ErrorLogError> {
+    fn read_recent(&self, limit: usize) -> Result<ErrorLogSnapshot, ErrorLogError> {
         let effective_limit = limit.min(MAX_READ_LIMIT);
-        let _guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let rotated_path = self.rotated_log_path();
-        let current_path = self.current_log_path();
+        let rotated_path = self.logs_dir.join(ROTATED_LOG_FILE);
+        let current_path = self.logs_dir.join(CURRENT_LOG_FILE);
         let bytes = file_len_or_zero(&rotated_path).saturating_add(file_len_or_zero(&current_path));
 
         let mut total_entries = 0usize;
@@ -289,41 +315,34 @@ impl LocalErrorLogStore {
             read_jsonl_entries(file_path, effective_limit, &mut total_entries, &mut recent)?;
         }
 
-        Ok(ErrorLogSnapshot {
-            enabled: self.is_enabled(),
+        let mut snapshot = ErrorLogSnapshot {
+            enabled: *self.enabled.borrow(),
             path: current_path.display().to_string(),
             bytes,
             total_entries,
             entries: recent.into_iter().collect(),
-        })
+            text: String::new(),
+        };
+        snapshot.text = format_export_text(&snapshot, limit);
+        Ok(snapshot)
     }
 
-    /// Formats up to `limit` recent entries as clean shareable plain text.
-    pub fn export_text(&self, limit: usize) -> Result<String, ErrorLogError> {
-        let snapshot = self.read_recent(limit)?;
-        Ok(format_export_text(&snapshot, limit))
-    }
-
-    /// Removes `errors.jsonl` and `errors.1.jsonl` safely without removing `settings.json`.
-    pub fn clear(&self) -> Result<(), ErrorLogError> {
-        let mut repeat = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for path in [self.current_log_path(), self.rotated_log_path()] {
+    fn clear(&mut self) -> Result<(), ErrorLogError> {
+        for path in [CURRENT_LOG_FILE, ROTATED_LOG_FILE].map(|name| self.logs_dir.join(name)) {
             if let Err(err) = fs::remove_file(&path) {
                 if err.kind() != std::io::ErrorKind::NotFound {
                     return Err(ErrorLogError::Io { path, source: err });
                 }
             }
         }
-        repeat.clear();
+        self.repeats = RepeatFilter::default();
         Ok(())
     }
 
     /// Appends one already-redacted entry if collection is enabled and not suppressed.
-    fn record_entry(&self, entry: ErrorLogEntry) {
-        if !self.is_enabled() {
+    fn record_entry(&mut self, entry: ErrorLogEntry, at: Instant, window: Duration) {
+        // A disable may already have been queued when the layer sampled the flag.
+        if !*self.enabled.borrow() {
             return;
         }
         let Some(json_line) = serialize_fail_closed(&entry) else {
@@ -334,15 +353,7 @@ impl LocalErrorLogStore {
             "{}|{}|{}|{:?}",
             entry.level, entry.target, entry.message, entry.fields
         );
-        let mut repeat = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Re-check under the lock so a concurrent toggle-off cannot race a write.
-        if !self.is_enabled() {
-            return;
-        }
-        if !repeat.admit(&fingerprint, Instant::now(), self.repeat_window) {
+        if !self.repeats.admit(&fingerprint, at, window) {
             return;
         }
 
@@ -350,8 +361,8 @@ impl LocalErrorLogStore {
             return;
         }
 
-        let current_path = self.current_log_path();
-        let rotated_path = self.rotated_log_path();
+        let current_path = self.logs_dir.join(CURRENT_LOG_FILE);
+        let rotated_path = self.logs_dir.join(ROTATED_LOG_FILE);
         let line_bytes = format!("{json_line}\n");
         let current_len = file_len_or_zero(&current_path);
 
@@ -429,14 +440,9 @@ pub fn format_export_text(snapshot: &ErrorLogSnapshot, requested_limit: usize) -
 /// [`LocalErrorLogStore`].
 #[derive(Clone, Debug)]
 pub struct ErrorLogLayer {
-    store: Arc<LocalErrorLogStore>,
-}
-
-impl ErrorLogLayer {
-    /// Creates a new layer backed by `store`.
-    pub fn new(store: Arc<LocalErrorLogStore>) -> Self {
-        Self { store }
-    }
+    tx: mpsc::WeakSender<Command>,
+    enabled: watch::Receiver<bool>,
+    repeat_window: Duration,
 }
 
 impl<S: Subscriber> Layer<S> for ErrorLogLayer {
@@ -445,7 +451,7 @@ impl<S: Subscriber> Layer<S> for ErrorLogLayer {
         if !matches!(level, Level::ERROR | Level::WARN) {
             return;
         }
-        if !self.store.is_enabled() {
+        if !*self.enabled.borrow() || self.tx.strong_count() == 0 {
             return;
         }
         let Some(_reentrancy) = ReentrancyGuard::enter() else {
@@ -457,16 +463,16 @@ impl<S: Subscriber> Layer<S> for ErrorLogLayer {
 
         let entry = ErrorLogEntry {
             timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-            level: match level {
-                Level::ERROR => "ERROR".to_string(),
-                _ => "WARN".to_string(),
-            },
+            level: level.to_string(),
             target: redact_target(event.metadata().target()),
             message: redact_text(&visitor.message),
             fields: visitor.fields,
         };
 
-        self.store.record_entry(entry);
+        // Upgrade only after formatting: user Debug implementations may log or drop the store.
+        if let Some(tx) = self.tx.upgrade() {
+            let _ = tx.try_send(Command::Record(entry, Instant::now(), self.repeat_window));
+        }
     }
 }
 
@@ -686,55 +692,6 @@ fn open_private_append(path: &Path) -> Result<File, ErrorLogError> {
     Ok(file)
 }
 
-fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<(), ErrorLogError> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(SETTINGS_FILE);
-    let temp_path = parent.join(format!(".{file_name}.tmp.{}", Uuid::now_v7()));
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut temp_file = options.open(&temp_path).map_err(|source| ErrorLogError::Io {
-        path: temp_path.clone(),
-        source,
-    })?;
-    let write_res = temp_file
-        .write_all(contents)
-        .and_then(|()| temp_file.write_all(b"\n"))
-        .and_then(|()| temp_file.sync_all());
-    if let Err(source) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(ErrorLogError::Io {
-            path: temp_path,
-            source,
-        });
-    }
-    drop(temp_file);
-
-    #[cfg(not(unix))]
-    {
-        let _ = fs::remove_file(path);
-    }
-    if let Err(source) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(ErrorLogError::Io {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-    Ok(())
-}
-
 fn rotate_log_file(current: &Path, rotated: &Path) -> Result<(), ErrorLogError> {
     #[cfg(not(unix))]
     {
@@ -751,75 +708,101 @@ mod tests {
     use super::*;
     use tracing_subscriber::layer::SubscriberExt as _;
 
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "totem-error-log-unit-{tag}-{}",
-                Uuid::now_v7()
-            ));
-            fs::create_dir_all(&path).expect("temp dir");
-            Self(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    #[test]
+    fn full_queue_drops_new_events_and_honors_a_pending_opt_out() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let actor = ErrorLogActor::open(scratch.path(), true, DEFAULT_MAX_FILE_BYTES);
+        let (tx, rx) = mpsc::channel(4);
+        let layer = ErrorLogLayer {
+            tx: tx.downgrade(),
+            enabled: actor.enabled.subscribe(),
+            repeat_window: Duration::ZERO,
+        };
+        let (off, mut disabled) = oneshot::channel();
+        let (read, mut snapshot) = oneshot::channel();
+        // Hold the consumer until the queue is full. The layer still sees enabled.
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            tracing::warn!("first");
+            tx.try_send(Command::SetEnabled(false, off))
+                .expect("toggle");
+            tracing::warn!("stale");
+            tx.try_send(Command::Read(10, read)).expect("read");
+            assert_eq!(tx.capacity(), 0);
+            tracing::warn!("overflow");
+        });
+        drop(tx);
+        actor.run(rx);
+        assert!(!disabled.try_recv().expect("reply").expect("persist"));
+        let log = snapshot.try_recv().expect("reply").expect("snapshot");
+        assert!(!log.enabled);
+        assert_eq!(log.total_entries, 1);
+        assert_eq!(log.entries[0].message, "first");
     }
 
     #[test]
-    fn persisted_settings_override_config_default_across_restarts() {
-        let scratch = Scratch::new("persist");
-        let store = LocalErrorLogStore::new(&scratch.0, true, DEFAULT_MAX_FILE_BYTES);
+    fn dropping_store_drains_queue_even_if_subscriber_outlives_it() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let store = LocalErrorLogStore::new(scratch.path(), true, 65_536);
+        let path = store.current_log_path();
+        let sub = tracing_subscriber::registry().with(store.tracing_layer());
+        tracing::subscriber::with_default(sub, || {
+            tracing::warn!("before shutdown");
+            drop(store);
+            tracing::error!("after shutdown");
+        });
+        let raw = fs::read_to_string(path).expect("drained log");
+        assert!(raw.contains("before shutdown"));
+        assert!(!raw.contains("after shutdown"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persisted_settings_override_config_default_across_restarts() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let store = LocalErrorLogStore::new(scratch.path(), true, DEFAULT_MAX_FILE_BYTES);
         assert!(store.is_enabled());
 
-        store.set_enabled(false).expect("persist false");
+        store.set_enabled(false).await.expect("persist false");
         assert!(!store.is_enabled());
 
-        let reloaded = LocalErrorLogStore::new(&scratch.0, true, DEFAULT_MAX_FILE_BYTES);
+        let reloaded = LocalErrorLogStore::new(scratch.path(), true, DEFAULT_MAX_FILE_BYTES);
         assert!(!reloaded.is_enabled());
 
-        reloaded.set_enabled(true).expect("persist true");
-        let reloaded_again = LocalErrorLogStore::new(&scratch.0, false, DEFAULT_MAX_FILE_BYTES);
+        reloaded.set_enabled(true).await.expect("persist true");
+        let reloaded_again = LocalErrorLogStore::new(scratch.path(), false, DEFAULT_MAX_FILE_BYTES);
         assert!(reloaded_again.is_enabled());
     }
 
-    #[test]
-    fn clear_resets_repeat_suppression_so_same_error_records_again() {
-        let scratch = Scratch::new("clear-repeat");
-        let store = Arc::new(
-            LocalErrorLogStore::new(&scratch.0, true, 65_536)
-                .with_repeat_window(Duration::from_secs(60)),
-        );
+    #[tokio::test(start_paused = true)]
+    async fn clear_resets_repeat_suppression_so_same_error_records_again() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let store = LocalErrorLogStore::new(scratch.path(), true, 65_536)
+            .with_repeat_window(Duration::from_secs(60));
         let sub = tracing_subscriber::registry().with(store.tracing_layer());
         tracing::subscriber::with_default(sub, || {
             tracing::error!("repeating error");
             tracing::error!("repeating error");
         });
-        assert_eq!(store.read_recent(10).expect("read").entries.len(), 1);
+        assert_eq!(store.read_recent(10).await.expect("read").entries.len(), 1);
 
-        store.clear().expect("clear");
+        store.clear().await.expect("clear");
         let sub = tracing_subscriber::registry().with(store.tracing_layer());
         tracing::subscriber::with_default(sub, || {
             tracing::error!("repeating error");
         });
-        assert_eq!(store.read_recent(10).expect("read").entries.len(), 1);
+        assert_eq!(store.read_recent(10).await.expect("read").entries.len(), 1);
     }
 
-    #[test]
-    fn read_recent_caps_limit_safely_at_max_read_limit() {
-        let scratch = Scratch::new("limit");
-        let store = Arc::new(LocalErrorLogStore::new(&scratch.0, true, 2 * 1024 * 1024));
+    #[tokio::test(start_paused = true)]
+    async fn read_recent_caps_limit_safely_at_max_read_limit() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let store = LocalErrorLogStore::new(scratch.path(), true, 2 * 1024 * 1024);
         let sub = tracing_subscriber::registry().with(store.tracing_layer());
         tracing::subscriber::with_default(sub, || {
             for idx in 0..520u32 {
                 tracing::warn!(seq = idx, "entry {idx}");
             }
         });
-        let snapshot = store.read_recent(10_000).expect("read");
+        let snapshot = store.read_recent(10_000).await.expect("read");
         assert_eq!(snapshot.total_entries, 520);
         assert_eq!(snapshot.entries.len(), MAX_READ_LIMIT);
         assert_eq!(snapshot.entries[0].message, "entry 20");

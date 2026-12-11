@@ -114,6 +114,7 @@ rustls-pemfile = "2"
 url.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 regex.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 simulated-home = { path = "../../examples/simulated-home" }
