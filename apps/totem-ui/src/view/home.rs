@@ -5,7 +5,7 @@
 //! one strict vertical spine, and zero developer clutter.
 
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Switch, TextInput};
 use rune_theme_opencode::icons;
 use serde_json::Value;
 
@@ -20,7 +20,7 @@ use crate::view::controls::{
 use crate::devices::model::{DeviceKind, Presence, Tone};
 use crate::view::controls_devices;
 use crate::view::{
-    GUTTER, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
+    Kit, error_banner, signal_danger, signal_warn, ty_device_title, ty_mono_strong,
     ty_section_title, workspace_header,
 };
 
@@ -35,7 +35,7 @@ const ONE_COLUMN_WIDTH: f32 = 1000.0;
 pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
     let groups = s.grouped_things();
     let pending = s.filtered_approvals();
-    let narrow = window_w < NARROW_WIDTH;
+    let narrow = k.narrow;
     // `selected_room` already holds a human room label, so merged rooms title correctly.
     let active_room = s.selected_room_label();
     // Two columns only when there are two rooms to fill them: with one room the grid would
@@ -117,7 +117,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .clip_fade(0.0, 0.0, 0.0, 16.0)
-        .px(if narrow { super::NARROW_GUTTER } else { GUTTER })
+        .px(k.page_gutter())
         .py(20.0)
         .gap(20.0);
 
@@ -128,7 +128,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool, window_w: f32) -> El {
 
     // Calm inline pending request banner at the top of Home.
     if let Some(first) = pending.first() {
-        let now = s.clock_ms.unwrap_or_else(crate::store::now_ms);
+        let now = s.clock_ms;
         let answers = s.may_answer_approvals() && !first.asked_by_me;
         body = body.child(inline_request_banner(k, dark, first, pending.len(), narrow, answers, now));
     }

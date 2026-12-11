@@ -47,6 +47,23 @@ impl QrCode {
         best.map(|(_, code)| code)
     }
 
+    /// One pixel per module, with a four-module white quiet zone on every side.
+    pub(super) fn pixels(&self) -> rune::Pixels {
+        let side = self.size + 8;
+        let mut rgba = vec![255; side * side * 4];
+        for y in 0..self.size {
+            for x in 0..self.size {
+                if self.dark(x, y) {
+                    let i = ((y + 4) * side + x + 4) * 4;
+                    rgba[i..i + 3].fill(0);
+                }
+            }
+        }
+        let pixels = rune::Pixels::new();
+        pixels.set(side as u32, side as u32, rgba);
+        pixels
+    }
+
     /// Modules per side.
     pub fn size(&self) -> usize {
         self.size

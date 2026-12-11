@@ -40,7 +40,7 @@ fn start(s: &mut State, dark: bool, principal: &str) {
         principal: principal.to_owned(),
         grant_epoch: 1,
     };
-    s.clock_ms = Some(NOW_MS);
+    s.clock_ms = NOW_MS;
     // A home far from UTC: every time on screen is the home's.
     s.home_zone = Some(crate::activity::HomeZone { name: Some("Pacific/Kiritimati".to_owned()), offset_now: 840, offsets: Vec::new() });
 }

@@ -121,18 +121,23 @@ pub fn suggested_address() -> String {
         .unwrap_or_else(|| crate::connection::DEFAULT_HUB_URL.to_owned())
 }
 
-/// Milliseconds since the Unix epoch.
-pub fn now_ms() -> u64 {
+/// Sample the time and the offset together on launch and on live messages, including
+/// countdown ticks. The demo keeps its own fixed instant.
+pub(crate) fn refresh_clock(s: &mut crate::state::State) {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64)
-    }
+    let (ms, offset) = {
+        let now = chrono::Local::now();
+        (now.timestamp_millis().max(0) as u64, now.offset().local_minus_utc() / 60)
+    };
     #[cfg(target_arch = "wasm32")]
-    {
-        js_sys::Date::now() as u64
+    let (ms, offset) = {
+        let now = js_sys::Date::new_0();
+        (now.get_time() as u64, -(now.get_timezone_offset() as i32))
+    };
+    if !s.preview_mode {
+        s.clock_ms = ms;
     }
+    s.utc_offset_minutes = offset;
 }
 
 /// Reads the saved connection, if there is a readable one.

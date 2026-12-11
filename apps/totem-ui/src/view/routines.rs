@@ -11,7 +11,7 @@
 
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Switch, TextInput,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Switch, TextInput,
 };
 use rune_theme_opencode::icons;
 
@@ -24,7 +24,7 @@ use crate::state::{
 };
 use crate::view::controls::pill_action_button_compact;
 use crate::view::{
-    error_banner, ty_device_title, ty_mono_sm, ty_mono_strong, ty_overline,
+    Kit, error_banner, ty_device_title, ty_mono_sm, ty_mono_strong, ty_overline,
     ty_section_title, workspace_header,
 };
 
@@ -53,7 +53,7 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
         ))
         .children(error_banner(s, k))
         .child(status_strip(s, k))
-        .child(routines_body(s, body))
+        .child(routines_body(s, k, body))
 }
 
 /// The scrolling body under the Routines header.
@@ -61,14 +61,14 @@ pub(super) fn view(s: &State, k: &Kit, dark: bool) -> El {
 /// With the builder open the two panes scroll independently, so the builder's footer (Cancel /
 /// Save) always stays on screen no matter how long the sentence card grows. With the builder
 /// closed the whole body scrolls as one column, as before.
-fn routines_body(s: &State, body: El) -> El {
+fn routines_body(s: &State, k: &Kit, body: El) -> El {
     let builder_open = s.routines_tab == RoutinesTab::Routines && s.routine_builder.open;
     let mut pane = col()
         .key("routines-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(super::page_gutter())
+        .px(k.page_gutter())
         .py(20.0);
     if !builder_open {
         pane = pane.scroll(ScrollSpec::default());
@@ -178,7 +178,7 @@ fn status_strip(s: &State, k: &Kit) -> El {
     col()
         .key("routines-status-strip")
         .w_full()
-        .px(super::page_gutter())
+        .px(k.page_gutter())
         .py(7.0)
         .gap(4.0)
         .children(source.then(|| {
@@ -208,7 +208,7 @@ fn status_strip(s: &State, k: &Kit) -> El {
 /// Routines list beside the optional visual step builder.
 fn routines_workspace(s: &State, k: &Kit, dark: bool) -> El {
     // A phone-width window has room for the editor or the list, not both side by side.
-    if s.routine_builder.open && super::is_narrow() {
+    if s.routine_builder.open && k.narrow {
         return col()
             .key("routines-workspace")
             .w_full()
@@ -436,7 +436,7 @@ fn routine_row(s: &State, k: &Kit, _dark: bool, flow: &FlowSummary) -> El {
         );
     }
     // A phone-width row keeps its summary readable: Run now sits under it instead of beside it.
-    let narrow = super::is_narrow();
+    let narrow = k.narrow;
     let (inline_run, stacked_run) = if !manage {
         (None, None)
     } else if narrow {

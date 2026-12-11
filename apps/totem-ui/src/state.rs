@@ -849,7 +849,7 @@ pub enum Effect {
     /// Reads `GET /v1/approvals`: who asked for each waiting change, and what it changes, in
     /// the hub's words. Delivers [`Msg::ApprovalsLoaded`].
     LoadApprovals,
-    /// Delivers [`Msg::ClockTick`] with the time then, after `delay_ms`.
+    /// Delivers [`Msg::ClockTick`] after `delay_ms`.
     ScheduleClock {
         delay_ms: u64,
     },
@@ -1041,9 +1041,8 @@ pub enum Msg {
     SignOut,
     /// A scheduled reconnect attempt is due.
     ReconnectDue(u64),
-    /// The time now, in Unix milliseconds, from a scheduled [`Effect::ScheduleClock`]: approvals
-    /// count down to it and leave once they have expired.
-    ClockTick(u64),
+    /// A scheduled approval countdown is due.
+    ClockTick,
     /// `GET /v1/hub` answered.
     HubInfoLoaded(HubInfo),
     /// `GET /v1/integrations` answered with `integration.status@1` payloads.
@@ -1175,9 +1174,9 @@ pub struct State {
     pub events: VecDeque<Event>,
     pub approvals: Vec<PendingApproval>,
     pub resolved_approvals: Vec<ResolvedApproval>,
-    /// The time the app was last told ([`Msg::ClockTick`]), in Unix milliseconds: what "expires
-    /// in" counts from. `None` until the first tick.
-    pub clock_ms: Option<u64>,
+    /// Unix milliseconds and minutes east of UTC supplied by the shell.
+    pub clock_ms: u64,
+    pub utc_offset_minutes: i32,
     /// A [`Msg::ClockTick`] is on its way.
     pub clock_scheduled: bool,
     pub grants: Vec<Grant>,
@@ -1337,9 +1336,8 @@ impl State {
             events: bundle.events.into_iter().collect(),
             approvals: bundle.approvals,
             resolved_approvals: Vec::new(),
-            // The demo home's own moment, so its approvals count down from the same time
-            // every run; a hub's ticks replace it.
-            clock_ms: crate::approval_words::timestamp_ms(crate::fixtures::DEMO_NOW),
+            clock_ms: crate::approval_words::timestamp_ms(crate::fixtures::DEMO_NOW).unwrap_or(0),
+            utc_offset_minutes: 0,
             clock_scheduled: false,
             grants: bundle.grants,
             flows: bundle.flows,
@@ -3479,6 +3477,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
         Msg::ExploreDemo => {
             let mut demo = State::new_preview(state.config.clone());
             demo.app_handle = state.app_handle.take();
+            demo.utc_offset_minutes = state.utc_offset_minutes;
             demo.color_scheme = state.color_scheme;
             demo.reconnect.generation = state.reconnect.generation + 1;
             demo.persist_connection = state.persist_connection;
@@ -3562,13 +3561,12 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
             apply_hub_approvals(state, list);
             keep_clock(state)
         }
-        Msg::ClockTick(now_ms) => {
+        Msg::ClockTick => {
             state.clock_scheduled = false;
-            state.clock_ms = Some(now_ms);
             // An approval no one answered in time never happens: it leaves the list.
             state
                 .approvals
-                .retain(|a| a.expires_ms.is_none_or(|expires| expires > now_ms));
+                .retain(|a| a.expires_ms.is_none_or(|expires| expires > state.clock_ms));
             keep_clock(state)
         }
         Msg::HubInfoLoaded(info) => {
@@ -3702,7 +3700,6 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                 .map(|s| (s.name.clone(), s))
                 .collect();
             state.grants = snap.grants.grants;
-            state.clock_ms = None;
             state.values.clear();
             state.events.clear();
             state.approvals.clear();
@@ -3806,7 +3803,7 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
                         room: state.room_label_of(&item.ask.path),
                         approved,
                         // The Recent row reads "<room> at <time>".
-                        decided_at: state.clock_at_home_ms(state.clock_ms.unwrap_or_else(crate::store::now_ms)),
+                        decided_at: state.clock_at_home_ms(state.clock_ms),
                     },
                 );
             }
@@ -3921,6 +3918,9 @@ fn update_unordered(state: &mut State, msg: Msg) -> Vec<Effect> {
 
 /// Dispatches a [`Msg`] from a Rune UI handler, syncing color scheme and running transport effects.
 pub fn dispatch(state: &mut State, msg: Msg, tx: &mut Tx) {
+    if state.app_handle.is_some() {
+        crate::store::refresh_clock(state);
+    }
     let scheme_before = state.color_scheme;
     let effects = update(state, msg);
     if state.color_scheme != scheme_before {
@@ -4205,19 +4205,14 @@ pub const APPROVAL_WAIT_MS: u64 = 300_000;
 /// Schedules the next [`Msg::ClockTick`] while an approval is counting down: every second in
 /// its last minute and a half, else at most every 15 seconds.
 fn keep_clock(state: &mut State) -> Vec<Effect> {
-    if state.clock_scheduled {
+    if state.preview_mode || state.clock_scheduled {
         return Vec::new();
     }
     let Some(next) = state.approvals.iter().filter_map(|a| a.expires_ms).min() else {
         return Vec::new();
     };
-    let delay_ms = match state.clock_ms {
-        Some(now) => {
-            let left = next.saturating_sub(now);
-            if left <= 90_000 { left.clamp(1, 1_000) } else { (left - 90_000).clamp(1_000, 15_000) }
-        }
-        None => 1_000,
-    };
+    let left = next.saturating_sub(state.clock_ms);
+    let delay_ms = if left <= 90_000 { left.clamp(1, 1_000) } else { (left - 90_000).clamp(1_000, 15_000) };
     state.clock_scheduled = true;
     vec![Effect::ScheduleClock { delay_ms }]
 }
@@ -4238,34 +4233,18 @@ impl State {
     /// The time of day of `ts` in the home's zone ("11:37 AM"), or this computer's when the
     /// hub has not said its zone.
     pub fn clock_at_home(&self, ts: &str) -> String {
-        match self.home_zone.as_ref() {
-            Some(zone) => crate::protocol::human_time_12h_at(ts, zone.offset_for(ts)),
-            None => crate::protocol::human_time_12h(ts),
-        }
+        crate::protocol::human_time_12h(ts, self.home_zone.as_ref(), self.utc_offset_minutes, false)
     }
 
     /// [`State::clock_at_home`] for a Unix millisecond instant.
     pub fn clock_at_home_ms(&self, ms: u64) -> String {
-        let minute = i64::try_from(ms / 60_000).unwrap_or(0);
-        let offset = self.home_zone.as_ref().map_or_else(
-            crate::protocol::local_utc_offset_minutes,
-            |zone| zone.offset_at_minute(minute),
-        );
-        let local = (minute + i64::from(offset)).rem_euclid(1_440);
-        let (hour24, min) = (local / 60, local % 60);
-        let hour12 = match hour24 % 12 {
-            0 => 12,
-            h => h,
-        };
-        format!("{hour12}:{min:02} {}", if hour24 >= 12 { "PM" } else { "AM" })
+        let offset = self.home_zone.as_ref().map_or(self.utc_offset_minutes, |zone| zone.offset_at_ms(ms));
+        crate::protocol::human_time_12h_from_ms(ms, offset)
     }
 
     /// [`State::clock_at_home`] with seconds.
     pub fn clock_secs_at_home(&self, ts: &str) -> String {
-        match self.home_zone.as_ref() {
-            Some(zone) => crate::protocol::human_time_12h_secs_at(ts, zone.offset_for(ts)),
-            None => crate::protocol::human_time_12h_secs(ts),
-        }
+        crate::protocol::human_time_12h(ts, self.home_zone.as_ref(), self.utc_offset_minutes, true)
     }
 
     /// `true` for the hub's owner and an admin: they add, change and run routines and save

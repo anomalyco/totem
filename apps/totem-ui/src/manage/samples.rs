@@ -8,8 +8,7 @@
 use serde_json::{Value, json};
 
 use crate::manage::wire::{
-    CatalogEntry, FoundItem, HomekitPairing, IntegrationSettings, catalog_from, found_from,
-    homekit_from, settings_from,
+    CatalogEntry, FoundItem, IntegrationSettings, catalog_from, found_from, settings_from,
 };
 
 /// The hub's catalog as a fresh hub lists it.
@@ -110,14 +109,6 @@ pub fn homekit_json() -> Value {
     json!({ "setup_code": "482-91-375", "setup_uri": "X-HM://0023ISYWYTOTM", "paired": false })
 }
 
-pub fn homekit() -> HomekitPairing {
-    homekit_from(&homekit_json()).unwrap_or(HomekitPairing {
-        setup_code: String::new(),
-        setup_uri: String::new(),
-        paired: false,
-    })
-}
-
 /// The answer to starting the Hue pairing: waiting for the link button.
 pub fn pairing_waiting() -> Value {
     json!({
@@ -194,7 +185,7 @@ mod tests {
         assert_eq!(found().len(), 3);
         assert!(settings("mqtt").is_some() && settings("lutron").unwrap().read_only());
         assert!(settings("shelly").unwrap().secrets["devices.porch-light.password"].saved);
-        assert_eq!(homekit().setup_code, "482-91-375");
+        assert_eq!(crate::manage::wire::homekit_from(&homekit_json()).unwrap().setup_code, "482-91-375");
         assert!(crate::manage::wire::pairing_from(&pairing_waiting()).is_some());
         assert!(crate::manage::wire::pairing_from(&lutron_waiting()).is_some());
         assert!(crate::manage::wire::pairing_from(&pairing_failed()).is_some());

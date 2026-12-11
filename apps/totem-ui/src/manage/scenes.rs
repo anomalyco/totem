@@ -29,7 +29,7 @@ fn connected(s: &mut State, dark: bool) {
     s.color_scheme = if dark { ColorScheme::Dark } else { ColorScheme::Light };
     s.persist_connection = false;
     let _ = update(s, Msg::SnapshotLoaded(Box::new(crate::empty_snapshot())));
-    let _ = update(s, Msg::IntegrationsLoaded(samples::statuses(crate::store::now_ms())));
+    let _ = update(s, Msg::IntegrationsLoaded(samples::statuses(s.clock_ms)));
     s.section = Section::System;
     s.system_tab = SystemTab::Integrations;
     hub(s, AdminOp::Catalog, samples::catalog_json());
@@ -109,7 +109,7 @@ fn added(s: &mut State, dark: bool) {
         serde_json::json!({
             "pairing_id": "p_7Hc2", "status": "done",
             "integration": { "id": "hue", "name": "Philips Hue", "state": "starting",
-              "since_ms": crate::store::now_ms() }
+              "since_ms": s.clock_ms }
         }),
     );
 }
@@ -143,7 +143,7 @@ fn group_form(s: &mut State, dark: bool) {
 /// Shelly's two saved devices, open for a change: the second keeps its saved password.
 fn group_change(s: &mut State, dark: bool) {
     details(s, dark, "shelly");
-    let _ = update(s, Msg::IntegrationsLoaded(vec![samples::shelly_partly(crate::store::now_ms())]));
+    let _ = update(s, Msg::IntegrationsLoaded(vec![samples::shelly_partly(s.clock_ms)]));
     manage(s, ManageMsg::StartChange);
 }
 
@@ -175,7 +175,7 @@ fn cameras_health(s: &mut State, dark: bool) {
         Msg::IntegrationsLoaded(vec![serde_json::json!({
             "id": "camera", "name": "Cameras", "state": "running",
             "message": "1 of 2 devices is not answering: the device could not be reached",
-            "since_ms": crate::store::now_ms().saturating_sub(60_000)
+            "since_ms": s.clock_ms.saturating_sub(60_000)
         })]),
     );
 }
@@ -201,7 +201,7 @@ fn lutron_pairing(s: &mut State, dark: bool) {
 /// The list with every health word, from the states and messages the hub sends.
 fn health(s: &mut State, dark: bool) {
     connected(s, dark);
-    let now = crate::store::now_ms();
+    let now = s.clock_ms;
     let _ = update(
         s,
         Msg::IntegrationsLoaded(vec![
