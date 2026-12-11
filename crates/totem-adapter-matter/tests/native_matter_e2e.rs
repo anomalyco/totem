@@ -950,15 +950,18 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
     let sim = UdpSimNode::spawn(71, SimulatedNode::new(default_sim_config(), &mut rng).unwrap())
         .await;
 
+    let fresh = UdpSimNode::spawn(109, SimulatedNode::new(default_sim_config(), &mut rng).unwrap()).await;
+    let mut trust = sim.trust_store();
+    trust.add_der(&fresh.paa_der).unwrap();
     let vault = Arc::new(VaultStore::in_memory());
-    let config = NativeMatterConfig::new("/matter", sim.trust_store())
+    let config = NativeMatterConfig::new("/matter", trust)
         .with_bind_addr("127.0.0.1:0".parse().unwrap())
         .with_clock(fixed_clock())
         .with_request_timeout(Duration::from_secs(4))
         .with_commission_timeout(Duration::from_secs(8));
 
     let harness = TestHarness::new();
-    let adapter = NativeMatterAdapter::new(config.clone(), vault).unwrap();
+    let adapter = NativeMatterAdapter::new(config.clone(), Arc::clone(&vault)).unwrap();
     let _handle = harness.mount_app(adapter.app()).await.unwrap();
 
     let ctrl_path = "/matter/controller";
@@ -1055,6 +1058,7 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
     .digits();
 
     let payloads: Vec<(SchemaName, serde_json::Value)> = vec![
+        (s_commission.clone(), json!({ "code": manual_code_str })),
         (
             s_commission.clone(),
             json!({
@@ -1183,7 +1187,16 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
     assert_eq!(comm_reply.payload["product_id"], json!(0x8000));
     let node_id = totem_matter::ids::NodeId::new(node_id_num).unwrap();
     wait_for_subscribed(&adapter, node_id).await;
-    wait_for_path(&harness, &config.endpoint_path(node_id, EP_LIGHT)).await;
+    let endpoints = [EP_LIGHT, EP_LOCK, EP_COVER, EP_BRIDGED_SENSOR];
+    let mut mounted = Vec::new();
+    for ep in endpoints {
+        let path = config.endpoint_path(node_id, ep);
+        wait_for_path(&harness, &path).await;
+        let path = Path::new(&path).unwrap();
+        mounted.push((path.clone(), harness.bus().paths().resolve(&path).unwrap()));
+    }
+    harness.next_fact_matching(mounted[0].0.as_str(), schemas::availability(), WAIT).await.unwrap();
+    assert!(harness.bus().retained_event(mounted[0].1, &schemas::availability()).is_some());
 
     // 5. List via matter.nodes@1.
     let list1 = harness
@@ -1262,6 +1275,34 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
         .unwrap();
     assert_eq!(rem_again.schema, schemas::adapter_error());
     assert_eq!(rem_again.payload["code"], json!("unknown_node"));
+
+    // Removal evicts mounts and retained facts as well as the persisted fabric entry.
+    let node_paths = || harness.bus().paths().list().into_iter()
+        .map(|r| r.primary_path.to_string())
+        .filter(|p| p.starts_with("/matter/node/"))
+        .collect::<std::collections::BTreeSet<_>>();
+    for (path, id) in mounted {
+        assert!(harness.bus().paths().resolve(&path).is_none(), "{path}");
+        assert!(!harness.bus().paths().has_mounts(id));
+        assert!(harness.bus().retained_event(id, &schemas::availability()).is_none());
+    }
+    assert!(node_paths().is_empty());
+    assert!(VaultFabricStore::new(vault, adapter.principal()).load_nodes().unwrap().is_empty());
+
+    // Recommission in a fresh pairing window. No stale offline duplicates may remain.
+    let next = harness.request(ctrl_path, s_commission.clone(), json!({
+        "code": manual_code_str,
+        "host": fresh.addr().ip().to_string(),
+        "port": fresh.addr().port(),
+    })).await.unwrap();
+    assert_eq!(next.schema, s_commission);
+    let next_id = totem_matter::ids::NodeId::new(next.payload["node_id"].as_u64().unwrap()).unwrap();
+    wait_for_subscribed(&adapter, next_id).await;
+    let expected = endpoints.map(|ep| config.endpoint_path(next_id, ep));
+    for path in &expected {
+        wait_for_path(&harness, path).await;
+    }
+    assert_eq!(node_paths(), expected.into_iter().collect());
 
     // 8. Verify the Storage-class observer saw non-ephemeral controller events (proving the
     //    probe was active) and never received matter.commission@1 or matter.open_window@1 or any
@@ -1679,190 +1720,6 @@ async fn native_matter_reports_connected_health_with_zero_nodes() {
 }
 
 #[tokio::test]
-async fn remove_node_unmounts_endpoints_and_recommission_leaves_zero_offline_duplicates() {
-    use totem_adapter_sdk::totem_core::SchemaName;
-
-    let mut rng = DetRng::new(107);
-    let sim = UdpSimNode::spawn(
-        107,
-        SimulatedNode::new(default_sim_config(), &mut rng).unwrap(),
-    )
-    .await;
-    let sim_recommission = UdpSimNode::spawn(
-        109,
-        SimulatedNode::new(default_sim_config(), &mut rng).unwrap(),
-    )
-    .await;
-    let mut trust = sim.trust_store();
-    trust.add_der(&sim_recommission.paa_der).unwrap();
-
-    let vault = Arc::new(VaultStore::in_memory());
-    let config = NativeMatterConfig::new("/matter", trust)
-        .with_bind_addr("127.0.0.1:0".parse().unwrap())
-        .with_clock(fixed_clock())
-        .with_request_timeout(Duration::from_secs(4))
-        .with_commission_timeout(Duration::from_secs(8));
-
-    let harness = TestHarness::new();
-    let adapter = NativeMatterAdapter::new(config.clone(), Arc::clone(&vault)).unwrap();
-    let _handle = harness.mount_app(adapter.app()).await.unwrap();
-
-    let ctrl_path = "/matter/controller";
-    let s_commission = SchemaName::parse("matter.commission@1").unwrap();
-    let s_remove = SchemaName::parse("matter.remove_node@1").unwrap();
-    let manual_code = ManualPairingCode {
-        discriminator: Discriminator::new(DISCRIMINATOR).unwrap().short(),
-        passcode: Passcode::new(PASSCODE).unwrap(),
-        vendor_product: None,
-    }
-    .digits();
-
-    // 1. Commission node and verify all 4 endpoint Things are mounted with retained facts.
-    let comm1 = harness
-        .request(
-            ctrl_path,
-            s_commission.clone(),
-            json!({
-                "code": manual_code,
-                "host": sim.addr().ip().to_string(),
-                "port": sim.addr().port(),
-            }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(comm1.schema, s_commission, "got {comm1:?}");
-    let node1_num = comm1.payload["node_id"].as_u64().expect("node_id");
-    let node1 = totem_matter::ids::NodeId::new(node1_num).unwrap();
-    wait_for_subscribed(&adapter, node1).await;
-
-    let eps = [EP_LIGHT, EP_LOCK, EP_COVER, EP_BRIDGED_SENSOR];
-    let mut node1_paths = Vec::new();
-    let mut node1_tids = Vec::new();
-    for ep in eps {
-        let path_str = config.endpoint_path(node1, ep);
-        wait_for_path(&harness, &path_str).await;
-        let tid = harness
-            .bus()
-            .paths()
-            .resolve(&Path::new(&path_str).unwrap())
-            .expect("endpoint must resolve after commission");
-        node1_paths.push(path_str);
-        node1_tids.push(tid);
-    }
-    let _initial_avail = harness
-        .next_fact_matching(&node1_paths[0], schemas::availability(), WAIT)
-        .await
-        .unwrap();
-    assert!(
-        harness
-            .bus()
-            .retained_event(node1_tids[0], &schemas::availability())
-            .is_some(),
-        "mounted endpoint must have retained availability@1 before removal"
-    );
-
-    // 2. Remove node via matter.remove_node@1 -> ALL endpoints must be completely unmounted
-    //    (NOT left behind in the bus as Offline devices) and vault records cleared.
-    let rem = harness
-        .request(ctrl_path, s_remove, json!({ "node_id": node1_num }))
-        .await
-        .unwrap();
-    assert_eq!(rem.schema, SchemaName::parse("matter.remove_node@1").unwrap(), "got {rem:?}");
-    assert_eq!(rem.payload["removed"], json!(true));
-    assert!(!sim.is_commissioned());
-
-    for (path_str, tid) in node1_paths.iter().zip(node1_tids.iter()) {
-        assert!(
-            harness
-                .bus()
-                .paths()
-                .resolve(&Path::new(path_str).unwrap())
-                .is_none(),
-            "removed Matter endpoint '{path_str}' must be completely unmounted (not left behind as Offline)"
-        );
-        assert!(
-            !harness.bus().paths().has_mounts(*tid),
-            "removed ThingId for '{path_str}' must have zero active mounts"
-        );
-        assert!(
-            harness
-                .bus()
-                .retained_event(*tid, &schemas::availability())
-                .is_none(),
-            "removed endpoint '{path_str}' must have its retained availability@1 evicted"
-        );
-    }
-
-    let remaining_node_paths: Vec<String> = harness
-        .bus()
-        .paths()
-        .list()
-        .into_iter()
-        .filter(|rec| rec.primary_path.as_str().starts_with("/matter/node/"))
-        .map(|rec| rec.primary_path.to_string())
-        .collect();
-    assert!(
-        remaining_node_paths.is_empty(),
-        "expected zero /matter/node/* Things after removal, found: {remaining_node_paths:?}"
-    );
-    assert!(
-        VaultFabricStore::new(Arc::clone(&vault), adapter.principal())
-            .load_nodes()
-            .unwrap()
-            .is_empty(),
-        "vault must have zero persisted Matter nodes after removal"
-    );
-
-    // 3. Re-commission the device (in fresh pairing mode) -> verify only the newly commissioned
-    //    node's endpoints exist (zero orphaned offline duplicates from the removed node).
-    let comm2 = harness
-        .request(
-            ctrl_path,
-            s_commission.clone(),
-            json!({
-                "code": manual_code,
-                "host": sim_recommission.addr().ip().to_string(),
-                "port": sim_recommission.addr().port(),
-            }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(comm2.schema, s_commission, "got {comm2:?}");
-    let node2_num = comm2.payload["node_id"].as_u64().expect("node_id");
-    let node2 = totem_matter::ids::NodeId::new(node2_num).unwrap();
-    wait_for_subscribed(&adapter, node2).await;
-
-    for ep in eps {
-        let path_str = config.endpoint_path(node2, ep);
-        wait_for_path(&harness, &path_str).await;
-    }
-
-    let mounted_node_paths: Vec<String> = harness
-        .bus()
-        .paths()
-        .list()
-        .into_iter()
-        .filter(|rec| rec.primary_path.as_str().starts_with("/matter/node/"))
-        .map(|rec| rec.primary_path.to_string())
-        .collect();
-    assert_eq!(
-        mounted_node_paths.len(),
-        eps.len(),
-        "expected exactly {} endpoints after re-commissioning (zero orphaned offline duplicates), found: {mounted_node_paths:?}",
-        eps.len()
-    );
-    let node2_prefix = format!("/matter/node/{}/ep/", node2.get());
-    for p in &mounted_node_paths {
-        assert!(
-            p.starts_with(&node2_prefix),
-            "unexpected orphaned endpoint path '{p}' (expected prefix '{node2_prefix}')"
-        );
-    }
-
-    harness.shutdown();
-}
-
-#[tokio::test]
 async fn controller_publishes_matter_controller_name_and_availability_lifecycle() {
     use async_trait::async_trait;
     use totem_adapter_sdk::names;
@@ -1921,34 +1778,13 @@ async fn controller_publishes_matter_controller_name_and_availability_lifecycle(
     adapter.wait_ready().await.unwrap();
 
     let ctrl_path = "/matter/controller";
-    let ctrl_tid = harness
-        .bus()
-        .paths()
-        .resolve(&Path::new(ctrl_path).unwrap())
-        .expect("/matter/controller must be mounted");
+    let ctrl_tid = harness.bus().paths().resolve(&Path::new(ctrl_path).unwrap()).unwrap();
     let ctrl_rec = harness.bus().paths().get(ctrl_tid).unwrap();
-    assert!(
-        ctrl_rec.schemas_emitted.contains(&names::name()),
-        "/matter/controller must declare name@1 in schemas_emitted: {:?}",
-        ctrl_rec.schemas_emitted
-    );
-    assert!(
-        ctrl_rec.schemas_emitted.contains(&schemas::availability()),
-        "/matter/controller must declare availability@1 in schemas_emitted: {:?}",
-        ctrl_rec.schemas_emitted
-    );
-
-    let name_fact = harness
-        .bus()
-        .retained_event(ctrl_tid, &names::name())
-        .expect("/matter/controller must publish retained name@1");
-    assert_eq!(name_fact.payload, json!({ "name": "Matter Controller" }));
-
-    let avail_up = harness
-        .bus()
-        .retained_event(ctrl_tid, &schemas::availability())
-        .expect("/matter/controller must publish retained availability@1");
-    assert_eq!(avail_up.payload, json!({ "status": "up" }));
+    let retained = |schema| harness.bus().retained_event(ctrl_tid, &schema).unwrap().payload.clone();
+    assert!(ctrl_rec.schemas_emitted.contains(&names::name()));
+    assert!(ctrl_rec.schemas_emitted.contains(&schemas::availability()));
+    assert_eq!(retained(names::name()), json!({ "name": "Matter Controller" }));
+    assert_eq!(retained(schemas::availability()), json!({ "status": "up" }));
 
     // Clean stop must mark /matter/controller availability@1 as down.
     harness.drain_events();
@@ -1962,11 +1798,7 @@ async fn controller_publishes_matter_controller_name_and_availability_lifecycle(
         json!({ "status": "down" }),
         "clean stop must mark /matter/controller down"
     );
-    let retained_after = harness
-        .bus()
-        .retained_event(ctrl_tid, &schemas::availability())
-        .expect("retained availability@1 must reflect down state");
-    assert_eq!(retained_after.payload, json!({ "status": "down" }));
+    assert_eq!(retained(schemas::availability()), json!({ "status": "down" }));
 
     harness.shutdown();
 }

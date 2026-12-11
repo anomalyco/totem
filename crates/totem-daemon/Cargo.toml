@@ -24,7 +24,6 @@ chrono.workspace = true
 chrono-tz.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 getrandom.workspace = true
-if-addrs = "0.15"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde.workspace = true
 serde_json.workspace = true

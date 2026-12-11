@@ -2,6 +2,7 @@
 //! UDP, and `totem-adapter-vault`.
 
 pub mod adapter;
+mod discovery;
 pub mod manage;
 pub mod project;
 pub mod vault_fabric;

@@ -17,11 +17,9 @@
 
 mod error_logs;
 mod integrations_admin;
-mod matter;
 mod rooms;
 
 pub use integrations_admin::AdminCallError;
-pub use matter::{MatterDiscoverResponse, MatterDiscoveredNode};
 
 use std::collections::VecDeque;
 use std::fmt;
