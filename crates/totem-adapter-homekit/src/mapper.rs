@@ -2420,6 +2420,7 @@ pub enum WriteResolution {
     Error(HapStatus),
 }
 
+#[derive(Clone)]
 struct LiveCharacteristic {
     iid: u64,
     hap_type: String,
@@ -2437,6 +2438,7 @@ struct LiveCharacteristic {
     requires_timed_write: bool,
 }
 
+#[derive(Clone)]
 struct TotemBinding {
     state_schema: SchemaName,
     request_schema: Option<SchemaName>,
@@ -2449,12 +2451,14 @@ struct TotemBinding {
     suppress_response_updates: bool,
 }
 
+#[derive(Clone)]
 struct LiveService {
     iid: u64,
     hap_type: String,
     characteristics: Vec<LiveCharacteristic>,
 }
 
+#[derive(Clone)]
 struct LiveAccessory {
     aid: u64,
     thing_id: Option<ThingId>,
@@ -2478,15 +2482,7 @@ type TopologySignature = Vec<(
     Vec<Option<Value>>,
 )>;
 
-/// A `ThingId -> AID` persistence change recorded by [`BridgeMapper::sync_things`] that the
-/// caller must apply to its [`PairingStore`] **after** releasing the mapper write lock.
-///
-/// [`BridgeMapper::sync_things`] never touches the filesystem itself: with a
-/// `FilePairingStore` a single assignment is a temp-file write plus `fsync` plus `rename`,
-/// and doing that while holding `RwLock<BridgeMapper>::write()` would stall the bus event
-/// task and every other controller's `GET /accessories`. The mapper therefore only records
-/// what changed; [`BridgeMapper::take_pending_aid_writes`] hands the changes back to the
-/// caller, which persists them outside the lock.
+/// Change recorded by [`BridgeMapper::sync_things`] for the owner to persist off-thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingAidWrite {
     /// `thing_id` was newly assigned `aid`; the assignment must be persisted so the AID stays
@@ -2515,22 +2511,26 @@ impl PendingAidWrite {
     }
 }
 
+type CachedValues = HashMap<(String, String), Value>;
+
 /// Dynamic stateful mapper synchronizing Totem `ThingRecord`s and live `Event`s
 /// with HAP Bridge accessories (`AID = 1` + `AID = 2..=149`).
+#[derive(Clone)]
 pub struct BridgeMapper {
     metadata: BridgeMetadata,
-    registry: ProjectionRegistry,
-    store: Option<Arc<dyn PairingStore>>,
+    registry: Arc<ProjectionRegistry>,
+    persist_aids: bool,
     /// How this accessory presents itself: a `ci=2` bridge with bridged accessories, or a
     /// single standalone accessory (camera, doorbell, television).
     mode: BridgeMode,
     thing_to_aid: HashMap<ThingId, u64>,
     next_aid: u64,
-    accessories: BTreeMap<u64, LiveAccessory>,
+    // A snapshot shares unchanged accessories. Only the device receiving a fact is copied.
+    accessories: BTreeMap<u64, Arc<LiveAccessory>>,
     /// Preserves latest known characteristic values per `(ThingId, hap_service_type, hap_char_type)`
     /// across topology refreshes. Both type components are stored as normalized
     /// short HAP UUIDs.
-    cached_values: HashMap<(ThingId, String, String), Value>,
+    cached_values: HashMap<ThingId, Arc<CachedValues>>,
     /// `ThingId -> AID` persistence changes recorded by [`BridgeMapper::sync_things`] and not
     /// yet taken by [`BridgeMapper::take_pending_aid_writes`].
     ///
@@ -2542,7 +2542,7 @@ pub struct BridgeMapper {
     /// [`BridgeMapper::dropped_thing_count`].
     dropped_things: usize,
     /// Names, makers and models of the devices, from the facts that carry them.
-    labels: crate::labels::DeviceLabels,
+    labels: Arc<crate::labels::DeviceLabels>,
 }
 
 impl BridgeMapper {
@@ -2562,8 +2562,8 @@ impl BridgeMapper {
     ) -> Self {
         let mut mapper = Self {
             metadata,
-            registry,
-            store: None,
+            registry: Arc::new(registry),
+            persist_aids: false,
             mode,
             thing_to_aid: HashMap::new(),
             next_aid: MIN_BRIDGED_AID,
@@ -2571,7 +2571,7 @@ impl BridgeMapper {
             cached_values: HashMap::new(),
             pending_aid_writes: Vec::new(),
             dropped_things: 0,
-            labels: crate::labels::DeviceLabels::default(),
+            labels: Arc::default(),
         };
         mapper.insert_root_for_mode();
         mapper
@@ -2582,8 +2582,7 @@ impl BridgeMapper {
     ///
     /// Persisted assignments are read here, once, at construction. Later changes are only
     /// *recorded* by [`BridgeMapper::sync_things`]; the caller must drain them with
-    /// [`BridgeMapper::take_pending_aid_writes`] and write them to the store itself, outside
-    /// the mapper write lock.
+    /// [`BridgeMapper::take_pending_aid_writes`] and write them to the store off-thread.
     pub fn with_store(
         metadata: BridgeMetadata,
         registry: ProjectionRegistry,
@@ -2608,21 +2607,12 @@ impl BridgeMapper {
             .map(|m| (m + 1).min(MAX_BRIDGED_AID + 1))
             .unwrap_or(MIN_BRIDGED_AID);
 
-        let mut mapper = Self {
-            metadata,
-            registry,
-            store: Some(store),
-            mode,
+        Self {
+            persist_aids: true,
             thing_to_aid: persisted,
             next_aid,
-            accessories: BTreeMap::new(),
-            cached_values: HashMap::new(),
-            pending_aid_writes: Vec::new(),
-            dropped_things: 0,
-            labels: crate::labels::DeviceLabels::default(),
-        };
-        mapper.insert_root_for_mode();
-        mapper
+            ..Self::new_with_mode(metadata, registry, mode)
+        }
     }
 
     /// Returns the mode this mapper was built with.
@@ -2637,7 +2627,7 @@ impl BridgeMapper {
     fn insert_root_for_mode(&mut self) {
         if self.mode.is_bridge() {
             self.accessories
-                .insert(BRIDGE_ROOT_AID, self.build_root_accessory());
+                .insert(BRIDGE_ROOT_AID, Arc::new(self.build_root_accessory()));
         }
     }
 
@@ -2645,14 +2635,13 @@ impl BridgeMapper {
     /// [`crate::labels::LABEL_SCHEMAS`]). Returns `true` when what Apple Home shows may have
     /// changed; the caller then refreshes the accessories, which bumps `c#` if it did.
     pub fn apply_label_fact(&mut self, thing_id: ThingId, schema: &SchemaName, payload: &Value) -> bool {
-        self.labels.apply(thing_id, schema.as_str(), payload)
+        Arc::make_mut(&mut self.labels).apply(thing_id, schema.as_str(), payload)
     }
 
     /// Takes every [`PendingAidWrite`] recorded since the last call, leaving the queue empty.
     ///
     /// The caller is responsible for applying the returned changes to its [`PairingStore`]
-    /// (typically `save_aid_assignment` / `remove_aid_assignment`) **after** releasing the
-    /// mapper write lock, so no blocking file I/O ever happens under the lock.
+    /// on a blocking worker.
     pub fn take_pending_aid_writes(&mut self) -> Vec<PendingAidWrite> {
         std::mem::take(&mut self.pending_aid_writes)
     }
@@ -2698,9 +2687,7 @@ impl BridgeMapper {
     /// This method performs **no** I/O. When the mapper was built with
     /// [`BridgeMapper::with_store`], any `ThingId -> AID` assignment or reclamation is only
     /// *recorded* as a [`PendingAidWrite`]; the caller must drain the queue with
-    /// [`BridgeMapper::take_pending_aid_writes`] and persist it after releasing the mapper
-    /// write lock, so a `FilePairingStore` temp-file write + `fsync` + `rename` never stalls
-    /// the bus event task or another controller's `GET /accessories`.
+    /// [`BridgeMapper::take_pending_aid_writes`] and persist it off-thread.
     pub fn sync_things(&mut self, records: &[ThingRecord]) -> bool {
         let mut sorted: Vec<&ThingRecord> = records.iter().collect();
         sorted.sort_by(|a, b| a.primary_path.cmp(&b.primary_path));
@@ -2709,7 +2696,7 @@ impl BridgeMapper {
 
         let mut new_accessories = BTreeMap::new();
         if self.mode.is_bridge() {
-            new_accessories.insert(BRIDGE_ROOT_AID, self.build_root_accessory());
+            new_accessories.insert(BRIDGE_ROOT_AID, Arc::new(self.build_root_accessory()));
         }
 
         let mut eligible: Vec<(&ThingRecord, HashSet<SchemaName>)> = Vec::new();
@@ -2767,13 +2754,13 @@ impl BridgeMapper {
                 let previous = self.thing_to_aid.get(&rec.thing_id).copied();
                 self.thing_to_aid.retain(|_, aid| *aid == BRIDGE_ROOT_AID);
                 self.thing_to_aid.insert(rec.thing_id, BRIDGE_ROOT_AID);
-                if self.store.is_some() && previous != Some(BRIDGE_ROOT_AID) {
+                if self.persist_aids && previous != Some(BRIDGE_ROOT_AID) {
                     self.pending_aid_writes.push(PendingAidWrite::Assign {
                         thing_id: rec.thing_id,
                         aid: BRIDGE_ROOT_AID,
                     });
                 }
-                new_accessories.insert(BRIDGE_ROOT_AID, acc);
+                new_accessories.insert(BRIDGE_ROOT_AID, Arc::new(acc));
             }
             dropped_at_cap = eligible.len().saturating_sub(1);
         } else {
@@ -2788,7 +2775,7 @@ impl BridgeMapper {
                             break;
                         };
                         self.thing_to_aid.insert(rec.thing_id, fresh);
-                        if self.store.is_some() {
+                        if self.persist_aids {
                             self.pending_aid_writes.push(PendingAidWrite::Assign {
                                 thing_id: rec.thing_id,
                                 aid: fresh,
@@ -2800,7 +2787,7 @@ impl BridgeMapper {
 
                 let matched_rules = self.registry.project(all_schemas);
                 let acc = self.build_bridged_accessory(aid, rec, &matched_rules);
-                new_accessories.insert(aid, acc);
+                new_accessories.insert(aid, Arc::new(acc));
             }
         }
 
@@ -2860,7 +2847,7 @@ impl BridgeMapper {
                     .find(|(_, aid)| **aid == candidate)
                     .map(|(tid, _)| *tid);
                 self.thing_to_aid.retain(|_, a| *a != candidate);
-                if self.store.is_some() {
+                if self.persist_aids {
                     self.pending_aid_writes.push(PendingAidWrite::Remove {
                         thing_id: reclaimed,
                         aid: candidate,
@@ -2985,7 +2972,8 @@ impl BridgeMapper {
                 let request_schema = resolve_request_schema(rec, ch);
                 let current_val = self
                     .cached_values
-                    .get(&(rec.thing_id, service_type.clone(), char_type.clone()))
+                    .get(&rec.thing_id)
+                    .and_then(|values| values.get(&(service_type.clone(), char_type.clone())))
                     .cloned()
                     .or_else(|| dynamic_characteristic_value(&char_type, &service_char_iids))
                     .unwrap_or_else(|| ch.default_value.clone());
@@ -3156,6 +3144,17 @@ impl BridgeMapper {
         json!({ "accessories": list })
     }
 
+    fn characteristic(&self, aid: u64, iid: u64) -> Result<&LiveCharacteristic, HapStatus> {
+        self.accessories
+            .get(&aid)
+            .ok_or(HapStatus::ResourceDoesNotExist)?
+            .services
+            .iter()
+            .flat_map(|service| &service.characteristics)
+            .find(|ch| ch.iid == iid)
+            .ok_or(HapStatus::ResourceDoesNotExist)
+    }
+
     /// Returns whether a HAP controller must open a Timed Write (`PUT /prepare`) before
     /// writing `(aid, iid)`.
     ///
@@ -3165,17 +3164,7 @@ impl BridgeMapper {
     /// motorized doors, security systems, valves), which is exactly the set whose writes
     /// are dispatched through totem-core's Critical `Ask`/pin machinery.
     pub fn requires_timed_write(&self, aid: u64, iid: u64) -> Result<bool, HapStatus> {
-        let Some(acc) = self.accessories.get(&aid) else {
-            return Err(HapStatus::ResourceDoesNotExist);
-        };
-        for svc in &acc.services {
-            for ch in &svc.characteristics {
-                if ch.iid == iid {
-                    return Ok(ch.requires_timed_write);
-                }
-            }
-        }
-        Err(HapStatus::ResourceDoesNotExist)
+        Ok(self.characteristic(aid, iid)?.requires_timed_write)
     }
 
     /// Reads a single `(aid, iid)` characteristic value for `GET /characteristics`.
@@ -3183,20 +3172,11 @@ impl BridgeMapper {
     /// Addressing is by IID, so full and short UUID spellings are irrelevant here;
     /// any type comparison in this mapper runs on normalized short forms.
     pub fn read_characteristic(&self, aid: u64, iid: u64) -> Result<Value, HapStatus> {
-        let Some(acc) = self.accessories.get(&aid) else {
-            return Err(HapStatus::ResourceDoesNotExist);
-        };
-        for svc in &acc.services {
-            for ch in &svc.characteristics {
-                if ch.iid == iid {
-                    if !ch.perms.iter().any(|p| p == "pr") {
-                        return Err(HapStatus::WriteOnlyCharacteristic);
-                    }
-                    return Ok(ch.value.clone().unwrap_or(Value::Null));
-                }
-            }
+        let ch = self.characteristic(aid, iid)?;
+        if !ch.perms.iter().any(|p| p == "pr") {
+            return Err(HapStatus::WriteOnlyCharacteristic);
         }
-        Err(HapStatus::ResourceDoesNotExist)
+        Ok(ch.value.clone().unwrap_or(Value::Null))
     }
 
     /// Returns whether `(aid, iid)` supports `ev` notifications.
@@ -3204,17 +3184,8 @@ impl BridgeMapper {
     /// Addressing is by IID, so full and short UUID spellings are irrelevant here;
     /// any type comparison in this mapper runs on normalized short forms.
     pub fn supports_events(&self, aid: u64, iid: u64) -> Result<bool, HapStatus> {
-        let Some(acc) = self.accessories.get(&aid) else {
-            return Err(HapStatus::ResourceDoesNotExist);
-        };
-        for svc in &acc.services {
-            for ch in &svc.characteristics {
-                if ch.iid == iid {
-                    return Ok(ch.perms.iter().any(|p| p == "ev"));
-                }
-            }
-        }
-        Err(HapStatus::ResourceDoesNotExist)
+        let ch = self.characteristic(aid, iid)?;
+        Ok(ch.perms.iter().any(|p| p == "ev"))
     }
 
     /// Resolves a HAP `PUT /characteristics` write into a Totem Request or Identify action.
@@ -3336,7 +3307,7 @@ impl BridgeMapper {
         };
 
         let mut updates = Vec::new();
-        for svc in &mut acc.services {
+        for svc in &mut Arc::make_mut(acc).services {
             let service_type = norm_hap_type(&svc.hap_type);
             for ch in &mut svc.characteristics {
                 let Some(binding) = &ch.binding else {
@@ -3355,12 +3326,8 @@ impl BridgeMapper {
                     let event_only = ch.perms.iter().all(|perm| perm == "ev");
                     let changed = event_only || ch.value.as_ref() != Some(&new_val);
                     ch.value = Some(new_val.clone());
-                    self.cached_values.insert(
-                        (
-                            thing_id,
-                            service_type.clone(),
-                            norm_hap_type(&ch.hap_type),
-                        ),
+                    Arc::make_mut(self.cached_values.entry(thing_id).or_default()).insert(
+                        (service_type.clone(), norm_hap_type(&ch.hap_type)),
                         new_val.clone(),
                     );
                     if changed {
