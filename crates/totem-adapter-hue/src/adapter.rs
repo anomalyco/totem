@@ -483,6 +483,18 @@ async fn put_device_identify(
     Ok(())
 }
 
+/// Returns `true` when a bridge rejected a device-level identify request (4xx excluding auth
+/// failures, or a CLIP v2 `errors` payload) so a light can retry with `alert.breathe`.
+fn is_identify_bridge_rejection(err: &SdkError) -> bool {
+    match err {
+        SdkError::HttpStatus { status, .. } => {
+            (400..500).contains(status) && !matches!(status, 401 | 403)
+        }
+        SdkError::Handler { code, .. } => code == "hue_bridge_error",
+        _ => false,
+    }
+}
+
 async fn put_scene_recall(
     http: &BridgeHttpClient,
     base_url: &str,
@@ -561,8 +573,32 @@ async fn apply_effects(
             HueEffect::PutDeviceIdentify {
                 resource_id,
                 update,
+                fallback_light,
             } => {
-                put_device_identify(&shell.http, &shell.base_url, &resource_id, &update).await?;
+                if let Err(err) =
+                    put_device_identify(&shell.http, &shell.base_url, &resource_id, &update).await
+                {
+                    match fallback_light {
+                        Some(fallback) if is_identify_bridge_rejection(&err) => {
+                            let (light_id, light_update) = *fallback;
+                            tracing::info!(
+                                device_id = %resource_id,
+                                light_id = %light_id,
+                                error = %err,
+                                "Hue bridge rejected device identify; falling back to light alert"
+                            );
+                            put_clip_update(
+                                &shell.http,
+                                &shell.base_url,
+                                HueResourceType::Light,
+                                &light_id,
+                                &light_update,
+                            )
+                            .await?;
+                        }
+                        _ => return Err(err),
+                    }
+                }
             }
             HueEffect::PutScene {
                 resource_id,
@@ -780,6 +816,9 @@ async fn handle_color_request(
             path: req.path().as_str().to_string(),
             hue: desired.hue,
             saturation: desired.saturation,
+            r: desired.r,
+            g: desired.g,
+            b: desired.b,
         },
     );
     match apply_effects(shell, &req.runtime, Some(&req), effects).await? {
