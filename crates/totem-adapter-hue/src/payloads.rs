@@ -44,13 +44,20 @@ standard_schema!(
 standard_schema!(BatteryReading, schemas::battery, schemas::battery_schema);
 standard_schema!(ButtonPress, schemas::button, schemas::button_schema);
 
-/// A `color@1` request: either half may be left out to keep the light's current value.
+/// A `color@1` request: accepts `hue`/`saturation` (either half may be left out to keep the
+/// light's current value) and/or 8-bit sRGB channels `r`, `g`, `b`.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct ColorRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hue: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saturation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub g: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b: Option<u8>,
 }
 
 standard_schema!(ColorRequest, schemas::color, schemas::color_schema);
@@ -157,7 +164,22 @@ mod tests {
             partial,
             ColorRequest {
                 hue: Some(30.0),
-                saturation: None
+                saturation: None,
+                r: None,
+                g: None,
+                b: None,
+            }
+        );
+        let rgb: ColorRequest =
+            serde_json::from_value(serde_json::json!({ "r": 255, "g": 106, "b": 0 })).unwrap();
+        assert_eq!(
+            rgb,
+            ColorRequest {
+                hue: None,
+                saturation: None,
+                r: Some(255),
+                g: Some(106),
+                b: Some(0),
             }
         );
     }

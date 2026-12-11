@@ -297,6 +297,9 @@ pub(super) fn has_details(view: &DeviceView) -> bool {
     if !view.operable() {
         return false;
     }
+    if view.can_identify {
+        return true;
+    }
     match &view.detail {
         Detail::Light(l) => l.supports_ct || l.supports_color,
         Detail::Thermostat(_) => true,
@@ -992,6 +995,31 @@ fn details(s: &State, k: &Kit, dark: bool, path: &str, name: &str, view: &Device
             }
         }
         _ => {}
+    }
+    if view.can_identify {
+        let identifying = s.devices.is_identifying(path);
+        let identified = s.devices.is_identified(path);
+        let label = if identifying { "Identifying…" } else { "Identify" };
+        let mut ctl = row().center_y().gap(8.0).child(button(
+            k,
+            dark,
+            format!("device-identify-{path}"),
+            label,
+            false,
+            busy,
+            send(path, DeviceAction::Identify),
+        ));
+        if identified && !identifying {
+            ctl = ctl.child(
+                text("Identified")
+                    .key(format!("device-identified-{path}"))
+                    .role("status")
+                    .font(k.ty.text_xsmall)
+                    .color(k.c.text_muted)
+                    .nowrap(),
+            );
+        }
+        body = body.child(labeled(k, "Locate", ctl));
     }
     vec![body]
 }

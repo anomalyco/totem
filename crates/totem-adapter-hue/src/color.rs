@@ -332,6 +332,15 @@ pub fn xy_to_hs(xy: CieXy) -> HueSaturation {
     rgb_to_hs(r, g, b)
 }
 
+/// Converts 8-bit sRGB channels (`0..=255`) to `color@1` hue and saturation.
+pub fn srgb_to_hs(r: u8, g: u8, b: u8) -> HueSaturation {
+    rgb_to_hs(
+        f64::from(r) / 255.0,
+        f64::from(g) / 255.0,
+        f64::from(b) / 255.0,
+    )
+}
+
 /// Converts `color@1` hue and saturation to a chromaticity point; the inverse of
 /// [`xy_to_hs`] for every colour the sRGB primaries can show.
 pub fn hs_to_xy(color: HueSaturation) -> CieXy {
@@ -524,6 +533,29 @@ mod tests {
             close(white.x(), D65_X, 1e-3) && close(white.y(), D65_Y, 1e-3),
             "{white:?}"
         );
+    }
+
+    #[test]
+    fn srgb_to_hs_converts_pure_orange_ff6a00_and_primaries() {
+        let orange = srgb_to_hs(255, 106, 0);
+        assert!(close(orange.hue(), 24.9412, 1e-3), "{orange:?}");
+        assert!(close(orange.saturation(), 1.0, 1e-6), "{orange:?}");
+        let xy = hs_to_xy(orange).rounded();
+        assert!(close(xy.x(), 0.5684, 1e-3) && close(xy.y(), 0.3868, 1e-3), "{xy:?}");
+        for gamut in [ColorGamut::gamut_a(), ColorGamut::gamut_b(), ColorGamut::gamut_c()] {
+            assert!(gamut.contains(xy), "orange {xy:?} should fit inside {gamut:?}");
+        }
+
+        let red = srgb_to_hs(255, 0, 0);
+        assert!(close(red.hue(), 0.0, 1e-6) && close(red.saturation(), 1.0, 1e-6));
+        let green = srgb_to_hs(0, 255, 0);
+        assert!(close(green.hue(), 120.0, 1e-6) && close(green.saturation(), 1.0, 1e-6));
+        let blue = srgb_to_hs(0, 0, 255);
+        assert!(close(blue.hue(), 240.0, 1e-6) && close(blue.saturation(), 1.0, 1e-6));
+        let white = srgb_to_hs(255, 255, 255);
+        assert!(close(white.saturation(), 0.0, 1e-6));
+        let black = srgb_to_hs(0, 0, 0);
+        assert!(close(black.hue(), 0.0, 1e-6) && close(black.saturation(), 0.0, 1e-6));
     }
 
     #[test]

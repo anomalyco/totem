@@ -55,6 +55,7 @@ struct RecordedPut {
 struct MockHueBridge {
     expected_key: String,
     recorded_puts: Arc<Mutex<Vec<RecordedPut>>>,
+    device_put_overrides: Arc<Mutex<std::collections::BTreeMap<String, (StatusCode, Value)>>>,
     sse_tx: broadcast::Sender<String>,
     sse_connected: Arc<Notify>,
     sse_active_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -66,10 +67,17 @@ impl MockHueBridge {
         Self {
             expected_key: expected_key.to_string(),
             recorded_puts: Arc::new(Mutex::new(Vec::new())),
+            device_put_overrides: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             sse_tx,
             sse_connected: Arc::new(Notify::new()),
             sse_active_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    fn reject_device_put(&self, device_id: &str, status: StatusCode, body: Value) {
+        self.device_put_overrides
+            .lock()
+            .insert(device_id.to_string(), (status, body));
     }
 
     fn verify_key(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -260,6 +268,9 @@ async fn start_mock_hue_bridge() -> (String, MockHueBridge) {
                         resource_id: id.clone(),
                         body,
                     });
+                    if let Some((status, err_body)) = st.device_put_overrides.lock().get(&id).cloned() {
+                        return (status, Json(err_body)).into_response();
+                    }
                     Json(json!({
                         "errors": [],
                         "data": [{ "rid": id, "rtype": "device" }]
@@ -989,6 +1000,100 @@ async fn hue_identify_targets_owner_device_falls_back_to_light_alert_and_rejects
         .unwrap();
     assert_eq!(room_err.schema, schemas::adapter_error());
     assert!(bridge.take_puts().is_empty());
+
+    harness.shutdown();
+}
+
+#[tokio::test]
+async fn hue_identify_falls_back_to_light_alert_when_bridge_rejects_device_identify() {
+    let (base_url, bridge) = start_mock_hue_bridge().await;
+    // Simulate a third-party Zigbee bulb with an owner device RID whose bridge rejects
+    // PUT /clip/v2/resource/device/{id} with HTTP 400, plus one returning a CLIP error body.
+    bridge.reject_device_put(
+        DEV_DESK_ID,
+        StatusCode::BAD_REQUEST,
+        json!({
+            "errors": [{ "description": "device does not support identify" }],
+            "data": []
+        }),
+    );
+    bridge.reject_device_put(
+        DEV_FLOOR_ID,
+        StatusCode::MULTI_STATUS,
+        json!({
+            "errors": [{ "description": "identify action unsupported for third-party device" }],
+            "data": []
+        }),
+    );
+
+    let harness = TestHarness::new();
+    let hue = HueAdapter::build(
+        HueAdapterConfig::new(base_url, TEST_APP_KEY)
+            .with_sse_backoff(Duration::from_millis(20), Duration::from_millis(100)),
+    )
+    .unwrap();
+    harness.mount_app(hue.app()).await.unwrap();
+    hue.wait_discovered().await.unwrap();
+    bridge.wait_sse_connected().await;
+    harness.drain_events();
+
+    // Case 1: Bridge returns HTTP 400 on device/{id} -> retries light/{id} alert.breathe.
+    let resp_400 = harness
+        .request(
+            "/hue/rooms/zone-alpha/desk-lamp",
+            schemas::identify_request(),
+            json!({ "duration_s": 10 }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(resp_400.kind, EventKind::Response { .. }),
+        "expected response, got {resp_400:?}"
+    );
+    assert_eq!(resp_400.schema, schemas::identify_request());
+    assert_eq!(resp_400.payload, json!({ "duration_s": 10 }));
+
+    // Case 2: Bridge returns HTTP 207 with CLIP errors on device/{id} -> retries light/{id} alert.breathe.
+    let resp_clip = harness
+        .request(
+            "/hue/rooms/zone-alpha/floor-lamp",
+            schemas::identify_request(),
+            json!({ "duration_s": 10 }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(resp_clip.kind, EventKind::Response { .. }),
+        "expected response, got {resp_clip:?}"
+    );
+    assert_eq!(resp_clip.schema, schemas::identify_request());
+    assert_eq!(resp_clip.payload, json!({ "duration_s": 10 }));
+
+    assert_eq!(
+        bridge.take_puts(),
+        vec![
+            RecordedPut {
+                resource_type: "device".to_string(),
+                resource_id: DEV_DESK_ID.to_string(),
+                body: json!({ "identify": { "action": "identify" } }),
+            },
+            RecordedPut {
+                resource_type: "light".to_string(),
+                resource_id: LIGHT_DESK_ID.to_string(),
+                body: json!({ "alert": { "action": "breathe" } }),
+            },
+            RecordedPut {
+                resource_type: "device".to_string(),
+                resource_id: DEV_FLOOR_ID.to_string(),
+                body: json!({ "identify": { "action": "identify" } }),
+            },
+            RecordedPut {
+                resource_type: "light".to_string(),
+                resource_id: LIGHT_FLOOR_ID.to_string(),
+                body: json!({ "alert": { "action": "breathe" } }),
+            },
+        ]
+    );
 
     harness.shutdown();
 }
