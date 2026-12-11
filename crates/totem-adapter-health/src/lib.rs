@@ -74,8 +74,8 @@ pub use config::{
     MAX_STATE_TRACKERS, MAX_TIME_IN_STATE_MILESTONES, MAX_WATCHED_THINGS,
 };
 pub use core::{
-    battery_percent_from_payload, state_key_from_payload, BatterySnapshot, HealthAuditorReducer,
-    HealthOutput,
+    battery_low_from_payload, battery_percent_from_payload, battery_reading_from_payload,
+    state_key_from_payload, BatteryReading, BatterySnapshot, HealthAuditorReducer, HealthOutput,
 };
 pub use error::{HealthError, HealthResult};
 pub use schemas::{

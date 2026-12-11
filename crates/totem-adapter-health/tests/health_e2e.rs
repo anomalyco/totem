@@ -34,10 +34,12 @@ fn battery_schema() -> Schema {
         battery_level_name(),
         json!({
             "type": "object",
-            "required": ["level"],
             "properties": {
                 "level": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
-                "low": { "type": "boolean" }
+                "percent": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+                "low": { "type": "boolean" },
+                "charge_level": { "type": ["string", "integer"] },
+                "state": { "type": "string" }
             }
         }),
     )
@@ -159,6 +161,86 @@ async fn battery_readings_drive_alerts_summary_and_shopping_list() {
         payload["low_total"] == json!(0)
     })
     .await;
+}
+
+#[tokio::test]
+async fn battery_low_flag_without_percentage_drives_alert_summary_and_recovery() {
+    let harness = mount(base_battery_config()).await;
+    register_battery(&harness, SENSOR).expect("battery Thing");
+
+    harness
+        .emit(SENSOR, battery_level_name(), json!({"low": true}))
+        .expect("flag-only low reading accepted");
+
+    let alert = expect_fact_where(&harness, ALERT, battery_alert_name(), |payload| {
+        payload["kind"] == json!("low")
+    })
+    .await;
+    assert_eq!(alert["path"], json!(SENSOR));
+    assert_eq!(alert["percent"], json!(null));
+    assert_eq!(alert["battery_type"], json!("CR2032"));
+
+    let summary = expect_fact_where(&harness, SUMMARY, battery_summary_name(), |payload| {
+        payload["low_total"] == json!(1)
+    })
+    .await;
+    assert_eq!(summary["low_devices"][0]["name"], json!("Hallway Sensor"));
+    assert_eq!(summary["low_devices"][0]["percent"], json!(null));
+    assert_eq!(summary["shopping_list"][0]["battery_type"], json!("CR2032"));
+    assert_eq!(summary["shopping_list"][0]["quantity"], json!(2));
+    assert_eq!(summary["unseen"], json!([]));
+
+    harness
+        .emit(SENSOR, battery_level_name(), json!({"low": false}))
+        .expect("flag-only recovery reading accepted");
+
+    let recovered = expect_fact_where(&harness, ALERT, battery_alert_name(), |payload| {
+        payload["kind"] == json!("recovered")
+    })
+    .await;
+    assert_eq!(recovered["path"], json!(SENSOR));
+    assert_eq!(recovered["percent"], json!(null));
+
+    let cleared = expect_fact_where(&harness, SUMMARY, battery_summary_name(), |payload| {
+        payload["low_total"] == json!(0)
+            && payload["unseen"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+    })
+    .await;
+    assert_eq!(cleared["low_devices"], json!([]));
+}
+
+#[tokio::test]
+async fn battery_charge_level_without_percentage_drives_alert_and_clears() {
+    let harness = mount(base_battery_config()).await;
+    register_battery(&harness, SENSOR).expect("battery Thing");
+
+    harness
+        .emit(
+            SENSOR,
+            battery_level_name(),
+            json!({"charge_level": "warning"}),
+        )
+        .expect("charge_level warning accepted");
+
+    let alert = expect_fact_where(&harness, ALERT, battery_alert_name(), |payload| {
+        payload["kind"] == json!("low")
+    })
+    .await;
+    assert_eq!(alert["path"], json!(SENSOR));
+    assert_eq!(alert["percent"], json!(null));
+
+    harness
+        .emit(SENSOR, battery_level_name(), json!({"charge_level": "ok"}))
+        .expect("charge_level ok accepted");
+
+    let recovered = expect_fact_where(&harness, ALERT, battery_alert_name(), |payload| {
+        payload["kind"] == json!("recovered")
+    })
+    .await;
+    assert_eq!(recovered["path"], json!(SENSOR));
+    assert_eq!(recovered["percent"], json!(null));
 }
 
 #[tokio::test]
