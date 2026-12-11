@@ -455,54 +455,21 @@ async fn hue_mounts_room_scenes_under_rooms_and_distinguishes_zone_scenes() {
         );
     }
 
-    assert_eq!(
-        harness
-            .next_fact_matching(
-                "/hue/rooms/g-strum/scenes/dimrad",
-                names::name(),
-                Duration::from_millis(200),
-            )
-            .await
-            .expect("room scene name@1")
-            .payload,
-        json!({ "name": "Dimrad" })
-    );
-    assert_eq!(
-        harness
-            .next_fact_matching(
-                "/hue/zones/verv-ning",
-                names::name(),
-                Duration::from_millis(200),
-            )
-            .await
-            .expect("zone group name@1")
-            .payload,
-        json!({ "name": "Övervåning" })
-    );
-    assert_eq!(
-        harness
-            .next_fact_matching(
-                "/hue/zones/verv-ning/scenes/dimrad",
-                names::name(),
-                Duration::from_millis(200),
-            )
-            .await
-            .expect("upstairs zone scene name@1")
-            .payload,
-        json!({ "name": "Övervåning: Dimrad" })
-    );
-    assert_eq!(
-        harness
-            .next_fact_matching(
-                "/hue/zones/nederv-ning/scenes/dimrad",
-                names::name(),
-                Duration::from_millis(200),
-            )
-            .await
-            .expect("downstairs zone scene name@1")
-            .payload,
-        json!({ "name": "Nedervåning: Dimrad" })
-    );
+    for (path, expected) in [
+        ("/hue/rooms/g-strum/scenes/dimrad", "Dimrad"),
+        ("/hue/zones/verv-ning", "Övervåning"),
+        ("/hue/zones/verv-ning/scenes/dimrad", "Övervåning: Dimrad"),
+        ("/hue/zones/nederv-ning/scenes/dimrad", "Nedervåning: Dimrad"),
+    ] {
+        assert_eq!(
+            harness
+                .next_fact_matching(path, names::name(), Duration::from_millis(200))
+                .await
+                .expect("name@1 fact")
+                .payload,
+            json!({ "name": expected })
+        );
+    }
 
     harness.shutdown();
 }
