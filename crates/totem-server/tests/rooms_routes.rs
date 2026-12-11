@@ -2,17 +2,16 @@
 //! room, give a device a name or restore its own, with the errors and role rules of each.
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, watch, Notify};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use axum::{body::{to_bytes, Body}, http::Request, Router};
+use tower::ServiceExt;
 use totem_core::{
-    BusAction, EventBus, Grant, GrantEffect, GrantTarget, Path, PathGlob, PrincipalId,
+    Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, EventBus, Grant, GrantEffect, GrantTarget, Path, PathGlob, PrincipalId,
     PrincipalKind, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use totem_routines::rooms::HomeLayout;
@@ -23,33 +22,17 @@ struct Reply {
     body: Value,
 }
 
-async fn send(addr: SocketAddr, method: &str, path: &str, token: &str, body: Option<&str>) -> Reply {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n"
-    );
-    match body {
-        Some(body) => request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )),
-        None => request.push_str("\r\n"),
-    }
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut bytes = Vec::new();
-    let _ = stream.read_to_end(&mut bytes).await;
-    let split = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&bytes[..split]).into_owned();
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    let rest = String::from_utf8_lossy(&bytes[split + 4..]).into_owned();
-    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        rest.split("\r\n").nth(1).unwrap_or_default().to_owned()
-    } else {
-        rest
-    };
-    Reply {
-        status,
-        body: serde_json::from_str(&body).unwrap_or(Value::Null),
+// Drive the router directly so dropping a request cancels its handler synchronously.
+struct Capture(AdapterManifest, mpsc::Sender<AdapterContext>);
+
+#[async_trait]
+impl Adapter for Capture {
+    fn manifest(&self) -> &AdapterManifest { &self.0 }
+
+    async fn run(&self, ctx: AdapterContext, mut stop: watch::Receiver<bool>) -> Result<(), CoreError> {
+        self.1.send(ctx).await.unwrap();
+        let _ = stop.changed().await;
+        Ok(())
     }
 }
 
@@ -65,7 +48,6 @@ struct MemoryRooms {
 #[derive(Default)]
 struct SaveGate {
     saving: Notify,
-    queued: Notify,
     release: Notify,
     loads: AtomicUsize,
 }
@@ -92,18 +74,13 @@ impl RoomsStore for MemoryRooms {
     }
 
     async fn may_change(&self, principal: &PrincipalId) -> bool {
-        if let Some(gate) = self.gate.get() {
-            if gate.loads.load(Ordering::SeqCst) != 0 {
-                gate.queued.notify_one();
-            }
-        }
         self.allowed.contains(principal.as_str())
     }
 }
 
 struct Hub {
     supervisor: Arc<Supervisor>,
-    addr: SocketAddr,
+    router: Router,
     root: String,
     family: String,
     guest: String,
@@ -164,28 +141,36 @@ async fn start(with_store: bool) -> Hub {
         allowed: BTreeSet::from([family.to_string()]),
         ..MemoryRooms::default()
     });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut server = ServerAdapter::with_listener(listener).unwrap();
-    if with_store {
-        server = server.with_rooms(Arc::clone(&store) as Arc<dyn RoomsStore>);
-    }
     let supervisor = Supervisor::new(Arc::clone(&bus));
-    supervisor.start_root_adapter(Arc::new(server)).unwrap();
+    let (tx, mut rx) = mpsc::channel(1);
+    supervisor.start_root_adapter(Arc::new(Capture(ServerAdapter::default_manifest(), tx))).unwrap();
+    let ctx = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
     let hub = Hub {
         supervisor,
-        addr,
+        router: totem_server::build_hub_router(ctx, totem_server::UiAssets::None, None,
+            with_store.then(|| store.clone() as Arc<dyn RoomsStore>), None),
         root: token_for(&bus, &PrincipalId::root()),
         family: token_for(&bus, &family),
         guest: token_for(&bus, &guest),
         store,
         bus,
     };
-    assert_eq!(send(addr, "GET", "/v1/devices", &hub.root, None).await.status, 200);
+    assert_eq!(hub.send("GET", "/v1/devices", &hub.root, None).await.status, 200);
     hub
 }
 
 impl Hub {
+    async fn send(&self, method: &str, path: &str, token: &str, body: Option<&str>) -> Reply {
+        let request = Request::builder().method(method).uri(path)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.unwrap_or_default().to_owned())).unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        Reply { status, body: serde_json::from_slice(&bytes).unwrap() }
+    }
+
     fn id_of(&self, path: &str) -> String {
         self.bus
             .paths()
@@ -196,7 +181,7 @@ impl Hub {
     }
 
     async fn device(&self, path: &str) -> Value {
-        let reply = send(self.addr, "GET", "/v1/devices", &self.root, None).await;
+        let reply = self.send("GET", "/v1/devices", &self.root, None).await;
         reply.body["devices"]
             .as_array()
             .unwrap()
@@ -207,7 +192,7 @@ impl Hub {
     }
 
     async fn rooms(&self) -> Vec<(String, String, u64)> {
-        let reply = send(self.addr, "GET", "/v1/rooms", &self.root, None).await;
+        let reply = self.send("GET", "/v1/rooms", &self.root, None).await;
         reply.body["rooms"]
             .as_array()
             .unwrap()
@@ -246,7 +231,7 @@ async fn rooms_are_created_renamed_filled_and_deleted() {
     assert_eq!((pendants["room"].clone(), pendants["room_source"].clone()), (json!("Kitchen"), json!("suggested")));
     assert_eq!(hub.rooms().await, [room("kitchen", "Kitchen", 1)]);
 
-    let made = send(hub.addr, "POST", "/v1/rooms", &hub.root, Some(r#"{"name":"Office"}"#)).await;
+    let made = hub.send("POST", "/v1/rooms", &hub.root, Some(r#"{"name":"Office"}"#)).await;
     assert_eq!(made.status, 201);
     assert_eq!(made.body, json!({"room": {"id": "office", "name": "Office", "device_count": 0}}));
     assert_eq!(hub.rooms().await, [room("office", "Office", 0), room("kitchen", "Kitchen", 1)]);
@@ -257,16 +242,15 @@ async fn rooms_are_created_renamed_filled_and_deleted() {
         (r#"{"name":"   "}"#, (422, "invalid_field", Some("name"))),
         (r#"{"name":"Two\tparts"}"#, (422, "invalid_field", Some("name"))),
     ] {
-        let reply = send(hub.addr, "POST", "/v1/rooms", &hub.root, Some(body)).await;
+        let reply = hub.send("POST", "/v1/rooms", &hub.root, Some(body)).await;
         assert_eq!(error(&reply), expected, "{body}");
     }
     let long = json!({ "name": "x".repeat(41) }).to_string();
-    let reply = send(hub.addr, "POST", "/v1/rooms", &hub.root, Some(&long)).await;
+    let reply = hub.send("POST", "/v1/rooms", &hub.root, Some(&long)).await;
     assert_eq!(error(&reply), (422, "invalid_field", Some("name")));
 
     let helper_id = hub.id_of("/helpers/guest-mode");
-    let moved = send(
-        hub.addr,
+    let moved = hub.send(
         "PUT",
         &format!("/v1/devices/{helper_id}/room"),
         &hub.root,
@@ -279,13 +263,12 @@ async fn rooms_are_created_renamed_filled_and_deleted() {
     assert_eq!(moved.body["device"]["room_source"], "assigned");
 
     let route = format!("/v1/devices/{helper_id}/room");
-    let reply = send(hub.addr, "PUT", &route, &hub.root, Some(r#"{"room":"attic"}"#)).await;
+    let reply = hub.send("PUT", &route, &hub.root, Some(r#"{"room":"attic"}"#)).await;
     assert_eq!(error(&reply), (404, "unknown_room", None));
-    let reply = send(hub.addr, "PUT", &route, &hub.root, Some("{}")).await;
+    let reply = hub.send("PUT", &route, &hub.root, Some("{}")).await;
     assert_eq!(error(&reply), (422, "invalid_field", Some("room")));
     let nobody = uuid::Uuid::nil();
-    let reply = send(
-        hub.addr,
+    let reply = hub.send(
         "PUT",
         &format!("/v1/devices/{nobody}/room"),
         &hub.root,
@@ -294,44 +277,44 @@ async fn rooms_are_created_renamed_filled_and_deleted() {
     .await;
     assert_eq!(error(&reply), (404, "unknown_device", None));
 
-    let renamed = send(hub.addr, "PATCH", "/v1/rooms/office", &hub.root, Some(r#"{"name":"Study"}"#)).await;
+    let renamed = hub.send("PATCH", "/v1/rooms/office", &hub.root, Some(r#"{"name":"Study"}"#)).await;
     assert_eq!(renamed.status, 200);
     assert_eq!(renamed.body, json!({"room": {"id": "office", "name": "Study", "device_count": 1}}));
-    let reply = send(hub.addr, "PATCH", "/v1/rooms/attic", &hub.root, Some(r#"{"name":"Loft"}"#)).await;
+    let reply = hub.send("PATCH", "/v1/rooms/attic", &hub.root, Some(r#"{"name":"Loft"}"#)).await;
     assert_eq!(error(&reply), (404, "unknown_room", None));
-    let reply = send(hub.addr, "PATCH", "/v1/rooms/office", &hub.root, Some(r#"{"name":"Kitchen"}"#)).await;
+    let reply = hub.send("PATCH", "/v1/rooms/office", &hub.root, Some(r#"{"name":"Kitchen"}"#)).await;
     assert_eq!(error(&reply), (409, "room_exists", None));
 
     let device_route = format!("/v1/devices/{helper_id}");
-    let named = send(hub.addr, "PATCH", &device_route, &hub.root, Some(r#"{"name":"Guest mode"}"#)).await;
+    let named = hub.send("PATCH", &device_route, &hub.root, Some(r#"{"name":"Guest mode"}"#)).await;
     assert_eq!(named.status, 200);
     assert_eq!(named.body["device"]["user_name"], "Guest mode");
     assert_eq!((named.body["device"]["name"].clone(), named.body["device"]["own_name"].clone()), (json!("Guest mode"), json!("Guest Mode")));
-    let reply = send(hub.addr, "PATCH", &device_route, &hub.root, Some(r#"{"name":""}"#)).await;
+    let reply = hub.send("PATCH", &device_route, &hub.root, Some(r#"{"name":""}"#)).await;
     assert_eq!(error(&reply), (422, "invalid_field", Some("name")));
-    let restored = send(hub.addr, "PATCH", &device_route, &hub.root, Some(r#"{"name":null}"#)).await;
+    let restored = hub.send("PATCH", &device_route, &hub.root, Some(r#"{"name":null}"#)).await;
     assert_eq!(restored.body["device"]["name"], "Guest Mode");
     assert_eq!(restored.body["device"].get("user_name"), Some(&Value::Null));
 
     assert_eq!(hub.rooms().await, [room("office", "Study", 1), room("kitchen", "Kitchen", 1)]);
 
-    let deleted = send(hub.addr, "DELETE", "/v1/rooms/office", &hub.root, None).await;
+    let deleted = hub.send("DELETE", "/v1/rooms/office", &hub.root, None).await;
     assert_eq!(deleted.body, json!({"id": "office", "removed": true, "devices_unassigned": 1}));
     let helper = hub.device("/helpers/guest-mode").await;
     assert_eq!((helper["room"].clone(), helper["room_source"].clone()), (Value::Null, json!("assigned")));
 
     // Moving a device into a suggested room stores that room.
     let plug = hub.id_of("/shelly/plug");
-    let moved = send(hub.addr, "PUT", &format!("/v1/devices/{plug}/room"), &hub.root, Some(r#"{"room":"kitchen"}"#)).await;
+    let moved = hub.send("PUT", &format!("/v1/devices/{plug}/room"), &hub.root, Some(r#"{"room":"kitchen"}"#)).await;
     assert_eq!(moved.body["device"]["room"], "Kitchen");
     assert_eq!(hub.store.layout.lock().unwrap().rooms.len(), 1);
 
     // Deleting a suggested room takes its devices out for good.
-    let deleted = send(hub.addr, "DELETE", "/v1/rooms/kitchen", &hub.root, None).await;
+    let deleted = hub.send("DELETE", "/v1/rooms/kitchen", &hub.root, None).await;
     assert_eq!(deleted.body["devices_unassigned"], 2);
     assert!(hub.rooms().await.is_empty());
     assert_eq!(hub.device("/home/kitchen/pendants").await["room"], Value::Null);
-    let reply = send(hub.addr, "DELETE", "/v1/rooms/kitchen", &hub.root, None).await;
+    let reply = hub.send("DELETE", "/v1/rooms/kitchen", &hub.root, None).await;
     assert_eq!(error(&reply), (404, "unknown_room", None));
 
     let layout = hub.store.layout.lock().unwrap().clone();
@@ -344,7 +327,7 @@ async fn rooms_are_created_renamed_filled_and_deleted() {
 #[tokio::test]
 async fn family_members_may_change_rooms_and_guests_may_not() {
     let hub = start(true).await;
-    let made = send(hub.addr, "POST", "/v1/rooms", &hub.family, Some(r#"{"name":"Garage"}"#)).await;
+    let made = hub.send("POST", "/v1/rooms", &hub.family, Some(r#"{"name":"Garage"}"#)).await;
     assert_eq!(made.status, 201);
     let plug = hub.id_of("/shelly/plug");
     for (method, path, body) in [
@@ -354,11 +337,11 @@ async fn family_members_may_change_rooms_and_guests_may_not() {
         ("PUT", format!("/v1/devices/{plug}/room"), Some(r#"{"room":"garage"}"#)),
         ("PATCH", format!("/v1/devices/{plug}"), Some(r#"{"name":"Kettle"}"#)),
     ] {
-        let reply = send(hub.addr, method, &path, &hub.guest, body).await;
+        let reply = hub.send(method, &path, &hub.guest, body).await;
         assert_eq!(error(&reply), (403, "not_allowed", None), "{method} {path}");
     }
     // A guest still reads rooms.
-    let reply = send(hub.addr, "GET", "/v1/rooms", &hub.guest, None).await;
+    let reply = hub.send("GET", "/v1/rooms", &hub.guest, None).await;
     assert_eq!(reply.body["rooms"][0]["name"], "Garage");
     assert_eq!(*hub.store.saves.lock().unwrap(), ["/principals/sam"]);
 }
@@ -367,7 +350,7 @@ async fn family_members_may_change_rooms_and_guests_may_not() {
 async fn without_a_store_rooms_are_listed_and_changes_say_not_available() {
     let hub = start(false).await;
     assert_eq!(hub.rooms().await, [("kitchen".to_owned(), "Kitchen".to_owned(), 1)]);
-    let reply = send(hub.addr, "POST", "/v1/rooms", &hub.root, Some(r#"{"name":"Den"}"#)).await;
+    let reply = hub.send("POST", "/v1/rooms", &hub.root, Some(r#"{"name":"Den"}"#)).await;
     assert_eq!(error(&reply), (501, "not_available", None));
 }
 #[tokio::test]
@@ -445,25 +428,27 @@ async fn hue_utf8_room_names_and_room_scenes_flow_through_http_devices_and_rooms
 #[tokio::test]
 async fn simultaneous_room_edits_preserve_both_writes_and_reject_duplicates() {
     let hub = start(true).await;
-    let create = |name| send(hub.addr, "POST", "/v1/rooms", &hub.family, Some(name));
     let gate = hub.store.gate.get_or_init(SaveGate::default);
-    let (a, (b, c), ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(
-            create(r#"{"name":"Study"}"#),
-            async {
-                gate.saving.notified().await;
-                tokio::join!(create(r#"{"name":"Den"}"#), create(r#"{"name":"Study"}"#))
-            },
-            async {
-                // On this current-thread runtime the next handler has submitted its
-                // change and yielded before this task resumes.
-                gate.queued.notified().await;
-                assert_eq!(gate.loads.load(Ordering::SeqCst), 1);
-                gate.release.notify_one();
-            }
-        )
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let create = |body| Box::pin(hub.send("POST", "/v1/rooms", &hub.family, Some(body)));
+        let mut first = create(r#"{"name":"Office"}"#);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        gate.saving.notified().await;
+        drop(first); // A save in progress must finish.
+        let mut cancelled = create(r#"{"name":"Den"}"#);
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        drop(cancelled); // A queued edit must not run.
+        let mut study = create(r#"{"name":"Study"}"#);
+        let mut den = create(r#"{"name":"Den"}"#);
+        let mut duplicate = create(r#"{"name":"Study"}"#);
+        for request in [&mut study, &mut den, &mut duplicate] {
+            assert!(futures_util::poll!(request).is_pending());
+        }
+        assert_eq!(gate.loads.load(Ordering::SeqCst), 1);
+        gate.release.notify_one();
+        assert_eq!((study.await.status, den.await.status, duplicate.await.status), (201, 201, 409));
+        let layout = hub.store.load().await.unwrap();
+        let names: Vec<_> = layout.rooms.iter().map(|room| room.name.as_str()).collect();
+        assert_eq!(names, ["Office", "Study", "Den"]);
     }).await.expect("room writer stalled");
-    assert_eq!((a.status, b.status, c.status), (201, 201, 409));
-    let layout = hub.store.load().await.unwrap();
-    assert!(layout.room("study").is_some() && layout.room("den").is_some());
 }

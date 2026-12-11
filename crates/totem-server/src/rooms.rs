@@ -74,10 +74,10 @@ pub(crate) fn routes() -> Router<AppState> {
 
 /// What the person set, or nothing when the host keeps no rooms or cannot read them.
 pub(crate) async fn current_layout(state: &AppState) -> HomeLayout {
-    let Some(store) = state.rooms.as_ref() else {
+    let Some(actor) = state.rooms.as_ref() else {
         return HomeLayout::default();
     };
-    match store.load().await {
+    match actor.store.load().await {
         Ok(layout) => layout,
         Err(err) => {
             tracing::warn!(error = %err, "could not read the home's rooms; listing devices without them");
@@ -86,28 +86,12 @@ pub(crate) async fn current_layout(state: &AppState) -> HomeLayout {
     }
 }
 
-pub(crate) enum Change {
+enum Change {
     Create(String),
     Rename(String, String),
     Delete(String),
     Move(String, DeviceRoomRequest),
     Name(String, DeviceNameRequest),
-}
-
-fn not_allowed(what: &str) -> AdminError {
-    AdminError::new(
-        StatusCode::FORBIDDEN,
-        "not_allowed",
-        format!("Your access does not allow {what}. Ask someone in the household with full access."),
-    )
-}
-
-fn not_available() -> AdminError {
-    AdminError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "not_available",
-        "This hub keeps no rooms, so they cannot be changed here.",
-    )
 }
 
 fn unknown_room() -> AdminError {
@@ -189,37 +173,55 @@ fn layout_error(err: LayoutError, what: &str) -> AdminError {
     }
 }
 
-pub(crate) type Request = (PrincipalSession, Change, oneshot::Sender<Response>);
+type Request = (PrincipalSession, Change, oneshot::Sender<Response>);
 
-/// One writer per router. Dropping the router closes the queue; an accepted change
-/// finishes even when the client disconnects while the store is saving it.
-pub(crate) fn writer(store: &Arc<dyn RoomsStore>) -> mpsc::Sender<Request> {
-    let store = Arc::clone(store);
-    let (tx, mut rx) = mpsc::channel::<Request>(32);
-    tokio::spawn(async move {
-        while let Some((session, change, reply)) = rx.recv().await {
-            let result = apply(&*store, &session, change).await;
-            let _ = reply.send(result.into_response());
-        }
-    });
-    tx
+/// Readers use the store directly. Only this router's writer can commit an edit.
+pub(crate) struct RoomsActor {
+    pub store: Arc<dyn RoomsStore>,
+    changes: mpsc::Sender<Request>,
 }
 
-async fn submit(state: AppState, headers: HeaderMap, change: Change) -> Result<Response, Response> {
-    let session = authenticate(&state, &headers).map_err(IntoResponse::into_response)?;
-    let (Some(store), Some(tx)) = (&state.rooms, &state.room_changes) else {
-        return Err(not_available().into_response());
-    };
-    if session.principal() != &PrincipalId::root() && !store.may_change(session.principal()).await {
-        let what = if matches!(change, Change::Name(..)) { "renaming devices" } else { "changing rooms" };
-        tracing::info!(what, "refused a change to the home's layout from a member without access");
-        return Err(not_allowed(what).into_response());
+impl RoomsActor {
+    pub fn start(store: Arc<dyn RoomsStore>) -> Arc<Self> {
+        let (changes, mut rx) = mpsc::channel::<Request>(32);
+        let actor = Arc::new(Self { store: store.clone(), changes });
+        tokio::spawn(async move {
+            while let Some((session, change, mut reply)) = rx.recv().await {
+                // Cancel queued edits and reads, but never abandon a save: the store
+                // may already be writing on another thread when the caller leaves.
+                let prepared = tokio::select! {
+                    biased;
+                    _ = reply.closed() => continue,
+                    result = prepare(&*store, &session, change) => result,
+                };
+                let response = match prepared {
+                    Err(error) => error,
+                    Ok(_) if reply.is_closed() => continue,
+                    Ok((layout, response)) => match store.save(layout, session.principal()).await {
+                        Ok(()) => response,
+                        Err(err) => refused(&err, &*store).await.into_response(),
+                    },
+                };
+                let _ = reply.send(response);
+            }
+        });
+        actor
     }
+}
+
+async fn submit(state: AppState, headers: HeaderMap, change: Change) -> Response {
+    let session = match authenticate(&state, &headers) {
+        Ok(session) => session,
+        Err(error) => return error.into_response(),
+    };
+    let Some(actor) = state.rooms else {
+        return AdminError::new(StatusCode::NOT_IMPLEMENTED, "not_available",
+            "This hub keeps no rooms, so they cannot be changed here.").into_response();
+    };
     let (reply, result) = oneshot::channel();
-    let unavailable = || AdminError::new(StatusCode::SERVICE_UNAVAILABLE, "internal",
-        "The hub could not finish the change. Reload the rooms and try again.").into_response();
-    tx.send((session, change, reply)).await.map_err(|_| unavailable())?;
-    result.await.map_err(|_| unavailable())
+    let _ = actor.changes.send((session, change, reply)).await;
+    result.await.unwrap_or_else(|_| AdminError::new(StatusCode::SERVICE_UNAVAILABLE, "internal",
+        "The hub could not finish the change. Reload the rooms and try again.").into_response())
 }
 
 async fn handle_create_room(
@@ -255,7 +257,16 @@ async fn handle_rename_device(
     submit(state, headers, Change::Name(id, body)).await
 }
 
-async fn apply(store: &dyn RoomsStore, session: &PrincipalSession, change: Change) -> Result<Response, Response> {
+async fn prepare(
+    store: &dyn RoomsStore, session: &PrincipalSession, change: Change,
+) -> Result<(HomeLayout, Response), Response> {
+    if !session.principal().is_root() && !store.may_change(session.principal()).await {
+        let what = if matches!(change, Change::Name(..)) { "renaming devices" } else { "changing rooms" };
+        tracing::info!(what, "refused a change to the home's layout from a member without access");
+        return Err(AdminError::new(StatusCode::FORBIDDEN, "not_allowed",
+            format!("Your access does not allow {what}. Ask someone in the household with full access."),
+        ).into_response());
+    }
     let missing = |field, message: &str| AdminError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field", message)
         .with_field(field).into_response();
     match &change {
@@ -308,10 +319,7 @@ async fn apply(store: &dyn RoomsStore, session: &PrincipalSession, change: Chang
             Json(DeviceResponse { device }).into_response()
         }
     };
-    if let Err(err) = store.save(layout, session.principal()).await {
-        return Err(refused(&err, store).await.into_response());
-    }
-    Ok(response)
+    Ok((layout, response))
 }
 
 fn check_device_name(devices: &[Device], device: &Device, name: Option<&str>) -> Result<(), Response> {

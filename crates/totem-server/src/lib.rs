@@ -239,9 +239,8 @@ struct AppState {
     ui: Arc<UiAssets>,
     approvals: Arc<ApprovalTracker>,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
-    rooms: Option<Arc<dyn RoomsStore>>,
+    rooms: Option<Arc<rooms::RoomsActor>>,
     error_logs: Option<Arc<dyn ErrorLogAdmin>>,
-    room_changes: Option<tokio::sync::mpsc::Sender<rooms::Request>>,
 }
 
 /// Remembers announced `grant.ask@1` facts so `GET /v1/approvals` can list them later.
@@ -444,8 +443,7 @@ fn build_router_inner(
         ui: Arc::new(ui),
         approvals,
         integration_admin,
-        room_changes: rooms.as_ref().map(rooms::writer),
-        rooms,
+        rooms: rooms.map(rooms::RoomsActor::start),
         error_logs,
     };
     // Every route but the three open ones checks the access token before it reads a path,
@@ -1291,7 +1289,7 @@ async fn handle_list_rooms(
     let session = authenticate(&state, &headers)?;
     let layout = rooms::current_layout(&state).await;
     let (not_loaded, notes) = match state.rooms.as_ref() {
-        Some(store) => (store.not_loaded().await, store.notes().await),
+        Some(rooms) => (rooms.store.not_loaded().await, rooms.store.notes().await),
         None => (None, Vec::new()),
     };
     Ok(Json(RoomsResponse {
@@ -1354,7 +1352,7 @@ async fn handle_list_approvals(
                     // Who asked, by the name their access was given rather than one made from
                     // its id.
                     if let Some(name) = match state.rooms.as_ref() {
-                        Some(store) if !pending.principal.is_root() => store.person_name(&pending.principal).await,
+                        Some(rooms) if !pending.principal.is_root() => rooms.store.person_name(&pending.principal).await,
                         _ => None,
                     } {
                         let generic = approvals::requester_text(&pending.principal);
