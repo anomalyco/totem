@@ -115,6 +115,19 @@ pub fn run_effects(
                 let _ = crate::store::save_preferences(&prefs);
             }
             Effect::Admin(call) => spawn_admin(handle.clone(), config.clone(), call),
+            Effect::LoadErrorLogs => {
+                spawn_error_logs(handle.clone(), config.clone(), ErrorLogsCall::Load);
+            }
+            Effect::SetErrorLogsEnabled(enabled) => {
+                spawn_error_logs(
+                    handle.clone(),
+                    config.clone(),
+                    ErrorLogsCall::SetEnabled(enabled),
+                );
+            }
+            Effect::ClearErrorLogs => {
+                spawn_error_logs(handle.clone(), config.clone(), ErrorLogsCall::Clear);
+            }
             // The web build never looks at the computer it runs on.
             #[cfg(not(target_arch = "wasm32"))]
             Effect::FindLocalHub => native::spawn_find_local_hub(handle.clone()),
@@ -124,6 +137,93 @@ pub fn run_effects(
             Effect::FindLocalHub | Effect::ConnectLocalHub => {}
         }
     }
+}
+
+/// Which `/v1/admin/error-logs*` call to run on native or wasm32.
+#[derive(Debug, Clone, Copy)]
+enum ErrorLogsCall {
+    Load,
+    SetEnabled(bool),
+    Clear,
+}
+
+impl ErrorLogsCall {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Load => "GET",
+            Self::SetEnabled(_) => "PUT",
+            Self::Clear => "DELETE",
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Self::Load | Self::Clear => "/v1/admin/error-logs",
+            Self::SetEnabled(_) => "/v1/admin/error-logs/settings",
+        }
+    }
+
+    fn body(self) -> Option<String> {
+        match self {
+            Self::SetEnabled(enabled) => Some(serde_json::json!({ "enabled": enabled }).to_string()),
+            Self::Load | Self::Clear => None,
+        }
+    }
+}
+
+fn deliver_error_logs(
+    handle: &AppHandle<State>,
+    config: &ConnectionConfig,
+    call: ErrorLogsCall,
+    result: Result<(u16, String), HubError>,
+) {
+    let msg = match result {
+        Ok((status, text)) if (200..300).contains(&status) => match call {
+            ErrorLogsCall::Load => match serde_json::from_str::<crate::error_logs::ErrorLogsSnapshot>(&text) {
+                Ok(snap) => Msg::ErrorLogsLoaded(Box::new(snap)),
+                Err(_) => Msg::ErrorLogsLoadFailed {
+                    message: config.sentence(&HubError::UnexpectedReply),
+                    hidden: false,
+                },
+            },
+            ErrorLogsCall::SetEnabled(requested) => {
+                match serde_json::from_str::<crate::error_logs::ErrorLogSettingsResponse>(&text) {
+                    Ok(resp) => Msg::ErrorLogsSettingSaved {
+                        enabled: resp.enabled,
+                    },
+                    Err(_) => Msg::ErrorLogsSettingSaved { enabled: requested },
+                }
+            }
+            ErrorLogsCall::Clear => Msg::ErrorLogsCleared,
+        },
+        Ok((status, text)) => {
+            let hidden = matches!(status, 401 | 403 | 501);
+            let message = config.sentence(&classify_status(status, &text));
+            match call {
+                ErrorLogsCall::Load => Msg::ErrorLogsLoadFailed { message, hidden },
+                ErrorLogsCall::SetEnabled(_) | ErrorLogsCall::Clear => {
+                    if hidden {
+                        Msg::ErrorLogsLoadFailed { message, hidden: true }
+                    } else {
+                        Msg::ErrorLogsActionFailed(message)
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            let message = config.sentence(&err);
+            match call {
+                ErrorLogsCall::Load => Msg::ErrorLogsLoadFailed {
+                    message,
+                    hidden: false,
+                },
+                ErrorLogsCall::SetEnabled(_) | ErrorLogsCall::Clear => {
+                    Msg::ErrorLogsActionFailed(message)
+                }
+            }
+        }
+    };
+    deliver_msg(handle, msg, false);
 }
 
 /// A refused integration call, with the hub's own sentence when it sent a readable one.
@@ -558,6 +658,38 @@ mod native {
         });
     }
 
+    /// Calls `/v1/admin/error-logs*` on a background thread.
+    pub fn spawn_error_logs(
+        handle: AppHandle<State>,
+        config: ConnectionConfig,
+        call: ErrorLogsCall,
+    ) {
+        let _ = rune::task::spawn("totem-error-logs", move || {
+            let http = agent(Duration::from_secs(20));
+            let url = format!("{}{}", config.base_url.trim_end_matches('/'), call.path());
+            let mut req = http
+                .request(call.method(), &url)
+                .set("Accept", "application/json");
+            if let Some(tok) = config.token.as_deref() {
+                req = req.set("Authorization", &format!("Bearer {tok}"));
+            }
+            let sent = match call.body() {
+                Some(body) => req
+                    .set("Content-Type", "application/json")
+                    .send_string(&body),
+                None => req.call(),
+            };
+            let result = match sent {
+                Ok(resp) => Ok((resp.status(), resp.into_string().unwrap_or_default())),
+                Err(ureq::Error::Status(code, resp)) => {
+                    Ok((code, resp.into_string().unwrap_or_default()))
+                }
+                Err(ureq::Error::Transport(t)) => Err(transport_error(&t)),
+            };
+            deliver_error_logs(&handle, &config, call, result);
+        });
+    }
+
     pub fn spawn_approval(
         handle: AppHandle<State>,
         config: ConnectionConfig,
@@ -740,6 +872,19 @@ mod web {
         let delay = i32::try_from(delay).unwrap_or(i32::MAX);
         let _ = window
             .set_timeout_with_callback_and_timeout_and_arguments_0(fire.unchecked_ref(), delay);
+    }
+
+    /// Calls `/v1/admin/error-logs*` over browser `fetch`.
+    pub fn spawn_error_logs(
+        handle: AppHandle<State>,
+        config: ConnectionConfig,
+        call: ErrorLogsCall,
+    ) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let url = format!("{}{}", config.base_url.trim_end_matches('/'), call.path());
+            let result = fetch_text(call.method(), &url, config.token.as_deref(), call.body()).await;
+            deliver_error_logs(&handle, &config, call, result);
+        });
     }
 
     pub fn spawn_bootstrap(handle: AppHandle<State>, config: ConnectionConfig) {
@@ -998,12 +1143,12 @@ mod web {
 #[cfg(not(target_arch = "wasm32"))]
 use native::{
     schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
-    spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
+    spawn_error_logs, spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
 };
 #[cfg(target_arch = "wasm32")]
 use web::{
     schedule_clock, schedule_reconnect, spawn_admin, spawn_approval, spawn_bootstrap,
-    spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
+    spawn_error_logs, spawn_load_approvals, spawn_management_request, spawn_request, spawn_sse,
 };
 
 #[cfg(test)]
