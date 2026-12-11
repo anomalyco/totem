@@ -36,7 +36,7 @@ use totem_adapter_sdk::totem_core::{
 
 use crate::eval::{
     apply_transform_at_elapsed, build_derived_events, evaluate_predicate,
-    evaluate_predicate_on_payload, evaluate_predicates, render_template, FlowRuntimeState,
+    evaluate_predicate_on_payload, render_template, FlowRuntimeState,
     TransformOutcome, MAX_STATE_KEYS,
 };
 use crate::script::{
@@ -778,8 +778,10 @@ impl<'a> Sim<'a> {
             return;
         }
 
+        let mut matches = true;
         for predicate in &self.spec.filter_predicates {
             let outcome = evaluate_predicate(predicate, event, self.zone);
+            matches &= outcome;
             self.trace(
                 event,
                 now_ms,
@@ -789,7 +791,7 @@ impl<'a> Sim<'a> {
             );
         }
 
-        if !evaluate_predicates(&self.spec.filter_predicates, event, self.zone) {
+        if !matches {
             self.suppress(event, now_ms, "filter");
             return;
         }
@@ -1789,16 +1791,23 @@ mod tests {
         schema_raw: &str,
         payload: Value,
     ) -> Event {
-        let mut event = Event::fact(
-            thing,
-            path(path_raw),
-            schema(schema_raw),
+        let id = uuid::Uuid::from_u128(thing.id.as_u128().wrapping_add_signed(i128::from(offset_ms)));
+        Event {
+            id: totem_core::EventId(id),
+            thing_id: thing,
+            path: path(path_raw),
+            schema: schema(schema_raw),
+            timestamp: base_time() + TimeDelta::milliseconds(offset_ms),
             payload,
-            PrincipalId::root(),
-            Origin::Adapter,
-        );
-        event.timestamp = base_time() + TimeDelta::milliseconds(offset_ms);
-        event
+            kind: EventKind::Fact,
+            causality: totem_core::Causality {
+                trace_id: id, caused_by: None,
+                hop_count: totem_core::DEFAULT_HOP_COUNT, visited_buses: vec![],
+            },
+            provenance: Provenance::from_origin(Origin::Adapter),
+            emitter: PrincipalId::root(),
+            idempotency_key: None,
+        }
     }
 
     fn fact_action(target: &str, schema_raw: &str) -> EmitAction {
@@ -1842,15 +1851,10 @@ mod tests {
     fn the_same_replay_reads_local_times_in_the_zone_it_is_given() {
         let spec = flow(
             TransformSpec::Identity,
-            vec![FilterPredicate::time_window(
-                22,
-                0,
-                23,
-                0,
-                crate::spec::TimeZoneSpec::Local,
-            )],
+            vec![FilterPredicate::time_window(22, 0, 23, 0, crate::spec::TimeZoneSpec::Local)],
         );
-        let mut trigger = event_at(ThingId::mint(), 0, "/sensors/zone-a", "reading@1", json!({}));
+        let sensor = ThingId { id: uuid::Uuid::from_u128(1), generation: 1 };
+        let mut trigger = event_at(sensor, 0, "/sensors/zone-a", "reading@1", json!({}));
         trigger.timestamp = DateTime::parse_from_rfc3339("2026-06-21T20:00:00Z")
             .expect("static rfc3339")
             .with_timezone(&Utc);

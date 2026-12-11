@@ -292,32 +292,41 @@ fn flow_spec_serde_and_pure_transforms_work() {
     assert_eq!(lru_state.debounce_key_count(), 3);
 }
 
+fn make_tick(rfc3339: &str) -> Event {
+    Event {
+        id: totem_core::EventId(uuid::Uuid::from_u128(1)),
+        thing_id: ThingId { id: uuid::Uuid::from_u128(2), generation: 1 },
+        path: p("/adapters/clock/minute"),
+        schema: clock_tick_schema_name(),
+        timestamp: rfc3339.parse().unwrap(),
+        payload: json!({
+            "schedule":"minute", "interval_ms":60_000, "sequence":1, "emitted_at":rfc3339
+        }),
+        kind: EventKind::Fact,
+        causality: Causality {
+            trace_id: uuid::Uuid::from_u128(3), caused_by: None,
+            hop_count: totem_core::DEFAULT_HOP_COUNT, visited_buses: vec![],
+        },
+        provenance: Provenance::from_origin(Origin::Adapter),
+        emitter: principal("/adapters/clock"),
+        idempotency_key: None,
+    }
+}
+
 #[test]
 fn the_same_local_time_reads_differently_in_two_zones_at_once() {
-    let at_2200_local = FilterPredicate::at_time_local(22, 0);
-    let tick = |rfc3339: &str| {
-        Event::fact(
-            ThingId::mint(),
-            p("/adapters/clock/minute"),
-            clock_tick_schema_name(),
-            json!({ "emitted_at": rfc3339 }),
-            principal("/adapters/clock"),
-            Origin::Adapter,
-        )
-    };
+    let at_2200 = FilterPredicate::at_time_local(22, 0);
     let amsterdam = HomeZone::named("Europe/Amsterdam").unwrap();
     let new_york = HomeZone::named("America/New_York").unwrap();
-    // 20:00 UTC is 22:00 in Amsterdam and 16:00 in New York.
-    let evening_utc = tick("2026-06-21T20:00:00Z");
-    assert!(evaluate_predicate(&at_2200_local, &evening_utc, &amsterdam));
-    assert!(!evaluate_predicate(&at_2200_local, &evening_utc, &new_york));
-    // 02:00 UTC is 22:00 in New York the day before and 04:00 in Amsterdam.
-    let night_utc = tick("2026-06-22T02:00:00Z");
-    assert!(evaluate_predicate(&at_2200_local, &night_utc, &new_york));
-    assert!(!evaluate_predicate(&at_2200_local, &night_utc, &amsterdam));
-    // Read again, in the other order: neither zone has moved the other.
-    assert!(evaluate_predicate(&at_2200_local, &evening_utc, &amsterdam));
-    assert!(!evaluate_predicate(&at_2200_local, &evening_utc, &new_york));
+    for (timestamp, in_amsterdam) in [
+        ("2026-06-21T20:00:00Z", true),
+        ("2026-06-22T02:00:00Z", false),
+        ("2026-06-21T20:00:00Z", true),
+    ] {
+        let tick = make_tick(timestamp);
+        assert_eq!(evaluate_predicate(&at_2200, &tick, &amsterdam), in_amsterdam);
+        assert_eq!(evaluate_predicate(&at_2200, &tick, &new_york), !in_amsterdam);
+    }
 }
 
 #[test]
@@ -1650,29 +1659,11 @@ async fn security_fable_5_unresolved_target_path_is_skipped_without_fallback() {
     assert_eq!(engine.stats().facts_emitted, 0);
     assert_eq!(engine.stats().emit_errors, 0);
 
-    // Silence unused import warning if Provenance isn't directly named in tests.
-    let _ = Provenance::default();
     supervisor.shutdown_all();
 }
 
 #[test]
 fn time_of_day_predicate_supports_exact_utc_fixed_offset_and_overnight_windows() {
-    let make_tick = |rfc3339: &str| {
-        Event::fact(
-            ThingId::mint(),
-            p("/adapters/clock/minute"),
-            clock_tick_schema_name(),
-            json!({
-                "schedule": "minute",
-                "interval_ms": 60_000,
-                "sequence": 1,
-                "emitted_at": rfc3339
-            }),
-            principal("/adapters/clock"),
-            Origin::Adapter,
-        )
-    };
-
     // Exact 22:00 UTC schedule.
     let at_2200 = FilterPredicate::at_time_utc(22, 0);
     assert!(evaluate_predicate(&at_2200, &make_tick("2026-06-21T22:00:00Z"), &HomeZone::System));

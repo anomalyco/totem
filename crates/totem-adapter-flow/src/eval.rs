@@ -594,29 +594,16 @@ fn apply_transform_inner(
                 Map::new()
             };
             for m in mappings {
+                let source = m.from.as_deref().and_then(|ptr| resolve_field(&input_payload, ptr));
                 let value = match &m.op {
                     MapOp::Constant { value } => Some(value.clone()),
-                    MapOp::Copy => m
-                        .from
-                        .as_deref()
-                        .and_then(|ptr| resolve_field(&input_payload, ptr).cloned())
-                        .or_else(|| m.default.clone()),
-                    MapOp::Scale { factor, offset } => m
-                        .from
-                        .as_deref()
-                        .and_then(|ptr| resolve_field(&input_payload, ptr))
-                        .and_then(Value::as_f64)
+                    MapOp::Copy => source.cloned(),
+                    MapOp::Scale { factor, offset } => source.and_then(Value::as_f64)
                         .and_then(|v| serde_json::Number::from_f64(v * factor + offset))
-                        .map(Value::Number)
-                        .or_else(|| m.default.clone()),
-                    MapOp::ToString => m
-                        .from
-                        .as_deref()
-                        .and_then(|ptr| resolve_field(&input_payload, ptr))
-                        .map(|v| Value::String(json_value_to_string(v)))
-                        .or_else(|| m.default.clone()),
+                        .map(Value::Number),
+                    MapOp::ToString => source.map(|v| Value::String(json_value_to_string(v))),
                 };
-                if let Some(v) = value {
+                if let Some(v) = value.or_else(|| m.default.clone()) {
                     out.insert(m.to.clone(), v);
                 }
             }
@@ -776,7 +763,7 @@ fn apply_transform_inner(
             let mut current_provenance = base_provenance;
             for (idx, step) in steps.iter().enumerate() {
                 let nested_idx = step_idx.saturating_mul(31).saturating_add(idx + 1);
-                match apply_transform_inner(
+                let mut outcome = apply_transform_inner(
                     step,
                     nested_idx,
                     state,
@@ -785,81 +772,24 @@ fn apply_transform_inner(
                     current_provenance,
                     now,
                     zone,
-                ) {
-                    TransformOutcome::Emit {
-                        payload,
-                        provenance,
-                    } => {
+                );
+                match outcome {
+                    TransformOutcome::Emit { payload, provenance } => {
                         current_payload = payload;
                         current_provenance = current_provenance.merge_parent(&provenance);
                     }
-                    TransformOutcome::Suppressed => return TransformOutcome::Suppressed,
-                    TransformOutcome::Deferred {
-                        key,
-                        delay_ms,
-                        payload,
-                        provenance,
-                        mut remaining_steps,
-                    } => {
-                        remaining_steps.extend(steps[idx + 1..].iter().cloned());
-                        return TransformOutcome::Deferred {
-                            key,
-                            delay_ms,
-                            payload,
-                            provenance: current_provenance.merge_parent(&provenance),
-                            remaining_steps,
-                        };
+                    TransformOutcome::Deferred { ref mut remaining_steps, ref mut provenance, .. }
+                    | TransformOutcome::HoldArmed { ref mut remaining_steps, ref mut provenance, .. }
+                    | TransformOutcome::Script { ref mut remaining_steps, ref mut provenance, .. } => {
+                        remaining_steps.extend_from_slice(&steps[idx + 1..]);
+                        *provenance = current_provenance.merge_parent(provenance);
+                        return outcome;
                     }
-                    TransformOutcome::HoldArmed {
-                        key,
-                        step_idx: hold_step_idx,
-                        group_key,
-                        retrigger,
-                        delay_ms,
-                        payload,
-                        provenance,
-                        mut remaining_steps,
-                    } => {
-                        remaining_steps.extend(steps[idx + 1..].iter().cloned());
-                        return TransformOutcome::HoldArmed {
-                            key,
-                            step_idx: hold_step_idx,
-                            group_key,
-                            retrigger,
-                            delay_ms,
-                            payload,
-                            provenance: current_provenance.merge_parent(&provenance),
-                            remaining_steps,
-                        };
+                    TransformOutcome::HoldRefreshed { ref mut provenance, .. } => {
+                        *provenance = current_provenance.merge_parent(provenance);
+                        return outcome;
                     }
-                    TransformOutcome::HoldRefreshed {
-                        key,
-                        payload,
-                        provenance,
-                    } => {
-                        return TransformOutcome::HoldRefreshed {
-                            key,
-                            payload,
-                            provenance: current_provenance.merge_parent(&provenance),
-                        };
-                    }
-                    TransformOutcome::HoldCancelled { key } => {
-                        return TransformOutcome::HoldCancelled { key };
-                    }
-                    TransformOutcome::Script {
-                        steps: script_steps,
-                        payload,
-                        provenance,
-                        mut remaining_steps,
-                    } => {
-                        remaining_steps.extend(steps[idx + 1..].iter().cloned());
-                        return TransformOutcome::Script {
-                            steps: script_steps,
-                            payload,
-                            provenance: current_provenance.merge_parent(&provenance),
-                            remaining_steps,
-                        };
-                    }
+                    TransformOutcome::Suppressed | TransformOutcome::HoldCancelled { .. } => return outcome,
                 }
             }
             TransformOutcome::Emit {
