@@ -1210,6 +1210,8 @@ fn handle_observed_fact(
     }
 }
 
+type Sources = (u64, Path, Option<Path>);
+
 /// Supervises observer subscriptions for one proxy, rebuilding them atomically on every live
 /// `helper.proxy.repoint@1`.
 async fn run_proxy_observers(
@@ -1218,8 +1220,8 @@ async fn run_proxy_observers(
     proxy_path: Path,
     traits: Arc<Vec<ProxyTrait>>,
     transform: ParsedTransform,
-    mut repoint_rx: Option<watch::Receiver<u64>>,
-    applied_tx: Option<watch::Sender<u64>>,
+    mut repoint_rx: watch::Receiver<Sources>,
+    applied_tx: watch::Sender<u64>,
 ) -> SdkResult<()> {
     let Some(thing) = rt.thing(proxy_path.as_str()) else {
         tracing::error!(
@@ -1235,13 +1237,8 @@ async fn run_proxy_observers(
             break;
         }
 
-        let gen = repoint_rx.as_mut().map(|rx| *rx.borrow_and_update()).unwrap_or(0);
-        let (primary_path, fallback_path) = state
-            .update(|guard, _| {
-                Ok((guard.primary.path.clone(), guard.fallback.as_ref().map(|fb| fb.path.clone())))
-            })
-            .await?;
-
+        // SDK readiness covers the first poll. One-shot events cannot be replayed.
+        let (gen, primary_path, fallback_path) = repoint_rx.borrow_and_update().clone();
         let mut sources: Vec<(SourceRole, Path)> = vec![(SourceRole::Primary, primary_path)];
         if let Some(fb) = fallback_path {
             sources.push((SourceRole::Fallback, fb));
@@ -1277,9 +1274,7 @@ async fn run_proxy_observers(
             }
         }
 
-        if let Some(tx) = &applied_tx {
-            let _ = tx.send(gen);
-        }
+        applied_tx.send_replace(gen);
 
         let mut tasks: JoinSet<()> = JoinSet::new();
         for (role, src_path, sub) in subscriptions {
@@ -1317,30 +1312,13 @@ async fn run_proxy_observers(
             });
         }
 
-        match &mut repoint_rx {
-            Some(rx) => {
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        let _ = changed;
-                        tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        break;
-                    }
-                    changed = rx.changed() => {
-                        tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            None => {
-                let _ = shutdown.changed().await;
-                tasks.abort_all();
-                while tasks.join_next().await.is_some() {}
-                break;
-            }
+        let stopping = tokio::select! {
+            _ = shutdown.changed() => true,
+            changed = repoint_rx.changed() => changed.is_err(),
+        };
+        tasks.shutdown().await;
+        if stopping {
+            break;
         }
     }
 
@@ -1537,7 +1515,7 @@ async fn handle_repoint(
     req: RequestContext<()>,
     proxy_path: Path,
     state: Arc<Helper<ProxyState>>,
-    repoint_tx: watch::Sender<u64>,
+    repoint_tx: watch::Sender<Sources>,
     mut applied_rx: watch::Receiver<u64>,
     payload: schemas::ProxyRepointRequest,
 ) -> SdkResult<HandlerResponse> {
@@ -1582,8 +1560,8 @@ async fn handle_repoint(
                 emit_availability_if_changed(guard, thing, &req.event);
             }
 
-            let next_gen = repoint_tx.borrow().saturating_add(1);
-            let _ = repoint_tx.send(next_gen);
+            let next_gen = repoint_tx.borrow().0.saturating_add(1);
+            repoint_tx.send_replace((next_gen, new_target.clone(), effective_fallback.clone()));
 
             Ok((effective_fallback, next_gen, proxy_path, new_target))
         })
@@ -1678,25 +1656,21 @@ pub(crate) fn install(
         store.helper(parsed.path.as_str(), ProxyState::new(parsed.target.clone(), parsed.fallback.clone()));
     let traits_arc = Arc::new(parsed.traits.clone());
     let transform = parsed.transform;
-    let repoint_channels = if parsed.read_only {
-        None
-    } else {
-        Some((watch::channel(0_u64), watch::channel(0_u64)))
-    };
+    let (repoint_tx, _) = watch::channel((0, parsed.target.clone(), parsed.fallback.clone()));
+    let (applied_tx, applied_rx) = watch::channel(0);
 
     // Observer runner task.
     {
         let run_state = Arc::clone(&state);
         let run_path = parsed.path.clone();
         let run_traits = Arc::clone(&traits_arc);
-        let run_repoint_rx = repoint_channels.as_ref().map(|((_, rx), _)| rx.clone());
-        let run_applied_tx = repoint_channels.as_ref().map(|(_, (tx, _))| tx.clone());
+        let keep_open = repoint_tx.clone();
         builder = builder.on_run(move |rt: AdapterRuntime<()>| {
             let state = Arc::clone(&run_state);
             let path = run_path.clone();
             let traits = Arc::clone(&run_traits);
-            let repoint_rx = run_repoint_rx.clone();
-            let applied_tx = run_applied_tx.clone();
+            let repoint_rx = keep_open.subscribe();
+            let applied_tx = applied_tx.clone();
             async move {
                 run_proxy_observers(rt, state, path, traits, transform, repoint_rx, applied_tx)
                     .await
@@ -1753,7 +1727,7 @@ pub(crate) fn install(
         }
 
         // Live repoint handler (`helper.proxy.repoint@1`).
-        if let Some(((repoint_tx, _), (_, applied_rx))) = repoint_channels {
+        {
             let r_path = parsed.path.clone();
             let r_state = Arc::clone(&state);
             builder = builder.on_request::<schemas::ProxyRepointRequest, _, _>(

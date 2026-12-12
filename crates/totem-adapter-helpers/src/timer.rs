@@ -134,6 +134,8 @@ fn sanitize_duration(duration_secs: f64) -> f64 {
 /// produce a non-finite number: a non-finite intermediate is treated as "the run is over".
 #[derive(Clone)]
 struct TimerMachine {
+    /// The shared file revision this countdown follows, independent of local tick progress.
+    revision: Option<serde_json::Value>,
     /// Current lifecycle phase.
     phase: TimerPhase,
     /// Duration of the current (or most recent) run, in seconds.
@@ -157,6 +159,7 @@ impl TimerMachine {
     fn new(duration_secs: f64) -> Self {
         let duration_secs = sanitize_duration(duration_secs);
         Self {
+            revision: None,
             phase: TimerPhase::Idle,
             duration_secs,
             configured_secs: duration_secs,
@@ -416,6 +419,16 @@ fn kept_timer(state: &TimerState, at: DateTime<Utc>) -> serde_json::Value {
 }
 
 impl TimerMachine {
+    // Only reset the monotonic tick guard if another owner changed the run.
+    fn refresh(&mut self, saved: Option<&serde_json::Value>) -> bool {
+        if saved == self.revision.as_ref() {
+            return false;
+        }
+        *self = saved.and_then(|v| Self::restored(self.configured_secs, v))
+            .unwrap_or_else(|| Self::new(self.configured_secs));
+        true
+    }
+
     /// Rebuilds a timer whose default duration is `configured_secs` from what [`kept_timer`]
     /// kept, or `None` when the kept value is not one this build wrote or is out of bounds.
     ///
@@ -424,6 +437,7 @@ impl TimerMachine {
     fn restored(configured_secs: f64, kept: &serde_json::Value) -> Option<Self> {
         let phase: TimerPhase = serde_json::from_value(kept.get("state")?.clone()).ok()?;
         let mut machine = Self::new(configured_secs);
+        machine.revision = Some(kept.clone());
         if phase == TimerPhase::Idle {
             return Some(machine);
         }
@@ -493,9 +507,11 @@ async fn transition(
 ) -> SdkResult<TimerState> {
     let (state, _) = machine
         .change(
-            move |trial, _| {
+            move |trial, saved| {
+                trial.refresh(saved);
                 let (state, finished) = apply_request(trial, &request, now)?;
                 let saved = kept_timer(&state, now);
+                trial.revision = Some(saved.clone());
                 Ok(((state, finished), Some(saved)))
             },
             move |(state, finished)| emit(state, finished.as_ref()),
@@ -512,6 +528,24 @@ struct TickOutcome {
     state: TimerState,
     /// The `timer.finished@1` payload when the deadline was reached.
     finished: Option<TimerFinished>,
+}
+
+/// Discard an old deadline after a different instance committed a transition.
+fn tick_run(
+    m: &mut TimerMachine,
+    turn: &mut crate::store::Turn,
+    now: DateTime<Utc>,
+    emit: impl FnOnce(&TimerState, Option<&TimerFinished>),
+) -> bool {
+    if m.refresh(turn.saved) {
+        return false;
+    }
+    let outcome = advance(m, now, emit);
+    if outcome.phase_changed {
+        turn.save = Some(kept_timer(&outcome.state, now));
+        m.revision.clone_from(&turn.save);
+    }
+    outcome.finished.is_some()
 }
 
 /// A tick has no caller to answer. Publish only a change of phase.
@@ -631,13 +665,8 @@ pub fn install_with_store(
         .into());
     }
 
-    let machine = store.helper(
-        &cfg.path,
-        store
-            .saved(&cfg.path)
-            .and_then(|kept| TimerMachine::restored(cfg.duration_secs, &kept))
-            .unwrap_or_else(|| TimerMachine::new(cfg.duration_secs)),
-    );
+    let machine = store.helper(&cfg.path, TimerMachine::new(cfg.duration_secs));
+    let changed = store.timer_deadline(&cfg.path);
     let path = cfg.path.clone();
 
     let builder = builder.mount_thing(
@@ -663,20 +692,19 @@ pub fn install_with_store(
             };
             names::publish(&thing, &name)?;
             let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
-            machine.update(move |m, _| thing.emit_typed(&m.state_at(now)).map(|_| ())).await
+            machine.update(move |m, turn| {
+                m.refresh(turn.saved);
+                thing.emit_typed(&m.state_at(now)).map(|_| ())
+            }).await
         }
     });
 
-    // Told whenever a Request changes the run, so the countdown waits for the new deadline.
-    let changed = Arc::new(tokio::sync::Notify::new());
-    let request_changed = Arc::clone(&changed);
     let request_machine = Arc::clone(&machine);
     let builder = builder.on_request::<TimerRequest, _, _>(
         &cfg.path,
         schemas::helper_timer_request(),
         move |req: RequestContext<()>, payload: TimerRequest| {
             let machine = Arc::clone(&request_machine);
-            let changed = Arc::clone(&request_changed);
             async move {
                 let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
                 let state = transition(&machine, payload, now, move |state, finished| {
@@ -684,7 +712,6 @@ pub fn install_with_store(
                     if let Some(finished) = finished {
                         req.emit_typed_fact_caused_by(finished)?;
                     }
-                    changed.notify_one();
                     Ok(())
                 })
                 .await?;
@@ -693,14 +720,13 @@ pub fn install_with_store(
         },
     )?;
 
-    let run_changed = Arc::clone(&changed);
     let run_machine = Arc::clone(&machine);
     let run_path = path.clone();
     let builder = builder.on_run(move |rt: AdapterRuntime<()>| {
         let machine = Arc::clone(&run_machine);
         let path = run_path.clone();
         let mut warned = false;
-        let changed = Arc::clone(&run_changed);
+        let changed = Arc::clone(&changed);
         async move {
             let Some(thing) = rt.thing(&path) else {
                 tracing::error!(
@@ -720,7 +746,10 @@ pub fn install_with_store(
                 // countdown waits for the deadline the machine holds now, and starts again
                 // whenever a Request moves it.
                 let due = machine
-                    .update(|m, _| Ok(m.due_in(totem_adapter_sdk::totem_core::monotonic_utc_now())))
+                    .update(|m, turn| {
+                        m.refresh(turn.saved);
+                        Ok(m.due_in(totem_adapter_sdk::totem_core::monotonic_utc_now()))
+                    })
                     .await?;
                 let countdown = async {
                     match due {
@@ -780,8 +809,7 @@ pub fn install_with_store(
                 machine
                     .update(move |m, turn| {
                         let now = tick.unwrap_or_else(totem_adapter_sdk::totem_core::monotonic_utc_now);
-                        advance(m, now, |state, finished| {
-                            turn.save = Some(kept_timer(state, now));
+                        tick_run(m, turn, now, |state, finished| {
                             if let Err(err) = thing.emit_typed(state) {
                                 tracing::error!(error = %err, "Could not publish a timer's state");
                             }
@@ -1545,6 +1573,30 @@ mod tests {
         .unwrap();
         assert_eq!(state.state, TimerPhase::Active);
         assert_eq!(seen.try_iter().collect::<Vec<_>>(), [(TimerPhase::Active, true)]);
+    }
+
+    #[tokio::test]
+    async fn overlapping_timers_share_restarts_and_only_finish_once() {
+        let scratch = crate::store::tests::Scratch::new("timers");
+        let first = Arc::new(HelperStore::open(scratch.file()));
+        let second = Arc::new(HelperStore::open(scratch.file()));
+        let a = first.helper("timer", machine(60.0));
+        transition(&a, action(TimerAction::Start), at(0), |_, _| Ok(())).await.unwrap();
+        let b = second.helper("timer", TimerMachine::restored(60.0, &second.saved("timer").unwrap()).unwrap());
+        transition(&b, action(TimerAction::Start), at(30), |_, _| Ok(())).await.unwrap();
+        let tick = |timer: Arc<Helper<TimerMachine>>, now| async move {
+            timer.update(move |m, turn| {
+                Ok(tick_run(m, turn, now, |_, _| {}))
+            }).await.unwrap()
+        };
+        assert!(!tick(a.clone(), at(60)).await);
+        assert_eq!(first.saved("timer").unwrap()["at"], at(30).to_rfc3339());
+        let (left, right) = tokio::join!(tick(a.clone(), at(90)), tick(b.clone(), at(90)));
+        assert_ne!(left, right);
+        for timer in [a, b] {
+            transition(&timer, action(TimerAction::Finish), at(91), |_, _| panic!("second finish"))
+                .await.unwrap_err();
+        }
     }
 
     #[tokio::test]

@@ -217,11 +217,13 @@ fn connect(file: Option<PathBuf>, retry: Duration) -> Inbox {
 struct Instance {
     helpers: HashMap<String, Box<dyn Any + Send>>,
     graph: crate::proxy::DependencyGraph,
-    listener: Option<SavingListener>,
+    listener: Option<std::sync::mpsc::Sender<Option<NotKept>>>,
+    timers: HashMap<String, Arc<tokio::sync::Notify>>,
 }
 
 pub(crate) struct Turn<'a> {
     pub graph: &'a mut crate::proxy::DependencyGraph,
+    pub saved: Option<&'a Value>,
     pub save: Option<Value>,
 }
 
@@ -304,7 +306,7 @@ impl HelpersEngine {
                 None => tracing::info!("the helpers' values are kept again"),
             }
             for listener in self.instances.values().filter_map(|i| i.listener.as_ref()) {
-                listener(failure);
+                let _ = listener.send(failure.cloned());
             }
         }
         result
@@ -317,6 +319,12 @@ impl HelpersEngine {
         }
         self.start_write();
         self.finish_write().await
+    }
+
+    fn wake_timers(&self, path: &str) {
+        for timer in self.instances.values().filter_map(|i| i.timers.get(path)) {
+            timer.notify_one();
+        }
     }
 
     fn replace(&mut self, path: &str, value: Option<Value>) -> Option<Value> {
@@ -414,11 +422,18 @@ impl HelperStore {
     }
 
     pub fn on_saving(&self, listener: SavingListener) {
-        self.send(move |e, id| {
-            if let Some(err) = &e.failing {
-                listener(Some(err));
+        // A callback may synchronously open or read any store, including this one.
+        let (tx, rx) = std::sync::mpsc::channel::<Option<NotKept>>();
+        std::thread::spawn(move || {
+            for failure in rx {
+                listener(failure.as_ref());
             }
-            e.instances.entry(id).or_default().listener = Some(listener);
+        });
+        self.send(move |e, id| {
+            if e.failing.is_some() {
+                let _ = tx.send(e.failing.clone());
+            }
+            e.instances.entry(id).or_default().listener = Some(tx);
         });
     }
 
@@ -477,6 +492,15 @@ impl HelperStore {
         });
     }
 
+    pub(crate) fn timer_deadline(&self, path: &str) -> Arc<tokio::sync::Notify> {
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let (key, notify) = (path.to_owned(), changed.clone());
+        self.send(move |e, id| {
+            e.instances.entry(id).or_default().timers.insert(key, notify);
+        });
+        changed
+    }
+
     pub(crate) fn graph(&self, graph: crate::proxy::DependencyGraph) {
         self.send(move |e, id| e.instances.entry(id).or_default().graph = graph);
     }
@@ -522,10 +546,11 @@ impl<T: Send + 'static> Helper<T> {
             }
             let instance = e.instances.entry(id).or_default();
             if let Some(state) = instance.helpers.get_mut(&path).and_then(|s| s.downcast_mut()) {
-                let mut turn = Turn { graph: &mut instance.graph, save: None };
+                let mut turn = Turn { graph: &mut instance.graph, saved: e.values.get(&path), save: None };
                 let answer = f(state, &mut turn);
                 if let Some(value) = turn.save {
                     e.replace(&path, Some(value));
+                    e.wake_timers(&path);
                 }
                 let _ = tx.send(answer);
             }
@@ -569,6 +594,7 @@ impl<T: Send + 'static> Helper<T> {
                             let _ = e.flush().await;
                             return Err(err);
                         }
+                        e.wake_timers(&path);
                     }
                     e.instances.entry(id).or_default().helpers.insert(path, Box::new(trial));
                     Ok(answer)
@@ -904,6 +930,45 @@ pub(crate) mod tests {
         drop(store);
         assert_eq!(read_file(&scratch.file()).unwrap()["final"], true);
         assert!(released.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn saving_callbacks_can_reopen_and_read_during_failure_and_recovery() {
+        let scratch = Scratch::new("listeners");
+        let file = scratch.file();
+        std::fs::create_dir(&file).unwrap();
+        let store = Arc::new(HelperStore::open_retrying(&file, Duration::from_secs(3600)));
+        let weak = Arc::downgrade(&store);
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        store.on_saving(Arc::new(move |failure| {
+            let value = weak.upgrade().unwrap().saved("count");
+            let reopened = HelperStore::open(&file);
+            tx.send((failure.is_some(), value, reopened.saved("count"))).unwrap();
+        }));
+        store.keep("count", json!(1)).await.unwrap_err();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (true, None, None));
+        std::fs::remove_dir(scratch.file()).unwrap();
+        store.keep("count", json!(2)).await.unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (false, Some(json!(2)), Some(json!(2))));
+    }
+
+    #[tokio::test]
+    async fn proxy_receives_button_immediately_after_readiness_with_engine_busy() {
+        use totem_adapter_sdk::{AdapterApp, TestHarness, schemas::*};
+        let store = Arc::new(HelperStore::in_memory());
+        let proxy = crate::proxy::ProxyConfig::new("/helpers/key", "/device/key", ["button@1"]);
+        let builder = AdapterApp::builder("helpers", "/helpers").unwrap().egress_none()
+            .register_schemas([button_schema(), availability_schema(), crate::schemas::helper_proxy_repoint_schema()]);
+        let app = crate::proxy::install(builder, &proxy.parse().unwrap(), &store).unwrap().build().unwrap();
+        let harness = TestHarness::new();
+        harness.register_thing("/device/key", vec![button()], vec![]).unwrap();
+        let (release, gate) = oneshot::channel();
+        store.inbox.send(Box::new(move |_| Box::pin(async move { let _ = gate.await; }))).unwrap();
+        harness.mount_app(Arc::new(app)).await.unwrap();
+        let id = harness.emit("/device/key", button(), json!({"action": "press"})).unwrap();
+        release.send(()).unwrap();
+        let event = harness.next_fact_matching("/helpers/key", button(), Duration::from_secs(2)).await.unwrap();
+        assert_eq!(event.causality.caused_by, Some(id));
     }
 
     #[test]
