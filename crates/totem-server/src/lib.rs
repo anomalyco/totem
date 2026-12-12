@@ -1248,7 +1248,8 @@ async fn handle_list_approvals(
     headers: HeaderMap,
 ) -> Result<Json<ApprovalsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
-    let tracked = state.approvals.snapshot(Utc::now()).await?.tracked();
+    let index = state.approvals.snapshot(Utc::now()).await?;
+    let tracked = index.tracked();
     let grants = session.list_grants().map_err(ApiError::from_core)?;
     let mut approvals = Vec::new();
     if tracked.is_empty() {
@@ -1274,14 +1275,14 @@ async fn handle_list_approvals(
             continue;
         }
         entry.ask = live;
-        // Both the bus payload and the HTTP fallback must match the live ask.
-        let payload = session.pending_ask_payload(id).map_err(ApiError::from_core)?
-            .filter(|payload| approvals::matches_hash(&entry.ask, payload))
-            .or_else(|| {
-                let index = state.approvals.index.borrow().clone();
-                approvals::verified_payload(&entry.ask, &index.in_flight).cloned()
-            });
-        let mut pending = approvals::to_pending_approval(&entry, payload.as_ref());
+        // None also means the token excludes this target. A matching hash
+        // authenticates the contents, never the reader.
+        let Some(payload) = session.pending_ask_payload(id).map_err(ApiError::from_core)? else {
+            continue;
+        };
+        let verified = approvals::matches_hash(&entry.ask, &payload).then_some(&payload)
+            .or_else(|| approvals::verified_payload(&entry.ask, &index.in_flight));
+        let mut pending = approvals::to_pending_approval(&entry, verified);
         let name = match state.rooms.as_ref() {
             Some(rooms) if !pending.principal.is_root() => rooms.store.person_name(&pending.principal).await,
             _ => None,
