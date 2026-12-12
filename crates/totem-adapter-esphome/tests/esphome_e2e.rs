@@ -746,6 +746,31 @@ async fn legacy_api_still_performs_the_connect_exchange() {
     harness.shutdown();
 }
 
+#[tokio::test]
+async fn lifetime_mount_budget_survives_sdk_restarts() {
+    let harness = TestHarness::new();
+    let (connector, mut streams) = DuplexEsphomeConnector::plaintext(4096);
+    let cfg = config().with_max_entities(2).with_backoff(Duration::from_secs(5), Duration::from_secs(5));
+    let app = build_esphome_adapter(cfg, connector).unwrap();
+    let supervisor = harness.supervisor();
+    for (name, allowed) in [("one", true), ("two", true), ("one", true), ("three", false)] {
+        harness.mount_app(app.clone()).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let node = MockEsphomeNode::start(rx, MockNodeConfig::new(NODE_NAME)
+            .with_entity(MockEntitySpec::switch(1, name, name)));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tx.send(streams.recv().await.unwrap()).unwrap();
+            while node.connection_count() == 0 || (node.subscribe_count() == 0 && node.is_connected()) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(node.subscribe_count() == 1, allowed, "{name}");
+        let path = Path::new(format!("/esphome/switch/{name}")).unwrap();
+        assert_eq!(harness.bus().paths().resolve(&path).is_some(), allowed);
+        assert!(supervisor.stop_adapter(&app.manifest().principal));
+    }
+}
+
 /// A node that advertises more entities than `max_entities` is disconnected and
 /// can never mount more Things than the cap.
 #[tokio::test(start_paused = true)]

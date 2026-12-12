@@ -41,7 +41,7 @@
 //! says nothing in that window is the requested value published, and only if no newer command
 //! went out and the node has not spoken since; a later push that contradicts it replaces it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -375,10 +375,10 @@ impl Drop for LiveSession<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 struct Mounts {
-    /// Lifetime count of Things mounted by this Adapter, across reconnects.
-    mounted_total: usize,
+    /// Reservations survive a fresh SDK runtime, which starts with no dynamic handles.
+    paths: watch::Sender<Arc<HashSet<String>>>,
     /// The ordered path every publish about every entity goes through.
     words: Arc<LastWord>,
 }
@@ -414,6 +414,10 @@ where
 {
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
     let (publish, sessions) = watch::channel(None);
+    let mounts = Mounts {
+        paths: watch::channel(Arc::new(HashSet::new())).0,
+        words: Arc::default(),
+    };
     let frame = move |sender, msg_type, payload| Outbound {
         sender,
         msg_type,
@@ -947,8 +951,8 @@ where
             let connector = connector.clone();
             let publish = publish.clone();
             let cfg = config.clone();
+            let mounts = mounts.clone();
             async move {
-                let mut mounts = Mounts::default();
                 let mut shutdown = rt.shutdown();
                 let mut backoff = cfg.initial_backoff;
 
@@ -960,7 +964,7 @@ where
                     match connector.connect().await {
                         Ok(mut transport) => {
                             rt.connected();
-                            match run_session(&mut transport, &rt, &mut mounts, &cfg, &publish)
+                            match run_session(&mut transport, &rt, &mounts, &cfg, &publish)
                                 .await
                             {
                                 Ok(()) => {
@@ -1748,7 +1752,7 @@ impl<'a> DiscoveredEntity<'a> {
 fn mount_entity(
     rt: &AdapterRuntime,
     topology: &mut Topology,
-    mounts: &mut Mounts,
+    mounts: &Mounts,
     cfg: &EsphomeConfig,
     entity: DiscoveredEntity<'_>,
 ) -> SdkResult<()> {
@@ -1792,13 +1796,16 @@ fn mount_entity(
             // Lifetime cap: even across reconnects a peer may not keep growing the
             // process's Thing set forever, so a rogue or malicious node cannot OOM
             // the Adapter by advertising an unbounded entity list.
-            let max_things = cfg.max_entities.saturating_add(1);
-            if mounts.mounted_total >= max_things {
+            // The node metadata Thing is mounted separately from these entity paths.
+            let max_things = cfg.max_entities;
+            mounts.paths.send_if_modified(|paths| {
+                paths.len() < max_things && Arc::make_mut(paths).insert(path.clone())
+            });
+            if !mounts.paths.borrow().contains(&path) {
                 return Err(SdkError::Protocol(format!(
                     "ESPHome node exceeded the {max_things}-Thing mount cap"
                 )));
             }
-            mounts.mounted_total += 1;
             rt.mount_thing(&path, emitted, accepted)?
         }
     };
@@ -1888,7 +1895,7 @@ async fn request_reply(
 async fn run_session(
     transport: &mut Box<dyn FrameTransport>,
     rt: &AdapterRuntime,
-    mounts: &mut Mounts,
+    mounts: &Mounts,
     cfg: &EsphomeConfig,
     publish: &watch::Sender<Option<Arc<Topology>>>,
 ) -> SdkResult<()> {
@@ -2018,7 +2025,7 @@ async fn discover_entities(
     transport: &mut Box<dyn FrameTransport>,
     rt: &AdapterRuntime,
     topology: &mut Topology,
-    mounts: &mut Mounts,
+    mounts: &Mounts,
     cfg: &EsphomeConfig,
 ) -> SdkResult<()> {
     send_frame_with_timeout(
