@@ -15,18 +15,12 @@
 //!   helper exactly as it was.
 //! - A retained state Fact is emitted on startup and on every actual change, and never on a
 //!   no-op, so observers are not woken with duplicate state.
-//! - Every Request is applied in ONE critical section: the current option is read, the Request
-//!   is validated, the target is computed, the retained state Fact is emitted and only then
-//!   stored, all while the same lock is still held (see `apply_locked`). Two concurrent
-//!   `next`/`previous` Requests therefore advance the allowlist by two steps, never one, and the
-//!   retained Fact can never disagree with the stored option. Emitting before storing means a
-//!   Fact the bus refuses leaves the helper untouched, so a caller that retries the Request
-//!   advances the allowlist exactly once.
+//! - The engine applies Requests in order. Only a successful save and publication
+//!   commit the new value, so a retry applies a refused step exactly once.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
@@ -36,7 +30,7 @@ use crate::config::{parse_path, validate_name, MAX_SELECT_OPTIONS};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, InputSelectRequest, InputSelectState, SelectAction};
 use crate::names;
-use crate::store::{HelperStore, KeptHelper};
+use crate::store::{Helper, HelperStore};
 
 /// Maximum length of a single option, in characters.
 ///
@@ -217,86 +211,25 @@ fn apply(
     Ok((target, changed))
 }
 
-/// Applies one Request to the shared option inside a single critical section and returns the
-/// state to answer with.
-///
-/// The whole read-modify-publish is atomic: the guard is taken once and held across
-/// read → validate → compute → emit → store. The SDK runs up to 64 Request handlers
-/// concurrently, so a split critical section would let two concurrent `next` Requests both read
-/// the same option and both store the same target, advancing the allowlist by one step instead
-/// of two.
-///
-/// Emitting while the guard is held is deliberate and safe: `emit` is synchronous and
-/// non-blocking (the bus only validates the event and enqueues it into route queues) and it
-/// never re-enters adapter code, so there is no deadlock and no lock-ordering hazard. What it
-/// does buy is that the retained Fact and the stored option can never be reordered by two
-/// concurrent handlers. No `.await` happens while the guard is held.
-///
-/// # Emit first, store only on success
-///
-/// The Fact is published **before** the new option is stored, and the store happens only when
-/// `emit` returned `Ok`. The bus can refuse a Fact (exhausted hop budget, rate limit, revoked
-/// grant); storing first would then leave a changed option behind a stale retained Fact, and a
-/// caller that retried the Request would advance the allowlist a second time. Emitting first
-/// keeps the two in step: a refused emit leaves the helper exactly as it was, so the retained
-/// Fact and the stored option still agree and a retry advances the allowlist exactly once.
-///
-/// `emit` is called only when the option actually changed; a rejected Request returns an error
-/// before anything is emitted or stored, so a rejected Request mutates nothing and emits
-/// nothing.
-///
-/// # Errors
-///
-/// Returns the validation failure as an [`SdkError`] carrying the stable
-/// [`HelpersError::code`], or the error `emit` reported. In both cases the stored option is
-/// unchanged.
-fn apply_locked<F>(
-    current: &Mutex<String>,
-    options: &[String],
-    payload: &InputSelectRequest,
-    emit: F,
-) -> SdkResult<InputSelectState>
-where
-    F: FnOnce(&InputSelectState) -> SdkResult<()>,
-{
-    let mut guard = current.lock();
-    let (target, changed) = apply(options, guard.as_str(), payload)?;
-    let state = InputSelectState {
-        option: if changed {
-            target.clone()
-        } else {
-            guard.clone()
-        },
-        options: options.to_vec(),
-    };
-    if changed {
-        // Publish first: only a Fact the bus accepted may become the stored option.
-        emit(&state)?;
-        *guard = target;
-    }
-    Ok(state)
-}
-
-/// Applies one Request: kept on disk first (a change that could not be kept is refused and the
-/// choice keeps its option), then one critical section covers read → validate → emit → store;
-/// see `apply_locked`.
 async fn select(
-    req: RequestContext<()>,
-    kept: &KeptHelper,
-    current: &Mutex<String>,
-    options: &[String],
-    payload: &InputSelectRequest,
-) -> SdkResult<HandlerResponse> {
-    let state = kept
+    current: &Helper<String>,
+    options: Arc<Vec<String>>,
+    payload: InputSelectRequest,
+    emit: impl FnOnce(&InputSelectState) -> SdkResult<()> + Send + 'static,
+) -> SdkResult<InputSelectState> {
+    current
         .change(
-            || {
-                let (target, changed) = apply(options, current.lock().as_str(), payload)?;
-                Ok(changed.then(|| json!({ "option": target })))
+            move |option, kept| {
+                let latest = saved_option(&options, kept);
+                let (target, changed) = apply(&options, latest.as_ref().unwrap_or(option), &payload)?;
+                let changed = changed || *option != target;
+                *option = target.clone();
+                let saved = changed.then(|| json!({ "option": target }));
+                Ok((InputSelectState { option: target, options: options.as_ref().clone() }, saved))
             },
-            || apply_locked(current, options, payload, |state| req.emit_typed_fact_caused_by(state).map(|_id| ())),
+            emit,
         )
-        .await?;
-    HandlerResponse::typed(&state)
+        .await
 }
 
 /// Registers one input select helper on `builder`.
@@ -315,13 +248,9 @@ pub fn install(
     install_with_store(builder, cfg, Arc::new(HelperStore::in_memory()))
 }
 
-/// The option an input select starts on: the one it held before the restart when that is
-/// still one of its options, else its setting.
-fn saved_option(cfg: &InputSelectConfig, store: &HelperStore) -> Option<String> {
-    store
-        .saved(&cfg.path)
-        .and_then(|saved| saved.get("option").and_then(Value::as_str).map(str::to_owned))
-        .filter(|option| cfg.options.contains(option))
+fn saved_option(options: &[String], kept: Option<&Value>) -> Option<String> {
+    let selected = kept?.get("option")?.as_str()?;
+    options.iter().find(|v| *v == selected).cloned()
 }
 
 /// [`install`], starting from the option `store` kept and keeping every change there.
@@ -338,15 +267,16 @@ pub fn install_with_store(
 
     // `validate` guarantees a non-empty allowlist; the `ok_or_else` keeps `install` panic-free
     // even if it is ever called without validation.
-    let seed = match saved_option(cfg, &store).or_else(|| cfg.initial.clone()) {
-        Some(option) => option,
-        None => cfg.options.first().cloned().ok_or_else(|| {
-            HelpersError::Config("an input select needs at least one option".to_owned())
-        })?,
-    };
+    let seed =
+        match saved_option(&cfg.options, store.saved(&cfg.path).as_ref()).or_else(|| cfg.initial.clone()) {
+            Some(option) => option,
+            None => cfg.options.first().cloned().ok_or_else(|| {
+                HelpersError::Config("an input select needs at least one option".to_owned())
+            })?,
+        };
 
     let options = Arc::new(cfg.options.clone());
-    let current: Arc<Mutex<String>> = Arc::new(Mutex::new(seed));
+    let current = store.helper(&cfg.path, seed);
     let path = cfg.path.clone();
 
     // Mount the Thing first: it declares `helper.select@1` as emitted (which is what grants
@@ -376,37 +306,39 @@ pub fn install_with_store(
                 )
             })?;
             names::publish(&thing, &name)?;
-            // Emitted while the guard is held, for the same reason as in `apply_locked`: a
-            // Request can already be in flight during startup, and the retained Fact must never
-            // be overtaken by one. `emit` is synchronous and never re-enters adapter code.
-            let guard = current.lock();
-            let state = InputSelectState {
-                option: guard.clone(),
-                options: options.as_ref().clone(),
-            };
-            thing.emit_typed(&state)?;
-            Ok(())
+            current
+                .update(move |option, _| {
+                    thing.emit_typed(&InputSelectState {
+                        option: option.clone(),
+                        options: options.as_ref().clone(),
+                    })?;
+                    Ok(())
+                })
+                .await
         }
     });
 
-    let kept_helper = KeptHelper::new(store, path.clone());
     let put_back_options = Arc::clone(&options);
     let put_back_current = Arc::clone(&current);
-    let put_back_kept = kept_helper.clone();
     let builder = builder.on_request::<InputSelectState, _, _>(
         &cfg.path,
         schemas::helper_select(),
         move |req: RequestContext<()>, kept: InputSelectState| {
             let options = Arc::clone(&put_back_options);
             let current = Arc::clone(&put_back_current);
-            let kept_helper = put_back_kept.clone();
             // The kept option is chosen as it would be asked for: only while it is still one of
             // this choice's own options, whatever list the scene saw.
             let request = InputSelectRequest {
                 action: SelectAction::Select,
                 option: Some(kept.option),
             };
-            async move { select(req, &kept_helper, &current, options.as_ref(), &request).await }
+            async move {
+                let state = select(&current, options, request, move |state| {
+                    req.emit_typed_fact_caused_by(state).map(|_| ())
+                })
+                .await?;
+                HandlerResponse::typed(&state)
+            }
         },
     )?;
 
@@ -418,8 +350,13 @@ pub fn install_with_store(
         move |req: RequestContext<()>, payload: InputSelectRequest| {
             let options = Arc::clone(&handler_options);
             let current = Arc::clone(&handler_current);
-            let kept_helper = kept_helper.clone();
-            async move { select(req, &kept_helper, &current, options.as_ref(), &payload).await }
+            async move {
+                let state = select(&current, options, payload, move |state| {
+                    req.emit_typed_fact_caused_by(state).map(|_| ())
+                })
+                .await?;
+                HandlerResponse::typed(&state)
+            }
         },
     )
 }
@@ -436,15 +373,19 @@ mod tests {
     fn starts_on_the_option_kept_before_a_restart_while_it_is_still_an_option() {
         let store = HelperStore::in_memory();
         let mode = InputSelectConfig::new("/helpers/mode", "Mode", options());
-        assert_eq!(saved_option(&mode, &store), None);
+        assert_eq!(saved_option(&mode.options, store.saved(&mode.path).as_ref()), None);
         store.save("/helpers/mode", json!({ "option": "night" }));
-        assert_eq!(saved_option(&mode, &store).as_deref(), Some("night"));
+        assert_eq!(saved_option(&mode.options, store.saved(&mode.path).as_ref()).as_deref(), Some("night"));
         let fewer = InputSelectConfig::new(
             "/helpers/mode",
             "Mode",
             vec!["home".to_owned(), "away".to_owned()],
         );
-        assert_eq!(saved_option(&fewer, &store), None, "an option since removed is not used");
+        assert_eq!(
+            saved_option(&fewer.options, store.saved(&fewer.path).as_ref()),
+            None,
+            "an option since removed is not used"
+        );
     }
 
     #[test]
@@ -619,19 +560,6 @@ mod tests {
         ));
     }
 
-    /// Sink of every option handed to the emit closure, in the order it was emitted.
-    type Recorded = Arc<Mutex<Vec<String>>>;
-
-    /// Returns a fresh sink together with an emit closure that appends to it.
-    fn recorder() -> (Recorded, impl Fn(&InputSelectState) -> SdkResult<()>) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        (seen, move |state: &InputSelectState| {
-            sink.lock().push(state.option.clone());
-            Ok(())
-        })
-    }
-
     #[test]
     fn apply_reports_the_target_and_whether_it_changed() {
         let list = options();
@@ -676,161 +604,58 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn apply_locked_stores_the_target_and_emits_it_once() {
-        let list = options();
-        let current = Mutex::new("home".to_owned());
-        let (seen, emit) = recorder();
-
-        let state = apply_locked(
-            &current,
-            &list,
-            &InputSelectRequest {
-                action: SelectAction::Next,
-                option: None,
-            },
-            emit,
-        )
-        .unwrap();
-
-        assert_eq!(state.option, "away");
-        assert_eq!(
-            state.options, list,
-            "the retained state carries the allowlist"
-        );
-        assert_eq!(*current.lock(), "away", "the target must be stored");
-        assert_eq!(*seen.lock(), vec!["away".to_owned()]);
-    }
-
-    #[test]
-    fn apply_locked_emits_nothing_when_the_option_does_not_change() {
-        let list = options();
-        let current = Mutex::new("home".to_owned());
-        let (seen, emit) = recorder();
-
-        let state = apply_locked(
-            &current,
-            &list,
-            &InputSelectRequest {
-                action: SelectAction::Select,
-                option: Some("home".to_owned()),
-            },
-            emit,
-        )
-        .unwrap();
-
+    #[tokio::test]
+    async fn invalid_unchanged_and_refused_choices_do_not_advance() {
+        let current = Arc::new(HelperStore::in_memory()).helper("select", "home".to_owned());
+        let list = Arc::new(options());
+        let choose =
+            |option: &str| InputSelectRequest { action: SelectAction::Select, option: Some(option.into()) };
+        let state =
+            select(&current, list.clone(), choose("home"), |_| panic!("no-op emitted")).await.unwrap();
         assert_eq!(state.option, "home");
-        assert_eq!(*current.lock(), "home");
-        assert!(seen.lock().is_empty(), "a no-op must emit nothing");
-    }
-
-    #[test]
-    fn apply_locked_rejects_a_select_without_mutating_or_emitting() {
-        let list = options();
-        let current = Mutex::new("home".to_owned());
-        let (seen, emit) = recorder();
-
-        let result = apply_locked(
-            &current,
-            &list,
-            &InputSelectRequest {
-                action: SelectAction::Select,
-                option: Some("party".to_owned()),
-            },
-            emit,
-        );
-
-        assert_eq!(result.unwrap_err().error_code(), "unknown_option");
-        assert_eq!(*current.lock(), "home", "a rejected select must not mutate");
-        assert!(seen.lock().is_empty(), "a rejected select must not emit");
-    }
-
-    #[test]
-    fn apply_locked_leaves_the_option_untouched_when_the_emit_fails() {
-        let list = options();
-        let current = Mutex::new("home".to_owned());
-
-        let result = apply_locked(
-            &current,
-            &list,
-            &InputSelectRequest {
-                action: SelectAction::Next,
-                option: None,
-            },
-            |_state| Err(SdkError::handler("emit_failed", "bus refused the Fact")),
-        );
-
-        assert!(result.is_err());
-        assert_eq!(
-            *current.lock(),
-            "home",
-            "a refused emit must not store the target: the retained Fact and the option stay in step"
-        );
-
-        // The caller retries and the allowlist advances exactly once.
-        let (seen, emit) = recorder();
-        let state = apply_locked(
-            &current,
-            &list,
-            &InputSelectRequest {
-                action: SelectAction::Next,
-                option: None,
-            },
-            emit,
-        )
+        let err = select(&current, list.clone(), choose("party"), |_| panic!("invalid choice emitted"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "unknown_option");
+        let next = InputSelectRequest { action: SelectAction::Next, option: None };
+        assert!(select(&current, list.clone(), next.clone(), |_| {
+            Err(SdkError::handler("emit_failed", "bus refused the Fact"))
+        })
+        .await
+        .is_err());
+        assert_eq!(current.current().await, "home");
+        let (sent, seen) = std::sync::mpsc::sync_channel(1);
+        let state = select(&current, list, next, move |s| {
+            sent.try_send(s.option.clone()).unwrap();
+            Ok(())
+        })
+        .await
         .unwrap();
-        assert_eq!(state.option, "away", "a retry advances exactly one step");
-        assert_eq!(*current.lock(), "away");
-        assert_eq!(*seen.lock(), vec!["away".to_owned()]);
+        assert_eq!(state.options, options());
+        assert_eq!(state.option, "away");
+        assert_eq!(current.current().await, state.option);
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), ["away"]);
     }
 
-    #[test]
-    fn apply_locked_is_atomic_so_concurrent_nexts_advance_one_step_each() {
-        // Against a split read-modify-write two concurrent `next` Requests both read the same
-        // option and both store the same target: the recorded Facts would repeat a value.
-        let list = options();
-        let current = Arc::new(Mutex::new("home".to_owned()));
-        let emitted = Arc::new(Mutex::new(Vec::new()));
-        let payload = InputSelectRequest {
-            action: SelectAction::Next,
-            option: None,
-        };
-
-        let mut workers = Vec::new();
-        for _ in 0..6 {
-            let current = Arc::clone(&current);
-            let emitted = Arc::clone(&emitted);
+    #[tokio::test]
+    async fn concurrent_nexts_advance_one_step_each() {
+        let current = Arc::new(HelperStore::in_memory()).helper("select", "home".to_owned());
+        let list = Arc::new(options());
+        let seen = crate::store::race(120, |_, sent| {
+            let current = current.clone();
             let list = list.clone();
-            let payload = payload.clone();
-            workers.push(std::thread::spawn(move || {
-                for _ in 0..20 {
-                    let sink = Arc::clone(&emitted);
-                    apply_locked(
-                        &current,
-                        &list,
-                        &payload,
-                        move |state: &InputSelectState| {
-                            sink.lock().push(state.option.clone());
-                            Ok(())
-                        },
-                    )
-                    .unwrap();
-                }
-            }));
-        }
-        for worker in workers {
-            worker.join().unwrap();
-        }
-
-        // 120 steps over a 3-option allowlist lands back on the first option.
-        assert_eq!(*current.lock(), "home");
-        let expected: Vec<String> = (0..120)
-            .map(|step| list[(step + 1) % list.len()].clone())
-            .collect();
-        assert_eq!(
-            *emitted.lock(),
-            expected,
-            "each Fact must carry the option stored in its own critical section"
-        );
+            async move {
+                let next = InputSelectRequest { action: SelectAction::Next, option: None };
+                select(&current, list, next, move |s| {
+                    sent.try_send(s.option.clone()).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(current.current().await, "home");
+        assert_eq!(seen, (1..=120).map(|i| list[i % list.len()].clone()).collect::<Vec<_>>());
     }
 }

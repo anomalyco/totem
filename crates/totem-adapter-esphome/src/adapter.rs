@@ -41,13 +41,12 @@
 //! says nothing in that window is the requested value published, and only if no newer command
 //! went out and the node has not spoken since; a later push that contradicts it replaces it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use totem_adapter_sdk::last_word::{agrees, describe};
 use totem_adapter_sdk::schemas as standard;
 use totem_adapter_sdk::schemas::TypedSchema;
@@ -316,7 +315,6 @@ impl EntityMeta {
 /// Topology key: an entity is identified by its kind *and* its numeric key.
 type EntityId = (EntityKind, u32);
 
-#[derive(Clone)]
 struct MountedEntity {
     key: u32,
     kind: EntityKind,
@@ -353,12 +351,34 @@ impl MountedEntity {
     }
 }
 
-#[derive(Default)]
+/// Published as a unit: an entity key is valid only on its own connection.
 struct Topology {
-    by_key: HashMap<EntityId, MountedEntity>,
+    by_key: HashMap<EntityId, Arc<MountedEntity>>,
     key_by_path: HashMap<String, EntityId>,
-    /// Lifetime count of Things mounted by this Adapter, across reconnects.
-    mounted_total: usize,
+    sender: CommandSender,
+}
+
+// The SDK may abort a runner during shutdown. Revoke only this connection's
+// routes on drop, even if another runner has already published its own.
+struct LiveSession<'a> {
+    topology: Arc<Topology>,
+    publish: &'a watch::Sender<Option<Arc<Topology>>>,
+}
+
+impl Drop for LiveSession<'_> {
+    fn drop(&mut self) {
+        self.publish.send_if_modified(|current| {
+            current
+                .take_if(|t| Arc::ptr_eq(t, &self.topology))
+                .is_some()
+        });
+    }
+}
+
+#[derive(Clone)]
+struct Mounts {
+    /// Reservations survive a fresh SDK runtime, which starts with no dynamic handles.
+    paths: watch::Sender<Arc<HashSet<String>>>,
     /// The ordered path every publish about every entity goes through.
     words: Arc<LastWord>,
 }
@@ -368,8 +388,8 @@ impl Topology {
         (kind, key)
     }
 
-    fn entity(&self, kind: EntityKind, key: u32) -> Option<MountedEntity> {
-        self.by_key.get(&Self::id_of(kind, key)).cloned()
+    fn entity(&self, kind: EntityKind, key: u32) -> Option<&MountedEntity> {
+        self.by_key.get(&Self::id_of(kind, key)).map(Arc::as_ref)
     }
 }
 
@@ -393,8 +413,17 @@ where
     C: EsphomeConnector + Clone,
 {
     let prefix = config.owned_prefix.trim_end_matches('/').to_string();
-    let topology = Arc::new(RwLock::new(Topology::default()));
-    let command_slot: Arc<Mutex<Option<CommandSender>>> = Arc::new(Mutex::new(None));
+    let (publish, sessions) = watch::channel(None);
+    let mounts = Mounts {
+        paths: watch::channel(Arc::new(HashSet::new())).0,
+        words: Arc::default(),
+    };
+    let frame = move |sender, msg_type, payload| Outbound {
+        sender,
+        msg_type,
+        payload,
+        timeout: config.request_timeout,
+    };
 
     let light_glob = format!("{prefix}/light/*");
     let switch_glob = format!("{prefix}/switch/*");
@@ -407,10 +436,6 @@ where
     let number_glob = format!("{prefix}/number/*");
     let select_glob = format!("{prefix}/select/*");
     let siren_glob = format!("{prefix}/siren/*");
-
-    let run_cfg = config.clone();
-    let run_topology = Arc::clone(&topology);
-    let run_slot = Arc::clone(&command_slot);
 
     let app = AdapterApp::builder(&config.adapter_name, &config.owned_prefix)?
         .version(env!("CARGO_PKG_VERSION"))
@@ -439,14 +464,11 @@ where
         .bidirectional_typed_schema::<standard::ThermostatState>()
         // Light Things accept switch@1, brightness@1 and color_temp@1.
         .on_request_typed::<standard::SwitchState, _, _>(&light_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Light);
                 async move {
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    let (entity, sender) = target?;
                     let command = LightCommand {
                         key: entity.key,
                         state: Some(desired.on),
@@ -462,7 +484,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::LIGHT_COMMAND_REQUEST, command.encode()),
                         vec![expect(&switch_state)?, expect(&brightness)?],
                         Confirmation::FromDevice,
                     )
@@ -472,15 +494,12 @@ where
             }
         })?
         .on_request_typed::<standard::BrightnessState, _, _>(&light_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Light);
                 async move {
                     let level = validate_unit_interval(desired.level, "brightness level")?;
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    let (entity, sender) = target?;
                     let on = level > 0.0;
                     let command = LightCommand {
                         key: entity.key,
@@ -494,7 +513,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::LIGHT_COMMAND_REQUEST, command.encode()),
                         vec![expect(&brightness)?, expect(&standard::SwitchState { on })?],
                         Confirmation::FromDevice,
                     )
@@ -504,15 +523,12 @@ where
             }
         })?
         .on_request_typed::<standard::ColorTempState, _, _>(&light_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Light);
                 async move {
                     let (kelvin, mireds) = validate_color_temperature(&desired)?;
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    let (entity, sender) = target?;
                     let (kelvin, mireds) = clamp_to_light_range(&entity.meta, kelvin, mireds);
                     let command = LightCommand {
                         key: entity.key,
@@ -529,7 +545,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::LIGHT_COMMAND_REQUEST, command.encode()),
                         vec![expect(&confirmed)?],
                         Confirmation::FromDevice,
                     )
@@ -540,15 +556,11 @@ where
         })?
         // Switch Things accept switch@1 only.
         .on_request_typed::<standard::SwitchState, _, _>(&switch_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Switch);
                 async move {
-                    let entity =
-                        require_entity(&topology, req.path().as_str(), EntityKind::Switch)?;
+                    let (entity, sender) = target?;
                     let command = SwitchCommand {
                         key: entity.key,
                         state: desired.on,
@@ -557,12 +569,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(
-                            &slot,
-                            msg::SWITCH_COMMAND_REQUEST,
-                            command.encode(),
-                            timeout,
-                        ),
+                        frame(sender, msg::SWITCH_COMMAND_REQUEST, command.encode()),
                         vec![expect(&confirmed)?],
                         Confirmation::FromDevice,
                     )
@@ -573,14 +580,11 @@ where
         })?
         // Cover Things accept only `cover@1` (SafetyClass::Critical).
         .on_request_typed::<standard::CoverState, _, _>(&cover_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Cover);
                 async move {
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Cover)?;
+                    let (entity, sender) = target?;
                     if !req.schema().as_str().eq("cover@1") {
                         return Err(SdkError::handler(
                             "unsupported_schema",
@@ -604,7 +608,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::COVER_COMMAND_REQUEST, encoded, timeout),
+                        frame(sender, msg::COVER_COMMAND_REQUEST, encoded),
                         vec![expect(&confirmed)?],
                         Confirmation::UnlessDeviceSpoke,
                     )
@@ -615,15 +619,11 @@ where
         })?
         // Climate Things accept only `thermostat@1`.
         .on_request_typed::<standard::ThermostatState, _, _>(&climate_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Climate);
                 async move {
-                    let entity =
-                        require_entity(&topology, req.path().as_str(), EntityKind::Climate)?;
+                    let (entity, sender) = target?;
                     let command = build_climate_command(entity.key, &desired)?;
                     let encoded = command.encode();
 
@@ -643,7 +643,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::CLIMATE_COMMAND_REQUEST, encoded, timeout),
+                        frame(sender, msg::CLIMATE_COMMAND_REQUEST, encoded),
                         vec![expect(&confirmed)?],
                         Confirmation::FromDevice,
                     )
@@ -654,12 +654,9 @@ where
         })?
         // Button Things accept `button.press@1` press requests.
         .on_request_typed::<ButtonPress, _, _>(&button_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Button);
                 async move {
                     if !desired.pressed {
                         return Err(SdkError::handler(
@@ -667,20 +664,14 @@ where
                             "button.press@1 requests must set pressed = true",
                         ));
                     }
-                    let entity =
-                        require_entity(&topology, req.path().as_str(), EntityKind::Button)?;
+                    let (entity, sender) = target?;
                     let command = ButtonCommand { key: entity.key };
                     let confirmed = ButtonPress { pressed: true };
                     // A button has no state for the node to push back.
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(
-                            &slot,
-                            msg::BUTTON_COMMAND_REQUEST,
-                            command.encode(),
-                            timeout,
-                        ),
+                        frame(sender, msg::BUTTON_COMMAND_REQUEST, command.encode()),
                         vec![expect(&confirmed)?],
                         Confirmation::UnlessDeviceSpoke,
                     )
@@ -691,14 +682,11 @@ where
         })?
         // Light Things with RGB channels accept color@1.
         .on_request_typed::<ColorState, _, _>(&light_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Light);
                 async move {
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Light)?;
+                    let (entity, sender) = target?;
                     if !entity.meta.light_supports_rgb() {
                         return Err(SdkError::handler(
                             "unsupported_color",
@@ -729,7 +717,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::LIGHT_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::LIGHT_COMMAND_REQUEST, command.encode()),
                         vec![expect(&wanted)?],
                         Confirmation::FromDevice,
                     )
@@ -740,14 +728,11 @@ where
         })?
         // Fan Things accept switch@1 and fan@1.
         .on_request_typed::<standard::SwitchState, _, _>(&fan_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Fan);
                 async move {
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Fan)?;
+                    let (entity, sender) = target?;
                     let command = FanCommand {
                         key: entity.key,
                         state: Some(desired.on),
@@ -757,7 +742,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::FAN_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::FAN_COMMAND_REQUEST, command.encode()),
                         vec![expect(&confirmed)?],
                         Confirmation::FromDevice,
                     )
@@ -767,14 +752,11 @@ where
             }
         })?
         .on_request_typed::<FanState, _, _>(&fan_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Fan);
                 async move {
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Fan)?;
+                    let (entity, sender) = target?;
                     let (command, confirmed) = build_fan_command(&entity, &desired)?;
                     let mut expected = vec![expect(&confirmed)?];
                     if let Some(on) = confirmed.on {
@@ -783,7 +765,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::FAN_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::FAN_COMMAND_REQUEST, command.encode()),
                         expected,
                         Confirmation::FromDevice,
                     )
@@ -794,14 +776,11 @@ where
         })?
         // Lock Things accept only `lock@1` (SafetyClass::Critical), answered by the device.
         .on_request_typed::<LockState, _, _>(&lock_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Lock);
                 async move {
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Lock)?;
+                    let (entity, sender) = target?;
                     if req.schema().as_str() != standard::lock().as_str() {
                         return Err(SdkError::handler(
                             "unsupported_schema",
@@ -835,7 +814,7 @@ where
                     };
                     let said = command_critical(
                         &entity,
-                        Outbound::new(&slot, msg::LOCK_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::LOCK_COMMAND_REQUEST, command.encode()),
                         standard::lock(),
                         |said| said.get("state").and_then(Value::as_str) == Some(target),
                         |said| {
@@ -850,14 +829,11 @@ where
         })?
         // Valve Things accept only `valve@1` (SafetyClass::Critical), answered by the device.
         .on_request_typed::<ValveState, _, _>(&valve_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Valve);
                 async move {
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Valve)?;
+                    let (entity, sender) = target?;
                     if req.schema().as_str() != standard::valve().as_str() {
                         return Err(SdkError::handler(
                             "unsupported_schema",
@@ -868,7 +844,7 @@ where
                     let target = command.position.map(f64::from);
                     let said = command_critical(
                         &entity,
-                        Outbound::new(&slot, msg::VALVE_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::VALVE_COMMAND_REQUEST, command.encode()),
                         standard::valve(),
                         move |said| valve_settled(said, target),
                         |_| false,
@@ -880,15 +856,11 @@ where
         })?
         // Number Things accept `number@1`, clamped and snapped to the device's range.
         .on_request_typed::<NumberValue, _, _>(&number_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Number);
                 async move {
-                    let entity =
-                        require_entity(&topology, req.path().as_str(), EntityKind::Number)?;
+                    let (entity, sender) = target?;
                     let (min, max, step) = number_bounds(&entity.meta);
                     let value =
                         convert::snap_number(desired.value, min, max, step).ok_or_else(|| {
@@ -902,12 +874,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(
-                            &slot,
-                            msg::NUMBER_COMMAND_REQUEST,
-                            command.encode(),
-                            timeout,
-                        ),
+                        frame(sender, msg::NUMBER_COMMAND_REQUEST, command.encode()),
                         vec![expect(&confirmed)?],
                         Confirmation::FromDevice,
                     )
@@ -918,15 +885,11 @@ where
         })?
         // Select Things accept `select@1` naming one of the advertised options.
         .on_request_typed::<SelectOption, _, _>(&select_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Select);
                 async move {
-                    let entity =
-                        require_entity(&topology, req.path().as_str(), EntityKind::Select)?;
+                    let (entity, sender) = target?;
                     let options = select_options(&entity.meta);
                     let option = convert::select_option(&options, &desired.option)
                         .ok_or_else(|| {
@@ -950,12 +913,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(
-                            &slot,
-                            msg::SELECT_COMMAND_REQUEST,
-                            command.encode(),
-                            timeout,
-                        ),
+                        frame(sender, msg::SELECT_COMMAND_REQUEST, command.encode()),
                         vec![expect(&confirmed)?],
                         Confirmation::FromDevice,
                     )
@@ -966,14 +924,11 @@ where
         })?
         // Siren Things accept switch@1.
         .on_request_typed::<standard::SwitchState, _, _>(&siren_glob, {
-            let topology = Arc::clone(&topology);
-            let slot = Arc::clone(&command_slot);
-            let timeout = config.request_timeout;
+            let sessions = sessions.clone();
             move |req, desired| {
-                let topology = Arc::clone(&topology);
-                let slot = Arc::clone(&slot);
+                let target = require_entity(&sessions, &req, EntityKind::Siren);
                 async move {
-                    let entity = require_entity(&topology, req.path().as_str(), EntityKind::Siren)?;
+                    let (entity, sender) = target?;
                     let command = SirenCommand {
                         key: entity.key,
                         state: Some(desired.on),
@@ -983,7 +938,7 @@ where
                     command_entity(
                         &req,
                         &entity,
-                        Outbound::new(&slot, msg::SIREN_COMMAND_REQUEST, command.encode(), timeout),
+                        frame(sender, msg::SIREN_COMMAND_REQUEST, command.encode()),
                         vec![expect(&confirmed)?],
                         Confirmation::FromDevice,
                     )
@@ -994,9 +949,9 @@ where
         })?
         .on_run(move |rt| {
             let connector = connector.clone();
-            let topology = Arc::clone(&run_topology);
-            let slot = Arc::clone(&run_slot);
-            let cfg = run_cfg.clone();
+            let publish = publish.clone();
+            let cfg = config.clone();
+            let mounts = mounts.clone();
             async move {
                 let mut shutdown = rt.shutdown();
                 let mut backoff = cfg.initial_backoff;
@@ -1009,10 +964,7 @@ where
                     match connector.connect().await {
                         Ok(mut transport) => {
                             rt.connected();
-                            let (tx, rx) =
-                                mpsc::channel::<OutboundCommand>(COMMAND_CHANNEL_CAPACITY);
-
-                            match run_session(&mut transport, &rt, &topology, &cfg, &slot, tx, rx)
+                            match run_session(&mut transport, &rt, &mounts, &cfg, &publish)
                                 .await
                             {
                                 Ok(()) => {
@@ -1024,9 +976,6 @@ where
                                     rt.not_connected(&err);
                                 }
                             }
-                            // Belt and braces: a failed session must never leave a
-                            // stale sender behind for the next connection attempt.
-                            *slot.lock() = None;
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "ESPHome connection attempt failed");
@@ -1050,7 +999,6 @@ where
                     }
                 }
 
-                *slot.lock() = None;
                 Ok(())
             }
         })
@@ -1060,18 +1008,22 @@ where
 }
 
 fn require_entity(
-    topology: &RwLock<Topology>,
-    path: &str,
+    sessions: &watch::Receiver<Option<Arc<Topology>>>,
+    req: &RequestContext,
     expected: EntityKind,
-) -> SdkResult<MountedEntity> {
-    let guard = topology.read();
-    let id = *guard.key_by_path.get(path).ok_or_else(|| {
+) -> SdkResult<(Arc<MountedEntity>, CommandSender)> {
+    let topology = sessions
+        .borrow()
+        .clone()
+        .ok_or_else(|| SdkError::Disconnected("ESPHome session is not connected".to_string()))?;
+    let path = req.path().as_str();
+    let id = *topology.key_by_path.get(path).ok_or_else(|| {
         SdkError::handler(
             "unknown_entity",
             format!("no ESPHome entity is mounted at '{path}'"),
         )
     })?;
-    let entity = guard.by_key.get(&id).cloned().ok_or_else(|| {
+    let entity = topology.by_key.get(&id).cloned().ok_or_else(|| {
         SdkError::handler(
             "unknown_entity",
             format!("ESPHome entity {} is no longer mounted", id.1),
@@ -1087,7 +1039,7 @@ fn require_entity(
             ),
         ));
     }
-    Ok(entity)
+    Ok((entity, topology.sender.clone()))
 }
 
 fn validate_unit_interval(value: f64, field: &str) -> SdkResult<f64> {
@@ -1495,27 +1447,11 @@ fn select_options(meta: &EntityMeta) -> Arc<[String]> {
 }
 
 /// One command frame to send, with where to send it and how long to wait.
-struct Outbound<'a> {
-    slot: &'a Mutex<Option<CommandSender>>,
+struct Outbound {
+    sender: CommandSender,
     msg_type: u32,
     payload: Vec<u8>,
     timeout: Duration,
-}
-
-impl<'a> Outbound<'a> {
-    fn new(
-        slot: &'a Mutex<Option<CommandSender>>,
-        msg_type: u32,
-        payload: Vec<u8>,
-        timeout: Duration,
-    ) -> Self {
-        Self {
-            slot,
-            msg_type,
-            payload,
-            timeout,
-        }
-    }
 }
 
 /// How a command's answer is decided.
@@ -1539,7 +1475,7 @@ fn expect<T: TypedSchema>(value: &T) -> SdkResult<(SchemaName, Value)> {
 async fn command_entity(
     req: &RequestContext,
     entity: &MountedEntity,
-    outbound: Outbound<'_>,
+    outbound: Outbound,
     expected: Vec<(SchemaName, Value)>,
     confirmation: Confirmation,
 ) -> SdkResult<()> {
@@ -1553,17 +1489,11 @@ async fn command_entity(
             .is_some_and(|said| agrees(&said, wanted))
     });
     let command = words.command_started(path);
-    dispatch_command(
-        outbound.slot,
-        outbound.msg_type,
-        outbound.payload,
-        outbound.timeout,
-    )
-    .await?;
+    let window = CONFIRM_WINDOW.min(outbound.timeout);
+    dispatch_command(outbound).await?;
 
     if confirmation == Confirmation::FromDevice && !unchanged {
         if let Some((schema, wanted)) = expected.first() {
-            let window = CONFIRM_WINDOW.min(outbound.timeout);
             match words
                 .device_word_after(path, schema.as_str(), command, window, |said| {
                     agrees(said, wanted)
@@ -1613,7 +1543,7 @@ async fn command_entity(
 /// the next word anyone sees.
 async fn command_critical(
     entity: &MountedEntity,
-    outbound: Outbound<'_>,
+    outbound: Outbound,
     schema: SchemaName,
     settled: impl Fn(&Value) -> bool,
     refused: impl Fn(&Value) -> bool,
@@ -1625,13 +1555,7 @@ async fn command_critical(
         .filter(|said| settled(said));
     let command = words.command_started(path);
     let window = outbound.timeout;
-    dispatch_command(
-        outbound.slot,
-        outbound.msg_type,
-        outbound.payload,
-        outbound.timeout,
-    )
-    .await?;
+    dispatch_command(outbound).await?;
     // Already there: a node pushes nothing for a command that changes nothing.
     if let Some(said) = already {
         return Ok(said);
@@ -1662,16 +1586,13 @@ async fn command_critical(
     }
 }
 
-async fn dispatch_command(
-    slot: &Mutex<Option<CommandSender>>,
-    msg_type: u32,
-    payload: Vec<u8>,
-    timeout: Duration,
-) -> SdkResult<()> {
-    let sender = slot
-        .lock()
-        .clone()
-        .ok_or_else(|| SdkError::Disconnected("ESPHome session is not connected".to_string()))?;
+async fn dispatch_command(outbound: Outbound) -> SdkResult<()> {
+    let Outbound {
+        sender,
+        msg_type,
+        payload,
+        timeout,
+    } = outbound;
     let (reply, wait) = oneshot::channel();
     let deadline = tokio::time::Instant::now() + timeout;
 
@@ -1830,9 +1751,9 @@ impl<'a> DiscoveredEntity<'a> {
 
 fn mount_entity(
     rt: &AdapterRuntime,
-    topology: &RwLock<Topology>,
-    prefix: &str,
-    max_things: usize,
+    topology: &mut Topology,
+    mounts: &Mounts,
+    cfg: &EsphomeConfig,
     entity: DiscoveredEntity<'_>,
 ) -> SdkResult<()> {
     let DiscoveredEntity {
@@ -1856,19 +1777,16 @@ fn mount_entity(
     }
     let id = Topology::id_of(kind, key);
 
-    let mut path = format!("{prefix}/{}/{}", kind.directory(), segment);
+    let mut path = cfg.entity_path(kind.directory(), &segment);
+    if let Some(existing) = topology.by_key.get(&id) {
+        path = existing.path.clone();
+    }
+    if topology
+        .key_by_path
+        .get(&path)
+        .is_some_and(|existing| *existing != id)
     {
-        let guard = topology.read();
-        if let Some(existing) = guard.by_key.get(&id) {
-            path = existing.path.clone();
-        }
-        if guard
-            .key_by_path
-            .get(&path)
-            .is_some_and(|existing| *existing != id)
-        {
-            path = format!("{path}-{key:08x}");
-        }
+        path = format!("{path}-{key:08x}");
     }
 
     let (emitted, accepted) = entity_schemas(kind, unit.as_deref(), device_class.as_deref(), &meta);
@@ -1878,25 +1796,24 @@ fn mount_entity(
             // Lifetime cap: even across reconnects a peer may not keep growing the
             // process's Thing set forever, so a rogue or malicious node cannot OOM
             // the Adapter by advertising an unbounded entity list.
-            {
-                let mut guard = topology.write();
-                if guard.mounted_total >= max_things {
-                    return Err(SdkError::Protocol(format!(
-                        "ESPHome node exceeded the {max_things}-Thing mount cap"
-                    )));
-                }
-                guard.mounted_total += 1;
+            // The node metadata Thing is mounted separately from these entity paths.
+            let max_things = cfg.max_entities;
+            mounts.paths.send_if_modified(|paths| {
+                paths.len() < max_things && Arc::make_mut(paths).insert(path.clone())
+            });
+            if !mounts.paths.borrow().contains(&path) {
+                return Err(SdkError::Protocol(format!(
+                    "ESPHome node exceeded the {max_things}-Thing mount cap"
+                )));
             }
             rt.mount_thing(&path, emitted, accepted)?
         }
     };
 
-    let mut guard = topology.write();
-    let words = Arc::clone(&guard.words);
-    guard.key_by_path.insert(path.clone(), id);
-    guard.by_key.insert(
+    topology.key_by_path.insert(path.clone(), id);
+    topology.by_key.insert(
         id,
-        MountedEntity {
+        Arc::new(MountedEntity {
             key,
             kind,
             path,
@@ -1904,8 +1821,8 @@ fn mount_entity(
             unit,
             device_class,
             meta,
-            words,
-        },
+            words: Arc::clone(&mounts.words),
+        }),
     );
     Ok(())
 }
@@ -1978,11 +1895,9 @@ async fn request_reply(
 async fn run_session(
     transport: &mut Box<dyn FrameTransport>,
     rt: &AdapterRuntime,
-    topology: &Arc<RwLock<Topology>>,
+    mounts: &Mounts,
     cfg: &EsphomeConfig,
-    commands_tx: &Mutex<Option<CommandSender>>,
-    sender: CommandSender,
-    commands: mpsc::Receiver<OutboundCommand>,
+    publish: &watch::Sender<Option<Arc<Topology>>>,
 ) -> SdkResult<()> {
     // 1. Hello handshake.
     let hello = HelloRequest {
@@ -2069,13 +1984,14 @@ async fn run_session(
     };
     node_handle.emit_typed(&node_info)?;
 
-    // 4. Entity discovery (also re-run on every reconnect to resync).
-    {
-        let mut guard = topology.write();
-        guard.by_key.clear();
-        guard.key_by_path.clear();
-    }
-    discover_entities(transport, rt, topology, cfg).await?;
+    // 4. Each discovery builds fresh routes, retaining the lifetime mount budget.
+    let (sender, commands) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+    let mut topology = Topology {
+        by_key: HashMap::new(),
+        key_by_path: HashMap::new(),
+        sender,
+    };
+    discover_entities(transport, rt, &mut topology, mounts, cfg).await?;
 
     // 5. Subscribe to live state pushes.
     send_frame_with_timeout(
@@ -2086,17 +2002,14 @@ async fn run_session(
     )
     .await?;
 
-    // 6. Only now, once the session is fully live, publish the command sender.
-    //    Handlers that fire during handshake/discovery get "not connected" rather
-    //    than queueing a frame that would land on the wire minutes later.
-    *commands_tx.lock() = Some(sender);
-
-    let result = live_loop(transport, rt, topology, cfg, commands).await;
-
-    // 7. Clear the sender immediately so late Requests fail fast instead of
-    //    queueing against a dead session.
-    *commands_tx.lock() = None;
-    result
+    // 6. Handlers can only see complete routes after subscribing. Old senders
+    // cannot enqueue commands on a later connection.
+    let live = LiveSession {
+        topology: Arc::new(topology),
+        publish,
+    };
+    publish.send_replace(Some(Arc::clone(&live.topology)));
+    live_loop(transport, rt, &live.topology, cfg, commands).await
 }
 
 fn ensure_discovery_budget(discovered: usize, max_entities: usize) -> SdkResult<()> {
@@ -2111,7 +2024,8 @@ fn ensure_discovery_budget(discovered: usize, max_entities: usize) -> SdkResult<
 async fn discover_entities(
     transport: &mut Box<dyn FrameTransport>,
     rt: &AdapterRuntime,
-    topology: &Arc<RwLock<Topology>>,
+    topology: &mut Topology,
+    mounts: &Mounts,
     cfg: &EsphomeConfig,
 ) -> SdkResult<()> {
     send_frame_with_timeout(
@@ -2122,8 +2036,13 @@ async fn discover_entities(
     )
     .await?;
     let deadline = tokio::time::Instant::now() + cfg.discovery_timeout;
-    let prefix = cfg.owned_prefix.trim_end_matches('/').to_string();
     let mut discovered = 0usize;
+    let mut admit = |entity: DiscoveredEntity<'_>| -> SdkResult<()> {
+        ensure_discovery_budget(discovered, cfg.max_entities)?;
+        mount_entity(rt, topology, mounts, cfg, entity)?;
+        discovered += 1;
+        Ok(())
+    };
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2161,151 +2080,49 @@ async fn discover_entities(
             }
             msg::LIST_ENTITIES_LIGHT_RESPONSE => {
                 let info = LightInfo::decode(&payload)?;
-                ensure_discovery_budget(discovered, cfg.max_entities)?;
-                mount_entity(
-                    rt,
-                    topology,
-                    &prefix,
-                    cfg.max_entities.saturating_add(1),
-                    DiscoveredEntity {
-                        key: info.base.key,
-                        kind: EntityKind::Light,
-                        object_id: &info.base.object_id,
-                        name: &info.base.name,
-                        unit: None,
-                        device_class: None,
-                        meta: EntityMeta::Light {
-                            supports_rgb: info.supports_rgb(),
-                            min_mireds: info.min_mireds,
-                            max_mireds: info.max_mireds,
-                        },
+                admit(DiscoveredEntity {
+                    meta: EntityMeta::Light {
+                        supports_rgb: info.supports_rgb(),
+                        min_mireds: info.min_mireds,
+                        max_mireds: info.max_mireds,
                     },
-                )?;
-                discovered += 1;
+                    ..DiscoveredEntity::new(EntityKind::Light, &info.base)
+                })?;
             }
             msg::LIST_ENTITIES_SWITCH_RESPONSE => {
                 let info = SwitchInfo::decode(&payload)?;
-                ensure_discovery_budget(discovered, cfg.max_entities)?;
-                mount_entity(
-                    rt,
-                    topology,
-                    &prefix,
-                    cfg.max_entities.saturating_add(1),
-                    DiscoveredEntity {
-                        key: info.base.key,
-                        kind: EntityKind::Switch,
-                        object_id: &info.base.object_id,
-                        name: &info.base.name,
-                        unit: None,
-                        device_class: None,
-                        meta: EntityMeta::Plain,
-                    },
-                )?;
-                discovered += 1;
+                admit(DiscoveredEntity::new(EntityKind::Switch, &info.base))?;
             }
             msg::LIST_ENTITIES_SENSOR_RESPONSE => {
                 let info = SensorInfo::decode(&payload)?;
-                ensure_discovery_budget(discovered, cfg.max_entities)?;
-                mount_entity(
-                    rt,
-                    topology,
-                    &prefix,
-                    cfg.max_entities.saturating_add(1),
-                    DiscoveredEntity {
-                        key: info.base.key,
-                        kind: EntityKind::Sensor,
-                        object_id: &info.base.object_id,
-                        name: &info.base.name,
-                        unit: non_empty(&info.unit_of_measurement),
-                        device_class: non_empty(&info.device_class),
-                        meta: EntityMeta::Plain,
-                    },
-                )?;
-                discovered += 1;
+                admit(DiscoveredEntity {
+                    unit: non_empty(&info.unit_of_measurement),
+                    device_class: non_empty(&info.device_class),
+                    ..DiscoveredEntity::new(EntityKind::Sensor, &info.base)
+                })?;
             }
             msg::LIST_ENTITIES_BINARY_SENSOR_RESPONSE => {
                 let info = BinarySensorInfo::decode(&payload)?;
-                ensure_discovery_budget(discovered, cfg.max_entities)?;
-                mount_entity(
-                    rt,
-                    topology,
-                    &prefix,
-                    cfg.max_entities.saturating_add(1),
-                    DiscoveredEntity {
-                        key: info.base.key,
-                        kind: EntityKind::BinarySensor,
-                        object_id: &info.base.object_id,
-                        name: &info.base.name,
-                        unit: None,
-                        device_class: non_empty(&info.device_class),
-                        meta: EntityMeta::Plain,
-                    },
-                )?;
-                discovered += 1;
+                admit(DiscoveredEntity {
+                    device_class: non_empty(&info.device_class),
+                    ..DiscoveredEntity::new(EntityKind::BinarySensor, &info.base)
+                })?;
             }
             msg::LIST_ENTITIES_CLIMATE_RESPONSE => {
                 let info = ClimateInfo::decode(&payload)?;
-                ensure_discovery_budget(discovered, cfg.max_entities)?;
-                mount_entity(
-                    rt,
-                    topology,
-                    &prefix,
-                    cfg.max_entities.saturating_add(1),
-                    DiscoveredEntity {
-                        key: info.base.key,
-                        kind: EntityKind::Climate,
-                        object_id: &info.base.object_id,
-                        name: &info.base.name,
-                        unit: None,
-                        device_class: None,
-                        meta: EntityMeta::Plain,
-                    },
-                )?;
-                discovered += 1;
+                admit(DiscoveredEntity::new(EntityKind::Climate, &info.base))?;
             }
             msg::LIST_ENTITIES_COVER_RESPONSE => {
                 let info = CoverInfo::decode(&payload)?;
-                ensure_discovery_budget(discovered, cfg.max_entities)?;
-                mount_entity(
-                    rt,
-                    topology,
-                    &prefix,
-                    cfg.max_entities.saturating_add(1),
-                    DiscoveredEntity {
-                        key: info.base.key,
-                        kind: EntityKind::Cover,
-                        object_id: &info.base.object_id,
-                        name: &info.base.name,
-                        unit: None,
-                        device_class: non_empty(&info.device_class),
-                        meta: EntityMeta::Plain,
-                    },
-                )?;
-                discovered += 1;
+                admit(DiscoveredEntity::new(EntityKind::Cover, &info.base))?;
             }
             msg::LIST_ENTITIES_BUTTON_RESPONSE => {
                 let info = ButtonInfo::decode(&payload)?;
-                ensure_discovery_budget(discovered, cfg.max_entities)?;
-                mount_entity(
-                    rt,
-                    topology,
-                    &prefix,
-                    cfg.max_entities.saturating_add(1),
-                    DiscoveredEntity {
-                        key: info.base.key,
-                        kind: EntityKind::Button,
-                        object_id: &info.base.object_id,
-                        name: &info.base.name,
-                        unit: None,
-                        device_class: non_empty(&info.device_class),
-                        meta: EntityMeta::Plain,
-                    },
-                )?;
-                discovered += 1;
+                admit(DiscoveredEntity::new(EntityKind::Button, &info.base))?;
             }
             msg::LIST_ENTITIES_FAN_RESPONSE => {
                 let info = FanInfo::decode(&payload)?;
-                let entity = DiscoveredEntity {
+                admit(DiscoveredEntity {
                     meta: EntityMeta::Fan {
                         supports_speed: info.supports_speed,
                         speed_count: info.supported_speed_count,
@@ -2313,34 +2130,31 @@ async fn discover_entities(
                         supports_direction: info.supports_direction,
                     },
                     ..DiscoveredEntity::new(EntityKind::Fan, &info.base)
-                };
-                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+                })?;
             }
             msg::LIST_ENTITIES_LOCK_RESPONSE => {
                 let info = LockInfo::decode(&payload)?;
-                let entity = DiscoveredEntity {
+                admit(DiscoveredEntity {
                     meta: EntityMeta::Lock {
                         requires_code: info.requires_code,
                     },
                     ..DiscoveredEntity::new(EntityKind::Lock, &info.base)
-                };
-                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+                })?;
             }
             msg::LIST_ENTITIES_VALVE_RESPONSE => {
                 let info = ValveInfo::decode(&payload)?;
-                let entity = DiscoveredEntity {
+                admit(DiscoveredEntity {
                     device_class: non_empty(&info.device_class),
                     meta: EntityMeta::Valve {
                         supports_position: info.supports_position,
                         supports_stop: info.supports_stop,
                     },
                     ..DiscoveredEntity::new(EntityKind::Valve, &info.base)
-                };
-                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+                })?;
             }
             msg::LIST_ENTITIES_NUMBER_RESPONSE => {
                 let info = NumberInfo::decode(&payload)?;
-                let entity = DiscoveredEntity {
+                admit(DiscoveredEntity {
                     unit: non_empty(&info.unit_of_measurement),
                     device_class: non_empty(&info.device_class),
                     meta: EntityMeta::Number {
@@ -2349,31 +2163,27 @@ async fn discover_entities(
                         step: info.step,
                     },
                     ..DiscoveredEntity::new(EntityKind::Number, &info.base)
-                };
-                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+                })?;
             }
             msg::LIST_ENTITIES_SELECT_RESPONSE => {
                 let info = SelectInfo::decode(&payload)?;
-                let entity = DiscoveredEntity {
+                admit(DiscoveredEntity {
                     meta: EntityMeta::Select {
-                        options: Arc::from(info.options.clone()),
+                        options: Arc::from(info.options),
                     },
                     ..DiscoveredEntity::new(EntityKind::Select, &info.base)
-                };
-                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+                })?;
             }
             msg::LIST_ENTITIES_TEXT_SENSOR_RESPONSE => {
                 let info = TextSensorInfo::decode(&payload)?;
-                let entity = DiscoveredEntity {
+                admit(DiscoveredEntity {
                     device_class: non_empty(&info.device_class),
                     ..DiscoveredEntity::new(EntityKind::TextSensor, &info.base)
-                };
-                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+                })?;
             }
             msg::LIST_ENTITIES_SIREN_RESPONSE => {
                 let info = SirenInfo::decode(&payload)?;
-                let entity = DiscoveredEntity::new(EntityKind::Siren, &info.base);
-                admit(rt, topology, cfg, &prefix, &mut discovered, entity)?;
+                admit(DiscoveredEntity::new(EntityKind::Siren, &info.base))?;
             }
             _ => {}
         }
@@ -2381,34 +2191,6 @@ async fn discover_entities(
 
     tracing::debug!(entities = discovered, "ESPHome discovery completed");
     Ok(())
-}
-
-/// Counts one discovered entity against the budget and mounts it.
-fn admit(
-    rt: &AdapterRuntime,
-    topology: &RwLock<Topology>,
-    cfg: &EsphomeConfig,
-    prefix: &str,
-    discovered: &mut usize,
-    entity: DiscoveredEntity<'_>,
-) -> SdkResult<()> {
-    ensure_discovery_budget(*discovered, cfg.max_entities)?;
-    mount_entity(
-        rt,
-        topology,
-        prefix,
-        cfg.max_entities.saturating_add(1),
-        entity,
-    )?;
-    *discovered += 1;
-    Ok(())
-}
-
-enum SessionEvent {
-    Shutdown,
-    Idle,
-    Command(Option<OutboundCommand>),
-    Frame(SdkResult<Option<(u32, Vec<u8>)>>),
 }
 
 /// A queued command is stale when nobody is waiting for it any more or its
@@ -2423,7 +2205,7 @@ fn command_is_stale(
 async fn live_loop(
     transport: &mut Box<dyn FrameTransport>,
     rt: &AdapterRuntime,
-    topology: &RwLock<Topology>,
+    topology: &Topology,
     cfg: &EsphomeConfig,
     mut commands: mpsc::Receiver<OutboundCommand>,
 ) -> SdkResult<()> {
@@ -2432,32 +2214,15 @@ async fn live_loop(
     loop {
         // The receive future buffers partial frames inside the transport, so it is
         // safe to cancel it whenever a command needs the write half.
-        let event = tokio::select! {
+        tokio::select! {
             biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    SessionEvent::Shutdown
-                } else {
-                    continue;
+                    return Ok(());
                 }
             }
-            command = commands.recv() => SessionEvent::Command(command),
-            frame = tokio::time::timeout(cfg.keepalive_interval, transport.recv_frame()) => {
-                match frame {
-                    Ok(result) => SessionEvent::Frame(result),
-                    Err(_) => SessionEvent::Idle,
-                }
-            }
-        };
-
-        match event {
-            SessionEvent::Shutdown => return Ok(()),
-            SessionEvent::Idle => {
-                send_frame_with_timeout(transport, msg::PING_REQUEST, &[], cfg.request_timeout)
-                    .await?;
-            }
-            SessionEvent::Command(None) => return Ok(()),
-            SessionEvent::Command(Some(command)) => {
+            command = commands.recv() => {
+                let Some(command) = command else { return Ok(()) };
                 // A command whose requester already gave up must never actuate.
                 if command_is_stale(&command.reply, command.deadline) {
                     let _ = command.reply.send(Err(SdkError::Timeout(
@@ -2484,9 +2249,13 @@ async fn live_loop(
                     ));
                 }
             }
-            SessionEvent::Frame(Ok(None)) => return Ok(()),
-            SessionEvent::Frame(Err(err)) => return Err(err),
-            SessionEvent::Frame(Ok(Some((msg_type, payload)))) => {
+            frame = tokio::time::timeout(cfg.keepalive_interval, transport.recv_frame()) => {
+                let Ok(frame) = frame else {
+                    send_frame_with_timeout(transport, msg::PING_REQUEST, &[], cfg.request_timeout)
+                        .await?;
+                    continue;
+                };
+                let Some((msg_type, payload)) = frame? else { return Ok(()) };
                 if !handle_live_frame(transport, topology, msg_type, &payload, cfg).await? {
                     return Ok(());
                 }
@@ -2497,7 +2266,7 @@ async fn live_loop(
 
 async fn handle_live_frame(
     transport: &mut Box<dyn FrameTransport>,
-    topology: &RwLock<Topology>,
+    topology: &Topology,
     msg_type: u32,
     payload: &[u8],
     cfg: &EsphomeConfig,
@@ -2540,16 +2309,15 @@ async fn handle_live_frame(
     }
 }
 
-fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> SdkResult<()> {
+fn emit_state(topology: &Topology, msg_type: u32, payload: &[u8]) -> SdkResult<()> {
     match msg_type {
         msg::SENSOR_STATE_RESPONSE => {
             let update = SensorStateUpdate::decode(payload)?;
             if update.missing_state {
                 return Ok(());
             }
-            let entity = topology.read().entity(EntityKind::Sensor, update.key);
-            if let Some(entity) = entity {
-                emit_sensor(&entity, update.state);
+            if let Some(entity) = topology.entity(EntityKind::Sensor, update.key) {
+                emit_sensor(entity, update.state);
             }
         }
         msg::BINARY_SENSOR_STATE_RESPONSE => {
@@ -2557,9 +2325,8 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
             if update.missing_state {
                 return Ok(());
             }
-            let entity = topology.read().entity(EntityKind::BinarySensor, update.key);
-            if let Some(entity) = entity {
-                emit_binary_sensor(&entity, update.state);
+            if let Some(entity) = topology.entity(EntityKind::BinarySensor, update.key) {
+                emit_binary_sensor(entity, update.state);
             }
         }
         msg::SWITCH_STATE_RESPONSE => {
@@ -2567,8 +2334,7 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
             if update.missing_state {
                 return Ok(());
             }
-            let entity = topology.read().entity(EntityKind::Switch, update.key);
-            if let Some(entity) = entity {
+            if let Some(entity) = topology.entity(EntityKind::Switch, update.key) {
                 entity.say(&standard::SwitchState { on: update.state });
             }
         }
@@ -2577,16 +2343,14 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
             if update.missing_state {
                 return Ok(());
             }
-            let entity = topology.read().entity(EntityKind::Light, update.key);
-            if let Some(entity) = entity {
-                emit_light(&entity, &update);
+            if let Some(entity) = topology.entity(EntityKind::Light, update.key) {
+                emit_light(entity, &update);
             }
         }
         msg::COVER_STATE_RESPONSE => {
             let update = CoverStateUpdate::decode(payload)?;
-            let entity = topology.read().entity(EntityKind::Cover, update.key);
-            if let Some(entity) = entity {
-                emit_cover(&entity, &update);
+            if let Some(entity) = topology.entity(EntityKind::Cover, update.key) {
+                emit_cover(entity, &update);
             }
         }
         msg::CLIMATE_STATE_RESPONSE => {
@@ -2594,29 +2358,27 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
             if update.missing_state {
                 return Ok(());
             }
-            let entity = topology.read().entity(EntityKind::Climate, update.key);
-            if let Some(entity) = entity {
-                emit_climate(&entity, &update);
+            if let Some(entity) = topology.entity(EntityKind::Climate, update.key) {
+                emit_climate(entity, &update);
             }
         }
         msg::FAN_STATE_RESPONSE => {
             let update = FanStateUpdate::decode(payload)?;
-            let entity = topology.read().entity(EntityKind::Fan, update.key);
-            if let Some(entity) = entity {
+            if let Some(entity) = topology.entity(EntityKind::Fan, update.key) {
                 entity.say(&standard::SwitchState { on: update.state });
                 entity.say(&fan_state_from_update(&entity.meta, &update));
             }
         }
         msg::LOCK_STATE_RESPONSE => {
             let update = LockStateUpdate::decode(payload)?;
-            let entity = topology.read().entity(EntityKind::Lock, update.key);
+            let entity = topology.entity(EntityKind::Lock, update.key);
             if let (Some(entity), Some(state)) = (entity, lock_state_from_update(&update)) {
                 entity.say(&state);
             }
         }
         msg::VALVE_STATE_RESPONSE => {
             let update = ValveStateUpdate::decode(payload)?;
-            let entity = topology.read().entity(EntityKind::Valve, update.key);
+            let entity = topology.entity(EntityKind::Valve, update.key);
             if let (Some(entity), Some(state)) = (entity, valve_state_from_update(&update)) {
                 entity.say(&state);
             }
@@ -2626,10 +2388,9 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
             if update.missing_state || !update.state.is_finite() {
                 return Ok(());
             }
-            let entity = topology.read().entity(EntityKind::Number, update.key);
-            if let Some(entity) = entity {
+            if let Some(entity) = topology.entity(EntityKind::Number, update.key) {
                 let value = convert::round_to(f64::from(update.state), 6);
-                entity.say(&number_value(&entity, value));
+                entity.say(&number_value(entity, value));
             }
         }
         msg::SELECT_STATE_RESPONSE => {
@@ -2637,8 +2398,7 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
             if update.missing_state {
                 return Ok(());
             }
-            let entity = topology.read().entity(EntityKind::Select, update.key);
-            if let Some(entity) = entity {
+            if let Some(entity) = topology.entity(EntityKind::Select, update.key) {
                 entity.say(&SelectOption {
                     option: update.state,
                     options: select_options(&entity.meta).to_vec(),
@@ -2650,8 +2410,7 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
             if update.missing_state {
                 return Ok(());
             }
-            let entity = topology.read().entity(EntityKind::TextSensor, update.key);
-            if let Some(entity) = entity {
+            if let Some(entity) = topology.entity(EntityKind::TextSensor, update.key) {
                 entity.say(&TextSensorReading {
                     text: update.state,
                     device_class: entity.device_class.clone(),
@@ -2660,8 +2419,7 @@ fn emit_state(topology: &RwLock<Topology>, msg_type: u32, payload: &[u8]) -> Sdk
         }
         msg::SIREN_STATE_RESPONSE => {
             let update = SirenStateUpdate::decode(payload)?;
-            let entity = topology.read().entity(EntityKind::Siren, update.key);
-            if let Some(entity) = entity {
+            if let Some(entity) = topology.entity(EntityKind::Siren, update.key) {
                 entity.say(&standard::SwitchState { on: update.state });
             }
         }
@@ -3004,8 +2762,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stale_commands_are_dropped_before_they_can_actuate() {
+    #[tokio::test(start_paused = true)]
+    async fn stale_commands_are_dropped_before_they_can_actuate() {
         let (tx, rx) = oneshot::channel::<SdkResult<()>>();
         let future = tokio::time::Instant::now() + Duration::from_secs(5);
         assert!(!command_is_stale(&tx, future), "a live waiter is not stale");

@@ -11,7 +11,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Duration as ChronoDuration;
 use serde_json::{json, Value};
 use totem_adapter_helpers::config::{HelpersConfig, MAX_FANOUT_CONCURRENCY};
 use totem_adapter_helpers::counter::CounterConfig;
@@ -193,7 +193,7 @@ async fn group_fan_out_never_exceeds_the_concurrency_bound() {
     let member_refs: Vec<&str> = member_paths.iter().map(String::as_str).collect();
 
     let harness = TestHarness::new();
-    let (stub, stub_state, _principal) = common::stub_device_with_delay(
+    let (stub, mut stub_state, _principal) = common::stub_device_with_delay(
         "stub-devices",
         "/home/outside",
         &member_refs,
@@ -247,7 +247,7 @@ async fn forwarded_member_requests_preserve_the_callers_causality() {
     const GROUP: &str = "/helpers/all_lights";
 
     let harness = TestHarness::new();
-    let (stub, stub_state, _principal) =
+    let (stub, mut stub_state, _principal) =
         common::stub_device("stub-devices", "/home/outside", &[LAMP_A]).expect("stub builds");
     let app = common::helpers_app(HelpersConfig::new("/helpers").with_group(GroupConfig::new(
         GROUP,
@@ -299,7 +299,7 @@ async fn a_nested_group_fans_out_to_leaf_members_only() {
     const INNER: &str = "/helpers/porch_lights";
 
     let harness = TestHarness::new();
-    let (stub, stub_state, _principal) =
+    let (stub, mut stub_state, _principal) =
         common::stub_device("stub-devices", "/home/outside", &[LAMP_A]).expect("stub builds");
     let app = common::helpers_app(
         HelpersConfig::new("/helpers")
@@ -458,7 +458,7 @@ async fn an_implausible_future_tick_neither_fires_nor_wedges_a_timer() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::days(3650),
+        started.timestamp + ChronoDuration::days(3650),
         1,
     )
     .expect("tick emits");
@@ -476,7 +476,7 @@ async fn an_implausible_future_tick_neither_fires_nor_wedges_a_timer() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::seconds(120),
+        started.timestamp + ChronoDuration::seconds(120),
         2,
     )
     .expect("tick emits");
@@ -515,7 +515,7 @@ async fn an_implausible_future_tick_cannot_move_a_meter_cycle() {
     harness
         .emit(SOURCE, schemas::energy_kwh(), json!({ "kwh": 105.0 }))
         .expect("reading emits");
-    common::expect_fact_where(&harness, METER, schemas::utility_meter(), |p| {
+    let reading = common::expect_event_where(&harness, METER, schemas::utility_meter(), |p| {
         p["total"] == json!(5.0)
     })
     .await;
@@ -527,7 +527,7 @@ async fn an_implausible_future_tick_cannot_move_a_meter_cycle() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::days(3650),
+        reading.timestamp + ChronoDuration::days(3650),
         1,
     )
     .expect("tick emits");
@@ -544,7 +544,7 @@ async fn an_implausible_future_tick_cannot_move_a_meter_cycle() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::days(2),
+        reading.timestamp + ChronoDuration::days(2),
         2,
     )
     .expect("tick emits");
@@ -659,7 +659,7 @@ async fn a_brightness_fan_out_skips_members_without_a_level() {
     const GROUP: &str = "/helpers/all_lights";
 
     let harness = TestHarness::new();
-    let (stub, stub_state, _principal) =
+    let (stub, mut stub_state, _principal) =
         common::stub_device("stub-devices", "/home/outside", &[LAMP_A, LAMP_B])
             .expect("stub builds");
     let app = common::helpers_app(HelpersConfig::new("/helpers").with_group(GroupConfig::new(
@@ -793,7 +793,7 @@ async fn the_default_clock_window_refuses_a_tick_a_week_ahead() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::days(8),
+        started.timestamp + ChronoDuration::days(8),
         1,
     )
     .expect("tick emits");
@@ -811,7 +811,7 @@ async fn the_default_clock_window_refuses_a_tick_a_week_ahead() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::seconds(120),
+        started.timestamp + ChronoDuration::seconds(120),
         2,
     )
     .expect("tick emits");
@@ -846,7 +846,7 @@ async fn a_default_window_meter_ignores_a_tick_a_week_ahead() {
     harness
         .emit(SOURCE, schemas::energy_kwh(), json!({ "kwh": 105.0 }))
         .expect("reading emits");
-    common::expect_fact_where(&harness, METER, schemas::utility_meter(), |p| {
+    let reading = common::expect_event_where(&harness, METER, schemas::utility_meter(), |p| {
         p["total"] == json!(5.0)
     })
     .await;
@@ -858,7 +858,7 @@ async fn a_default_window_meter_ignores_a_tick_a_week_ahead() {
     common::emit_tick_at(
         &harness,
         "/clock/tick",
-        Utc::now() + ChronoDuration::days(8),
+        reading.timestamp + ChronoDuration::days(8),
         1,
     )
     .expect("tick emits");

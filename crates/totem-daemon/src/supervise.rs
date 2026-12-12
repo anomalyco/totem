@@ -648,6 +648,40 @@ mod tests {
         assert_eq!(reports_for(&inbox, &[id("one-more")]), [HealthReport::running("other")]);
     }
 
+    #[test]
+    fn named_devices_report_failures_and_recover_in_either_order() {
+        let ids = ["shelly-kitchen", "shelly-porch-light"];
+        let principals = ids.map(|id| PrincipalId::new(format!("/adapters/{id}")).unwrap());
+        let labels = ["Kitchen", "Porch light"];
+        let names = totem_adapter_sdk::names::TypedNames::new([
+            ("kitchen".into(), labels[0].into()),
+            ("porch-light".into(), labels[1].into()),
+        ]);
+        for first in [0, 1] {
+            for recovered in [0, 1] {
+                let inbox = HealthInbox::new(Arc::new(BTreeMap::new()));
+                let update = |i: usize, report| {
+                    inbox.send_modify(|reports| {
+                        Arc::make_mut(reports).insert(principals[i].clone(), report);
+                    });
+                    integration_health_named(
+                        "shelly", &reports_for(&inbox, &principals), 2, Duration::ZERO, &names,
+                    )
+                };
+                let down = |i: usize| HealthReport::disconnected(ids[i], "Connection refused").with_retry_at_ms(42);
+                assert_eq!(update(first, down(first)), (IntegrationState::Starting, None, None));
+                let (state, message, retry) = update(1 - first, down(1 - first));
+                assert_eq!((state, retry), (IntegrationState::Retrying, Some(42)));
+                assert!(message.unwrap().starts_with("Kitchen and Porch light are not answering:"));
+                let last = 1 - recovered;
+                let (state, message, retry) = update(recovered, HealthReport::running(ids[recovered]));
+                assert_eq!((state, retry), (IntegrationState::Running, None));
+                assert!(message.unwrap().starts_with(&format!("{} is not answering:", labels[last])));
+                assert_eq!(update(last, HealthReport::running(ids[last])), (IntegrationState::Running, None, None));
+            }
+        }
+    }
+
     fn failing_start(attempts: Arc<AtomicUsize>) -> StartFn {
         Arc::new(move |_id, _started| {
             let attempts = Arc::clone(&attempts);

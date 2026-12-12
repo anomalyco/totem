@@ -2,7 +2,6 @@
 //! a Totem `Adapter` consuming ONLY `totem-core`'s public API.
 
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,7 +16,7 @@ use totem_adapter_sdk::totem_core::{
 
 use crate::mapper::{is_critical_rule, ProjectionRegistry};
 use crate::mdns::{Advertiser, InMemoryAdvertiser};
-use crate::server::{serve_hap_listener, BridgeState, HomeKitBridgeConfig};
+use crate::server::{serve_hap_listener, BridgeOwner, Command, HomeKitBridgeConfig};
 use crate::store::PairingStore;
 
 /// Apple HomeKit HAP-IP Bridge implementing `totem_adapter_sdk::totem_core::Adapter`.
@@ -312,17 +311,16 @@ impl Adapter for HomeKitBridgeAdapter {
             .map_err(|e| CoreError::Adapter(format!("failed to read local_addr: {e}")))?;
         let _ = self.bound_addr_tx.send(Some(local_addr));
 
-        let state = BridgeState::new(
+        let mut owner = BridgeOwner::new(
             ctx.clone(),
             self.config.clone(),
             Arc::clone(&self.store),
             Arc::clone(&self.advertiser),
             self.registry.clone(),
+            local_addr.port(),
+            bridge_thing_id,
         );
-        state.bound_port.store(local_addr.port(), Ordering::Relaxed);
-        *state.bridge_thing_id.write() = bridge_thing_id;
-
-        state.report_pairing_lock();
+        owner.state.report_pairing_lock();
 
         // What each device is called and who made it. The retained facts already on the hub
         // are taken in before the first accessory list is built, so Apple Home never sees a
@@ -357,7 +355,7 @@ impl Adapter for HomeKitBridgeAdapter {
             .collect();
         for sub in &label_subs {
             while let Some(delivery) = sub.try_recv() {
-                state.apply_label_fact(&delivery.event);
+                owner.apply_label_fact(&delivery.event);
                 if let Some(ack) = delivery.ack {
                     ack.ack();
                 }
@@ -365,8 +363,8 @@ impl Adapter for HomeKitBridgeAdapter {
         }
 
         // Initial Thing discovery + mDNS advertisement publish.
-        state.refresh_accessories().await;
-        state.publish_advertisement().await;
+        owner.refresh_accessories().await;
+        owner.publish_advertisement().await;
 
         // Emit adapter health event on our own Thing.
         if let Some(tid) = bridge_thing_id {
@@ -387,84 +385,41 @@ impl Adapter for HomeKitBridgeAdapter {
         // Subscribe strictly as a passive observer (`RouteRole::Observer`) to the
         // projected state schemas so the bridge observes every state Fact while
         // never intercepting or counting as a handler for Requests.
-        let state_schemas = self.registry.state_schemas();
-        let mut event_tasks = Vec::with_capacity(state_schemas.len());
-        for state_schema in state_schemas {
+        let mut observers = tokio::task::JoinSet::new();
+        let state_subs = self.registry.state_schemas().into_iter().map(|schema| {
             let filter = RouteFilter::new(
                 GrantTarget::PathGlob(self.config.scope.clone()),
-                SchemaPattern::Exact(state_schema),
+                SchemaPattern::Exact(schema),
             )
             .with_retained(true);
-            let sub = ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: 128 });
-            let event_state = Arc::clone(&state);
-            let mut event_shutdown = shutdown.clone();
-            event_tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        // `watch::Receiver::changed` resolves with `Err` forever once every
-                        // sender is dropped, so an `Err` must end the loop exactly like a `true`
-                        // shutdown signal: treating it as "not yet" makes this arm ready on
-                        // every iteration and the task spins on a core until it is aborted.
-                        changed = event_shutdown.changed() => {
-                            if changed.is_err() || *event_shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        maybe_delivery = sub.recv() => {
-                            let Some(delivery) = maybe_delivery else {
-                                break;
-                            };
-                            event_state.handle_bus_event(&delivery.event).await;
-                            if let Some(ack) = delivery.ack {
-                                ack.ack();
-                            }
-                        }
+            ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: 128 })
+        });
+        for (sub, label) in label_subs
+            .into_iter()
+            .map(|s| (s, true))
+            .chain(state_subs.map(|s| (s, false)))
+        {
+            let state = owner.state.clone();
+            observers.spawn(async move {
+                while let Some(delivery) = sub.recv().await {
+                    let command = if label {
+                        Command::Label(delivery.event)
+                    } else {
+                        Command::Event(delivery.event, None)
+                    };
+                    if state.submit(command).await.is_err() {
+                        break;
+                    }
+                    if let Some(ack) = delivery.ack {
+                        ack.ack();
                     }
                 }
-            }));
+            });
         }
 
-        // A rename, a new name or a maker reported later: rebuild the accessories, which bumps
-        // `c#` when what Apple Home shows changed, so it reads the new name without re-pairing.
-        for sub in label_subs {
-            let label_state = Arc::clone(&state);
-            let mut label_shutdown = shutdown.clone();
-            event_tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        changed = label_shutdown.changed() => {
-                            if changed.is_err() || *label_shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        maybe_delivery = sub.recv() => {
-                            let Some(delivery) = maybe_delivery else {
-                                break;
-                            };
-                            if label_state.apply_label_fact(&delivery.event) {
-                                label_state.refresh_accessories().await;
-                            }
-                            if let Some(ack) = delivery.ack {
-                                ack.ack();
-                            }
-                        }
-                    }
-                }
-            }));
-        }
-
-        // Serve HAP-IP TCP connections until shutdown.
-        serve_hap_listener(listener, Arc::clone(&state), shutdown.clone()).await;
-
-        // Clean shutdown: abort event tasks and send the mDNS goodbye through
-        // `BridgeState::unpublish_advertisement`, which also clears the publish-suppression
-        // record. Calling `Advertiser::unpublish` directly would leave that record populated
-        // and silently suppress the next `sf`/`c#` transition after a restart in-process.
-        let _ = shutdown.borrow();
-        for task in event_tasks {
-            task.abort();
-        }
-        state.unpublish_advertisement().await;
+        let listener = serve_hap_listener(listener, owner.state.clone(), shutdown.clone());
+        tokio::join!(listener, owner.run(shutdown));
+        observers.shutdown().await;
         Ok(())
     }
 }

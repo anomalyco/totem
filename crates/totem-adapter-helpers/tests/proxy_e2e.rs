@@ -17,7 +17,6 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use totem_adapter_helpers::groups::{GroupConfig, GroupKind, GroupMember};
 use totem_adapter_helpers::proxy::{ProxyConfig, ProxyTransform};
@@ -45,7 +44,7 @@ struct TargetRequest {
     trace_id: String,
 }
 
-type RecordedRequests = Arc<Mutex<Vec<TargetRequest>>>;
+type RecordedRequests = std::sync::mpsc::Receiver<TargetRequest>;
 
 /// Builds a stub adapter owning `things` that handles `switch@1` and `lock@1` Requests,
 /// records the caller principal, and optionally echoes state Facts (controlled by `echo_fact`).
@@ -58,7 +57,7 @@ fn target_stub(
     echo_fact: bool,
 ) -> SdkResult<(Arc<AdapterApp>, RecordedRequests, PrincipalId)> {
     let principal = PrincipalId::new(format!("/adapters/{name}"))?;
-    let recorded = Arc::new(Mutex::new(Vec::<TargetRequest>::new()));
+    let (record, recorded) = std::sync::mpsc::sync_channel(16);
 
     let mut builder = AdapterApp::builder(name, prefix)?
         .egress_none()
@@ -75,23 +74,23 @@ fn target_stub(
     for path in things {
         builder = builder.mount_thing(path, schemas_emitted.clone(), schemas_accepted.clone())?;
         for schema in &schemas_accepted {
-            let rec = Arc::clone(&recorded);
+            let rec = record.clone();
             let schema_clone = schema.clone();
             builder = builder.on_request_json(
                 path,
                 SchemaPattern::Exact(schema.clone()),
                 move |req: RequestContext<()>| {
-                    let rec = Arc::clone(&rec);
+                    let rec = rec.clone();
                     let schema_clone = schema_clone.clone();
                     async move {
                         let payload = req.payload().clone();
-                        rec.lock().push(TargetRequest {
+                        rec.try_send(TargetRequest {
                             path: req.path().as_str().to_owned(),
                             schema: req.schema().as_str().to_owned(),
                             payload: payload.clone(),
                             emitter: req.emitter().clone(),
                             trace_id: req.trace_id().to_string(),
-                        });
+                        }).expect("stub recording capacity");
                         if echo_fact {
                             req.emit_fact_caused_by(schema_clone, payload.clone())?;
                         }
@@ -313,7 +312,7 @@ async fn switch_proxy_mirrors_state_and_forwards_toggle_preserving_caller_identi
     );
     assert_eq!(reply.payload["on"], json!(false), "{reply:?}");
 
-    let reqs = recorded.lock().clone();
+    let reqs = recorded.try_iter().collect::<Vec<_>>();
     assert_eq!(reqs.len(), 1, "real_lamp received exactly one command");
     assert_eq!(reqs[0].path, real_lamp);
     assert_eq!(reqs[0].schema, "switch@1");
@@ -355,8 +354,8 @@ async fn switch_proxy_mirrors_state_and_forwards_toggle_preserving_caller_identi
         "Bob must not launder permissions through proxy: got {bob_reply:?}"
     );
     assert_eq!(
-        recorded.lock().len(),
-        1,
+        recorded.try_iter().count(),
+        0,
         "real_lamp must NOT receive any request from Bob"
     );
 }
@@ -441,7 +440,7 @@ async fn critical_lock_proxy_refuses_assistant_taint_and_never_emits_optimistic_
         "assistant must be denied on Critical proxied lock: got {assistant_reply:?}"
     );
     assert!(
-        recorded.lock().is_empty(),
+        recorded.try_iter().next().is_none(),
         "real_lock must never receive an assistant unlock request"
     );
 
@@ -518,7 +517,7 @@ async fn critical_lock_proxy_refuses_assistant_taint_and_never_emits_optimistic_
         "assistant-tainted request must be refused on Critical proxied lock: got {tainted_reply:?}"
     );
     assert!(
-        recorded.lock().is_empty(),
+        recorded.try_iter().next().is_none(),
         "real_lock must never receive an assistant-tainted unlock request"
     );
 
@@ -563,8 +562,8 @@ async fn critical_lock_proxy_refuses_assistant_taint_and_never_emits_optimistic_
         matches!(owner_reply.kind, EventKind::Response { .. }),
         "expected owner Response, got {owner_reply:?}"
     );
-    assert_eq!(recorded.lock().len(), 1);
-    assert_eq!(recorded.lock()[0].emitter, owner);
+    assert_eq!(recorded.try_recv().unwrap().emitter, owner);
+    assert!(recorded.try_iter().next().is_none());
 
     // No optimistic Fact emitted by proxy before real_lock emits its own Fact!
     common::assert_no_fact(&harness, proxy_lock, lock(), QUIET).await;
@@ -904,7 +903,7 @@ async fn live_repoint_swaps_target_and_refuses_cycles() {
         .expect("switch command succeeds");
     assert!(matches!(cmd_reply.kind, EventKind::Response { .. }));
 
-    let reqs = recorded.lock().clone();
+    let reqs = recorded.try_iter().collect::<Vec<_>>();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].path, lamp_b);
 
@@ -973,7 +972,7 @@ async fn read_only_proxy_emits_facts_and_refuses_requests() {
     }
 
     assert!(
-        recorded.lock().is_empty(),
+        recorded.try_iter().next().is_none(),
         "read-only proxy must never forward any request to its target"
     );
 
@@ -1038,7 +1037,7 @@ async fn switch_proxy_fails_over_commands_to_fallback_and_recovers() {
         .await
         .expect("failover command succeeds");
     assert!(matches!(r1.kind, EventKind::Response { .. }));
-    assert_eq!(recorded.lock().last().unwrap().path, backup);
+    assert_eq!(recorded.try_recv().unwrap().path, backup);
 
     // Primary online -> command routes back to primary.
     harness
@@ -1060,7 +1059,7 @@ async fn switch_proxy_fails_over_commands_to_fallback_and_recovers() {
         .await
         .expect("recovered command succeeds");
     assert!(matches!(r2.kind, EventKind::Response { .. }));
-    assert_eq!(recorded.lock().last().unwrap().path, primary);
+    assert_eq!(recorded.try_recv().unwrap().path, primary);
 }
 
 #[tokio::test]
@@ -1102,7 +1101,7 @@ async fn inverted_switch_proxy_flips_both_facts_and_requests() {
         .expect("inverted request succeeds");
     assert!(matches!(reply.kind, EventKind::Response { .. }));
     assert_eq!(reply.payload["on"], json!(true));
-    assert_eq!(recorded.lock()[0].payload, json!({ "on": false }));
+    assert_eq!(recorded.try_recv().unwrap().payload, json!({ "on": false }));
     common::expect_fact_where(&harness, inv_sw, switch(), |p| p["on"] == json!(true)).await;
 }
 
@@ -1381,7 +1380,7 @@ async fn repoint_requires_clean_owner_and_refuses_non_owner_family_and_assistant
         .await
         .expect("owner lock command succeeds");
     assert!(matches!(lock_cmd.kind, EventKind::Response { .. }));
-    let reqs = lock_recorded.lock().clone();
+    let reqs = lock_recorded.try_iter().collect::<Vec<_>>();
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].path, lock_b);
 }

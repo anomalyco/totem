@@ -17,16 +17,8 @@
 //!
 //! - A Request is validated completely before any state changes; a rejected Request leaves the
 //!   machine exactly as it was and emits nothing.
-//! - The `parking_lot` mutex is never held across an `.await`, but it *is* deliberately held
-//!   across every emit. Each locked section is a small synchronous helper that covers
-//!   read → validate → compute → store → build the payload → emit as one atomic critical
-//!   section and returns owned values. Emitting under the guard is safe: `emit` is synchronous
-//!   and non-blocking, the bus only validates the event and enqueues it into route queues, and
-//!   it never calls back into adapter code, so there is no deadlock and no lock-ordering
-//!   hazard. What it buys is ordering: two concurrent handlers — a tick-driven finish and a
-//!   `start`, say — can no longer emit their retained `helper.timer@1` Facts in the opposite
-//!   order to the state those Facts describe, which would otherwise leave the retained Fact
-//!   reporting `idle` for a whole active run.
+//! - The engine serializes deadlines, tick deliveries and Requests, so a finish cannot
+//!   overwrite the retained state of a newer start.
 //! - Only `EventKind::Fact` deliveries advance the machine, so a Request or Response that
 //!   happens to match the observer route can never move a timer.
 //! - State Facts are emitted only when something changed: always after a Request (a lifecycle
@@ -43,11 +35,9 @@
 //!   wall-clock time and are never clamped by a tick timestamp; only [`TimerMachine::tick`]
 //!   keeps the tick-to-tick monotonic guard.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use parking_lot::Mutex;
 use totem_adapter_sdk::schemas as sdk_schemas;
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkResult,
@@ -61,7 +51,7 @@ use crate::config::{
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, TimerAction, TimerFinished, TimerPhase, TimerRequest, TimerState};
 use crate::names;
-use crate::store::{HelperStore, KeptHelper};
+use crate::store::{Helper, HelperStore};
 
 /// Configuration for one timer helper.
 #[derive(Debug, Clone)]
@@ -144,6 +134,8 @@ fn sanitize_duration(duration_secs: f64) -> f64 {
 /// produce a non-finite number: a non-finite intermediate is treated as "the run is over".
 #[derive(Clone)]
 struct TimerMachine {
+    /// The shared file revision this countdown follows, independent of local tick progress.
+    revision: Option<serde_json::Value>,
     /// Current lifecycle phase.
     phase: TimerPhase,
     /// Duration of the current (or most recent) run, in seconds.
@@ -167,6 +159,7 @@ impl TimerMachine {
     fn new(duration_secs: f64) -> Self {
         let duration_secs = sanitize_duration(duration_secs);
         Self {
+            revision: None,
             phase: TimerPhase::Idle,
             duration_secs,
             configured_secs: duration_secs,
@@ -426,6 +419,16 @@ fn kept_timer(state: &TimerState, at: DateTime<Utc>) -> serde_json::Value {
 }
 
 impl TimerMachine {
+    // Only reset the monotonic tick guard if another owner changed the run.
+    fn refresh(&mut self, saved: Option<&serde_json::Value>) -> bool {
+        if saved == self.revision.as_ref() {
+            return false;
+        }
+        *self = saved.and_then(|v| Self::restored(self.configured_secs, v))
+            .unwrap_or_else(|| Self::new(self.configured_secs));
+        true
+    }
+
     /// Rebuilds a timer whose default duration is `configured_secs` from what [`kept_timer`]
     /// kept, or `None` when the kept value is not one this build wrote or is out of bounds.
     ///
@@ -434,6 +437,7 @@ impl TimerMachine {
     fn restored(configured_secs: f64, kept: &serde_json::Value) -> Option<Self> {
         let phase: TimerPhase = serde_json::from_value(kept.get("state")?.clone()).ok()?;
         let mut machine = Self::new(configured_secs);
+        machine.revision = Some(kept.clone());
         if phase == TimerPhase::Idle {
             return Some(machine);
         }
@@ -495,53 +499,25 @@ fn apply_request(
     Ok((state, finished))
 }
 
-/// Locks the machine, applies one Request transition and emits its Facts inside the same
-/// critical section.
-///
-/// The guard is taken once and held across read → validate → compute → store → emit, so a
-/// tick-driven finish and a concurrent `start` can never emit their retained
-/// `helper.timer@1` Facts in the opposite order to the state they describe. Emitting while
-/// the guard is held is safe: `emit` is synchronous and non-blocking (the bus only validates
-/// the event and enqueues it into route queues) and it never re-enters adapter code, so there
-/// is no deadlock and no lock-ordering hazard. No `.await` happens while the guard is held.
-///
-/// A rejected transition returns before anything is stored or emitted, so the machine is
-/// exactly as it was.
-///
-/// # Errors
-///
-/// Returns the transition failure as an [`SdkError`](totem_adapter_sdk::SdkError) carrying the
-/// stable [`HelpersError::code`], or the error `emit` reported.
-fn apply_request_locked<F>(
-    machine: &Mutex<TimerMachine>,
-    request: &TimerRequest,
+async fn transition(
+    machine: &Helper<TimerMachine>,
+    request: TimerRequest,
     now: DateTime<Utc>,
-    emit: F,
-) -> SdkResult<TimerState>
-where
-    F: FnOnce(&TimerState, Option<&TimerFinished>) -> SdkResult<()>,
-{
-    let mut guard = machine.lock();
-    let (state, finished) = apply_request(&mut guard, request, now)?;
-    emit(&state, finished.as_ref())?;
+    emit: impl FnOnce(&TimerState, Option<&TimerFinished>) -> SdkResult<()> + Send + 'static,
+) -> SdkResult<TimerState> {
+    let (state, _) = machine
+        .change(
+            move |trial, saved| {
+                trial.refresh(saved);
+                let (state, finished) = apply_request(trial, &request, now)?;
+                let saved = kept_timer(&state, now);
+                trial.revision = Some(saved.clone());
+                Ok(((state, finished), Some(saved)))
+            },
+            move |(state, finished)| emit(state, finished.as_ref()),
+        )
+        .await?;
     Ok(state)
-}
-
-/// Locks the machine and emits its state at `now` from inside the same critical section.
-///
-/// Used to seed the retained Fact at startup: a Request can already be in flight while the
-/// adapter initialises, and the seeded Fact must never overtake one. `emit` is synchronous and
-/// never re-enters adapter code, so holding the guard across it is safe.
-///
-/// # Errors
-///
-/// Returns the error `emit` reported.
-fn seed_locked<F>(machine: &Mutex<TimerMachine>, now: DateTime<Utc>, emit: F) -> SdkResult<()>
-where
-    F: FnOnce(&TimerState) -> SdkResult<()>,
-{
-    let guard = machine.lock();
-    emit(&guard.state_at(now))
 }
 
 /// What one clock tick did to the machine.
@@ -554,21 +530,29 @@ struct TickOutcome {
     finished: Option<TimerFinished>,
 }
 
-/// Locks the machine, applies one clock tick and emits inside the same critical section.
-///
-/// `emit` is called while the guard is still held, and only when the phase changed or the timer
-/// finished, which is what keeps the bus quiet on every idle tick. Holding the guard across the
-/// emit is what stops a tick-driven finish and a concurrent `start` from publishing their
-/// retained Facts out of order; it is safe because `emit` is synchronous, non-blocking and
-/// never re-enters adapter code, and because no `.await` happens while the guard is held.
-///
-/// `emit` is infallible on purpose: an observer loop cannot answer a tick, so a failed emit is
-/// reported by the caller's closure and the tick is simply not reflected on the bus.
-fn tick_locked<F>(machine: &Mutex<TimerMachine>, now: DateTime<Utc>, emit: F) -> TickOutcome
+/// Discard an old deadline after a different instance committed a transition.
+fn tick_run(
+    m: &mut TimerMachine,
+    turn: &mut crate::store::Turn,
+    now: DateTime<Utc>,
+    emit: impl FnOnce(&TimerState, Option<&TimerFinished>),
+) -> bool {
+    if m.refresh(turn.saved) {
+        return false;
+    }
+    let outcome = advance(m, now, emit);
+    if outcome.phase_changed {
+        turn.save = Some(kept_timer(&outcome.state, now));
+        m.revision.clone_from(&turn.save);
+    }
+    outcome.finished.is_some()
+}
+
+/// A tick has no caller to answer. Publish only a change of phase.
+fn advance<F>(guard: &mut TimerMachine, now: DateTime<Utc>, emit: F) -> TickOutcome
 where
     F: FnOnce(&TimerState, Option<&TimerFinished>),
 {
-    let mut guard = machine.lock();
     let before = guard.phase();
     let finished = guard.tick(now);
     let effective_now = guard.effective_now(now);
@@ -622,8 +606,8 @@ fn tick_now_if_trusted(
 /// bad ticks would otherwise produce one `warn` per helper per tick — helpers times tick rate —
 /// and drown everything else in the log, so only the first refusal is loud and the rest are
 /// `debug`.
-fn first_implausible_tick(latch: &AtomicBool) -> bool {
-    !latch.swap(true, Ordering::Relaxed)
+fn first_implausible_tick(latch: &mut bool) -> bool {
+    !std::mem::replace(latch, true)
 }
 
 /// Registers one timer helper on `builder`.
@@ -681,14 +665,8 @@ pub fn install_with_store(
         .into());
     }
 
-    let machine = Arc::new(Mutex::new(
-        store
-            .saved(&cfg.path)
-            .and_then(|kept| TimerMachine::restored(cfg.duration_secs, &kept))
-            .unwrap_or_else(|| TimerMachine::new(cfg.duration_secs)),
-    ));
-    // Latches the first refused tick per timer instance; see `first_implausible_tick`.
-    let warned = Arc::new(AtomicBool::new(false));
+    let machine = store.helper(&cfg.path, TimerMachine::new(cfg.duration_secs));
+    let changed = store.timer_deadline(&cfg.path);
     let path = cfg.path.clone();
 
     let builder = builder.mount_thing(
@@ -714,73 +692,41 @@ pub fn install_with_store(
             };
             names::publish(&thing, &name)?;
             let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
-            // Seeded while the guard is held, so a Request that is already in flight during
-            // startup can never be overtaken by the initial Fact.
-            seed_locked(&machine, now, |state| thing.emit_typed(state).map(|_id| ()))?;
-            Ok(())
+            machine.update(move |m, turn| {
+                m.refresh(turn.saved);
+                thing.emit_typed(&m.state_at(now)).map(|_| ())
+            }).await
         }
     });
 
-    // Told whenever a Request changes the run, so the countdown waits for the new deadline.
-    let changed = Arc::new(tokio::sync::Notify::new());
-    let request_changed = Arc::clone(&changed);
-    let kept_helper = KeptHelper::new(store, path.clone());
     let request_machine = Arc::clone(&machine);
-    let request_kept = kept_helper.clone();
     let builder = builder.on_request::<TimerRequest, _, _>(
         &cfg.path,
         schemas::helper_timer_request(),
         move |req: RequestContext<()>, payload: TimerRequest| {
             let machine = Arc::clone(&request_machine);
-            let kept_helper = request_kept.clone();
-            let changed = Arc::clone(&request_changed);
             async move {
                 let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
-                // Kept on disk first, worked out on a copy of the run: a change that could not
-                // be kept is refused and the timer carries on as it was. Then one critical
-                // section covers validate → compute → store → emit; see `apply_request_locked`.
-                // A rejected transition returns before anything is emitted, and a lifecycle
-                // change always changes the retained state Fact.
-                let state = kept_helper
-                    .change(
-                        || {
-                            let mut trial = machine.lock().clone();
-                            let (state, _finished) = apply_request(&mut trial, &payload, now)?;
-                            Ok(Some(kept_timer(&state, now)))
-                        },
-                        || {
-                            apply_request_locked(
-                                &machine,
-                                &payload,
-                                now,
-                                |state: &TimerState, finished: Option<&TimerFinished>| -> SdkResult<()> {
-                                    req.emit_typed_fact_caused_by(state)?;
-                                    if let Some(finished) = finished {
-                                        req.emit_typed_fact_caused_by(finished)?;
-                                    }
-                                    Ok(())
-                                },
-                            )
-                        },
-                    )
-                    .await?;
-                // A start, pause, resume, cancel or finish moves the deadline.
-                changed.notify_one();
+                let state = transition(&machine, payload, now, move |state, finished| {
+                    req.emit_typed_fact_caused_by(state)?;
+                    if let Some(finished) = finished {
+                        req.emit_typed_fact_caused_by(finished)?;
+                    }
+                    Ok(())
+                })
+                .await?;
                 HandlerResponse::typed(&state)
             }
         },
     )?;
 
-    let run_changed = Arc::clone(&changed);
     let run_machine = Arc::clone(&machine);
     let run_path = path.clone();
-    let run_warned = Arc::clone(&warned);
     let builder = builder.on_run(move |rt: AdapterRuntime<()>| {
         let machine = Arc::clone(&run_machine);
         let path = run_path.clone();
-        let warned = Arc::clone(&run_warned);
-        let kept_helper = kept_helper.clone();
-        let changed = Arc::clone(&run_changed);
+        let mut warned = false;
+        let changed = Arc::clone(&changed);
         async move {
             let Some(thing) = rt.thing(&path) else {
                 tracing::error!(
@@ -795,45 +741,31 @@ pub fn install_with_store(
                 DeliveryClass::Latest { capacity: 256 },
             )?;
             let mut shutdown = rt.shutdown();
-            // Publishes a change of phase the countdown or a tick made, in order: see
-            // `tick_locked`.
-            let publish = |state: &TimerState, finished: Option<&TimerFinished>, now: DateTime<Utc>| {
-                kept_helper.save(kept_timer(state, now));
-                if let Err(err) = thing.emit_typed(state) {
-                    tracing::error!(error = %err, "Could not publish a timer's state");
-                }
-                if let Some(finished) = finished {
-                    if let Err(err) = thing.emit_typed(finished) {
-                        tracing::error!(error = %err, "Could not say that a timer finished");
-                    }
-                }
-            };
             loop {
                 // A running timer ends when it is due, not on the next clock tick: the
                 // countdown waits for the deadline the machine holds now, and starts again
                 // whenever a Request moves it.
-                let due = machine.lock().due_in(totem_adapter_sdk::totem_core::monotonic_utc_now());
+                let due = machine
+                    .update(|m, turn| {
+                        m.refresh(turn.saved);
+                        Ok(m.due_in(totem_adapter_sdk::totem_core::monotonic_utc_now()))
+                    })
+                    .await?;
                 let countdown = async {
                     match due {
                         Some(wait) => tokio::time::sleep(wait).await,
                         None => std::future::pending::<()>().await,
                     }
                 };
-                tokio::select! {
+                let tick = tokio::select! {
                     stopping = shutdown.changed() => {
                         if stopping.is_err() || *shutdown.borrow() {
                             break;
                         }
+                        continue;
                     }
-                    () = changed.notified() => {}
-                    () = countdown => {
-                        // A change asked for meanwhile is kept and made first.
-                        let _turn = kept_helper.turn().await;
-                        let now = totem_adapter_sdk::totem_core::monotonic_utc_now();
-                        tick_locked(&machine, now, |state: &TimerState, finished: Option<&TimerFinished>| {
-                            publish(state, finished, now);
-                        });
-                    }
+                    () = changed.notified() => continue,
+                    () = countdown => None,
                     maybe = sub.recv() => {
                         let Some(delivery) = maybe else { break };
                         if let Some(ack) = delivery.ack {
@@ -851,7 +783,7 @@ pub fn install_with_store(
                         let Some(now) = tick_now_if_trusted(&delivery.event, wall, max_clock_skew_secs) else {
                             // Loud once per timer instance, quiet afterwards: see
                             // `first_implausible_tick`.
-                            if first_implausible_tick(&warned) {
+                            if first_implausible_tick(&mut warned) {
                                 tracing::warn!(
                                     path = %delivery.event.path,
                                     tick = %tick_now(&delivery.event),
@@ -870,14 +802,26 @@ pub fn install_with_store(
                             }
                             continue;
                         };
-                        // Applied and emitted inside one critical section; see `tick_locked`.
-                        let _turn = kept_helper.turn().await;
-                        tick_locked(&machine, now, |state: &TimerState, finished: Option<&TimerFinished>| {
-                            // Only a change of phase reaches here; keep it, still in order.
-                            publish(state, finished, now);
-                        });
+                        Some(now)
                     }
-                }
+                };
+                let thing = thing.clone();
+                machine
+                    .update(move |m, turn| {
+                        let now = tick.unwrap_or_else(totem_adapter_sdk::totem_core::monotonic_utc_now);
+                        tick_run(m, turn, now, |state, finished| {
+                            if let Err(err) = thing.emit_typed(state) {
+                                tracing::error!(error = %err, "Could not publish a timer's state");
+                            }
+                            if let Some(finished) = finished {
+                                if let Err(err) = thing.emit_typed(finished) {
+                                    tracing::error!(error = %err, "Could not say that a timer finished");
+                                }
+                            }
+                        });
+                        Ok(())
+                    })
+                    .await?;
             }
             Ok(())
         }
@@ -1336,7 +1280,7 @@ mod tests {
     fn tick_now_falls_back_to_the_event_timestamp() {
         let mut m = machine(60.0);
         m.start(at(0), None).expect("start");
-        let outcome = tick_locked(&Mutex::new(m), at(10), |_state, _finished| {});
+        let outcome = advance(&mut m, at(10), |_state, _finished| {});
         assert!(!outcome.phase_changed);
         assert!(outcome.finished.is_none());
         assert_eq!(outcome.state.state, TimerPhase::Active);
@@ -1383,28 +1327,24 @@ mod tests {
 
     /// Mirrors the observer loop for one delivery: an untrusted tick is refused whole (no
     /// `TickOutcome` at all, because the machine was never touched), a trusted one is applied.
-    fn apply_tick(
-        machine: &Mutex<TimerMachine>,
-        event: &Event,
-        wall: DateTime<Utc>,
-    ) -> Option<TickOutcome> {
+    fn apply_tick(machine: &mut TimerMachine, event: &Event, wall: DateTime<Utc>) -> Option<TickOutcome> {
         let now = tick_now_if_trusted(event, wall, SKEW)?;
-        Some(tick_locked(machine, now, |_state, _finished| {}))
+        Some(advance(machine, now, |_state, _finished| {}))
     }
 
     #[test]
     fn a_tick_inside_the_skew_window_still_finishes_the_timer() {
         let wall = base();
-        let m = Mutex::new(machine(60.0));
-        m.lock().start(at(0), None).expect("start");
+        let mut m = machine(60.0);
+        m.start(at(0), None).expect("start");
 
-        let outcome = apply_tick(&m, &tick_event(at(120)), wall)
+        let outcome = apply_tick(&mut m, &tick_event(at(120)), wall)
             .expect("a tick 120s ahead of the wall clock is trusted");
         assert!(outcome.phase_changed);
         let finished = outcome.finished.expect("deadline passed");
         assert_close(finished.elapsed_secs, 60.0);
         assert_eq!(finished.finished_at, at(120));
-        assert_eq!(m.lock().phase(), TimerPhase::Idle);
+        assert_eq!(m.phase(), TimerPhase::Idle);
     }
 
     #[test]
@@ -1436,8 +1376,8 @@ mod tests {
     #[test]
     fn an_implausible_tick_is_ignored_and_leaves_the_machine_untouched() {
         let wall = base();
-        let m = Mutex::new(machine(60.0));
-        m.lock().start(at(0), None).expect("start");
+        let mut m = machine(60.0);
+        m.start(at(0), None).expect("start");
 
         // One tick stamped ~970 years ahead must not finish anything, emit anything, or move
         // the guard: refusing it whole is what keeps the timer usable.
@@ -1450,11 +1390,11 @@ mod tests {
             totem_adapter_sdk::totem_core::Origin::Adapter,
         );
         assert!(
-            apply_tick(&m, &far_future, wall).is_none(),
+            apply_tick(&mut m, &far_future, wall).is_none(),
             "a tick far outside the skew window must be refused, not clamped"
         );
 
-        let guard = m.lock();
+        let guard = &m;
         assert_eq!(guard.phase(), TimerPhase::Active);
         assert_eq!(
             guard.last_now,
@@ -1466,23 +1406,20 @@ mod tests {
 
     #[test]
     fn only_the_first_implausible_tick_is_logged_loudly() {
-        let latch = AtomicBool::new(false);
-        assert!(first_implausible_tick(&latch), "the first refusal warns");
-        assert!(
-            !first_implausible_tick(&latch),
-            "a repeated refusal must be quiet"
-        );
-        assert!(!first_implausible_tick(&latch));
+        let mut latch = false;
+        assert!(first_implausible_tick(&mut latch), "the first refusal warns");
+        assert!(!first_implausible_tick(&mut latch), "a repeated refusal must be quiet");
+        assert!(!first_implausible_tick(&mut latch));
         // A second timer instance has its own latch, so its first refusal still warns.
-        let other = AtomicBool::new(false);
-        assert!(first_implausible_tick(&other));
+        let mut other = false;
+        assert!(first_implausible_tick(&mut other));
     }
 
     #[test]
     fn a_fresh_start_after_an_ignored_tick_still_finishes() {
         let wall = base();
-        let m = Mutex::new(machine(60.0));
-        m.lock().start(at(0), None).expect("start");
+        let mut m = machine(60.0);
+        m.start(at(0), None).expect("start");
 
         let far_future = Event::fact(
             totem_adapter_sdk::totem_core::ThingId::mint(),
@@ -1492,47 +1429,40 @@ mod tests {
             totem_adapter_sdk::totem_core::PrincipalId::root(),
             totem_adapter_sdk::totem_core::Origin::Adapter,
         );
-        assert!(apply_tick(&m, &far_future, wall).is_none());
+        assert!(apply_tick(&mut m, &far_future, wall).is_none());
 
         // The wedge is gone: a Request re-pins the guard to wall-clock time, so a normal tick
         // afterwards still completes the run.
-        let state = apply_request_locked(
-            &m,
-            &TimerRequest {
-                action: TimerAction::Start,
-                duration_secs: None,
-            },
-            at(1),
-            |_state, _finished| Ok(()),
-        )
-        .expect("restart");
+        let (state, _) =
+            apply_request(&mut m, &TimerRequest { action: TimerAction::Start, duration_secs: None }, at(1))
+                .expect("restart");
         assert_eq!(state.state, TimerPhase::Active);
-        assert_eq!(m.lock().last_now, Some(at(1)));
+        assert_eq!(m.last_now, Some(at(1)));
 
-        let outcome = apply_tick(&m, &tick_event(at(61)), wall).expect("trusted tick");
+        let outcome = apply_tick(&mut m, &tick_event(at(61)), wall).expect("trusted tick");
         let finished = outcome.finished.expect("deadline passed");
         assert_close(finished.elapsed_secs, 60.0);
         assert_eq!(finished.finished_at, at(61));
-        assert_eq!(m.lock().phase(), TimerPhase::Idle);
+        assert_eq!(m.phase(), TimerPhase::Idle);
     }
 
     #[test]
     fn a_tick_older_than_the_previous_tick_does_not_rewind_elapsed_time() {
         let wall = base();
-        let m = Mutex::new(machine(60.0));
-        m.lock().start(at(0), None).expect("start");
+        let mut m = machine(60.0);
+        m.start(at(0), None).expect("start");
 
-        let first = apply_tick(&m, &tick_event(at(30)), wall).expect("trusted tick");
+        let first = apply_tick(&mut m, &tick_event(at(30)), wall).expect("trusted tick");
         assert!(first.finished.is_none());
         assert_close(first.state.elapsed_secs, 30.0);
 
         // Both ticks are inside the skew window, so both are applied; the tick-to-tick guard is
         // what stops the older one from rewinding the run.
-        let second = apply_tick(&m, &tick_event(at(5)), wall).expect("trusted tick");
+        let second = apply_tick(&mut m, &tick_event(at(5)), wall).expect("trusted tick");
         assert!(second.finished.is_none());
         assert_close(second.state.elapsed_secs, 30.0);
         assert_close(second.state.remaining_secs, 30.0);
-        assert_eq!(m.lock().last_now, Some(at(30)));
+        assert_eq!(m.last_now, Some(at(30)));
     }
 
     #[test]
@@ -1599,190 +1529,103 @@ mod tests {
         );
     }
 
-    // ----- emit inside the critical section -------------------------------
-
-    /// Records every Fact a locked helper hands to its emit closure, in order.
-    type Recorded = Arc<Mutex<Vec<(TimerPhase, Option<f64>)>>>;
-
-    /// Returns a fresh sink plus an emit closure that appends to it and asserts the machine's
-    /// guard is still held while it runs.
-    fn recorder(
-        machine: &Arc<Mutex<TimerMachine>>,
-    ) -> (Recorded, impl Fn(&TimerState, Option<&TimerFinished>)) {
-        let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let probe = Arc::clone(machine);
-        (
-            seen,
-            move |state: &TimerState, finished: Option<&TimerFinished>| {
-                assert!(
-                    probe.try_lock().is_none(),
-                    "the emit must happen while the machine guard is still held"
-                );
-                sink.lock()
-                    .push((state.state, finished.map(|f| f.elapsed_secs)));
-            },
-        )
+    #[test]
+    fn only_a_phase_change_publishes_a_tick() {
+        let mut m = machine(60.0);
+        m.start(at(0), None).unwrap();
+        let quiet = advance(&mut m, at(30), |_, _| panic!("idle tick emitted"));
+        assert!(!quiet.phase_changed);
+        let mut seen = Vec::new();
+        let outcome = advance(&mut m, at(120), |s, finished| {
+            seen.push((s.state, finished.map(|f| f.elapsed_secs)));
+        });
+        assert!(outcome.phase_changed && outcome.finished.is_some());
+        assert_eq!(seen, [(TimerPhase::Idle, Some(60.0))]);
     }
 
-    #[test]
-    fn tick_locked_emits_inside_the_guard_and_only_on_a_phase_change() {
-        let machine = Arc::new(Mutex::new(machine(60.0)));
-        machine.lock().start(at(0), None).expect("start");
-
-        // A tick inside the run changes no phase, so it must stay silent.
-        let (seen, emit) = recorder(&machine);
-        let outcome = tick_locked(&machine, at(30), emit);
-        assert!(!outcome.phase_changed);
-        assert!(seen.lock().is_empty(), "an idle tick must emit nothing");
-
-        // A tick past the deadline finishes the run: one state Fact and one finished payload,
-        // both handed over while the guard is still held.
-        let (seen, emit) = recorder(&machine);
-        let outcome = tick_locked(&machine, at(120), emit);
-        assert!(outcome.phase_changed);
-        assert!(outcome.finished.is_some());
-        assert_eq!(
-            *seen.lock(),
-            vec![(TimerPhase::Idle, Some(60.0))],
-            "the finish must emit its state and its timer.finished@1 payload exactly once"
-        );
+    fn action(action: TimerAction) -> TimerRequest {
+        TimerRequest { action, duration_secs: None }
     }
 
-    #[test]
-    fn apply_request_locked_emits_inside_the_guard() {
-        let machine = Arc::new(Mutex::new(machine(60.0)));
-        let (seen, emit) = recorder(&machine);
-        let state = apply_request_locked(
-            &machine,
-            &TimerRequest {
-                action: TimerAction::Start,
-                duration_secs: None,
-            },
-            at(0),
-            |state: &TimerState, finished: Option<&TimerFinished>| -> SdkResult<()> {
-                emit(state, finished);
-                Ok(())
-            },
-        )
-        .expect("start");
-        assert_eq!(state.state, TimerPhase::Active);
-        assert_eq!(*seen.lock(), vec![(TimerPhase::Active, None)]);
-    }
-
-    #[test]
-    fn apply_request_locked_emits_nothing_and_stores_nothing_when_the_transition_is_rejected() {
-        let machine = Arc::new(Mutex::new(machine(60.0)));
-        let (seen, emit) = recorder(&machine);
-        let err = apply_request_locked(
-            &machine,
-            &TimerRequest {
-                action: TimerAction::Pause,
-                duration_secs: None,
-            },
-            at(0),
-            |state: &TimerState, finished: Option<&TimerFinished>| -> SdkResult<()> {
-                emit(state, finished);
-                Ok(())
-            },
-        )
+    #[tokio::test]
+    async fn rejected_transitions_and_refused_publications_leave_the_timer_idle() {
+        let timer = Arc::new(HelperStore::in_memory()).helper("timer", machine(45.0));
+        assert_eq!(timer.current().await.state_at(at(0)).duration_secs, 45.0);
+        let err = transition(&timer, action(TimerAction::Pause), at(0), |_, _| {
+            panic!("invalid transition emitted")
+        })
+        .await
         .unwrap_err();
         assert_eq!(err.error_code(), "invalid_transition");
-        assert!(seen.lock().is_empty());
-        assert_eq!(machine.lock().phase(), TimerPhase::Idle);
-    }
-
-    #[test]
-    fn a_refused_emit_answers_with_an_error_after_the_state_was_stored() {
-        let machine = Arc::new(Mutex::new(machine(60.0)));
-        let err = apply_request_locked(
-            &machine,
-            &TimerRequest {
-                action: TimerAction::Start,
-                duration_secs: None,
-            },
-            at(0),
-            |_state: &TimerState, _finished: Option<&TimerFinished>| {
-                Err(SdkError::handler("rate_limited", "bus refused the Fact"))
-            },
-        )
+        let err = transition(&timer, action(TimerAction::Start), at(0), |_, _| {
+            Err(SdkError::handler("rate_limited", "bus refused the Fact"))
+        })
+        .await
         .unwrap_err();
         assert_eq!(err.error_code(), "rate_limited");
-        // The tick path cannot answer anybody, so a failed emit is reported and nothing else;
-        // the Request path propagates it so the caller learns the Fact never landed.
-        assert_eq!(machine.lock().phase(), TimerPhase::Active);
-    }
-
-    #[test]
-    fn seed_locked_emits_the_state_at_now_while_holding_the_guard() {
-        let machine = Arc::new(Mutex::new(machine(45.0)));
-        let seen: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let probe = Arc::clone(&machine);
-        seed_locked(&machine, at(0), move |state: &TimerState| {
-            assert!(probe.try_lock().is_none(), "seed must emit under the guard");
-            sink.lock().push(state.duration_secs);
+        assert_eq!(timer.current().await.phase(), TimerPhase::Idle);
+        let (sent, seen) = std::sync::mpsc::sync_channel(1);
+        let state = transition(&timer, action(TimerAction::Start), at(0), move |s, finished| {
+            sent.try_send((s.state, finished.is_none())).unwrap();
             Ok(())
         })
-        .expect("seed");
-        assert_eq!(*seen.lock(), vec![45.0]);
+        .await
+        .unwrap();
+        assert_eq!(state.state, TimerPhase::Active);
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [(TimerPhase::Active, true)]);
     }
 
-    #[test]
-    fn a_tick_and_a_start_cannot_publish_out_of_order() {
-        // Both the tick path and the Request path emit inside their own critical section, so the
-        // retained Fact a reader sees is always the state of the newest critical section — the
-        // ordering a split "compute under the lock, emit after unlock" could not guarantee.
-        let machine = Arc::new(Mutex::new(machine(60.0)));
-        machine.lock().start(at(0), None).expect("start");
-        let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
+    #[tokio::test]
+    async fn overlapping_timers_share_restarts_and_only_finish_once() {
+        let scratch = crate::store::tests::Scratch::new("timers");
+        let first = Arc::new(HelperStore::open(scratch.file()));
+        let second = Arc::new(HelperStore::open(scratch.file()));
+        let a = first.helper("timer", machine(60.0));
+        transition(&a, action(TimerAction::Start), at(0), |_, _| Ok(())).await.unwrap();
+        let b = second.helper("timer", TimerMachine::restored(60.0, &second.saved("timer").unwrap()).unwrap());
+        transition(&b, action(TimerAction::Start), at(30), |_, _| Ok(())).await.unwrap();
+        let tick = |timer: Arc<Helper<TimerMachine>>, now| async move {
+            timer.update(move |m, turn| {
+                Ok(tick_run(m, turn, now, |_, _| {}))
+            }).await.unwrap()
+        };
+        assert!(!tick(a.clone(), at(60)).await);
+        assert_eq!(first.saved("timer").unwrap()["at"], at(30).to_rfc3339());
+        let (left, right) = tokio::join!(tick(a.clone(), at(90)), tick(b.clone(), at(90)));
+        assert_ne!(left, right);
+        for timer in [a, b] {
+            transition(&timer, action(TimerAction::Finish), at(91), |_, _| panic!("second finish"))
+                .await.unwrap_err();
+        }
+    }
 
-        let mut workers = Vec::new();
-        for worker in 0..8 {
-            let machine = Arc::clone(&machine);
-            let seen = Arc::clone(&seen);
-            workers.push(std::thread::spawn(move || {
-                for _ in 0..25 {
-                    let sink = Arc::clone(&seen);
-                    if worker % 2 == 0 {
-                        tick_locked(&machine, at(1_000), move |state, finished| {
-                            sink.lock()
-                                .push((state.state, finished.map(|f| f.elapsed_secs)));
-                        });
-                    } else {
-                        let sink = Arc::clone(&seen);
-                        apply_request_locked(
-                            &machine,
-                            &TimerRequest {
-                                action: TimerAction::Start,
-                                duration_secs: None,
-                            },
-                            at(1_000),
-                            move |state: &TimerState,
-                                  finished: Option<&TimerFinished>|
-                                  -> SdkResult<()> {
-                                sink.lock()
-                                    .push((state.state, finished.map(|f| f.elapsed_secs)));
-                                Ok(())
-                            },
-                        )
-                        .expect("restart");
-                    }
+    #[tokio::test]
+    async fn a_tick_and_a_start_cannot_publish_out_of_order() {
+        let mut m = machine(60.0);
+        m.start(at(0), None).unwrap();
+        let timer = Arc::new(HelperStore::in_memory()).helper("timer", m);
+        let seen = crate::store::race(200, |n, sent| {
+            let timer = timer.clone();
+            async move {
+                if n % 2 == 0 {
+                    timer
+                        .update(move |m, _| {
+                            advance(m, at(1000), |s, _| sent.try_send(s.state).unwrap());
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                } else {
+                    transition(&timer, action(TimerAction::Start), at(1000), move |s, _| {
+                        sent.try_send(s.state).unwrap();
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
                 }
-            }));
-        }
-        for worker in workers {
-            worker.join().expect("worker");
-        }
-
-        // Every recorded Fact was produced while its own critical section held the guard, and
-        // the last Fact recorded is the state the machine ended in.
-        let recorded = seen.lock();
-        let (last_phase, _) = recorded.last().copied().expect("at least one Fact");
-        assert_eq!(
-            last_phase,
-            machine.lock().phase(),
-            "the retained Fact must never trail the stored state"
-        );
+            }
+        })
+        .await;
+        assert_eq!(seen.last(), Some(&timer.current().await.phase()));
     }
 }

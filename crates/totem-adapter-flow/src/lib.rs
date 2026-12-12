@@ -29,8 +29,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::{stream, StreamExt};
 use serde_json::Value;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use totem_adapter_sdk::totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
@@ -325,6 +326,7 @@ enum StoreWrite {
     RemoveFlow(String),
     SaveScene(Box<SceneSpec>),
     RemoveScene(String),
+    SaveMarks(ScheduleMarks),
 }
 
 /// What a person is told when the hub could not write a change to its storage.
@@ -340,6 +342,7 @@ async fn write_through(store: Option<&Arc<dyn RoutineStore>>, write: StoreWrite)
         StoreWrite::RemoveFlow(id) => store.remove_flow(&id),
         StoreWrite::SaveScene(scene) => store.save_scene(&scene),
         StoreWrite::RemoveScene(id) => store.remove_scene(&id),
+        StoreWrite::SaveMarks(marks) => store.save_schedule_marks(&marks),
     })
     .await;
     match outcome {
@@ -523,8 +526,7 @@ struct RunningFlow {
     installed_by: PrincipalId,
     install_provenance: Provenance,
     /// Why the routine's task is told to stop, read by its runs in progress.
-    stop_why: StopWhy,
-    cancel_tx: watch::Sender<bool>,
+    cancel_tx: watch::Sender<Option<StopReason>>,
     run_tx: mpsc::Sender<ManualRun>,
     /// Answers how it stopped: whether that stopped a run in progress, and the runs it hands on.
     task: JoinHandle<Stopped>,
@@ -544,21 +546,16 @@ enum StopReason {
 }
 
 /// Where a routine's task finds why it was told to stop.
-type StopWhy = Arc<parking_lot::Mutex<Option<StopReason>>>;
+type StopWhy = watch::Receiver<Option<StopReason>>;
 
 /// A routine's runs in progress (and the ones waiting their turn), handed from its task to the
 /// one that replaces it when only its name changed: they finish as they would have, and a later
 /// change, removal or stop of the hub still stops them and says so.
+#[derive(Default)]
 struct CarriedRuns {
-    active_runs: Vec<(u64, watch::Sender<bool>)>,
+    active_runs: Vec<(tokio::task::Id, watch::Sender<bool>)>,
     queued_runs: VecDeque<ScriptRunRequest>,
-    run_tasks: JoinSet<()>,
-    run_done_tx: mpsc::UnboundedSender<u64>,
-    run_done_rx: mpsc::UnboundedReceiver<u64>,
-    next_run_id: u64,
-    outstanding_runs: usize,
-    /// Where those runs read why they are told to stop: the replacing task's from then on.
-    stop_why: StopWhy,
+    run_tasks: JoinSet<Option<chrono::DateTime<chrono::Utc>>>,
 }
 
 /// How a routine's task ended.
@@ -566,6 +563,8 @@ struct CarriedRuns {
 struct Stopped {
     /// It stopped a run in progress.
     cut_short: bool,
+    /// A triggered run cut short by shutdown, for the next startup.
+    interrupted: Option<chrono::DateTime<chrono::Utc>>,
     /// The runs in progress it hands to the task that replaces it (a rename only).
     carried: Option<CarriedRuns>,
 }
@@ -610,119 +609,133 @@ struct DueRun {
     now: chrono::DateTime<chrono::Utc>,
 }
 
-/// Shared state every flow task reads: the latest observed states (for conditions) and
-/// the stored Scenes (for `ActivateScene`).
+/// Published by the management loop. Only a reader still using the previous revision
+/// forces a copy of the cache on the next observation.
 #[derive(Clone)]
-struct FlowShared {
-    /// The engine's own context, to tell which reported states still belong to a Thing.
-    ctx: AdapterContext,
-    states: Arc<parking_lot::Mutex<SceneStateCache>>,
-    scenes: Arc<parking_lot::Mutex<SceneStore>>,
-    /// The home's time zone.
-    zone: HomeZone,
-    /// `true` once the hub has finished starting.
-    gate: watch::Receiver<bool>,
-    /// Each routine's last run, by id.
-    runs: Arc<parking_lot::Mutex<BTreeMap<String, RoutineRun>>>,
-    /// What set each routine's last run off, and a step's refusal heard before its run was kept.
-    /// Locked only while `runs` is held.
-    steps: Arc<parking_lot::Mutex<StepBook>>,
-    /// Which times the time routines were handled, kept through `store`.
-    marks: Arc<parking_lot::Mutex<ScheduleMarks>>,
-    /// One write of the marks at a time, in order.
-    marks_write: Arc<tokio::sync::Mutex<()>>,
-    store: Option<Arc<dyn RoutineStore>>,
+struct SceneStateSnapshot {
+    states: SceneStateCache,
+    scenes: Arc<SceneStore>,
 }
 
-impl FlowShared {
-    /// The index of the first of `spec`'s conditions that does not hold right now.
-    fn unmet_condition(&self, spec: &FlowSpec, trigger: &Event) -> Option<usize> {
-        if spec.conditions.is_empty() {
-            return None;
-        }
-        self.forget_gone_states();
-        let states = self.states.lock();
-        conditions::first_unmet_condition(&spec.conditions, trigger, timing::time_of(trigger), &*states, &self.zone)
-    }
+#[derive(Clone)]
+struct FlowHandle {
+    zone: HomeZone,
+    gate: watch::Receiver<bool>,
+    snapshot: watch::Receiver<Arc<SceneStateSnapshot>>,
+    updates: mpsc::Sender<Update>,
+}
 
-    /// Forgets what Things no longer in the hub last reported: a condition on a device (or the
-    /// sun) whose integration was removed has no reading, rather than its last one.
-    fn forget_gone_states(&self) {
-        let Some(session) = self
-            .ctx
-            .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
-            .ok()
-            .and_then(|token| self.ctx.open_session(&token).ok())
-        else {
-            return;
-        };
-        self.states
-            .lock()
-            .forget_unless(|path, thing| session.resolve_path(path) == Some(thing));
-    }
+enum Update {
+    Claim(String, chrono::DateTime<chrono::Utc>, StopWhy, oneshot::Sender<bool>),
+    Record(Arc<FlowSpec>, Option<EventId>, RoutineRun, oneshot::Sender<()>),
+    Refused(Arc<FlowSpec>, EventId, String),
+}
 
-    /// Whether the hub has finished starting.
+impl FlowHandle {
     fn started(&self) -> bool {
         *self.gate.borrow()
     }
 
-    /// Keeps `run` as `spec`'s last run, and tells the home's activity when it is notable.
-    fn record(&self, ctx: &AdapterContext, spec: &FlowSpec, run: RoutineRun) {
-        self.record_run(ctx, spec, None, run);
+    async fn claim(&self, id: &str, due: chrono::DateTime<chrono::Utc>, stop: &StopWhy) -> bool {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.updates.send(Update::Claim(id.to_owned(), due, stop.clone(), tx)).await;
+        rx.await.unwrap_or(false) && stop.borrow().is_none()
     }
 
-    /// Keeps `run`, set off by the event `trigger`, as `spec`'s last run: a step of it refused
-    /// before it was kept makes it a run that did not finish.
-    fn record_run(&self, ctx: &AdapterContext, spec: &FlowSpec, trigger: Option<EventId>, run: RoutineRun) {
-        let run = {
-            let mut runs = self.runs.lock();
-            let mut steps = self.steps.lock();
-            let refused = trigger.and_then(|id| steps.refused.remove(&(spec.id.clone(), id)));
-            let run = match refused {
-                Some(words) => refused_run(run, &words),
-                None => run,
-            };
-            match trigger {
-                Some(id) => steps.trigger.insert(spec.id.clone(), id),
-                None => steps.trigger.remove(&spec.id),
-            };
-            runs.insert(spec.id.clone(), run.clone());
-            run
-        };
-        self.tell(ctx, spec, &run);
+    // A completion fact must not overtake the history it describes.
+    async fn record(&self, spec: &Arc<FlowSpec>, trigger: Option<EventId>, run: RoutineRun) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.updates.send(Update::Record(spec.clone(), trigger, run, tx)).await;
+        let _ = rx.await;
     }
 
-    /// A step of `spec`'s run set off by `trigger` was refused: that run did not finish, and
-    /// says why, whether it was kept already or is kept next.
-    fn step_refused(&self, ctx: &AdapterContext, spec: &FlowSpec, trigger: EventId, words: &str) {
-        let amended = {
-            let mut runs = self.runs.lock();
-            let mut steps = self.steps.lock();
-            if steps.trigger.get(&spec.id) == Some(&trigger) {
-                match runs.get(&spec.id) {
-                    Some(run) if matches!(run.outcome, RunOutcome::Ran | RunOutcome::RanLate) => {
-                        let run = refused_run(run.clone(), words);
-                        runs.insert(spec.id.clone(), run.clone());
-                        Some(run)
-                    }
-                    _ => None,
-                }
-            } else {
-                // Heard before its run is kept: kept for it, the first reason first.
-                if steps.refused.len() >= MAX_EARLY_REFUSALS {
-                    steps.refused.pop_first();
-                }
-                steps.refused.entry((spec.id.clone(), trigger)).or_insert_with(|| words.to_owned());
-                None
-            }
-        };
-        if let Some(run) = amended {
-            self.tell(ctx, spec, &run);
+    fn not_run_for(&self, ctx: &AdapterContext, spec: &FlowSpec, trigger: &Event) -> Option<FlowNotRun> {
+        if spec.conditions.is_empty() {
+            return None;
+        }
+        let session = ctx
+            .mint_stream_token(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 60)
+            .ok()
+            .and_then(|token| ctx.open_session(&token).ok());
+        let snapshot = self.snapshot.borrow().clone();
+        let states = snapshot.states.mounted(|path, thing| {
+            session.as_ref().is_none_or(|s| s.resolve_path(path) == Some(thing))
+        });
+        let now = timing::time_of(trigger);
+        let condition = conditions::first_unmet_condition(&spec.conditions, trigger, now, &states, &self.zone)?;
+        Some(if conditions::reading_missing_at(&spec.conditions[condition], &states, now) {
+            FlowNotRun::ReadingMissing { condition }
+        } else {
+            FlowNotRun::ConditionNotMet { condition }
+        })
+    }
+}
+
+struct Engine {
+    ctx: AdapterContext,
+    zone: HomeZone,
+    snapshot: watch::Sender<Arc<SceneStateSnapshot>>,
+    updates: mpsc::Receiver<Update>,
+    runs: BTreeMap<String, (Option<EventId>, RoutineRun)>,
+    // Refusals may arrive before the run, or while another run overlaps it.
+    refused: BTreeMap<(String, EventId), String>,
+    marks: ScheduleMarks,
+    store: Option<Arc<dyn RoutineStore>>,
+}
+
+impl Engine {
+    fn observe(&mut self, delivery: totem_adapter_sdk::totem_core::Delivery) {
+        if matches!(delivery.event.kind, EventKind::Fact) {
+            self.snapshot.send_modify(|s| Arc::make_mut(s).states.observe(&delivery.event));
+        }
+        if let Some(ack) = delivery.ack {
+            ack.ack();
         }
     }
 
+    async fn save_scene(&mut self, store: Arc<SceneStore>, scene: &SceneSpec) -> Result<(), String> {
+        write_through(self.store.as_ref(), StoreWrite::SaveScene(Box::new(scene.clone()))).await?;
+        self.snapshot.send_modify(|s| Arc::make_mut(s).scenes = store);
+        Ok(())
+    }
+
+    async fn apply(&mut self, update: Update) {
+        match update {
+            Update::Claim(id, due, stop, reply) => {
+                // Join drains updates from all generations, including the one being stopped.
+                let live = stop.borrow().is_none() && !reply.is_closed();
+                let _ = reply.send(live && self.claim(&id, due).await);
+            }
+            Update::Record(spec, trigger, run, reply) => {
+                self.record(&spec, trigger, run);
+                let _ = reply.send(());
+            }
+            Update::Refused(spec, trigger, words) => {
+                if let Some((_, run)) = self.runs.get(&spec.id).filter(|(id, _)| *id == Some(trigger)) {
+                    if matches!(run.outcome, RunOutcome::Ran | RunOutcome::RanLate) {
+                        self.record(&spec, Some(trigger), refused_run(run.clone(), &words));
+                    }
+                } else {
+                    if self.refused.len() >= MAX_EARLY_REFUSALS {
+                        self.refused.pop_first();
+                    }
+                    self.refused.entry((spec.id.clone(), trigger)).or_insert(words);
+                }
+            }
+        }
+    }
+
+    fn record(&mut self, spec: &FlowSpec, trigger: Option<EventId>, mut run: RoutineRun) {
+        if let Some(words) = trigger.and_then(|id| self.refused.remove(&(spec.id.clone(), id))) {
+            run = refused_run(run, &words);
+        }
+        self.runs.insert(spec.id.clone(), (trigger, run.clone()));
+        self.tell(spec, &run);
+    }
+
     /// Tells the home's activity about `run` when it is notable.
-    fn tell(&self, ctx: &AdapterContext, spec: &FlowSpec, run: &RoutineRun) {
+    fn tell(&self, spec: &FlowSpec, run: &RoutineRun) {
+        let ctx = &self.ctx;
         if run.outcome.is_notable() {
             let name = timing::routine_display_name(spec);
             tracing::info!(flow_id = %spec.id, outcome = ?run.outcome, "{}", run.summary);
@@ -749,48 +762,30 @@ impl FlowShared {
 
     /// Claims `due` for time routine `id` and keeps the claim before answering: `true` when
     /// it was not handled yet, so the routine may act on it.
-    async fn claim(&self, id: &str, due: chrono::DateTime<chrono::Utc>) -> bool {
-        let claimed = self.marks.lock().claim(id, due);
+    async fn claim(&mut self, id: &str, due: chrono::DateTime<chrono::Utc>) -> bool {
+        let claimed = self.marks.claim(id, due);
         if claimed {
             self.keep_marks().await;
         }
         claimed
     }
 
-    /// Writes the marks as they are now.
+    /// Only the owner writes marks. Await each write before admitting its run or
+    /// accepting another claim, so a stale snapshot can never finish last.
     async fn keep_marks(&self) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        let _one_at_a_time = self.marks_write.lock().await;
-        let marks = self.marks.lock().clone();
-        let written = tokio::task::spawn_blocking(move || store.save_schedule_marks(&marks)).await;
-        match written {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::warn!(error = %err, "the times routines last ran could not be kept"),
-            Err(err) => tracing::warn!(error = %err, "the times routines last ran could not be kept"),
+        if self.store.is_some() {
+            let _ = write_through(self.store.as_ref(), StoreWrite::SaveMarks(self.marks.clone())).await;
         }
     }
 
-    /// The first condition that does not hold, when it is because the hub has no reading to
-    /// tell whether it does.
-    fn missing_reading(&self, spec: &FlowSpec, trigger: &Event) -> Option<conditions::StateCondition> {
-        let condition = self.unmet_condition(spec, trigger)?;
-        let unmet = spec.conditions.get(condition)?;
-        conditions::reading_missing_at(unmet, &*self.states.lock(), timing::time_of(trigger)).then(|| unmet.clone())
-    }
-
-    /// Why a run by hand does not go ahead: the first condition that does not hold, said as
-    /// a missing reading when the hub has none to tell.
-    fn not_run_for(&self, spec: &FlowSpec, trigger: &Event) -> Option<FlowNotRun> {
-        let condition = self.unmet_condition(spec, trigger)?;
-        let states = self.states.lock();
-        Some(match spec.conditions.get(condition) {
-            Some(unmet) if conditions::reading_missing_at(unmet, &*states, timing::time_of(trigger)) => {
-                FlowNotRun::ReadingMissing { condition }
+    /// A stopping task can still be awaiting its claim or reporting its last run.
+    async fn join(&mut self, mut running: RunningFlow) -> Stopped {
+        loop {
+            tokio::select! {
+                Some(update) = self.updates.recv() => self.apply(update).await,
+                stopped = &mut running.task => return stopped.unwrap_or_default(),
             }
-            _ => FlowNotRun::ConditionNotMet { condition },
-        })
+        }
     }
 }
 
@@ -825,16 +820,14 @@ pub struct FlowEngineAdapter {
     stats: Arc<FlowEngineStats>,
     request_semaphore: Arc<Semaphore>,
     scene_semaphore: Arc<Semaphore>,
-    scene_cache: Arc<parking_lot::Mutex<SceneStateCache>>,
-    scene_store: Arc<parking_lot::Mutex<SceneStore>>,
-    /// Scene ids with an activation currently in flight (at most one per Scene).
-    scene_activating: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     /// Single permit: one dry-run replay at a time, off the async runtime.
     simulate_semaphore: Arc<Semaphore>,
     /// One lock per device, so toggles of the same device are decided one at a time.
     toggle_locks: Arc<toggle::ToggleLocks>,
     /// Bounds the toggles handled at once.
     toggle_permits: Arc<Semaphore>,
+    generation: Semaphore,
+    snapshot: watch::Sender<Arc<SceneStateSnapshot>>,
     ready_tx: watch::Sender<bool>,
     ready_rx: watch::Receiver<bool>,
 }
@@ -866,21 +859,21 @@ impl FlowEngineAdapter {
                 .clamp(1, MAX_SCENE_ACTIVATE_CONCURRENCY),
         ));
         let (ready_tx, ready_rx) = watch::channel(false);
-        let scene_store = restored_scene_store(&config.initial_scenes);
+        let (snapshot, _) = watch::channel(Arc::new(SceneStateSnapshot {
+            states: SceneStateCache::default(),
+            scenes: Arc::new(restored_scene_store(&config.initial_scenes)),
+        }));
         Ok(Self {
             manifest,
             config,
             stats: Arc::new(FlowEngineStats::default()),
             request_semaphore,
             scene_semaphore,
-            scene_cache: Arc::new(parking_lot::Mutex::new(SceneStateCache::new(
-                MAX_SCENE_STATE_KEYS,
-            ))),
-            scene_store: Arc::new(parking_lot::Mutex::new(scene_store)),
-            scene_activating: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             simulate_semaphore: Arc::new(Semaphore::new(1)),
             toggle_locks: Arc::new(toggle::ToggleLocks::default()),
             toggle_permits: Arc::new(Semaphore::new(toggle::MAX_TOGGLES_IN_FLIGHT)),
+            generation: Semaphore::new(1),
+            snapshot,
             ready_tx,
             ready_rx,
         })
@@ -1061,20 +1054,17 @@ impl FlowEngineAdapter {
             .all(|entry| self.path_allowed_for_scene(req, &entry.target_path))
     }
 
-    /// Handles `scene.capture.request@1` end to end.
-    ///
-    /// Ordering is deliberate: identity validation and authorization happen BEFORE any
-    /// state is read, and no lock is ever re-entered inside a `match` scrutinee.
-    fn handle_scene_capture(
+    /// Validate identity and authorization before reading device state. Publish a change
+    /// only after the store has accepted it.
+    async fn handle_scene_capture(
         &self,
-        ctx: &AdapterContext,
+        engine: &mut Engine,
         req: &Event,
         parsed: SceneCaptureRequest,
     ) -> SceneCaptureResponse {
-        // The scene count is read once, in its own statement, so no guard is ever alive
-        // while a rejection response is built. Re-locking a non-reentrant mutex inside a
-        // rejection path would wedge the whole management loop.
-        let scene_count = self.scene_store.lock().len();
+        let ctx = &engine.ctx;
+        let mut store = engine.snapshot.borrow().scenes.clone();
+        let scene_count = store.len();
         let fail = |id: String, message: String| SceneCaptureResponse {
             ok: false,
             id,
@@ -1106,37 +1096,18 @@ impl FlowEngineAdapter {
             return fail(parsed.id, msg);
         }
 
-        // Ownership: never overwrite another principal's Scene, and never evict one by
-        // filling the bounded store. The decision is computed inside the locked scope and
-        // acted on only after the guard has been dropped.
-        let ownership: Result<(), String> = {
-            let store = self.scene_store.lock();
-            match store.get(&parsed.id) {
-                Some(existing) => {
-                    let owned_by_other = existing
-                        .captured_by
-                        .as_ref()
-                        .is_some_and(|owner| owner != &req.emitter);
-                    if owned_by_other && !self.is_untainted_root(req) {
-                        Err(format!(
-                            "unauthorized: principal '{}' cannot overwrite a scene captured by another principal",
-                            req.emitter
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
-                None => {
-                    if store.len() >= MAX_SCENES {
-                        Err(format!("scene store is full ({MAX_SCENES} scenes)"))
-                    } else {
-                        Ok(())
-                    }
-                }
+        // Never overwrite another principal's scene or evict it by filling the store.
+        if let Some(existing) = store.get(&parsed.id) {
+            if existing.captured_by.as_ref().is_some_and(|owner| owner != &req.emitter)
+                && !self.is_untainted_root(req)
+            {
+                return fail(parsed.id, format!(
+                    "unauthorized: principal '{}' cannot overwrite a scene captured by another principal",
+                    req.emitter
+                ));
             }
-        };
-        if let Err(msg) = ownership {
-            return fail(parsed.id, msg);
+        } else if scene_count >= MAX_SCENES {
+            return fail(parsed.id, format!("scene store is full ({MAX_SCENES} scenes)"));
         }
 
         // Ephemerality is decided against the LIVE schema registry, not a startup
@@ -1163,14 +1134,15 @@ impl FlowEngineAdapter {
             .map(|schema| schema.name.as_str().to_string())
             .collect();
         if !ephemeral.is_empty() {
-            self.scene_cache.lock().set_blocked_schemas(ephemeral);
+            engine.snapshot.send_modify(|s| Arc::make_mut(s).states.set_blocked_schemas(ephemeral));
         }
         let allowed: std::collections::HashSet<&str> = known_schemas
             .iter()
             .map(|schema| schema.name.as_str())
             .collect();
 
-        let (mut entries, truncated) = self.scene_cache.lock().capture_with_truncation(
+        let snapshot = engine.snapshot.borrow().clone();
+        let (mut entries, truncated) = snapshot.states.capture_with_truncation(
             &target,
             &schemas,
             MAX_SCENE_ENTRIES,
@@ -1187,10 +1159,8 @@ impl FlowEngineAdapter {
         entries.retain(|entry| self.path_allowed_for_scene(req, &entry.target_path));
         let not_allowed = before_policy - entries.len();
         // Each device once, and no group put back over its own devices: see `settle_capture`.
-        let (entries, mut left_out) = {
-            let cache = self.scene_cache.lock();
-            scene::settle_capture(&cache, entries)
-        };
+        let (entries, mut left_out) = scene::settle_capture(&snapshot.states, entries);
+        drop(snapshot);
         // Only what a device takes back is kept: a reading it reports (a room's temperature,
         // a blind's current tilt) would be refused on every activation.
         let mut entries: Vec<SceneEntry> = entries
@@ -1225,100 +1195,24 @@ impl FlowEngineAdapter {
             captured_by: Some(req.emitter.clone()),
             capture_provenance: req.provenance,
         };
-        let entry_count = scene.entries.len();
-        let device_count = scene.device_count();
-        let stored = scene.clone();
-
-        let validated = scene.validate();
-        let upserted = match validated {
-            Ok(()) => self.scene_store.lock().upsert(scene),
-            Err(msg) => Err(msg),
-        };
-        match upserted {
-            Ok((_replaced, scenes)) => {
-                self.stats.scene_captures.fetch_add(1, Ordering::Relaxed);
-                SceneCaptureResponse {
-                    ok: true,
-                    id: parsed.id,
-                    entries: entry_count,
-                    scenes,
-                    truncated,
-                    error: None,
-                    scene: Some(stored),
-                    devices: device_count,
-                    left_out,
-                    not_allowed,
-                }
-            }
-            Err(msg) => fail(parsed.id, msg),
+        if let Err(msg) = Arc::make_mut(&mut store).upsert(scene.clone()) {
+            return fail(parsed.id, msg);
         }
-    }
-
-    /// Writes a captured scene before the capture is answered; a failed write puts the scene
-    /// back as it was (or forgets it) and answers with the failure.
-    async fn write_scene_change(
-        &self,
-        response: SceneCaptureResponse,
-        before: Option<SceneSpec>,
-    ) -> SceneCaptureResponse {
-        let Some(scene) = response.scene.clone().filter(|_| response.ok) else {
-            return response;
-        };
-        match write_through(self.config.store.as_ref(), StoreWrite::SaveScene(Box::new(scene))).await {
-            Ok(()) => response,
-            Err(msg) => {
-                self.restore_scene(&response.id, before);
-                SceneCaptureResponse {
-                    ok: false,
-                    entries: 0,
-                    scenes: self.scene_store.lock().len(),
-                    truncated: false,
-                    error: Some(msg),
-                    scene: None,
-                    ..response
-                }
-            }
+        if let Err(msg) = engine.save_scene(store, &scene).await {
+            return fail(parsed.id, msg);
         }
-    }
-
-    /// Writes a renamed scene before the rename is answered, putting the old name back when
-    /// the write fails.
-    async fn write_scene_rename(
-        &self,
-        response: SceneRenameResponse,
-        before: Option<SceneSpec>,
-    ) -> SceneRenameResponse {
-        let Some(scene) = response.scene.clone().filter(|_| response.ok && response.renamed) else {
-            return response;
-        };
-        match write_through(self.config.store.as_ref(), StoreWrite::SaveScene(Box::new(scene))).await {
-            Ok(()) => response,
-            Err(msg) => {
-                self.restore_scene(&response.id, before);
-                SceneRenameResponse {
-                    ok: false,
-                    renamed: false,
-                    name: None,
-                    error: Some(msg),
-                    scene: None,
-                    ..response
-                }
-            }
-        }
-    }
-
-    /// Puts a scene back as it was before a change that could not be written.
-    fn restore_scene(&self, id: &str, before: Option<SceneSpec>) {
-        let mut store = self.scene_store.lock();
-        match before {
-            Some(scene) => {
-                if let Err(err) = store.upsert(scene) {
-                    tracing::warn!(scene = %id, error = %err, "a scene could not be put back");
-                }
-            }
-            None => {
-                store.remove(id);
-            }
+        self.stats.scene_captures.fetch_add(1, Ordering::Relaxed);
+        SceneCaptureResponse {
+            ok: true,
+            id: parsed.id,
+            entries: scene.entries.len(),
+            scenes: engine.snapshot.borrow().scenes.len(),
+            truncated,
+            error: None,
+            devices: scene.device_count(),
+            scene: Some(scene),
+            left_out,
+            not_allowed,
         }
     }
 
@@ -1326,6 +1220,7 @@ impl FlowEngineAdapter {
     /// activate plus the bounded per-entry deadline.
     fn prepare_scene_activation(
         &self,
+        store: &SceneStore,
         req: &Event,
         parsed: &SceneActivateRequest,
     ) -> Result<(SceneSpec, u64), Box<SceneActivateResponse>> {
@@ -1341,7 +1236,7 @@ impl FlowEngineAdapter {
             error: Some(message),
             ..SceneActivateResponse::default()
         });
-        let scene = match self.scene_store.lock().get(&parsed.id).cloned() {
+        let scene = match store.get(&parsed.id).cloned() {
             Some(scene) => scene,
             None => return Err(fail(format!("unknown scene '{}'", parsed.id))),
         };
@@ -1394,7 +1289,7 @@ impl FlowEngineAdapter {
 
     /// Handles `scene.rename.request@1`: only the name changes. The same principals that
     /// may delete a Scene may rename it.
-    fn handle_scene_rename(&self, req: &Event) -> SceneRenameResponse {
+    async fn handle_scene_rename(&self, engine: &mut Engine, req: &Event) -> SceneRenameResponse {
         let parsed = match serde_json::from_value::<SceneRenameRequest>(req.payload.clone()) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -1416,43 +1311,39 @@ impl FlowEngineAdapter {
         if let Err(msg) = self.authorize_management(req, "rename scenes") {
             return fail(msg);
         }
-        let owner = self
-            .scene_store
-            .lock()
-            .get(&parsed.id)
-            .map(|scene| scene.captured_by.clone());
-        let Some(owner) = owner else {
+        let mut store = engine.snapshot.borrow().scenes.clone();
+        if let Some(scene) = store.get(&parsed.id) {
+            if scene.captured_by.as_ref() != Some(&req.emitter) && !self.is_untainted_root(req) {
+                return fail(format!(
+                    "unauthorized: principal '{}' cannot rename a scene captured by another principal",
+                    req.emitter
+                ));
+            }
+        }
+        if let Err(msg) = Arc::make_mut(&mut store).rename(&parsed.id, &parsed.name) {
+            return fail(msg);
+        }
+        let Some(scene) = store.get(&parsed.id).cloned() else {
             return fail(format!("unknown scene '{}'", parsed.id));
         };
-        let permitted = match &owner {
-            None => self.is_untainted_root(req),
-            Some(owner) => owner == &req.emitter || self.is_untainted_root(req),
-        };
-        if !permitted {
-            return fail(format!(
-                "unauthorized: principal '{}' cannot rename a scene captured by another principal",
-                req.emitter
-            ));
+        if let Err(msg) = engine.save_scene(store, &scene).await {
+            return fail(msg);
         }
-        let renamed = self.scene_store.lock().rename(&parsed.id, &parsed.name);
-        match renamed {
-            Ok(renamed) => SceneRenameResponse {
-                ok: true,
-                id: parsed.id.clone(),
-                renamed,
-                name: Some(parsed.name.trim().to_string()),
-                error: None,
-                scene: self.scene_store.lock().get(&parsed.id).cloned(),
-            },
-            Err(msg) => fail(msg),
+        SceneRenameResponse {
+            ok: true,
+            id: parsed.id,
+            renamed: true,
+            name: Some(scene.name.clone()),
+            error: None,
+            scene: Some(scene),
         }
     }
 
     /// Fills a dry run's missing home state and Scenes from what the engine knows now:
     /// the latest states its conditions read, and the stored Scenes it activates.
-    fn fill_simulation_world(&self, mut parsed: SimulationRequest) -> SimulationRequest {
+    fn fill_simulation_world(snapshot: &SceneStateSnapshot, mut parsed: SimulationRequest) -> SimulationRequest {
         if parsed.initial_states.is_empty() && !parsed.spec.conditions.is_empty() {
-            let states = self.scene_cache.lock();
+            let states = &snapshot.states;
             for condition in &parsed.spec.conditions {
                 match condition {
                     StateCondition::State { path, schema, .. } => {
@@ -1488,10 +1379,9 @@ impl FlowEngineAdapter {
             if let Some(steps) = flow_script_steps(&parsed.spec) {
                 let mut ids = Vec::new();
                 collect_scene_ids(steps, &mut ids);
-                let store = self.scene_store.lock();
                 parsed.scenes = ids
                     .iter()
-                    .filter_map(|id| store.get(id).cloned())
+                    .filter_map(|id| snapshot.scenes.get(id).cloned())
                     .collect();
             }
         }
@@ -1754,16 +1644,16 @@ impl FlowEngineAdapter {
         stats: Arc<FlowEngineStats>,
         request_semaphore: Arc<Semaphore>,
         clock: Arc<dyn FlowClock>,
-        shared: FlowShared,
+        shared: FlowHandle,
         spec: FlowSpec,
         installed_by: PrincipalId,
         install_provenance: Provenance,
-        carried: Option<CarriedRuns>,
+        carried: Option<(CarriedRuns, watch::Sender<Option<StopReason>>)>,
     ) -> RunningFlow {
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        // Runs handed on by a rename keep reading the cell they were started with.
-        let stop_why: StopWhy = carried.as_ref().map(|runs| Arc::clone(&runs.stop_why)).unwrap_or_default();
-        let task_stop_why = Arc::clone(&stop_why);
+        // A rename keeps the cancellation channel for the scripts already in flight.
+        let (carried, cancel_tx) = carried.unwrap_or_else(|| (CarriedRuns::default(), watch::channel(None).0));
+        cancel_tx.send_replace(None);
+        let stop_why = cancel_tx.subscribe();
         let (run_tx, run_rx) = mpsc::channel::<ManualRun>(MAX_PENDING_MANUAL_RUNS);
         // Attach trigger subscription synchronously as a passive Observer (M4) BEFORE spawning
         // so newly upserted flows are immediately live when the upsert response is emitted
@@ -1780,7 +1670,7 @@ impl FlowEngineAdapter {
         } else {
             None
         };
-        let task_spec = spec.clone();
+        let task_spec = Arc::new(spec.clone());
         // A switched-off flow still has a task, so it can be run by hand; it just has no
         // trigger subscription.
         let task = tokio::spawn(async move {
@@ -1794,8 +1684,7 @@ impl FlowEngineAdapter {
                 install_provenance,
                 sub,
                 run_rx,
-                cancel_rx,
-                task_stop_why,
+                stop_why,
                 carried,
             )
             .await
@@ -1804,7 +1693,6 @@ impl FlowEngineAdapter {
             spec,
             installed_by,
             install_provenance,
-            stop_why,
             cancel_tx,
             run_tx,
             task,
@@ -1815,8 +1703,7 @@ impl FlowEngineAdapter {
     /// missed) each time routine's time that came while the hub was down or starting; every
     /// one keeps how far the hub has seen, and says which sun routines do not happen today.
     async fn on_clock_tick(
-        ctx: &AdapterContext,
-        shared: &FlowShared,
+        engine: &mut Engine,
         active: &BTreeMap<String, RunningFlow>,
         ticks: &mut TickWatch,
         tick: &Event,
@@ -1825,12 +1712,12 @@ impl FlowEngineAdapter {
         if !ticks.caught_up {
             ticks.caught_up = true;
             for running in active.values().filter(|r| r.spec.enabled && timing::is_time_routine(&r.spec)) {
-                let after = shared.marks.lock().missed_after(&running.spec.id);
+                let after = engine.marks.missed_after(&running.spec.id);
                 let Some(after) = after else { continue };
-                let Some(due) = timing::latest_due(&running.spec, tick, &shared.zone, after, now) else {
+                let Some(due) = timing::latest_due(&running.spec, tick, &engine.zone, after, now) else {
                     continue;
                 };
-                if !shared.claim(&running.spec.id, due).await {
+                if !engine.claim(&running.spec.id, due).await {
                     continue;
                 }
                 if now - due <= chrono::Duration::minutes(LATE_RUN_WINDOW_MINUTES) {
@@ -1847,11 +1734,11 @@ impl FlowEngineAdapter {
                 }
                 let summary = format!(
                     "Didn't run at {}: the hub was not running then. It runs at its next time.",
-                    timing::when_words(&shared.zone, due, now)
+                    timing::when_words(&engine.zone, due, now)
                 );
-                shared.record(
-                    ctx,
+                engine.record(
                     &running.spec,
+                    None,
                     RoutineRun { outcome: RunOutcome::Missed, summary, at: now, due_at: Some(due) },
                 );
             }
@@ -1859,7 +1746,7 @@ impl FlowEngineAdapter {
         // Everything up to the tick before this one was seen by a running hub. This one is not
         // counted yet: a routine due now claims it itself, before it acts.
         {
-            let mut marks = shared.marks.lock();
+            let marks = &mut engine.marks;
             if let Some(last) = ticks.last {
                 marks.hub_through = Some(marks.hub_through.map_or(last, |kept| kept.max(last)));
             }
@@ -1867,37 +1754,33 @@ impl FlowEngineAdapter {
             marks.keep_only(&ids);
         }
         ticks.last = Some(now);
-        shared.keep_marks().await;
-        Self::note_sun_not_today(ctx, shared, active, now);
+        engine.keep_marks().await;
+        Self::note_sun_not_today(engine, active, now);
     }
 
     /// Records, once a day, that a sunrise or sunset routine does not happen today because
     /// the sun does not rise or set here today.
     fn note_sun_not_today(
-        ctx: &AdapterContext,
-        shared: &FlowShared,
+        engine: &mut Engine,
         active: &BTreeMap<String, RunningFlow>,
         now: chrono::DateTime<chrono::Utc>,
     ) {
         let Ok(sun_schema) = SchemaName::parse(SUN_STATE_SCHEMA) else {
             return;
         };
-        let sun = {
-            let states = shared.states.lock();
-            conditions::StateLookup::latest_of_schema(&*states, &sun_schema)
-        };
+        let sun = engine.snapshot.borrow().states.latest_of_schema(&sun_schema).cloned();
         let Some(sun) = sun else { return };
         for running in active.values().filter(|r| r.spec.enabled) {
             let Some(event) = timing::sun_event_of(&running.spec) else { continue };
             let Some(reason) = timing::sun_not_today(event, &sun) else { continue };
             // Once it ran, or was told, on the home's day, the day is not told again.
-            let tell = timing::tell_not_today(&shared.zone, shared.runs.lock().get(&running.spec.id), now);
-            if !tell {
+            let last = engine.runs.get(&running.spec.id).map(|(_, run)| run);
+            if !timing::tell_not_today(&engine.zone, last, now) {
                 continue;
             }
-            shared.record(
-                ctx,
+            engine.record(
                 &running.spec,
+                None,
                 RoutineRun {
                     outcome: RunOutcome::NotToday,
                     summary: format!("Won't run today: {reason}."),
@@ -1906,19 +1789,6 @@ impl FlowEngineAdapter {
                 },
             );
         }
-    }
-
-    /// Stops `running`, and says whether that stopped a run of it in progress and which runs
-    /// it hands to the task that replaces it.
-    async fn stop_running_flow(running: RunningFlow, why: StopReason) -> Stopped {
-        *running.stop_why.lock() = Some(why);
-        let _ = running.cancel_tx.send(true);
-        let stopped = running.task.await.unwrap_or_default();
-        if let Some(runs) = &stopped.carried {
-            // The runs handed on are not told to stop: nothing has stopped them.
-            *runs.stop_why.lock() = None;
-        }
-        stopped
     }
 }
 
@@ -1997,18 +1867,14 @@ struct FlowScriptHost {
     request_semaphore: Arc<Semaphore>,
     session: Option<PrincipalSession>,
     flow_id: String,
-    scenes: Arc<parking_lot::Mutex<SceneStore>>,
-    /// Why each of the run's refused steps was not done, in words, first first.
-    refusals: parking_lot::Mutex<Vec<String>>,
+    snapshot: watch::Receiver<Arc<SceneStateSnapshot>>,
+    refusal: mpsc::Sender<String>,
 }
 
 impl FlowScriptHost {
-    /// Keeps why a step's change to the device at `target` was not done.
+    /// Only the first refusal is reported as the reason the run did not finish.
     fn refused(&self, words: String) {
-        let mut refusals = self.refusals.lock();
-        if refusals.len() < MAX_SCRIPT_ERRORS {
-            refusals.push(words);
-        }
+        let _ = self.refusal.try_send(words);
     }
     fn new(
         ctx: AdapterContext,
@@ -2016,7 +1882,8 @@ impl FlowScriptHost {
         clock: Arc<dyn FlowClock>,
         request_semaphore: Arc<Semaphore>,
         flow_id: String,
-        scenes: Arc<parking_lot::Mutex<SceneStore>>,
+        snapshot: watch::Receiver<Arc<SceneStateSnapshot>>,
+        refusal: mpsc::Sender<String>,
     ) -> Self {
         let session = ctx
             .mint_stream_token(
@@ -2034,8 +1901,8 @@ impl FlowScriptHost {
             request_semaphore,
             session,
             flow_id,
-            scenes,
-            refusals: parking_lot::Mutex::default(),
+            snapshot,
+            refusal,
         }
     }
 }
@@ -2051,7 +1918,7 @@ impl ScriptHost for FlowScriptHost {
     }
 
     fn scene(&self, id: &str) -> Option<SceneSpec> {
-        self.scenes.lock().get(id).cloned()
+        self.snapshot.borrow().scenes.get(id).cloned()
     }
 
     fn emit_fact(&self, event: Event) -> Result<(), String> {
@@ -2168,18 +2035,6 @@ impl ScriptHost for FlowScriptHost {
     }
 }
 
-/// Sends the run id on drop, so a panicking or aborted run still frees its slot.
-struct RunDoneGuard {
-    tx: mpsc::UnboundedSender<u64>,
-    run_id: u64,
-}
-
-impl Drop for RunDoneGuard {
-    fn drop(&mut self) {
-        let _ = self.tx.send(self.run_id);
-    }
-}
-
 /// Emits the `flow.script.run@1` observability fact for a finished Script run
 /// (if a feature does something, it emits an event saying so).
 fn emit_script_run_fact(
@@ -2287,37 +2142,33 @@ fn admit_script_run(mode: ExecutionMode, active: usize, queued: usize) -> RunAdm
     }
 }
 
-/// Spawns one Script run and returns its cancellation sender.
+/// The task id ties a cancellation sender to its run, even across a rename.
 #[allow(clippy::too_many_arguments)]
 fn spawn_script_run(
     ctx: AdapterContext,
     stats: Arc<FlowEngineStats>,
     request_semaphore: Arc<Semaphore>,
     clock: Arc<dyn FlowClock>,
-    shared: FlowShared,
+    shared: FlowHandle,
     stop_why: StopWhy,
-    spec: FlowSpec,
+    spec: Arc<FlowSpec>,
     install_provenance: Provenance,
     request: ScriptRunRequest,
-    run_id: u64,
-    done_tx: mpsc::UnboundedSender<u64>,
-    tasks: &mut JoinSet<()>,
-) -> watch::Sender<bool> {
+    tasks: &mut JoinSet<Option<chrono::DateTime<chrono::Utc>>>,
+) -> (tokio::task::Id, watch::Sender<bool>) {
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     stats.script_runs_started.fetch_add(1, Ordering::Relaxed);
-    let task_stats = Arc::clone(&stats);
-    tasks.spawn(async move {
-        let _done_guard = RunDoneGuard {
-            tx: done_tx,
-            run_id,
-        };
+    let task = tasks.spawn(async move {
+        let mut interrupted = None;
+        let (refusal, mut refused) = mpsc::channel(1);
         let mut host = FlowScriptHost::new(
             ctx.clone(),
-            Arc::clone(&task_stats),
+            Arc::clone(&stats),
             Arc::clone(&clock),
             Arc::clone(&request_semaphore),
             spec.id.clone(),
-            Arc::clone(&shared.scenes),
+            shared.snapshot.clone(),
+            refusal,
         );
         host.for_caller = request.for_caller;
         let began = clock.now();
@@ -2335,7 +2186,7 @@ fn spawn_script_run(
         )
         .await;
 
-        task_stats
+        stats
             .script_steps_executed
             .fetch_add(outcome.steps_executed as u64, Ordering::Relaxed);
         for err in &outcome.errors {
@@ -2343,30 +2194,29 @@ fn spawn_script_run(
         }
 
         if outcome.cancelled || *cancel_rx.borrow() {
-            task_stats
+            stats
                 .script_runs_cancelled
                 .fetch_add(1, Ordering::Relaxed);
             // A run another run of the same routine replaced says nothing; one the routine's
             // change, its removal or the hub stopping cut short says what was not done.
-            let why = *stop_why.lock();
+            let why = *stop_why.borrow();
             match why {
                 Some(StopReason::Changed) if request.record => {
                     tracing::warn!(flow_id = %spec.id, "{}", CHANGED_WHILE_RUNNING);
                     shared.record(
-                        &ctx,
                         &spec,
+                        None,
                         RoutineRun {
                             outcome: RunOutcome::Failed,
                             summary: CHANGED_WHILE_RUNNING.to_owned(),
                             at: chrono::Utc::now(),
                             due_at: request.due.map(|due| due.at),
                         },
-                    );
+                    ).await;
                 }
                 Some(StopReason::Shutdown) if request.record => {
                     tracing::warn!(flow_id = %spec.id, "{}", STOPPED_WHILE_RUNNING);
-                    shared.marks.lock().cut_short.insert(spec.id.clone(), chrono::Utc::now());
-                    shared.keep_marks().await;
+                    interrupted = Some(chrono::Utc::now());
                 }
                 Some(StopReason::Removed) => {
                     tracing::warn!(
@@ -2378,7 +2228,7 @@ fn spawn_script_run(
                 _ => {}
             }
         } else {
-            task_stats
+            stats
                 .script_runs_completed
                 .fetch_add(1, Ordering::Relaxed);
             let resolved = if request.remaining_steps.is_empty() {
@@ -2416,7 +2266,7 @@ fn spawn_script_run(
             if let Some((payload, transform_prov)) = resolved {
                 unresolved = dispatch_outputs(
                     &ctx,
-                    &task_stats,
+                    &stats,
                     &request_semaphore,
                     &spec,
                     &request.trigger,
@@ -2439,7 +2289,7 @@ fn spawn_script_run(
                     let took = clock.now().saturating_sub(began);
                     run.at += chrono::Duration::from_std(took).unwrap_or_default();
                 }
-                let refused = host.refusals.lock().first().cloned();
+                let refused = refused.try_recv().ok();
                 let run = match refused {
                     Some(words) if run.outcome != RunOutcome::Failed => refused_run(run, &words),
                     None if !outcome.errors.is_empty() && run.outcome != RunOutcome::Failed => RoutineRun {
@@ -2450,12 +2300,13 @@ fn spawn_script_run(
                     },
                     _ => run,
                 };
-                shared.record(&ctx, &spec, run);
+                shared.record(&spec, None, run).await;
             }
         }
         emit_script_run_fact(&ctx, &spec, &request.trigger, &outcome);
+        interrupted
     });
-    cancel_tx
+    (task.id(), cancel_tx)
 }
 
 /// Sends a routine's request. A routine run by hand acts for the one who ran it, with their
@@ -2476,22 +2327,19 @@ fn admit_or_queue_script_run(
     stats: &Arc<FlowEngineStats>,
     request_semaphore: &Arc<Semaphore>,
     clock: &Arc<dyn FlowClock>,
-    shared: &FlowShared,
+    shared: &FlowHandle,
     stop_why: &StopWhy,
-    spec: &FlowSpec,
+    spec: &Arc<FlowSpec>,
     install_provenance: Provenance,
     mode: ExecutionMode,
-    active_runs: &mut Vec<(u64, watch::Sender<bool>)>,
+    active_runs: &mut Vec<(tokio::task::Id, watch::Sender<bool>)>,
     queued_runs: &mut VecDeque<ScriptRunRequest>,
-    next_run_id: &mut u64,
-    outstanding_runs: &mut usize,
-    done_tx: &mpsc::UnboundedSender<u64>,
-    tasks: &mut JoinSet<()>,
+    tasks: &mut JoinSet<Option<chrono::DateTime<chrono::Utc>>>,
     request: ScriptRunRequest,
 ) -> bool {
     // Hard cap on runs this flow may have spawned and not yet joined, including
     // Restart-superseded runs that are still winding down.
-    if *outstanding_runs >= MAX_FLOW_SCRIPT_RUNS {
+    if tasks.len() >= MAX_FLOW_SCRIPT_RUNS {
         stats
             .script_runs_suppressed
             .fetch_add(1, Ordering::Relaxed);
@@ -2510,24 +2358,18 @@ fn admit_or_queue_script_run(
                 }
                 queued_runs.clear();
             }
-            let run_id = *next_run_id;
-            *next_run_id = next_run_id.saturating_add(1);
-            let cancel = spawn_script_run(
+            active_runs.push(spawn_script_run(
                 ctx.clone(),
                 Arc::clone(stats),
                 Arc::clone(request_semaphore),
                 Arc::clone(clock),
                 shared.clone(),
-                Arc::clone(stop_why),
+                stop_why.clone(),
                 spec.clone(),
                 install_provenance,
                 request,
-                run_id,
-                done_tx.clone(),
                 tasks,
-            );
-            active_runs.push((run_id, cancel));
-            *outstanding_runs = outstanding_runs.saturating_add(1);
+            ));
             true
         }
         RunAdmission::Queue => {
@@ -2562,26 +2404,19 @@ fn admit_or_queue_script_run(
 
 /// Returns `true` (and counts the skip) when one of `spec`'s conditions does not hold, so
 /// the actions this trigger would start are skipped.
-fn skipped_for_conditions(
+async fn skipped_for_conditions(
     ctx: &AdapterContext,
-    shared: &FlowShared,
+    shared: &FlowHandle,
     stats: &FlowEngineStats,
-    spec: &FlowSpec,
+    spec: &Arc<FlowSpec>,
     trigger: &Event,
 ) -> bool {
-    match shared.unmet_condition(spec, trigger) {
-        Some(index) => {
-            stats.condition_skips.fetch_add(1, Ordering::Relaxed);
-            shared.record(ctx, spec, run_record(&shared.zone, spec, trigger, &[], Some(shared.missing_reading(spec, trigger).as_ref()), None));
-            tracing::debug!(
-                flow_id = %spec.id,
-                condition = index,
-                "skipped flow actions because a condition does not hold"
-            );
-            true
-        }
-        None => false,
-    }
+    let Some(reason) = shared.not_run_for(ctx, spec, trigger) else { return false };
+    stats.condition_skips.fetch_add(1, Ordering::Relaxed);
+    tracing::debug!(flow_id = %spec.id, ?reason, "skipped flow actions because a condition does not hold");
+    let run = run_record(&shared.zone, spec, trigger, &[], Some(&reason), None);
+    shared.record(spec, None, run).await;
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2590,14 +2425,13 @@ async fn run_flow_loop(
     stats: Arc<FlowEngineStats>,
     request_semaphore: Arc<Semaphore>,
     clock: Arc<dyn FlowClock>,
-    shared: FlowShared,
-    spec: FlowSpec,
+    shared: FlowHandle,
+    spec: Arc<FlowSpec>,
     install_provenance: Provenance,
     mut sub: Option<Subscription>,
     mut run_rx: mpsc::Receiver<ManualRun>,
-    mut cancel_rx: watch::Receiver<bool>,
-    stop_why: StopWhy,
-    carried: Option<CarriedRuns>,
+    mut stop_why: StopWhy,
+    carried: CarriedRuns,
 ) -> Stopped {
     // Stopped before it ever listened: it still ends below, where runs handed to it are stopped.
     let mut stopped_early = false;
@@ -2606,7 +2440,7 @@ async fn run_flow_loop(
         let mut gate = shared.gate.clone();
         tokio::select! {
             started = gate.wait_for(|open| *open) => stopped_early = started.is_err(),
-            _ = cancel_rx.wait_for(|cancelled| *cancelled) => stopped_early = true,
+            _ = stop_why.changed() => stopped_early = true,
         }
         if !stopped_early {
             sub = Some(ctx.subscribe_observer(spec.trigger_route.filter.clone(), spec.trigger_route.delivery));
@@ -2625,8 +2459,8 @@ async fn run_flow_loop(
                 .is_some();
             if !known {
                 shared.record(
-                    &ctx,
                     &spec,
+                    None,
                     RoutineRun {
                         outcome: RunOutcome::Failed,
                         summary: format!(
@@ -2635,7 +2469,7 @@ async fn run_flow_loop(
                         at: chrono::Utc::now(),
                         due_at: None,
                     },
-                );
+                ).await;
             }
         }
     }
@@ -2644,90 +2478,40 @@ async fn run_flow_loop(
     let mut deferred: HashMap<String, DeferredEntry> = HashMap::new();
     let mode = spec.trigger_route.execution_mode;
     // The runs in progress of the routine this one replaces by another name, or none.
-    let carried = carried.unwrap_or_else(|| {
-        let (run_done_tx, run_done_rx) = mpsc::unbounded_channel::<u64>();
-        CarriedRuns {
-            active_runs: Vec::new(),
-            queued_runs: VecDeque::new(),
-            run_tasks: JoinSet::new(),
-            run_done_tx,
-            run_done_rx,
-            next_run_id: 1,
-            outstanding_runs: 0,
-            stop_why: Arc::clone(&stop_why),
-        }
-    });
-    let CarriedRuns {
-        mut active_runs,
-        mut queued_runs,
-        mut run_tasks,
-        run_done_tx,
-        mut run_done_rx,
-        mut next_run_id,
-        mut outstanding_runs,
-        stop_why: _,
-    } = carried;
-    // Keep one sender alive for the lifetime of the loop so `recv()` never resolves
-    // to `None` (which would spin the select loop).
-    let _run_done_keepalive = run_done_tx.clone();
-
+    let CarriedRuns { mut active_runs, mut queued_runs, mut run_tasks } = carried;
     loop {
-        if stopped_early || *cancel_rx.borrow() {
+        if stopped_early || stop_why.borrow().is_some() {
             break;
         }
 
         let next_deadline = deferred.values().map(|d| d.deadline).min();
 
         tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    break;
-                }
-            }
-            maybe_done = run_done_rx.recv() => {
-                // Remove exactly the run that reported completion: a Restart-cancelled run
-                // reports done AFTER its replacement was registered, so positional removal
-                // would drop the replacement's cancellation sender and kill it.
-                if let Some(finished_id) = maybe_done {
-                    active_runs.retain(|(run_id, _)| *run_id != finished_id);
-                    outstanding_runs = outstanding_runs.saturating_sub(1);
-                }
-                // Reap finished run tasks so their allocations are released while the
-                // flow is still running, not only at teardown.
-                while let Some(joined) = run_tasks.try_join_next() {
-                    if let Err(err) = joined {
-                        tracing::debug!(
-                            flow_id = %spec.id,
-                            error = %err,
-                            "script run task ended abnormally"
-                        );
+            _ = stop_why.changed() => break,
+            Some(joined) = run_tasks.join_next_with_id() => {
+                // A cancelled run can finish after its replacement. Retire only its own slot.
+                let finished = match joined {
+                    Ok((id, _)) => id,
+                    Err(err) => {
+                        tracing::debug!(flow_id = %spec.id, error = %err, "script run task ended abnormally");
+                        err.id()
                     }
-                }
-                while active_runs.is_empty() {
-                    let Some(next) = queued_runs.pop_front() else {
-                        break;
-                    };
-                    if outstanding_runs >= MAX_FLOW_SCRIPT_RUNS {
-                        break;
-                    }
-                    let run_id = next_run_id;
-                    next_run_id = next_run_id.saturating_add(1);
-                    let cancel = spawn_script_run(
+                };
+                active_runs.retain(|(id, _)| *id != finished);
+                if active_runs.is_empty() {
+                    let Some(next) = queued_runs.pop_front() else { continue };
+                    active_runs.push(spawn_script_run(
                         ctx.clone(),
                         Arc::clone(&stats),
                         Arc::clone(&request_semaphore),
                         Arc::clone(&clock),
                         shared.clone(),
-                        Arc::clone(&stop_why),
+                        stop_why.clone(),
                         spec.clone(),
                         install_provenance,
                         next,
-                        run_id,
-                        run_done_tx.clone(),
                         &mut run_tasks,
-                    );
-                    active_runs.push((run_id, cancel));
-                    outstanding_runs = outstanding_runs.saturating_add(1);
+                    ));
                 }
             }
             _ = async {
@@ -2842,7 +2626,7 @@ async fn run_flow_loop(
                                     provenance,
                                     remaining_steps,
                                 } => {
-                                    if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger) {
+                                    if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger).await {
                                         continue;
                                     }
                                     let _ = admit_or_queue_script_run(
@@ -2857,9 +2641,6 @@ async fn run_flow_loop(
                                         mode,
                                         &mut active_runs,
                                         &mut queued_runs,
-                                        &mut next_run_id,
-                                        &mut outstanding_runs,
-                                        &run_done_tx,
                                         &mut run_tasks,
                                         ScriptRunRequest {
                                             steps,
@@ -2877,7 +2658,7 @@ async fn run_flow_loop(
                             }
                         };
                         if let Some((payload, transform_prov)) = resolved {
-                            if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger) {
+                            if skipped_for_conditions(&ctx, &shared, &stats, &spec, &entry.trigger).await {
                                 continue;
                             }
                             let unresolved = dispatch_outputs(
@@ -2892,7 +2673,7 @@ async fn run_flow_loop(
                                 transform_prov,
                                 Some(RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: entry.trigger.id }),
                             );
-                            shared.record_run(&ctx, &spec, Some(entry.trigger.id), run_record(&shared.zone, &spec, &entry.trigger, &unresolved, None, None));
+                            shared.record(&spec, Some(entry.trigger.id), run_record(&shared.zone, &spec, &entry.trigger, &unresolved, None, None)).await;
                         }
                     }
                 }
@@ -2905,12 +2686,12 @@ async fn run_flow_loop(
                     stats.manual_runs.fetch_add(1, Ordering::Relaxed);
                 }
                 let unmet = if run.check_conditions {
-                    shared.not_run_for(&spec, &run.request)
+                    shared.not_run_for(&ctx, &spec, &run.request)
                 } else {
                     None
                 };
                 if unmet.is_some() && !by_hand {
-                    shared.record(&ctx, &spec, run_record(&shared.zone, &spec, &run.request, &[], Some(shared.missing_reading(&spec, &run.request).as_ref()), run.due));
+                    shared.record(&spec, None, run_record(&shared.zone, &spec, &run.request, &[], unmet.as_ref(), run.due)).await;
                 }
                 let answer = match unmet {
                     Some(not_run) => Err(not_run),
@@ -2928,9 +2709,6 @@ async fn run_flow_loop(
                                 mode,
                                 &mut active_runs,
                                 &mut queued_runs,
-                                &mut next_run_id,
-                                &mut outstanding_runs,
-                                &run_done_tx,
                                 &mut run_tasks,
                                 ScriptRunRequest {
                                     steps: steps.to_vec(),
@@ -2963,7 +2741,7 @@ async fn run_flow_loop(
                                 (!by_hand).then(|| RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: run.request.id }),
                             );
                             if !by_hand {
-                                shared.record_run(&ctx, &spec, Some(run.request.id), run_record(&shared.zone, &spec, &run.request, &unresolved, None, run.due));
+                                shared.record(&spec, Some(run.request.id), run_record(&shared.zone, &spec, &run.request, &unresolved, None, run.due)).await;
                             }
                             Ok(())
                         }
@@ -3003,7 +2781,7 @@ async fn run_flow_loop(
                 // A time routine acts once for each time it is due: a time already handled (run
                 // late when the hub started, or before a restart in the same minute) is not run
                 // again.
-                if time_routine && !shared.claim(&spec.id, timing::tick_time(&incoming)).await {
+                if time_routine && !shared.claim(&spec.id, timing::tick_time(&incoming), &stop_why).await {
                     if let Some(ack) = delivery.ack {
                         ack.ack();
                     }
@@ -3025,7 +2803,7 @@ async fn run_flow_loop(
                         payload,
                         provenance: transform_prov,
                     } => {
-                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming) {
+                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming).await || stop_why.borrow().is_some() {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }
@@ -3043,7 +2821,7 @@ async fn run_flow_loop(
                             transform_prov,
                             Some(RefusalSink { shared: shared.clone(), spec: spec.clone(), trigger: incoming.id }),
                         );
-                        shared.record_run(&ctx, &spec, Some(incoming.id), run_record(&shared.zone, &spec, &incoming, &unresolved, None, None));
+                        shared.record(&spec, Some(incoming.id), run_record(&shared.zone, &spec, &incoming, &unresolved, None, None)).await;
                     }
                     TransformOutcome::Suppressed => {}
                     TransformOutcome::Deferred {
@@ -3124,7 +2902,7 @@ async fn run_flow_loop(
                         provenance,
                         remaining_steps,
                     } => {
-                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming) {
+                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming).await {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }
@@ -3142,9 +2920,6 @@ async fn run_flow_loop(
                             mode,
                             &mut active_runs,
                             &mut queued_runs,
-                            &mut next_run_id,
-                            &mut outstanding_runs,
-                            &run_done_tx,
                             &mut run_tasks,
                             ScriptRunRequest {
                                 steps,
@@ -3173,19 +2948,10 @@ async fn run_flow_loop(
     // Only the routine's name changed: the runs in progress are the same routine's and finish
     // as they would have. They go to the task that replaces this one, so whatever stops that
     // one later (a change, a removal, the hub stopping) stops them too and says so.
-    if *stop_why.lock() == Some(StopReason::Renamed) && !(active_runs.is_empty() && queued_runs.is_empty()) {
+    if *stop_why.borrow() == Some(StopReason::Renamed) && !(active_runs.is_empty() && queued_runs.is_empty()) {
         return Stopped {
-            cut_short: false,
-            carried: Some(CarriedRuns {
-                active_runs,
-                queued_runs,
-                run_tasks,
-                run_done_tx,
-                run_done_rx,
-                next_run_id,
-                outstanding_runs,
-                stop_why,
-            }),
+            carried: Some(CarriedRuns { active_runs, queued_runs, run_tasks }),
+            ..Stopped::default()
         };
     }
     // Flow removal or shutdown cancels every in-flight Script run, drops queued ones, and
@@ -3195,8 +2961,11 @@ async fn run_flow_loop(
         let _ = cancel.send(true);
     }
     queued_runs.clear();
+    let mut interrupted = None;
     let drained = async {
-        while run_tasks.join_next().await.is_some() {}
+        while let Some(joined) = run_tasks.join_next().await {
+            interrupted = interrupted.max(joined.ok().flatten());
+        }
     };
     if tokio::time::timeout(Duration::from_secs(5), drained)
         .await
@@ -3205,7 +2974,7 @@ async fn run_flow_loop(
         tracing::warn!(flow_id = %spec.id, "script runs did not stop in time; aborting them");
         run_tasks.abort_all();
     }
-    Stopped { cut_short, carried: None }
+    Stopped { cut_short, interrupted, carried: None }
 }
 
 fn insert_deferred_bounded(
@@ -3330,7 +3099,7 @@ fn dispatch_outputs(
                                     req_stats.requests_rejected.fetch_add(1, Ordering::Relaxed);
                                     if let Some(sink) = &refusals {
                                         let words = answer_words(&device_name(&req_ctx, &target), refusal);
-                                        sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
+                                        sink.refused(words).await;
                                     }
                                 }
                             },
@@ -3342,7 +3111,7 @@ fn dispatch_outputs(
                                 let words = chain_words(&device_name(&req_ctx, &target));
                                 tracing::info!(flow_id = %flow_id, detail = %detail, "A routine's step was not done: {words}.");
                                 if let Some(sink) = &refusals {
-                                    sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
+                                    sink.refused(words).await;
                                 }
                             }
                             EventKind::Rejection { reason, .. } => {
@@ -3368,7 +3137,7 @@ fn dispatch_outputs(
                                         }
                                         _ => refusal_words(&name, &reason),
                                     };
-                                    sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
+                                    sink.refused(words).await;
                                 }
                             }
                             EventKind::Fact | EventKind::Request { .. } => {}
@@ -3378,7 +3147,7 @@ fn dispatch_outputs(
                             let words = chain_words(&device_name(&req_ctx, &target));
                             tracing::info!(flow_id = %flow_id, detail = %detail, "A routine's step was not done: {words}.");
                             if let Some(sink) = &refusals {
-                                sink.shared.step_refused(&req_ctx, &sink.spec, sink.trigger, &words);
+                                sink.refused(words).await;
                             }
                         }
                         Err(err) => {
@@ -3416,16 +3185,6 @@ fn dispatch_outputs(
         }
     }
     unresolved
-}
-
-/// What set each routine's last run off, and a refusal of one of its steps that was heard before
-/// the run it belongs to was kept.
-#[derive(Debug, Default)]
-struct StepBook {
-    trigger: BTreeMap<String, EventId>,
-    /// By routine and the event that set the run off: one run's refusal never stands in for
-    /// another's, when two runs of a routine overlap.
-    refused: BTreeMap<(String, EventId), String>,
 }
 
 /// Most refusals kept for runs not kept yet, across every routine.
@@ -3509,9 +3268,15 @@ fn refusal_words(path: &str, reason: &RejectionReason) -> String {
 /// Where a routine's refused steps are told: the run set off by `trigger`.
 #[derive(Clone)]
 struct RefusalSink {
-    shared: FlowShared,
-    spec: FlowSpec,
+    shared: FlowHandle,
+    spec: Arc<FlowSpec>,
     trigger: EventId,
+}
+
+impl RefusalSink {
+    async fn refused(&self, words: String) {
+        let _ = self.shared.updates.send(Update::Refused(self.spec.clone(), self.trigger, words)).await;
+    }
 }
 
 /// What a run that its trigger (or a time it was due) started did, as the routine's last run:
@@ -3522,7 +3287,7 @@ fn run_record(
     spec: &FlowSpec,
     trigger: &Event,
     unresolved: &[Path],
-    skipped: Option<Option<&conditions::StateCondition>>,
+    skipped: Option<&FlowNotRun>,
     due: Option<DueRun>,
 ) -> RoutineRun {
     let time_routine = timing::is_time_routine(spec);
@@ -3558,7 +3323,11 @@ fn run_record(
         };
         return RoutineRun { outcome: RunOutcome::Failed, summary, at: now, due_at };
     }
-    if let Some(missing) = skipped {
+    if let Some(reason) = skipped {
+        let missing = match reason {
+            FlowNotRun::ReadingMissing { condition } => spec.conditions.get(*condition),
+            _ => None,
+        };
         return RoutineRun {
             outcome: RunOutcome::Skipped,
             summary: timing::skipped_summary(&at_words, missing),
@@ -3604,6 +3373,11 @@ impl Adapter for FlowEngineAdapter {
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
+        // A restart can overlap the previous engine's last durable write.
+        let _owner = self.generation.acquire().await.expect("generation permit stays open");
+        if *shutdown.borrow() {
+            return Ok(());
+        }
         for schema in flow_management_schemas() {
             ctx.register_schema(schema)?;
         }
@@ -3671,9 +3445,10 @@ impl Adapter for FlowEngineAdapter {
                     .collect()
             })
             .unwrap_or_default();
-        if !ephemeral_schemas.is_empty() {
-            self.scene_cache.lock().set_blocked_schemas(ephemeral_schemas);
-        }
+        let mut states = SceneStateCache::default();
+        states.set_blocked_schemas(ephemeral_schemas);
+        let snapshot = self.snapshot.clone();
+        snapshot.send_modify(|s| Arc::make_mut(s).states = states);
 
         // Scene capture observes the latest Thing states as a passive Observer (M4):
         // it must never count as a request owner for anyone else's request paths.
@@ -3687,35 +3462,16 @@ impl Adapter for FlowEngineAdapter {
                 .cloned()
                 .collect()
         };
-        for pattern in scene_patterns {
-            let sub = ctx.subscribe_observer(
-                RouteFilter::new(self.config.scene_capture_target.clone(), pattern)
-                    .with_retained(true),
-                DeliveryClass::Latest { capacity: 256 },
-            );
-            let cache = Arc::clone(&self.scene_cache);
-            let mut observer_shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        changed = observer_shutdown.changed() => {
-                            if changed.is_err() || *observer_shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        maybe_delivery = sub.recv() => {
-                            let Some(delivery) = maybe_delivery else {
-                                break;
-                            };
-                            cache.lock().observe(&delivery.event);
-                            if let Some(ack) = delivery.ack {
-                                ack.ack();
-                            }
-                        }
-                    }
-                }
-            });
-        }
+        const OBSERVER_CAPACITY: usize = 256;
+        let observers: Vec<_> = scene_patterns.into_iter().map(|pattern| {
+            ctx.subscribe_observer(
+                RouteFilter::new(self.config.scene_capture_target.clone(), pattern).with_retained(true),
+                DeliveryClass::Latest { capacity: OBSERVER_CAPACITY },
+            )
+        }).collect();
+        let mut observed = stream::select_all(observers.iter().map(|sub| {
+            Box::pin(stream::unfold(sub, |sub| async move { sub.recv().await.map(|item| (item, sub)) }))
+        }));
 
         let store = self.config.store.clone();
         let kept_marks = match store.clone() {
@@ -3725,20 +3481,22 @@ impl Adapter for FlowEngineAdapter {
                 .flatten(),
             None => None,
         };
-        let shared = FlowShared {
-            ctx: ctx.clone(),
-            states: Arc::clone(&self.scene_cache),
-            scenes: Arc::clone(&self.scene_store),
+        let (tx, updates) = mpsc::channel(256);
+        let shared = FlowHandle {
             zone: self.config.zone,
-            gate: self
-                .config
-                .start_gate
-                .clone()
-                .unwrap_or_else(|| watch::channel(true).1),
-            runs: Arc::default(),
-            steps: Arc::default(),
-            marks: Arc::new(parking_lot::Mutex::new(kept_marks.clone().unwrap_or_default())),
-            marks_write: Arc::default(),
+            gate: self.config.start_gate.clone().unwrap_or_else(|| watch::channel(true).1),
+            snapshot: snapshot.subscribe(),
+            updates: tx,
+        };
+        let mut ticks = TickWatch { caught_up: kept_marks.is_none(), last: None };
+        let mut engine = Engine {
+            ctx: ctx.clone(),
+            zone: self.config.zone,
+            snapshot,
+            updates,
+            runs: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            marks: kept_marks.unwrap_or_default(),
             store,
         };
         // Clock ticks, for the routines' times: the first one after the hub has finished
@@ -3751,8 +3509,8 @@ impl Adapter for FlowEngineAdapter {
             .with_retained(false),
             DeliveryClass::Latest { capacity: 16 },
         );
-        let mut ticks = TickWatch { caught_up: kept_marks.is_none(), last: None };
         let mut active: BTreeMap<String, RunningFlow> = BTreeMap::new();
+        let mut activating = HashMap::<String, JoinHandle<()>>::new();
         for spec in &self.config.initial_flows {
             let running = Self::spawn_flow_task(
                 ctx.clone(),
@@ -3768,13 +3526,13 @@ impl Adapter for FlowEngineAdapter {
             active.insert(spec.id.clone(), running);
         }
         // Runs the hub stopped while they ran, told once as each routine's last run.
-        let cut_short = std::mem::take(&mut shared.marks.lock().cut_short);
+        let cut_short = std::mem::take(&mut engine.marks.cut_short);
         if !cut_short.is_empty() {
             for (id, at) in cut_short {
                 if let Some(running) = active.get(&id) {
-                    shared.record(
-                        &ctx,
+                    engine.record(
                         &running.spec,
+                        None,
                         RoutineRun {
                             outcome: RunOutcome::Failed,
                             summary: STOPPED_WHILE_RUNNING.to_owned(),
@@ -3784,7 +3542,7 @@ impl Adapter for FlowEngineAdapter {
                     );
                 }
             }
-            shared.keep_marks().await;
+            engine.keep_marks().await;
         }
 
         let _ = self.ready_tx.send(true);
@@ -3811,9 +3569,11 @@ impl Adapter for FlowEngineAdapter {
                         break;
                     }
                 }
+                Some(update) = engine.updates.recv() => engine.apply(update).await,
+                Some(delivery) = observed.next() => engine.observe(delivery),
                 Some(delivery) = tick_sub.recv() => {
                     if shared.started() {
-                        Self::on_clock_tick(&ctx, &shared, &active, &mut ticks, &delivery.event).await;
+                        Self::on_clock_tick(&mut engine, &active, &mut ticks, &delivery.event).await;
                         self.stats.clock_ticks.fetch_add(1, Ordering::Relaxed);
                     }
                     if let Some(ack) = delivery.ack {
@@ -3825,6 +3585,16 @@ impl Adapter for FlowEngineAdapter {
                         break;
                     };
                     let req = delivery.event;
+                    // Capture must include reports already queued when the request arrived,
+                    // even if select chose management first. Bound the drain under load.
+                    if req.schema == scene_capture_schema || req.schema == simulate_schema || req.schema == run_schema {
+                        for sub in &observers {
+                            for delivery in std::iter::from_fn(|| sub.try_recv()).take(OBSERVER_CAPACITY) {
+                                engine.observe(delivery);
+                            }
+                        }
+                    }
+                    let scenes = engine.snapshot.borrow().scenes.clone();
 
                     if req.schema == upsert_schema {
                         let response_payload = match serde_json::from_value::<FlowUpsertRequest>(req.payload.clone()) {
@@ -3851,7 +3621,9 @@ impl Adapter for FlowEngineAdapter {
                                                 } else {
                                                     StopReason::Changed
                                                 };
-                                                (true, Self::stop_running_flow(prev, why).await.carried)
+                                                let cancel = prev.cancel_tx.clone();
+                                                cancel.send_replace(Some(why));
+                                                (true, engine.join(prev).await.carried.map(|runs| (runs, cancel)))
                                             } else {
                                                 (false, None)
                                             };
@@ -3931,7 +3703,10 @@ impl Adapter for FlowEngineAdapter {
                                 match written {
                                     Ok(()) => {
                                         let (removed, cut_short) = match active.remove(&parsed.id) {
-                                            Some(prev) => (true, Self::stop_running_flow(prev, StopReason::Removed).await.cut_short),
+                                            Some(prev) => {
+                                                prev.cancel_tx.send_replace(Some(StopReason::Removed));
+                                                (true, engine.join(prev).await.cut_short)
+                                            }
                                             None => (false, false),
                                         };
                                         FlowRemoveResponse {
@@ -3975,12 +3750,10 @@ impl Adapter for FlowEngineAdapter {
                             Ok(()) => {
                                 let flows: Vec<FlowSpec> =
                                     active.values().map(|r| r.spec.clone()).collect();
-                                let runs = shared
-                                    .runs
-                                    .lock()
+                                let runs = engine.runs
                                     .iter()
                                     .filter(|(id, _)| active.contains_key(*id))
-                                    .map(|(id, run)| (id.clone(), run.clone()))
+                                    .map(|(id, (_, run))| (id.clone(), run.clone()))
                                     .collect();
                                 FlowListResponse {
                                     ok: true,
@@ -4007,9 +3780,7 @@ impl Adapter for FlowEngineAdapter {
                     } else if req.schema == scene_list_schema {
                         let response_payload = match self.authorize_management(&req, "list scenes") {
                             Ok(()) => {
-                                let scenes: Vec<SceneSpec> = self
-                                    .scene_store
-                                    .lock()
+                                let scenes: Vec<SceneSpec> = scenes
                                     .list()
                                     .into_iter()
                                     .filter(|scene| self.scene_visible_to(&req, scene))
@@ -4043,16 +3814,12 @@ impl Adapter for FlowEngineAdapter {
                             Ok(()) => match serde_json::from_value::<SceneCaptureRequest>(
                                 req.payload.clone(),
                             ) {
-                                Ok(parsed) => {
-                                    let before = self.scene_store.lock().get(&parsed.id).cloned();
-                                    let response = self.handle_scene_capture(&ctx, &req, parsed);
-                                    self.write_scene_change(response, before).await
-                                }
+                                Ok(parsed) => self.handle_scene_capture(&mut engine, &req, parsed).await,
                                 Err(err) => SceneCaptureResponse {
                                     ok: false,
                                     id: String::new(),
                                     entries: 0,
-                                    scenes: self.scene_store.lock().len(),
+                                    scenes: scenes.len(),
                                     truncated: false,
                                     error: Some(format!(
                                         "invalid scene.capture.request@1 payload: {err}"
@@ -4065,7 +3832,7 @@ impl Adapter for FlowEngineAdapter {
                                 ok: false,
                                 id: String::new(),
                                 entries: 0,
-                                scenes: self.scene_store.lock().len(),
+                                scenes: scenes.len(),
                                 truncated: false,
                                 error: Some(msg),
                                 scene: None,
@@ -4085,7 +3852,7 @@ impl Adapter for FlowEngineAdapter {
                             req.payload.clone(),
                         ) {
                             Ok(parsed) => match self.authorize_management(&req, "activate scenes") {
-                                Ok(()) => self.prepare_scene_activation(&req, &parsed),
+                                Ok(()) => self.prepare_scene_activation(&scenes, &req, &parsed),
                                 Err(msg) => Err(Box::new(SceneActivateResponse {
                                     ok: false,
                                     id: parsed.id.clone(),
@@ -4119,11 +3886,8 @@ impl Adapter for FlowEngineAdapter {
                                 // At most one activation per Scene at a time, and the
                                 // activation itself runs in its own task so the management
                                 // loop stays responsive and shutdown is still observed.
-                                let reserved = self
-                                    .scene_activating
-                                    .lock()
-                                    .insert(scene.id.clone());
-                                if !reserved {
+                                activating.retain(|_, task| !task.is_finished());
+                                if activating.contains_key(&scene.id) {
                                     let resp_ev = Event::response_to(
                                         &req,
                                         scene_activate_response_schema_name(),
@@ -4147,16 +3911,17 @@ impl Adapter for FlowEngineAdapter {
                                     );
                                     let _ = ctx.emit(resp_ev);
                                 } else {
-                                    spawn_scene_activation(
+                                    let id = scene.id.clone();
+                                    let task = spawn_scene_activation(
                                         ctx.clone(),
                                         Arc::clone(&self.scene_semaphore),
                                         Arc::clone(&self.stats),
-                                        Arc::clone(&self.scene_activating),
                                         req.clone(),
                                         scene,
                                         (deadline_ms, self.config.scene_activate_total_ms),
                                         shutdown.clone(),
                                     );
+                                    activating.insert(id, task);
                                 }
                             }
                             Err(response_payload) => {
@@ -4180,9 +3945,7 @@ impl Adapter for FlowEngineAdapter {
                                 Ok(()) => {
                                     // Only the capturing principal, or an untainted root,
                                     // may delete a Scene.
-                                    let owned = self
-                                        .scene_store
-                                        .lock()
+                                    let owned = scenes
                                         .get(&parsed.id)
                                         .and_then(|scene| scene.captured_by.clone());
                                     let permitted = match &owned {
@@ -4196,7 +3959,7 @@ impl Adapter for FlowEngineAdapter {
                                             ok: false,
                                             id: parsed.id.clone(),
                                             removed: false,
-                                            scenes: self.scene_store.lock().len(),
+                                            scenes: scenes.len(),
                                             error: Some(format!(
                                                 "unauthorized: principal '{}' cannot remove a scene captured by another principal",
                                                 req.emitter
@@ -4210,12 +3973,14 @@ impl Adapter for FlowEngineAdapter {
                                         .await;
                                         match written {
                                             Ok(()) => {
-                                                let removed = self.scene_store.lock().remove(&parsed.id);
+                                                let mut scenes = scenes;
+                                                let removed = Arc::make_mut(&mut scenes).remove(&parsed.id);
+                                                engine.snapshot.send_modify(|s| Arc::make_mut(s).scenes = scenes.clone());
                                                 SceneRemoveResponse {
                                                     ok: true,
                                                     id: parsed.id,
                                                     removed,
-                                                    scenes: self.scene_store.lock().len(),
+                                                    scenes: scenes.len(),
                                                     error: None,
                                                 }
                                             }
@@ -4223,7 +3988,7 @@ impl Adapter for FlowEngineAdapter {
                                                 ok: false,
                                                 id: parsed.id,
                                                 removed: false,
-                                                scenes: self.scene_store.lock().len(),
+                                                scenes: scenes.len(),
                                                 error: Some(msg),
                                             },
                                         }
@@ -4233,7 +3998,7 @@ impl Adapter for FlowEngineAdapter {
                                     ok: false,
                                     id: parsed.id,
                                     removed: false,
-                                    scenes: self.scene_store.lock().len(),
+                                    scenes: scenes.len(),
                                     error: Some(msg),
                                 },
                             },
@@ -4241,7 +4006,7 @@ impl Adapter for FlowEngineAdapter {
                                 ok: false,
                                 id: String::new(),
                                 removed: false,
-                                scenes: self.scene_store.lock().len(),
+                                scenes: scenes.len(),
                                 error: Some(format!(
                                     "invalid scene.remove.request@1 payload: {err}"
                                 )),
@@ -4272,13 +4037,7 @@ impl Adapter for FlowEngineAdapter {
                             }
                         }
                     } else if req.schema == scene_rename_schema {
-                        let before = req
-                            .payload
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .and_then(|id| self.scene_store.lock().get(id).cloned());
-                        let renamed = self.handle_scene_rename(&req);
-                        let response_payload = self.write_scene_rename(renamed, before).await;
+                        let response_payload = self.handle_scene_rename(&mut engine, &req).await;
                         let resp_ev = Event::response_to(
                             &req,
                             scene_rename_response_schema_name(),
@@ -4329,7 +4088,7 @@ impl Adapter for FlowEngineAdapter {
                                                     spawn_simulation(
                                                         ctx.clone(),
                                                         req.clone(),
-                                                        self.fill_simulation_world(parsed),
+                                                        Self::fill_simulation_world(&engine.snapshot.borrow(), parsed),
                                                         permit,
                                                         self.config.zone,
                                                     );
@@ -4414,8 +4173,20 @@ impl Adapter for FlowEngineAdapter {
             }
         }
 
-        for (_, running) in active {
-            let _ = Self::stop_running_flow(running, StopReason::Shutdown).await;
+        // Cancel together, then service pending replies while joining. Commit all
+        // interrupted runs in one final write after the last reporter has exited.
+        for running in active.values() {
+            running.cancel_tx.send_replace(Some(StopReason::Shutdown));
+        }
+        let mut interrupted = BTreeMap::new();
+        for (id, running) in active {
+            if let Some(at) = engine.join(running).await.interrupted {
+                interrupted.insert(id, at);
+            }
+        }
+        engine.marks.cut_short = interrupted;
+        if !engine.marks.cut_short.is_empty() {
+            engine.keep_marks().await;
         }
         let _ = self.ready_tx.send(false);
 
@@ -4424,33 +4195,17 @@ impl Adapter for FlowEngineAdapter {
 }
 
 /// Runs one Scene activation off the management loop and emits its response.
-#[allow(clippy::too_many_arguments)]
 fn spawn_scene_activation(
     ctx: AdapterContext,
     semaphore: Arc<Semaphore>,
     stats: Arc<FlowEngineStats>,
-    activating: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     req: Event,
     scene: SceneSpec,
     (deadline_ms, total_ms): (u64, u64),
     mut shutdown: watch::Receiver<bool>,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // RAII: the reservation is released even if this task panics or is aborted.
-        struct ActivationGuard {
-            set: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
-            id: String,
-        }
-        impl Drop for ActivationGuard {
-            fn drop(&mut self) {
-                self.set.lock().remove(&self.id);
-            }
-        }
         let scene_id = scene.id.clone();
-        let _reservation = ActivationGuard {
-            set: Arc::clone(&activating),
-            id: scene_id.clone(),
-        };
         let session = ctx
             .mint_stream_token(
                 GrantTarget::PathGlob(PathGlob::any()),
@@ -4529,7 +4284,7 @@ fn spawn_scene_activation(
             Origin::Adapter,
         );
         let _ = ctx.emit(resp_ev);
-    });
+    })
 }
 
 /// Hands a run by hand to the flow's task and emits the response once the task has
@@ -4797,32 +4552,27 @@ async fn dispatch_scene_activation(
         });
     }
     let events = events_now;
-    let states = Arc::new(parking_lot::Mutex::new(vec![SettingState::Waiting; events.len()]));
-    // Why each refused setting was refused, in words, beside its state.
-    let reasons: Arc<parking_lot::Mutex<Vec<Option<String>>>> =
-        Arc::new(parking_lot::Mutex::new(vec![None; events.len()]));
+    // At most two reports per setting: sent, then answered. Keep both even if
+    // the deadline cancels the task between sending and receiving its answer.
+    let (progress, mut reports) = mpsc::channel(2 * MAX_SCENE_ENTRIES);
     let paths: Vec<String> = events.iter().map(|event| event.path.as_str().to_owned()).collect();
     let mut set = JoinSet::new();
     for (index, event) in events.into_iter().enumerate() {
         let ctx = ctx.clone();
         let semaphore = Arc::clone(&semaphore);
         let stats = Arc::clone(&stats);
-        let states = Arc::clone(&states);
-        let reasons = Arc::clone(&reasons);
+        let progress = progress.clone();
         set.spawn(async move {
             let Ok(permit) = semaphore.acquire_owned().await else {
-                states.lock()[index] = SettingState::Refused;
-                reasons.lock()[index] = Some("the hub is stopping".to_owned());
+                let _ = progress.try_send((index, SettingState::Refused, Some("the hub is stopping".to_owned())));
                 return;
             };
             let _permit = permit;
-            states.lock()[index] = SettingState::Sent;
+            let _ = progress.try_send((index, SettingState::Sent, None));
             stats.requests_sent.fetch_add(1, Ordering::Relaxed);
             // A scene is activated for the one who asked: each change is theirs.
             let answer = ctx.request_for_caller(event).await;
-            if let Some(reason) = refusal_reason(&answer) {
-                reasons.lock()[index] = Some(reason);
-            }
+            let reason = refusal_reason(&answer);
             let outcome = match answer {
                 Ok(resp) => match resp.kind {
                     // An answer that says the device did not do it is no confirmation: its
@@ -4872,7 +4622,7 @@ async fn dispatch_scene_activation(
                     SettingState::Refused
                 }
             };
-            states.lock()[index] = outcome;
+            let _ = progress.try_send((index, outcome, reason));
         });
     }
 
@@ -4889,17 +4639,19 @@ async fn dispatch_scene_activation(
         _ = drain => {}
         _ = tokio::time::sleep(total_deadline) => {
             tracing::warn!("scene activation exceeded its overall deadline; settings still unanswered are reported as such");
-            set.abort_all();
         }
         changed = shutdown.changed() => {
             if changed.is_err() || *shutdown.borrow() {
                 tracing::warn!("A scene stopped part way because the hub is shutting down");
-                set.abort_all();
             }
         }
     }
-    let reasons = reasons.lock().clone();
-    for ((state, path), reason) in states.lock().iter().zip(&paths).zip(reasons) {
+    set.shutdown().await;
+    let mut states = vec![(SettingState::Waiting, None); paths.len()];
+    while let Ok((index, state, reason)) = reports.try_recv() {
+        states[index] = (state, reason);
+    }
+    for ((state, reason), path) in states.into_iter().zip(&paths) {
         match state {
             SettingState::Confirmed => outcome.confirmed += 1,
             SettingState::Refused => {

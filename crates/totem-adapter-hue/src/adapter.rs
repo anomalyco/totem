@@ -11,15 +11,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::{Mutex, RwLock};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use totem_adapter_sdk::names;
 use totem_adapter_sdk::schemas::{
     self, BrightnessState, ColorTempState, SwitchState, TemperatureReading,
 };
 use totem_adapter_sdk::{
     AdapterApp, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult, SseConfig,
-    SseEvent, ThingHandle,
+    ThingHandle,
 };
 use totem_adapter_sdk::totem_core::{SchemaName, SchemaPattern};
 
@@ -182,23 +181,49 @@ impl HueAdapterConfig {
     }
 }
 
-/// Shared effect state: the pure reducer plus the transport it drives.
-///
-/// The reducer owns every piece of Hue topology and projection state; this holds only the
-/// HTTP client and the bridge base URL. A mounted Thing is looked up through the runtime, so
-/// there is no second index of paths that could drift from the reducer's view.
+type Inbox = mpsc::Sender<(HueInput, oneshot::Sender<Vec<HueEffect>>)>;
+
+/// A restart keeps path reservations, not active devices or pending requests.
+#[derive(Clone, Default)]
+struct Session {
+    inbox: Option<Inbox>,
+    discovered: bool,
+    allocations: Arc<PathAllocations>,
+    dirty: bool,
+}
+
+impl Session {
+    // The receiver lives in the runner, including throughout each synchronous
+    // save and its publication. The SDK aborts runners without joining them.
+    async fn handoff(snapshot: watch::Receiver<Arc<Self>>) -> SdkResult<()> {
+        let previous = snapshot.borrow().inbox.clone();
+        if let Some(previous) = previous {
+            previous.closed().await;
+        }
+        Ok(())
+    }
+
+    fn publish(&self, tx: &watch::Sender<Arc<Self>>, inbox: &Inbox) {
+        tx.send_if_modified(|current| {
+            if !current.inbox.as_ref().is_some_and(|owner| owner.same_channel(inbox)) {
+                return false;
+            }
+            *current = Arc::new(self.clone());
+            true
+        });
+    }
+}
+
 struct HueShell {
-    reducer: Arc<RwLock<HueReducer>>,
+    session: watch::Receiver<Arc<Session>>,
     http: BridgeHttpClient,
     base_url: String,
-    path_store: Option<PathStore>,
-    saved_revision: Mutex<u64>,
 }
 
 /// Configured Philips Hue CLIP v2 Adapter wrapping a runnable [`AdapterApp`].
 pub struct HueAdapter {
     app: Arc<AdapterApp>,
-    discovered_rx: watch::Receiver<bool>,
+    session: watch::Receiver<Arc<Session>>,
     transport: BridgeTransport,
 }
 
@@ -232,32 +257,24 @@ impl HueAdapter {
             config.owned_prefix.clone()
         };
         let request_glob = format!("{prefix}/**");
-        let (reducer, path_store) = match config.state_dir.as_deref() {
-            Some(dir) => {
-                let store = PathStore::new(dir, &config.adapter_name);
-                let loaded = match store.load() {
-                    Ok(allocations) => allocations,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "Could not load persisted Hue path allocations; starting fresh"
-                        );
-                        PathAllocations::default()
-                    }
-                };
-                (HueReducer::with_allocations(prefix.clone(), loaded), Some(store))
-            }
-            None => (HueReducer::new(prefix.clone()), None),
-        };
-        let initial_revision = reducer.allocations_revision();
+        let path_store = config
+            .state_dir
+            .as_deref()
+            .map(|dir| PathStore::new(dir, &config.adapter_name));
+        let allocations = path_store.as_ref().and_then(|store| {
+            store.load().inspect_err(|err| {
+                tracing::warn!(error = %err, "Could not load persisted Hue path allocations; starting fresh");
+            }).ok()
+        }).unwrap_or_default();
+        let (session_tx, session) = watch::channel(Arc::new(Session {
+            allocations: Arc::new(allocations),
+            ..Session::default()
+        }));
         let shell = Arc::new(HueShell {
-            reducer: Arc::new(RwLock::new(reducer)),
+            session: session.clone(),
             http,
-            base_url: config.base_url.clone(),
-            path_store,
-            saved_revision: Mutex::new(initial_revision),
+            base_url: config.base_url,
         });
-        let (discovered_tx, discovered_rx) = watch::channel(false);
 
         let mut builder = AdapterApp::builder(config.adapter_name.clone(), &prefix)?
             .egress_local_only(config.allowed_cidrs.clone());
@@ -282,8 +299,11 @@ impl HueAdapter {
             builder = builder.on_request_typed::<SwitchState, _, _>(
                 &request_glob,
                 move |req, desired| {
-                    let shell = Arc::clone(&shell);
-                    async move { handle_switch_request(req, desired, &shell).await }
+                    let input = HueInput::SwitchRequest {
+                        path: req.path().to_string(),
+                        on: desired.on,
+                    };
+                    handle_request(shell.clone(), req, input)
                 },
             )?;
         }
@@ -294,8 +314,11 @@ impl HueAdapter {
             builder = builder.on_request_typed::<BrightnessState, _, _>(
                 &request_glob,
                 move |req, desired| {
-                    let shell = Arc::clone(&shell);
-                    async move { handle_brightness_request(req, desired, &shell).await }
+                    let input = HueInput::BrightnessRequest {
+                        path: req.path().to_string(),
+                        level: desired.level,
+                    };
+                    handle_request(shell.clone(), req, input)
                 },
             )?;
         }
@@ -306,8 +329,12 @@ impl HueAdapter {
             builder = builder.on_request_typed::<ColorTempState, _, _>(
                 &request_glob,
                 move |req, desired| {
-                    let shell = Arc::clone(&shell);
-                    async move { handle_color_temp_request(req, desired, &shell).await }
+                    let input = HueInput::ColorTempRequest {
+                        path: req.path().to_string(),
+                        kelvin: desired.kelvin,
+                        mireds: desired.mireds,
+                    };
+                    handle_request(shell.clone(), req, input)
                 },
             )?;
         }
@@ -319,8 +346,15 @@ impl HueAdapter {
                 &request_glob,
                 schemas::color(),
                 move |req, desired| {
-                    let shell = Arc::clone(&shell);
-                    async move { handle_color_request(req, desired, &shell).await }
+                    let input = HueInput::ColorRequest {
+                        path: req.path().to_string(),
+                        hue: desired.hue,
+                        saturation: desired.saturation,
+                        r: desired.r,
+                        g: desired.g,
+                        b: desired.b,
+                    };
+                    handle_request(shell.clone(), req, input)
                 },
             )?;
         }
@@ -332,26 +366,36 @@ impl HueAdapter {
                 &request_glob,
                 SchemaPattern::Exact(schemas::identify_request()),
                 move |req| {
-                    let shell = Arc::clone(&shell);
-                    async move { handle_identify_request(req, &shell).await }
+                    let input = HueInput::IdentifyRequest {
+                        path: req.path().to_string(),
+                        payload: req.payload().clone(),
+                    };
+                    handle_request(shell.clone(), req, input)
                 },
             )?;
         }
 
         // Background task: discover initial resources, emit initial Facts, then stream live SSE.
-        let sse_initial = config.sse_initial_backoff;
-        let sse_max = config.sse_max_backoff;
+        let sse =
+            SseConfig::default().with_backoff(config.sse_initial_backoff, config.sse_max_backoff);
+        let previous = session.clone();
         let app = builder
+            .on_init(move |_| Session::handoff(previous.clone()))
             .on_run(move |rt| {
-                let shell = Arc::clone(&shell);
-                let discovered_tx = discovered_tx.clone();
-                async move { run_hue_session(rt, shell, discovered_tx, sse_initial, sse_max).await }
+                run_hue_session(
+                    rt,
+                    shell.clone(),
+                    session_tx.clone(),
+                    prefix.clone(),
+                    path_store.clone(),
+                    sse.clone(),
+                )
             })
             .build()?;
 
         Ok(Self {
             app: Arc::new(app),
-            discovered_rx,
+            session,
             transport,
         })
     }
@@ -369,15 +413,19 @@ impl HueAdapter {
     /// Waits until initial CLIP v2 discovery (`device`, `room`, `light`) has completed
     /// and mounted all discovered Things onto the Totem Path tree.
     pub async fn wait_discovered(&self) -> SdkResult<()> {
-        let mut rx = self.discovered_rx.clone();
+        let mut rx = self.session.clone();
         loop {
-            if *rx.borrow() {
+            let current = rx.borrow_and_update().clone();
+            if current.discovered && current.inbox.as_ref().is_some_and(|tx| !tx.is_closed()) {
                 return Ok(());
             }
-            if rx.changed().await.is_err() {
-                return Err(SdkError::Disconnected(
-                    "hue adapter stopped before completing initial discovery".to_string(),
-                ));
+            if let Some(inbox) = &current.inbox {
+                tokio::select! {
+                    _ = inbox.closed() => return Err(disconnected()),
+                    changed = rx.changed() => changed.map_err(|_| disconnected())?,
+                }
+            } else {
+                rx.changed().await.map_err(|_| disconnected())?;
             }
         }
     }
@@ -452,35 +500,17 @@ fn confirm(req: &RequestContext, fact: &HueFact) -> SdkResult<HandlerResponse> {
     }
 }
 
-async fn put_clip_update(
-    http: &BridgeHttpClient,
-    base_url: &str,
-    resource_type: HueResourceType,
-    resource_id: &str,
-    update: &crate::clip::ClipLightUpdate,
-) -> SdkResult<()> {
-    let url = format!(
-        "{base_url}/clip/v2/resource/{}/{resource_id}",
-        resource_type.as_path_segment()
-    );
-    let resp: ClipResponse<ClipResourceRef> = http.put_json(&url, update).await?;
-    let _ = resp.into_data()?;
-    Ok(())
+fn disconnected() -> SdkError {
+    SdkError::Disconnected("Hue session stopped".to_string())
 }
 
-async fn put_device_identify(
-    http: &BridgeHttpClient,
-    base_url: &str,
-    resource_id: &str,
-    update: &crate::clip::ClipDeviceIdentifyUpdate,
-) -> SdkResult<()> {
-    let url = format!(
-        "{base_url}/clip/v2/resource/{}/{resource_id}",
-        HueResourceType::Device.as_path_segment()
-    );
-    let resp: ClipResponse<ClipResourceRef> = http.put_json(&url, update).await?;
-    let _ = resp.into_data()?;
-    Ok(())
+async fn submit(inbox: &Inbox, input: HueInput) -> SdkResult<Vec<HueEffect>> {
+    let (reply, result) = oneshot::channel();
+    inbox
+        .send((input, reply))
+        .await
+        .map_err(|_| disconnected())?;
+    result.await.map_err(|_| disconnected())
 }
 
 /// Returns `true` when a bridge rejected a device-level identify request (4xx excluding auth
@@ -495,36 +525,10 @@ fn is_identify_bridge_rejection(err: &SdkError) -> bool {
     }
 }
 
-async fn put_scene_recall(
-    http: &BridgeHttpClient,
-    base_url: &str,
-    resource_id: &str,
-    update: &crate::clip::ClipSceneUpdate,
-) -> SdkResult<()> {
-    let url = format!(
-        "{base_url}/clip/v2/resource/{}/{resource_id}",
-        HueResourceType::Scene.as_path_segment()
-    );
-    let resp: ClipResponse<ClipResourceRef> = http.put_json(&url, update).await?;
-    let _ = resp.into_data()?;
-    Ok(())
-}
-
-/// Performs one reducer step's effects in order.
-///
-/// No lock is held across any of this: the caller has already dropped the reducer guard.
-///
-/// One failed mount is isolated: it is logged, the reducer is told to forget that path so it
-/// stops believing the resource is mounted, and the rest of the batch still runs. A failed
-/// `PUT` or a rejection still aborts the batch, because a failed command must never be
-/// confirmed to the caller.
-async fn apply_effects(
-    shell: &HueShell,
-    rt: &AdapterRuntime,
-    req: Option<&RequestContext>,
-    effects: Vec<HueEffect>,
-) -> SdkResult<Option<HandlerResponse>> {
-    for effect in effects {
+/// Keep mounting and facts in the owner's turn. A failed mount is forgotten
+/// immediately, before the next request can be planned.
+fn apply_projection(rt: &AdapterRuntime, reducer: &mut HueReducer, effects: &mut Vec<HueEffect>) {
+    effects.retain(|effect| {
         match effect {
             HueEffect::MountThing { path, schemas } => {
                 let accepted = schemas
@@ -534,41 +538,68 @@ async fn apply_effects(
                     .map(schema_name)
                     .collect::<Vec<SchemaName>>();
                 let emitted = schemas
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .filter(|schema| schema.is_emitted())
                     .map(schema_name)
                     .collect::<Vec<SchemaName>>();
-                if let Err(err) = rt.mount_thing(&path, emitted, accepted) {
+                if let Err(err) = rt.mount_thing(path, emitted, accepted) {
                     tracing::warn!(
                         path = %path,
                         error = %err,
                         "Could not add a Hue device to the hub; skipping it"
                     );
                     // `Forget` never produces effects, so there is nothing further to perform.
-                    let _ = reduce_input(shell, HueInput::Forget { path });
-                    continue;
+                    reducer.reduce(HueInput::Forget { path: path.clone() });
                 }
             }
-            HueEffect::EmitFact { path, fact } => match rt.thing(&path) {
-                Some(handle) => emit_fact(&handle, &path, &fact),
+            HueEffect::EmitFact { path, fact } => match rt.thing(path) {
+                Some(handle) => emit_fact(&handle, path, fact),
                 None => tracing::warn!(
                     path = %path,
                     "A Hue change has no device in the hub; skipping it"
                 ),
             },
+            _ => return true,
+        }
+        false
+    });
+}
+
+impl HueShell {
+    async fn put(
+        &self,
+        resource: HueResourceType,
+        id: &str,
+        update: &impl serde::Serialize,
+    ) -> SdkResult<()> {
+        let url = format!(
+            "{}/clip/v2/resource/{}/{id}",
+            self.base_url,
+            resource.as_path_segment()
+        );
+        let resp: ClipResponse<ClipResourceRef> = self.http.put_json(&url, update).await?;
+        resp.into_data()?;
+        Ok(())
+    }
+}
+
+/// Only the requesting handler performs PUTs. SSE and other requests keep
+/// flowing while a bridge is slow, and a failed PUT cannot be confirmed.
+async fn handle_request(
+    shell: Arc<HueShell>,
+    req: RequestContext,
+    input: HueInput,
+) -> SdkResult<HandlerResponse> {
+    let inbox = shell.session.borrow().inbox.clone().ok_or_else(disconnected)?;
+    for effect in submit(&inbox, input).await? {
+        match effect {
             HueEffect::PutClip {
                 resource_type,
                 resource_id,
                 update,
             } => {
-                put_clip_update(
-                    &shell.http,
-                    &shell.base_url,
-                    resource_type,
-                    &resource_id,
-                    &update,
-                )
-                .await?;
+                shell.put(resource_type, &resource_id, &update).await?;
             }
             HueEffect::PutDeviceIdentify {
                 resource_id,
@@ -576,7 +607,7 @@ async fn apply_effects(
                 fallback_light,
             } => {
                 if let Err(err) =
-                    put_device_identify(&shell.http, &shell.base_url, &resource_id, &update).await
+                    shell.put(HueResourceType::Device, &resource_id, &update).await
                 {
                     match fallback_light {
                         Some(fallback) if is_identify_bridge_rejection(&err) => {
@@ -587,14 +618,8 @@ async fn apply_effects(
                                 error = %err,
                                 "Hue bridge rejected device identify; falling back to light alert"
                             );
-                            put_clip_update(
-                                &shell.http,
-                                &shell.base_url,
-                                HueResourceType::Light,
-                                &light_id,
-                                &light_update,
-                            )
-                            .await?;
+                            shell.put(HueResourceType::Light, &light_id, &light_update)
+                                .await?;
                         }
                         _ => return Err(err),
                     }
@@ -604,81 +629,112 @@ async fn apply_effects(
                 resource_id,
                 update,
             } => {
-                put_scene_recall(&shell.http, &shell.base_url, &resource_id, &update).await?;
+                shell.put(HueResourceType::Scene, &resource_id, &update)
+                    .await?;
             }
-            HueEffect::Confirmed { fact } => {
-                let Some(req) = req else {
-                    tracing::warn!("The Hue bridge confirmed a change no one asked for");
-                    continue;
-                };
-                return Ok(Some(confirm(req, &fact)?));
-            }
+            HueEffect::Confirmed { fact } => return confirm(&req, &fact),
             HueEffect::Rejected { code, message } => {
-                return Err(SdkError::handler(code, message));
+                return Err(SdkError::handler(code, message))
+            }
+            HueEffect::MountThing { .. } | HueEffect::EmitFact { .. } => {
+                return Err(SdkError::Protocol(
+                    "unexpected Hue projection effect".into(),
+                ));
             }
         }
     }
-    Ok(None)
-}
-
-fn reduce_input(shell: &HueShell, input: HueInput) -> Vec<HueEffect> {
-    let (effects, snapshot) = {
-        let mut reducer = shell.reducer.write();
-        let effects = reducer.reduce(input);
-        let snapshot = shell
-            .path_store
-            .as_ref()
-            .map(|_| (reducer.allocations_revision(), reducer.export_allocations()));
-        (effects, snapshot)
-    };
-    if let (Some(store), Some((rev, allocations))) = (shell.path_store.as_ref(), snapshot) {
-        let mut saved = shell.saved_revision.lock();
-        if rev > *saved {
-            match store.save(&allocations) {
-                Ok(()) => *saved = rev,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Could not persist Hue path allocations to disk"
-                    );
-                }
-            }
-        }
-    }
-    effects
+    Err(SdkError::Protocol(
+        "hue request produced no confirmation".into(),
+    ))
 }
 
 async fn run_hue_session(
     rt: AdapterRuntime,
     shell: Arc<HueShell>,
-    discovered_tx: watch::Sender<bool>,
-    sse_initial_backoff: Duration,
-    sse_max_backoff: Duration,
+    session_tx: watch::Sender<Arc<Session>>,
+    prefix: String,
+    path_store: Option<PathStore>,
+    sse: SseConfig,
 ) -> SdkResult<()> {
-    rt.track(discover_initial_resources(&rt, &shell).await)?;
-    let _ = discovered_tx.send(true);
+    let (inbox, mut inputs) = mpsc::channel(32);
+    // A delayed first poll of a cancelled runner must never displace its successor.
+    if !session_tx.send_if_modified(|current| {
+        if rt.is_shutdown() || current.inbox.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            return false;
+        }
+        let next = Arc::make_mut(current);
+        next.inbox = Some(inbox.clone());
+        next.discovered = false;
+        true
+    }) {
+        return Err(disconnected());
+    }
+    let mut session = session_tx.borrow().as_ref().clone();
+    let mut reducer = if session.allocations.paths.is_empty() {
+        HueReducer::new(prefix)
+    } else {
+        HueReducer::with_allocations(prefix, (*session.allocations).clone())
+    };
 
-    let sse_url = format!("{}/eventstream/clip/v2", shell.base_url);
-    let sse_cfg = SseConfig::default()
-        .with_backoff(sse_initial_backoff, sse_max_backoff)
-        .with_connection_report(rt.connection_report());
-    let shutdown = rt.shutdown();
-    let sse_rt = rt.clone();
-    let sse_shell = Arc::clone(&shell);
-    shell
-        .http
-        .stream_sse(&sse_url, sse_cfg, shutdown, move |ev| {
-            let rt = sse_rt.clone();
-            let shell = Arc::clone(&sse_shell);
-            async move {
-                process_sse_event(&rt, &shell, ev).await;
+    // Poll bridge I/O alongside the inbox. Each frame awaits its turn before
+    // the stream advances, and dropping this runner cancels both halves.
+    let bridge = async {
+        rt.track(discover_initial_resources(&shell, &inbox).await)?;
+        let url = format!("{}/eventstream/clip/v2", shell.base_url);
+        let cfg = sse.with_connection_report(rt.connection_report());
+        let inbox = &inbox;
+        shell
+            .http
+            .stream_sse(&url, cfg, rt.shutdown(), |ev| async move {
+                match pure_codec::decode_sse_frame(&ev.data) {
+                    Ok(containers) => {
+                        submit(inbox, HueInput::SseFrame { containers }).await?;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "ignoring unparseable Hue CLIP v2 SSE frame")
+                    }
+                }
                 Ok(())
-            }
-        })
-        .await
+            })
+            .await
+    };
+    tokio::pin!(bridge);
+    let mut shutdown = rt.shutdown();
+    loop {
+        let (input, reply) = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            result = &mut bridge => return result,
+            Some(msg) = inputs.recv() => msg,
+        };
+        let discovered = matches!(input, HueInput::DiscoveredServices { .. });
+        let revision = reducer.allocations_revision();
+        let mut effects = reducer.reduce(input);
+        let changed = reducer.allocations_revision() != revision;
+        if changed {
+            session.allocations = Arc::new(reducer.export_allocations());
+        }
+        let retry = session.dirty;
+        if let Some(store) = path_store.as_ref().filter(|_| changed || retry) {
+            session.dirty = store
+                .save(&session.allocations)
+                .inspect_err(|err| {
+                    tracing::warn!(error = %err, "Could not persist Hue path allocations to disk");
+                })
+                .is_err();
+        }
+        if !rt.is_shutdown() {
+            apply_projection(&rt, &mut reducer, &mut effects);
+        }
+        if discovered || changed || retry != session.dirty {
+            session.discovered |= discovered;
+            session.publish(&session_tx, &inbox);
+        }
+        let _ = reply.send(effects);
+    }
 }
 
-async fn discover_initial_resources(rt: &AdapterRuntime, shell: &HueShell) -> SdkResult<()> {
+async fn discover_initial_resources(shell: &HueShell, inbox: &Inbox) -> SdkResult<()> {
     let devices_url = format!("{}/clip/v2/resource/device", shell.base_url);
     let rooms_url = format!("{}/clip/v2/resource/room", shell.base_url);
     let lights_url = format!("{}/clip/v2/resource/light", shell.base_url);
@@ -695,15 +751,15 @@ async fn discover_initial_resources(rt: &AdapterRuntime, shell: &HueShell) -> Sd
     let rooms = rooms_resp.into_data()?;
     let lights = lights_resp.into_data()?;
 
-    let effects = reduce_input(
-        shell,
+    submit(
+        inbox,
         HueInput::Discovered {
             devices,
             rooms,
             lights,
         },
-    );
-    let _ = apply_effects(shell, rt, None, effects).await?;
+    )
+    .await?;
 
     // Sensors, buttons and scenes are best effort: a bridge without one of these collections
     // (older firmware, or simply no sensors) must not stop its lights from working.
@@ -724,134 +780,45 @@ async fn discover_initial_resources(rt: &AdapterRuntime, shell: &HueShell) -> Sd
             ),
         }
     }
-    let effects = reduce_input(shell, HueInput::DiscoveredServices { resources });
-    let _ = apply_effects(shell, rt, None, effects).await?;
+    submit(inbox, HueInput::DiscoveredServices { resources }).await?;
     Ok(())
-}
-
-async fn process_sse_event(rt: &AdapterRuntime, shell: &HueShell, ev: SseEvent) {
-    let containers = match pure_codec::decode_sse_frame(&ev.data) {
-        Ok(list) => list,
-        Err(err) => {
-            tracing::warn!(error = %err, "ignoring unparseable Hue CLIP v2 SSE frame");
-            return;
-        }
-    };
-
-    let effects = reduce_input(shell, HueInput::SseFrame { containers });
-    if let Err(err) = apply_effects(shell, rt, None, effects).await {
-        tracing::warn!(error = %err, "failed to apply Hue CLIP v2 SSE effects");
-    }
-}
-
-async fn handle_switch_request(
-    req: RequestContext,
-    desired: SwitchState,
-    shell: &HueShell,
-) -> SdkResult<HandlerResponse> {
-    let effects = reduce_input(
-        shell,
-        HueInput::SwitchRequest {
-            path: req.path().as_str().to_string(),
-            on: desired.on,
-        },
-    );
-    match apply_effects(shell, &req.runtime, Some(&req), effects).await? {
-        Some(response) => Ok(response),
-        None => Err(SdkError::Protocol(
-            "hue switch request produced no confirmation".to_string(),
-        )),
-    }
-}
-
-async fn handle_brightness_request(
-    req: RequestContext,
-    desired: BrightnessState,
-    shell: &HueShell,
-) -> SdkResult<HandlerResponse> {
-    let effects = reduce_input(
-        shell,
-        HueInput::BrightnessRequest {
-            path: req.path().as_str().to_string(),
-            level: desired.level,
-        },
-    );
-    match apply_effects(shell, &req.runtime, Some(&req), effects).await? {
-        Some(response) => Ok(response),
-        None => Err(SdkError::Protocol(
-            "hue brightness request produced no confirmation".to_string(),
-        )),
-    }
-}
-
-async fn handle_color_temp_request(
-    req: RequestContext,
-    desired: ColorTempState,
-    shell: &HueShell,
-) -> SdkResult<HandlerResponse> {
-    let effects = reduce_input(
-        shell,
-        HueInput::ColorTempRequest {
-            path: req.path().as_str().to_string(),
-            kelvin: desired.kelvin,
-            mireds: desired.mireds,
-        },
-    );
-    match apply_effects(shell, &req.runtime, Some(&req), effects).await? {
-        Some(response) => Ok(response),
-        None => Err(SdkError::Protocol(
-            "hue color_temp request produced no confirmation".to_string(),
-        )),
-    }
-}
-
-async fn handle_color_request(
-    req: RequestContext,
-    desired: ColorRequest,
-    shell: &HueShell,
-) -> SdkResult<HandlerResponse> {
-    let effects = reduce_input(
-        shell,
-        HueInput::ColorRequest {
-            path: req.path().as_str().to_string(),
-            hue: desired.hue,
-            saturation: desired.saturation,
-            r: desired.r,
-            g: desired.g,
-            b: desired.b,
-        },
-    );
-    match apply_effects(shell, &req.runtime, Some(&req), effects).await? {
-        Some(response) => Ok(response),
-        None => Err(SdkError::Protocol(
-            "hue color request produced no confirmation".to_string(),
-        )),
-    }
-}
-
-async fn handle_identify_request(
-    req: RequestContext,
-    shell: &HueShell,
-) -> SdkResult<HandlerResponse> {
-    let effects = reduce_input(
-        shell,
-        HueInput::IdentifyRequest {
-            path: req.path().as_str().to_string(),
-            payload: req.payload().clone(),
-        },
-    );
-    match apply_effects(shell, &req.runtime, Some(&req), effects).await? {
-        Some(response) => Ok(response),
-        None => Err(SdkError::Protocol(
-            "hue identify request produced no confirmation".to_string(),
-        )),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
+
+    #[tokio::test]
+    async fn restart_waits_for_the_old_save_and_rejects_late_publication() {
+        let dir = std::env::temp_dir().join(format!("totem-hue-handoff-{}", std::process::id()));
+        let store = PathStore::new(&dir, "handoff");
+        let (old, inputs) = mpsc::channel(1);
+        let mut session = Session { inbox: Some(old.clone()), ..Session::default() };
+        let (tx, rx) = watch::channel(Arc::new(session.clone()));
+        Arc::make_mut(&mut session.allocations).paths.insert("light/a".into(), "/hue/lights/a".into());
+        let (release, gate) = oneshot::channel();
+        let save = async {
+            gate.await.unwrap();
+            store.save(&session.allocations).unwrap();
+            session.publish(&tx, &old);
+            drop(inputs);
+        };
+        let restart = async {
+            let handoff = Session::handoff(rx.clone());
+            tokio::pin!(handoff);
+            assert!(futures_util::poll!(&mut handoff).is_pending());
+            release.send(()).unwrap();
+            handoff.await.unwrap();
+            assert_eq!(rx.borrow().allocations.as_ref(), &store.load().unwrap());
+            let (new, _inputs) = mpsc::channel(1);
+            tx.send_modify(|s| Arc::make_mut(s).inbox = Some(new.clone()));
+            session.publish(&tx, &old);
+            assert!(rx.borrow().inbox.as_ref().unwrap().same_channel(&new));
+        };
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(save, restart); }).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn config_debug_redacts_application_key() {

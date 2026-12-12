@@ -950,36 +950,27 @@ async fn e2e_scene_capture_then_activate_restores_multi_thing_state() {
     ))
     .unwrap();
 
-    // Capture until the passive state observer has seen both Facts.
-    let mut captured = None;
-    for _ in 0..60 {
-        let req = Event::request(
-            flow_tid,
-            p("/adapters/flow"),
-            scene_capture_request_schema_name(),
-            serde_json::to_value(totem_adapter_flow::SceneCaptureRequest {
-                id: "movie-night".to_string(),
-                name: "Movie Night".to_string(),
-                target: None,
-                schemas: None,
-            })
-            .unwrap(),
-            3_000,
-            admin.clone(),
-            Origin::Human,
-        );
-        let resp = bus.request(req).await.unwrap();
-        assert_eq!(resp.schema, scene_capture_response_schema_name());
-        let body: totem_adapter_flow::SceneCaptureResponse =
-            serde_json::from_value(resp.payload).unwrap();
-        assert!(body.ok, "capture failed: {:?}", body.error);
-        if body.entries == 2 {
-            captured = Some(body);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    let captured = captured.expect("scene.capture must report two entries");
+    // Both reports were queued before capture. The first response must include both.
+    let req = Event::request(
+        flow_tid,
+        p("/adapters/flow"),
+        scene_capture_request_schema_name(),
+        serde_json::to_value(totem_adapter_flow::SceneCaptureRequest {
+            id: "movie-night".to_string(),
+            name: "Movie Night".to_string(),
+            target: None,
+            schemas: None,
+        })
+        .unwrap(),
+        3_000,
+        admin.clone(),
+        Origin::Human,
+    );
+    let resp = bus.request(req).await.unwrap();
+    assert_eq!(resp.schema, scene_capture_response_schema_name());
+    let captured: totem_adapter_flow::SceneCaptureResponse =
+        serde_json::from_value(resp.payload).unwrap();
+    assert!(captured.ok, "capture failed: {:?}", captured.error);
     assert_eq!(captured.entries, 2);
     assert_eq!(captured.id, "movie-night");
     assert_eq!(captured.scenes, 1);

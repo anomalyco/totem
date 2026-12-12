@@ -80,7 +80,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn start(config: ZigbeeConfig) -> Self {
+    fn harness() -> TestHarness {
         let harness = TestHarness::new();
         // A host registers the descriptors it expects first; the adapter's own registration is
         // then idempotent rather than a conflict.
@@ -90,6 +90,11 @@ impl Rig {
                 .expect("descriptor registration");
         }
 
+        harness
+    }
+
+    async fn start(config: ZigbeeConfig) -> Self {
+        let harness = Self::harness();
         let (transport, inbound, outbound) = ChannelTransport::pair();
         let transport = Arc::new(transport);
         let adapter = Arc::new(
@@ -305,17 +310,14 @@ async fn a_command_for_a_path_that_is_not_mounted_never_reaches_the_adapter() {
 
 #[tokio::test]
 async fn a_command_for_a_device_that_left_the_bridge_is_a_correlated_error() {
+    let switch = "/zigbee/kitchen-lamp/switch";
     let mut rig = Rig::start(ZigbeeConfig::new().expect("config")).await;
     rig.publish("zigbee2mqtt/bridge/devices", LAMP_INVENTORY)
         .await;
     rig.publish("zigbee2mqtt/Kitchen Lamp", r#"{"state":"ON"}"#)
         .await;
     rig.harness
-        .next_fact_matching(
-            "/zigbee/kitchen-lamp/switch",
-            schema("switch@1"),
-            FACT_TIMEOUT,
-        )
+        .next_fact_matching(switch, schema("switch@1"), FACT_TIMEOUT)
         .await
         .expect("switch fact");
 
@@ -335,13 +337,16 @@ async fn a_command_for_a_device_that_left_the_bridge_is_a_correlated_error() {
         .await
         .expect("button fact");
 
+    let shared = rig.adapter.shared();
+    assert_eq!(shared.state().await.device_count(), 1);
+    assert_eq!(
+        shared.mounted_keys().await,
+        ["remote/availability", "remote/button"]
+    );
+
     let response = rig
         .harness
-        .request(
-            "/zigbee/kitchen-lamp/switch",
-            schema("switch@1"),
-            json!({ "on": false }),
-        )
+        .request(switch, schema("switch@1"), json!({ "on": false }))
         .await
         .expect("correlated response");
     assert_eq!(response.schema, schema("adapter.error@1"));
@@ -352,6 +357,24 @@ async fn a_command_for_a_device_that_left_the_bridge_is_a_correlated_error() {
             .await
             .is_err(),
         "a refused command must not publish"
+    );
+
+    // Reusing the slug must clear the previous value and target the new friendly name.
+    rig.publish("zigbee2mqtt/kitchen-lamp", r#"{"state":"ON"}"#)
+        .await;
+    rig.harness
+        .next_fact_matching(switch, schema("switch@1"), FACT_TIMEOUT)
+        .await
+        .expect("first value on the remounted switch");
+    let response = rig
+        .harness
+        .request(switch, schema("switch@1"), json!({ "on": false }))
+        .await
+        .expect("correlated response");
+    assert_eq!(response.schema, schema("adapter.ack@1"));
+    assert_eq!(
+        rig.next_publish().await.topic,
+        "zigbee2mqtt/kitchen-lamp/set"
     );
 }
 
@@ -451,7 +474,18 @@ async fn unchanged_state_is_not_re_emitted() {
         "an unchanged state document must not produce a second fact"
     );
 
-    // A change still produces one.
+    // Restart the same adapter. A retained replay must still be suppressed, so the
+    // first fact after the restart must be the change, not the repeated value.
+    assert!(rig
+        .harness
+        .supervisor()
+        .stop_adapter(&rig.adapter.manifest().principal));
+    rig.harness
+        .mount_app(rig.adapter.app())
+        .await
+        .expect("restart");
+    rig.publish("zigbee2mqtt/Kitchen Lamp", r#"{"state":"ON"}"#)
+        .await;
     rig.publish("zigbee2mqtt/Kitchen Lamp", r#"{"state":"OFF"}"#)
         .await;
     let changed = rig
@@ -464,6 +498,30 @@ async fn unchanged_state_is_not_re_emitted() {
         .await
         .expect("changed state is emitted");
     assert_eq!(changed.payload, json!({ "on": false }));
+
+    // Retirement clears retained data but reserves ids. Replaying the same value must
+    // register it on this runtime and emit the first fact again.
+    let principal = &rig.adapter.manifest().principal;
+    assert!(rig.harness.supervisor().stop_adapter(principal));
+    rig.harness.supervisor().retire_owned_things(principal).unwrap();
+    rig.harness.mount_app(rig.adapter.app()).await.unwrap();
+    rig.publish("zigbee2mqtt/Kitchen Lamp", r#"{"state":"OFF"}"#).await;
+    let replay = rig.harness.next_fact_matching(
+        "/zigbee/kitchen-lamp/switch", schema("switch@1"), FACT_TIMEOUT,
+    ).await.unwrap();
+    assert_eq!(replay.payload, changed.payload);
+    assert_eq!(replay.thing_id, changed.thing_id);
+
+    assert!(rig.harness.supervisor().stop_adapter(principal));
+    let other = Rig::harness();
+    other.mount_app(rig.adapter.app()).await.unwrap();
+    rig.publish("zigbee2mqtt/Kitchen Lamp", r#"{"state":"OFF"}"#).await;
+    let rebound = other.next_fact_matching(
+        "/zigbee/kitchen-lamp/switch", schema("switch@1"), FACT_TIMEOUT,
+    ).await.unwrap();
+    assert_eq!(rebound.payload, changed.payload);
+    assert_ne!(rebound.thing_id, changed.thing_id);
+    other.shutdown();
 }
 
 #[tokio::test]

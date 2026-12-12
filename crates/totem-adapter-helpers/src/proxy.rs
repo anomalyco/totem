@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use crate::store::{Helper, HelperStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
@@ -883,6 +883,12 @@ impl DependencyGraph {
             )));
         }
 
+        if new_fallback == Some(new_target) {
+            return Err(HelpersError::Config(format!(
+                "proxy '{proxy_path}' fallback cannot equal target '{new_target}'"
+            )));
+        }
+
         let mut candidate = Vec::new();
         if self.nodes.contains(new_target) {
             candidate.push(new_target.to_owned());
@@ -1133,9 +1139,9 @@ fn emit_availability_if_changed(guard: &mut ProxyState, thing: &ThingHandle, tri
     }
 }
 
-/// Handles one observed Fact from `role` (`Primary` or `Fallback`) under the proxy's mutex.
+/// Handles one observed Fact from `role` (`Primary` or `Fallback`) in one engine turn.
 fn handle_observed_fact(
-    state: &Mutex<ProxyState>,
+    guard: &mut ProxyState,
     thing: &ThingHandle,
     traits: &[ProxyTrait],
     transform: ParsedTransform,
@@ -1143,7 +1149,6 @@ fn handle_observed_fact(
     expected_path: &Path,
     event: &Event,
 ) {
-    let mut guard = state.lock();
     // Ignore stale deliveries from a source that was just repointed away.
     let matches_slot = guard.slot(role).is_some_and(|s| s.path == *expected_path);
     if !matches_slot {
@@ -1164,7 +1169,7 @@ fn handle_observed_fact(
         }
         let next_active = guard.active_role();
 
-        emit_availability_if_changed(&mut guard, thing, event);
+        emit_availability_if_changed(guard, thing, event);
 
         // If the active source changed (e.g. primary went stale -> fallback, or primary returned
         // up -> primary), immediately emit all cached readings of the newly active source!
@@ -1181,7 +1186,7 @@ fn handle_observed_fact(
                     .unwrap_or_default();
                 for (schema, raw) in cached {
                     if let Some(trait_spec) = traits.iter().find(|t| t.schema == schema) {
-                        emit_trait_fact(&mut guard, thing, event, trait_spec, transform, &raw);
+                        emit_trait_fact(guard, thing, event, trait_spec, transform, &raw);
                     }
                 }
             }
@@ -1201,27 +1206,22 @@ fn handle_observed_fact(
     }
 
     if guard.active_role() == Some(role) {
-        emit_trait_fact(
-            &mut guard,
-            thing,
-            event,
-            trait_spec,
-            transform,
-            &event.payload,
-        );
+        emit_trait_fact(guard, thing, event, trait_spec, transform, &event.payload);
     }
 }
+
+type Sources = (u64, Path, Option<Path>);
 
 /// Supervises observer subscriptions for one proxy, rebuilding them atomically on every live
 /// `helper.proxy.repoint@1`.
 async fn run_proxy_observers(
     rt: AdapterRuntime<()>,
-    state: Arc<Mutex<ProxyState>>,
+    state: Arc<Helper<ProxyState>>,
     proxy_path: Path,
     traits: Arc<Vec<ProxyTrait>>,
     transform: ParsedTransform,
-    mut repoint_rx: Option<watch::Receiver<u64>>,
-    applied_tx: Option<watch::Sender<u64>>,
+    mut repoint_rx: watch::Receiver<Sources>,
+    applied_tx: watch::Sender<u64>,
 ) -> SdkResult<()> {
     let Some(thing) = rt.thing(proxy_path.as_str()) else {
         tracing::error!(
@@ -1237,18 +1237,8 @@ async fn run_proxy_observers(
             break;
         }
 
-        let gen = repoint_rx
-            .as_mut()
-            .map(|rx| *rx.borrow_and_update())
-            .unwrap_or(0);
-        let (primary_path, fallback_path) = {
-            let guard = state.lock();
-            (
-                guard.primary.path.clone(),
-                guard.fallback.as_ref().map(|fb| fb.path.clone()),
-            )
-        };
-
+        // SDK readiness covers the first poll. One-shot events cannot be replayed.
+        let (gen, primary_path, fallback_path) = repoint_rx.borrow_and_update().clone();
         let mut sources: Vec<(SourceRole, Path)> = vec![(SourceRole::Primary, primary_path)];
         if let Some(fb) = fallback_path {
             sources.push((SourceRole::Fallback, fb));
@@ -1284,9 +1274,7 @@ async fn run_proxy_observers(
             }
         }
 
-        if let Some(tx) = &applied_tx {
-            let _ = tx.send(gen);
-        }
+        applied_tx.send_replace(gen);
 
         let mut tasks: JoinSet<()> = JoinSet::new();
         for (role, src_path, sub) in subscriptions {
@@ -1301,43 +1289,36 @@ async fn run_proxy_observers(
                     if delivery.event.kind != EventKind::Fact {
                         continue;
                     }
-                    handle_observed_fact(
-                        &state,
-                        &thing,
-                        &traits,
-                        transform,
-                        role,
-                        &src_path,
-                        &delivery.event,
-                    );
+                    let (thing, traits, source) = (thing.clone(), traits.clone(), src_path.clone());
+                    if state
+                        .update(move |guard, _| {
+                            handle_observed_fact(
+                                guard,
+                                &thing,
+                                &traits,
+                                transform,
+                                role,
+                                &source,
+                                &delivery.event,
+                            );
+                            Ok(())
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             });
         }
 
-        match &mut repoint_rx {
-            Some(rx) => {
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        let _ = changed;
-                        tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        break;
-                    }
-                    changed = rx.changed() => {
-                        tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            None => {
-                let _ = shutdown.changed().await;
-                tasks.abort_all();
-                while tasks.join_next().await.is_some() {}
-                break;
-            }
+        let stopping = tokio::select! {
+            _ = shutdown.changed() => true,
+            changed = repoint_rx.changed() => changed.is_err(),
+        };
+        tasks.shutdown().await;
+        if stopping {
+            break;
         }
     }
 
@@ -1443,20 +1424,40 @@ fn translate_reply(
 /// `ctx.request_for_caller(...)` without ever emitting optimistic state.
 async fn forward_to_active_target(
     req: RequestContext<()>,
-    state: Arc<Mutex<ProxyState>>,
+    state: Arc<Helper<ProxyState>>,
     trait_spec: ProxyTrait,
     transform: ParsedTransform,
-    forward_payload: Value,
+    payload: Option<Value>,
 ) -> SdkResult<HandlerResponse> {
     let ctx = req.runtime.ctx().clone();
     let principal = req.runtime.principal().clone();
     let origin = ctx.manifest().principal_kind.origin();
     let deadline_ms = proxy_deadline_ms(&req.event);
 
-    let (role, target_path, maybe_thing_id) = {
-        let guard = state.lock();
-        guard.command_target()
-    };
+    // Read a toggle and its destination together: a repoint cannot switch the
+    // target between reading one source's value and forwarding the command.
+    let ((role, target_path, maybe_thing_id), forward_payload) = state
+        .update(move |s, _| {
+            let target = s.command_target();
+            let payload = match payload {
+                Some(value) => value,
+                None => {
+                    let on = s
+                        .slot(target.0)
+                        .and_then(|slot| slot.latest_facts.get(&sdk_schemas::switch()))
+                        .and_then(|v| v.get("on"))
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| {
+                            HelpersError::InvalidTransition(
+                                "cannot toggle switch proxy before target reports switch@1".to_owned(),
+                            )
+                        })?;
+                    json!({ "on": !on })
+                }
+            };
+            Ok((target, payload))
+        })
+        .await?;
 
     let thing_id = match maybe_thing_id {
         Some(id) => id,
@@ -1468,12 +1469,15 @@ async fn forward_to_active_target(
                     format!("proxy target '{}' is not mounted", target_path),
                 ));
             };
-            let mut guard = state.lock();
-            if let Some(slot) = guard.slot_mut(role) {
-                if slot.path == target_path {
-                    slot.thing_id = Some(id);
-                }
-            }
+            let path = target_path.clone();
+            state
+                .update(move |guard, _| {
+                    if let Some(slot) = guard.slot_mut(role).filter(|s| s.path == path) {
+                        slot.thing_id = Some(id);
+                    }
+                    Ok(())
+                })
+                .await?;
             id
         }
     };
@@ -1506,13 +1510,12 @@ async fn forward_to_active_target(
 
 /// Handles a live `helper.proxy.repoint@1` Request, requiring clean owner authority and
 /// atomically checking acyclicity, committing slots, updating availability, and advancing the
-/// observer generation under a fixed `dep_graph -> state` lock order.
+/// observer generation in one engine turn.
 async fn handle_repoint(
     req: RequestContext<()>,
     proxy_path: Path,
-    state: Arc<Mutex<ProxyState>>,
-    dep_graph: Arc<Mutex<DependencyGraph>>,
-    repoint_tx: watch::Sender<u64>,
+    state: Arc<Helper<ProxyState>>,
+    repoint_tx: watch::Sender<Sources>,
     mut applied_rx: watch::Receiver<u64>,
     payload: schemas::ProxyRepointRequest,
 ) -> SdkResult<HandlerResponse> {
@@ -1537,75 +1540,34 @@ async fn handle_repoint(
 
     let thing = req.runtime.thing(proxy_path.as_str());
 
-    // Hold dep_graph then state together (fixed lock order; state never acquires dep_graph) so
-    // concurrent repoints cannot desynchronize the dependency graph, slot state, or generation.
-    let (effective_fallback, next_gen) = {
-        let mut graph = dep_graph.lock();
-        let mut guard = state.lock();
-
-        // Determine effective fallback (keep existing when omitted).
-        let effective_fallback = match requested_fallback {
-            Some(fb) => Some(fb),
-            None => guard.fallback.as_ref().map(|s| s.path.clone()),
-        };
-
-        if new_target == proxy_path {
-            return Err(HelpersError::GroupCycle(format!(
-                "proxy '{}' cannot target itself",
-                proxy_path
-            ))
-            .into());
-        }
-        if effective_fallback.as_ref() == Some(&proxy_path) {
-            return Err(HelpersError::GroupCycle(format!(
-                "proxy '{}' cannot use itself as fallback",
-                proxy_path
-            ))
-            .into());
-        }
-        if effective_fallback.as_ref() == Some(&new_target) {
-            return Err(HelpersError::Config(format!(
-                "proxy '{}' fallback cannot equal target '{}'",
-                proxy_path, new_target
-            ))
-            .into());
-        }
-
-        graph
-            .try_repoint(
+    let mut shutdown = req.runtime.shutdown();
+    let (effective_fallback, next_gen, proxy_path, new_target) = state
+        .update(move |guard, turn| {
+            let effective_fallback = requested_fallback.or_else(|| guard.fallback.as_ref().map(|s| s.path.clone()));
+            turn.graph.try_repoint(
                 proxy_path.as_str(),
                 new_target.as_str(),
                 effective_fallback.as_ref().map(Path::as_str),
-            )
-            .map_err(SdkError::from)?;
+            )?;
 
-        if guard.primary.path != new_target {
-            guard.primary = SourceSlot::new(new_target.clone());
-        }
-        match &effective_fallback {
-            Some(fb) => {
-                let changed = guard.fallback.as_ref().is_none_or(|s| s.path != *fb);
-                if changed {
-                    guard.fallback = Some(SourceSlot::new(fb.clone()));
-                }
+            if guard.primary.path != new_target {
+                guard.primary = SourceSlot::new(new_target.clone());
             }
-            None => {
-                guard.fallback = None;
+            if guard.fallback.as_ref().map(|s| &s.path) != effective_fallback.as_ref() {
+                guard.fallback = effective_fallback.clone().map(SourceSlot::new);
             }
-        }
+            if let Some(thing) = &thing {
+                emit_availability_if_changed(guard, thing, &req.event);
+            }
 
-        if let Some(thing) = &thing {
-            emit_availability_if_changed(&mut guard, thing, &req.event);
-        }
+            let next_gen = repoint_tx.borrow().0.saturating_add(1);
+            repoint_tx.send_replace((next_gen, new_target.clone(), effective_fallback.clone()));
 
-        let next_gen = repoint_tx.borrow().saturating_add(1);
-        let _ = repoint_tx.send(next_gen);
+            Ok((effective_fallback, next_gen, proxy_path, new_target))
+        })
+        .await?;
 
-        (effective_fallback, next_gen)
-    };
-
-    // Wait outside both locks until the observer supervisor has subscribed to the new routes.
-    let mut shutdown = req.runtime.shutdown();
+    // Subscription setup runs outside the engine.
     tokio::select! {
         _ = applied_rx.wait_for(|&g| g >= next_gen) => {}
         _ = shutdown.changed() => {}
@@ -1621,15 +1583,15 @@ async fn handle_repoint(
     Ok(HandlerResponse::json(Value::Object(response)))
 }
 
-/// Installs one parsed proxy onto `builder`, sharing `dep_graph` for live repoint cycle checks.
+/// Installs one parsed proxy onto `builder`, sharing the engine graph for live repoint cycle checks.
 ///
 /// # Errors
 ///
 /// Returns [`SdkError`] if mounting, grant installation, or handler registration fails.
-pub fn install_with_graph(
+pub(crate) fn install(
     mut builder: AdapterAppBuilder,
     parsed: &ParsedProxy,
-    dep_graph: Arc<Mutex<DependencyGraph>>,
+    store: &Arc<HelperStore>,
 ) -> SdkResult<AdapterAppBuilder> {
     let has_switch = parsed.traits.iter().any(|t| t.schema == sdk_schemas::switch());
 
@@ -1690,31 +1652,25 @@ pub fn install_with_graph(
         });
     }
 
-    let state = Arc::new(Mutex::new(ProxyState::new(
-        parsed.target.clone(),
-        parsed.fallback.clone(),
-    )));
+    let state =
+        store.helper(parsed.path.as_str(), ProxyState::new(parsed.target.clone(), parsed.fallback.clone()));
     let traits_arc = Arc::new(parsed.traits.clone());
     let transform = parsed.transform;
-    let repoint_channels = if parsed.read_only {
-        None
-    } else {
-        Some((watch::channel(0_u64), watch::channel(0_u64)))
-    };
+    let (repoint_tx, _) = watch::channel((0, parsed.target.clone(), parsed.fallback.clone()));
+    let (applied_tx, applied_rx) = watch::channel(0);
 
     // Observer runner task.
     {
         let run_state = Arc::clone(&state);
         let run_path = parsed.path.clone();
         let run_traits = Arc::clone(&traits_arc);
-        let run_repoint_rx = repoint_channels.as_ref().map(|((_, rx), _)| rx.clone());
-        let run_applied_tx = repoint_channels.as_ref().map(|(_, (tx, _))| tx.clone());
+        let keep_open = repoint_tx.clone();
         builder = builder.on_run(move |rt: AdapterRuntime<()>| {
             let state = Arc::clone(&run_state);
             let path = run_path.clone();
             let traits = Arc::clone(&run_traits);
-            let repoint_rx = run_repoint_rx.clone();
-            let applied_tx = run_applied_tx.clone();
+            let repoint_rx = keep_open.subscribe();
+            let applied_tx = applied_tx.clone();
             async move {
                 run_proxy_observers(rt, state, path, traits, transform, repoint_rx, applied_tx)
                     .await
@@ -1740,7 +1696,7 @@ pub fn install_with_graph(
                         let forward_payload =
                             apply_request_transform(&trait_spec, transform, req.payload())
                                 .map_err(SdkError::from)?;
-                        forward_to_active_target(req, state, trait_spec, transform, forward_payload)
+                        forward_to_active_target(req, state, trait_spec, transform, Some(forward_payload))
                             .await
                     }
                 },
@@ -1755,47 +1711,23 @@ pub fn install_with_graph(
                 .cloned()
             {
                 let t_state = Arc::clone(&state);
-                builder = builder.on_request::<schemas::SwitchToggleRequest, _, _>(
-                    parsed.path.as_str(),
-                    schemas::switch_toggle_request(),
-                    move |req: RequestContext<()>, _payload: schemas::SwitchToggleRequest| {
-                        let state = Arc::clone(&t_state);
-                        let switch_trait = switch_trait.clone();
-                        async move {
-                            let raw_on = {
-                                let guard = state.lock();
-                                let active = guard.active_role().unwrap_or(SourceRole::Primary);
-                                guard
-                                    .slot(active)
-                                    .and_then(|slot| slot.latest_facts.get(&sdk_schemas::switch()))
-                                    .and_then(|v| v.get("on"))
-                                    .and_then(Value::as_bool)
-                            };
-                            let Some(current_raw) = raw_on else {
-                                return Err(HelpersError::InvalidTransition(
-                                    "cannot toggle switch proxy before target reports switch@1"
-                                        .to_owned(),
-                                )
-                                .into());
-                            };
-                            // Flipping raw target state is self-inverse even under `Invert`.
-                            let forward_payload = json!({ "on": !current_raw });
-                            forward_to_active_target(
-                                req,
-                                state,
-                                switch_trait,
-                                transform,
-                                forward_payload,
-                            )
-                            .await
-                        }
-                    },
-                )?;
+                builder =
+                    builder.on_request::<schemas::SwitchToggleRequest, _, _>(
+                        parsed.path.as_str(),
+                        schemas::switch_toggle_request(),
+                        move |req: RequestContext<()>, _payload: schemas::SwitchToggleRequest| {
+                            let state = Arc::clone(&t_state);
+                            let switch_trait = switch_trait.clone();
+                            async move {
+                                forward_to_active_target(req, state, switch_trait, transform, None).await
+                            }
+                        },
+                    )?;
             }
         }
 
         // Live repoint handler (`helper.proxy.repoint@1`).
-        if let Some(((repoint_tx, _), (_, applied_rx))) = repoint_channels {
+        {
             let r_path = parsed.path.clone();
             let r_state = Arc::clone(&state);
             builder = builder.on_request::<schemas::ProxyRepointRequest, _, _>(
@@ -1804,7 +1736,6 @@ pub fn install_with_graph(
                 move |req: RequestContext<()>, payload: schemas::ProxyRepointRequest| {
                     let proxy_path = r_path.clone();
                     let state = Arc::clone(&r_state);
-                    let dep_graph = Arc::clone(&dep_graph);
                     let repoint_tx = repoint_tx.clone();
                     let applied_rx = applied_rx.clone();
                     async move {
@@ -1812,7 +1743,6 @@ pub fn install_with_graph(
                             req,
                             proxy_path,
                             state,
-                            dep_graph,
                             repoint_tx,
                             applied_rx,
                             payload,

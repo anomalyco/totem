@@ -4,16 +4,16 @@
 //! time of day.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeZone, Utc};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use totem_adapter_flow::{
     flow_list_request_schema_name, EmitAction, FilterPredicate, FlowEngineAdapter,
     FlowEngineConfig, FlowListResponse, FlowSpec, HomeZone, RoutineRun, RoutineStore, RunOutcome,
-    SceneSpec, ScheduleMarks, StateCondition, TimeZoneSpec, TransformSpec, TriggerRoute,
+    SceneSpec, ScheduleMarks, ScriptStep, StateCondition, TimeZoneSpec, TransformSpec, TriggerRoute, VirtualFlowClock,
 };
 use totem_core::{
     Adapter, BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget,
@@ -39,9 +39,12 @@ const PORCH: &str = "/home/porch";
 const SUN: &str = "/astronomy/sun";
 
 /// The routines engine's storage, in memory, with the marks a hub kept before a restart.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Kept {
-    marks: Mutex<Option<ScheduleMarks>>,
+    marks: watch::Sender<Option<ScheduleMarks>>,
+    removing: watch::Sender<bool>,
+    release: tokio::sync::Semaphore,
+    stopped: mpsc::Sender<ScheduleMarks>,
 }
 
 impl RoutineStore for Kept {
@@ -49,6 +52,11 @@ impl RoutineStore for Kept {
         Ok(())
     }
     fn remove_flow(&self, _: &str) -> Result<(), String> {
+        self.removing.send_replace(true);
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), self.release.acquire())
+                .await.unwrap().unwrap().forget();
+        });
         Ok(())
     }
     fn save_scene(&self, _: &SceneSpec) -> Result<(), String> {
@@ -58,10 +66,13 @@ impl RoutineStore for Kept {
         Ok(())
     }
     fn load_schedule_marks(&self) -> Option<ScheduleMarks> {
-        self.marks.lock().clone()
+        self.marks.borrow().clone()
     }
     fn save_schedule_marks(&self, marks: &ScheduleMarks) -> Result<(), String> {
-        *self.marks.lock() = Some(marks.clone());
+        self.marks.send_replace(Some(marks.clone()));
+        if !marks.cut_short.is_empty() {
+            let _ = self.stopped.try_send(marks.clone());
+        }
         Ok(())
     }
 }
@@ -74,6 +85,7 @@ struct Hub {
     told: Arc<Mutex<Vec<Value>>>,
     gate: watch::Sender<bool>,
     kept: Arc<Kept>,
+    stopped: mpsc::Receiver<ScheduleMarks>,
     /// Routines that listen to the clock.
     clock_flows: u64,
 }
@@ -196,12 +208,19 @@ async fn start(flows: Vec<FlowSpec>, zone: &str, marks: Option<ScheduleMarks>, s
     });
 
     let clock_flows = flows.iter().filter(|f| f.trigger_route.filter.schema == SchemaPattern::Exact(schema("clock.tick@1"))).count() as u64;
-    let kept = Arc::new(Kept { marks: Mutex::new(marks) });
+    let (tx, stopped) = mpsc::channel(1);
+    let kept = Arc::new(Kept {
+        marks: watch::channel(marks).0,
+        stopped: tx,
+        removing: watch::channel(false).0,
+        release: tokio::sync::Semaphore::new(0),
+    });
     let (gate, gate_rx) = watch::channel(started);
     let engine = Arc::new(
         FlowEngineAdapter::new(
             FlowEngineConfig::new()
                 .with_initial_flows(flows)
+                .with_clock(Arc::new(VirtualFlowClock::new()))
                 .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
                 .with_manager(root.clone())
                 .with_store(Arc::clone(&kept) as Arc<dyn RoutineStore>)
@@ -213,7 +232,7 @@ async fn start(flows: Vec<FlowSpec>, zone: &str, marks: Option<ScheduleMarks>, s
     let supervisor = Supervisor::new(Arc::clone(&bus));
     supervisor.start_root_adapter(Arc::clone(&engine) as Arc<dyn Adapter>).unwrap();
     engine.wait_ready().await.unwrap();
-    let hub = Hub { bus, supervisor, engine, requests: hub_requests, told, gate, kept, clock_flows };
+    let hub = Hub { bus, supervisor, engine, requests: hub_requests, told, gate, kept, stopped, clock_flows };
     if porch {
         hub.add_porch();
     }
@@ -221,12 +240,11 @@ async fn start(flows: Vec<FlowSpec>, zone: &str, marks: Option<ScheduleMarks>, s
 }
 
 async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::task::yield_now().await;
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 impl Hub {
@@ -248,10 +266,7 @@ impl Hub {
         self.requests.lock().iter().filter(|e| e.path.as_str() == PORCH).count()
     }
 
-    /// One clock tick written at `when`, waited for until the engine has seen it.
-    async fn tick(&self, when: DateTime<Utc>) {
-        let before = self.engine.stats();
-        let started = *self.gate.borrow();
+    fn emit_tick(&self, when: DateTime<Utc>) {
         let clock = self.bus.paths().resolve(&p(CLOCK)).unwrap();
         self.bus
             .emit(Event::fact(
@@ -263,6 +278,13 @@ impl Hub {
                 Origin::Adapter,
             ))
             .unwrap();
+    }
+
+    /// One clock tick written at `when`, waited for until the engine has seen it.
+    async fn tick(&self, when: DateTime<Utc>) {
+        let before = self.engine.stats();
+        let started = *self.gate.borrow();
+        self.emit_tick(when);
         if started {
             eventually("the routines to see the tick", || {
                 let now = self.engine.stats();
@@ -304,18 +326,17 @@ impl Hub {
 
     /// Waits until routine `id` has a last run, and returns it.
     async fn run_of(&self, id: &str) -> RoutineRun {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(run) = self.last_run(id).await {
-                return run;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(run) = self.last_run(id).await {
+                    return run;
+                }
             }
-            assert!(Instant::now() < deadline, "{id} never recorded a run");
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        }).await.unwrap_or_else(|_| panic!("{id} never recorded a run"))
     }
 
     fn marks(&self) -> ScheduleMarks {
-        self.kept.marks.lock().clone().unwrap_or_default()
+        self.kept.marks.borrow().clone().unwrap_or_default()
     }
 }
 
@@ -487,19 +508,60 @@ async fn a_routine_at_2_30_runs_once_on_the_nights_the_clocks_change() {
 async fn a_sunrise_routine_in_a_polar_night_is_recorded_as_not_happening_today_once() {
     let hub = start(vec![porch_at_sunrise()], "UTC", None, true, true).await;
     hub.sun(json!({ "elevation": -22.4, "azimuth": 10.0, "above_horizon": false, "today": "no_sunrise" }));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let run = loop {
-        hub.tick(at(2026, 12, 21, 12, 0, 9)).await;
-        if let Some(run) = hub.last_run("flow-porch-sunrise").await {
-            break run;
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            hub.tick(at(2026, 12, 21, 12, 0, 9)).await;
+            if let Some(run) = hub.last_run("flow-porch-sunrise").await {
+                break run;
+            }
         }
-        assert!(Instant::now() < deadline, "never recorded");
-    };
+    }).await.unwrap();
     assert_eq!(run.outcome, RunOutcome::NotToday);
     assert_eq!(run.summary, "Won't run today: the sun does not rise here today.");
     hub.tick(at(2026, 12, 21, 12, 1, 9)).await;
     hub.tick(at(2026, 12, 21, 12, 2, 9)).await;
     eventually("the activity to be told", || !hub.told.lock().is_empty()).await;
     assert_eq!(hub.told.lock().len(), 1, "told once a day");
+    assert_eq!(hub.porch_requests(), 0);
+}
+
+#[tokio::test]
+async fn shutdown_keeps_all_waiting_runs_together_after_their_claims() {
+    let flows = ["first", "second"].map(|id| {
+        let mut spec = porch_at(7, 0);
+        spec.id = id.to_owned();
+        spec.transform = TransformSpec::Script { steps: vec![ScriptStep::Delay { ms: 60_000 }] };
+        spec
+    });
+    let mut hub = start(flows.into(), "UTC", None, true, true).await;
+    hub.tick(at(2026, 12, 5, 7, 0, 9)).await;
+    eventually("both waiting runs", || hub.engine.stats().script_runs_started == 2).await;
+    assert!(hub.list().await.runs.is_empty());
+    assert_eq!(hub.marks().handled.len(), 2);
+    hub.supervisor.shutdown_all();
+    let kept = tokio::time::timeout(Duration::from_secs(2), hub.stopped.recv()).await.unwrap().unwrap();
+    assert_eq!(kept.cut_short.keys().collect::<Vec<_>>(), ["first", "second"]);
+    assert_eq!(kept.handled, hub.marks().handled);
+    assert_eq!(hub.porch_requests(), 0);
+}
+
+#[tokio::test]
+async fn a_queued_claim_cannot_run_after_removal() {
+    let hub = start(vec![porch_at(7, 0)], "UTC", None, true, true).await;
+    hub.open().await;
+    let path = p("/adapters/flow");
+    let remove = hub.bus.request(Event::request(
+        hub.bus.paths().resolve(&path).unwrap(), path,
+        totem_adapter_flow::flow_remove_request_schema_name(), json!({"id": "flow-porch"}),
+        5_000, PrincipalId::root(), Origin::Human,
+    ));
+    let (answer, ()) = tokio::join!(remove, async {
+        eventually("removal write", || *hub.kept.removing.borrow()).await;
+        hub.emit_tick(at(2026, 12, 5, 7, 0, 9));
+        eventually("queued claim", || hub.engine.stats().events_received == 1).await;
+        hub.kept.release.add_permits(1);
+    });
+    assert_eq!(answer.unwrap().payload["removed"], true);
+    assert!(!hub.marks().handled.contains_key("flow-porch"));
     assert_eq!(hub.porch_requests(), 0);
 }

@@ -143,7 +143,7 @@ use totem_adapter_unifi::{
 use totem_adapter_ups::{build_ups_adapter, UpsAdapterConfig};
 use totem_adapter_vacuum::{build_vacuum_adapter, VacuumConfig};
 use totem_adapter_vault::network::ip_in_cidrs;
-use totem_adapter_vault::{EgressBroker, VaultAdapter, VaultStore};
+use totem_adapter_vault::{DnsResolver, EgressBroker, VaultAdapter, VaultStore};
 use totem_adapter_voice::{
     CriticalVoicePolicy, IntentAdapter, IntentConfig, IntentTarget, PiperHttpBackend,
     ScriptedWakeSource, SttAdapter, SttBackend, SttConfig, TargetKind, TtsAdapter, TtsBackend,
@@ -550,6 +550,7 @@ tokio::task_local! {
 /// The configuration is swappable: integrations added or changed from the app replace it,
 /// and every start attempt reads the latest one.
 struct IntegrationContext {
+    shelly_resolver: Option<Arc<dyn DnsResolver>>,
     supervisor: Arc<Supervisor>,
     /// The bus whose path tree remembers each device's identity.
     bus: Arc<EventBus>,
@@ -837,6 +838,8 @@ impl IntegrationRuntime {
 /// Test and embedding hooks for [`DaemonRuntime::start_with_options`].
 #[derive(Default)]
 pub struct DaemonOptions {
+    /// Routes Shelly polls to a test rig through the broker's usual address checks.
+    pub shelly_resolver: Option<Arc<dyn DnsResolver>>,
     /// Replaces the Philips Hue link-button pairing (tests use a simulated bridge).
     pub hue_pairer: Option<Arc<dyn totem_adapter_setup::HuePairer>>,
     /// Replaces the Lutron Caseta pairing (tests use a simulated Smart Bridge).
@@ -1235,7 +1238,9 @@ async fn start_integration(
             start_helpers_adapter(supervisor, grants, section!(helpers), &config.daemon.data_dir)
                 .await
         }
-        "shelly" => start_shelly_adapters(supervisor, grants, section!(shelly), vault).await,
+        "shelly" => {
+            start_shelly_adapters(supervisor, grants, section!(shelly), vault, ctx.shelly_resolver.clone()).await
+        }
         "media" => start_media_adapter(supervisor, grants, section!(media), vault).await,
         "calendar" => start_calendar_adapter(supervisor, grants, section!(calendar), vault).await,
         "camera" => {
@@ -1776,6 +1781,7 @@ impl DaemonRuntime {
         let (nodes, esphome_discovered_nodes) = watch::channel(Arc::default());
         let mdns_bridge = AbortOnDrop::new(spawn_mdns_bridge(&bus, homekit_mdns.clone(), nodes));
         let context = Arc::new(IntegrationContext {
+            shelly_resolver: options.shelly_resolver.clone(),
             plugins,
             supervisor: Arc::clone(&supervisor),
             bus: Arc::clone(&bus),
@@ -4223,8 +4229,17 @@ async fn start_shelly_adapters(
     grants: &GrantTable,
     section: &crate::config::ShellySection,
     vault_store: Option<&Arc<VaultStore>>,
+    resolver: Option<Arc<dyn DnsResolver>>,
 ) -> Result<(), DaemonError> {
-    let broker = egress_broker(vault_store);
+    let mut broker = egress_broker(vault_store);
+    if let Some(resolver) = resolver {
+        broker = Arc::new(EgressBroker::with_components(
+            Arc::clone(broker.store()),
+            Arc::clone(broker.oauth()),
+            resolver,
+            broker.config().clone(),
+        ));
+    }
     for device in &section.devices {
         let family = match device.family.trim() {
             "switch" => ShellyFamily::Switch,

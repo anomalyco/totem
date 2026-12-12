@@ -15,16 +15,11 @@
 //! - A retained state Fact is emitted on startup and on every actual change. A step that is
 //!   fully absorbed by a bound changes nothing, so it emits nothing and answers with the
 //!   unchanged state.
-//! - Every Request is applied in ONE critical section: the current value is read, the Request is
-//!   validated, the target is computed, the retained state Fact is emitted and only then stored,
-//!   all while the same lock is still held (see `apply_locked`). Two concurrent Requests can
-//!   therefore never both read `5` and both write `6`, and the retained Fact can never disagree
-//!   with the stored value. Emitting before storing means a Fact the bus refuses leaves the
-//!   counter untouched, so a caller that retries the Request applies the step exactly once.
+//! - The engine applies Requests in order. Only a successful save and publication
+//!   commit the new value, so a retry applies a refused step exactly once.
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError, SdkResult,
@@ -34,7 +29,7 @@ use crate::config::{parse_path, validate_name};
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{self, CounterAction, CounterRequest, CounterState};
 use crate::names;
-use crate::store::{HelperStore, KeptHelper};
+use crate::store::{Helper, HelperStore};
 
 /// Largest step a counter accepts, in configuration and in a Request.
 ///
@@ -237,62 +232,39 @@ fn apply(
     Ok((target, target != current))
 }
 
-/// Applies one Request to the shared counter inside a single critical section and returns the
-/// state to answer with.
-///
-/// The whole read-modify-publish is atomic: the guard is taken once and held across
-/// read → validate → compute → emit → store. The SDK runs up to 64 Request handlers
-/// concurrently, so a split critical section would let two concurrent `increment` Requests both
-/// read `5` and both store `6`, silently losing one increment and telling both callers `6`.
-///
-/// Emitting while the guard is held is deliberate and safe: `emit` is synchronous and
-/// non-blocking (the bus only validates the event and enqueues it into route queues) and it
-/// never re-enters adapter code, so there is no deadlock and no lock-ordering hazard. What it
-/// does buy is that the retained Fact and the stored value can never be reordered by two
-/// concurrent handlers. No `.await` happens while the guard is held.
-///
-/// # Emit first, store only on success
-///
-/// The Fact is published **before** the new value is stored, and the store happens only when
-/// `emit` returned `Ok`. The bus can refuse a Fact (exhausted hop budget, rate limit, revoked
-/// grant); storing first would then leave a changed value behind a stale retained Fact, and a
-/// caller that retried the Request would apply the step a second time. Emitting first keeps the
-/// two in step: a refused emit leaves the counter exactly as it was, so the retained Fact and
-/// the stored value still agree and a retry applies the step exactly once.
-///
-/// `emit` is called only when the value actually changed; a rejected Request returns an error
-/// before anything is emitted or stored, so a rejected Request mutates nothing and emits
-/// nothing.
-///
-/// # Errors
-///
-/// Returns the validation failure as an [`SdkError`] carrying the stable
-/// [`HelpersError::code`], or the error `emit` reported. In both cases the stored value is
-/// unchanged.
-fn apply_locked<F>(
-    value: &Mutex<i64>,
-    payload: &CounterRequest,
-    cfg: &CounterConfig,
-    emit: F,
-) -> SdkResult<CounterState>
-where
-    F: FnOnce(&CounterState) -> SdkResult<()>,
-{
-    let mut guard = value.lock();
-    let (target, changed) = apply(*guard, payload, cfg)?;
-    // The retained state always reports the CONFIGURED step, never a per-Request override.
-    let state = CounterState {
-        value: if changed { target } else { *guard },
-        step: cfg.step,
-        min: cfg.min,
-        max: cfg.max,
-    };
-    if changed {
-        // Publish first: only a Fact the bus accepted may become the stored value.
-        emit(&state)?;
-        *guard = target;
-    }
-    Ok(state)
+fn snapshot(value: i64, cfg: &CounterConfig) -> CounterState {
+    CounterState { value, step: cfg.step, min: cfg.min, max: cfg.max }
+}
+
+enum Edit {
+    Request(CounterRequest),
+    Restore(i64),
+}
+
+async fn change(
+    value: &Helper<i64>,
+    cfg: CounterConfig,
+    request: Edit,
+    emit: impl FnOnce(&CounterState) -> SdkResult<()> + Send + 'static,
+) -> SdkResult<CounterState> {
+    value
+        .change(
+            move |current, kept| {
+                let latest = restored(kept, &cfg).unwrap_or(*current);
+                let (target, changed) = match request {
+                    Edit::Request(payload) => apply(latest, &payload, &cfg)?,
+                    Edit::Restore(target) => {
+                        within_bounds(target, &cfg)?;
+                        (target, target != latest)
+                    }
+                };
+                let changed = changed || *current != target;
+                *current = target;
+                Ok((snapshot(target, &cfg), changed.then(|| json!({ "value": target }))))
+            },
+            emit,
+        )
+        .await
 }
 
 /// Refuses a value a scene kept that is outside the counter's bounds as they are now.
@@ -309,37 +281,6 @@ fn within_bounds(target: i64, cfg: &CounterConfig) -> SdkResult<()> {
     Ok(())
 }
 
-/// Puts the counter back to `target`, the value a scene kept, inside the same kind of critical
-/// section as [`apply_locked`]: emit first, store only once the bus took the Fact.
-///
-/// # Errors
-///
-/// Returns [`HelpersError::OutOfRange`] when `target` is outside the counter's bounds (they may
-/// have changed since the scene was kept), or the error `emit` reported; neither stores anything.
-fn put_back_locked<F>(
-    value: &Mutex<i64>,
-    target: i64,
-    cfg: &CounterConfig,
-    emit: F,
-) -> SdkResult<CounterState>
-where
-    F: FnOnce(&CounterState) -> SdkResult<()>,
-{
-    within_bounds(target, cfg)?;
-    let mut guard = value.lock();
-    let state = CounterState {
-        value: target,
-        step: cfg.step,
-        min: cfg.min,
-        max: cfg.max,
-    };
-    if target != *guard {
-        emit(&state)?;
-        *guard = target;
-    }
-    Ok(state)
-}
-
 /// Registers one counter helper on `builder`.
 ///
 /// The configuration is validated again here so `install` can never install a helper whose
@@ -353,16 +294,11 @@ pub fn install(builder: AdapterAppBuilder, cfg: &CounterConfig) -> SdkResult<Ada
     install_with_store(builder, cfg, Arc::new(HelperStore::in_memory()))
 }
 
-/// The value a counter starts with: what it held before the restart when that is still inside
-/// its bounds, else its setting.
-fn starting_value(cfg: &CounterConfig, store: &HelperStore) -> i64 {
-    store
-        .saved(&cfg.path)
-        .and_then(|saved| saved.get("value").and_then(Value::as_i64))
+fn restored(kept: Option<&Value>, cfg: &CounterConfig) -> Option<i64> {
+    kept.and_then(|saved| saved.get("value").and_then(Value::as_i64))
         .filter(|value| {
             cfg.min.is_none_or(|min| *value >= min) && cfg.max.is_none_or(|max| *value <= max)
         })
-        .unwrap_or(cfg.initial)
 }
 
 /// [`install`], starting from the value `store` kept and keeping every change there.
@@ -377,7 +313,8 @@ pub fn install_with_store(
 ) -> SdkResult<AdapterAppBuilder> {
     cfg.validate()?;
 
-    let value: Arc<Mutex<i64>> = Arc::new(Mutex::new(starting_value(cfg, &store)));
+    let value =
+        store.helper(&cfg.path, restored(store.saved(&cfg.path).as_ref(), cfg).unwrap_or(cfg.initial));
     let path = cfg.path.clone();
     // Immutable rules every Request is applied against; each closure gets its own clone.
     let init_rules = cfg.clone();
@@ -406,43 +343,28 @@ pub fn install_with_store(
                 )
             })?;
             names::publish(&thing, &rules.name)?;
-            // Emitted while the guard is held, for the same reason as in `apply_locked`: a
-            // Request can already be in flight during startup, and the retained Fact must never
-            // be overtaken by one. `emit` is synchronous and never re-enters adapter code.
-            let guard = value.lock();
-            let state = CounterState {
-                value: *guard,
-                step: rules.step,
-                min: rules.min,
-                max: rules.max,
-            };
-            thing.emit_typed(&state)?;
-            Ok(())
+            value
+                .update(move |value, _| {
+                    thing.emit_typed(&snapshot(*value, &rules))?;
+                    Ok(())
+                })
+                .await
         }
     });
 
-    let kept_helper = KeptHelper::new(store, cfg.path.clone());
     let put_back_value = Arc::clone(&value);
     let put_back_rules = cfg.clone();
-    let put_back_kept = kept_helper.clone();
     let builder = builder.on_request::<CounterState, _, _>(
         &cfg.path,
         schemas::helper_counter(),
         move |req: RequestContext<()>, kept: CounterState| {
             let value = Arc::clone(&put_back_value);
             let rules = put_back_rules.clone();
-            let kept_helper = put_back_kept.clone();
             async move {
-                // Kept on disk first: a change that could not be kept is refused.
-                let state = kept_helper
-                    .change(
-                        || {
-                            within_bounds(kept.value, &rules)?;
-                            Ok((kept.value != *value.lock()).then(|| json!({ "value": kept.value })))
-                        },
-                        || put_back_locked(&value, kept.value, &rules, |state| req.emit_typed_fact_caused_by(state).map(|_id| ())),
-                    )
-                    .await?;
+                let state = change(&value, rules, Edit::Restore(kept.value), move |state| {
+                    req.emit_typed_fact_caused_by(state).map(|_| ())
+                })
+                .await?;
                 HandlerResponse::typed(&state)
             }
         },
@@ -455,20 +377,11 @@ pub fn install_with_store(
         move |req: RequestContext<()>, payload: CounterRequest| {
             let value = Arc::clone(&handler_value);
             let rules = handler_rules.clone();
-            let kept_helper = kept_helper.clone();
             async move {
-                // Kept on disk first: a change that could not be kept is refused and the counter
-                // keeps its value. Then one critical section covers read → validate → emit →
-                // store; see `apply_locked`.
-                let state = kept_helper
-                    .change(
-                        || {
-                            let (target, changed) = apply(*value.lock(), &payload, &rules)?;
-                            Ok(changed.then(|| json!({ "value": target })))
-                        },
-                        || apply_locked(&value, &payload, &rules, |state| req.emit_typed_fact_caused_by(state).map(|_id| ())),
-                    )
-                    .await?;
+                let state = change(&value, rules, Edit::Request(payload), move |state| {
+                    req.emit_typed_fact_caused_by(state).map(|_| ())
+                })
+                .await?;
                 HandlerResponse::typed(&state)
             }
         },
@@ -483,11 +396,15 @@ mod tests {
     fn starts_from_the_value_kept_before_a_restart_while_it_is_inside_the_bounds() {
         let store = HelperStore::in_memory();
         let visits = CounterConfig::new("/helpers/visits", "Visits").with_initial(1);
-        assert_eq!(starting_value(&visits, &store), 1);
+        assert_eq!(restored(store.saved(&visits.path).as_ref(), &visits).unwrap_or(visits.initial), 1);
         store.save("/helpers/visits", json!({ "value": 7 }));
-        assert_eq!(starting_value(&visits, &store), 7);
+        assert_eq!(restored(store.saved(&visits.path).as_ref(), &visits).unwrap_or(visits.initial), 7);
         let bounded = visits.clone().with_bounds(Some(0), Some(5));
-        assert_eq!(starting_value(&bounded, &store), 1, "outside the bounds now: its setting");
+        assert_eq!(
+            restored(store.saved(&bounded.path).as_ref(), &bounded).unwrap_or(bounded.initial),
+            1,
+            "outside the bounds now: its setting"
+        );
     }
 
     #[test]
@@ -647,19 +564,6 @@ mod tests {
         ));
     }
 
-    /// Sink of every value handed to the emit closure, in the order it was emitted.
-    type Recorded = Arc<Mutex<Vec<i64>>>;
-
-    /// Returns a fresh sink together with an emit closure that appends to it.
-    fn recorder() -> (Recorded, impl Fn(&CounterState) -> SdkResult<()>) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        (seen, move |state: &CounterState| {
-            sink.lock().push(state.value);
-            Ok(())
-        })
-    }
-
     #[test]
     fn apply_reports_the_target_and_whether_it_changed() {
         let cfg = CounterConfig::new("/helpers/visits", "Visits").with_step(2);
@@ -698,224 +602,89 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn apply_locked_emits_only_when_the_value_changes() {
-        let cfg = CounterConfig::new("/helpers/visits", "Visits")
-            .with_step(1)
-            .with_bounds(Some(0), Some(3))
-            .with_initial(3);
-        let value = Mutex::new(cfg.initial);
-
-        let (seen, emit) = recorder();
-        // Fully absorbed by `max`: nothing stored, nothing emitted, unchanged state answered.
-        let state = apply_locked(
-            &value,
-            &CounterRequest {
-                action: CounterAction::Increment,
-                step: None,
-            },
-            &cfg,
-            emit,
-        )
-        .unwrap();
-        assert_eq!(state.value, 3);
-        assert_eq!(*value.lock(), 3);
-        assert!(seen.lock().is_empty(), "a clamped no-op must emit nothing");
-
-        let (seen, emit) = recorder();
-        let state = apply_locked(
-            &value,
-            &CounterRequest {
-                action: CounterAction::Reset,
-                step: None,
-            },
-            &cfg,
-            emit,
-        )
-        .unwrap();
-        // `initial` is 3 and the value is already 3, so `reset` is a no-op too.
-        assert_eq!(state.value, 3);
-        assert!(seen.lock().is_empty());
-    }
-
-    #[test]
-    fn apply_locked_stores_the_target_and_emits_it_once() {
+    #[tokio::test]
+    async fn overlapping_adapters_step_from_the_latest_durable_value() {
+        let scratch = crate::store::tests::Scratch::new("steps");
         let cfg = CounterConfig::new("/helpers/visits", "Visits").with_step(1);
-        let value = Mutex::new(cfg.initial);
-        let (seen, emit) = recorder();
-
-        let state = apply_locked(
-            &value,
-            &CounterRequest {
-                action: CounterAction::Increment,
-                step: None,
-            },
-            &cfg,
-            emit,
-        )
-        .unwrap();
-
-        assert_eq!(state.value, 1);
-        assert_eq!(*value.lock(), 1, "the target must be stored");
-        assert_eq!(
-            *seen.lock(),
-            vec![1],
-            "exactly one Fact, carrying the new value"
+        let open = || Arc::new(HelperStore::open(scratch.file())).helper(&cfg.path, 0_i64);
+        let (first, second) = (open(), open());
+        let (a, b) = tokio::join!(
+            change(&first, cfg.clone(), increment(None), |_| Ok(())),
+            change(&second, cfg.clone(), increment(None), |_| Ok(())),
         );
+        let mut answers = [a.unwrap().value, b.unwrap().value];
+        answers.sort();
+        assert_eq!(answers, [1, 2]);
+        let err = change(&first, cfg.clone(), increment(None), |_| {
+            Err(SdkError::handler("refused", "bus refused the Fact"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), "refused");
+        drop((first, second));
+        assert_eq!(restored(HelperStore::open(scratch.file()).saved(&cfg.path).as_ref(), &cfg).unwrap(), 2);
     }
 
-    #[test]
-    fn apply_locked_keeps_the_configured_step_when_a_request_overrides_it() {
-        let cfg = CounterConfig::new("/helpers/visits", "Visits").with_step(1);
-        let value = Mutex::new(cfg.initial);
-        let (seen, emit) = recorder();
-
-        let state = apply_locked(
-            &value,
-            &CounterRequest {
-                action: CounterAction::Increment,
-                step: Some(5),
-            },
-            &cfg,
-            emit,
-        )
-        .unwrap();
-
-        assert_eq!(state.value, 5, "the override applies to this Request only");
-        assert_eq!(
-            state.step, 1,
-            "the retained state reports the configured step"
-        );
-        assert_eq!(*seen.lock(), vec![5]);
+    fn increment(step: Option<i64>) -> Edit {
+        Edit::Request(CounterRequest { action: CounterAction::Increment, step })
     }
 
-    #[test]
-    fn apply_locked_rejects_a_request_without_mutating_or_emitting() {
-        let cfg = CounterConfig::new("/helpers/visits", "Visits").with_step(1);
-        let value = Mutex::new(7);
-        let (seen, emit) = recorder();
-
-        let result = apply_locked(
-            &value,
-            &CounterRequest {
-                action: CounterAction::Decrement,
-                step: Some(-1),
-            },
-            &cfg,
-            emit,
-        );
-
-        assert_eq!(result.unwrap_err().error_code(), "invalid_request");
-        assert_eq!(*value.lock(), 7, "a rejected Request must not mutate");
-        assert!(seen.lock().is_empty(), "a rejected Request must not emit");
-    }
-
-    #[test]
-    fn apply_locked_leaves_the_value_untouched_when_the_emit_fails() {
-        let cfg = CounterConfig::new("/helpers/visits", "Visits").with_step(1);
-        let value = Mutex::new(cfg.initial);
-
-        let result = apply_locked(
-            &value,
-            &CounterRequest {
-                action: CounterAction::Increment,
-                step: None,
-            },
-            &cfg,
-            |_state| Err(SdkError::handler("emit_failed", "bus refused the Fact")),
-        );
-
-        assert!(result.is_err());
-        assert_eq!(
-            *value.lock(),
-            0,
-            "a refused emit must not store the target: the retained Fact and the value stay in step"
-        );
-
-        // The caller retries and the step is applied exactly once.
-        let (seen, emit) = recorder();
-        let state = apply_locked(
-            &value,
-            &CounterRequest {
-                action: CounterAction::Increment,
-                step: None,
-            },
-            &cfg,
-            emit,
-        )
-        .unwrap();
-        assert_eq!(state.value, 1, "a retry applies the step exactly once");
-        assert_eq!(*value.lock(), 1);
-        assert_eq!(*seen.lock(), vec![1]);
-    }
-
-    #[test]
-    fn apply_locked_emits_a_fact_that_matches_the_stored_value() {
+    #[tokio::test]
+    async fn invalid_clamped_reset_and_refused_changes_do_not_publish_or_advance() {
+        let value = Arc::new(HelperStore::in_memory()).helper("counter", 3_i64);
+        let cfg =
+            CounterConfig::new("/helpers/visits", "Visits").with_bounds(Some(0), Some(3)).with_initial(3);
+        for edit in
+            [increment(None), Edit::Request(CounterRequest { action: CounterAction::Reset, step: None })]
+        {
+            let state = change(&value, cfg.clone(), edit, |_| panic!("no-op emitted")).await.unwrap();
+            assert_eq!(state.value, 3);
+        }
+        let err = change(&value, cfg.clone(), increment(Some(-1)), |_| panic!("invalid step emitted"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), "invalid_request");
+        assert!(change(&value, cfg, Edit::Restore(5), |_| panic!("invalid restore emitted")).await.is_err());
         let cfg = CounterConfig::new("/helpers/visits", "Visits").with_step(2);
-        let value = Mutex::new(cfg.initial);
-        let (seen, emit) = recorder();
-
-        for _ in 0..3 {
-            let state = apply_locked(
-                &value,
-                &CounterRequest {
-                    action: CounterAction::Increment,
-                    step: None,
-                },
-                &cfg,
-                &emit,
-            )
+        assert!(change(&value, cfg.clone(), increment(None), |_| {
+            Err(SdkError::handler("emit_failed", "bus refused the Fact"))
+        })
+        .await
+        .is_err());
+        assert_eq!(value.current().await, 3);
+        let (sent, seen) = std::sync::mpsc::sync_channel(3);
+        for (step, expected) in [(None, 5), (Some(5), 10), (None, 12)] {
+            let sent = sent.clone();
+            let state = change(&value, cfg.clone(), increment(step), move |state| {
+                sent.try_send(state.value).unwrap();
+                Ok(())
+            })
+            .await
             .unwrap();
-            assert_eq!(state.value, *value.lock());
+            assert_eq!(state.step, 2);
+            assert_eq!(state.value, expected);
+            assert_eq!(value.current().await, expected);
         }
-
-        assert_eq!(*value.lock(), 6);
-        assert_eq!(
-            *seen.lock(),
-            vec![2, 4, 6],
-            "every published Fact carries the value stored by its own critical section"
-        );
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [5, 10, 12]);
     }
 
-    #[test]
-    fn apply_locked_is_atomic_so_concurrent_increments_never_lose_one() {
-        // Against a split read-modify-write two concurrent increments both read the same value
-        // and both store the same target: the total would come out below 400 and the recorded
-        // Facts would repeat a value.
-        let cfg = CounterConfig::new("/helpers/visits", "Visits").with_step(1);
-        let value = Arc::new(Mutex::new(cfg.initial));
-        let emitted = Arc::new(Mutex::new(Vec::new()));
-        let payload = CounterRequest {
-            action: CounterAction::Increment,
-            step: None,
-        };
-
-        let mut workers = Vec::new();
-        for _ in 0..8 {
-            let value = Arc::clone(&value);
-            let emitted = Arc::clone(&emitted);
-            let cfg = cfg.clone();
-            workers.push(std::thread::spawn(move || {
-                for _ in 0..50 {
-                    let sink = Arc::clone(&emitted);
-                    apply_locked(&value, &payload, &cfg, move |state: &CounterState| {
-                        sink.lock().push(state.value);
-                        Ok(())
-                    })
-                    .unwrap();
-                }
-            }));
-        }
-        for worker in workers {
-            worker.join().unwrap();
-        }
-
-        assert_eq!(*value.lock(), 400, "no increment may be lost");
-        let expected: Vec<i64> = (1..=400).collect();
-        assert_eq!(
-            *emitted.lock(),
-            expected,
-            "each Fact must carry the value stored in its own critical section"
-        );
+    #[tokio::test]
+    async fn concurrent_increments_never_lose_or_reorder_one() {
+        let value = Arc::new(HelperStore::in_memory()).helper("counter", 0_i64);
+        let seen = crate::store::race(400, |_, sent| {
+            let value = value.clone();
+            async move {
+                let cfg = CounterConfig::new("/helpers/visits", "Visits").with_step(1);
+                change(&value, cfg, increment(None), move |state| {
+                    sent.try_send(state.value).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(value.current().await, 400);
+        assert_eq!(seen, (1..=400).collect::<Vec<_>>());
     }
 }

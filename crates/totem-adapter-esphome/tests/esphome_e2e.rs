@@ -746,9 +746,34 @@ async fn legacy_api_still_performs_the_connect_exchange() {
     harness.shutdown();
 }
 
+#[tokio::test]
+async fn lifetime_mount_budget_survives_sdk_restarts() {
+    let harness = TestHarness::new();
+    let (connector, mut streams) = DuplexEsphomeConnector::plaintext(4096);
+    let cfg = config().with_max_entities(2).with_backoff(Duration::from_secs(5), Duration::from_secs(5));
+    let app = build_esphome_adapter(cfg, connector).unwrap();
+    let supervisor = harness.supervisor();
+    for (name, allowed) in [("one", true), ("two", true), ("one", true), ("three", false)] {
+        harness.mount_app(app.clone()).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let node = MockEsphomeNode::start(rx, MockNodeConfig::new(NODE_NAME)
+            .with_entity(MockEntitySpec::switch(1, name, name)));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tx.send(streams.recv().await.unwrap()).unwrap();
+            while node.connection_count() == 0 || (node.subscribe_count() == 0 && node.is_connected()) {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(node.subscribe_count() == 1, allowed, "{name}");
+        let path = Path::new(format!("/esphome/switch/{name}")).unwrap();
+        assert_eq!(harness.bus().paths().resolve(&path).is_some(), allowed);
+        assert!(supervisor.stop_adapter(&app.manifest().principal));
+    }
+}
+
 /// A node that advertises more entities than `max_entities` is disconnected and
 /// can never mount more Things than the cap.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn discovery_aborts_when_a_node_exceeds_the_entity_cap() {
     let harness = TestHarness::new();
     let mut node_cfg = MockNodeConfig::new(NODE_NAME);
@@ -768,11 +793,9 @@ async fn discovery_aborts_when_a_node_exceeds_the_entity_cap() {
     harness.mount_app(app).await.expect("adapter mounts");
 
     assert!(
-        wait_for(|| node.frame_count(proto::msg::LIST_ENTITIES_REQUEST) >= 1).await,
-        "adapter never asked for the entity list"
+        wait_for(|| node.frame_count(proto::msg::LIST_ENTITIES_REQUEST) >= 2).await,
+        "adapter did not retry discovery after reaching the cap"
     );
-    // Give the (rejected) session time to run into the cap and the retry loop.
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     assert_eq!(
         node.subscribe_count(),
@@ -792,14 +815,16 @@ async fn discovery_aborts_when_a_node_exceeds_the_entity_cap() {
 
 /// A Request that fires while the node is still mid-discovery must not queue a
 /// command that would actuate the device once discovery finishes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn request_during_stalled_discovery_never_reaches_the_node() {
     let harness = TestHarness::new();
     let gate = MockDiscoveryGate::new();
     let (connector, server_rx) = DuplexEsphomeConnector::plaintext(64 * 1024);
     let node = MockEsphomeNode::start(
         server_rx,
-        node_config().with_discovery_gate(Arc::clone(&gate)),
+        node_config()
+            .with_entity(MockEntitySpec::select(10, "mode", "Mode", &["low"]))
+            .with_discovery_gate(Arc::clone(&gate)),
     );
 
     let app = build_esphome_adapter(
@@ -811,12 +836,17 @@ async fn request_during_stalled_discovery_never_reaches_the_node() {
     harness.mount_app(app).await.expect("adapter mounts");
 
     // Wait until every entity frame is out but ListEntitiesDoneResponse is not.
-    gate.wait_until_stalled().await;
-    let cover_path = Path::new(COVER_PATH).expect("cover path");
-    assert!(
-        wait_for(|| harness.bus().paths().resolve(&cover_path).is_some()).await,
-        "the cover Thing must be mounted while discovery is stalled"
-    );
+    tokio::time::timeout(Duration::from_secs(2), gate.wait_until_stalled())
+        .await
+        .expect("discovery reached the gate");
+    let select_path = "/esphome/select/mode";
+    for path in [COVER_PATH, select_path] {
+        let path = Path::new(path).expect("entity path");
+        assert!(
+            wait_for(|| harness.bus().paths().resolve(&path).is_some()).await,
+            "{path} must be mounted while discovery is stalled"
+        );
+    }
     pin_cover_grants(&harness, &adapter_principal, COVER_PATH);
 
     // The command channel is not published yet, so this must fail with a
@@ -832,6 +862,18 @@ async fn request_during_stalled_discovery_never_reaches_the_node() {
     );
     assert_eq!(response.schema, schemas::adapter_error());
     assert_eq!(response.payload["ok"], false);
+    assert_eq!(response.payload["code"], "disconnected");
+
+    // A partially discovered option list must not be used for validation.
+    let invalid_option = || {
+        harness.request(
+            select_path,
+            totem_adapter_esphome::select(),
+            json!({ "option": "high" }),
+        )
+    };
+    let offline = invalid_option().await.expect("offline response");
+    assert_eq!(offline.payload["code"], "disconnected");
 
     // Release discovery and let the session go live; the stale command must not
     // appear on the wire before or after.
@@ -840,7 +882,10 @@ async fn request_during_stalled_discovery_never_reaches_the_node() {
         wait_for(|| node.subscribe_count() >= 1).await,
         "adapter never finished discovery after the gate released"
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let live = invalid_option().await.expect("live response");
+    assert_eq!(live.payload["code"], "invalid_option");
+    assert!(node.push_frame(proto::msg::PING_REQUEST, Vec::new()));
+    assert!(wait_for(|| node.frame_count(proto::msg::PING_RESPONSE) > 0).await);
 
     assert_eq!(
         node.frame_count(proto::msg::COVER_COMMAND_REQUEST),

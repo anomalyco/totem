@@ -23,7 +23,7 @@ use totem_adapter_frigate::schemas::{
     availability, camera_snapshot, detection, doorbell_ring, motion,
 };
 use totem_adapter_frigate::{DeviceCredential, FrigateAdapter, FrigateAdapterConfig};
-use totem_adapter_sdk::TestHarness;
+use totem_adapter_sdk::{TestHarness, totem_core::Adapter};
 
 const FRIGATE_SOURCE_PATH: &str = "/frigate/source";
 const FRIGATE_CAMERA_PATH: &str = "/frigate/cameras/front-door";
@@ -436,6 +436,18 @@ async fn a_simulated_reolink_publishes_motion_a_ring_a_detection_and_a_snapshot(
         source.saw_token(),
         "the device saw the session token the adapter minted by logging in"
     );
+    // The simulated button and AI alarm are still active. The next snapshot
+    // follows both decisions in the same poll, so it is a delivery barrier.
+    let app = adapter.app();
+    let principal = &app.manifest().principal;
+    assert!(harness.supervisor().stop_adapter(principal));
+    harness.supervisor().retire_owned_things(principal).unwrap();
+    harness.drain_events();
+    harness.mount_app(app).await.unwrap();
+    harness.next_fact_matching(REOLINK_CAMERA_PATH, camera_snapshot(), WAIT).await.unwrap();
+    for schema in [doorbell_ring(), detection()] {
+        assert!(harness.next_fact_matching(REOLINK_CAMERA_PATH, schema, Duration::ZERO).await.is_err());
+    }
     harness.shutdown();
 }
 

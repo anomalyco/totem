@@ -7,11 +7,9 @@
 //!
 //! # One task, no lock held across I/O
 //!
-//! A single task owns the poll timer, the MQTT inbox and the reducer. Reducer steps are
-//! therefore serialised by construction rather than by a lock held across an await, and the
-//! order of effects is exactly the order the pure core produced. The Reolink session is the one
-//! piece of mutable state that survives between steps; it is *taken out* of its lock for the
-//! duration of an exchange and put back afterwards, so no guard is ever held across an await.
+//! Startup takes the reducer and a fresh Reolink session, mounts the entered source with them,
+//! then hands both to the single loop task owning the poll timer and MQTT inbox. Ownership
+//! serialises every step by construction; effect order is the pure core's order.
 //!
 //! # Push or pull is hidden
 //!
@@ -37,7 +35,6 @@ use totem_adapter_sdk::schemas::CameraEventHistory;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use totem_adapter_sdk::totem_core::SchemaName;
 use totem_adapter_sdk::{AdapterApp, AdapterRuntime, SdkError, SdkResult, ThingHandle};
@@ -394,38 +391,44 @@ pub struct MqttInbound {
     pub payload: Vec<u8>,
 }
 
-/// Shared effect state: the pure reducer, the link, the credential and the session.
+type Feed = (FrigateReducer, mpsc::Receiver<MqttInbound>);
+
+/// Only an idle adapter holds the feed. Cancellation returns both halves together.
+struct Run {
+    shell: Arc<Shell>,
+    feed: Option<Feed>,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.shell.idle.send_replace(self.feed.take());
+    }
+}
+
 struct Shell {
     config: FrigateAdapterConfig,
-    reducer: Mutex<FrigateReducer>,
     link: HttpLink,
     secret: ResolvedSecret,
-    session: Mutex<ReolinkSession>,
     ready_tx: watch::Sender<bool>,
-    /// The MQTT inbox, taken once by the loop that starts first.
-    mqtt_rx: Mutex<Option<mpsc::Receiver<MqttInbound>>>,
+    idle: watch::Sender<Option<Feed>>,
     /// Held so the MQTT inbox stays open for as long as the shell does, whatever happens to the
     /// [`FrigateAdapter`] handle a host keeps.
     _mqtt_keepalive: mpsc::Sender<MqttInbound>,
 }
 
 impl Shell {
-    fn step(&self, input: FrigateInput) -> Vec<FrigateEffect> {
-        self.reducer.lock().reduce(input)
-    }
-
     fn mark_ready(&self) {
         let _ = self.ready_tx.send(true);
     }
 
     /// What the source answered as, in one sentence starting with "It", when its last answer
     /// is not one the type entered gives.
-    fn answered_otherwise(&self) -> Option<String> {
+    fn answered_otherwise(&self, reducer: &FrigateReducer) -> Option<String> {
         let entered = match self.config.backend {
             Backend::Frigate => "a Frigate recorder",
             Backend::Reolink => "a Reolink camera",
         };
-        self.reducer.lock().state().answered_otherwise().then(|| {
+        reducer.state().answered_otherwise().then(|| {
             format!("It answered, but not as {entered}: check its type in the integration's settings")
         })
     }
@@ -434,6 +437,7 @@ impl Shell {
     async fn perform(
         &self,
         rt: &AdapterRuntime,
+        session: &mut ReolinkSession,
         purpose: RequestPurpose,
         request: &crate::wire::WireRequest,
     ) -> FrigateInput {
@@ -441,13 +445,7 @@ impl Shell {
         let outcome = match self.config.backend {
             Backend::Frigate => frigate_exchange(&self.link, &self.secret, request).await,
             Backend::Reolink => {
-                // The session is taken out of its lock for the exchange and put back
-                // afterwards, so no guard is ever held across an await.
-                let mut session = std::mem::take(&mut *self.session.lock());
-                let outcome =
-                    reolink_exchange(&self.link, &self.secret, request, &mut session, at_ms).await;
-                *self.session.lock() = session;
-                outcome
+                reolink_exchange(&self.link, &self.secret, request, session, at_ms).await
             }
         };
         if let Err(err) = &outcome {
@@ -502,6 +500,8 @@ fn emit_fact(handle: &ThingHandle, path: &str, fact: &FrigateFact) {
 async fn apply_effects(
     shell: &Shell,
     rt: &AdapterRuntime,
+    reducer: &mut FrigateReducer,
+    session: &mut ReolinkSession,
     effects: Vec<FrigateEffect>,
 ) -> SdkResult<()> {
     let (mounts, rest): (Vec<FrigateEffect>, Vec<FrigateEffect>) = effects
@@ -520,7 +520,7 @@ async fn apply_effects(
                             error = %err,
                             "Could not add a camera to the hub; skipping it"
                         );
-                        let _ = shell.step(FrigateInput::Forget { path });
+                        reducer.reduce(FrigateInput::Forget { path });
                     }
                 }
             }
@@ -533,18 +533,18 @@ async fn apply_effects(
             },
             FrigateEffect::SendRequest { request } => {
                 let purpose = request.purpose;
-                let input = shell.perform(rt, purpose, &request).await;
+                let input = shell.perform(rt, session, purpose, &request).await;
                 let answered = !matches!(input, FrigateInput::Failure { .. });
-                let next = shell.step(input);
+                let next = reducer.reduce(input);
                 // It answered: whether as what it was entered as is known once its answer is read.
                 if answered {
-                    match shell.answered_otherwise() {
+                    match shell.answered_otherwise(reducer) {
                         Some(sentence) => rt.answered_otherwise(sentence),
                         None => rt.connected(),
                     }
                 }
                 // Boxed: this function calls itself, so the cycle needs one level of indirection.
-                Box::pin(apply_effects(shell, rt, next)).await?;
+                Box::pin(apply_effects(shell, rt, reducer, session, next)).await?;
             }
             FrigateEffect::Diagnostic { code, message } => {
                 tracing::warn!(code = %code, message = %message, "The camera reported a problem");
@@ -555,89 +555,56 @@ async fn apply_effects(
 }
 
 /// The single task owning the poll timer, the MQTT inbox and the reducer.
-async fn run_io_loop(
-    rt: AdapterRuntime,
-    shell: Arc<Shell>,
-    mut mqtt_rx: Option<mpsc::Receiver<MqttInbound>>,
-) -> SdkResult<()> {
+async fn run_io_loop(rt: AdapterRuntime, mut run: Run, mut session: ReolinkSession) {
+    let shell = &run.shell;
+    let (reducer, mqtt_rx) = run.feed.as_mut().expect("running feed");
     let base = shell.config.poll_interval.max(MIN_POLL_INTERVAL);
     let mut shutdown = rt.shutdown();
 
     loop {
+        let effects = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => break,
+            () = tokio::time::sleep(base) => reducer.reduce(FrigateInput::PollTick { at_ms: now_ms() }),
+            Some(message) = mqtt_rx.recv() => reducer.reduce(FrigateInput::MqttMessage {
+                topic: message.topic,
+                payload: message.payload,
+                at_ms: now_ms(),
+            }),
+        };
         tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break;
-                }
-            }
-            () = tokio::time::sleep(base) => {
-                if rt.is_shutdown() {
-                    break;
-                }
-                let effects = shell.step(FrigateInput::PollTick { at_ms: now_ms() });
-                if let Err(err) = apply_effects(&shell, &rt, effects).await {
-                    tracing::warn!(error = %err, "camera poll step failed");
-                }
-            }
-            message = async {
-                match mqtt_rx.as_mut() {
-                    Some(receiver) => receiver.recv().await,
-                    None => std::future::pending::<Option<MqttInbound>>().await,
-                }
-            } => {
-                let Some(message) = message else {
-                    continue;
-                };
-                let effects = shell.step(FrigateInput::MqttMessage {
-                    topic: message.topic,
-                    payload: message.payload,
-                    at_ms: now_ms(),
-                });
-                if let Err(err) = apply_effects(&shell, &rt, effects).await {
-                    tracing::warn!(error = %err, "camera mqtt step failed");
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => break,
+            result = apply_effects(shell, &rt, reducer, &mut session, effects) => {
+                if let Err(err) = result {
+                    tracing::warn!(error = %err, "camera update failed");
                 }
             }
         }
     }
-    Ok(())
 }
 
-/// Startup: start the loop, then wait a bounded time for the first Thing.
+/// Startup: hand over the previous generation's feed before mounting on the new runtime.
 async fn run_init(rt: AdapterRuntime, shell: Arc<Shell>) -> SdkResult<()> {
-    // The recorder or camera the person entered exists from the start, under the name they
-    // gave it, whether or not it answers.
-    let entered = shell.reducer.lock().entered_mounts();
-    apply_effects(&shell, &rt, entered).await?;
-    // The inbox is taken out of the shell once; a later generation runs without an MQTT feed
-    // rather than stealing the first loop's receiver.
-    let mqtt_rx = shell.mqtt_rx.lock().take();
-    let loop_rt = rt.clone();
-    let loop_shell = Arc::clone(&shell);
-    tokio::spawn(async move {
-        let report_rt = loop_rt.clone();
-        if let Err(err) = run_io_loop(loop_rt, loop_shell, mqtt_rx).await {
-            tracing::warn!(error = %err, "The camera connection stopped with an error");
-            report_rt.not_connected(&err);
-        }
-    });
+    let mut idle = shell.idle.subscribe();
+    let mut feed = None;
+    while feed.is_none() {
+        idle.wait_for(Option::is_some).await.expect("shell owns the sender");
+        shell.idle.send_modify(|slot| feed = slot.take());
+    }
+    let mut run = Run { shell: shell.clone(), feed };
+    shell.ready_tx.send_replace(false);
+    let (reducer, _) = run.feed.as_mut().expect("running feed");
+    let mut session = ReolinkSession::new();
+    let entered = reducer.entered_mounts();
+    apply_effects(&shell, &rt, reducer, &mut session, entered).await?;
+    tokio::spawn(run_io_loop(rt.clone(), run, session));
 
     let mut ready = shell.ready_tx.subscribe();
-    let wait = shell.config.startup_wait;
     let mut shutdown = rt.shutdown();
     tokio::select! {
-        _ = tokio::time::timeout(wait, async {
-            loop {
-                if *ready.borrow() {
-                    break;
-                }
-                if ready.changed().await.is_err() {
-                    break;
-                }
-            }
-        }) => {}
-        changed = shutdown.changed() => {
-            let _ = changed;
-        }
+        _ = tokio::time::timeout(shell.config.startup_wait, ready.wait_for(|v| *v)) => {}
+        _ = shutdown.wait_for(|stop| *stop) => {}
     }
     Ok(())
 }
@@ -684,12 +651,10 @@ impl FrigateAdapter {
         let (mqtt_tx, mqtt_rx) = mpsc::channel::<MqttInbound>(MQTT_BACKLOG);
         let shell = Arc::new(Shell {
             config: config.clone(),
-            reducer: Mutex::new(FrigateReducer::new(policy)),
             link,
             secret,
-            session: Mutex::new(ReolinkSession::new()),
             ready_tx,
-            mqtt_rx: Mutex::new(Some(mqtt_rx)),
+            idle: watch::channel(Some((FrigateReducer::new(policy), mqtt_rx))).0,
             _mqtt_keepalive: mqtt_tx.clone(),
         });
 

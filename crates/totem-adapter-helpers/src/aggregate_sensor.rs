@@ -19,23 +19,15 @@
 //! derived from an LLM-agent principal. The only root Fact is the initial one published by
 //! `on_init`, which has no triggering event to inherit from.
 //!
-//! # Concurrency
-//!
-//! An update and its emit happen inside **one** `parking_lot` guard: read the source value,
-//! recompute, compare with the last published payload, emit, and only then record what was
-//! published. `emit` is synchronous and non-blocking and the bus never calls back into adapter
-//! code, so holding the guard across it is safe; no `.await` ever happens under the guard.
-//! Doing it in one critical section is what keeps the retained Fact consistent: two concurrent
-//! source observers can no longer publish snapshots out of order (which used to leave a stale
-//! retained Fact that deduplication then suppressed), and a failed emit is not recorded as
-//! published, so it is retried on the next source Fact.
+//! The engine processes each observation and publication together. Only an accepted
+//! Fact clears the pending reading, so the next observation retries a failed emit.
 //!
 //! [`ThingHandle::emit_caused_by`]: totem_adapter_sdk::ThingHandle::emit_caused_by
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use crate::store::HelperStore;
 use serde_json::Value;
 use totem_adapter_sdk::{AdapterAppBuilder, AdapterRuntime, SdkError, SdkResult};
 use totem_adapter_sdk::totem_core::{DeliveryClass, EventId, EventKind, SchemaName, SchemaPattern};
@@ -340,7 +332,7 @@ fn apply_source_value(
     aggregate_payload(values, unit)
 }
 
-/// What one locked update-and-publish attempt did.
+/// What one update-and-publish attempt did.
 #[derive(Debug)]
 enum PublishOutcome {
     /// The aggregate changed and the bus accepted the Fact; it is now recorded as published.
@@ -356,18 +348,7 @@ enum PublishOutcome {
 
 /// Applies one source reading to `shared` and publishes the result through `emit`.
 ///
-/// The whole read-compute-compare-emit-record sequence runs on the caller's `&mut` borrow of
-/// the shared state, i.e. inside a single `parking_lot` guard. That is what enforces two
-/// invariants:
-///
-/// * **No stale retained Fact.** Two observers can no longer interleave "compute, release,
-///   emit": the payload that reaches the bus is always the one the shared state was left in,
-///   so a later snapshot can never overwrite an earlier one after the fact.
-/// * **No lost retry.** `last_emitted` is set only when `emit` returns `Ok`, so a Fact the bus
-///   refused is retried on the next source Fact instead of being silently treated as published.
-///
-/// `emit` is synchronous and non-blocking and the bus never re-enters adapter code, so calling
-/// it here — under the caller's guard — cannot deadlock and never spans an `.await`.
+/// Record the new payload only after the bus accepts it.
 fn update_and_publish<F>(
     shared: &mut AggregateShared,
     source_path: &str,
@@ -411,12 +392,13 @@ where
 pub fn install(
     builder: AdapterAppBuilder,
     cfg: &AggregateSensorConfig,
+    store: &Arc<HelperStore>,
 ) -> SdkResult<AdapterAppBuilder> {
     // Defensive: `build_adapter` validates the whole configuration first, but installing a
     // self-reading sensor directly would make it aggregate its own output.
     cfg.validate()?;
 
-    let shared = Arc::new(Mutex::new(AggregateShared::default()));
+    let shared = store.helper(&cfg.path, AggregateShared::default());
     let unit = cfg.unit.clone();
     let sensor_path = cfg.path.clone();
 
@@ -446,31 +428,28 @@ pub fn install(
                 );
                 return Ok(());
             };
-            // Emit under the guard and record the payload only if the bus accepted it, so a
-            // refused initial Fact is not mistaken for published state. `emit_typed` is
-            // synchronous and never re-enters adapter code, so holding the guard is safe.
-            let mut guard = shared.lock();
-            let mut state = aggregate_values(&guard.values);
-            state.unit = unit;
-            let json = match serde_json::to_value(&state) {
-                Ok(json) => json,
-                Err(err) => {
-                    tracing::warn!(path = %sensor_path, error = %err, "failed to serialise initial aggregate state");
-                    return Ok(());
+            shared.update(move |guard, _| {
+                let mut state = aggregate_values(&guard.values);
+                state.unit = unit;
+                let json = match serde_json::to_value(&state) {
+                    Ok(json) => json,
+                    Err(err) => {
+                        tracing::warn!(path = %sensor_path, error = %err, "failed to serialise initial aggregate state");
+                        return Ok(());
+                    }
+                };
+                match thing.emit_typed(&state) {
+                    Ok(_) => guard.last_emitted = Some(json),
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %sensor_path,
+                            error = %err,
+                            "Could not publish a combined sensor's first reading"
+                        );
+                    }
                 }
-            };
-            match thing.emit_typed(&state) {
-                Ok(_) => guard.last_emitted = Some(json),
-                Err(err) => {
-                    tracing::warn!(
-                        path = %sensor_path,
-                        error = %err,
-                        "Could not publish a combined sensor's first reading"
-                    );
-                }
-            }
-            drop(guard);
-            Ok(())
+                Ok(())
+            }).await
         }
     });
 
@@ -546,16 +525,11 @@ pub fn install(
                                 continue;
                             }
 
-                            // Update and emit inside ONE guard: recompute, compare with the last
-                            // published payload, emit while still holding the guard, and record
-                            // the payload only if the bus accepted it. `emit_caused_by` is
-                            // synchronous, non-blocking and never re-enters adapter code, so no
-                            // `.await` happens under the guard and no deadlock is possible.
-                            let outcome = {
-                                let mut guard = shared.lock();
-                                let outcome = update_and_publish(
-                                    &mut guard,
-                                    &source_path,
+                            let (thing, source, unit) = (thing.clone(), source_path.clone(), unit.clone());
+                            let outcome = shared.update(move |guard, _| {
+                                Ok(update_and_publish(
+                                    guard,
+                                    &source,
                                     value,
                                     unit.as_deref(),
                                     |payload| {
@@ -569,10 +543,8 @@ pub fn install(
                                             payload.clone(),
                                         )
                                     },
-                                );
-                                drop(guard);
-                                outcome
-                            };
+                                ))
+                            }).await?;
                             match outcome {
                                 PublishOutcome::Published | PublishOutcome::Unchanged => {}
                                 PublishOutcome::Unserialisable => {
@@ -870,7 +842,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Locked update-and-publish
+    // Update and publish
     // -----------------------------------------------------------------------
 
     #[test]

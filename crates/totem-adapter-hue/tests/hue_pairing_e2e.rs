@@ -19,7 +19,7 @@ use futures_util::stream;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use totem_adapter_hue::{
     pair_hue_bridge, pair_hue_bridge_with_shutdown, HueAdapter, HuePairingConfig,
     DEFAULT_PAIRING_DEVICETYPE, HUE_APP_KEY_HEADER, HUE_ERR_LINK_BUTTON_NOT_PRESSED,
@@ -55,6 +55,7 @@ enum PairingMode {
 struct MockHueBridge {
     mode: PairingMode,
     pairing_requests: Arc<Mutex<Vec<Value>>>,
+    attempted: Arc<Notify>,
 }
 
 impl MockHueBridge {
@@ -62,6 +63,7 @@ impl MockHueBridge {
         Self {
             mode,
             pairing_requests: Arc::new(Mutex::new(Vec::new())),
+            attempted: Arc::new(Notify::new()),
         }
     }
 
@@ -100,6 +102,7 @@ async fn handle_pair(
         requests.push(body);
         requests.len()
     };
+    bridge.attempted.notify_one();
     match bridge.mode {
         PairingMode::AlwaysNotPressed => link_button_not_pressed().into_response(),
         PairingMode::PressAfter(presses) if attempt <= presses => {
@@ -249,20 +252,22 @@ async fn pairing_polls_through_link_button_errors_then_builds_a_working_adapter(
 async fn pairing_times_out_when_the_link_button_is_never_pressed() {
     let (base_url, _bridge) = start_mock_bridge(PairingMode::AlwaysNotPressed).await;
 
-    let started = std::time::Instant::now();
-    let err = pair_hue_bridge(
-        HuePairingConfig::new(base_url)
-            .with_poll_interval(Duration::from_millis(20))
-            .with_timeout(Duration::from_millis(250)),
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        pair_hue_bridge(
+            HuePairingConfig::new(base_url)
+                .with_poll_interval(Duration::from_millis(20))
+                .with_timeout(Duration::from_millis(250)),
+        ),
     )
     .await
+    .expect("pairing must enforce its own timeout")
     .expect_err("pairing must time out while the link button stays unpressed");
 
     assert!(
         matches!(err, SdkError::Timeout(_)),
         "expected a timeout, got {err:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[tokio::test]
@@ -314,7 +319,7 @@ async fn pairing_refuses_public_and_cloud_metadata_targets() {
 
 #[tokio::test]
 async fn pairing_shutdown_cancels_an_in_flight_wait() {
-    let (base_url, _bridge) = start_mock_bridge(PairingMode::AlwaysNotPressed).await;
+    let (base_url, bridge) = start_mock_bridge(PairingMode::AlwaysNotPressed).await;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let task = tokio::spawn(async move {
@@ -327,11 +332,14 @@ async fn pairing_shutdown_cancels_an_in_flight_wait() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(2), bridge.attempted.notified())
+        .await
+        .expect("no pairing attempt");
     shutdown_tx.send(true).unwrap();
 
-    let err = task
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
         .await
+        .expect("shutdown failed to interrupt pairing")
         .expect("pairing task should not panic")
         .expect_err("shutdown must cancel pairing");
     assert!(

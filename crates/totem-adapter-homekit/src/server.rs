@@ -67,7 +67,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
@@ -77,7 +76,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use totem_adapter_sdk::totem_core::{
@@ -380,14 +379,7 @@ impl SnapshotProvider for FnSnapshotProvider {
 /// One open HAP Timed Write session (`PUT /prepare`).
 #[derive(Debug, Clone, Copy)]
 struct TimedWriteSession {
-    /// Controller-supplied procedure identifier, echoed on every subsequent write.
-    ///
-    /// Kept on the record (not only as the map key) so a session is self-describing when
-    /// logged or inspected.
-    #[allow(dead_code)]
-    pid: u64,
-    /// Absolute expiry of the session.
-    expires_at: Instant,
+    expires_at: tokio::time::Instant,
     /// Connection that opened the session: a `pid` is only valid for its own controller.
     conn_id: Uuid,
 }
@@ -571,43 +563,58 @@ pub(crate) struct BridgeState {
     pub(crate) config: HomeKitBridgeConfig,
     pub(crate) store: Arc<dyn PairingStore>,
     pub(crate) advertiser: Arc<dyn Advertiser>,
-    pub(crate) mapper: RwLock<BridgeMapper>,
-    pub(crate) bridge_thing_id: RwLock<Option<ThingId>>,
+    commands: mpsc::Sender<(Command, oneshot::Sender<Result<(), HapStatus>>)>,
+    snapshot: watch::Receiver<Arc<Snapshot>>,
+    bridge_thing_id: Option<ThingId>,
     pub(crate) setup_attempts: crate::pairing::SetupAttempts,
     pair_setup_lease: Mutex<Option<PairSetupLeaseEntry>>,
     pair_setup_m1_cooldowns: Mutex<HashMap<IpAddr, PairSetupM1Cooldown>>,
     last_unpaired_identify: Mutex<Option<Instant>>,
-    /// Last accessory-database refresh triggered by an event from an unmapped Thing.
-    last_unmapped_refresh: Mutex<Option<Instant>>,
     /// Per-peer-IP cooldown on malformed-request warnings.
     malformed_warn_cooldowns: Mutex<HashMap<IpAddr, Instant>>,
-    /// Serialises [`BridgeState::refresh_accessories`] so concurrent callers collapse into one
-    /// refresh and a single topology change bumps `c#` exactly once.
-    refresh_lock: AsyncMutex<()>,
-    pub(crate) bound_port: AtomicU16,
     subscribers: RwLock<HashMap<Uuid, EventSubscriber>>,
     /// Tracks originating HAP connection per in-flight Totem Request so responses
     /// are never echoed back as `EVENT/1.0` to the writing controller (HAP R2 Section 6.8).
     in_flight_originators: RwLock<HashMap<CorrelationId, OriginatorEntry>>,
-    /// Last advertisement actually handed to the [`Advertiser`], used to suppress
-    /// byte-identical re-publishes so a busy bus cannot spam the LAN.
-    ///
-    /// An async mutex (not `parking_lot`) because the guard is held across the
-    /// `Advertiser::publish` await; it also serialises concurrent publishes so two
-    /// topology changes can never land out of order.
-    last_published: AsyncMutex<Option<HapServiceAdvertisement>>,
-    /// Open HAP Timed Write sessions, keyed by `pid`.
-    timed_writes: Mutex<HashMap<u64, TimedWriteSession>>,
 }
 
-impl BridgeState {
+#[derive(Clone)]
+struct Snapshot {
+    mapper: BridgeMapper,
+    timed_writes: HashMap<u64, TimedWriteSession>,
+}
+
+pub(crate) enum Command {
+    Refresh,
+    Publish,
+    Prepare(Uuid, u64, tokio::time::Instant),
+    Label(Event),
+    Event(Event, Option<Uuid>),
+}
+
+/// Only this task updates the projection. Connection tasks await Totem approvals
+/// independently so their replies can still be observed and other clients served.
+pub(crate) struct BridgeOwner {
+    pub(crate) state: Arc<BridgeState>,
+    commands: mpsc::Receiver<(Command, oneshot::Sender<Result<(), HapStatus>>)>,
+    snapshots: watch::Sender<Arc<Snapshot>>,
+    current: Arc<Snapshot>,
+    topology: Value,
+    last_unmapped_refresh: Option<tokio::time::Instant>,
+    last_published: Option<HapServiceAdvertisement>,
+    bound_port: u16,
+}
+
+impl BridgeOwner {
     pub(crate) fn new(
         ctx: AdapterContext,
         config: HomeKitBridgeConfig,
         store: Arc<dyn PairingStore>,
         advertiser: Arc<dyn Advertiser>,
         registry: ProjectionRegistry,
-    ) -> Arc<Self> {
+        bound_port: u16,
+        bridge_thing_id: Option<ThingId>,
+    ) -> Self {
         let identity = store.bridge_identity();
         let metadata = BridgeMetadata {
             name: config.bridge_name.clone(),
@@ -622,26 +629,114 @@ impl BridgeState {
             Arc::clone(&store),
             config.mode,
         );
-        Arc::new(Self {
+        let topology = structural_fingerprint(mapper.accessories_json());
+        let current = Arc::new(Snapshot {
+            mapper,
+            timed_writes: HashMap::new(),
+        });
+        let (snapshots, snapshot) = watch::channel(current.clone());
+        let (tx, commands) = mpsc::channel(DEFAULT_MAX_CONNECTIONS);
+        let state = Arc::new(BridgeState {
             ctx,
             config,
             store,
             advertiser,
-            mapper: RwLock::new(mapper),
-            bridge_thing_id: RwLock::new(None),
+            commands: tx,
+            snapshot,
+            bridge_thing_id,
             setup_attempts: crate::pairing::SetupAttempts::new(),
             pair_setup_lease: Mutex::new(None),
             pair_setup_m1_cooldowns: Mutex::new(HashMap::new()),
             last_unpaired_identify: Mutex::new(None),
-            last_unmapped_refresh: Mutex::new(None),
             malformed_warn_cooldowns: Mutex::new(HashMap::new()),
-            refresh_lock: AsyncMutex::new(()),
-            bound_port: AtomicU16::new(0),
             subscribers: RwLock::new(HashMap::new()),
             in_flight_originators: RwLock::new(HashMap::new()),
-            last_published: AsyncMutex::new(None),
-            timed_writes: Mutex::new(HashMap::new()),
-        })
+        });
+        Self {
+            state,
+            commands,
+            snapshots,
+            current,
+            topology,
+            last_unmapped_refresh: None,
+            last_published: None,
+            bound_port,
+        }
+    }
+
+    pub(crate) async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            let (command, reply) = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                Some(request) = self.commands.recv() => request,
+            };
+            let mut result = Ok(());
+            match command {
+                Command::Refresh => self.refresh_accessories().await,
+                Command::Publish => self.publish_advertisement().await,
+                Command::Prepare(conn, pid, expiry) => {
+                    result = self.open_timed_write(conn, pid, expiry);
+                }
+                Command::Label(event) => {
+                    if self.apply_label_fact(&event) {
+                        self.refresh_accessories().await;
+                    }
+                }
+                Command::Event(event, writer) => self.handle_bus_event(&event, writer).await,
+            }
+            let _ = reply.send(result);
+        }
+        drop(self.commands);
+        if let Err(err) = self.state.advertiser.unpublish().await {
+            warn!(error = %err, "failed to unpublish HAP mDNS advertisement");
+        }
+    }
+
+    /// Takes in a fact naming a device or its maker. Returns `true` when what Apple Home shows
+    /// may have changed.
+    pub(crate) fn apply_label_fact(&mut self, event: &Event) -> bool {
+        if !matches!(event.kind, EventKind::Fact) {
+            return false;
+        }
+        Arc::make_mut(&mut self.current)
+            .mapper
+            .apply_label_fact(event.thing_id, &event.schema, &event.payload)
+    }
+
+    /// Serialize topology changes, including the durable c# bump, before acknowledging GET.
+    pub(crate) async fn refresh_accessories(&mut self) {
+        let visible = self.state.list_visible_things();
+        let mapper = &mut Arc::make_mut(&mut self.current).mapper;
+        let mapped = mapper.sync_things(&visible);
+        let topology = structural_fingerprint(mapper.accessories_json());
+        let changed = mapped || self.topology != topology;
+        self.topology = topology;
+        let pending = mapper.take_pending_aid_writes();
+        self.snapshots.send_replace(self.current.clone());
+        if self.state.flush_store_writes(pending, changed).await && changed {
+            self.publish_advertisement().await;
+        }
+    }
+}
+
+impl BridgeState {
+    pub(crate) async fn submit(&self, command: Command) -> Result<(), HapStatus> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send((command, tx))
+            .await
+            .map_err(|_| HapStatus::ServiceCommunicationFailure)?;
+        rx.await.unwrap_or(Err(HapStatus::ServiceCommunicationFailure))
+    }
+
+    fn timed_write_allows(&self, conn_id: Uuid, pid: Option<u64>) -> bool {
+        match pid {
+            Some(pid) => self.snapshot.borrow().timed_writes.get(&pid).is_some_and(|session| {
+                session.conn_id == conn_id && session.expires_at > tokio::time::Instant::now()
+            }),
+            None => !self.config.require_timed_writes,
+        }
     }
 
     /// Queries visible Totem Things strictly via `AdapterContext::mint_stream_token` +
@@ -658,17 +753,6 @@ impl BridgeState {
             return Vec::new();
         };
         session.list_paths().unwrap_or_default()
-    }
-
-    /// Takes in a fact naming a device or its maker. Returns `true` when what Apple Home shows
-    /// may have changed.
-    pub(crate) fn apply_label_fact(&self, event: &Event) -> bool {
-        if !matches!(event.kind, EventKind::Fact) {
-            return false;
-        }
-        self.mapper
-            .write()
-            .apply_label_fact(event.thing_id, &event.schema, &event.payload)
     }
 
     /// Tells the hub, as this integration's connection health, that the bridge stopped taking
@@ -690,73 +774,8 @@ impl BridgeState {
         );
     }
 
-    /// Refreshes the dynamic Thing -> HAP mapping and bumps mDNS `c#` if topology changed.
-    ///
-    /// Topology is detected two ways so no accessory-database change can slip through
-    /// without a `c#` bump (HAP R2 Section 6.4.1 requires `c#` to change whenever the
-    /// accessory database changes):
-    ///
-    /// 1. `BridgeMapper::sync_things` reports an accessory/service-level change.
-    /// 2. A structural fingerprint of the full `GET /accessories` payload, with every
-    ///    `"value"` key stripped, differs before and after. This catches changes
-    ///    `sync_things` does not model, such as a characteristic being added to or removed
-    ///    from an existing service, without ever reacting to an ordinary state change.
-    ///
-    /// **Single-flight.** The whole body runs under [`BridgeState::refresh_lock`], so concurrent
-    /// callers (a burst of bus events plus a controller's `GET /accessories`) collapse into one
-    /// refresh: the second caller observes the already-applied topology and does not bump `c#`
-    /// a second time for the same change.
-    ///
-    /// `ThingId -> AID` persistence is deliberately done **after** the mapper write lock is
-    /// released: `BridgeMapper::sync_things` only records [`PendingAidWrite`]s, and a
-    /// `FilePairingStore` assignment is a temp-file write + `fsync` + `rename` that must never
-    /// run while the bus event task or another controller's `GET /accessories` waits on the
-    /// mapper lock. Every pending write plus the `c#` bump is then applied in a single
-    /// [`tokio::task::spawn_blocking`] task so no blocking flush ever runs on an async worker.
-    pub(crate) async fn refresh_accessories(&self) {
-        let _single_flight = self.refresh_lock.lock().await;
-
-        let before = structural_fingerprint(&self.mapper.read().accessories_json());
-        let visible = self.list_visible_things();
-        let (mapper_changed, pending_aid_writes) = {
-            let mut mapper = self.mapper.write();
-            let changed = mapper.sync_things(&visible);
-            (changed, mapper.take_pending_aid_writes())
-        };
-
-        let after = structural_fingerprint(&self.mapper.read().accessories_json());
-        let topology_changed = mapper_changed || before != after;
-
-        let config_number_persisted = self
-            .flush_store_writes(pending_aid_writes, topology_changed)
-            .await;
-
-        // Only advertise a `c#` that is actually in force. When the bump could not be
-        // persisted the store still answers with the previous number, so publishing now
-        // would announce a configuration number that a restart silently reverts.
-        if topology_changed && config_number_persisted {
-            self.publish_advertisement().await;
-        }
-    }
-
-    /// Applies recorded `ThingId -> AID` changes plus an optional `c#` bump to the adapter-owned
-    /// [`PairingStore`] inside one blocking task.
-    ///
-    /// `PairingStore` is a synchronous trait owned by another worker, and a `FilePairingStore`
-    /// write is a full-file write plus `sync_all` plus `rename`. Running that on a tokio worker
-    /// thread stalls every other connection on a slow disk (and deadlocks a current-thread
-    /// runtime), so all of it happens in [`tokio::task::spawn_blocking`], and the pending writes
-    /// and the `c#` bump share one task instead of one task per write.
-    ///
-    /// AID assignment failures are logged and swallowed: a store that cannot be written must not
-    /// stop the bridge from serving the topology it already mapped in memory (the previous
-    /// behaviour, which ignored these errors too).
-    ///
-    /// Returns `true` when the requested `c#` bump reached the store, or when none was requested.
-    /// A `c#` bump is taken through [`PairingStore::try_bump_config_number`] rather than
-    /// [`PairingStore::bump_config_number`], which cannot report a persistence failure and would
-    /// answer with a number that is not the one in force; the caller uses this to avoid
-    /// advertising a configuration number that was never persisted.
+    /// Persist AID assignments and the c# bump together, off the async worker.
+    /// Never advertise a config number that the store failed to commit.
     async fn flush_store_writes(
         &self,
         pending: Vec<PendingAidWrite>,
@@ -799,23 +818,6 @@ impl BridgeState {
         }
     }
 
-    /// Returns `true` when an event from an unmapped Thing may trigger a refresh right now.
-    ///
-    /// A burst of events from one Thing that never gets an AID must not force a full accessory
-    /// rebuild per event; [`DEFAULT_UNMAPPED_REFRESH_COOLDOWN`] bounds that. Every
-    /// controller-driven refresh (`GET /accessories`, `GET /characteristics`) is unconditional,
-    /// so the cooldown can only delay a `c#` bump by at most one window, never lose it.
-    fn allow_unmapped_refresh_at(&self, now: Instant) -> bool {
-        let mut guard = self.last_unmapped_refresh.lock();
-        if let Some(last) = *guard {
-            if now.saturating_duration_since(last) < DEFAULT_UNMAPPED_REFRESH_COOLDOWN {
-                return false;
-            }
-        }
-        *guard = Some(now);
-        true
-    }
-
     /// Returns `true` when a malformed-request warning may be logged for `peer` right now.
     ///
     /// Attacker-controlled bytes never reach the log (see [`http_error_log_fields`]); this only
@@ -842,37 +844,28 @@ impl BridgeState {
         guard.insert(peer, now);
         true
     }
+}
 
-    /// Builds and publishes the current `_hap._tcp` mDNS TXT advertisement.
-    ///
-    /// The advertisement is only handed to the [`Advertiser`] when something actually
-    /// changed — in practice the pairing status flag `sf` (flipping `1 -> 0` the moment the
-    /// first controller finishes Pair-Setup and `0 -> 1` the moment the last pairing is
-    /// removed), the configuration number `c#`, the bound TCP port, or the accessory `id`.
-    /// Identical re-publishes are suppressed so a busy bus or a controller hammering
-    /// `GET /accessories` cannot spam the LAN with duplicate multicast announcements.
-    ///
-    /// The goodbye path is untouched: [`BridgeState::unpublish_advertisement`] still sends
-    /// an mDNS goodbye and clears the suppression record so a later start re-advertises.
-    pub(crate) async fn publish_advertisement(&self) {
-        let identity = self.store.bridge_identity();
+impl BridgeOwner {
+    pub(crate) async fn publish_advertisement(&mut self) {
+        let identity = self.state.store.bridge_identity();
         let ad = HapServiceAdvertisement {
-            instance_name: self.config.bridge_name.clone(),
-            host_name: self.config.host_name.clone(),
-            port: self.bound_port.load(Ordering::Relaxed),
+            instance_name: self.state.config.bridge_name.clone(),
+            host_name: self.state.config.host_name.clone(),
+            port: self.bound_port,
             device_id: identity.pairing_id,
-            model: self.config.model.clone(),
+            model: self.state.config.model.clone(),
             config_number: identity.config_number,
             state_number: 1,
             feature_flags: 0,
-            status_flags: if self.store.is_paired() { 0 } else { 1 },
-            category_id: self.config.mode.category_id(),
+            status_flags: if self.state.store.is_paired() { 0 } else { 1 },
+            category_id: self.state.config.mode.category_id(),
             protocol_version: "1.1".to_string(),
-            setup_id: self.config.setup_id.clone(),
+            setup_id: self.state.config.setup_id.clone(),
         };
 
-        let mut last = self.last_published.lock().await;
-        if last
+        if self
+            .last_published
             .as_ref()
             .is_some_and(|prev| prev.is_redundant_with(&ad))
         {
@@ -882,20 +875,20 @@ impl BridgeState {
 
         let publish_res = tokio::time::timeout(
             DEFAULT_ADVERTISE_TIMEOUT,
-            self.advertiser.publish(ad.clone()),
+            self.state.advertiser.publish(ad.clone()),
         )
         .await;
         match publish_res {
             Ok(Ok(())) => {
-                *last = Some(ad);
+                self.last_published = Some(ad);
             }
             Ok(Err(err)) => {
                 // Forget the record so the next attempt really re-advertises.
-                *last = None;
+                self.last_published = None;
                 warn!(error = %err, "failed to publish HAP mDNS advertisement");
             }
             Err(_) => {
-                *last = None;
+                self.last_published = None;
                 warn!(
                     timeout_ms = DEFAULT_ADVERTISE_TIMEOUT.as_millis() as u64,
                     "timed out publishing HAP mDNS advertisement"
@@ -904,19 +897,68 @@ impl BridgeState {
         }
     }
 
-    /// Sends the mDNS goodbye packet and clears the publish-suppression record.
+    /// Opens or refreshes a HAP Timed Write session (`PUT /prepare`).
     ///
-    /// This is the only correct shutdown entry point: it clears `last_published` so a later
-    /// start (or a re-advertise in the same process) is not silently suppressed as redundant.
-    /// [`HomeKitBridgeAdapter::run`](crate::adapter::HomeKitBridgeAdapter::run) goes through
-    /// this method for exactly that reason.
-    pub(crate) async fn unpublish_advertisement(&self) {
-        *self.last_published.lock().await = None;
-        if let Err(err) = self.advertiser.unpublish().await {
-            warn!(error = %err, "failed to unpublish HAP mDNS advertisement");
+    /// A `pid` already held by a *different* live connection is refused rather than
+    /// stolen: two controllers must never be able to share one procedure identifier, or a
+    /// write from one could ride the other's proof of presence.
+    fn open_timed_write(
+        &mut self,
+        conn_id: Uuid,
+        pid: u64,
+        expires_at: tokio::time::Instant,
+    ) -> Result<(), HapStatus> {
+        let now = tokio::time::Instant::now();
+        if expires_at <= now {
+            return Err(HapStatus::OperationTimedOut);
         }
+        let sessions = &mut Arc::make_mut(&mut self.current).timed_writes;
+        sessions.retain(|_, session| session.expires_at > now);
+        if let Some(existing) = sessions.get(&pid) {
+            if existing.conn_id != conn_id {
+                return Err(HapStatus::ResourceBusy);
+            }
+        } else if sessions.len() >= MAX_TIMED_WRITE_SESSIONS {
+            return Err(HapStatus::OutOfResources);
+        }
+        sessions.insert(pid, TimedWriteSession { expires_at, conn_id });
+        self.snapshots.send_replace(self.current.clone());
+        Ok(())
     }
 
+    async fn handle_bus_event(&mut self, event: &Event, writer: Option<Uuid>) {
+        let exclude = match event.kind {
+            EventKind::Fact => None,
+            EventKind::Response { correlation_id } if error_response_status(event).is_none() => {
+                writer.or_else(|| self.state.originator_for(&correlation_id))
+            }
+            _ => return,
+        };
+        // Only observer deliveries trigger discovery. A correlated write reply
+        // already has a mapped target and must not consume the cooldown.
+        if writer.is_none()
+            && self.current.mapper.aid_for_thing(event.thing_id).is_none()
+            && self.last_unmapped_refresh.is_none_or(|last| {
+                last.elapsed() >= DEFAULT_UNMAPPED_REFRESH_COOLDOWN
+            })
+        {
+            self.last_unmapped_refresh = Some(tokio::time::Instant::now());
+            self.refresh_accessories().await;
+        }
+        let mapper = &mut Arc::make_mut(&mut self.current).mapper;
+        let updates = if matches!(event.kind, EventKind::Fact) {
+            mapper.apply_totem_event(event.thing_id, &event.schema, &event.payload)
+        } else {
+            mapper.apply_totem_response(event.thing_id, &event.schema, &event.payload)
+        };
+        if !updates.is_empty() {
+            self.snapshots.send_replace(self.current.clone());
+            self.state.broadcast_characteristic_updates(&updates, exclude);
+        }
+    }
+}
+
+impl BridgeState {
     /// Records that `conn_id` originated the Totem Request carrying `correlation_id`.
     ///
     /// The entry outlives the `AdapterContext::request` future on purpose (see
@@ -955,96 +997,6 @@ impl BridgeState {
             now.saturating_duration_since(entry.recorded_at) < ORIGINATOR_SUPPRESSION_TTL
         });
         guard.get(correlation_id).map(|entry| entry.conn_id)
-    }
-
-    /// Opens or refreshes a HAP Timed Write session (`PUT /prepare`).
-    ///
-    /// A `pid` already held by a *different* live connection is refused rather than
-    /// stolen: two controllers must never be able to share one procedure identifier, or a
-    /// write from one could ride the other's proof of presence.
-    fn open_timed_write(
-        &self,
-        conn_id: Uuid,
-        pid: u64,
-        ttl_ms: u64,
-        now: Instant,
-    ) -> Result<(), HapStatus> {
-        let mut guard = self.timed_writes.lock();
-        guard.retain(|_, session| session.expires_at > now);
-        if let Some(existing) = guard.get(&pid) {
-            if existing.conn_id != conn_id {
-                return Err(HapStatus::ResourceBusy);
-            }
-        } else if guard.len() >= MAX_TIMED_WRITE_SESSIONS {
-            return Err(HapStatus::OutOfResources);
-        }
-        guard.insert(
-            pid,
-            TimedWriteSession {
-                pid,
-                expires_at: now + Duration::from_millis(ttl_ms),
-                conn_id,
-            },
-        );
-        Ok(())
-    }
-
-    /// Returns `true` when a write item may proceed under the Timed Write rules.
-    ///
-    /// * An item that carries a `pid` is **always** validated: the session must exist, must
-    ///   not have expired, and must belong to this connection. A stale or foreign `pid` is
-    ///   refused even when [`HomeKitBridgeConfig::require_timed_writes`] is off, because a
-    ///   controller that sent a `pid` is explicitly claiming to be inside a timed write.
-    /// * An item with no `pid` is refused only for characteristics that require a timed
-    ///   write **and** only when `require_timed_writes` is enabled.
-    fn timed_write_allows(&self, conn_id: Uuid, pid: Option<u64>, now: Instant) -> bool {
-        match pid {
-            Some(pid) => {
-                let mut guard = self.timed_writes.lock();
-                guard.retain(|_, session| session.expires_at > now);
-                guard
-                    .get(&pid)
-                    .is_some_and(|session| session.conn_id == conn_id)
-            }
-            None => !self.config.require_timed_writes,
-        }
-    }
-
-    /// Drops every expired Timed Write session.
-    fn prune_timed_writes(&self, now: Instant) {
-        self.timed_writes
-            .lock()
-            .retain(|_, session| session.expires_at > now);
-    }
-
-    /// Handles an incoming Totem Event from the bus subscription: updates mapped
-    /// characteristics and pushes encrypted `EVENT/1.0` frames to subscribed controllers.
-    pub(crate) async fn handle_bus_event(&self, event: &Event) {
-        let exclude_conn = match event.kind {
-            EventKind::Fact => None,
-            EventKind::Response { correlation_id } => self.originator_for(&correlation_id),
-            _ => return,
-        };
-
-        // If the Thing is newly mounted and not yet in the mapper, refresh first — but only
-        // once per cooldown window, so a burst of events from one Thing that never gets an AID
-        // cannot force a full accessory-database rebuild per event.
-        if self.mapper.read().aid_for_thing(event.thing_id).is_none()
-            && self.allow_unmapped_refresh_at(Instant::now())
-        {
-            self.refresh_accessories().await;
-        }
-
-        let updates = self
-            .mapper
-            .write()
-            .apply_totem_event(event.thing_id, &event.schema, &event.payload);
-
-        if updates.is_empty() {
-            return;
-        }
-
-        self.broadcast_characteristic_updates(&updates, exclude_conn);
     }
 
     /// Fans `updates` out as `EVENT/1.0` frames to every subscribed connection.
@@ -1391,7 +1343,7 @@ impl BridgeState {
     }
 
     fn emit_identify_event(&self, aid: u64, thing_id: Option<ThingId>) {
-        let Some(bridge_tid) = *self.bridge_thing_id.read() else {
+        let Some(bridge_tid) = self.bridge_thing_id else {
             return;
         };
         let Ok(path) = Path::new("/adapters/homekit/bridge") else {
@@ -2094,39 +2046,19 @@ fn invalid_value_response() -> HapHttpResponse {
 /// Every `"value"` key is skipped so ordinary state changes never register as a topology
 /// change, while additions or removals of accessories, services, characteristics, IIDs,
 /// types, permissions, formats or ranges all do.
-fn structural_fingerprint(value: &Value) -> String {
-    fn walk(v: &Value, out: &mut String) {
+fn structural_fingerprint(mut value: Value) -> Value {
+    fn strip(v: &mut Value) {
         match v {
             Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                out.push('{');
-                for k in keys {
-                    if k == "value" {
-                        continue;
-                    }
-                    out.push_str(k);
-                    out.push('=');
-                    walk(&map[k], out);
-                    out.push(';');
-                }
-                out.push('}');
+                map.remove("value");
+                map.values_mut().for_each(strip);
             }
-            Value::Array(items) => {
-                out.push('[');
-                for item in items {
-                    walk(item, out);
-                    out.push(',');
-                }
-                out.push(']');
-            }
-            other => out.push_str(&other.to_string()),
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
         }
     }
-
-    let mut out = String::new();
-    walk(value, &mut out);
-    out
+    strip(&mut value);
+    value
 }
 
 enum PlaintextStep {
@@ -2274,7 +2206,7 @@ async fn handle_plaintext_request(
                 // M6 is the exact moment the FIRST controller finishes Pair-Setup, so `sf`
                 // must flip 1 -> 0 here (HAP R2 Section 6.4.1 / Table 6-7). The publish is
                 // deduplicated, so this is a no-op on the LAN if nothing changed.
-                state.publish_advertisement().await;
+                let _ = state.submit(Command::Publish).await;
             }
             (HapHttpResponse::ok_tlv8(reply.tlv_bytes), None)
         }
@@ -2313,8 +2245,13 @@ async fn handle_verified_request(
 ) -> (HapHttpResponse, bool) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/accessories") => {
-            state.refresh_accessories().await;
-            let payload = state.mapper.read().accessories_json();
+            if state.submit(Command::Refresh).await.is_err() {
+                return (HapHttpResponse::bad_request_json(&json!({
+                    "status": HapStatus::ServiceCommunicationFailure.as_i32()
+                })), true);
+            }
+            let snapshot = state.snapshot.borrow().clone();
+            let payload = snapshot.mapper.accessories_json();
             (HapHttpResponse::ok_json(&payload), false)
         }
         ("GET", "/characteristics") => (handle_get_characteristics(&req, state).await, false),
@@ -2322,7 +2259,7 @@ async fn handle_verified_request(
             handle_put_characteristics(&req, conn_id, controller, state, conn_cancel).await,
             false,
         ),
-        ("PUT", "/prepare") => (handle_prepare(&req, conn_id, state), false),
+        ("PUT", "/prepare") => (handle_prepare(&req, conn_id, state).await, false),
         ("POST", "/resource") => (handle_resource(&req, state), false),
         ("POST", "/pairings") => {
             let reply = handle_pairings(&req.body, controller, state.store.as_ref());
@@ -2348,7 +2285,7 @@ async fn handle_verified_request(
             // removal performed by a different controller and a controller removing itself.
             // Redundant publishes are suppressed, so this costs nothing on the LAN when nothing
             // changed.
-            state.publish_advertisement().await;
+            let _ = state.submit(Command::Publish).await;
             (HapHttpResponse::ok_tlv8(reply.tlv_bytes), close_self)
         }
         ("POST", "/identify") => {
@@ -2395,13 +2332,15 @@ async fn handle_get_characteristics(
         return invalid_value_response();
     }
 
-    state.refresh_accessories().await;
-
+    if let Err(status) = state.submit(Command::Refresh).await {
+        return HapHttpResponse::bad_request_json(&json!({ "status": status.as_i32() }));
+    }
+    let snapshot = state.snapshot.borrow().clone();
     let mut results = Vec::with_capacity(targets.len());
     let mut any_error = false;
 
     for (aid, iid) in targets {
-        match state.mapper.read().read_characteristic(aid, iid) {
+        match snapshot.mapper.read_characteristic(aid, iid) {
             Ok(val) => {
                 results.push(json!({
                     "aid": aid,
@@ -2473,7 +2412,7 @@ struct PrepareBody {
 /// [`MIN_TIMED_WRITE_TTL_MS`]..=[`MAX_TIMED_WRITE_TTL_MS`], a malformed body, or a `pid`
 /// already held by another live connection is refused — a timed write is a proof of
 /// presence, so every way of weakening it fails closed.
-fn handle_prepare(req: &HapHttpRequest, conn_id: Uuid, state: &BridgeState) -> HapHttpResponse {
+async fn handle_prepare(req: &HapHttpRequest, conn_id: Uuid, state: &BridgeState) -> HapHttpResponse {
     if req.body.len() > MAX_CHARACTERISTICS_BODY_BYTES {
         return invalid_value_response();
     }
@@ -2483,10 +2422,9 @@ fn handle_prepare(req: &HapHttpRequest, conn_id: Uuid, state: &BridgeState) -> H
     if !(MIN_TIMED_WRITE_TTL_MS..=MAX_TIMED_WRITE_TTL_MS).contains(&body.ttl) {
         return invalid_value_response();
     }
-    // Drop expired sessions first so a controller that only ever opens short sessions
-    // cannot fill the bounded table.
-    state.prune_timed_writes(Instant::now());
-    match state.open_timed_write(conn_id, body.pid, body.ttl, Instant::now()) {
+    // Queueing behind a refresh must never extend proof of presence.
+    let expiry = tokio::time::Instant::now() + Duration::from_millis(body.ttl);
+    match state.submit(Command::Prepare(conn_id, body.pid, expiry)).await {
         Ok(()) => HapHttpResponse::ok_json(&json!({ "status": HapStatus::Success.as_i32() })),
         Err(status) => HapHttpResponse::bad_request_json(&json!({ "status": status.as_i32() })),
     }
@@ -2623,12 +2561,12 @@ async fn handle_put_characteristics(
 
         let mut item_status = HapStatus::Success;
         let mut response_val: Option<Value> = None;
-        // A writable characteristic of a protected (`SafetyClass::Critical`) projection.
+        let snapshot = state.snapshot.borrow().clone();
         let mut protected = false;
 
         // 1. Handle EVENT/1.0 notification subscription toggle (`ev`).
         if let Some(ev_enabled) = item.ev {
-            match state.mapper.read().supports_events(item.aid, item.iid) {
+            match snapshot.mapper.supports_events(item.aid, item.iid) {
                 Ok(true) => {
                     state.set_subscription(conn_id, item.aid, item.iid, ev_enabled);
                 }
@@ -2643,37 +2581,23 @@ async fn handle_put_characteristics(
 
         // 2. HAP Timed Write gate, before anything is dispatched.
         if item_status == HapStatus::Success && item.value.is_some() {
-            {
-                // A writable characteristic of a Critical projection may only be written
-                // inside an open, unexpired session whose `pid` matches and belongs to this
-                // connection.
-                match state.mapper.read().requires_timed_write(item.aid, item.iid) {
-                    Ok(true) => {
-                        protected = true;
-                        if !state.timed_write_allows(conn_id, item.pid, Instant::now()) {
-                            item_status = HapStatus::InvalidValueInRequest;
-                        }
-                    }
-                    Ok(false) => {
-                        // A `pid` on a characteristic that does not require one is still
-                        // validated, so a stale identifier can never ride along unnoticed.
-                        if item.pid.is_some()
-                            && !state.timed_write_allows(conn_id, item.pid, Instant::now())
-                        {
-                            item_status = HapStatus::InvalidValueInRequest;
-                        }
-                    }
-                    Err(status) => {
-                        item_status = status;
+            match snapshot.mapper.requires_timed_write(item.aid, item.iid) {
+                Ok(required) => {
+                    protected = required;
+                    // An explicit pid is always a claim of presence, even on ordinary writes.
+                    if (required || item.pid.is_some()) && !state.timed_write_allows(conn_id, item.pid) {
+                        item_status = HapStatus::InvalidValueInRequest;
                     }
                 }
+                Err(status) => item_status = status,
             }
         }
 
         // 3. Handle characteristic value write -> correlated Totem Request event!
         if item_status == HapStatus::Success {
             if let Some(val) = item.value {
-                let resolution = state.mapper.read().resolve_write(item.aid, item.iid, &val);
+                let resolution = snapshot.mapper.resolve_write(item.aid, item.iid, &val);
+                drop(snapshot);
                 match resolution {
                     WriteResolution::Identify { aid, thing_id } => {
                         state.emit_identify_event(aid, thing_id);
@@ -2742,25 +2666,16 @@ async fn handle_put_characteristics(
                                         // physical actuation.
                                         item_status = status;
                                     } else {
-                                        // Update local cache immediately and notify OTHER subscribed controllers.
-                                        let updates = state.mapper.write().apply_totem_event(
-                                            reply.thing_id,
-                                            &reply.schema,
-                                            &reply.payload,
-                                        );
-                                        if !updates.is_empty() {
-                                            state.broadcast_characteristic_updates(
-                                                &updates,
-                                                Some(conn_id),
-                                            );
-                                        }
-                                        if item.r.unwrap_or(false) {
-                                            any_write_response = true;
-                                            response_val = state
-                                                .mapper
-                                                .read()
-                                                .read_characteristic(item.aid, item.iid)
-                                                .ok();
+                                        let apply = state.submit(Command::Event(reply, Some(conn_id)));
+                                        match tokio::time::timeout_at(deadline, apply).await {
+                                            Err(_) => item_status = HapStatus::OperationTimedOut,
+                                            Ok(Err(status)) => item_status = status,
+                                            Ok(Ok(())) if item.r.unwrap_or(false) => {
+                                                any_write_response = true;
+                                                response_val = state.snapshot.borrow().mapper
+                                                    .read_characteristic(item.aid, item.iid).ok();
+                                            }
+                                            Ok(Ok(())) => {}
                                         }
                                     }
                                 }
@@ -2898,7 +2813,7 @@ mod tests {
     use crate::tlv8::PairingPermissions;
 
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use totem_adapter_sdk::totem_core::{
         Adapter, AdapterManifest, BusAction, DeliveryClass, EventBus, Grant, GrantEffect, PathGlob,
         PrincipalId, PrincipalKind, RouteFilter, Schema, SubscriberClass, Supervisor,
@@ -2912,7 +2827,7 @@ mod tests {
     /// build a real `BridgeState` without starting a TCP listener.
     struct CtxCaptureAdapter {
         manifest: AdapterManifest,
-        slot: Arc<RwLock<Option<AdapterContext>>>,
+        slot: mpsc::Sender<AdapterContext>,
     }
 
     #[async_trait]
@@ -2926,7 +2841,7 @@ mod tests {
             ctx: AdapterContext,
             mut shutdown: watch::Receiver<bool>,
         ) -> Result<(), CoreError> {
-            *self.slot.write() = Some(ctx);
+            let _ = self.slot.send(ctx).await;
             let _ = shutdown.changed().await;
             Ok(())
         }
@@ -2938,6 +2853,20 @@ mod tests {
         store: Arc<InMemoryPairingStore>,
         bus: Arc<EventBus>,
         supervisor: Arc<Supervisor>,
+        shutdown: watch::Sender<bool>,
+        owner: JoinHandle<()>,
+    }
+
+    impl Harness {
+        fn start(&self, config: HomeKitBridgeConfig) -> Arc<BridgeState> {
+            let owner = BridgeOwner::new(
+                self.state.ctx.clone(), config, self.store.clone(), self.advertiser.clone(),
+                ProjectionRegistry::with_builtins(), 51_826, None,
+            );
+            let state = owner.state.clone();
+            tokio::spawn(owner.run(self.shutdown.subscribe()));
+            state
+        }
     }
 
     async fn harness() -> Harness {
@@ -2946,25 +2875,14 @@ mod tests {
 
         let scope = PathGlob::new("/rooms/**").expect("static scope valid");
         let manifest = HomeKitBridgeAdapter::default_manifest(&scope);
-        let slot: Arc<RwLock<Option<AdapterContext>>> = Arc::new(RwLock::new(None));
-        let capture = Arc::new(CtxCaptureAdapter {
-            manifest,
-            slot: Arc::clone(&slot),
-        });
+        let (slot, mut rx) = mpsc::channel(1);
+        let capture = Arc::new(CtxCaptureAdapter { manifest, slot });
         supervisor
             .start_root_adapter(capture)
             .expect("start ctx capture adapter");
 
-        // Wait for `run` to publish the context.
-        let mut ctx = None;
-        for _ in 0..200 {
-            if let Some(found) = slot.read().clone() {
-                ctx = Some(found);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let ctx = ctx.expect("capture adapter published its AdapterContext");
+        let ctx = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await.unwrap().expect("capture adapter published its context");
 
         for name in [
             "switch@1",
@@ -2986,17 +2904,15 @@ mod tests {
             ..HomeKitBridgeConfig::default()
         };
 
-        let state = BridgeState::new(
-            ctx,
-            config,
-            Arc::clone(&store) as Arc<dyn PairingStore>,
-            Arc::clone(&advertiser) as Arc<dyn Advertiser>,
-            ProjectionRegistry::with_builtins(),
+        let owner = BridgeOwner::new(
+            ctx, config, store.clone(), advertiser.clone(),
+            ProjectionRegistry::with_builtins(), 51_826, None,
         );
-        state.bound_port.store(51_826, Ordering::Relaxed);
-
+        let (shutdown, rx) = watch::channel(false);
         Harness {
-            state,
+            state: owner.state.clone(),
+            owner: tokio::spawn(owner.run(rx)),
+            shutdown,
             advertiser,
             store,
             bus,
@@ -3084,24 +3000,18 @@ mod tests {
             snapshot_provider: provider,
             ..h.state.config.clone()
         };
-        BridgeState::new(
-            h.state.ctx.clone(),
-            config,
-            Arc::clone(&h.store) as Arc<dyn PairingStore>,
-            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
-            ProjectionRegistry::with_builtins(),
-        )
+        h.start(config)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn put_prepare_opens_a_bounded_timed_write_session() {
         let h = harness().await;
-        let conn = Uuid::now_v7();
+        let conn = Uuid::from_u128(1);
 
-        let ok = handle_prepare(&prepare_request(&json!({ "ttl": 5_000, "pid": 42 })), conn, &h.state);
+        let ok = handle_prepare(&prepare_request(&json!({ "ttl": 5_000, "pid": 42 })), conn, &h.state).await;
         assert_eq!(ok.status, 200);
         assert_eq!(status_of(&ok), HapStatus::Success.as_i32());
-        assert!(h.state.timed_write_allows(conn, Some(42), Instant::now()));
+        assert!(h.state.timed_write_allows(conn, Some(42)));
 
         // A malformed body, a zero TTL and an over-long TTL all fail closed.
         for body in [
@@ -3111,67 +3021,55 @@ mod tests {
             json!({ "ttl": MAX_TIMED_WRITE_TTL_MS + 1, "pid": 42 }),
             json!({ "ttl": "soon", "pid": 42 }),
         ] {
-            let resp = handle_prepare(&prepare_request(&body), conn, &h.state);
+            let resp = handle_prepare(&prepare_request(&body), conn, &h.state).await;
             assert_eq!(resp.status, 400, "{body} must be refused");
             assert_eq!(status_of(&resp), HapStatus::InvalidValueInRequest.as_i32());
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn timed_write_enforces_pid_ownership_expiry_and_presence() {
         let h = harness().await;
-        let conn = Uuid::now_v7();
-        let other = Uuid::now_v7();
+        let conn = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
 
         // No session at all: a `pid` is refused, whatever the enforcement flag says.
-        assert!(!h.state.timed_write_allows(conn, Some(7), Instant::now()));
+        assert!(!h.state.timed_write_allows(conn, Some(7)));
 
         // A missing `pid` is refused only when enforcement is on.
         let mut enforcing = h.state.config.clone();
         enforcing.require_timed_writes = true;
-        let enforcing_state = BridgeState::new(
-            h.state.ctx.clone(),
-            enforcing,
-            Arc::clone(&h.store) as Arc<dyn PairingStore>,
-            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
-            ProjectionRegistry::with_builtins(),
-        );
-        assert!(!enforcing_state.timed_write_allows(conn, None, Instant::now()));
+        let enforcing_state = h.start(enforcing);
+        assert!(!enforcing_state.timed_write_allows(conn, None));
 
         assert_eq!(
-            handle_prepare(&prepare_request(&json!({ "ttl": 1_000, "pid": 7 })), conn, &h.state).status,
+            handle_prepare(&prepare_request(&json!({ "ttl": 1_000, "pid": 7 })), conn, &h.state).await.status,
             200
         );
-        assert!(h.state.timed_write_allows(conn, Some(7), Instant::now()));
+        assert!(h.state.timed_write_allows(conn, Some(7)));
         // A different connection may not ride this controller's proof of presence.
-        assert!(!h.state.timed_write_allows(other, Some(7), Instant::now()));
+        assert!(!h.state.timed_write_allows(other, Some(7)));
         // A wrong pid is refused.
-        assert!(!h.state.timed_write_allows(conn, Some(8), Instant::now()));
+        assert!(!h.state.timed_write_allows(conn, Some(8)));
 
         // The same pid from another connection cannot steal the session.
-        let steal = handle_prepare(&prepare_request(&json!({ "ttl": 1_000, "pid": 7 })), other, &h.state);
+        let steal = handle_prepare(&prepare_request(&json!({ "ttl": 1_000, "pid": 7 })), other, &h.state).await;
         assert_eq!(steal.status, 400);
         assert_eq!(status_of(&steal), HapStatus::ResourceBusy.as_i32());
 
         // An expired session stops allowing writes.
-        let later = Instant::now() + Duration::from_millis(1_500);
-        assert!(!h.state.timed_write_allows(conn, Some(7), later));
-        h.state.prune_timed_writes(later);
-        assert!(h.state.timed_writes.lock().is_empty());
-
-        // With enforcement off, a write without a pid is allowed again, but a stale pid is
-        // still validated.
-        let mut permissive = h.state.config.clone();
-        permissive.require_timed_writes = false;
-        let permissive_state = BridgeState::new(
-            h.state.ctx.clone(),
-            permissive,
-            Arc::clone(&h.store) as Arc<dyn PairingStore>,
-            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
-            ProjectionRegistry::with_builtins(),
-        );
-        assert!(permissive_state.timed_write_allows(conn, None, Instant::now()));
-        assert!(!permissive_state.timed_write_allows(conn, Some(7), Instant::now()));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!h.state.timed_write_allows(conn, Some(7)));
+        assert!(h.state.timed_write_allows(conn, None));
+        // Reclaim an expired pid for another connection, then enforce the table cap.
+        for pid in 7..7 + MAX_TIMED_WRITE_SESSIONS as u64 {
+            let req = prepare_request(&json!({ "ttl": 1000, "pid": pid }));
+            assert_eq!(handle_prepare(&req, other, &h.state).await.status, 200);
+        }
+        assert!(h.state.timed_write_allows(other, Some(7)));
+        let req = prepare_request(&json!({ "ttl": 1000, "pid": 1 }));
+        let full = handle_prepare(&req, conn, &h.state).await;
+        assert_eq!(status_of(&full), HapStatus::OutOfResources.as_i32());
     }
 
     #[tokio::test]
@@ -3183,15 +3081,8 @@ mod tests {
             },
             ..h.state.config.clone()
         };
-        let state = BridgeState::new(
-            h.state.ctx.clone(),
-            config,
-            Arc::clone(&h.store) as Arc<dyn PairingStore>,
-            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
-            ProjectionRegistry::with_builtins(),
-        );
-        state.bound_port.store(51_826, Ordering::Relaxed);
-        state.publish_advertisement().await;
+        let state = h.start(config);
+        state.submit(Command::Publish).await.unwrap();
 
         let ad = h.advertiser.latest().expect("advertisement published");
         assert_eq!(ad.category_id, crate::mdns::HAP_CATEGORY_CAMERA);
@@ -3284,8 +3175,8 @@ mod tests {
     #[tokio::test]
     async fn unpaired_boot_publishes_sf_1_and_c_1() {
         let h = harness().await;
-        h.state.refresh_accessories().await;
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        h.state.submit(Command::Publish).await.unwrap();
 
         assert_eq!(h.advertiser.publish_count(), 1);
         let ad = h.advertiser.latest().expect("boot advertisement published");
@@ -3301,15 +3192,15 @@ mod tests {
     #[tokio::test]
     async fn first_pairing_flips_sf_to_0_without_changing_c_number() {
         let h = harness().await;
-        h.state.refresh_accessories().await;
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        h.state.submit(Command::Publish).await.unwrap();
         assert_eq!(h.advertiser.txt_transitions(), vec![(1, 1)]);
 
         // What `PairSetupState::handle_m5` does on a successful M6.
         h.store
             .put_pairing(admin_controller(b"ios-iphone", 0x11))
             .expect("persist first pairing");
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Publish).await.unwrap();
 
         assert_eq!(
             h.advertiser.txt_transitions(),
@@ -3322,12 +3213,12 @@ mod tests {
     #[tokio::test]
     async fn adding_an_accessory_bumps_c_number_and_keeps_sf_0() {
         let h = harness().await;
-        h.state.refresh_accessories().await;
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        h.state.submit(Command::Publish).await.unwrap();
         h.store
             .put_pairing(admin_controller(b"ios-iphone", 0x11))
             .expect("persist first pairing");
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Publish).await.unwrap();
         assert_eq!(h.advertiser.txt_transitions(), vec![(1, 1), (0, 1)]);
 
         // Mount a new bridged Thing under the bridge's `/rooms/**` scope.
@@ -3339,7 +3230,7 @@ mod tests {
                 vec![schema("switch.request@1"), schema("brightness.request@1")],
             )
             .expect("register lamp thing");
-        h.state.refresh_accessories().await;
+        h.state.submit(Command::Refresh).await.unwrap();
 
         assert_eq!(
             h.advertiser.txt_transitions(),
@@ -3352,7 +3243,7 @@ mod tests {
             .paths()
             .unmount(&Path::new("/rooms/living/lamp").expect("static path valid"))
             .expect("unmount lamp thing");
-        h.state.refresh_accessories().await;
+        h.state.submit(Command::Refresh).await.unwrap();
         assert_eq!(
             h.advertiser.txt_transitions(),
             vec![(1, 1), (0, 1), (0, 2), (0, 3)]
@@ -3362,22 +3253,22 @@ mod tests {
     #[tokio::test]
     async fn removing_the_last_pairing_flips_sf_back_to_1() {
         let h = harness().await;
-        h.state.refresh_accessories().await;
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        h.state.submit(Command::Publish).await.unwrap();
         h.store
             .put_pairing(admin_controller(b"ios-iphone", 0x11))
             .expect("persist first pairing");
         h.store
             .put_pairing(admin_controller(b"ios-ipad", 0x22))
             .expect("persist second pairing");
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Publish).await.unwrap();
         assert_eq!(h.advertiser.txt_transitions(), vec![(1, 1), (0, 1)]);
 
         // A *different* controller removes one pairing: sf must stay 0.
         h.store
             .remove_pairing(b"ios-ipad")
             .expect("remove ipad pairing");
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Publish).await.unwrap();
         assert_eq!(
             h.advertiser.txt_transitions(),
             vec![(1, 1), (0, 1)],
@@ -3388,7 +3279,7 @@ mod tests {
         h.store
             .remove_pairing(b"ios-iphone")
             .expect("remove iphone pairing");
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Publish).await.unwrap();
         assert_eq!(
             h.advertiser.txt_transitions(),
             vec![(1, 1), (0, 1), (1, 1)],
@@ -3411,16 +3302,16 @@ mod tests {
             .put_pairing(admin_controller(b"ios-iphone", 0x11))
             .expect("persist first pairing");
 
-        h.state.refresh_accessories().await;
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        h.state.submit(Command::Publish).await.unwrap();
         let baseline = h.advertiser.publish_count();
         let baseline_txt = h.advertiser.txt_transitions();
         assert_eq!(baseline, 1);
 
         // Ten no-op refreshes and ten no-op publishes must not touch the LAN once.
         for _ in 0..10 {
-            h.state.refresh_accessories().await;
-            h.state.publish_advertisement().await;
+            h.state.submit(Command::Refresh).await.unwrap();
+            h.state.submit(Command::Publish).await.unwrap();
         }
         assert_eq!(
             h.advertiser.publish_count(),
@@ -3443,7 +3334,12 @@ mod tests {
             h.state.ctx.principal().clone(),
             Origin::Adapter,
         );
-        h.state.handle_bus_event(&event).await;
+        let before = h.state.snapshot.borrow().clone();
+        let (aid, iid) = before.mapper.find_characteristic(lamp_tid, crate::mapper::hap_uuid::ON).unwrap();
+        h.state.submit(Command::Event(event, None)).await.unwrap();
+        let after = h.state.snapshot.borrow().clone();
+        assert_eq!(after.mapper.read_characteristic(aid, iid), Ok(json!(true)));
+        assert_ne!(before.mapper.read_characteristic(aid, iid), Ok(json!(true)));
         assert_eq!(h.advertiser.publish_count(), baseline);
         assert_eq!(h.advertiser.txt_transitions(), baseline_txt);
     }
@@ -3451,8 +3347,8 @@ mod tests {
     #[tokio::test]
     async fn config_number_never_leaves_1_to_65535_through_refresh() {
         let h = harness().await;
-        h.state.refresh_accessories().await;
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        h.state.submit(Command::Publish).await.unwrap();
 
         // Drive the store to the 16-bit ceiling, then force one more topology change.
         while h.store.bridge_identity().config_number != crate::store::MAX_CONFIG_NUMBER {
@@ -3466,7 +3362,7 @@ mod tests {
                 vec![schema("switch.request@1")],
             )
             .expect("register garage thing");
-        h.state.refresh_accessories().await;
+        h.state.submit(Command::Refresh).await.unwrap();
 
         let ad = h.advertiser.latest().expect("advertisement published");
         assert_eq!(
@@ -3478,15 +3374,17 @@ mod tests {
 
     #[tokio::test]
     async fn unpublish_clears_suppression_so_restart_readvertises() {
-        let h = harness().await;
-        h.state.refresh_accessories().await;
-        h.state.publish_advertisement().await;
+        let mut h = harness().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        h.state.submit(Command::Publish).await.unwrap();
         assert_eq!(h.advertiser.publish_count(), 1);
 
-        h.state.unpublish_advertisement().await;
+        h.shutdown.send(true).unwrap();
+        (&mut h.owner).await.unwrap();
+        assert!(h.state.submit(Command::Publish).await.is_err());
         assert!(h.advertiser.is_unpublished());
-
-        h.state.publish_advertisement().await;
+        h.shutdown.send_replace(false);
+        h.start(h.state.config.clone()).submit(Command::Publish).await.unwrap();
         assert_eq!(
             h.advertiser.publish_count(),
             2,
@@ -3779,15 +3677,15 @@ mod tests {
         });
         let mut b = a.clone();
         b["accessories"][0]["services"][0]["characteristics"][0]["value"] = json!(true);
-        assert_eq!(structural_fingerprint(&a), structural_fingerprint(&b));
+        assert_eq!(structural_fingerprint(a.clone()), structural_fingerprint(b));
 
         let mut c = a.clone();
         c["accessories"][0]["services"][0]["characteristics"][0]["iid"] = json!(10);
-        assert_ne!(structural_fingerprint(&a), structural_fingerprint(&c));
+        assert_ne!(structural_fingerprint(a.clone()), structural_fingerprint(c));
 
         let mut d = a.clone();
         d["accessories"][0]["services"][0]["characteristics"][0]["perms"] = json!(["pr", "ev"]);
-        assert_ne!(structural_fingerprint(&a), structural_fingerprint(&d));
+        assert_ne!(structural_fingerprint(a.clone()), structural_fingerprint(d));
     }
 
     #[tokio::test]
@@ -3940,18 +3838,16 @@ mod tests {
                 vec![schema("switch.request@1")],
             )
             .expect("register lamp thing");
-        h.state.refresh_accessories().await;
+        h.state.submit(Command::Refresh).await.unwrap();
 
         let (aid, iid) = h
             .state
-            .mapper
-            .read()
+            .snapshot.borrow().mapper
             .find_characteristic(lamp_tid, crate::mapper::hap_uuid::ON)
             .expect("On characteristic projected");
         let before = h
             .state
-            .mapper
-            .read()
+            .snapshot.borrow().mapper
             .read_characteristic(aid, iid)
             .expect("On characteristic readable");
 
@@ -3982,8 +3878,7 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         let after = h
             .state
-            .mapper
-            .read()
+            .snapshot.borrow().mapper
             .read_characteristic(aid, iid)
             .expect("On characteristic readable");
         let frames = drain_event_frames(&mut rx_b);
@@ -4636,11 +4531,10 @@ mod tests {
                 vec![schema("switch.request@1")],
             )
             .expect("register lamp thing");
-        h.state.refresh_accessories().await;
+        h.state.submit(Command::Refresh).await.unwrap();
         let (aid, iid) = h
             .state
-            .mapper
-            .read()
+            .snapshot.borrow().mapper
             .find_characteristic(lamp_tid, crate::mapper::hap_uuid::ON)
             .expect("On characteristic projected");
 
@@ -4711,11 +4605,10 @@ mod tests {
                 vec![schema("switch.request@1")],
             )
             .expect("register lamp thing");
-        h.state.refresh_accessories().await;
+        h.state.submit(Command::Refresh).await.unwrap();
         let (aid, iid) = h
             .state
-            .mapper
-            .read()
+            .snapshot.borrow().mapper
             .find_characteristic(lamp_tid, crate::mapper::hap_uuid::ON)
             .expect("On characteristic projected");
         h.store
@@ -4825,8 +4718,8 @@ mod tests {
     #[tokio::test]
     async fn concurrent_refreshes_bump_the_config_number_exactly_once() {
         let h = harness().await;
-        h.state.refresh_accessories().await;
-        h.state.publish_advertisement().await;
+        h.state.submit(Command::Refresh).await.unwrap();
+        h.state.submit(Command::Publish).await.unwrap();
         assert_eq!(h.advertiser.latest().expect("boot ad").config_number, 1);
 
         h.bus
@@ -4840,13 +4733,12 @@ mod tests {
 
         // Four concurrent callers observe one topology change: `c#` must move by exactly one.
         let state = Arc::clone(&h.state);
-        let results = tokio::join!(
-            state.refresh_accessories(),
-            state.refresh_accessories(),
-            state.refresh_accessories(),
-            state.refresh_accessories(),
-        );
-        let _ = results;
+        tokio::try_join!(
+            state.submit(Command::Refresh),
+            state.submit(Command::Refresh),
+            state.submit(Command::Refresh),
+            state.submit(Command::Refresh),
+        ).unwrap();
         assert_eq!(
             h.advertiser
                 .latest()
@@ -4857,19 +4749,24 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unmapped_thing_event_refreshes_are_debounced() {
         let h = harness().await;
-        let t0 = Instant::now();
-        assert!(h.state.allow_unmapped_refresh_at(t0));
-        assert!(
-            !h.state
-                .allow_unmapped_refresh_at(t0 + Duration::from_millis(10)),
-            "a burst of events from one unmapped Thing must not force a rebuild per event"
-        );
-        assert!(h.state.allow_unmapped_refresh_at(
-            t0 + DEFAULT_UNMAPPED_REFRESH_COOLDOWN + Duration::from_millis(1)
-        ));
+        let path = Path::new("/rooms/unknown").unwrap();
+        let tid = h.bus.paths().register(path.clone(), vec![], vec![]).unwrap();
+        let event = Event::fact(tid, path, schema("switch@1"), json!({ "on": true }),
+            h.state.ctx.principal().clone(), Origin::Adapter);
+        let mut snapshots = h.state.snapshot.clone();
+        for (delay, refreshed) in [
+            (Duration::ZERO, true),
+            (Duration::from_millis(10), false),
+            (DEFAULT_UNMAPPED_REFRESH_COOLDOWN, true),
+        ] {
+            tokio::time::advance(delay).await;
+            h.state.submit(Command::Event(event.clone(), None)).await.unwrap();
+            assert_eq!(snapshots.has_changed().unwrap(), refreshed);
+            snapshots.borrow_and_update();
+        }
     }
 
     #[tokio::test]
@@ -5154,17 +5051,10 @@ mod tests {
             put_total_timeout: put_total,
             ..HomeKitBridgeConfig::default()
         };
-        let state = BridgeState::new(
-            h.state.ctx.clone(),
-            config,
-            Arc::clone(&h.store) as Arc<dyn PairingStore>,
-            Arc::clone(&h.advertiser) as Arc<dyn Advertiser>,
-            ProjectionRegistry::with_builtins(),
-        );
-        state.refresh_accessories().await;
+        let state = h.start(config);
+        state.submit(Command::Refresh).await.unwrap();
         let (aid, iid) = state
-            .mapper
-            .read()
+            .snapshot.borrow().mapper
             .find_characteristic(tid, crate::mapper::hap_uuid::TARGET_DOOR_STATE)
             .expect("TargetDoorState projected");
         h.store
@@ -5201,6 +5091,15 @@ mod tests {
         scene.release.notify_one();
         let resp = open_the_door(&scene).await;
         assert_eq!(resp.status, 204, "an answered door write is accepted");
+        let path = Path::new("/rooms/garage/door").unwrap();
+        let door = scene.h.bus.paths().resolve(&path).unwrap();
+        let snapshot = scene.state.snapshot.borrow().clone();
+        let (aid, iid) = snapshot.mapper
+            .find_characteristic(door, crate::mapper::hap_uuid::CURRENT_DOOR_STATE).unwrap();
+        assert_eq!(
+            snapshot.mapper.read_characteristic(aid, iid), Ok(json!(4)),
+            "a reply cannot confirm movement before a fact arrives"
+        );
         assert_eq!(
             scene.deadlines.lock().clone(),
             vec![DEFAULT_CRITICAL_REQUEST_DEADLINE_MS],

@@ -13,20 +13,11 @@
 //! - An out-of-range `set` is rejected rather than clamped, so a caller learns it asked for
 //!   something impossible instead of silently getting a different number. `increment` and
 //!   `decrement` clamp, because saturating at a bound is the expected behaviour of a stepper.
-//! - One critical section covers the whole update: read → validate → compute → build the
-//!   payload → emit → store, all while the per-helper `parking_lot` guard is held. Emitting
-//!   under the guard is safe (`emit` is synchronous and non-blocking, the bus only enqueues
-//!   into route queues and never calls back into adapter code, and no `.await` is involved) and
-//!   it is what guarantees that two concurrent writes can never leave the retained Fact
-//!   opposite to the stored value. The value is stored only after the emit succeeded, so a
-//!   refused emit (rate limit, exhausted hop budget) leaves the stored value and the retained
-//!   Fact in agreement and a caller retry of a step applies it once, not twice.
-//! - A Request that leaves the value unchanged emits nothing; the retained Fact already
-//!   carries it.
+//! - The engine applies Requests in order. Only a successful save and publication
+//!   commit the new value, so a retry applies a refused step exactly once.
 
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use totem_adapter_sdk::{
     AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkResult,
@@ -34,7 +25,7 @@ use totem_adapter_sdk::{
 
 use crate::error::{HelpersError, HelpersResult};
 use crate::schemas::{InputNumberRequest, InputNumberState, NumberAction};
-use crate::store::{HelperStore, KeptHelper};
+use crate::store::{Helper, HelperStore};
 use crate::{config, names, schemas};
 
 /// Maximum length of a helper's unit label, in characters.
@@ -282,105 +273,36 @@ fn state_payload(
     step: f64,
     unit: Option<String>,
 ) -> InputNumberState {
-    InputNumberState {
-        value,
-        min,
-        max,
-        step,
-        unit,
-    }
+    InputNumberState { value, min, max, step, unit }
 }
 
-/// Applies one Request to the shared state inside a single critical section and returns the
-/// state to answer with.
-///
-/// The guard is taken once and held across read → validate → compute → build the payload →
-/// emit → store. Emitting while the guard is held is deliberate and safe: `emit` is synchronous
-/// and non-blocking (the bus only validates the event and enqueues it into route queues), it
-/// never re-enters adapter code, and no `.await` happens while the guard is held, so there is
-/// no deadlock and no lock-ordering hazard. What it buys is ordering: with a split critical
-/// section two concurrent writes could emit their retained Facts in the opposite order to the
-/// values they stored, and a later identical write would then look "unchanged" and never
-/// correct it.
-///
-/// The emit runs before the store and the value is stored only when the emit succeeded, so a
-/// refused emit leaves the stored value and the retained Fact in agreement and a caller retry
-/// applies its step exactly once instead of twice.
-///
-/// # Errors
-///
-/// Returns the validation failure as an [`SdkError`](totem_adapter_sdk::SdkError) carrying the
-/// stable [`HelpersError::code`], or the error `emit` reported; neither stores anything.
-fn commit_request<F>(
-    state: &Mutex<f64>,
-    request: &InputNumberRequest,
-    min: f64,
-    max: f64,
-    step: f64,
-    unit: Option<String>,
-    emit: F,
-) -> SdkResult<InputNumberState>
-where
-    F: FnOnce(&InputNumberState) -> SdkResult<()>,
-{
-    let mut guard = state.lock();
-    // `next_value` returns before anything is stored or emitted on any rejection, so a failed
-    // validation cannot leave a half-applied write behind.
-    let next = next_value(*guard, request, min, max, step)?;
-    let changed = next != *guard;
-    let snapshot = state_payload(next, min, max, step, unit);
-    if changed {
-        emit(&snapshot)?;
-    }
-    // Stored only now that the retained Fact carries `next`; an unchanged write stores the value
-    // it already holds.
-    *guard = next;
-    Ok(snapshot)
-}
-
-/// Applies one Request to the shared state, emits the new state Fact and answers.
-///
-/// The whole update happens inside [`commit_request`]'s critical section, so the guard is never
-/// held across an `.await`.
-#[allow(clippy::too_many_arguments)]
-async fn handle_request(
-    req: RequestContext<()>,
-    state: Arc<Mutex<f64>>,
+async fn commit_request(
+    state: &Helper<f64>,
     request: InputNumberRequest,
     min: f64,
     max: f64,
     step: f64,
     unit: Option<String>,
-    kept: KeptHelper,
-) -> SdkResult<HandlerResponse> {
-    // Kept on disk first: a change that could not be kept is refused and the number keeps its
-    // value.
-    let snapshot = kept
+    emit: impl FnOnce(&InputNumberState) -> SdkResult<()> + Send + 'static,
+) -> SdkResult<InputNumberState> {
+    state
         .change(
-            || {
-                let current = *state.lock();
-                let next = next_value(current, &request, min, max, step)?;
-                Ok((next != current).then(|| json!({ "value": next })))
+            move |value, kept| {
+                let latest = restored(kept, min, max, step, *value);
+                let next = next_value(latest, &request, min, max, step)?;
+                let saved = (next != *value || next != latest).then(|| json!({ "value": next }));
+                *value = next;
+                Ok((state_payload(next, min, max, step, unit), saved))
             },
-            || {
-                // Causal link back to the Request keeps the fact traceable in the provenance chain.
-                commit_request(&state, &request, min, max, step, unit, |snapshot| {
-                    req.emit_typed_fact_caused_by(snapshot).map(|_id| ())
-                })
-            },
+            emit,
         )
-        .await?;
-    HandlerResponse::typed(&snapshot)
+        .await
 }
 
-/// The value an input number starts with: what it held before the restart, snapped onto the
-/// configured range and step, else its setting.
-fn starting_value(cfg: &InputNumberConfig, store: &HelperStore) -> f64 {
-    let saved = store
-        .saved(&cfg.path)
-        .and_then(|saved| saved.get("value").and_then(Value::as_f64))
-        .filter(|value| value.is_finite() && *value >= cfg.min && *value <= cfg.max);
-    snap_to_step(saved.unwrap_or(cfg.initial), cfg.min, cfg.max, cfg.step)
+fn restored(kept: Option<&Value>, min: f64, max: f64, step: f64, fallback: f64) -> f64 {
+    let saved =
+        kept.and_then(|s| s.get("value")?.as_f64()).filter(|v| v.is_finite() && *v >= min && *v <= max);
+    snap_to_step(saved.unwrap_or(fallback), min, max, step)
 }
 
 /// Registers one input number helper on `builder`, keeping its value only while it runs.
@@ -412,8 +334,8 @@ pub fn install_with_store(
 ) -> SdkResult<AdapterAppBuilder> {
     let (min, max, step) = (cfg.min, cfg.max, cfg.step);
     let unit = cfg.unit.clone();
-    let state: Arc<Mutex<f64>> = Arc::new(Mutex::new(starting_value(cfg, &store)));
-    let path = cfg.path.clone();
+    let state =
+        store.helper(&cfg.path, restored(store.saved(&cfg.path).as_ref(), min, max, step, cfg.initial));
 
     let init_state = Arc::clone(&state);
     let init_path = cfg.path.clone();
@@ -440,35 +362,36 @@ pub fn install_with_store(
                     return Ok(());
                 };
                 names::publish(&thing, &name)?;
-                // Seeded while the guard is held, so a Request that is already in flight during
-                // startup can never be overtaken by the initial Fact. `emit` is synchronous and
-                // never re-enters adapter code.
-                let guard = state.lock();
-                let value = *guard;
-                thing.emit_typed(&state_payload(value, min, max, step, unit))?;
-                drop(guard);
-                Ok(())
+                state
+                    .update(move |value, _| {
+                        thing.emit_typed(&state_payload(*value, min, max, step, unit))?;
+                        Ok(())
+                    })
+                    .await
             }
         });
 
     let put_back_state = Arc::clone(&state);
     let put_back_unit = unit.clone();
-    let kept_helper = KeptHelper::new(store, path);
-    let put_back_kept = kept_helper.clone();
     let builder = builder.on_request::<InputNumberState, _, _>(
         &cfg.path,
         schemas::helper_number(),
         move |req: RequestContext<()>, kept: InputNumberState| {
             let state = Arc::clone(&put_back_state);
             let unit = put_back_unit.clone();
-            let kept_helper = put_back_kept.clone();
             // The kept value is set as it would be asked for: within this number's own range
             // and step, whatever range the scene saw.
             let request = InputNumberRequest {
                 action: NumberAction::Set,
                 value: Some(kept.value),
             };
-            async move { handle_request(req, state, request, min, max, step, unit, kept_helper).await }
+            async move {
+                let snapshot = commit_request(&state, request, min, max, step, unit, move |state| {
+                    req.emit_typed_fact_caused_by(state).map(|_| ())
+                })
+                .await?;
+                HandlerResponse::typed(&snapshot)
+            }
         },
     )?;
 
@@ -478,8 +401,13 @@ pub fn install_with_store(
         move |req: RequestContext<()>, payload: InputNumberRequest| {
             let state = Arc::clone(&state);
             let unit = unit.clone();
-            let kept_helper = kept_helper.clone();
-            async move { handle_request(req, state, payload, min, max, step, unit, kept_helper).await }
+            async move {
+                let snapshot = commit_request(&state, payload, min, max, step, unit, move |state| {
+                    req.emit_typed_fact_caused_by(state).map(|_| ())
+                })
+                .await?;
+                HandlerResponse::typed(&snapshot)
+            }
         },
     )
 }
@@ -495,6 +423,9 @@ mod tests {
     #[test]
     fn starts_from_the_value_kept_before_a_restart_while_it_is_still_allowed() {
         let store = HelperStore::in_memory();
+        let starting_value = |cfg: &InputNumberConfig, store: &HelperStore| {
+            restored(store.saved(&cfg.path).as_ref(), cfg.min, cfg.max, cfg.step, cfg.initial)
+        };
         let target = cfg(0.0, 100.0, 1.0, 20.0);
         assert_eq!(starting_value(&target, &store), 20.0);
         store.save("/helpers/target", json!({ "value": 42.0 }));
@@ -825,150 +756,56 @@ mod tests {
         assert!(value.get("unit").is_none(), "an absent unit is omitted");
     }
 
-    // ----- commit_request -------------------------------------------------
-
-    /// Sink of every value handed to the emit closure, in the order it was emitted.
-    type Recorded = Arc<Mutex<Vec<f64>>>;
-
-    /// Returns a fresh sink plus an emit closure that appends to it and asserts the state guard
-    /// is still held while it runs.
-    fn recorder(
-        state: &Arc<Mutex<f64>>,
-    ) -> (Recorded, impl Fn(&InputNumberState) -> SdkResult<()>) {
-        let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let probe = Arc::clone(state);
-        (seen, move |snapshot: &InputNumberState| -> SdkResult<()> {
-            assert!(
-                probe.try_lock().is_none(),
-                "the emit must happen while the state guard is still held"
-            );
-            sink.lock().push(snapshot.value);
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn commit_request_emits_inside_the_guard_and_stores_the_new_value() {
-        let state = Arc::new(Mutex::new(0.0));
-        let (seen, emit) = recorder(&state);
-
-        let snapshot =
-            commit_request(&state, &set(7.0), 0.0, 100.0, 5.0, None, emit).expect("valid set");
-
-        assert_eq!(snapshot.value, 5.0, "7.0 snaps onto the 5-step grid");
-        assert_eq!(*state.lock(), 5.0, "the target must be stored");
-        assert_eq!(*seen.lock(), vec![5.0], "exactly one Fact");
-    }
-
-    #[test]
-    fn commit_request_stays_silent_when_the_value_does_not_change() {
-        let state = Arc::new(Mutex::new(10.0));
-        let (seen, emit) = recorder(&state);
-
-        // 9.6 snapped onto the 5-step grid is 10.0, which is what is already held.
-        let snapshot =
-            commit_request(&state, &set(9.6), 0.0, 10.0, 5.0, None, emit).expect("valid set");
-
-        assert_eq!(snapshot.value, 10.0);
-        assert!(
-            seen.lock().is_empty(),
-            "an unchanged write must emit nothing"
-        );
-    }
-
-    #[test]
-    fn commit_request_rejects_a_request_without_storing_or_emitting() {
-        let state = Arc::new(Mutex::new(5.0));
-        let (seen, emit) = recorder(&state);
-
-        let err = commit_request(&state, &set(11.0), 0.0, 10.0, 1.0, None, emit).unwrap_err();
-
+    #[tokio::test]
+    async fn validation_snapping_and_refused_publications_preserve_the_previous_value() {
+        let state = Arc::new(HelperStore::in_memory()).helper("number", 0.0);
+        let err =
+            commit_request(&state, set(11.0), 0.0, 10.0, 1.0, None, |_| panic!("invalid write emitted"))
+                .await
+                .unwrap_err();
         assert_eq!(err.error_code(), "out_of_range");
-        assert_eq!(*state.lock(), 5.0, "a rejected Request must not mutate");
-        assert!(seen.lock().is_empty(), "a rejected Request must not emit");
-    }
-
-    #[test]
-    fn commit_request_does_not_store_when_the_emit_is_refused() {
-        let state = Arc::new(Mutex::new(0.0));
-
-        let err = commit_request(
-            &state,
-            &act(NumberAction::Increment),
-            0.0,
-            10.0,
-            1.0,
-            None,
-            |_snapshot| {
-                Err(totem_adapter_sdk::SdkError::handler(
-                    "rate_limited",
-                    "bus refused the Fact",
-                ))
-            },
-        )
+        let err = commit_request(&state, act(NumberAction::Increment), 0.0, 10.0, 1.0, None, |_| {
+            Err(totem_adapter_sdk::SdkError::handler("rate_limited", "bus refused the Fact"))
+        })
+        .await
         .unwrap_err();
-
         assert_eq!(err.error_code(), "rate_limited");
-        assert_eq!(
-            *state.lock(),
-            0.0,
-            "a refused emit must leave the stored value and the retained Fact in agreement"
-        );
-        // The step was never applied, so a caller retry applies it exactly once.
-        let (seen, emit) = recorder(&state);
-        commit_request(
-            &state,
-            &act(NumberAction::Increment),
-            0.0,
-            10.0,
-            1.0,
-            None,
-            emit,
-        )
-        .expect("retry");
-        assert_eq!(*state.lock(), 1.0);
-        assert_eq!(*seen.lock(), vec![1.0]);
+        assert_eq!(state.current().await, 0.0);
+        let (sent, seen) = std::sync::mpsc::sync_channel(2);
+        for (request, step, expected) in [(act(NumberAction::Increment), 1.0, 1.0), (set(7.0), 5.0, 5.0)] {
+            let sent = sent.clone();
+            let snapshot = commit_request(&state, request, 0.0, 10.0, step, None, move |s| {
+                sent.try_send(s.value).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(snapshot.value, expected);
+            assert_eq!(state.current().await, expected);
+        }
+        assert_eq!(seen.try_iter().collect::<Vec<_>>(), [1.0, 5.0]);
+        let noop = commit_request(&state, set(5.4), 0.0, 10.0, 5.0, None, |_| panic!("no-op emitted"))
+            .await
+            .unwrap();
+        assert_eq!(noop.value, 5.0);
     }
 
-    #[test]
-    fn commit_request_is_atomic_so_concurrent_steps_never_lose_or_reorder_one() {
-        let state = Arc::new(Mutex::new(0.0));
-        let seen: Recorded = Arc::new(Mutex::new(Vec::new()));
-
-        let mut workers = Vec::new();
-        for _ in 0..8 {
-            let state = Arc::clone(&state);
-            let seen = Arc::clone(&seen);
-            workers.push(std::thread::spawn(move || {
-                for _ in 0..50 {
-                    let sink = Arc::clone(&seen);
-                    commit_request(
-                        &state,
-                        &act(NumberAction::Increment),
-                        0.0,
-                        1_000.0,
-                        1.0,
-                        None,
-                        move |snapshot| {
-                            sink.lock().push(snapshot.value);
-                            Ok(())
-                        },
-                    )
-                    .expect("increment");
-                }
-            }));
-        }
-        for worker in workers {
-            worker.join().expect("worker");
-        }
-
-        assert_eq!(*state.lock(), 400.0, "no increment may be lost");
-        let expected: Vec<f64> = (1..=400).map(f64::from).collect();
-        assert_eq!(
-            *seen.lock(),
-            expected,
-            "each Fact must carry the value stored in its own critical section"
-        );
+    #[tokio::test]
+    async fn concurrent_steps_never_lose_or_reorder_one() {
+        let state = Arc::new(HelperStore::in_memory()).helper("number", 0.0);
+        let seen = crate::store::race(400, |_, sent| {
+            let state = state.clone();
+            async move {
+                commit_request(&state, act(NumberAction::Increment), 0.0, 500.0, 1.0, None, move |s| {
+                    sent.try_send(s.value).unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(state.current().await, 400.0);
+        assert_eq!(seen, (1..=400).map(f64::from).collect::<Vec<_>>());
     }
 }

@@ -758,7 +758,7 @@ mod tests {
 
     #[test]
     fn rejects_a_tick_far_from_wall_clock() {
-        let wall = Utc::now();
+        let wall = DateTime::<Utc>::UNIX_EPOCH;
         let skew = DEFAULT_MAX_CLOCK_SKEW_SECS;
         assert!(trusted_tick_now(wall, wall, skew).is_some());
         assert!(trusted_tick_now(wall + chrono::Duration::seconds(120), wall, skew).is_some());
