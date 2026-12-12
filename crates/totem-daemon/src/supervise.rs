@@ -649,42 +649,37 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_connection_does_not_hide_another_devices_failure() {
-        let kitchen = PrincipalId::new("/adapters/shelly-kitchen").unwrap();
-        let porch = PrincipalId::new("/adapters/shelly-porch-light").unwrap();
+    fn named_devices_report_failures_and_recover_in_either_order() {
+        let ids = ["shelly-kitchen", "shelly-porch-light"];
+        let principals = ids.map(|id| PrincipalId::new(format!("/adapters/{id}")).unwrap());
+        let labels = ["Kitchen", "Porch light"];
         let names = totem_adapter_sdk::names::TypedNames::new([
-            ("kitchen".into(), "Kitchen".into()),
-            ("porch-light".into(), "Porch light".into()),
+            ("kitchen".into(), labels[0].into()),
+            ("porch-light".into(), labels[1].into()),
         ]);
-        // Kitchen can report before Porch light is ready. Supervision starts with
-        // both registered principals, even if only one has published health.
-        let refused = HealthReport::disconnected("shelly-kitchen", "TCP connect failed: Connection refused (os error 111)");
-        let inbox = HealthInbox::new(Arc::new(BTreeMap::from([(kitchen.clone(), refused)])));
-        let principals = [kitchen, porch.clone()];
-        let status = || integration_health_named(
-            "shelly", &reports_for(&inbox, &principals), principals.len(), Duration::ZERO, &names,
-        );
-        assert_eq!(status(), (IntegrationState::Starting, None, None));
-
-        let report = |report| inbox.send_modify(|reports| {
-            Arc::make_mut(reports).insert(porch.clone(), report);
-        });
-        report(HealthReport::running("shelly-porch-light"));
-        let (state, message, _) = status();
-        assert_eq!(state, IntegrationState::Running);
-        assert!(message.unwrap().starts_with("Kitchen is not answering:"));
-
-        report(HealthReport::disconnected("shelly-porch-light", "Connection refused"));
-        let (state, message, _) = status();
-        assert_eq!(state, IntegrationState::Retrying);
-        assert!(message.unwrap().starts_with("Kitchen and Porch light are not answering:"));
-
-        // The inbox is ordered by principal, not arrival. Kitchen sorts first
-        // but its connection refusal must not hide a certificate problem.
-        report(HealthReport::disconnected("shelly-porch-light", "TLS handshake failed: invalid peer certificate"));
-        let (state, message, _) = status();
-        assert_eq!(state, IntegrationState::Retrying);
-        assert_eq!(message.as_deref(), Some("The device's security certificate was not accepted"));
+        for first in [0, 1] {
+            for recovered in [0, 1] {
+                let inbox = HealthInbox::new(Arc::new(BTreeMap::new()));
+                let update = |i: usize, report| {
+                    inbox.send_modify(|reports| {
+                        Arc::make_mut(reports).insert(principals[i].clone(), report);
+                    });
+                    integration_health_named(
+                        "shelly", &reports_for(&inbox, &principals), 2, Duration::ZERO, &names,
+                    )
+                };
+                let down = |i: usize| HealthReport::disconnected(ids[i], "Connection refused").with_retry_at_ms(42);
+                assert_eq!(update(first, down(first)), (IntegrationState::Starting, None, None));
+                let (state, message, retry) = update(1 - first, down(1 - first));
+                assert_eq!((state, retry), (IntegrationState::Retrying, Some(42)));
+                assert!(message.unwrap().starts_with("Kitchen and Porch light are not answering:"));
+                let last = 1 - recovered;
+                let (state, message, retry) = update(recovered, HealthReport::running(ids[recovered]));
+                assert_eq!((state, retry), (IntegrationState::Running, None));
+                assert!(message.unwrap().starts_with(&format!("{} is not answering:", labels[last])));
+                assert_eq!(update(last, HealthReport::running(ids[last])), (IntegrationState::Running, None, None));
+            }
+        }
     }
 
     fn failing_start(attempts: Arc<AtomicUsize>) -> StartFn {

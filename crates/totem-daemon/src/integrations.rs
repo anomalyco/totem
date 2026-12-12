@@ -138,8 +138,8 @@ impl IntegrationStatus {
 /// `adapter.health@1` of those that published one. An Adapter that never reported is taken
 /// to be working.
 ///
-/// - Every part disconnected: `retrying`, with a specific failure (such as a refused
-///   sign-in) ahead of a connection failure, and the earliest retry time any part gave.
+/// - Every part disconnected: `retrying`, with the first part's reason in plain words and
+///   the earliest retry time any part gave. The integration keeps trying on its own.
 /// - Some parts disconnected or degraded: `running`, with a message saying not everything
 ///   works.
 /// - Otherwise: `running`, no message.
@@ -254,14 +254,7 @@ fn running_health_named(
     };
     if !down.is_empty() && down.len() >= parts {
         let retry_at = down.iter().filter_map(|report| report.retry_at_ms).min();
-        let message = named_down(&down).unwrap_or_else(|| {
-            // An earlier device that did not answer must not hide why another
-            // one failed, for example a refused sign-in or certificate.
-            down.iter()
-                .map(|report| reason(report))
-                .find(|plain| !says_not_answering(plain))
-                .unwrap_or_else(|| reason(down[0]))
-        });
+        let message = named_down(&down).unwrap_or_else(|| reason(down[0]));
         return (IntegrationState::Retrying, Some(message), retry_at);
     }
     if let Some(named) = named_down(&down) {
