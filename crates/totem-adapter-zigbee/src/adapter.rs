@@ -32,12 +32,12 @@ use tokio::sync::watch;
 
 use totem_adapter_sdk::pure::{AlgebraError, SchemaTag, ThingDelta, ThingKey};
 use totem_adapter_sdk::totem_core::{
-    Adapter, AdapterContext, AdapterManifest, CoreError, DeliveryClass, EgressRule, Path,
+    Adapter, AdapterContext, AdapterManifest, CoreError, DeliveryClass, EgressRule, EventKind, Path,
     SchemaName, SchemaPattern,
 };
 use totem_adapter_sdk::{
     adapter_ack_name, adapter_ack_schema, AdapterApp, AdapterRuntime, HandlerResponse,
-    RequestContext, SdkError, SdkResult, ThingHandle,
+    RequestContext, SdkError, SdkResult,
 };
 
 use crate::codec::{
@@ -375,23 +375,8 @@ impl ZigbeeConfig {
 #[derive(Clone, Default)]
 struct Snapshot {
     pure: ZigbeeState,
-    mounted: Arc<BTreeMap<ThingKey, ThingHandle>>,
-    replay: Option<BTreeMap<ThingKey, Value>>,
-}
-
-/// Keep successful emits local on the hot path. Hand them back on shutdown or
-/// cancellation so a restarted pump still suppresses retained duplicates.
-struct Pump {
-    updates: watch::Sender<Arc<Snapshot>>,
-    last: BTreeMap<ThingKey, Value>,
-}
-
-impl Drop for Pump {
-    fn drop(&mut self) {
-        self.updates.send_modify(|current| {
-            Arc::make_mut(current).replay = Some(std::mem::take(&mut self.last));
-        });
-    }
+    // Only descriptors cross generations. Handles belong to the SDK runtime.
+    mounted: Arc<BTreeMap<ThingKey, Vec<SchemaName>>>,
 }
 
 /// State shared by the run loop and every request handler.
@@ -445,10 +430,8 @@ impl ZigbeeAdapter {
     /// cannot be mounted.
     pub fn new(config: ZigbeeConfig, transport: Arc<dyn ZigbeeTransport>) -> SdkResult<Self> {
         let codec = config.codec()?;
-        let (updates, snapshot) = watch::channel(Arc::new(Snapshot {
-            replay: Some(BTreeMap::new()),
-            ..Snapshot::default()
-        }));
+        let (updates, snapshot) = watch::channel(Arc::new(Snapshot::default()));
+        let generation = Arc::new(tokio::sync::Semaphore::new(1));
         let shared = ZigbeeShared {
             codec,
             transport,
@@ -472,7 +455,14 @@ impl ZigbeeAdapter {
         }
 
         let app = builder
-            .on_run(move |rt| pump(rt, updates.clone()))
+            .on_run(move |rt| {
+                let generation = generation.clone();
+                let updates = updates.clone();
+                async move {
+                    let _owner = generation.acquire().await.expect("pump permit stays open");
+                    pump(rt, updates).await
+                }
+            })
             .on_request_json(
                 format!("{}/**", config.owned_prefix.trim_end_matches('/')),
                 SchemaPattern::Any,
@@ -572,19 +562,35 @@ async fn pump(
     updates: watch::Sender<Arc<Snapshot>>,
 ) -> SdkResult<()> {
     let shared = rt.state();
-    // The SDK can start a new run while the previous runner is being cancelled.
-    let mut previous = shared.snapshot.clone();
-    previous
-        .wait_for(|s| s.replay.is_some())
-        .await
-        .expect("pump owns the sender");
-    let mut last = None;
-    updates.send_modify(|current| last = Arc::make_mut(current).replay.take());
-    let Some(last) = last else {
-        return Err(SdkError::Protocol("Zigbee pump already running".into()));
-    };
-    let mut pump = Pump { updates, last };
+    if rt.is_shutdown() {
+        return Ok(());
+    }
     let mut snapshot = shared.snapshot.borrow().clone();
+    let prefix = rt.ctx().manifest().owned_prefix.as_str().trim_end_matches('/');
+    let mut last = BTreeMap::new();
+    if !snapshot.mounted.is_empty() {
+        // Retirement preserves ids, not retained values. Seed suppression only
+        // from facts that actually survived on this bus.
+        let capacity = snapshot.mounted.len();
+        let retained = rt.subscribe_observer(
+            format!("{prefix}/**"), SchemaPattern::Any, DeliveryClass::Latest { capacity },
+        )?;
+        for delivery in std::iter::from_fn(|| retained.try_recv()).take(capacity) {
+            let ev = delivery.event;
+            if ev.kind != EventKind::Fact || &ev.emitter != rt.principal() {
+                continue;
+            }
+            if let Some(key) = key_from_path(prefix, ev.path.as_str()) {
+                if snapshot.mounted.get(&key).and_then(|s| s.first()) == Some(&ev.schema) {
+                    last.insert(key, ev.payload);
+                }
+            }
+        }
+        let mounted = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).mounted);
+        mounted.retain(|key, emitted| mount(&rt, key, emitted));
+        last.retain(|key, _| mounted.contains_key(key));
+        updates.send_replace(snapshot.clone());
+    }
     for filter in shared.codec.subscription_filters() {
         if let Err(err) = shared.transport.subscribe(&filter).await {
             tracing::warn!(filter = %filter, error = %err, "The Zigbee server refused to send its updates");
@@ -624,16 +630,15 @@ async fn pump(
                         let mut next = Snapshot {
                             pure,
                             mounted: snapshot.mounted.clone(),
-                            replay: None,
                         };
                         for delta in &deltas {
-                            update_mount(&rt, &mut next, &mut pump.last, delta);
+                            update_mount(&rt, &mut next, &mut last, delta);
                         }
                         // A handler reacting to the first fact must see the whole batch.
                         snapshot = Arc::new(next);
-                        pump.updates.send_replace(snapshot.clone());
+                        updates.send_replace(snapshot.clone());
                         for delta in deltas {
-                            emit_delta(&snapshot, &mut pump.last, delta);
+                            emit_delta(&rt, &snapshot, &mut last, delta);
                         }
                     }
                     Err(err) => {
@@ -672,27 +677,28 @@ fn update_mount(
     else {
         return;
     };
-    if emitted.is_empty() {
-        return;
-    }
-    let accepted = accepted_schemas(key, &emitted);
-    let prefix = rt.ctx().manifest().owned_prefix.as_str();
-    let path = format!("{}/{key}", prefix.trim_end_matches('/'));
-    match rt.mount_thing(path, emitted, accepted) {
-        Ok(handle) => {
-            Arc::make_mut(&mut next.mounted).insert(key.clone(), handle);
-        }
-        Err(err) => {
-            tracing::warn!(key = %key, error = %err, "Could not add a Zigbee device to the hub")
-        }
+    if !emitted.is_empty() && mount(rt, key, &emitted) {
+        Arc::make_mut(&mut next.mounted).insert(key.clone(), emitted);
     }
 }
 
-fn emit_delta(snapshot: &Snapshot, last: &mut BTreeMap<ThingKey, Value>, delta: ThingDelta) {
+fn mount(rt: &AdapterRuntime<ZigbeeShared>, key: &ThingKey, emitted: &[SchemaName]) -> bool {
+    let prefix = rt.ctx().manifest().owned_prefix.as_str().trim_end_matches('/');
+    rt.mount_thing(format!("{prefix}/{key}"), emitted.to_vec(), accepted_schemas(key, emitted))
+        .inspect_err(|err| tracing::warn!(%key, %err, "Could not add a Zigbee device to the hub"))
+        .is_ok()
+}
+
+fn emit_delta(
+    rt: &AdapterRuntime<ZigbeeShared>,
+    snapshot: &Snapshot,
+    last: &mut BTreeMap<ThingKey, Value>,
+    delta: ThingDelta,
+) {
     let key = delta.key();
-    let Some(handle) = snapshot.mounted.get(key) else {
+    if !snapshot.mounted.contains_key(key) {
         return;
-    };
+    }
     let (tag, payload) = match &delta {
         ThingDelta::Upsert { schemas, state, .. } if last.get(key) != Some(state) => {
             (schemas.first(), state)
@@ -705,6 +711,8 @@ fn emit_delta(snapshot: &Snapshot, last: &mut BTreeMap<ThingKey, Value>, delta: 
     let Some(schema) = tag.and_then(|tag| SchemaName::parse(tag.as_str()).ok()) else {
         return;
     };
+    let prefix = rt.ctx().manifest().owned_prefix.as_str().trim_end_matches('/');
+    let Some(handle) = rt.thing(format!("{prefix}/{key}")) else { return };
     match (handle.emit(schema, payload.clone()), delta) {
         (Ok(_), ThingDelta::Upsert { key, state, .. }) => {
             last.insert(key, state);

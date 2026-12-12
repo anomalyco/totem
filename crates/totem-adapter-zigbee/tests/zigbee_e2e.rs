@@ -80,7 +80,7 @@ struct Rig {
 }
 
 impl Rig {
-    async fn start(config: ZigbeeConfig) -> Self {
+    fn harness() -> TestHarness {
         let harness = TestHarness::new();
         // A host registers the descriptors it expects first; the adapter's own registration is
         // then idempotent rather than a conflict.
@@ -90,6 +90,11 @@ impl Rig {
                 .expect("descriptor registration");
         }
 
+        harness
+    }
+
+    async fn start(config: ZigbeeConfig) -> Self {
+        let harness = Self::harness();
         let (transport, inbound, outbound) = ChannelTransport::pair();
         let transport = Arc::new(transport);
         let adapter = Arc::new(
@@ -493,6 +498,30 @@ async fn unchanged_state_is_not_re_emitted() {
         .await
         .expect("changed state is emitted");
     assert_eq!(changed.payload, json!({ "on": false }));
+
+    // Retirement clears retained data but reserves ids. Replaying the same value must
+    // register it on this runtime and emit the first fact again.
+    let principal = &rig.adapter.manifest().principal;
+    assert!(rig.harness.supervisor().stop_adapter(principal));
+    rig.harness.supervisor().retire_owned_things(principal).unwrap();
+    rig.harness.mount_app(rig.adapter.app()).await.unwrap();
+    rig.publish("zigbee2mqtt/Kitchen Lamp", r#"{"state":"OFF"}"#).await;
+    let replay = rig.harness.next_fact_matching(
+        "/zigbee/kitchen-lamp/switch", schema("switch@1"), FACT_TIMEOUT,
+    ).await.unwrap();
+    assert_eq!(replay.payload, changed.payload);
+    assert_eq!(replay.thing_id, changed.thing_id);
+
+    assert!(rig.harness.supervisor().stop_adapter(principal));
+    let other = Rig::harness();
+    other.mount_app(rig.adapter.app()).await.unwrap();
+    rig.publish("zigbee2mqtt/Kitchen Lamp", r#"{"state":"OFF"}"#).await;
+    let rebound = other.next_fact_matching(
+        "/zigbee/kitchen-lamp/switch", schema("switch@1"), FACT_TIMEOUT,
+    ).await.unwrap();
+    assert_eq!(rebound.payload, changed.payload);
+    assert_ne!(rebound.thing_id, changed.thing_id);
+    other.shutdown();
 }
 
 #[tokio::test]
