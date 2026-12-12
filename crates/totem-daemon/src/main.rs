@@ -414,7 +414,7 @@ async fn run_hub(flag: Option<&Path>, args: RunArgs) -> CliResult {
     logging::init_with_error_log(
         &config.daemon.log_level,
         config.daemon.log_format,
-        Some(std::sync::Arc::clone(&error_log_store)),
+        Some(&error_log_store),
     );
     settle_earlier_data(&config_path, &config)?;
 

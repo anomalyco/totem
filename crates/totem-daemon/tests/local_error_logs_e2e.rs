@@ -1,7 +1,7 @@
 //! End-to-end tests for strictly local-only redacted error log collection,
 //! runtime setting persistence, file rotation and authenticated hub admin routes.
 
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,29 +17,6 @@ use totem_daemon::runtime::{DaemonOptions, DaemonRuntime};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const ROOT_TOKEN: &str = "totem_e2e_root_token_local_error_logs_01234567";
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "totem-local-error-logs-{tag}-{}",
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&path).expect("temporary directory");
-        Self(path)
-    }
-
-    fn path(&self) -> &FsPath {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn env_lookup(name: &str) -> Option<String> {
     match name {
@@ -66,9 +43,9 @@ log_level = "warn"
     DaemonConfig::from_toml_str_with_env(&toml, env_lookup).expect("fixture config")
 }
 
-#[test]
-fn redacts_secrets_and_sets_private_permissions_at_write_time() {
-    let dir = TempDir::new("redact");
+#[tokio::test(start_paused = true)]
+async fn redacts_secrets_and_sets_private_permissions_at_write_time() {
+    let dir = tempfile::tempdir().expect("scratch");
     let store = Arc::new(LocalErrorLogStore::new(dir.path(), true, 2 * 1024 * 1024));
     let subscriber = tracing_subscriber::registry().with(store.tracing_layer());
 
@@ -92,6 +69,7 @@ fn redacts_secrets_and_sets_private_permissions_at_write_time() {
         tracing::debug!("ordinary debug line must not be written");
     });
 
+    let snapshot = store.read_recent(50).await.expect("read_recent");
     let log_file = dir.path().join(LOGS_DIR_NAME).join(CURRENT_LOG_FILE);
     assert!(log_file.exists(), "errors.jsonl must exist after error/warn");
     let raw = std::fs::read_to_string(&log_file).expect("read errors.jsonl");
@@ -133,7 +111,6 @@ fn redacts_secrets_and_sets_private_permissions_at_write_time() {
         assert_eq!(file_mode, 0o600, "errors.jsonl must be 0600, got {file_mode:o}");
     }
 
-    let snapshot = store.read_recent(50).expect("read_recent");
     assert_eq!(snapshot.entries.len(), 2);
     assert_eq!(snapshot.total_entries, 2);
     assert_eq!(snapshot.entries[0].level, "ERROR");
@@ -148,7 +125,7 @@ fn redacts_secrets_and_sets_private_permissions_at_write_time() {
     );
     assert_eq!(snapshot.entries[1].level, "WARN");
 
-    let exported = store.export_text(50).expect("export_text");
+    let exported = store.export_text(50).await.expect("export_text");
     assert!(
         exported.contains("Local log export (never sent automatically)"),
         "export header missing:\n{exported}"
@@ -167,9 +144,9 @@ fn redacts_secrets_and_sets_private_permissions_at_write_time() {
     assert!(!exported.contains("hunter2"));
 }
 
-#[test]
-fn rotates_cleanly_past_max_file_bytes_and_caps_total_disk_usage() {
-    let dir = TempDir::new("rotate");
+#[tokio::test(start_paused = true)]
+async fn rotates_cleanly_past_max_file_bytes_and_caps_total_disk_usage() {
+    let dir = tempfile::tempdir().expect("scratch");
     let max_bytes: usize = 2048;
     let store = Arc::new(LocalErrorLogStore::new(dir.path(), true, max_bytes));
     let subscriber = tracing_subscriber::registry().with(store.tracing_layer());
@@ -180,6 +157,7 @@ fn rotates_cleanly_past_max_file_bytes_and_caps_total_disk_usage() {
         }
     });
 
+    let snapshot = store.read_recent(500).await.expect("read_recent");
     let current = dir.path().join(LOGS_DIR_NAME).join(CURRENT_LOG_FILE);
     let rotated = dir.path().join(LOGS_DIR_NAME).join(ROTATED_LOG_FILE);
     assert!(current.exists(), "errors.jsonl must exist");
@@ -210,7 +188,6 @@ fn rotates_cleanly_past_max_file_bytes_and_caps_total_disk_usage() {
     assert_eq!(file_names.len(), 2, "expected only 2 log files, got {file_names:?}");
 
     // read_recent combines errors.1.jsonl + errors.jsonl in oldest-to-newest order.
-    let snapshot = store.read_recent(500).expect("read_recent");
     assert_eq!(snapshot.bytes, current_len + rotated_len);
     assert!(snapshot.entries.len() > 2);
     let last_msg = &snapshot.entries.last().expect("last").message;
@@ -239,9 +216,9 @@ fn rotates_cleanly_past_max_file_bytes_and_caps_total_disk_usage() {
     );
 }
 
-#[test]
-fn disabled_store_performs_zero_disk_writes_and_creates_no_files() {
-    let dir = TempDir::new("disabled");
+#[tokio::test(start_paused = true)]
+async fn disabled_store_performs_zero_disk_writes_and_creates_no_files() {
+    let dir = tempfile::tempdir().expect("scratch");
     let store = Arc::new(LocalErrorLogStore::new(dir.path(), false, 65_536));
     let subscriber = tracing_subscriber::registry().with(store.tracing_layer());
 
@@ -250,6 +227,7 @@ fn disabled_store_performs_zero_disk_writes_and_creates_no_files() {
         tracing::warn!("warning should not be written while disabled");
     });
 
+    let snapshot = store.read_recent(100).await.expect("read_recent");
     assert!(
         !dir.path().join(LOGS_DIR_NAME).exists(),
         "logs directory must not be created when disabled"
@@ -258,15 +236,14 @@ fn disabled_store_performs_zero_disk_writes_and_creates_no_files() {
         !dir.path().join(LOGS_DIR_NAME).join(CURRENT_LOG_FILE).exists(),
         "errors.jsonl must not be created when disabled"
     );
-    let snapshot = store.read_recent(100).expect("read_recent");
     assert!(!snapshot.enabled);
     assert_eq!(snapshot.bytes, 0);
     assert!(snapshot.entries.is_empty());
 }
 
-#[test]
-fn suppresses_tight_duplicate_error_loops() {
-    let dir = TempDir::new("repeat");
+#[tokio::test(start_paused = true)]
+async fn suppresses_tight_duplicate_error_loops() {
+    let dir = tempfile::tempdir().expect("scratch");
     let store = Arc::new(
         LocalErrorLogStore::new(dir.path(), true, 65_536)
             .with_repeat_window(Duration::from_secs(60)),
@@ -280,7 +257,7 @@ fn suppresses_tight_duplicate_error_loops() {
         tracing::error!(device = "bridge", "a different error");
     });
 
-    let snapshot = store.read_recent(100).expect("read_recent");
+    let snapshot = store.read_recent(100).await.expect("read_recent");
     assert_eq!(
         snapshot.entries.len(),
         2,
@@ -290,7 +267,7 @@ fn suppresses_tight_duplicate_error_loops() {
 
 #[test]
 fn config_section_defaults_and_validates_bounds() {
-    let dir = TempDir::new("config");
+    let dir = tempfile::tempdir().expect("scratch");
     let default_cfg = config_with_error_logs(dir.path(), "");
     let effective = default_cfg.error_logs_settings();
     assert!(effective.enabled);
@@ -346,7 +323,7 @@ max_file_bytes = 60000000
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_http_api_auth_toggle_persist_and_clear_e2e() {
-    let dir = TempDir::new("http-e2e");
+    let dir = tempfile::tempdir().expect("scratch");
     let config = config_with_error_logs(
         dir.path(),
         "[error_logs]\nenabled = true\nmax_file_bytes = 65536\n",
@@ -501,12 +478,12 @@ async fn admin_http_api_auth_toggle_persist_and_clear_e2e() {
         assert_eq!(mode, 0o600, "settings.json must be 0600, got {mode:o}");
     }
 
-    let bytes_before = store.read_recent(50).expect("read").bytes;
+    let bytes_before = store.read_recent(50).await.expect("read").bytes;
     let subscriber = tracing_subscriber::registry().with(store.tracing_layer());
     tracing::subscriber::with_default(subscriber, || {
         tracing::error!("must be ignored while disabled");
     });
-    let after_disabled = store.read_recent(50).expect("read");
+    let after_disabled = store.read_recent(50).await.expect("read");
     assert_eq!(after_disabled.entries.len(), 1);
     assert_eq!(after_disabled.bytes, bytes_before);
 
@@ -532,7 +509,7 @@ async fn admin_http_api_auth_toggle_persist_and_clear_e2e() {
     tracing::subscriber::with_default(subscriber, || {
         tracing::warn!("captured after re-enabling");
     });
-    let after_reenable = store.read_recent(50).expect("read");
+    let after_reenable = store.read_recent(50).await.expect("read");
     assert_eq!(after_reenable.entries.len(), 2);
     assert_eq!(after_reenable.entries[1].message, "captured after re-enabling");
 

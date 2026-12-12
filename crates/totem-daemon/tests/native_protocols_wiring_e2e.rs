@@ -1156,7 +1156,7 @@ stream_addr = "{stream_addr}"
     server_task.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn daemon_esphome_mdns_bridge_parses_local_nodes_and_rejects_public_ips() {
     let home = TempHome::new("esphome-mdns");
     let config = parse_runtime_config(home.path(), false, "");
@@ -1213,7 +1213,7 @@ async fn daemon_esphome_mdns_bridge_parses_local_nodes_and_rejects_public_ips() 
     });
 
     // 2. Valid local ESPHome node with TXT records and Noise encryption.
-    emit_found(&DiscoveryFoundPayload {
+    let attic = DiscoveryFoundPayload {
         fingerprint: "fp-attic".to_string(),
         transport: DiscoveryTransport::Mdns,
         scope: "lan".to_string(),
@@ -1239,7 +1239,8 @@ async fn daemon_esphome_mdns_bridge_parses_local_nodes_and_rejects_public_ips() 
         last_seen: fixed_now,
         expires_at: fixed_exp,
         matched_adapters: Vec::new(),
-    });
+    };
+    emit_found(&attic);
 
     // Wait for the mDNS bridge to surface the valid local node.
     let nodes = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1248,7 +1249,7 @@ async fn daemon_esphome_mdns_bridge_parses_local_nodes_and_rejects_public_ips() 
             if !current.is_empty() {
                 return current;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -1278,22 +1279,51 @@ async fn daemon_esphome_mdns_bridge_parses_local_nodes_and_rejects_public_ips() 
         matched_adapters: Vec::new(),
         lost_at: fixed_exp,
     };
-    let lost_event = Event::fact(
-        discovery_thing,
-        discovery_path,
-        totem_adapter_discovery::schemas::discovery_lost(),
-        serde_json::to_value(&lost).expect("serialize lost"),
-        PrincipalId::root(),
-        Origin::Adapter,
-    );
-    daemon.bus().emit(lost_event).expect("emit discovery.lost@1");
+    let emit_lost = |fingerprint: &str| {
+        let mut payload = serde_json::to_value(&lost).unwrap();
+        payload["fingerprint"] = json!(fingerprint);
+        daemon.bus().emit(Event::fact(
+            discovery_thing, discovery_path.clone(), totem_adapter_discovery::schemas::discovery_lost(),
+            payload, PrincipalId::root(), Origin::Adapter,
+        )).expect("emit discovery.lost@1");
+    };
+    // Queue both kinds before the bridge runs. A later found must win,
+    // and a later lost for the same fingerprint must withdraw the node.
+    for n in 0..16 {
+        let mut update = attic.clone();
+        update.fingerprint = format!("node-{n}");
+        update.port = Some(6100 + n);
+        if n % 2 == 0 {
+            emit_lost(&update.fingerprint);
+            emit_found(&update);
+        } else {
+            emit_found(&update);
+            emit_lost(&update.fingerprint);
+        }
+    }
+    let mut marker = attic.clone();
+    marker.fingerprint = "marker".into();
+    marker.port = Some(6055);
+    emit_found(&marker);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !daemon.discovered_esphome_nodes().iter().any(|node| node.port == 6055) {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let current = daemon.discovered_esphome_nodes();
+    for n in 0..16 {
+        assert_eq!(current.iter().any(|node| node.port == 6100 + n), n % 2 == 0, "node-{n}");
+        emit_lost(&format!("node-{n}"));
+    }
+    emit_lost("marker");
+    emit_lost("fp-attic");
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if daemon.discovered_esphome_nodes().is_empty() {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await

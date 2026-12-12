@@ -69,7 +69,7 @@ impl Default for ServeLimits {
 }
 
 /// Serves `router` on `listener` behind the front door until `shutdown` completes, then waits
-/// for open connections to finish their current answer.
+/// for open connections to finish their current answer within a bounded grace period.
 pub async fn serve<F>(
     listener: TcpListener,
     router: Router,
@@ -84,8 +84,6 @@ where
     let slots = Arc::new(Semaphore::new(limits.max_connections.max(1)));
     let turning_away = Arc::new(Semaphore::new(MAX_TURNING_AWAY));
     let (stop_tx, stop_rx) = watch::channel(false);
-    // Every connection task holds a receiver; when the last is gone, all have finished.
-    let (open_tx, open_rx) = watch::channel(());
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
@@ -121,8 +119,10 @@ where
             limits.write_stall_timeout,
         )));
         let app = app.clone();
+        let stopping = stop_rx.clone();
         let service = hyper::service::service_fn(move |mut request: hyper::Request<Incoming>| {
             request.extensions_mut().insert(info);
+            request.extensions_mut().insert(stopping.clone());
             let mut app = app.clone();
             async move { app.call(request).await }
         });
@@ -133,9 +133,7 @@ where
             .max_buf_size(MAX_HEADER_BUFFER);
         let connection = builder.serve_connection(io, service);
         let mut stop = stop_rx.clone();
-        let open = open_rx.clone();
         tokio::spawn(async move {
-            let _open = open;
             let mut connection = std::pin::pin!(connection);
             let finished = tokio::select! {
                 result = connection.as_mut() => Some(result),
@@ -145,7 +143,10 @@ where
                 Some(result) => result,
                 None => {
                     connection.as_mut().graceful_shutdown();
-                    connection.await
+                    let Ok(result) = tokio::time::timeout(Duration::from_secs(2), connection).await else {
+                        return;
+                    };
+                    result
                 }
             };
             if let Err(err) = result {
@@ -155,8 +156,9 @@ where
     }
     drop(listener);
     let _ = stop_tx.send(true);
-    drop(open_rx);
-    open_tx.closed().await;
+    // Connection tasks and their SSE forwarders each hold a receiver.
+    drop(stop_rx);
+    stop_tx.closed().await;
     Ok(())
 }
 

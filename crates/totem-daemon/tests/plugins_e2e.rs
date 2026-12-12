@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -25,29 +25,12 @@ use tokio::net::{TcpListener, UdpSocket};
 use totem_adapter_state::PrincipalRole;
 use totem_core::{PrincipalId, SafetyClass, SchemaName};
 use totem_daemon::config::DaemonConfig;
-use totem_daemon::plugins::PluginNetwork;
+use totem_daemon::plugins::{PluginNetwork, PluginSettings};
 use totem_daemon::runtime::{DaemonOptions, DaemonRuntime, RunningDaemon};
-use uuid::Uuid;
 
 const ROOT_TOKEN: &str = "totem_e2e_root_token_plugins_0123456789";
 const VAULT_KEY: &str = "plugins-e2e-vault-passphrase-0123456789";
 const TOKEN: &str = "nuki-bridge-token-from-the-form";
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("totem-plugins-e2e-{}", Uuid::now_v7()));
-        std::fs::create_dir_all(&path).expect("create temporary directory");
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn hub_config(dir: &FsPath) -> DaemonConfig {
     let dir = dir.display();
@@ -226,38 +209,25 @@ impl Api {
 
     /// Waits until a device at `path` is listed.
     async fn device(&self, path: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let devices = self.get("/v1/devices").await;
-            if devices.to_string().contains(&format!("\"{path}\"")) {
-                return;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let body = self.get("/v1/devices").await;
+                if body["devices"].as_array().unwrap().iter().any(|d| d["path"] == path) {
+                    return;
+                }
             }
-            assert!(
-                Instant::now() < deadline,
-                "{path} was never listed: {devices}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        }).await.unwrap_or_else(|_| panic!("{path} was never listed"));
     }
 
     async fn approval(&self, path: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let body = self.get("/v1/approvals").await;
-            if let Some(found) = body["approvals"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|a| a["device_path"] == json!(path))
-            {
-                return found.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let body = self.get("/v1/approvals").await;
+                if let Some(found) = body["approvals"].as_array().unwrap().iter().find(|a| a["device_path"] == path) {
+                    return found.clone();
+                }
             }
-            assert!(
-                Instant::now() < deadline,
-                "no approval for {path} was ever listed"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        }).await.unwrap_or_else(|_| panic!("no approval for {path} was ever listed"))
     }
 }
 
@@ -286,7 +256,7 @@ fn mint(daemon: &RunningDaemon, name: &str, role: PrincipalRole) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded() {
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let bulb_on = Arc::new(Mutex::new(false));
     let wiz_port = fake_wiz(Arc::clone(&bulb_on)).await;
     let bridge = Bridge {
@@ -294,28 +264,28 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
         tokens: Arc::default(),
     };
     let nuki_port = fake_bridge(bridge.clone()).await;
-    install(&dir.0, "wiz", "port = 38899", &format!("port = {wiz_port}"));
+    install(dir.path(), "wiz", "port = 38899", &format!("port = {wiz_port}"));
     install(
-        &dir.0,
+        dir.path(),
         "nuki",
         "port = 8080",
         &format!("port = {nuki_port}"),
     );
     // Folders the hub must leave out, and still start.
-    install(&dir.0, "kasa", "id = \"kasa\"", "id = \"not-kasa\"");
-    std::fs::create_dir_all(dir.0.join("plugins/broken")).unwrap();
+    install(dir.path(), "kasa", "id = \"kasa\"", "id = \"not-kasa\"");
+    std::fs::create_dir_all(dir.path().join("plugins/broken")).unwrap();
     std::fs::write(
-        dir.0.join("plugins/broken/plugin.toml"),
+        dir.path().join("plugins/broken/plugin.toml"),
         "id = \"broken\"\nversion = \"1.0\"\n",
     )
     .unwrap();
     std::fs::write(
-        dir.0.join("plugins/broken/codec.js"),
+        dir.path().join("plugins/broken/codec.js"),
         "function identify(r) { return []; }",
     )
     .unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(example("shelly"), dir.0.join("plugins/shelly")).unwrap();
+    std::os::unix::fs::symlink(example("shelly"), dir.path().join("plugins/shelly")).unwrap();
 
     let options = DaemonOptions {
         plugin_network: Some(PluginNetwork {
@@ -325,7 +295,7 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
         }),
         ..DaemonOptions::default()
     };
-    let daemon = DaemonRuntime::start_with_options(hub_config(&dir.0), options)
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options)
         .await
         .expect("the hub starts");
     let api = Api {
@@ -444,7 +414,7 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
         .unwrap()
         .expect("the token is in the vault");
     assert_eq!(sealed.value.as_str().unwrap(), TOKEN);
-    let kept = std::fs::read_to_string(dir.0.join("plugin-settings/nuki.json")).unwrap();
+    let kept = std::fs::read_to_string(dir.path().join("plugin-settings/nuki.json")).unwrap();
     assert!(
         !kept.contains(TOKEN),
         "the token is not kept beside the settings"
@@ -535,7 +505,7 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
         .get(&PrincipalId::new("/adapters/nuki").unwrap(), "token")
         .unwrap()
         .is_none());
-    assert!(!dir.0.join("plugin-settings/nuki.json").exists());
+    assert!(!dir.path().join("plugin-settings/nuki.json").exists());
     assert_eq!(
         entry(&api.get("/v1/integrations/catalog").await, "nuki")["state"],
         json!("not_added")
@@ -544,15 +514,32 @@ async fn plugins_dropped_into_the_data_folder_are_listed_added_run_and_guarded()
     daemon.shutdown().await.expect("the hub stops");
 }
 
+#[test]
+fn overlapping_scan_cannot_refuse_an_already_loaded_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    install(dir.path(), "wiz", "port = 38899", "port = 38899");
+    let plugins = totem_daemon::plugins::Plugins::new(dir.path(), None);
+    plugins.scan(&|_| true);
+    assert!(plugins.refused().contains_key("wiz"));
+
+    // Finish a successful scan while the older scan is still checking for a conflict.
+    plugins.scan(&|_| {
+        plugins.scan(&|_| false);
+        true
+    });
+    assert!(plugins.get("wiz").is_some());
+    assert!(!plugins.refused().contains_key("wiz"));
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinked_plugins_root_is_refused_fail_closed() {
-    let dir = TempDir::new();
-    let outside = dir.0.join("outside");
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
     install(&outside, "wiz", "port = 38899", "port = 38899");
-    std::os::unix::fs::symlink(outside.join("plugins"), dir.0.join("plugins")).unwrap();
+    std::os::unix::fs::symlink(outside.join("plugins"), dir.path().join("plugins")).unwrap();
 
-    let plugins = totem_daemon::plugins::Plugins::new(&dir.0, None);
+    let plugins = totem_daemon::plugins::Plugins::new(dir.path(), None);
     plugins.scan(&|_| false);
     assert!(
         plugins.all().is_empty(),
@@ -607,11 +594,11 @@ async fn fake_tcp_strip(on: Arc<Mutex<bool>>) -> u16 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_framed_plugin_discovers_and_switches_through_totemd() {
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let strip_on = Arc::new(Mutex::new(false));
     let tcp_port = fake_tcp_strip(Arc::clone(&strip_on)).await;
 
-    let plugin_dir = dir.0.join("plugins/tcp-strip");
+    let plugin_dir = dir.path().join("plugins/tcp-strip");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     std::fs::write(
         plugin_dir.join("plugin.toml"),
@@ -672,7 +659,7 @@ function encodeCommand(dev, cmd) {
         }),
         ..DaemonOptions::default()
     };
-    let daemon = DaemonRuntime::start_with_options(hub_config(&dir.0), options)
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options)
         .await
         .expect("the hub starts");
     let api = Api {
@@ -795,12 +782,12 @@ async fn sse_push_plugin_publishes_button_number_and_select_facts() {
         SubscriberClass,
     };
 
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let (ev_tx, ev_rx) = tokio::sync::mpsc::channel::<String>(16);
     let sse_connected = Arc::new(tokio::sync::Notify::new());
     let port = fake_sse_panel(ev_rx, Arc::clone(&sse_connected)).await;
 
-    let plugin_dir = dir.0.join("plugins/panel-sse");
+    let plugin_dir = dir.path().join("plugins/panel-sse");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     std::fs::write(
         plugin_dir.join("plugin.toml"),
@@ -872,7 +859,7 @@ function encodeCommand(dev, cmd) {
         }),
         ..DaemonOptions::default()
     };
-    let daemon = DaemonRuntime::start_with_options(hub_config(&dir.0), options)
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options)
         .await
         .expect("the hub starts");
     let api = Api {
@@ -915,29 +902,20 @@ function encodeCommand(dev, cmd) {
     let mut select_facts = Vec::new();
     let mut button_facts = Vec::new();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while number_facts.is_empty() || select_facts.is_empty() || button_facts.len() < 2 {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "timed out waiting for extended trait facts: number={number_facts:?}, select={select_facts:?}, button={button_facts:?}"
-        );
-        let Ok(Some(delivery)) = tokio::time::timeout(remaining, sub.recv()).await else {
-            panic!(
-                "timed out waiting for extended trait facts: number={number_facts:?}, select={select_facts:?}, button={button_facts:?}"
-            );
-        };
-        let ev = delivery.event;
-        if ev.kind != EventKind::Fact || ev.path.as_str() != "/panel-sse/hall-panel" {
-            continue;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while number_facts.is_empty() || select_facts.is_empty() || button_facts.len() < 2 {
+            let ev = sub.recv().await.expect("panel subscription").event;
+            if ev.kind != EventKind::Fact || ev.path.as_str() != "/panel-sse/hall-panel" {
+                continue;
+            }
+            match ev.schema.as_str() {
+                "number@1" => number_facts.push(ev.payload),
+                "select@1" => select_facts.push(ev.payload),
+                "button@1" => button_facts.push((ev.id, ev.payload)),
+                _ => {}
+            }
         }
-        match ev.schema.as_str() {
-            "number@1" => number_facts.push(ev.payload),
-            "select@1" => select_facts.push(ev.payload),
-            "button@1" => button_facts.push((ev.id, ev.payload)),
-            _ => {}
-        }
-    }
+    }).await.expect("waiting for panel facts");
 
     assert_eq!(number_facts[0]["value"], json!(42));
     assert_eq!(select_facts[0]["option"], json!("night"));
@@ -955,94 +933,29 @@ function encodeCommand(dev, cmd) {
 
 #[test]
 fn missing_folder_for_saved_plugin_logs_plain_warning_and_records_problem() {
-    use std::io::Write;
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    struct Guard(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for Guard {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
+    for other_plugin in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        if other_plugin {
+            install(dir.path(), "nuki", "port = 8080", "port = 8080");
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+        let plugins = totem_daemon::plugins::Plugins::new(dir.path(), None);
+        let saved = PluginSettings { enabled: true, ..Default::default() };
+        plugins.keep_settings("wiz", &saved).unwrap();
+        let log = dir.path().join("warnings");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            plugins.scan(&|_| false);
+            plugins.scan(&|_| false);
+        });
+        assert!(plugins.refused()["wiz"].contains("missing"));
+        let logs = std::fs::read_to_string(log).unwrap();
+        let warning = "the saved plugin wiz was not loaded because its folder is missing";
+        assert_eq!(logs.matches(warning).count(), 1, "{logs}");
     }
-
-    impl<'a> MakeWriter<'a> for Capture {
-        type Writer = Guard;
-        fn make_writer(&'a self) -> Self::Writer {
-            Guard(Arc::clone(&self.0))
-        }
-    }
-
-    // Case 1: plugins/ exists (with another plugin) while saved plugin wiz's folder is gone.
-    let dir = TempDir::new();
-    install(&dir.0, "nuki", "port = 8080", "port = 8080");
-    std::fs::create_dir_all(dir.0.join("plugin-settings")).unwrap();
-    std::fs::write(
-        dir.0.join("plugin-settings/wiz.json"),
-        r#"{"enabled":true,"values":{},"secrets":[]}"#,
-    )
-    .unwrap();
-
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(capture.clone())
-        .finish();
-
-    tracing::subscriber::with_default(subscriber, || {
-        let plugins = totem_daemon::plugins::Plugins::new(&dir.0, None);
-        plugins.scan(&|_| false);
-        assert!(
-            plugins.refused().get("wiz").is_some_and(|msg| msg.contains("missing")),
-            "refused should record missing folder for wiz: {:?}",
-            plugins.refused()
-        );
-    });
-
-    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        logs.contains("the saved plugin wiz was not loaded because its folder is missing"),
-        "expected plain WARN naming wiz, got: {logs}"
-    );
-
-    // Case 2: plugins/ folder itself does not exist at all, while plugin-settings/wiz.json does.
-    let dir2 = TempDir::new();
-    std::fs::create_dir_all(dir2.0.join("plugin-settings")).unwrap();
-    std::fs::write(
-        dir2.0.join("plugin-settings/wiz.json"),
-        r#"{"enabled":true,"values":{},"secrets":[]}"#,
-    )
-    .unwrap();
-
-    let capture2 = Capture::default();
-    let subscriber2 = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(capture2.clone())
-        .finish();
-
-    tracing::subscriber::with_default(subscriber2, || {
-        let plugins = totem_daemon::plugins::Plugins::new(&dir2.0, None);
-        plugins.scan(&|_| false);
-        assert!(
-            plugins.refused().get("wiz").is_some_and(|msg| msg.contains("missing")),
-            "refused should record missing folder even when plugins/ is absent: {:?}",
-            plugins.refused()
-        );
-    });
-
-    let logs2 = String::from_utf8(capture2.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        logs2.contains("the saved plugin wiz was not loaded because its folder is missing"),
-        "expected plain WARN when plugins/ root is absent, got: {logs2}"
-    );
 }
-
