@@ -192,6 +192,28 @@ struct Session {
     dirty: bool,
 }
 
+impl Session {
+    // The receiver lives in the runner, including throughout each synchronous
+    // save and its publication. The SDK aborts runners without joining them.
+    async fn handoff(snapshot: watch::Receiver<Arc<Self>>) -> SdkResult<()> {
+        let previous = snapshot.borrow().inbox.clone();
+        if let Some(previous) = previous {
+            previous.closed().await;
+        }
+        Ok(())
+    }
+
+    fn publish(&self, tx: &watch::Sender<Arc<Self>>, inbox: &Inbox) {
+        tx.send_if_modified(|current| {
+            if !current.inbox.as_ref().is_some_and(|owner| owner.same_channel(inbox)) {
+                return false;
+            }
+            *current = Arc::new(self.clone());
+            true
+        });
+    }
+}
+
 struct HueShell {
     session: watch::Receiver<Arc<Session>>,
     http: BridgeHttpClient,
@@ -356,7 +378,9 @@ impl HueAdapter {
         // Background task: discover initial resources, emit initial Facts, then stream live SSE.
         let sse =
             SseConfig::default().with_backoff(config.sse_initial_backoff, config.sse_max_backoff);
+        let previous = session.clone();
         let app = builder
+            .on_init(move |_| Session::handoff(previous.clone()))
             .on_run(move |rt| {
                 run_hue_session(
                     rt,
@@ -392,7 +416,7 @@ impl HueAdapter {
         let mut rx = self.session.clone();
         loop {
             let current = rx.borrow_and_update().clone();
-            if current.discovered {
+            if current.discovered && current.inbox.as_ref().is_some_and(|tx| !tx.is_closed()) {
                 return Ok(());
             }
             if let Some(inbox) = &current.inbox {
@@ -633,17 +657,24 @@ async fn run_hue_session(
     sse: SseConfig,
 ) -> SdkResult<()> {
     let (inbox, mut inputs) = mpsc::channel(32);
-    let mut session = Session {
-        inbox: Some(inbox.clone()),
-        discovered: false,
-        ..session_tx.borrow().as_ref().clone()
-    };
+    // A delayed first poll of a cancelled runner must never displace its successor.
+    if !session_tx.send_if_modified(|current| {
+        if rt.is_shutdown() || current.inbox.as_ref().is_some_and(|tx| !tx.is_closed()) {
+            return false;
+        }
+        let next = Arc::make_mut(current);
+        next.inbox = Some(inbox.clone());
+        next.discovered = false;
+        true
+    }) {
+        return Err(disconnected());
+    }
+    let mut session = session_tx.borrow().as_ref().clone();
     let mut reducer = if session.allocations.paths.is_empty() {
         HueReducer::new(prefix)
     } else {
         HueReducer::with_allocations(prefix, (*session.allocations).clone())
     };
-    session_tx.send_replace(Arc::new(session.clone()));
 
     // Poll bridge I/O alongside the inbox. Each frame awaits its turn before
     // the stream advances, and dropping this runner cancels both halves.
@@ -692,10 +723,12 @@ async fn run_hue_session(
                 })
                 .is_err();
         }
-        apply_projection(&rt, &mut reducer, &mut effects);
+        if !rt.is_shutdown() {
+            apply_projection(&rt, &mut reducer, &mut effects);
+        }
         if discovered || changed || retry != session.dirty {
             session.discovered |= discovered;
-            session_tx.send_replace(Arc::new(session.clone()));
+            session.publish(&session_tx, &inbox);
         }
         let _ = reply.send(effects);
     }
@@ -755,6 +788,37 @@ async fn discover_initial_resources(shell: &HueShell, inbox: &Inbox) -> SdkResul
 mod tests {
     use super::*;
     use totem_adapter_sdk::totem_core::{Adapter, EgressRule, SandboxCapability, SecretMode};
+
+    #[tokio::test]
+    async fn restart_waits_for_the_old_save_and_rejects_late_publication() {
+        let dir = std::env::temp_dir().join(format!("totem-hue-handoff-{}", std::process::id()));
+        let store = PathStore::new(&dir, "handoff");
+        let (old, inputs) = mpsc::channel(1);
+        let mut session = Session { inbox: Some(old.clone()), ..Session::default() };
+        let (tx, rx) = watch::channel(Arc::new(session.clone()));
+        Arc::make_mut(&mut session.allocations).paths.insert("light/a".into(), "/hue/lights/a".into());
+        let (release, gate) = oneshot::channel();
+        let save = async {
+            gate.await.unwrap();
+            store.save(&session.allocations).unwrap();
+            session.publish(&tx, &old);
+            drop(inputs);
+        };
+        let restart = async {
+            let handoff = Session::handoff(rx.clone());
+            tokio::pin!(handoff);
+            assert!(futures_util::poll!(&mut handoff).is_pending());
+            release.send(()).unwrap();
+            handoff.await.unwrap();
+            assert_eq!(rx.borrow().allocations.as_ref(), &store.load().unwrap());
+            let (new, _inputs) = mpsc::channel(1);
+            tx.send_modify(|s| Arc::make_mut(s).inbox = Some(new.clone()));
+            session.publish(&tx, &old);
+            assert!(rx.borrow().inbox.as_ref().unwrap().same_channel(&new));
+        };
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(save, restart); }).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn config_debug_redacts_application_key() {
