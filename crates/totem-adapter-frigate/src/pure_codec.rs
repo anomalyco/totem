@@ -1572,7 +1572,19 @@ impl FrigateReducer {
     /// once: the source, which says whether it answers. Its cameras follow when it answers.
     pub fn entered_mounts(&mut self) -> Vec<FrigateEffect> {
         let mut effects = Vec::new();
+        // Each SDK run needs fresh mounts and retained facts. Keep edge history
+        // (visitor, alarms, counts and event ids) until the source changes it.
+        self.state.source_mounted = false;
+        self.state.available = None;
+        self.state.config_seen = false;
+        self.state.device_known = false;
         ensure_source(&mut self.state, &mut effects);
+        for track in self.state.cameras.values_mut() {
+            track.mounted = false;
+            track.motion = None;
+            track.last_snapshot = None;
+            mount(&track.path, &mut track.mounted, camera_schemas(), &mut effects);
+        }
         effects
     }
 
