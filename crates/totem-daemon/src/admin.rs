@@ -2043,6 +2043,13 @@ impl IntegrationAdmin for HubIntegrationAdmin {
     }
 }
 
+// A trailing ** includes the prefix itself. Keep found and lost on the
+// same FIFO so a withdrawal cannot overtake the sighting it supersedes.
+pub(crate) fn discovery_filter() -> RouteFilter {
+    let glob = PathGlob::new(format!("{DISCOVERY_PRINCIPAL}/**")).expect("static discovery path");
+    RouteFilter::new(GrantTarget::PathGlob(glob), SchemaPattern::Any)
+}
+
 /// Listens for `discovery.found@1` / `discovery.lost@1` and keeps the found table.
 pub struct FoundWatcher {
     manifest: AdapterManifest,
@@ -2053,27 +2060,12 @@ impl FoundWatcher {
     /// Feeds discovery changes to the admin actor.
     pub(crate) fn new(admin: &HubIntegrationAdmin) -> Result<Self, CoreError> {
         let principal = PrincipalId::new(FOUND_WATCHER_PRINCIPAL)?;
-        let discovery = TotemPath::new(DISCOVERY_PRINCIPAL)?;
-        let discovery_glob = PathGlob::new(format!("{DISCOVERY_PRINCIPAL}/**"))?;
-        let mut bus_grants = Vec::new();
-        for schema in [discovery_found(), discovery_lost()] {
-            for target in [
-                GrantTarget::ExactPath(discovery.clone()),
-                GrantTarget::PathGlob(discovery_glob.clone()),
-            ] {
-                bus_grants.push(
-                    Grant::new(
-                        principal.clone(),
-                        BusAction::Receive,
-                        target,
-                        SchemaPattern::Exact(schema.clone()),
-                        GrantEffect::Allow,
-                        PrincipalId::root(),
-                    )
-                    .with_follow_new(true),
-                );
-            }
-        }
+        let target = discovery_filter().target;
+        let bus_grants = [discovery_found(), discovery_lost()].into_iter().map(|schema| {
+            Grant::new(principal.clone(), BusAction::Receive, target.clone(),
+                SchemaPattern::Exact(schema), GrantEffect::Allow, PrincipalId::root())
+                .with_follow_new(true)
+        }).collect();
         Ok(Self {
             manifest: AdapterManifest {
                 name: "totem-integration-admin".to_string(),
@@ -2101,30 +2093,11 @@ impl Adapter for FoundWatcher {
 
     async fn run(&self, ctx: AdapterContext, mut shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
         let trusted = PrincipalId::new(DISCOVERY_PRINCIPAL)?;
-        let subscribe = |target: GrantTarget, schema| {
-            ctx.subscribe_observer(
-                RouteFilter::new(target, SchemaPattern::Exact(schema)).with_retained(true),
-                DeliveryClass::Latest { capacity: 256 },
-            )
-        };
-        let exact = GrantTarget::ExactPath(TotemPath::new(DISCOVERY_PRINCIPAL)?);
-        let glob = GrantTarget::PathGlob(PathGlob::new(format!("{DISCOVERY_PRINCIPAL}/**"))?);
-        let found_exact = subscribe(exact.clone(), discovery_found());
-        let found_glob = subscribe(glob.clone(), discovery_found());
-        let lost_exact = subscribe(exact, discovery_lost());
-        let lost_glob = subscribe(glob, discovery_lost());
+        let events = ctx.subscribe_observer(discovery_filter(), DeliveryClass::Latest { capacity: 512 });
         loop {
             let delivery = tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                maybe = found_exact.recv() => maybe,
-                maybe = found_glob.recv() => maybe,
-                maybe = lost_exact.recv() => maybe,
-                maybe = lost_glob.recv() => maybe,
+                _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+                item = events.recv() => item,
             };
             let Some(delivery) = delivery else {
                 return Ok(());
@@ -2139,9 +2112,11 @@ impl Adapter for FoundWatcher {
             }
             let command = if event.schema == discovery_found() {
                 serde_json::from_value(event.payload).map(|payload| AdminCmd::Found(Box::new(payload)))
-            } else {
+            } else if event.schema == discovery_lost() {
                 serde_json::from_value::<DiscoveryLostPayload>(event.payload)
                     .map(|payload| AdminCmd::Lost(payload.fingerprint))
+            } else {
+                continue;
             };
             match command {
                 Ok(command) => tokio::select! {

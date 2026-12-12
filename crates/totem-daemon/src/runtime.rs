@@ -159,7 +159,7 @@ use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
     Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, CriticalRule, DeliveryClass,
     EgressRule, EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob,
-    PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, SandboxCapability, SchemaName,
+    PrincipalId, PrincipalKind, Route, SafetyClass, SandboxCapability, SchemaName,
     SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 use totem_protocol::ApiErrorResponse;
@@ -2843,51 +2843,41 @@ fn spawn_mdns_bridge(
     homekit: broadcast::Sender<MdnsObservation>,
     nodes: watch::Sender<Arc<EsphomeNodes>>,
 ) -> tokio::task::JoinHandle<()> {
-    let subscribe = |schema| {
-        bus.subscribe(Route::observer(
-            PrincipalId::root(),
-            SubscriberClass::Standard,
-            RouteFilter::new(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Exact(schema)),
-            DeliveryClass::Latest { capacity: 64 },
-        ))
-    };
-    let found_sub = subscribe(totem_adapter_discovery::schemas::discovery_found());
-    let lost_sub = subscribe(totem_adapter_discovery::schemas::discovery_lost());
+    use totem_adapter_discovery::schemas::{discovery_found, discovery_lost};
+    let events = bus.subscribe(Route::observer(
+        PrincipalId::root(), SubscriberClass::Standard, crate::admin::discovery_filter(),
+        DeliveryClass::Latest { capacity: 128 },
+    ));
     tokio::spawn(async move {
-        loop {
-            let (key, node) = tokio::select! {
-                item = found_sub.recv() => {
-                    let Some(delivery) = item else { break };
-                    if let Some(ack) = delivery.ack {
-                        ack.ack();
-                    }
-                    let Ok(found) = serde_json::from_value::<DiscoveryFoundPayload>(delivery.event.payload) else {
-                        continue;
-                    };
-                    if found.transport == DiscoveryTransport::Mdns
-                        && found.service_type.to_ascii_lowercase().starts_with("_hap._tcp")
-                    {
-                        let txt = found.properties.into_iter().collect();
-                        let _ = homekit.send(MdnsObservation::new(txt, found.addresses, found.port));
-                        continue;
-                    }
-                    let node = parse_esphome_mdns_discovery(&found);
-                    if node.is_none() && !esphome_sighting(&found) {
-                        continue;
-                    }
-                    // An invalid update withdraws a previously valid node.
-                    (found.fingerprint, node)
+        while let Some(delivery) = events.recv().await {
+            if let Some(ack) = delivery.ack {
+                ack.ack();
+            }
+            let event = delivery.event;
+            let (key, node) = if event.schema == discovery_found() {
+                let Ok(found) = serde_json::from_value::<DiscoveryFoundPayload>(event.payload) else {
+                    continue;
+                };
+                if found.transport == DiscoveryTransport::Mdns
+                    && found.service_type.to_ascii_lowercase().starts_with("_hap._tcp")
+                {
+                    let txt = found.properties.into_iter().collect();
+                    let _ = homekit.send(MdnsObservation::new(txt, found.addresses, found.port));
+                    continue;
                 }
-                item = lost_sub.recv() => {
-                    let Some(delivery) = item else { break };
-                    if let Some(ack) = delivery.ack {
-                        ack.ack();
-                    }
-                    let Ok(lost) = serde_json::from_value::<DiscoveryLostPayload>(delivery.event.payload) else {
-                        continue;
-                    };
-                    (lost.fingerprint, None)
+                let node = parse_esphome_mdns_discovery(&found);
+                if node.is_none() && !esphome_sighting(&found) {
+                    continue;
                 }
+                // An invalid update withdraws a previously valid node.
+                (found.fingerprint, node)
+            } else if event.schema == discovery_lost() {
+                let Ok(lost) = serde_json::from_value::<DiscoveryLostPayload>(event.payload) else {
+                    continue;
+                };
+                (lost.fingerprint, None)
+            } else {
+                continue;
             };
             nodes.send_if_modified(|snapshot| {
                 if snapshot.get(&key) == node.as_ref() {
@@ -7786,7 +7776,7 @@ mod tests {
         tx.send(sighting(2)).unwrap();
         let (feed, mut first) = mdns_observation_channel();
         let (other, mut second) = mdns_observation_channel();
-        let a = tokio::spawn(forward_homekit_mdns(lagged, feed));
+        let a = tokio::spawn(forward_homekit_mdns(lagged, feed.clone()));
         let b = tokio::spawn(forward_homekit_mdns(tx.subscribe(), other));
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -7794,6 +7784,13 @@ mod tests {
             tx.send(sighting(3)).unwrap();
             assert_eq!(first.recv().await, Some(sighting(3)));
             assert_eq!(second.recv().await, Some(sighting(3)));
+            // A saturated SDK feed cannot hold up the other controller.
+            for _ in 0..feed.max_capacity() {
+                feed.try_send(sighting(4)).unwrap();
+            }
+            tx.send(sighting(5)).unwrap();
+            assert_eq!(second.recv().await, Some(sighting(5)));
+            assert_eq!(first.capacity(), 0);
             drop(first);
             a.await.unwrap();
             assert_eq!(tx.receiver_count(), 1);
