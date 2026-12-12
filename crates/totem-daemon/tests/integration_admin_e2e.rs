@@ -8,7 +8,7 @@
 //! The simulated bridge is a [`HuePairer`] that answers like a bridge: "not pressed" the
 //! first time, then an application key. Fixture addresses are loopback or RFC 1918.
 
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,19 +30,80 @@ const ROOT_TOKEN: &str = "totem_e2e_root_token_0123456789abcdef";
 const VAULT_PASSPHRASE: &str = "totem-e2e-vault-passphrase";
 const HUE_APPLICATION_KEY: &str = "e2e-app-added-hue-key-4242";
 
-struct TempDir(PathBuf);
+async fn start_minimal(dir: &FsPath) -> RunningDaemon {
+    let mut config = load(dir);
+    config.vault = None;
+    config.clock = None;
+    config.flows = Default::default();
+    DaemonRuntime::start(config).await.expect("hub starts")
+}
 
-impl TempDir {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("totem-admin-e2e-{}", getrandom::u64().unwrap()));
-        std::fs::create_dir_all(&path).expect("temporary directory");
-        Self(path)
+/// Announces `payloads` the way the hub's discovery does.
+fn announce(daemon: &RunningDaemon, payloads: &[DiscoveryFoundPayload]) {
+    for schema in all_discovery_schemas() {
+        let _ = daemon.bus().schemas().register(schema);
+    }
+    let candidates = Path::new("/adapters/discovery/candidates/e2e").unwrap();
+    let thing = daemon
+        .bus()
+        .paths()
+        .register(candidates.clone(), all_discovery_schemas().into_iter().map(|s| s.name).collect(), Vec::new())
+        .expect("discovery fixture path");
+    let discovery = PrincipalId::new("/adapters/discovery").unwrap();
+    daemon.bus().grants().register_principal(
+        discovery.clone(),
+        totem_core::PrincipalKind::Adapter,
+        totem_core::SubscriberClass::Standard,
+    );
+    daemon
+        .bus()
+        .grants()
+        .add_grant(totem_core::Grant::new(
+            discovery.clone(),
+            totem_core::BusAction::Emit,
+            totem_core::GrantTarget::PathGlob(totem_core::PathGlob::new("/adapters/discovery/**").unwrap()),
+            totem_core::SchemaPattern::Any,
+            totem_core::GrantEffect::Allow,
+            PrincipalId::root(),
+        ))
+        .expect("discovery may emit");
+    for payload in payloads {
+        daemon
+            .bus()
+            .emit(Event::fact(
+                thing,
+                candidates.clone(),
+                totem_adapter_discovery::schemas::discovery_found(),
+                serde_json::to_value(payload).unwrap(),
+                discovery.clone(),
+                Origin::Adapter,
+            ))
+            .expect("announce");
     }
 }
 
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+fn hue_advert(fingerprint: &str, name: &str, address: &str, seen: chrono::DateTime<Utc>, ttl: i64) -> DiscoveryFoundPayload {
+    DiscoveryFoundPayload {
+        fingerprint: fingerprint.into(),
+        transport: DiscoveryTransport::Mdns,
+        scope: if address.starts_with("127.") { "loopback" } else { "lan" }.into(),
+        service_type: "_hue._tcp".into(),
+        instance_name: name.into(),
+        host: None,
+        addresses: vec![address.into()],
+        port: Some(443),
+        location: None,
+        properties: Default::default(),
+        ttl_secs: 300,
+        first_seen: seen,
+        last_seen: seen,
+        expires_at: seen + chrono::Duration::seconds(ttl),
+        matched_adapters: vec![CatalogMatch {
+            adapter_id: "totem-adapter-hue".into(),
+            rule_name: "philips-hue".into(),
+            display_name: name.into(),
+            third_party: false,
+        }],
     }
 }
 
@@ -179,6 +240,26 @@ impl Api {
         body["devices"].as_array().cloned().unwrap_or_default()
     }
 
+    async fn found(&self) -> Vec<Value> {
+        let (status, body) = self.get("/v1/integrations/found").await;
+        assert_eq!(status, StatusCode::OK);
+        body["found"].as_array().unwrap().clone()
+    }
+
+    async fn one_shelly(&self) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let devices = self.devices().await;
+                let mut plugs = devices.into_iter().filter(|d| {
+                    d["path"].as_str().is_some_and(|path| path.starts_with("/shelly/"))
+                });
+                if let (Some(only), None) = (plugs.next(), plugs.next()) {
+                    return only;
+                }
+            }
+        }).await.expect("one Shelly device")
+    }
+
     /// Polls a pairing the way the app does, until it leaves `pairing`.
     async fn settle(&self, pairing_id: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(20), async {
@@ -208,9 +289,9 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 
 #[tokio::test]
 async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let bridge = Arc::new(SimulatedBridge { calls: AtomicUsize::new(0) });
-    let daemon = start(&dir.0, &bridge).await;
+    let daemon = start(dir.path(), &bridge).await;
     let api = Api::new(&daemon, ROOT_TOKEN);
 
     // No integrations at all to begin with.
@@ -255,7 +336,7 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert!(body["error"]["message"].as_str().unwrap().starts_with("An alarm needs its sensors"));
     let (status, body) = api.post("/v1/integrations/toaster", json!({"values":{}})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::NOT_FOUND, Some("unknown_integration")));
-    assert!(!dir.0.join("integrations/mqtt.toml").exists());
+    assert!(!dir.path().join("integrations/mqtt.toml").exists());
 
     // Form add: Sunrise and sunset starts right away under supervision.
     let (status, added) = api.post("/v1/integrations/sun", json!({"values":{"latitude":52.37,"longitude":4.9},"found_id":null})).await;
@@ -266,7 +347,7 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     let fact = api.status_of("sun").await.expect("status fact for sun");
     assert_eq!(fact["state"], "running");
     assert_eq!(fact["name"], "Sunrise and sunset");
-    let saved = std::fs::read_to_string(dir.0.join("integrations/sun.toml")).expect("saved file");
+    let saved = std::fs::read_to_string(dir.path().join("integrations/sun.toml")).expect("saved file");
     assert!(saved.contains("[sun]") && saved.contains("latitude = 52.37"));
     let (status, body) = api.post("/v1/integrations/sun", json!({"values":{"latitude":1,"longitude":2}})).await;
     assert_eq!((status, body["error"]["code"].as_str()), (StatusCode::CONFLICT, Some("already_added")));
@@ -274,73 +355,18 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert_eq!(settings, json!({"id":"sun","source":"app","enabled":true,"values":{"latitude":52.37,"longitude":4.9},"secrets":{}}));
 
     // Found on the network: the hub's discovery announces a bridge; the app sees it.
-    for schema in all_discovery_schemas() {
-        let _ = daemon.bus().schemas().register(schema);
-    }
-    let candidates = Path::new("/adapters/discovery/candidates/e2e").unwrap();
-    let thing = daemon
-        .bus()
-        .paths()
-        .register(candidates.clone(), all_discovery_schemas().into_iter().map(|s| s.name).collect(), Vec::new())
-        .expect("discovery fixture path");
-    let discovery = PrincipalId::new("/adapters/discovery").unwrap();
-    daemon.bus().grants().register_principal(discovery.clone(), totem_core::PrincipalKind::Adapter, totem_core::SubscriberClass::Standard);
-    daemon
-        .bus()
-        .grants()
-        .add_grant(totem_core::Grant::new(
-            discovery.clone(),
-            totem_core::BusAction::Emit,
-            totem_core::GrantTarget::PathGlob(totem_core::PathGlob::new("/adapters/discovery/**").unwrap()),
-            totem_core::SchemaPattern::Any,
-            totem_core::GrantEffect::Allow,
-            PrincipalId::root(),
-        ))
-        .expect("discovery may emit");
-    let now = chrono::DateTime::<Utc>::from_timestamp(4_102_444_800, 0).unwrap();
-    let announce = |fingerprint: &str, name: &str, address: &str| DiscoveryFoundPayload {
-        fingerprint: fingerprint.into(),
-        transport: DiscoveryTransport::Mdns,
-        scope: "loopback".into(),
-        service_type: "_hue._tcp".into(),
-        instance_name: name.into(),
-        host: None,
-        addresses: vec![address.into()],
-        port: Some(443),
-        location: None,
-        properties: Default::default(),
-        ttl_secs: 300,
-        first_seen: now,
-        last_seen: now,
-        expires_at: now + chrono::Duration::seconds(300),
-        matched_adapters: vec![CatalogMatch {
-            adapter_id: "totem-adapter-hue".into(),
-            rule_name: "philips-hue".into(),
-            display_name: name.into(),
-            third_party: false,
-        }],
-    };
-    for payload in [
-        announce("fp-e2e-hue", "Hall Bridge\u{1b}[31m", "127.0.0.1"),
+    let seen = chrono::DateTime::<Utc>::from_timestamp(4_102_444_800, 0).unwrap();
+    announce(&daemon, &[
+        hue_advert("fp-e2e-hue", "Hall Bridge\u{1b}[31m", "127.0.0.1", seen, 300),
         // A hostile announcement pointing off the home network is never offered.
-        announce("fp-e2e-far", "Far Bridge", "203.0.113.7"),
-    ] {
-        daemon
-            .bus()
-            .emit(Event::fact(thing, candidates.clone(), all_discovery_schemas()[0].name.clone(), serde_json::to_value(payload).unwrap(), discovery.clone(), Origin::Adapter))
-            .expect("announce");
-    }
-    let found = {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let (_, body) = api.get("/v1/integrations/found").await;
-                if !body["found"].as_array().unwrap().is_empty() {
-                    break body;
-                }
-            }
-        }).await.expect("admin response did not settle")
-    };
-    let found = found["found"].as_array().unwrap().clone();
+        hue_advert("fp-e2e-far", "Far Bridge", "203.0.113.7", seen, 300),
+    ]);
+    let found = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let found = api.found().await;
+            if !found.is_empty() { break found; }
+        }
+    }).await.expect("admin response did not settle");
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0]["integration"], "hue");
     assert_eq!(found[0]["address"], "127.0.0.1");
@@ -373,7 +399,7 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert_eq!(bridge.calls.load(Ordering::SeqCst), 2);
 
     // The key lives only in the vault; the saved file holds its handle.
-    let hue_file = std::fs::read_to_string(dir.0.join("integrations/hue.toml")).expect("hue file");
+    let hue_file = std::fs::read_to_string(dir.path().join("integrations/hue.toml")).expect("hue file");
     assert!(hue_file.contains("base_url = \"https://127.0.0.1\""));
     assert!(hue_file.contains("application_key = \"secret://adapters/hue/hue.hue.application_key\""));
     assert!(hue_file.contains("allowed_cidrs = [\"127.0.0.1/32\"]"));
@@ -395,7 +421,7 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     daemon.shutdown().await.expect("clean shutdown");
 
     // Restart: both come back from their saved files.
-    let daemon = start(&dir.0, &bridge).await;
+    let daemon = start(dir.path(), &bridge).await;
     let api = Api::new(&daemon, ROOT_TOKEN);
     assert_eq!(api.status_of("sun").await.expect("sun after restart")["state"], "running");
     assert!(api.status_of("hue").await.is_some(), "hue after restart");
@@ -404,10 +430,10 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert_eq!(catalog_entry(&catalog, "hue")["state"], "added");
 
     // An independent backup read cannot accept a hand edit for the running hub.
-    let file = dir.0.join("integrations/sun.toml");
+    let file = dir.path().join("integrations/sun.toml");
     let edited = format!("{saved}# hand edit\n");
     std::fs::write(&file, &edited).unwrap();
-    assert_eq!(totem_daemon::managed::read_files(&dir.0).len(), 2);
+    assert_eq!(totem_daemon::managed::read_files(dir.path()).len(), 2);
     let (_, rooms) = api.get("/v1/rooms").await;
     assert!(rooms["notes"].to_string().contains("changed by hand since"), "{rooms}");
 
@@ -416,16 +442,16 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     assert_eq!(status, StatusCode::OK, "{changed}");
     assert_eq!(changed["integration"]["state"], "running");
     assert!(changed["kept"].is_string());
-    let copies = totem_daemon::managed::kept_copies(&dir.0);
+    let copies = totem_daemon::managed::kept_copies(dir.path());
     assert_eq!(copies.len(), 1);
     assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), edited);
     let (_, rooms) = api.get("/v1/rooms").await;
     assert!(!rooms["notes"].to_string().contains("changed by hand since"), "{rooms}");
-    assert!(std::fs::read_to_string(dir.0.join("integrations/sun.toml")).unwrap().contains("latitude = 48.85"));
+    assert!(std::fs::read_to_string(dir.path().join("integrations/sun.toml")).unwrap().contains("latitude = 48.85"));
     let (status, off) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"enabled":false}))).await;
     assert_eq!((status, off["integration"]["state"].as_str()), (StatusCode::OK, Some("stopped")));
     assert_eq!(api.status_of("sun").await.unwrap()["state"], "stopped");
-    assert!(std::fs::read_to_string(dir.0.join("integrations/sun.toml")).unwrap().contains("enabled = false"));
+    assert!(std::fs::read_to_string(dir.path().join("integrations/sun.toml")).unwrap().contains("enabled = false"));
     let (status, on) = api.call(reqwest::Method::PATCH, "/v1/integrations/sun", Some(json!({"enabled":true}))).await;
     assert_eq!((status, on["integration"]["state"].as_str()), (StatusCode::OK, Some("running")));
 
@@ -433,7 +459,7 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     let (status, removed) = api.call(reqwest::Method::DELETE, "/v1/integrations/sun", None).await;
     assert_eq!((status, removed), (StatusCode::OK, json!({"id":"sun","removed":true})));
     assert!(api.status_of("sun").await.is_none(), "sun's status is gone");
-    assert!(!dir.0.join("integrations/sun.toml").exists());
+    assert!(!dir.path().join("integrations/sun.toml").exists());
     let left = api.devices().await;
     assert!(
         !left.iter().any(|device| device["integration"] == "sun" || device["path"].as_str().is_some_and(|path| path.starts_with("/astronomy"))),
@@ -450,12 +476,12 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
 
     // Nothing secret reached the state database.
     daemon.sync_state().expect("sync");
-    let db = std::fs::read(dir.0.join("state.db")).unwrap_or_default();
+    let db = std::fs::read(dir.path().join("state.db")).unwrap_or_default();
     assert!(!contains(&db, HUE_APPLICATION_KEY));
     daemon.shutdown().await.expect("clean shutdown");
 
     // And after another restart nothing comes back.
-    let daemon = start(&dir.0, &bridge).await;
+    let daemon = start(dir.path(), &bridge).await;
     let api = Api::new(&daemon, ROOT_TOKEN);
     let (_, listed) = api.get("/v1/integrations").await;
     assert_eq!(listed["integrations"], json!([]));
@@ -464,18 +490,18 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
 
 #[tokio::test]
 async fn a_hub_set_in_totem_toml_keeps_control_of_its_sections() {
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     // An app-saved file for an integration totem.toml also sets is ignored.
-    std::fs::create_dir_all(dir.0.join("integrations")).unwrap();
+    std::fs::create_dir_all(dir.path().join("integrations")).unwrap();
     std::fs::write(
-        dir.0.join("integrations/sun.toml"),
+        dir.path().join("integrations/sun.toml"),
         "[sun]\nenabled = true\nlatitude = 1.0\nlongitude = 1.0\n",
     )
     .unwrap();
-    std::fs::write(dir.0.join("integrations/weather.toml"), "[weather]\nenabled = true\nlatitude = 1.0\nlongitude = 1.0\ncolour = \"red\"\n").unwrap();
+    std::fs::write(dir.path().join("integrations/weather.toml"), "[weather]\nenabled = true\nlatitude = 1.0\nlongitude = 1.0\ncolour = \"red\"\n").unwrap();
     let raw = format!(
         "{}\n[sun]\nenabled = true\nlatitude = 51.5\nlongitude = -0.1\n\n[alarm]\nenabled = true\n",
-        config_toml(&dir.0)
+        config_toml(dir.path())
     );
     let config = DaemonConfig::from_toml_str_with_env(&raw, env).unwrap();
     let daemon = DaemonRuntime::start(config).await.expect("hub starts despite a bad saved file");
@@ -546,10 +572,10 @@ impl totem_adapter_setup::LutronPairer for SimulatedSmartBridge {
 
 #[tokio::test]
 async fn a_lutron_bridge_pairs_from_the_app_and_its_certificates_stay_in_the_vault() {
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let bridge = Arc::new(SimulatedSmartBridge { calls: AtomicUsize::new(0) });
     let daemon = DaemonRuntime::start_with_options(
-        load(&dir.0),
+        load(dir.path()),
         DaemonOptions {
             lutron_pairer: Some(Arc::clone(&bridge) as Arc<dyn totem_adapter_setup::LutronPairer>),
             ..DaemonOptions::default()
@@ -584,7 +610,7 @@ async fn a_lutron_bridge_pairs_from_the_app_and_its_certificates_stay_in_the_vau
     assert_eq!(done["status"], "done", "{done}");
     assert_eq!(done["integration"]["id"], "lutron");
 
-    let saved = std::fs::read_to_string(dir.0.join("integrations/lutron.toml")).expect("saved file");
+    let saved = std::fs::read_to_string(dir.path().join("integrations/lutron.toml")).expect("saved file");
     for key in ["ca_cert_secret = \"secret://", "client_cert_secret = \"secret://", "client_key_secret = \"secret://"] {
         assert!(saved.contains(key), "{saved}");
     }
@@ -606,9 +632,9 @@ async fn a_lutron_bridge_pairs_from_the_app_and_its_certificates_stay_in_the_vau
 
 #[tokio::test]
 async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave_with_it() {
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let bridge = Arc::new(SimulatedBridge { calls: AtomicUsize::new(0) });
-    let daemon = start(&dir.0, &bridge).await;
+    let daemon = start(dir.path(), &bridge).await;
     let api = Api::new(&daemon, ROOT_TOKEN);
 
     let (_, catalog) = api.get("/v1/integrations/catalog").await;
@@ -648,7 +674,7 @@ async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave
     assert_eq!(settings["values"]["devices"][1]["name"], "Porch light", "the name as typed");
     assert_eq!(settings["values"]["devices"][1]["id"], "porch-light");
     assert_eq!(settings["secrets"], json!({"devices.kitchen.password":{"saved":false},"devices.porch-light.password":{"saved":true}}));
-    let saved = std::fs::read_to_string(dir.0.join("integrations/shelly.toml")).expect("saved file");
+    let saved = std::fs::read_to_string(dir.path().join("integrations/shelly.toml")).expect("saved file");
     assert!(!saved.contains("e2e-shelly-secret"));
     let vault = daemon.vault_store().expect("vault");
     let porch = PrincipalId::new("/adapters/shelly-porch-light").unwrap();
@@ -720,10 +746,10 @@ impl totem_daemon::cert_pin::CertificateLearner for FixedCertificates {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_first() {
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let learner = Arc::new(FixedCertificates { asked: 0.into(), entered: Default::default(), release: Default::default() });
     let daemon = DaemonRuntime::start_with_options(
-        load(&dir.0),
+        load(dir.path()),
         DaemonOptions {
             certificate_learner: Some(Arc::clone(&learner) as Arc<dyn totem_daemon::cert_pin::CertificateLearner>),
             ..DaemonOptions::default()
@@ -757,7 +783,7 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
     assert_eq!(refused["error"]["code"], "device_unreachable");
     assert!(refused["error"]["message"].as_str().unwrap_or_default().starts_with("The hub could not reach the printer at 127.0.0.8"));
-    assert!(!dir.0.join("integrations/bambu.toml").exists());
+    assert!(!dir.path().join("integrations/bambu.toml").exists());
 
     // A printer it reaches is saved with the certificate it showed, never with checks skipped.
     let adding = api
@@ -767,7 +793,7 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
         );
     let install = async {
         learner.entered.notified().await;
-        let plugin = dir.0.join("plugins/bambu");
+        let plugin = dir.path().join("plugins/bambu");
         let source = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/wiz");
         std::fs::create_dir_all(&plugin).unwrap();
         let manifest = std::fs::read_to_string(source.join("plugin.toml")).unwrap().replace("\"wiz\"", "\"bambu\"");
@@ -782,7 +808,7 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
         tokio::join!(adding, install)
     }).await.unwrap();
     assert_eq!(status, StatusCode::CREATED, "{added}");
-    let saved = std::fs::read_to_string(dir.0.join("integrations/bambu.toml")).expect("saved file");
+    let saved = std::fs::read_to_string(dir.path().join("integrations/bambu.toml")).expect("saved file");
     assert!(saved.contains(&format!("pinned_cert_sha256 = \"{PRINTER_PIN}\"")), "{saved}");
     assert!(!saved.contains("tls_insecure"), "{saved}");
     assert!(!saved.contains("e2ebambu"), "the access code stays in the vault");
@@ -794,7 +820,7 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
         .await;
     assert_eq!(status, StatusCode::OK, "{changed}");
     assert_eq!(learner.asked.load(Ordering::Relaxed), asked_before);
-    let saved = std::fs::read_to_string(dir.0.join("integrations/bambu.toml")).expect("saved file");
+    let saved = std::fs::read_to_string(dir.path().join("integrations/bambu.toml")).expect("saved file");
     assert!(saved.contains(PRINTER_PIN), "{saved}");
 
     // A failed change must neither move nor overwrite the existing credential.
@@ -844,10 +870,10 @@ async fn shutdown_joins_pending_bridge_pairing_and_open_stream() {
         }
     }
 
-    let dir = TempDir::new();
+    let dir = tempfile::tempdir().unwrap();
     let bridge = Arc::new(PendingBridge(watch::channel(()).0, Default::default()));
     let daemon = DaemonRuntime::start_with_options(
-        load(&dir.0),
+        load(dir.path()),
         DaemonOptions { hue_pairer: Some(bridge.clone()), ..Default::default() },
     ).await.unwrap();
     let api = Api::new(&daemon, ROOT_TOKEN);
@@ -865,5 +891,93 @@ async fn shutdown_joins_pending_bridge_pairing_and_open_stream() {
     assert!(writer.upgrade().is_none(), "HTTP retained the error writer");
     assert!(stream.chunk().await.unwrap().is_none());
     assert_eq!(bridge.0.receiver_count(), 0);
-    assert!(!dir.0.join("integrations/hue.toml").exists());
+    assert!(!dir.path().join("integrations/hue.toml").exists());
+}
+
+#[tokio::test]
+async fn what_was_found_is_still_listed_after_a_restart_with_its_age() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start_minimal(dir.path()).await;
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    let seen = chrono::DateTime::<Utc>::from_timestamp(4_102_444_800, 0).unwrap();
+    announce(
+        &daemon,
+        &[
+            hue_advert("fp-hall", "Hall Bridge", "192.168.1.30", seen, 3600),
+            hue_advert("fp-short", "Short Bridge", "192.168.1.31", seen, 31),
+        ],
+    );
+    let before = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let listed = api.found().await;
+            if listed.len() == 2 {
+                break listed;
+            }
+        }
+    }).await.expect("both bridges should be listed");
+    let hall = |list: &[Value]| list.iter().find(|item| item["name"] == "Hall Bridge").cloned();
+    let before = hall(&before).expect("the bridge is listed");
+    assert_eq!(before["last_seen_ms"], seen.timestamp_millis());
+    daemon.shutdown().await.expect("clean shutdown");
+
+    // Age only the short-lived entry while the hub is down.
+    let path = dir.path().join(totem_daemon::admin::FOUND_FILE);
+    let mut saved: Vec<DiscoveryFoundPayload> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let short = saved.iter_mut().find(|p| p.fingerprint == "fp-short").unwrap();
+    short.expires_at = chrono::DateTime::<Utc>::UNIX_EPOCH;
+    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let daemon = start_minimal(dir.path()).await;
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    let after = api.found().await;
+    assert_eq!(hall(&after), Some(before), "listed after the restart: {after:?}");
+    assert!(after.iter().all(|item| item["name"] != "Short Bridge"), "{after:?}");
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn removing_an_integration_forgets_the_names_and_rooms_given_to_its_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start_minimal(dir.path()).await;
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    let add = |name: &'static str| {
+        let api = &api;
+        async move {
+            let (status, body) = api
+                .call(
+                    reqwest::Method::POST,
+                    "/v1/integrations/shelly",
+                    Some(json!({"values": {"devices": [{"name": name, "host": "127.0.0.1", "family": "switch"}]}})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+    };
+    add("Kitchen plug").await;
+    let device = api.one_shelly().await;
+    let id = device["id"].as_str().expect("id").to_owned();
+
+    let (status, room) = api.call(reqwest::Method::POST, "/v1/rooms", Some(json!({"name": "Office"}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let room_id = room["id"].as_str().or_else(|| room["room"]["id"].as_str()).expect("room id").to_owned();
+    let (status, body) = api
+        .call(reqwest::Method::PUT, &format!("/v1/devices/{id}/room"), Some(json!({"room": room_id})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = api
+        .call(reqwest::Method::PATCH, &format!("/v1/devices/{id}"), Some(json!({"name": "Desk lamp"})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(api.one_shelly().await["name"], "Desk lamp");
+
+    let (status, body) = api.call(reqwest::Method::DELETE, "/v1/integrations/shelly", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The same device typed in again: it is called what was just typed.
+    add("Kitchen plug").await;
+    let again = api.one_shelly().await;
+    assert_eq!(again["name"], "Kitchen plug", "the old name came back: {again}");
+    assert!(again["room"].is_null(), "the old room came back: {again}");
+
+    let rooms = std::fs::read_to_string(dir.path().join("config/rooms.toml")).unwrap_or_default();
+    assert!(!rooms.contains("Desk lamp"), "{rooms}");
+    daemon.shutdown().await.expect("clean shutdown");
 }
