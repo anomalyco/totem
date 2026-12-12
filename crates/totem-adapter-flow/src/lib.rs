@@ -626,7 +626,7 @@ struct FlowHandle {
 }
 
 enum Update {
-    Claim(String, chrono::DateTime<chrono::Utc>, oneshot::Sender<bool>),
+    Claim(String, chrono::DateTime<chrono::Utc>, StopWhy, oneshot::Sender<bool>),
     Record(Arc<FlowSpec>, Option<EventId>, RoutineRun, oneshot::Sender<()>),
     Refused(Arc<FlowSpec>, EventId, String),
 }
@@ -636,10 +636,10 @@ impl FlowHandle {
         *self.gate.borrow()
     }
 
-    async fn claim(&self, id: &str, due: chrono::DateTime<chrono::Utc>) -> bool {
+    async fn claim(&self, id: &str, due: chrono::DateTime<chrono::Utc>, stop: &StopWhy) -> bool {
         let (tx, rx) = oneshot::channel();
-        let _ = self.updates.send(Update::Claim(id.to_owned(), due, tx)).await;
-        rx.await.unwrap_or(false)
+        let _ = self.updates.send(Update::Claim(id.to_owned(), due, stop.clone(), tx)).await;
+        rx.await.unwrap_or(false) && stop.borrow().is_none()
     }
 
     // A completion fact must not overtake the history it describes.
@@ -701,8 +701,10 @@ impl Engine {
 
     async fn apply(&mut self, update: Update) {
         match update {
-            Update::Claim(id, due, reply) => {
-                let _ = reply.send(self.claim(&id, due).await);
+            Update::Claim(id, due, stop, reply) => {
+                // Join drains updates from all generations, including the one being stopped.
+                let live = stop.borrow().is_none() && !reply.is_closed();
+                let _ = reply.send(live && self.claim(&id, due).await);
             }
             Update::Record(spec, trigger, run, reply) => {
                 self.record(&spec, trigger, run);
@@ -824,6 +826,8 @@ pub struct FlowEngineAdapter {
     toggle_locks: Arc<toggle::ToggleLocks>,
     /// Bounds the toggles handled at once.
     toggle_permits: Arc<Semaphore>,
+    generation: Semaphore,
+    snapshot: watch::Sender<Arc<SceneStateSnapshot>>,
     ready_tx: watch::Sender<bool>,
     ready_rx: watch::Receiver<bool>,
 }
@@ -855,6 +859,10 @@ impl FlowEngineAdapter {
                 .clamp(1, MAX_SCENE_ACTIVATE_CONCURRENCY),
         ));
         let (ready_tx, ready_rx) = watch::channel(false);
+        let (snapshot, _) = watch::channel(Arc::new(SceneStateSnapshot {
+            states: SceneStateCache::default(),
+            scenes: Arc::new(restored_scene_store(&config.initial_scenes)),
+        }));
         Ok(Self {
             manifest,
             config,
@@ -864,6 +872,8 @@ impl FlowEngineAdapter {
             simulate_semaphore: Arc::new(Semaphore::new(1)),
             toggle_locks: Arc::new(toggle::ToggleLocks::default()),
             toggle_permits: Arc::new(Semaphore::new(toggle::MAX_TOGGLES_IN_FLIGHT)),
+            generation: Semaphore::new(1),
+            snapshot,
             ready_tx,
             ready_rx,
         })
@@ -2771,7 +2781,7 @@ async fn run_flow_loop(
                 // A time routine acts once for each time it is due: a time already handled (run
                 // late when the hub started, or before a restart in the same minute) is not run
                 // again.
-                if time_routine && !shared.claim(&spec.id, timing::tick_time(&incoming)).await {
+                if time_routine && !shared.claim(&spec.id, timing::tick_time(&incoming), &stop_why).await {
                     if let Some(ack) = delivery.ack {
                         ack.ack();
                     }
@@ -2793,7 +2803,7 @@ async fn run_flow_loop(
                         payload,
                         provenance: transform_prov,
                     } => {
-                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming).await {
+                        if skipped_for_conditions(&ctx, &shared, &stats, &spec, &incoming).await || stop_why.borrow().is_some() {
                             if let Some(ack) = delivery.ack {
                                 ack.ack();
                             }
@@ -3363,6 +3373,11 @@ impl Adapter for FlowEngineAdapter {
         ctx: AdapterContext,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
+        // A restart can overlap the previous engine's last durable write.
+        let _owner = self.generation.acquire().await.expect("generation permit stays open");
+        if *shutdown.borrow() {
+            return Ok(());
+        }
         for schema in flow_management_schemas() {
             ctx.register_schema(schema)?;
         }
@@ -3432,10 +3447,8 @@ impl Adapter for FlowEngineAdapter {
             .unwrap_or_default();
         let mut states = SceneStateCache::default();
         states.set_blocked_schemas(ephemeral_schemas);
-        let (snapshot, reader) = watch::channel(Arc::new(SceneStateSnapshot {
-            states,
-            scenes: Arc::new(restored_scene_store(&self.config.initial_scenes)),
-        }));
+        let snapshot = self.snapshot.clone();
+        snapshot.send_modify(|s| Arc::make_mut(s).states = states);
 
         // Scene capture observes the latest Thing states as a passive Observer (M4):
         // it must never count as a request owner for anyone else's request paths.
@@ -3472,7 +3485,7 @@ impl Adapter for FlowEngineAdapter {
         let shared = FlowHandle {
             zone: self.config.zone,
             gate: self.config.start_gate.clone().unwrap_or_else(|| watch::channel(true).1),
-            snapshot: reader,
+            snapshot: snapshot.subscribe(),
             updates: tx,
         };
         let mut ticks = TickWatch { caught_up: kept_marks.is_none(), last: None };

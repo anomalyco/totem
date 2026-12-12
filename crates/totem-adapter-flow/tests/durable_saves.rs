@@ -58,12 +58,13 @@ impl RoutineStore for Store {
 
 struct Engine {
     bus: Arc<EventBus>,
-    _supervisor: Arc<Supervisor>,
+    supervisor: Arc<Supervisor>,
+    flows: Arc<FlowEngineAdapter>,
     admin: PrincipalId,
     store: Arc<Store>,
 }
 
-async fn engine() -> Engine {
+async fn engine(initial: Vec<SceneSpec>) -> Engine {
     let bus = EventBus::new("bus-durable-saves");
     let supervisor = Supervisor::new(Arc::clone(&bus));
     let admin = PrincipalId::new("/principals/admin").unwrap();
@@ -82,13 +83,14 @@ async fn engine() -> Engine {
     }
     let store = Arc::new(Store::default());
     let config = FlowEngineConfig::new()
+        .with_initial_scenes(initial)
         .with_manager(admin.clone())
         .with_flow_access(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any)
         .with_store(Arc::clone(&store) as Arc<dyn RoutineStore>);
     let flows = Arc::new(FlowEngineAdapter::new(config).unwrap());
     supervisor.start_root_adapter(Arc::clone(&flows) as Arc<dyn Adapter>).unwrap();
     flows.wait_ready().await.unwrap();
-    Engine { bus, _supervisor: supervisor, admin, store }
+    Engine { bus, supervisor, flows, admin, store }
 }
 
 impl Engine {
@@ -134,7 +136,7 @@ fn routine(id: &str) -> Value {
 
 #[tokio::test]
 async fn a_routine_is_answered_as_saved_only_after_it_is_written() {
-    let engine = engine().await;
+    let engine = engine(vec![]).await;
     let saved = engine.ask(flow_upsert_request_schema_name(), routine("hall-motion")).await;
     assert_eq!(saved["ok"], json!(true), "{saved}");
     assert_eq!(*engine.store.flows.lock(), ["hall-motion"], "answered before it was written");
@@ -152,7 +154,7 @@ async fn a_routine_is_answered_as_saved_only_after_it_is_written() {
 
 #[tokio::test]
 async fn a_scene_change_that_is_not_written_changes_nothing() {
-    let engine = engine().await;
+    let engine = engine(vec![]).await;
     let captured = engine
         .ask(scene_capture_request_schema_name(), json!({ "id": "scene-evening", "name": "Evening" }))
         .await;
@@ -171,4 +173,30 @@ async fn a_scene_change_that_is_not_written_changes_nothing() {
     let removed = engine.ask(scene_remove_request_schema_name(), json!({ "id": "scene-evening" })).await;
     assert_eq!(removed["ok"], json!(false), "{removed}");
     assert_eq!(engine.scene_names().await, ["Evening"]);
+}
+
+#[tokio::test]
+async fn restart_keeps_committed_scenes_and_does_not_restore_removed_ones() {
+    let scene = serde_json::from_value(json!({"id": "old", "name": "Old", "captured_by": "/principals/admin"})).unwrap();
+    let engine = engine(vec![scene]).await;
+    assert_eq!(engine.scene_names().await, ["Old"]);
+    for (schema, payload) in [
+        (scene_remove_request_schema_name(), json!({"id": "old"})),
+        (scene_capture_request_schema_name(), json!({"id": "new", "name": "New"})),
+        (scene_rename_request_schema_name(), json!({"id": "new", "name": "Dusk"})),
+    ] {
+        assert_eq!(engine.ask(schema, payload).await["ok"], true);
+    }
+    let principal = &engine.flows.manifest().principal;
+    assert!(engine.supervisor.stop_adapter(principal));
+    engine.supervisor.retire_owned_things(principal).unwrap();
+    engine.supervisor.start_root_adapter(engine.flows.clone()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let control = Path::new("/adapters/flow").unwrap();
+        while engine.bus.paths().resolve(&control).is_none() {
+            tokio::task::yield_now().await;
+        }
+        engine.flows.wait_ready().await.unwrap();
+    }).await.unwrap();
+    assert_eq!(engine.scene_names().await, ["Dusk"]);
 }
