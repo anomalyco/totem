@@ -483,6 +483,7 @@ impl Books {
 
 #[derive(Clone)]
 pub(crate) struct AdminSnapshot {
+    edit_epoch: u64,
     editing: Option<IntegrationSettings>,
     pub(crate) books: Arc<Books>,
     config: Arc<DaemonConfig>,
@@ -494,7 +495,7 @@ impl AdminSnapshot {
         watch::channel(Arc::new(Self {
             books: Arc::new(Books { base: Arc::new(base), managed: merge.managed, known: merge.known }),
             config: Arc::new(merge.config),
-            candidates: Vec::new(), editing: None,
+            candidates: Vec::new(), editing: None, edit_epoch: 0,
         })).0
     }
 
@@ -689,9 +690,10 @@ impl HubIntegrationAdmin {
         tokio::task::spawn_blocking(move || loop {
             let snapshot = snapshots.borrow().clone();
             let result = read(&snapshot, &runtime);
-            // Retry a disk read that raced a commit, but not a discovery update.
+            // A rollback can restore the same config and clear editing before
+            // this read returns. Retry that race, but not a discovery update.
             let current = snapshots.borrow();
-            if Arc::ptr_eq(&snapshot.config, &current.config) && snapshot.editing == current.editing {
+            if Arc::ptr_eq(&snapshot.config, &current.config) && snapshot.edit_epoch == current.edit_epoch {
                 return result;
             }
         }).await.map_err(internal)?
@@ -704,9 +706,19 @@ impl AdminActor {
             .discovered_candidates.into_iter().filter_map(|candidate| {
                 Some((self.found.entries.get(&candidate.fingerprint)?.expires_at, candidate))
             }).collect();
+        let edit_epoch = self.published.borrow().edit_epoch;
         self.published.send_replace(Arc::new(AdminSnapshot {
-            books: self.books.clone(), config: self.runtime.config(), candidates, editing: None,
+            books: self.books.clone(), config: self.runtime.config(), candidates, editing: None, edit_epoch,
         }));
+    }
+
+    fn reply_edit<T>(&self, tx: Reply<T>, result: AdminResult<T>) {
+        // Built-ins publish their new config before the first start attempt.
+        // Clear the saved view on rollback and plugin edits before replying.
+        if self.published.borrow().editing.is_some() {
+            self.publish();
+        }
+        let _ = tx.send(result);
     }
 
     async fn run(mut self, mut inbox: mpsc::Receiver<AdminCmd>) {
@@ -725,13 +737,24 @@ impl AdminActor {
             if let AdminCmd::Change(id, ..) | AdminCmd::Remove(id, ..) = &command {
                 let snapshot = self.published.borrow().clone();
                 if let Ok(settings) = snapshot.settings(&self.runtime, id) {
-                    self.published.send_modify(|s| Arc::make_mut(s).editing = Some(settings));
+                    drop(snapshot);
+                    self.published.send_modify(|s| {
+                        let view = Arc::make_mut(s);
+                        view.edit_epoch = view.edit_epoch.wrapping_add(1);
+                        view.editing = Some(settings);
+                    });
                 }
             }
             match command {
                 AdminCmd::Add(id, request, tx) => _ = tx.send(self.form_add(&id, request).await),
-                AdminCmd::Change(id, request, tx) => _ = tx.send(self.change(&id, request).await),
-                AdminCmd::Remove(id, tx) => _ = tx.send(self.remove(&id).await),
+                AdminCmd::Change(id, request, tx) => {
+                    let result = self.change(&id, request).await;
+                    self.reply_edit(tx, result);
+                }
+                AdminCmd::Remove(id, tx) => {
+                    let result = self.remove(&id).await;
+                    self.reply_edit(tx, result);
+                }
                 AdminCmd::Start(id, request, tx) => _ = tx.send(self.start_pairing(&id, request).await),
                 AdminCmd::Pairing(id, tx) => _ = tx.send(self.pairing(&id)),
                 AdminCmd::Continue(id, request, tx) => _ = tx.send(self.continue_pairing(&id, request)),
@@ -751,9 +774,6 @@ impl AdminActor {
                     self.found.lost(&id);
                     self.publish();
                 }
-            }
-            if self.published.borrow().editing.is_some() {
-                self.publish();
             }
         }
         drop(inbox);
@@ -1075,6 +1095,7 @@ impl AdminActor {
             let pin = match crate::cert_pin::saved_pin(&saved, &host, &serial) {
                 Some(pin) => pin.to_string(),
                 None => tokio::select! {
+                    biased;
                     _ = stop.changed() => return Err(internal("hub stopping")),
                     result = self.certificates.learn(&host, port, &cidrs) => result,
                 }.map_err(|problem| {
@@ -1201,24 +1222,28 @@ impl AdminActor {
         };
         for (key, handle) in handles {
             let host = catalog::secret_host(key, values);
-            for (owner, name) in Self::secret_places(spec.id, key, handle) {
-                let prior = vault.get(&owner, &name).map_err(|e| not_kept(&self.vault_folder(), e))?;
-                let entry = if values.secrets.contains_key(key) {
-                    let value = catalog::secret_value(spec, key, values)
-                        .ok_or_else(|| internal(format!("no value for {key}")))?;
-                    SecretEntry::new(owner.clone(), &name, host.clone().into_iter().collect(),
-                        SecretKind::StaticToken, SecretValue::new(value.as_bytes()), None)
-                } else {
-                    let (Some(old), Some(host)) = (&prior, &host) else { continue };
-                    if old.metadata.allows_host(host) {
-                        continue;
-                    }
-                    SecretEntry::new(owner.clone(), &name, vec![host.clone()],
-                        old.metadata.kind.clone(), old.value.clone(), old.metadata.expires_at)
-                };
-                vault.put(entry).map_err(|e| not_kept(&self.vault_folder(), e))?;
-                undo.push((owner, name, prior));
-            }
+            let Some((owner, name)) = Self::secret_place(spec.id, key, handle) else {
+                if values.secrets.contains_key(key) {
+                    return Err(internal(format!("no vault place for {key}")));
+                }
+                continue;
+            };
+            let prior = vault.get(&owner, &name).map_err(|e| not_kept(&self.vault_folder(), e))?;
+            let entry = if values.secrets.contains_key(key) {
+                let value = catalog::secret_value(spec, key, values)
+                    .ok_or_else(|| internal(format!("no value for {key}")))?;
+                SecretEntry::new(owner.clone(), &name, host.into_iter().collect(),
+                    SecretKind::StaticToken, SecretValue::new(value.as_bytes()), None)
+            } else {
+                let (Some(old), Some(host)) = (&prior, host) else { continue };
+                if old.metadata.allows_host(&host) {
+                    continue;
+                }
+                SecretEntry::new(owner.clone(), &name, vec![host],
+                    old.metadata.kind.clone(), old.value.clone(), old.metadata.expires_at)
+            };
+            vault.put(entry).map_err(|e| not_kept(&self.vault_folder(), e))?;
+            undo.push((owner, name, prior));
         }
         Ok(())
     }
@@ -1230,35 +1255,24 @@ impl AdminActor {
         let Some(vault) = runtime.vault() else {
             return true;
         };
-        let places = Self::secret_places(id, key, handle);
-        if places.is_empty() {
+        let Some((owner, name)) = Self::secret_place(id, key, handle) else {
             return true;
-        }
-        places.into_iter().any(|(owner, name)| match vault.get(&owner, &name) {
+        };
+        match vault.get(&owner, &name) {
             Ok(Some(entry)) => host.is_none_or(|host| entry.metadata.allows_host(host)),
             Ok(None) => false,
             // Unreadable now: say what the settings say rather than guess.
             Err(_) => true,
-        })
+        }
     }
 
     /// Where the secret saved at `key` under `handle` is sealed.
-    fn secret_places(id: &str, key: &str, handle: &str) -> Vec<(PrincipalId, String)> {
-        let mut places: Vec<(PrincipalId, String)> = Vec::new();
+    fn secret_place(id: &str, key: &str, handle: &str) -> Option<(PrincipalId, String)> {
         // A flat handle names no owner: the place it was sealed in follows from its key.
         match catalog::secret_target(id, key).filter(|target| target.handle == handle) {
-            Some(target) => {
-                if let Ok(owner) = PrincipalId::new(&target.owner) {
-                    places.push((owner, target.name));
-                }
-            }
-            None => {
-                if let Ok(place) = totem_adapter_setup::parse_vault_handle(handle) {
-                    places.push(place);
-                }
-            }
+            Some(target) => Some((PrincipalId::new(&target.owner).ok()?, target.name)),
+            None => totem_adapter_setup::parse_vault_handle(handle).ok(),
         }
-        places
     }
 
     /// Deletes vault secrets the hub sealed that the new settings no longer use.
@@ -1268,16 +1282,11 @@ impl AdminActor {
         };
         let kept: BTreeSet<&String> = keep.values().collect();
         for (key, handle) in old.iter().filter(|(_, handle)| !kept.contains(handle)) {
-            let mut places = Self::secret_places(id, key, handle);
+            let place = Self::secret_place(id, key, handle);
             // A Hue pairing also sealed the bridge's streaming key next to the app key.
-            if id == "hue" {
-                if let Some(stem) = handle.strip_suffix(".application_key") {
-                    if let Ok(place) = totem_adapter_setup::parse_vault_handle(&format!("{stem}.client_key")) {
-                        places.push(place);
-                    }
-                }
-            }
-            for (owner, name) in places {
+            let client = handle.strip_suffix(".application_key").filter(|_| id == "hue")
+                .and_then(|stem| totem_adapter_setup::parse_vault_handle(&format!("{stem}.client_key")).ok());
+            for (owner, name) in place.into_iter().chain(client) {
                 if let Err(problem) = vault.delete(&owner, &name) {
                     tracing::warn!(
                         "Could not delete a saved secret of {}: {problem}",

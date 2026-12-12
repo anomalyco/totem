@@ -824,18 +824,19 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     assert!(saved.contains(PRINTER_PIN), "{saved}");
 
     // A failed change must neither move nor overwrite the existing credential.
-    let vault = daemon.vault_store().unwrap();
+    let vault = daemon.vault_store().unwrap().clone();
     let owner = PrincipalId::new("/adapters/bambu-x1").unwrap();
     let check = || {
         let code = vault.get(&owner, "bambu-x1-access_code").unwrap().unwrap();
         assert!(code.metadata.allows_host("127.0.0.9"));
         assert_eq!(code.value.as_bytes(), b"e2ebambu");
     };
-    for replace in [false, true] {
+    let patch = |replace: bool| {
         let mut printer = json!({"id":"x1","name":"X1","host":"127.0.0.8","serial":"01S00A000000001"});
         if replace { printer["access_code"] = json!("newcode1"); }
-        let patch = api.call(reqwest::Method::PATCH, "/v1/integrations/bambu",
-            Some(json!({"values":{"devices":[printer]}})));
+        api.call(reqwest::Method::PATCH, "/v1/integrations/bambu", Some(json!({"values":{"devices":[printer]}})))
+    };
+    for replace in [false, true] {
         let read = async {
             learner.entered.notified().await;
             let (_, settings) = api.get("/v1/integrations/bambu/settings").await;
@@ -845,12 +846,20 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
             learner.release.notify_one();
         };
         let ((_, error), ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(patch, read)
+            tokio::join!(patch(replace), read)
         }).await.unwrap();
         assert_eq!(error["error"]["code"], "device_unreachable");
         check();
     }
-    daemon.shutdown().await.expect("clean shutdown");
+    let ((status, _), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(patch(true), async {
+            learner.entered.notified().await;
+            daemon.shutdown().await.expect("clean shutdown");
+        })
+    }).await.expect("shutdown cancels TLS");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    check();
+    assert_eq!(std::fs::read_to_string(dir.path().join("integrations/bambu.toml")).unwrap(), saved);
 }
 
 #[tokio::test]
@@ -883,7 +892,7 @@ async fn shutdown_joins_pending_bridge_pairing_and_open_stream() {
     assert_eq!(status, StatusCode::ACCEPTED);
     tokio::time::timeout(Duration::from_secs(3), bridge.1.notified()).await.unwrap();
     let writer = Arc::downgrade(daemon.error_log_store());
-    let mut stream = api.client.get(format!("{}/v1/events?include_retained=false", api.base))
+    let mut stream = api.client.get(format!("{}/v1/events?include_retained=false&path_glob=/fixture/**", api.base))
         .bearer_auth(ROOT_TOKEN).timeout(Duration::from_secs(8)).send().await.unwrap();
     assert_eq!(stream.status(), StatusCode::OK);
     assert!(stream.chunk().await.unwrap().is_some());
