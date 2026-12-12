@@ -256,6 +256,8 @@ pub struct RunningDaemon {
     integrations: watch::Receiver<StatusBoard>,
     integration_runtime: Arc<IntegrationRuntime>,
     admin_done: tokio::sync::oneshot::Receiver<()>,
+    #[cfg(test)]
+    pub(crate) admin: std::sync::Weak<crate::admin::HubIntegrationAdmin>,
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
     _hub_lock: std::fs::File,
@@ -1847,6 +1849,7 @@ impl DaemonRuntime {
             .clone()
             .unwrap_or_else(|| Arc::new(crate::error_log::LocalErrorLogStore::from_config(&config)));
 
+        let admin = Arc::new(admin);
         let http_adapter = Arc::new(
             DaemonHttpAdapter::new(
                 bind_addr,
@@ -1857,7 +1860,7 @@ impl DaemonRuntime {
             .map_err(|err| http_failed(bind_addr, err.into()))?
             .with_ui(web_app.assets())
             .with_host_policy(config.daemon.host_policy()?)
-            .with_integration_admin(Arc::new(admin))
+            .with_integration_admin(admin.clone())
             .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>))
             .with_error_log_store(Arc::clone(&error_log_store)),
         );
@@ -1984,6 +1987,8 @@ impl DaemonRuntime {
             integrations: board_rx,
             integration_runtime,
             admin_done,
+            #[cfg(test)]
+            admin: Arc::downgrade(&admin),
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
             hub_parts_stop_tx,

@@ -31,7 +31,7 @@ use totem_adapter_setup::{
     PairingOutcome, RealHuePairer, RealLutronPairer, SetupFlowKind, SetupFlowListRequest,
     SetupFlowSnapshot, SetupFlowStartRequest, SetupFlowStatus, SetupFlowStepRequest, StepAction, StepResponse,
 };
-use totem_adapter_vault::{SecretEntry, SecretKind, VaultStore};
+use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Grant, GrantEffect, GrantTarget, Path as TotemPath, PathGlob, PrincipalId, PrincipalKind,
@@ -481,7 +481,9 @@ impl Books {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct AdminSnapshot {
+    editing: Option<IntegrationSettings>,
     pub(crate) books: Arc<Books>,
     config: Arc<DaemonConfig>,
     candidates: Vec<(chrono::DateTime<chrono::Utc>, DiscoveredFlowCandidate)>,
@@ -492,7 +494,7 @@ impl AdminSnapshot {
         watch::channel(Arc::new(Self {
             books: Arc::new(Books { base: Arc::new(base), managed: merge.managed, known: merge.known }),
             config: Arc::new(merge.config),
-            candidates: Vec::new(),
+            candidates: Vec::new(), editing: None,
         })).0
     }
 
@@ -517,6 +519,7 @@ enum AdminCmd {
     Start(String, AddIntegrationRequest, Reply<PairingResponse>),
     Pairing(String, Reply<PairingResponse>),
     Continue(String, ContinuePairingRequest, Reply<PairingResponse>),
+    Completed(String, String, Box<PairingOutcome>),
     Cancel(String, Reply<PairingResponse>),
     Found(Box<DiscoveryFoundPayload>),
     Lost(String),
@@ -529,7 +532,8 @@ struct AdminActor {
     registry: FlowRegistry,
     found: FoundCache,
     pairings: BTreeMap<String, PairingSession>,
-    pending: tokio::task::JoinSet<(String, String, PairingOutcome)>,
+    pending: tokio::task::JoinSet<()>,
+    commands: mpsc::WeakSender<AdminCmd>,
     certificates: Arc<dyn crate::cert_pin::CertificateLearner>,
     rooms: Option<Arc<crate::rooms::HubRooms>>,
     stop: watch::Receiver<bool>,
@@ -649,6 +653,7 @@ impl HubIntegrationAdmin {
         let certificates = options.certificate_learner.clone()
             .unwrap_or_else(|| Arc::new(crate::cert_pin::RealCertificateLearner));
         let (commands, inbox) = mpsc::channel(64);
+        let mailbox = commands.downgrade();
         let mut snapshots = published.subscribe();
         let handle = tokio::runtime::Handle::current();
         let worker = runtime.clone();
@@ -659,7 +664,7 @@ impl HubIntegrationAdmin {
             let found = FoundCache::load(books.base.daemon.data_dir.join(FOUND_FILE), &mut registry);
             let actor = AdminActor {
                 runtime: worker, books, published, registry, found, certificates, rooms, stop,
-                pairings: BTreeMap::new(), pending: tokio::task::JoinSet::new(),
+                pairings: BTreeMap::new(), pending: tokio::task::JoinSet::new(), commands: mailbox,
             };
             handle.block_on(actor.run(inbox));
             let _ = done.send(());
@@ -677,11 +682,19 @@ impl HubIntegrationAdmin {
 
     async fn read<T: Send + 'static>(
         &self,
-        read: impl FnOnce(&AdminSnapshot, &IntegrationRuntime) -> AdminResult<T> + Send + 'static,
+        read: impl Fn(&AdminSnapshot, &IntegrationRuntime) -> AdminResult<T> + Send + 'static,
     ) -> AdminResult<T> {
-        let snapshot = self.snapshots.borrow().clone();
+        let snapshots = self.snapshots.clone();
         let runtime = self.runtime.clone();
-        tokio::task::spawn_blocking(move || read(&snapshot, &runtime)).await.map_err(internal)?
+        tokio::task::spawn_blocking(move || loop {
+            let snapshot = snapshots.borrow().clone();
+            let result = read(&snapshot, &runtime);
+            // Retry a disk read that raced a commit, but not a discovery update.
+            let current = snapshots.borrow();
+            if Arc::ptr_eq(&snapshot.config, &current.config) && snapshot.editing == current.editing {
+                return result;
+            }
+        }).await.map_err(internal)?
     }
 }
 
@@ -692,7 +705,7 @@ impl AdminActor {
                 Some((self.found.entries.get(&candidate.fingerprint)?.expires_at, candidate))
             }).collect();
         self.published.send_replace(Arc::new(AdminSnapshot {
-            books: self.books.clone(), config: self.runtime.config(), candidates,
+            books: self.books.clone(), config: self.runtime.config(), candidates, editing: None,
         }));
     }
 
@@ -703,16 +716,18 @@ impl AdminActor {
             let command = tokio::select! {
                 biased;
                 _ = stop.changed() => break,
-                Some(result) = self.pending.join_next(), if !self.pending.is_empty() => {
-                    if let Ok((id, flow, outcome)) = result {
-                        let step = self.registry.complete_pairing(&flow, outcome);
-                        self.finish_pairing(&id, step).await;
-                    }
-                    continue;
-                }
+                Some(_) = self.pending.join_next(), if !self.pending.is_empty() => continue,
                 command = inbox.recv() => command,
             };
             let Some(command) = command else { break };
+            // Keep the last committed view while a change is updating the
+            // vault, files and runtime. No secret values enter the snapshot.
+            if let AdminCmd::Change(id, ..) | AdminCmd::Remove(id, ..) = &command {
+                let snapshot = self.published.borrow().clone();
+                if let Ok(settings) = snapshot.settings(&self.runtime, id) {
+                    self.published.send_modify(|s| Arc::make_mut(s).editing = Some(settings));
+                }
+            }
             match command {
                 AdminCmd::Add(id, request, tx) => _ = tx.send(self.form_add(&id, request).await),
                 AdminCmd::Change(id, request, tx) => _ = tx.send(self.change(&id, request).await),
@@ -721,6 +736,10 @@ impl AdminActor {
                 AdminCmd::Pairing(id, tx) => _ = tx.send(self.pairing(&id)),
                 AdminCmd::Continue(id, request, tx) => _ = tx.send(self.continue_pairing(&id, request)),
                 AdminCmd::Cancel(id, tx) => _ = tx.send(self.cancel_pairing(&id)),
+                AdminCmd::Completed(id, flow, outcome) => {
+                    let step = self.registry.complete_pairing(&flow, *outcome);
+                    self.finish_pairing(&id, step).await;
+                }
                 AdminCmd::Found(payload) => {
                     if let Some(candidate) = self.registry.record_candidate(&payload) {
                         self.found.found(candidate.fingerprint, *payload);
@@ -732,6 +751,9 @@ impl AdminActor {
                     self.found.lost(&id);
                     self.publish();
                 }
+            }
+            if self.published.borrow().editing.is_some() {
+                self.publish();
             }
         }
         drop(inbox);
@@ -889,21 +911,8 @@ impl AdminActor {
                     .map(|(key, handle)| (key.clone(), handle.clone()))
                     .collect();
                 for key in values.secrets.keys() {
-                    let vault = self.vault().ok_or_else(vault_off)?;
                     let target = catalog::secret_target(spec.id, key)
                         .ok_or_else(|| internal(format!("no vault place for {key}")))?;
-                    let value = catalog::secret_value(spec, key, values)
-                        .ok_or_else(|| internal(format!("no value for {key}")))?;
-                    totem_adapter_setup::seal_secret(
-                        &Some(vault),
-                        &target.owner,
-                        &target.name,
-                        catalog::secret_host(key, values).into_iter().collect(),
-                        SecretKind::StaticToken,
-                        value,
-                        true,
-                    )
-                    .map_err(|problem| not_kept(&self.vault_folder(), problem))?;
                     handles.insert(key.clone(), target.handle);
                 }
                 Ok(handles)
@@ -1117,16 +1126,30 @@ impl AdminActor {
         if enabled && Self::watch_only(&candidate) && crate::config::first_write_adapter_section(&candidate).is_some() {
             return Err(watch_only());
         }
-        let books = Arc::make_mut(&mut self.books);
-        let kept = books.known.write_file(&current.daemon.data_dir, id, &contents)
-            .map_err(|problem| not_kept(&current.daemon.data_dir, problem))?;
+        let mut undo = Vec::new();
+        let kept = self.store_secrets(spec, values, handles, &mut undo).and_then(|()| {
+            Arc::make_mut(&mut self.books).known.write_file(&current.daemon.data_dir, id, &contents)
+                .map_err(|problem| not_kept(&current.daemon.data_dir, problem))
+        }).inspect_err(|_| {
+            if let Some(vault) = self.vault() {
+                for (owner, name, prior) in undo.into_iter().rev() {
+                    let result = match prior {
+                        Some(entry) => vault.put(entry),
+                        None => vault.delete(&owner, &name).map(|_| ()),
+                    };
+                    if let Err(problem) = result {
+                        tracing::warn!("Could not put back a saved secret: {problem}");
+                    }
+                }
+            }
+        })?;
         self.runtime.stop(id).await;
         // Whatever it mounted goes with it: a device the new settings leave out is not left
         // listed, and a turned-off integration lists nothing. The devices that stay (renamed
         // or not: a rename keeps a device's id) mount again with the same ids when it starts.
         self.runtime.retire_things(id);
         self.runtime.swap_config(candidate);
-        books.managed.insert(
+        Arc::make_mut(&mut self.books).managed.insert(
             id.to_string(),
             ManagedEntry {
                 enabled,
@@ -1160,62 +1183,44 @@ impl AdminActor {
         })
     }
 
-    /// Binds each kept secret to the address its device has now. A saved password or key
-    /// follows its device through any change of its settings: a device given a new address
-    /// on the home network keeps using it there, rather than failing on the old binding.
-    /// Returns the entries as they were, to put back if the new settings are not used.
-    fn rebind_secrets(
+    // Only after certificate and section validation may the live vault change.
+    // Remember both overwritten entries and previously empty slots until the
+    // managed file commits, including replacements at an unchanged handle.
+    fn store_secrets(
         &self,
         spec: &Spec,
         values: &Validated,
         handles: &BTreeMap<String, String>,
-    ) -> AdminResult<Vec<SecretEntry>> {
-        let mut before = Vec::new();
-        let Some(vault) = self.vault() else {
-            return Ok(before);
-        };
+        undo: &mut Vec<(PrincipalId, String, Option<SecretEntry>)>,
+    ) -> AdminResult<()> {
         if spec.engine != Engine::Generic {
-            return Ok(before);
+            return Ok(());
         }
-        for (key, handle) in handles.iter().filter(|(key, _)| !values.secrets.contains_key(*key)) {
-            let Some(host) = catalog::secret_host(key, values) else {
-                continue;
-            };
-            for (owner, name) in Self::secret_places(spec.id, key, handle) {
-                let Ok(Some(entry)) = vault.get(&owner, &name) else {
-                    continue;
-                };
-                if entry.metadata.allows_host(&host) {
-                    continue;
-                }
-                let moved = SecretEntry::new(
-                    owner,
-                    name,
-                    vec![host.clone()],
-                    entry.metadata.kind.clone(),
-                    entry.value.clone(),
-                    entry.metadata.expires_at,
-                );
-                if let Err(problem) = vault.put(moved) {
-                    self.restore_secrets(before);
-                    return Err(not_kept(&self.vault_folder(), problem));
-                }
-                before.push(entry);
-            }
-        }
-        Ok(before)
-    }
-
-    /// Puts back secrets as [`Self::rebind_secrets`] found them.
-    fn restore_secrets(&self, before: Vec<SecretEntry>) {
         let Some(vault) = self.vault() else {
-            return;
+            return Ok(());
         };
-        for entry in before {
-            if let Err(problem) = vault.put(entry) {
-                tracing::warn!("Could not put back a saved secret: {problem}");
+        for (key, handle) in handles {
+            let host = catalog::secret_host(key, values);
+            for (owner, name) in Self::secret_places(spec.id, key, handle) {
+                let prior = vault.get(&owner, &name).map_err(|e| not_kept(&self.vault_folder(), e))?;
+                let entry = if values.secrets.contains_key(key) {
+                    let value = catalog::secret_value(spec, key, values)
+                        .ok_or_else(|| internal(format!("no value for {key}")))?;
+                    SecretEntry::new(owner.clone(), &name, host.clone().into_iter().collect(),
+                        SecretKind::StaticToken, SecretValue::new(value.as_bytes()), None)
+                } else {
+                    let (Some(old), Some(host)) = (&prior, &host) else { continue };
+                    if old.metadata.allows_host(host) {
+                        continue;
+                    }
+                    SecretEntry::new(owner.clone(), &name, vec![host.clone()],
+                        old.metadata.kind.clone(), old.value.clone(), old.metadata.expires_at)
+                };
+                vault.put(entry).map_err(|e| not_kept(&self.vault_folder(), e))?;
+                undo.push((owner, name, prior));
             }
         }
+        Ok(())
     }
 
     /// Whether the secret saved at `key` under `handle` can be used: it is in the vault and,
@@ -1313,10 +1318,18 @@ impl AdminActor {
         if Self::needs_vault(&spec, &validated) && self.vault().is_none() {
             return Err(vault_off());
         }
-        let handles = self.secret_handles(&spec, &validated, &BTreeMap::new())?;
+        if !self.runtime.plugins().claim_builtin(spec.id) {
+            return Err(plugin_conflict());
+        }
+        let handles = self.secret_handles(&spec, &validated, &BTreeMap::new()).inspect_err(|_| {
+            self.runtime.plugins().release_builtin(spec.id);
+        })?;
         let result = self.apply(&spec, &validated, &handles, true).await;
         if result.is_err() {
-            self.forget_secrets(spec.id, &handles, &BTreeMap::new());
+            self.runtime.plugins().release_builtin(spec.id);
+            if spec.engine != Engine::Generic {
+                self.forget_secrets(spec.id, &handles, &BTreeMap::new());
+            }
         }
         result
     }
@@ -1384,22 +1397,11 @@ impl AdminActor {
         } else {
             self.secret_handles(&spec, &validated, &saved_handles)?
         };
-        let rebound = match self.rebind_secrets(&spec, &validated, &handles) {
-            Ok(rebound) => rebound,
-            Err(problem) => {
+        let response = self.apply(&spec, &validated, &handles, enabled).await.inspect_err(|_| {
+            if spec.engine != Engine::Generic {
                 self.forget_secrets(id, &handles, &saved.handles);
-                return Err(problem);
             }
-        };
-        let response = match self.apply(&spec, &validated, &handles, enabled).await {
-            Ok(response) => response,
-            Err(problem) => {
-                // The saved settings still name the old secrets, bound as they were.
-                self.restore_secrets(rebound);
-                self.forget_secrets(id, &handles, &saved.handles);
-                return Err(problem);
-            }
-        };
+        })?;
         self.forget_secrets(id, &saved.handles, &handles);
         Ok(response)
     }
@@ -1450,6 +1452,7 @@ impl AdminActor {
         Arc::make_mut(&mut self.books).managed.remove(id);
         self.publish();
         self.runtime.forget(id).await;
+        self.runtime.plugins().release_builtin(id);
         tracing::info!("{} was removed from the app or the totem command", display_name(id));
         Ok(RemovedIntegrationResponse {
             id: id.to_string(),
@@ -1663,14 +1666,21 @@ impl AdminActor {
             });
             return Ok(session.response(pairing_id));
         };
+        if !self.runtime.plugins().claim_builtin(session.integration) {
+            self.registry.abort_pairing(&flow_id);
+            return Err(plugin_conflict());
+        }
         session.status = PairingState::Pairing;
         session.error = None;
         let response = session.response(pairing_id);
 
         let pairing_id = pairing_id.to_string();
+        let commands = self.commands.clone();
         self.pending.spawn(async move {
             let outcome = execute_pairing(invocation.call, invocation.cancel_rx).await;
-            (pairing_id, flow_id, outcome)
+            if let Some(tx) = commands.upgrade() {
+                let _ = tx.send(AdminCmd::Completed(pairing_id, flow_id, Box::new(outcome))).await;
+            }
         });
         Ok(response)
     }
@@ -1708,7 +1718,6 @@ impl AdminActor {
                         }),
                 }
             }
-            Some(snapshot) if snapshot.status == SetupFlowStatus::Cancelled => return,
             snapshot => {
                 let raw = snapshot.and_then(|s| s.error).unwrap_or_default();
                 tracing::debug!(error = %raw, "pairing did not finish");
@@ -1716,6 +1725,7 @@ impl AdminActor {
                     // Ready for another press: a fresh flow waiting on the button step.
                     match self.link_flow(&spec, &values) {
                         Ok(flow_id) => {
+                            self.runtime.plugins().release_builtin(integration);
                             if let Some(session) = self.pairings.get_mut(pairing_id) {
                                 session.status = PairingState::Waiting;
                                 session.flow_id = Some(flow_id);
@@ -1745,6 +1755,7 @@ impl AdminActor {
                     session.error = None;
                 }
                 Err(problem) => {
+                    self.runtime.plugins().release_builtin(integration);
                     session.status = PairingState::Failed;
                     session.error = Some(problem);
                 }
@@ -1755,6 +1766,9 @@ impl AdminActor {
     fn cancel_pairing(&mut self, pairing_id: &str) -> AdminResult<PairingResponse> {
         let session = self.pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
         let flow = if session.active() {
+            if session.status == PairingState::Pairing {
+                self.runtime.plugins().release_builtin(session.integration);
+            }
             session.status = PairingState::Cancelled;
             session.error = None;
             session.flow_id.take()
@@ -1768,6 +1782,10 @@ impl AdminActor {
         }
         Ok(response)
     }
+}
+
+fn plugin_conflict() -> AdminError {
+    err(StatusCode::CONFLICT, "already_added", "A plugin has this name. Reload the catalog and try again.")
 }
 
 fn pairing_in_progress(id: &str) -> AdminError {
@@ -1863,6 +1881,9 @@ impl AdminSnapshot {
     }
 
     fn settings(&self, runtime: &IntegrationRuntime, id: &str) -> AdminResult<IntegrationSettings> {
+        if let Some(saved) = self.editing.as_ref().filter(|saved| saved.id == id) {
+            return Ok(saved.clone());
+        }
         let books = &self.books;
         books.scan(runtime.plugins());
         if let Some(plugin) = runtime.plugins().get(id) {
@@ -2215,6 +2236,74 @@ mod tests {
 
     use super::*;
     use chrono::Utc;
+
+    #[tokio::test]
+    async fn queued_cancel_precedes_bridge_credentials_returned_during_tls() {
+        use crate::runtime::{DaemonOptions, DaemonRuntime};
+        use tokio::sync::Notify;
+        use totem_adapter_setup::{HueCredentials, HuePairer};
+
+        #[derive(Default)]
+        struct Gate { learning: Notify, paired: Notify, finish: Notify, release: Notify }
+
+        #[async_trait]
+        impl HuePairer for Gate {
+            async fn pair(&self, _: totem_adapter_hue::HuePairingConfig, _: watch::Receiver<bool>)
+                -> Result<HueCredentials, String> {
+                self.finish.notified().await;
+                self.paired.notify_one();
+                Ok(HueCredentials::new("fixture-key", None))
+            }
+        }
+        #[async_trait]
+        impl crate::cert_pin::CertificateLearner for Gate {
+            async fn learn(&self, _: &str, _: u16, _: &[String]) -> Result<String, String> {
+                self.learning.notify_one();
+                self.release.notified().await;
+                Err("offline".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = DaemonConfig::from_toml_str_with_env(&format!(r#"
+            [daemon]
+            data_dir = "{0}"
+            state_db = "{0}/state.db"
+            bind_addr = "127.0.0.1:0"
+            root_token = "${{ROOT}}"
+            [vault]
+            enabled = true
+            path = "{0}/vault.bin"
+            passphrase = "${{KEY}}"
+        "#, dir.path().display()), |_| Some("fixture-token-0123456789abcdef0123456789".into())).unwrap();
+        let gate = Arc::new(Gate::default());
+        let daemon = DaemonRuntime::start_with_options(config, DaemonOptions {
+            hue_pairer: Some(gate.clone()), certificate_learner: Some(gate.clone()), ..Default::default()
+        }).await.unwrap();
+        let admin = daemon.admin.upgrade().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let request = |values| serde_json::from_value(json!({"values": values})).unwrap();
+            let id = admin.start_pairing("hue", request(json!({"host":"127.0.0.1"}))).await.unwrap().pairing_id;
+            admin.continue_pairing(&id, Default::default()).await.unwrap();
+            let (reply, add) = oneshot::channel();
+            admin.commands.send(AdminCmd::Add("bambu".into(), request(json!({"devices":[{
+                "name":"X1","host":"127.0.0.1","serial":"01S00A000000001","access_code":"test1234"
+            }]})), reply)).await.unwrap();
+            gate.learning.notified().await;
+            let (reply, cancel) = oneshot::channel();
+            admin.commands.send(AdminCmd::Cancel(id.clone(), reply)).await.unwrap();
+            gate.finish.notify_one();
+            gate.paired.notified().await;
+            gate.release.notify_one();
+            assert!(add.await.unwrap().is_err());
+            assert_eq!(cancel.await.unwrap().unwrap().status, PairingState::Cancelled);
+            assert_eq!(admin.pairing(&id).await.unwrap().status, PairingState::Cancelled);
+            let owner = PrincipalId::new("/adapters/hue").unwrap();
+            assert!(daemon.vault_store().unwrap().list_metadata(Some(&owner)).unwrap().is_empty());
+            assert!(!dir.path().join("integrations/hue.toml").exists());
+            daemon.shutdown().await.unwrap();
+        }).await.unwrap();
+    }
 
     fn config() -> DaemonConfig {
         DaemonConfig::from_toml_str_with_env(

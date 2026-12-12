@@ -97,7 +97,11 @@ pub struct PluginSettings {
 }
 
 // One outcome per id, so a loaded plugin can never also be refused.
-type PluginSnapshot = BTreeMap<String, Result<Arc<Installed>, String>>;
+#[derive(Clone, Default)]
+struct PluginSnapshot {
+    entries: BTreeMap<String, Result<Arc<Installed>, String>>,
+    builtins: BTreeSet<&'static str>,
+}
 
 /// Every plugin the hub knows.
 pub struct Plugins {
@@ -254,14 +258,27 @@ impl Plugins {
 
     fn refuse(&self, id: &str, reason: &str) -> bool {
         self.snapshot.send_if_modified(|plugins| {
-            match plugins.get(id) {
+            match plugins.entries.get(id) {
                 Some(Ok(_)) => return false, // Another scan finished first.
                 Some(Err(known)) if known == reason => return false,
                 _ => {}
             }
-            Arc::make_mut(plugins).insert(id.to_owned(), Err(reason.to_owned()));
+            Arc::make_mut(plugins).entries.insert(id.to_owned(), Err(reason.to_owned()));
             true
         })
+    }
+
+    // A scan may have started with an older admin snapshot. Claim the id under
+    // the same publication boundary as load_one, through removal or rollback.
+    pub(crate) fn claim_builtin(&self, id: &'static str) -> bool {
+        self.snapshot.send_if_modified(|plugins| {
+            !matches!(plugins.entries.get(id), Some(Ok(_)))
+                && Arc::make_mut(plugins).builtins.insert(id)
+        })
+    }
+
+    pub(crate) fn release_builtin(&self, id: &str) {
+        self.snapshot.send_if_modified(|plugins| Arc::make_mut(plugins).builtins.remove(id));
     }
 
     fn load_one(&self, name: &str, set_up: &dyn Fn(&str) -> bool) -> Result<(), String> {
@@ -280,7 +297,7 @@ impl Plugins {
         }
         let title = loaded.derived.name.clone();
         if self.snapshot.send_if_modified(|plugins| {
-            if matches!(plugins.get(name), Some(Ok(_))) {
+            if plugins.builtins.contains(name) || matches!(plugins.entries.get(name), Some(Ok(_))) {
                 return false;
             }
             let installed = Installed {
@@ -289,7 +306,7 @@ impl Plugins {
                 derived: loaded.derived,
                 codec: loaded.codec,
             };
-            Arc::make_mut(plugins).insert(name.to_owned(), Ok(Arc::new(installed)));
+            Arc::make_mut(plugins).entries.insert(name.to_owned(), Ok(Arc::new(installed)));
             true
         }) {
             tracing::info!(plugin = %name, "loaded the plugin {title}");
@@ -299,19 +316,19 @@ impl Plugins {
 
     /// The plugin `id`, when it is loaded.
     pub fn get(&self, id: &str) -> Option<Arc<Installed>> {
-        self.snapshot.borrow().get(id)?.as_ref().ok().cloned()
+        self.snapshot.borrow().entries.get(id)?.as_ref().ok().cloned()
     }
 
     /// Every loaded plugin, by id.
     pub fn all(&self) -> Vec<Arc<Installed>> {
         let plugins = self.snapshot.borrow().clone();
-        plugins.values().filter_map(|p| p.as_ref().ok()).cloned().collect()
+        plugins.entries.values().filter_map(|p| p.as_ref().ok()).cloned().collect()
     }
 
     /// The folders that were not loaded, with why.
     pub fn refused(&self) -> BTreeMap<String, String> {
         let plugins = self.snapshot.borrow().clone();
-        plugins
+        plugins.entries
             .iter()
             .filter_map(|(id, p)| p.as_ref().err().map(|reason| (id.clone(), reason.clone())))
             .collect()

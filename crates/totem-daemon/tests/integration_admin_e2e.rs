@@ -708,11 +708,11 @@ impl totem_daemon::cert_pin::CertificateLearner for FixedCertificates {
         assert_eq!(port, totem_adapter_bambu::DEFAULT_MQTT_TLS_PORT);
         self.asked.fetch_add(1, Ordering::Relaxed);
         assert_eq!(allowed_cidrs, [format!("{host}/32")], "learning stays on the printer's address");
+        self.entered.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), self.release.notified()).await.unwrap();
         if host == "127.0.0.9" {
             Ok(PRINTER_PIN.to_string())
         } else {
-            self.entered.notify_one();
-            tokio::time::timeout(Duration::from_secs(10), self.release.notified()).await.unwrap();
             Err("connection refused".to_string())
         }
     }
@@ -760,12 +760,27 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     assert!(!dir.0.join("integrations/bambu.toml").exists());
 
     // A printer it reaches is saved with the certificate it showed, never with checks skipped.
-    let (status, added) = api
+    let adding = api
         .post(
             "/v1/integrations/bambu",
             json!({"values":{"devices":[{"name":"X1","host":"127.0.0.9","serial":"01S00A000000001","access_code":"e2ebambu"}]}}),
-        )
-        .await;
+        );
+    let install = async {
+        learner.entered.notified().await;
+        let plugin = dir.0.join("plugins/bambu");
+        let source = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins/wiz");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let manifest = std::fs::read_to_string(source.join("plugin.toml")).unwrap().replace("\"wiz\"", "\"bambu\"");
+        std::fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+        std::fs::copy(source.join("codec.js"), plugin.join("codec.js")).unwrap();
+        let (_, catalog) = api.get("/v1/integrations/catalog").await;
+        assert_ne!(catalog_entry(&catalog, "bambu")["name"], "WiZ");
+        assert_eq!(api.get("/v1/integrations/bambu/settings").await.0, StatusCode::NOT_FOUND);
+        learner.release.notify_one();
+    };
+    let ((status, added), ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(adding, install)
+    }).await.unwrap();
     assert_eq!(status, StatusCode::CREATED, "{added}");
     let saved = std::fs::read_to_string(dir.0.join("integrations/bambu.toml")).expect("saved file");
     assert!(saved.contains(&format!("pinned_cert_sha256 = \"{PRINTER_PIN}\"")), "{saved}");
@@ -782,11 +797,38 @@ async fn a_printer_added_from_the_app_is_pinned_to_the_certificate_it_shows_firs
     let saved = std::fs::read_to_string(dir.0.join("integrations/bambu.toml")).expect("saved file");
     assert!(saved.contains(PRINTER_PIN), "{saved}");
 
+    // A failed change must neither move nor overwrite the existing credential.
+    let vault = daemon.vault_store().unwrap();
+    let owner = PrincipalId::new("/adapters/bambu-x1").unwrap();
+    let check = || {
+        let code = vault.get(&owner, "bambu-x1-access_code").unwrap().unwrap();
+        assert!(code.metadata.allows_host("127.0.0.9"));
+        assert_eq!(code.value.as_bytes(), b"e2ebambu");
+    };
+    for replace in [false, true] {
+        let mut printer = json!({"id":"x1","name":"X1","host":"127.0.0.8","serial":"01S00A000000001"});
+        if replace { printer["access_code"] = json!("newcode1"); }
+        let patch = api.call(reqwest::Method::PATCH, "/v1/integrations/bambu",
+            Some(json!({"values":{"devices":[printer]}})));
+        let read = async {
+            learner.entered.notified().await;
+            let (_, settings) = api.get("/v1/integrations/bambu/settings").await;
+            assert_eq!(settings["values"]["devices"][0]["host"], "127.0.0.9");
+            assert_eq!(settings["secrets"]["devices.x1.access_code"]["saved"], true);
+            check();
+            learner.release.notify_one();
+        };
+        let ((_, error), ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(patch, read)
+        }).await.unwrap();
+        assert_eq!(error["error"]["code"], "device_unreachable");
+        check();
+    }
     daemon.shutdown().await.expect("clean shutdown");
 }
 
 #[tokio::test]
-async fn shutdown_joins_pending_bridge_pairing() {
+async fn shutdown_joins_pending_bridge_pairing_and_open_stream() {
     struct PendingBridge(watch::Sender<()>, tokio::sync::Notify);
 
     #[async_trait]
