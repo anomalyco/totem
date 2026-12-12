@@ -6,7 +6,7 @@
 //! and starts (or stops) the integration under the hub's normal supervision, which then
 //! publishes `integration.status@1` for it.
 //!
-//! Every change is serialized behind one lock. totem.toml is never written, and no route
+//! One actor serializes changes and publishes immutable views. totem.toml is never written, and no route
 //! returns a secret: settings report only whether one is saved.
 //!
 //! Pairing (Philips Hue's link button) and the found-on-network table use the guided
@@ -16,22 +16,22 @@
 //! restart it shows what was found before, with its age, until each entry expires.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use totem_adapter_discovery::schemas::{discovery_found, discovery_lost};
 use totem_adapter_discovery::{DiscoveryFoundPayload, DiscoveryLostPayload};
 use totem_adapter_homekit::{SlotName, BRIDGE_PAIRINGS_SECRET_NAME};
 use totem_adapter_setup::{
     advertised, default_local_cidrs, execute_pairing, DiscoveredFlowCandidate, FlowRegistry, FlowsConfig,
-    HuePairer, LutronPairer, RealHuePairer, RealLutronPairer, SetupFlowKind, SetupFlowListRequest,
-    SetupFlowStartRequest, SetupFlowStatus, SetupFlowStepRequest, StepAction, StepResponse,
+    PairingOutcome, RealHuePairer, RealLutronPairer, SetupFlowKind, SetupFlowListRequest,
+    SetupFlowSnapshot, SetupFlowStartRequest, SetupFlowStatus, SetupFlowStepRequest, StepAction, StepResponse,
 };
-use totem_adapter_vault::{SecretEntry, SecretKind, VaultStore};
+use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Grant, GrantEffect, GrantTarget, Path as TotemPath, PathGlob, PrincipalId, PrincipalKind,
@@ -415,7 +415,7 @@ struct PairingSession {
     values: Validated,
     expires_ms: i64,
     error: Option<PairingProblem>,
-    done: Option<IntegrationStatus>,
+    done: Option<totem_protocol::IntegrationStatus>,
 }
 
 impl PairingSession {
@@ -435,7 +435,7 @@ impl PairingSession {
             pairing_id: pairing_id.to_string(),
             integration: match &self.done {
                 Some(status) if self.status == PairingState::Done => {
-                    PairingIntegration::Status(to_wire(status))
+                    PairingIntegration::Status(status.clone())
                 }
                 _ => PairingIntegration::Id(self.integration.to_string()),
             },
@@ -468,54 +468,76 @@ pub(crate) fn to_wire(status: &IntegrationStatus) -> totem_protocol::Integration
     }
 }
 
-/// What the change lock guards.
-struct Books {
-    /// totem.toml as loaded; never written.
-    base: DaemonConfig,
-    /// Integrations added from the app.
-    managed: BTreeMap<String, ManagedEntry>,
-}
-
-/// State shared with the pairing tasks and the found-on-network listener.
-struct Inner {
-    runtime: Arc<IntegrationRuntime>,
-    books: tokio::sync::Mutex<Books>,
-    registry: StdMutex<FlowRegistry>,
-    /// What was found, as last kept on disk. Lock order: `registry`, then this.
-    found: StdMutex<FoundCache>,
-    pairings: StdMutex<BTreeMap<String, PairingSession>>,
-    /// Learns a printer's certificate the first time it is added (trust on first use).
-    certificates: Arc<dyn crate::cert_pin::CertificateLearner>,
-    /// Where the person's rooms and device names are kept, so a device renamed in its
-    /// integration's settings keeps them.
-    rooms: std::sync::OnceLock<Arc<crate::rooms::HubRooms>>,
-}
-
-/// Feeds the found-on-network table.
 #[derive(Clone)]
-pub struct FoundSink {
-    inner: Arc<Inner>,
+pub(crate) struct Books {
+    base: Arc<DaemonConfig>,
+    managed: BTreeMap<String, ManagedEntry>,
+    known: managed::KnownFiles,
 }
 
-impl FoundSink {
-    fn found(&self, payload: &DiscoveryFoundPayload) {
-        if let Ok(mut registry) = self.inner.registry.lock() {
-            if registry.record_candidate(payload).is_some() {
-                if let Ok(mut cache) = self.inner.found.lock() {
-                    cache.found(payload);
-                }
-            }
-        }
+impl Books {
+    pub(crate) fn scan(&self, plugins: &crate::plugins::Plugins) {
+        plugins.scan(&|id| managed::has_section(&self.base, id) || self.managed.contains_key(id));
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AdminSnapshot {
+    edit_epoch: u64,
+    editing: Option<IntegrationSettings>,
+    pub(crate) books: Arc<Books>,
+    config: Arc<DaemonConfig>,
+    candidates: Vec<(chrono::DateTime<chrono::Utc>, DiscoveredFlowCandidate)>,
+}
+
+impl AdminSnapshot {
+    pub(crate) fn channel(base: DaemonConfig, merge: managed::MergeReport) -> watch::Sender<Arc<Self>> {
+        watch::channel(Arc::new(Self {
+            books: Arc::new(Books { base: Arc::new(base), managed: merge.managed, known: merge.known }),
+            config: Arc::new(merge.config),
+            candidates: Vec::new(), editing: None, edit_epoch: 0,
+        })).0
     }
 
-    fn lost(&self, payload: &DiscoveryLostPayload) {
-        if let Ok(mut registry) = self.inner.registry.lock() {
-            registry.forget_candidate(&payload.fingerprint);
-            if let Ok(mut cache) = self.inner.found.lock() {
-                cache.lost(&payload.fingerprint);
-            }
-        }
+    pub(crate) fn notes(&self, store: &totem_adapter_config::ConfigStore) -> Vec<String> {
+        crate::hand_files::status_notes(&self.config, Some(store), &self.books.known)
     }
+
+    fn found_items(&self) -> impl Iterator<Item = FoundItem> + '_ {
+        let now = chrono::Utc::now();
+        let cidrs = local_cidrs(&self.config);
+        self.candidates.iter().filter(move |(expires, _)| *expires > now)
+            .filter_map(move |(_, candidate)| found_item(candidate, &self.config, &cidrs))
+    }
+}
+
+type Reply<T> = oneshot::Sender<AdminResult<T>>;
+
+enum AdminCmd {
+    Add(String, AddIntegrationRequest, Reply<IntegrationChangeResponse>),
+    Change(String, ChangeIntegrationRequest, Reply<IntegrationChangeResponse>),
+    Remove(String, Reply<RemovedIntegrationResponse>),
+    Start(String, AddIntegrationRequest, Reply<PairingResponse>),
+    Pairing(String, Reply<PairingResponse>),
+    Continue(String, ContinuePairingRequest, Reply<PairingResponse>),
+    Completed(String, String, Box<PairingOutcome>),
+    Cancel(String, Reply<PairingResponse>),
+    Found(Box<DiscoveryFoundPayload>),
+    Lost(String),
+}
+
+struct AdminActor {
+    runtime: Arc<IntegrationRuntime>,
+    books: Arc<Books>,
+    published: watch::Sender<Arc<AdminSnapshot>>,
+    registry: FlowRegistry,
+    found: FoundCache,
+    pairings: BTreeMap<String, PairingSession>,
+    pending: tokio::task::JoinSet<()>,
+    commands: mpsc::WeakSender<AdminCmd>,
+    certificates: Arc<dyn crate::cert_pin::CertificateLearner>,
+    rooms: Option<Arc<totem_server::RoomsActor>>,
+    stop: watch::Receiver<bool>,
 }
 
 /// File in the data folder that keeps the found-on-network table across restarts.
@@ -532,29 +554,28 @@ const FOUND_REFRESH: chrono::Duration = chrono::Duration::minutes(10);
 /// The found-on-network table as kept on disk: every announcement still in date, by
 /// fingerprint.
 struct FoundCache {
-    file: Option<std::path::PathBuf>,
+    file: std::path::PathBuf,
     entries: BTreeMap<String, DiscoveryFoundPayload>,
 }
 
 impl FoundCache {
     /// Reads what was kept in `file`, leaving out what expired meanwhile. A missing or
     /// unreadable file is an empty table: the list fills again as devices announce.
-    fn load(file: Option<std::path::PathBuf>, now: chrono::DateTime<chrono::Utc>) -> Self {
-        let kept: Vec<DiscoveryFoundPayload> = file
-            .as_ref()
-            .and_then(|file| std::fs::read(file).ok())
+    fn load(file: std::path::PathBuf, registry: &mut FlowRegistry) -> Self {
+        let now = chrono::Utc::now();
+        let kept: Vec<DiscoveryFoundPayload> = std::fs::read(&file).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let entries = kept
             .into_iter()
             .filter(|payload| payload.expires_at > now)
-            .map(|payload| (payload.fingerprint.clone(), payload))
+            .filter_map(|payload| Some((registry.record_candidate(&payload)?.fingerprint, payload)))
             .collect();
         Self { file, entries }
     }
 
-    fn found(&mut self, payload: &DiscoveryFoundPayload) {
-        let worth_writing = match self.entries.get(&payload.fingerprint) {
+    fn found(&mut self, fingerprint: String, payload: DiscoveryFoundPayload) {
+        let worth_writing = match self.entries.get(&fingerprint) {
             None => true,
             Some(kept) => {
                 payload.last_seen - kept.last_seen >= FOUND_REFRESH
@@ -566,15 +587,18 @@ impl FoundCache {
             }
         };
         if !worth_writing {
+            if let Some(kept) = self.entries.get_mut(&fingerprint) {
+                kept.expires_at = payload.expires_at;
+            }
             return;
         }
-        self.entries.insert(payload.fingerprint.clone(), payload.clone());
+        self.entries.insert(fingerprint, payload);
         while self.entries.len() > MAX_FOUND_KEPT {
             let Some(oldest) = self
                 .entries
-                .values()
-                .min_by_key(|payload| payload.last_seen)
-                .map(|payload| payload.fingerprint.clone())
+                .iter()
+                .min_by_key(|(_, payload)| payload.last_seen)
+                .map(|(key, _)| key.clone())
             else {
                 break;
             };
@@ -584,132 +608,176 @@ impl FoundCache {
     }
 
     fn lost(&mut self, fingerprint: &str) {
-        if self.entries.remove(fingerprint).is_some() {
+        // The registry normalizes keys; the lost announcement carries the original.
+        let before = self.entries.len();
+        self.entries.retain(|key, entry| key != fingerprint && entry.fingerprint != fingerprint);
+        if self.entries.len() != before {
             self.save();
         }
     }
 
-    /// Drops the entries that expired by `now` and returns their fingerprints. Only the ones
-    /// kept from before a restart can get here: the hub's discovery withdraws the others.
-    fn expire(&mut self, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
-        let gone: Vec<String> = self
-            .entries
-            .values()
-            .filter(|payload| payload.expires_at <= now)
-            .map(|payload| payload.fingerprint.clone())
-            .collect();
-        for fingerprint in &gone {
-            self.entries.remove(fingerprint);
-        }
-        if !gone.is_empty() {
-            self.save();
-        }
-        gone
-    }
-
-    fn save(&self) {
-        let Some(file) = &self.file else {
-            return;
-        };
+    fn save(&mut self) {
+        let now = chrono::Utc::now();
+        self.entries.retain(|_, payload| payload.expires_at > now);
         let kept: Vec<&DiscoveryFoundPayload> = self.entries.values().collect();
         let written = serde_json::to_vec(&kept)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| write_private(file, &bytes));
+            .and_then(|bytes| managed::write_private(&self.file, &bytes));
         if let Err(problem) = written {
             tracing::debug!(error = %problem, "could not keep the found-on-network list");
         }
     }
 }
 
-/// Writes `bytes` to `file` in one step, readable by the hub's user only.
-fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let folder = file.parent().unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::create_dir_all(folder)?;
-    let temporary = folder.join(format!(".{FOUND_FILE}.tmp.{}", uuid::Uuid::now_v7()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let written = (|| {
-        let mut out = options.open(&temporary)?;
-        out.write_all(bytes)?;
-        out.sync_all()?;
-        drop(out);
-        std::fs::rename(&temporary, file)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written
-}
-
 /// The hub's [`IntegrationAdmin`].
 pub struct HubIntegrationAdmin {
-    inner: Arc<Inner>,
+    commands: mpsc::Sender<AdminCmd>,
+    snapshots: watch::Receiver<Arc<AdminSnapshot>>,
+    runtime: Arc<IntegrationRuntime>,
 }
 
 impl HubIntegrationAdmin {
-    /// Builds the admin over the running integrations.
-    pub(crate) fn new(
+    pub(crate) async fn new(
         runtime: Arc<IntegrationRuntime>,
-        base: DaemonConfig,
-        managed: BTreeMap<String, ManagedEntry>,
-        hue_pairer: Option<Arc<dyn HuePairer>>,
-        lutron_pairer: Option<Arc<dyn LutronPairer>>,
-        certificates: Option<Arc<dyn crate::cert_pin::CertificateLearner>>,
-    ) -> Self {
-        let flows = FlowsConfig {
-            allowed_cidrs: local_cidrs(&runtime.config()),
-            ..FlowsConfig::default()
-        };
+        published: watch::Sender<Arc<AdminSnapshot>>,
+        options: &crate::runtime::DaemonOptions,
+        rooms: Option<Arc<totem_server::RoomsActor>>,
+        stop: watch::Receiver<bool>,
+    ) -> std::io::Result<(Self, oneshot::Receiver<()>)> {
+        let books = published.borrow().books.clone();
         let mut registry = FlowRegistry::new(
-            flows,
+            FlowsConfig { allowed_cidrs: local_cidrs(&runtime.config()), ..Default::default() },
             runtime.vault().cloned(),
-            hue_pairer.unwrap_or_else(|| Arc::new(RealHuePairer)),
-            lutron_pairer.unwrap_or_else(|| Arc::new(RealLutronPairer)),
+            options.hue_pairer.clone().unwrap_or_else(|| Arc::new(RealHuePairer)),
+            options.lutron_pairer.clone().unwrap_or_else(|| Arc::new(RealLutronPairer)),
         );
-        // What was found before a restart is listed again at once, with its age, instead of
-        // an empty list until each device happens to announce itself again.
-        let found = FoundCache::load(
-            Some(runtime.config().daemon.data_dir.join(FOUND_FILE)),
-            chrono::Utc::now(),
-        );
-        for payload in found.entries.values() {
-            registry.record_candidate(payload);
-        }
-        Self {
-            inner: Arc::new(Inner {
-                runtime,
-                books: tokio::sync::Mutex::new(Books { base, managed }),
-                registry: StdMutex::new(registry),
-                found: StdMutex::new(found),
-                pairings: StdMutex::new(BTreeMap::new()),
-                certificates: certificates
-                    .unwrap_or_else(|| Arc::new(crate::cert_pin::RealCertificateLearner)),
-                rooms: std::sync::OnceLock::new(),
-            }),
-        }
+        let certificates = options.certificate_learner.clone()
+            .unwrap_or_else(|| Arc::new(crate::cert_pin::RealCertificateLearner));
+        let (commands, inbox) = mpsc::channel(64);
+        let mailbox = commands.downgrade();
+        let mut snapshots = published.subscribe();
+        let handle = tokio::runtime::Handle::current();
+        let worker = runtime.clone();
+        // File, vault and plugin operations are synchronous. Keep them ordered on one
+        // dedicated thread, leaving both Tokio workers and the blocking pool free.
+        let (done, finished) = oneshot::channel();
+        std::thread::Builder::new().name("integration-admin".into()).spawn(move || {
+            let found = FoundCache::load(books.base.daemon.data_dir.join(FOUND_FILE), &mut registry);
+            let actor = AdminActor {
+                runtime: worker, books, published, registry, found, certificates, rooms, stop,
+                pairings: BTreeMap::new(), pending: tokio::task::JoinSet::new(), commands: mailbox,
+            };
+            handle.block_on(actor.run(inbox));
+            let _ = done.send(());
+        })?;
+        // Include discoveries kept across restarts in the first HTTP response.
+        snapshots.changed().await.map_err(std::io::Error::other)?;
+        Ok((Self { commands, snapshots, runtime }, finished))
     }
 
-    /// Keeps the person's rooms and device names with a device renamed in its integration's
-    /// settings, in `rooms`.
-    #[must_use]
-    pub(crate) fn with_rooms(self, rooms: Option<Arc<crate::rooms::HubRooms>>) -> Self {
-        if let Some(rooms) = rooms {
-            let _ = self.inner.rooms.set(rooms);
-        }
-        self
+    async fn request<T>(&self, command: impl FnOnce(Reply<T>) -> AdminCmd) -> AdminResult<T> {
+        let (reply, result) = oneshot::channel();
+        self.commands.send(command(reply)).await.map_err(internal)?;
+        result.await.map_err(internal)?
     }
 
-    /// The handle [`FoundWatcher`] feeds.
-    pub fn found_sink(&self) -> FoundSink {
-        FoundSink {
-            inner: Arc::clone(&self.inner),
+    async fn read<T: Send + 'static>(
+        &self,
+        read: impl Fn(&AdminSnapshot, &IntegrationRuntime) -> AdminResult<T> + Send + 'static,
+    ) -> AdminResult<T> {
+        let snapshots = self.snapshots.clone();
+        let runtime = self.runtime.clone();
+        tokio::task::spawn_blocking(move || loop {
+            let snapshot = snapshots.borrow().clone();
+            let result = read(&snapshot, &runtime);
+            // A rollback can restore the same config and clear editing before
+            // this read returns. Retry that race, but not a discovery update.
+            let current = snapshots.borrow();
+            if Arc::ptr_eq(&snapshot.config, &current.config) && snapshot.edit_epoch == current.edit_epoch {
+                return result;
+            }
+        }).await.map_err(internal)?
+    }
+}
+
+impl AdminActor {
+    fn publish(&self) {
+        let candidates = self.registry.list(&root(), &SetupFlowListRequest::default())
+            .discovered_candidates.into_iter().filter_map(|candidate| {
+                Some((self.found.entries.get(&candidate.fingerprint)?.expires_at, candidate))
+            }).collect();
+        let edit_epoch = self.published.borrow().edit_epoch;
+        self.published.send_replace(Arc::new(AdminSnapshot {
+            books: self.books.clone(), config: self.runtime.config(), candidates, editing: None, edit_epoch,
+        }));
+    }
+
+    fn reply_edit<T>(&self, tx: Reply<T>, result: AdminResult<T>) {
+        // Built-ins publish their new config before the first start attempt.
+        // Clear the saved view on rollback and plugin edits before replying.
+        if self.published.borrow().editing.is_some() {
+            self.publish();
         }
+        let _ = tx.send(result);
+    }
+
+    async fn run(mut self, mut inbox: mpsc::Receiver<AdminCmd>) {
+        self.publish();
+        let mut stop = self.stop.clone();
+        loop {
+            let command = tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                Some(_) = self.pending.join_next(), if !self.pending.is_empty() => continue,
+                command = inbox.recv() => command,
+            };
+            let Some(command) = command else { break };
+            // Keep the last committed view while a change is updating the
+            // vault, files and runtime. No secret values enter the snapshot.
+            if let AdminCmd::Change(id, ..) | AdminCmd::Remove(id, ..) = &command {
+                let snapshot = self.published.borrow().clone();
+                if let Ok(settings) = snapshot.settings(&self.runtime, id) {
+                    drop(snapshot);
+                    self.published.send_modify(|s| {
+                        let view = Arc::make_mut(s);
+                        view.edit_epoch = view.edit_epoch.wrapping_add(1);
+                        view.editing = Some(settings);
+                    });
+                }
+            }
+            match command {
+                AdminCmd::Add(id, request, tx) => _ = tx.send(self.form_add(&id, request).await),
+                AdminCmd::Change(id, request, tx) => {
+                    let result = self.change(&id, request).await;
+                    self.reply_edit(tx, result);
+                }
+                AdminCmd::Remove(id, tx) => {
+                    let result = self.remove(&id).await;
+                    self.reply_edit(tx, result);
+                }
+                AdminCmd::Start(id, request, tx) => _ = tx.send(self.start_pairing(&id, request).await),
+                AdminCmd::Pairing(id, tx) => _ = tx.send(self.pairing(&id)),
+                AdminCmd::Continue(id, request, tx) => _ = tx.send(self.continue_pairing(&id, request)),
+                AdminCmd::Cancel(id, tx) => _ = tx.send(self.cancel_pairing(&id)),
+                AdminCmd::Completed(id, flow, outcome) => {
+                    let step = self.registry.complete_pairing(&flow, *outcome);
+                    self.finish_pairing(&id, step).await;
+                }
+                AdminCmd::Found(payload) => {
+                    if let Some(candidate) = self.registry.record_candidate(&payload) {
+                        self.found.found(candidate.fingerprint, *payload);
+                        self.publish();
+                    }
+                }
+                AdminCmd::Lost(id) => {
+                    self.registry.forget_candidate(&id);
+                    self.found.lost(&id);
+                    self.publish();
+                }
+            }
+        }
+        drop(inbox);
+        self.pending.shutdown().await;
     }
 }
 
@@ -765,17 +833,16 @@ fn root() -> PrincipalId {
     PrincipalId::root()
 }
 
-impl Inner {
+impl AdminActor {
     fn watch_only(config: &DaemonConfig) -> bool {
         config.daemon.safety_profile == SafetyProfile::SideBySideReadonly
     }
 
     /// The installed plugin `id`, after looking for any installed since the last look. A plugin
     /// whose id a set-up built-in integration has is never loaded.
-    fn plugin(&self, books: &Books, id: &str) -> Option<Arc<crate::plugins::Installed>> {
-        let plugins = self.runtime.plugins();
-        plugins.scan(&|id| managed::has_section(&books.base, id) || books.managed.contains_key(id));
-        plugins.get(id)
+    fn plugin(&self, id: &str) -> Option<Arc<crate::plugins::Installed>> {
+        self.books.scan(self.runtime.plugins());
+        self.runtime.plugins().get(id)
     }
 
     fn vault(&self) -> Option<Arc<VaultStore>> {
@@ -806,22 +873,8 @@ impl Inner {
         let Some(found) = found else {
             return;
         };
-        let config = self.runtime.config();
-        let cidrs = local_cidrs(&config);
-        let candidates = self
-            .registry
-            .lock()
-            .map(|registry| {
-                registry
-                    .list(&root(), &SetupFlowListRequest::default())
-                    .discovered_candidates
-            })
-            .unwrap_or_default();
-        let Some(item) = candidates
-            .iter()
-            .filter(|candidate| found_id(&candidate.fingerprint) == found)
-            .find_map(|candidate| found_item(candidate, &config, &cidrs))
-        else {
+        let snapshot = self.published.borrow().clone();
+        let Some(item) = snapshot.found_items().find(|item| item.found_id == found) else {
             return;
         };
         if item.integration != id {
@@ -863,7 +916,7 @@ impl Inner {
     ///
     /// `saved` holds the handles already in use (a change that leaves a secret out keeps it).
     fn secret_handles(
-        &self,
+        &mut self,
         spec: &Spec,
         values: &Validated,
         saved: &BTreeMap<String, String>,
@@ -878,21 +931,8 @@ impl Inner {
                     .map(|(key, handle)| (key.clone(), handle.clone()))
                     .collect();
                 for key in values.secrets.keys() {
-                    let vault = self.vault().ok_or_else(vault_off)?;
                     let target = catalog::secret_target(spec.id, key)
                         .ok_or_else(|| internal(format!("no vault place for {key}")))?;
-                    let value = catalog::secret_value(spec, key, values)
-                        .ok_or_else(|| internal(format!("no value for {key}")))?;
-                    totem_adapter_setup::seal_secret(
-                        &Some(vault),
-                        &target.owner,
-                        &target.name,
-                        catalog::secret_host(key, values).into_iter().collect(),
-                        SecretKind::StaticToken,
-                        value,
-                        true,
-                    )
-                    .map_err(|problem| not_kept(&self.vault_folder(), problem))?;
                     handles.insert(key.clone(), target.handle);
                 }
                 Ok(handles)
@@ -906,7 +946,7 @@ impl Inner {
 
     /// Runs a guided-setup flow in one call: it checks the values again and seals secrets.
     fn run_flow(
-        &self,
+        &mut self,
         spec: &Spec,
         kind: SetupFlowKind,
         values: &Validated,
@@ -972,8 +1012,26 @@ impl Inner {
                 return Err(internal("this integration is not added by a form"));
             }
         }
-        let mut registry = self.registry.lock().map_err(|_| internal("setup engine lock"))?;
-        let started = registry.start(
+        let step = self.start_flow(spec, kind, first)?;
+        let completed = if step.status == SetupFlowStatus::Completed {
+            step
+        } else {
+            let result = self.submit(spec, step.flow_id, second)?;
+            if result.status != SetupFlowStatus::Completed {
+                self.cancel_flow(result.flow_id);
+                return Err(internal("guided setup did not finish"));
+            }
+            result
+        };
+        let mut handles = BTreeMap::new();
+        if let (Some(key), Some(handle)) = (secret_key, completed.vault_handles.into_iter().next()) {
+            handles.insert(key.to_string(), handle);
+        }
+        Ok(handles)
+    }
+
+    fn start_flow(&mut self, spec: &Spec, kind: SetupFlowKind, inputs: BTreeMap<String, Value>) -> AdminResult<SetupFlowSnapshot> {
+        let started = self.registry.start(
             &root(),
             &SetupFlowStartRequest {
                 flow_kind: Some(kind),
@@ -981,46 +1039,18 @@ impl Inner {
                 label: Some(spec.id.to_string()),
             },
         );
-        let flow_id = started
-            .flow_id
-            .clone()
-            .ok_or_else(|| internal(started.error.clone().unwrap_or_default()))?;
-        let outcome = (|| {
-            for inputs in [first, second] {
-                let step = registry.begin_step(
-                    &root(),
-                    &SetupFlowStepRequest {
-                        flow_id: flow_id.clone(),
-                        action: StepAction::Submit,
-                        inputs,
-                    },
-                );
-                let snapshot = step_snapshot(spec, &step)?;
-                if snapshot.status == SetupFlowStatus::Completed {
-                    return Ok(snapshot.vault_handles);
-                }
-            }
-            Err(internal("guided setup did not finish"))
-        })();
-        if outcome.is_err() {
-            let _ = registry.begin_step(
-                &root(),
-                &SetupFlowStepRequest {
-                    flow_id,
-                    action: StepAction::Cancel,
-                    inputs: BTreeMap::new(),
-                },
-            );
-        }
-        let sealed = outcome?;
-        let mut handles = BTreeMap::new();
-        if let (Some(key), Some(handle)) = (secret_key, sealed.first()) {
-            handles.insert(key.to_string(), handle.clone());
-        }
-        Ok(handles)
+        let id = started.flow_id.ok_or_else(|| internal(started.error.unwrap_or_default()))?;
+        self.submit(spec, id, inputs)
     }
 
-    /// Writes the saved file, swaps the configuration and (re)starts or stops the integration.
+    fn submit(&mut self, spec: &Spec, flow_id: String, inputs: BTreeMap<String, Value>) -> AdminResult<SetupFlowSnapshot> {
+        let step = self.registry.begin_step(
+            &root(),
+            &SetupFlowStepRequest { flow_id: flow_id.clone(), action: StepAction::Submit, inputs },
+        );
+        step_snapshot(spec, step).inspect_err(|_| self.cancel_flow(flow_id))
+    }
+
     /// Saves, for every Bambu printer, the certificate it showed the first time the hub reached
     /// it: kept from the current settings for the same printer at the same address, learned
     /// with one connection otherwise. A printer the hub cannot reach is not added.
@@ -1045,6 +1075,7 @@ impl Inner {
         let Some(toml::Value::Array(printers)) = section.get_mut("printers") else {
             return Ok(section);
         };
+        let mut stop = self.stop.clone();
         for printer in printers.iter_mut() {
             let Some(table) = printer.as_table_mut() else {
                 continue;
@@ -1063,7 +1094,11 @@ impl Inner {
                 .unwrap_or_default();
             let pin = match crate::cert_pin::saved_pin(&saved, &host, &serial) {
                 Some(pin) => pin.to_string(),
-                None => self.certificates.learn(&host, port, &cidrs).await.map_err(|problem| {
+                None => tokio::select! {
+                    biased;
+                    _ = stop.changed() => return Err(internal("hub stopping")),
+                    result = self.certificates.learn(&host, port, &cidrs) => result,
+                }.map_err(|problem| {
                     tracing::debug!(host = %host, error = %problem, "could not learn the printer's certificate");
                     err(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -1081,8 +1116,7 @@ impl Inner {
     }
 
     async fn apply(
-        &self,
-        books: &mut Books,
+        &mut self,
         spec: &Spec,
         values: &Validated,
         handles: &BTreeMap<String, String>,
@@ -1113,15 +1147,30 @@ impl Inner {
         if enabled && Self::watch_only(&candidate) && crate::config::first_write_adapter_section(&candidate).is_some() {
             return Err(watch_only());
         }
-        let kept = managed::write_file(&current.daemon.data_dir, id, &contents)
-            .map_err(|problem| not_kept(&current.daemon.data_dir, problem))?;
+        let mut undo = Vec::new();
+        let kept = self.store_secrets(spec, values, handles, &mut undo).and_then(|()| {
+            Arc::make_mut(&mut self.books).known.write_file(&current.daemon.data_dir, id, &contents)
+                .map_err(|problem| not_kept(&current.daemon.data_dir, problem))
+        }).inspect_err(|_| {
+            if let Some(vault) = self.vault() {
+                for (owner, name, prior) in undo.into_iter().rev() {
+                    let result = match prior {
+                        Some(entry) => vault.put(entry),
+                        None => vault.delete(&owner, &name).map(|_| ()),
+                    };
+                    if let Err(problem) = result {
+                        tracing::warn!("Could not put back a saved secret: {problem}");
+                    }
+                }
+            }
+        })?;
         self.runtime.stop(id).await;
         // Whatever it mounted goes with it: a device the new settings leave out is not left
         // listed, and a turned-off integration lists nothing. The devices that stay (renamed
         // or not: a rename keeps a device's id) mount again with the same ids when it starts.
         self.runtime.retire_things(id);
         self.runtime.swap_config(candidate);
-        books.managed.insert(
+        Arc::make_mut(&mut self.books).managed.insert(
             id.to_string(),
             ManagedEntry {
                 enabled,
@@ -1129,12 +1178,13 @@ impl Inner {
                 names: values.names.clone(),
             },
         );
+        self.publish();
         let status = if enabled {
             self.runtime.spawn(id);
             self.runtime.first_status(id, FIRST_STATUS_WAIT).await
         } else {
             self.runtime.set_status(id, IntegrationState::Stopped, None);
-            self.runtime.first_status(id, Duration::ZERO).await
+            self.runtime.status(id)
         }
         .unwrap_or_else(|| IntegrationStatus::starting(id, crate::supervise::now_ms()));
         tracing::info!(
@@ -1154,100 +1204,75 @@ impl Inner {
         })
     }
 
-    /// Binds each kept secret to the address its device has now. A saved password or key
-    /// follows its device through any change of its settings: a device given a new address
-    /// on the home network keeps using it there, rather than failing on the old binding.
-    /// Returns the entries as they were, to put back if the new settings are not used.
-    fn rebind_secrets(
+    // Only after certificate and section validation may the live vault change.
+    // Remember both overwritten entries and previously empty slots until the
+    // managed file commits, including replacements at an unchanged handle.
+    fn store_secrets(
         &self,
         spec: &Spec,
         values: &Validated,
         handles: &BTreeMap<String, String>,
-    ) -> AdminResult<Vec<SecretEntry>> {
-        let mut before = Vec::new();
-        let Some(vault) = self.vault() else {
-            return Ok(before);
-        };
+        undo: &mut Vec<(PrincipalId, String, Option<SecretEntry>)>,
+    ) -> AdminResult<()> {
         if spec.engine != Engine::Generic {
-            return Ok(before);
+            return Ok(());
         }
-        for (key, handle) in handles.iter().filter(|(key, _)| !values.secrets.contains_key(*key)) {
-            let Some(host) = catalog::secret_host(key, values) else {
+        let Some(vault) = self.vault() else {
+            return Ok(());
+        };
+        for (key, handle) in handles {
+            let host = catalog::secret_host(key, values);
+            let Some((owner, name)) = Self::secret_place(spec.id, key, handle) else {
+                if values.secrets.contains_key(key) {
+                    return Err(internal(format!("no vault place for {key}")));
+                }
                 continue;
             };
-            for (owner, name) in Self::secret_places(spec.id, key, handle) {
-                let Ok(Some(entry)) = vault.get(&owner, &name) else {
-                    continue;
-                };
-                if entry.metadata.allows_host(&host) {
+            let prior = vault.get(&owner, &name).map_err(|e| not_kept(&self.vault_folder(), e))?;
+            let entry = if values.secrets.contains_key(key) {
+                let value = catalog::secret_value(spec, key, values)
+                    .ok_or_else(|| internal(format!("no value for {key}")))?;
+                SecretEntry::new(owner.clone(), &name, host.into_iter().collect(),
+                    SecretKind::StaticToken, SecretValue::new(value.as_bytes()), None)
+            } else {
+                let (Some(old), Some(host)) = (&prior, host) else { continue };
+                if old.metadata.allows_host(&host) {
                     continue;
                 }
-                let moved = SecretEntry::new(
-                    owner,
-                    name,
-                    vec![host.clone()],
-                    entry.metadata.kind.clone(),
-                    entry.value.clone(),
-                    entry.metadata.expires_at,
-                );
-                if let Err(problem) = vault.put(moved) {
-                    self.restore_secrets(before);
-                    return Err(not_kept(&self.vault_folder(), problem));
-                }
-                before.push(entry);
-            }
+                SecretEntry::new(owner.clone(), &name, vec![host],
+                    old.metadata.kind.clone(), old.value.clone(), old.metadata.expires_at)
+            };
+            vault.put(entry).map_err(|e| not_kept(&self.vault_folder(), e))?;
+            undo.push((owner, name, prior));
         }
-        Ok(before)
-    }
-
-    /// Puts back secrets as [`Self::rebind_secrets`] found them.
-    fn restore_secrets(&self, before: Vec<SecretEntry>) {
-        let Some(vault) = self.vault() else {
-            return;
-        };
-        for entry in before {
-            if let Err(problem) = vault.put(entry) {
-                tracing::warn!("Could not put back a saved secret: {problem}");
-            }
-        }
+        Ok(())
     }
 
     /// Whether the secret saved at `key` under `handle` can be used: it is in the vault and,
     /// when its device has an address, it may be used there. A secret that cannot be used is
     /// never reported as saved, so the settings ask for it again.
-    fn secret_usable(&self, id: &str, key: &str, handle: &str, host: Option<&str>) -> bool {
-        let Some(vault) = self.vault() else {
+    fn secret_usable(runtime: &IntegrationRuntime, id: &str, key: &str, handle: &str, host: Option<&str>) -> bool {
+        let Some(vault) = runtime.vault() else {
             return true;
         };
-        let places = Self::secret_places(id, key, handle);
-        if places.is_empty() {
+        let Some((owner, name)) = Self::secret_place(id, key, handle) else {
             return true;
-        }
-        places.into_iter().any(|(owner, name)| match vault.get(&owner, &name) {
+        };
+        match vault.get(&owner, &name) {
             Ok(Some(entry)) => host.is_none_or(|host| entry.metadata.allows_host(host)),
             Ok(None) => false,
             // Unreadable now: say what the settings say rather than guess.
             Err(_) => true,
-        })
+        }
     }
 
     /// Where the secret saved at `key` under `handle` is sealed.
-    fn secret_places(id: &str, key: &str, handle: &str) -> Vec<(PrincipalId, String)> {
-        let mut places: Vec<(PrincipalId, String)> = Vec::new();
+    fn secret_place(id: &str, key: &str, handle: &str) -> Option<(PrincipalId, String)> {
         // A flat handle names no owner: the place it was sealed in follows from its key.
         match catalog::secret_target(id, key).filter(|target| target.handle == handle) {
-            Some(target) => {
-                if let Ok(owner) = PrincipalId::new(&target.owner) {
-                    places.push((owner, target.name));
-                }
-            }
-            None => {
-                if let Ok(place) = totem_adapter_setup::parse_vault_handle(handle) {
-                    places.push(place);
-                }
-            }
+            Some(target) => Some((PrincipalId::new(&target.owner).ok()?, target.name)),
+            None => totem_adapter_setup::parse_vault_handle(handle).ok(),
         }
-        places
     }
 
     /// Deletes vault secrets the hub sealed that the new settings no longer use.
@@ -1257,16 +1282,11 @@ impl Inner {
         };
         let kept: BTreeSet<&String> = keep.values().collect();
         for (key, handle) in old.iter().filter(|(_, handle)| !kept.contains(handle)) {
-            let mut places = Self::secret_places(id, key, handle);
+            let place = Self::secret_place(id, key, handle);
             // A Hue pairing also sealed the bridge's streaming key next to the app key.
-            if id == "hue" {
-                if let Some(stem) = handle.strip_suffix(".application_key") {
-                    if let Ok(place) = totem_adapter_setup::parse_vault_handle(&format!("{stem}.client_key")) {
-                        places.push(place);
-                    }
-                }
-            }
-            for (owner, name) in places {
+            let client = handle.strip_suffix(".application_key").filter(|_| id == "hue")
+                .and_then(|stem| totem_adapter_setup::parse_vault_handle(&format!("{stem}.client_key")).ok());
+            for (owner, name) in place.into_iter().chain(client) {
                 if let Err(problem) = vault.delete(&owner, &name) {
                     tracing::warn!(
                         "Could not delete a saved secret of {}: {problem}",
@@ -1277,18 +1297,14 @@ impl Inner {
         }
     }
 
-    async fn form_add(&self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
-        {
-            let books = self.books.lock().await;
-            if let Some(plugin) = self.plugin(&books, id) {
-                let watch = Self::watch_only(&self.runtime.config());
-                return crate::plugins::manage::add(&self.runtime, &plugin, request, watch).await;
-            }
+    async fn form_add(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        if let Some(plugin) = self.plugin(id) {
+            let watch = Self::watch_only(&self.runtime.config());
+            return crate::plugins::manage::add(&self.runtime, &plugin, request, watch).await;
         }
         let (spec, _) = spec_or_404(id)?;
-        let mut books = self.books.lock().await;
         let config = self.runtime.config();
-        Self::check_addable(&books, &config, &spec)?;
+        Self::check_addable(&self.books, &config, &spec)?;
         if spec.paired() {
             return Err(err(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1311,39 +1327,40 @@ impl Inner {
         if Self::needs_vault(&spec, &validated) && self.vault().is_none() {
             return Err(vault_off());
         }
-        let handles = self.secret_handles(&spec, &validated, &BTreeMap::new())?;
-        let result = self.apply(&mut books, &spec, &validated, &handles, true).await;
+        if !self.runtime.plugins().claim_builtin(spec.id) {
+            return Err(plugin_conflict());
+        }
+        let handles = self.secret_handles(&spec, &validated, &BTreeMap::new()).inspect_err(|_| {
+            self.runtime.plugins().release_builtin(spec.id);
+        })?;
+        let result = self.apply(&spec, &validated, &handles, true).await;
         if result.is_err() {
-            self.forget_secrets(spec.id, &handles, &BTreeMap::new());
+            self.runtime.plugins().release_builtin(spec.id);
+            if spec.engine != Engine::Generic {
+                self.forget_secrets(spec.id, &handles, &BTreeMap::new());
+            }
         }
         result
     }
 
-    async fn change(&self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
-        {
-            let books = self.books.lock().await;
-            if let Some(plugin) = self.plugin(&books, id) {
-                let watch = Self::watch_only(&self.runtime.config());
-                return crate::plugins::manage::change(&self.runtime, &plugin, request, watch).await;
-            }
+    async fn change(&mut self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
+        if let Some(plugin) = self.plugin(id) {
+            let watch = Self::watch_only(&self.runtime.config());
+            return crate::plugins::manage::change(&self.runtime, &plugin, request, watch).await;
         }
         let (spec, id) = settings_spec(id)?;
-        let mut books = self.books.lock().await;
-        if managed::has_section(&books.base, id) {
+        if managed::has_section(&self.books.base, id) {
             return Err(managed_by_config_file());
         }
         refuse_config_file(&spec)?;
-        if !books.managed.contains_key(id) {
-            return Err(not_added(id));
-        }
+        let saved_entry = self.books.managed.get(id).ok_or_else(|| not_added(id))?;
         if self.pairing_active(id) {
             return Err(pairing_in_progress(id));
         }
         let config = self.runtime.config();
         let mut saved = catalog::values_from_config(id, &config).unwrap_or_default();
-        let names = books.managed.get(id).map(|entry| entry.names.clone()).unwrap_or_default();
-        catalog::with_typed_names(&mut saved, &names);
-        let enabled = request.enabled.unwrap_or(saved.enabled || books.managed.get(id).is_some_and(|entry| entry.problem.is_some()));
+        catalog::with_typed_names(&mut saved, &saved_entry.names);
+        let enabled = request.enabled.unwrap_or(saved.enabled || saved_entry.problem.is_some());
         if enabled && Self::watch_only(&config) && spec.controls_devices {
             return Err(watch_only());
         }
@@ -1389,35 +1406,21 @@ impl Inner {
         } else {
             self.secret_handles(&spec, &validated, &saved_handles)?
         };
-        let rebound = match self.rebind_secrets(&spec, &validated, &handles) {
-            Ok(rebound) => rebound,
-            Err(problem) => {
+        let response = self.apply(&spec, &validated, &handles, enabled).await.inspect_err(|_| {
+            if spec.engine != Engine::Generic {
                 self.forget_secrets(id, &handles, &saved.handles);
-                return Err(problem);
             }
-        };
-        let response = match self.apply(&mut books, &spec, &validated, &handles, enabled).await {
-            Ok(response) => response,
-            Err(problem) => {
-                // The saved settings still name the old secrets, bound as they were.
-                self.restore_secrets(rebound);
-                self.forget_secrets(id, &handles, &saved.handles);
-                return Err(problem);
-            }
-        };
+        })?;
         self.forget_secrets(id, &saved.handles, &handles);
         Ok(response)
     }
 
-    async fn remove(&self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
-        {
-            let books = self.books.lock().await;
-            if let Some(plugin) = self.plugin(&books, id) {
-                return crate::plugins::manage::remove(&self.runtime, &plugin).await;
-            }
+    async fn remove(&mut self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
+        if let Some(plugin) = self.plugin(id) {
+            return crate::plugins::manage::remove(&self.runtime, &plugin, self.rooms.as_deref()).await;
         }
         let (_, id) = spec_or_404(id)?;
-        let mut books = self.books.lock().await;
+        let books = &self.books;
         if managed::has_section(&books.base, id) {
             return Err(managed_by_config_file());
         }
@@ -1427,10 +1430,9 @@ impl Inner {
         self.cancel_pairings_for(id);
         let config = self.runtime.config();
         let saved = catalog::values_from_config(id, &config).unwrap_or_default();
-        self.runtime.stop(id).await;
-        let forgotten = self.runtime.unmount_things(id);
-        self.forget_layout_of(id, &forgotten).await;
-        managed::remove_file(&config.daemon.data_dir, id).map_err(|problem| not_kept(&config.daemon.data_dir, problem))?;
+        self.runtime.unmount_things(id, self.rooms.as_deref()).await;
+        Arc::make_mut(&mut self.books).known.remove_file(&config.daemon.data_dir, id)
+            .map_err(|problem| not_kept(&config.daemon.data_dir, problem))?;
         self.forget_secrets(id, &saved.handles, &BTreeMap::new());
         self.forget_pairing_slots(id, &config);
         let pairing_files: Vec<std::path::PathBuf> = match id {
@@ -1454,8 +1456,10 @@ impl Inner {
             }
         }
         self.runtime.swap_config(managed::without_section(&config, id));
-        books.managed.remove(id);
+        Arc::make_mut(&mut self.books).managed.remove(id);
+        self.publish();
         self.runtime.forget(id).await;
+        self.runtime.plugins().release_builtin(id);
         tracing::info!("{} was removed from the app or the totem command", display_name(id));
         Ok(RemovedIntegrationResponse {
             id: id.to_string(),
@@ -1506,196 +1510,91 @@ impl Inner {
         }
     }
 
-    /// Forgets the names and rooms the person gave the devices at `paths`, which belonged to
-    /// the integration `id` being removed: added again later, its devices are called what is
-    /// typed then. Undoing a removal is what backups are for.
-    async fn forget_layout_of(&self, id: &str, paths: &[totem_core::Path]) {
-        let Some(rooms) = self.rooms.get() else {
-            return;
-        };
-        let forgotten: std::collections::BTreeSet<&str> = paths.iter().map(totem_core::Path::as_str).collect();
-        let mut layout = match totem_server::RoomsStore::load(rooms.as_ref()).await {
-            Ok(layout) => layout,
-            Err(problem) => {
-                tracing::warn!("Could not forget the rooms and names of {}'s devices: {problem}", display_name(id));
-                return;
-            }
-        };
-        let before = (layout.device_rooms.len(), layout.device_names.len());
-        layout.device_rooms.retain(|path, _| !forgotten.contains(path.as_str()));
-        layout.device_names.retain(|path, _| !forgotten.contains(path.as_str()));
-        if before == (layout.device_rooms.len(), layout.device_names.len()) {
-            return;
-        }
-        if let Err(problem) = totem_server::RoomsStore::save(rooms.as_ref(), layout, &root()).await {
-            tracing::warn!("Could not forget the rooms and names of {}'s devices: {problem}", display_name(id));
-        }
-    }
-
     fn pairing_active(&self, id: &str) -> bool {
-        self.pairings.lock().is_ok_and(|pairings| {
-            pairings
-                .values()
-                .any(|session| session.integration == id && session.active() && session.expires_ms > crate::supervise::now_ms())
+        self.pairings.values().any(|session| {
+            session.integration == id && session.active() && session.expires_ms > crate::supervise::now_ms()
         })
     }
 
-    fn cancel_pairings_for(&self, id: &str) {
-        let flows: Vec<String> = self
-            .pairings
-            .lock()
-            .map(|mut pairings| {
-                pairings
-                    .values_mut()
-                    .filter(|session| session.integration == id && session.active())
-                    .filter_map(|session| {
-                        session.status = PairingState::Cancelled;
-                        session.flow_id.take()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for flow_id in flows {
-            self.cancel_flow(flow_id);
+    fn cancel_pairings_for(&mut self, id: &str) {
+        let ids: Vec<_> = self.pairings.iter()
+            .filter(|(_, session)| session.integration == id && session.active())
+            .map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            let _ = self.cancel_pairing(&id);
         }
     }
 
-    fn cancel_flow(&self, flow_id: String) {
-        if let Ok(mut registry) = self.registry.lock() {
-            let _ = registry.begin_step(
-                &root(),
-                &SetupFlowStepRequest {
-                    flow_id,
-                    action: StepAction::Cancel,
-                    inputs: BTreeMap::new(),
-                },
-            );
-        }
+    fn cancel_flow(&mut self, flow_id: String) {
+        self.registry.begin_step(
+            &root(),
+            &SetupFlowStepRequest { flow_id, action: StepAction::Cancel, inputs: BTreeMap::new() },
+        );
     }
 
     /// Starts a bridge's button pairing (Hue or Lutron) and moves it to the button step.
-    fn link_flow(&self, spec: &Spec, values: &Validated) -> AdminResult<String> {
+    fn link_flow(&mut self, spec: &Spec, values: &Validated) -> AdminResult<String> {
         let host = values.str("host").unwrap_or_default();
         let url_host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
-        let (kind, inputs) = match spec.engine {
-            Engine::LutronLink => {
-                // No certificate is asked for: the hub takes the one the bridge presents.
-                let mut inputs = BTreeMap::new();
-                inputs.insert("host".to_string(), json!(host));
-                (SetupFlowKind::LutronCaseta, inputs)
-            }
-            _ => {
-                let mut inputs = BTreeMap::new();
-                inputs.insert("base_url".to_string(), json!(format!("https://{url_host}")));
-                (SetupFlowKind::PhilipsHue, inputs)
-            }
+        let (kind, key, value) = match spec.engine {
+            Engine::LutronLink => (SetupFlowKind::LutronCaseta, "host", json!(host)),
+            _ => (SetupFlowKind::PhilipsHue, "base_url", json!(format!("https://{url_host}"))),
         };
-        let mut registry = self.registry.lock().map_err(|_| internal("setup engine lock"))?;
-        let started = registry.start(
-            &root(),
-            &SetupFlowStartRequest {
-                flow_kind: Some(kind),
-                candidate_fingerprint: None,
-                label: Some(spec.id.to_string()),
-            },
-        );
-        let flow_id = started
-            .flow_id
-            .clone()
-            .ok_or_else(|| internal(started.error.clone().unwrap_or_default()))?;
-        let step = registry.begin_step(
-            &root(),
-            &SetupFlowStepRequest {
-                flow_id: flow_id.clone(),
-                action: StepAction::Submit,
-                inputs,
-            },
-        );
-        match step_snapshot(spec, &step) {
-            Ok(_) => Ok(flow_id),
-            Err(problem) => {
-                drop(registry);
-                self.cancel_flow(flow_id);
-                Err(problem)
-            }
-        }
+        Ok(self.start_flow(spec, kind, BTreeMap::from([(key.to_string(), value)]))?.flow_id)
     }
 
-    async fn start_pairing(self: &Arc<Self>, id: &str, request: AddIntegrationRequest) -> AdminResult<PairingResponse> {
+    async fn start_pairing(&mut self, id: &str, request: AddIntegrationRequest) -> AdminResult<PairingResponse> {
         let (spec, id) = spec_or_404(id)?;
-        if !spec.paired() {
-            // Everything else is a form: add it now and report the pairing as done.
+        let (flow_id, values, done) = if spec.paired() {
+            let config = self.runtime.config();
+            Self::check_addable(&self.books, &config, &spec)?;
+            if self.pairing_active(id) {
+                return Err(pairing_in_progress(id));
+            }
+            if self.vault().is_none() {
+                return Err(vault_off());
+            }
+            let mut values = request.values;
+            self.prefill(id, &mut values, request.found_id.as_deref());
+            let validated = catalog::validate_values(
+                &spec,
+                &values,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &catalog::FormContext { local_cidrs: &local_cidrs(&config), serial_ports: &[] },
+            )
+            .map_err(field_error)?;
+            (Some(self.link_flow(&spec, &validated)?), validated, None)
+        } else {
             refuse_config_file(&spec)?;
             let added = self.form_add(id, request).await?;
-            let pairing_id = new_pairing_id();
-            let status = from_wire(&added.integration);
-            let session = PairingSession {
-                integration: id,
-                status: PairingState::Done,
-                flow_id: None,
-                values: Validated::default(),
-                expires_ms: crate::supervise::now_ms() + PAIRING_TTL_MS,
-                error: None,
-                done: Some(status),
-            };
-            let response = session.response(&pairing_id);
-            self.store_pairing(pairing_id, session);
-            return Ok(response);
-        }
-        let books = self.books.lock().await;
-        let config = self.runtime.config();
-        Self::check_addable(&books, &config, &spec)?;
-        if self.pairing_active(id) {
-            return Err(pairing_in_progress(id));
-        }
-        if self.vault().is_none() {
-            return Err(vault_off());
-        }
-        let mut values = request.values;
-        self.prefill(id, &mut values, request.found_id.as_deref());
-        let cidrs = local_cidrs(&config);
-        let validated = catalog::validate_values(
-            &spec,
-            &values,
-            &BTreeMap::new(),
-            &BTreeSet::new(),
-            &catalog::FormContext { local_cidrs: &cidrs, serial_ports: &[] },
-        )
-        .map_err(field_error)?;
-        drop(books);
-        let flow_id = self.link_flow(&spec, &validated)?;
+            (None, Validated::default(), Some(added.integration))
+        };
+        let now = crate::supervise::now_ms();
+        self.pairings.retain(|_, session| session.expires_ms > now || session.status == PairingState::Pairing);
         let pairing_id = new_pairing_id();
         let session = PairingSession {
             integration: id,
-            status: PairingState::Waiting,
-            flow_id: Some(flow_id),
-            values: validated,
-            expires_ms: crate::supervise::now_ms() + PAIRING_TTL_MS,
+            status: if done.is_some() { PairingState::Done } else { PairingState::Waiting },
+            flow_id,
+            values,
+            expires_ms: now + PAIRING_TTL_MS,
             error: None,
-            done: None,
+            done,
         };
         let response = session.response(&pairing_id);
-        self.store_pairing(pairing_id, session);
+        self.pairings.insert(pairing_id, session);
         Ok(response)
     }
 
-    fn store_pairing(&self, pairing_id: String, session: PairingSession) {
-        if let Ok(mut pairings) = self.pairings.lock() {
-            let now = crate::supervise::now_ms();
-            pairings.retain(|_, session| session.expires_ms > now || session.status == PairingState::Pairing);
-            pairings.insert(pairing_id, session);
-        }
-    }
-
-    fn pairing(&self, pairing_id: &str) -> AdminResult<PairingResponse> {
-        let mut pairings = self.pairings.lock().map_err(|_| internal("pairing lock"))?;
+    fn pairing(&mut self, pairing_id: &str) -> AdminResult<PairingResponse> {
+        let pairings = &mut self.pairings;
         let now = crate::supervise::now_ms();
         let expired = pairings
             .get(pairing_id)
             .is_some_and(|session| session.expires_ms <= now && session.status != PairingState::Pairing);
         if expired {
             if let Some(flow_id) = pairings.remove(pairing_id).and_then(|session| session.flow_id) {
-                drop(pairings);
                 self.cancel_flow(flow_id);
             }
             return Err(pairing_not_found());
@@ -1706,7 +1605,7 @@ impl Inner {
             .ok_or_else(pairing_not_found)
     }
 
-    fn continue_pairing(self: &Arc<Self>, pairing_id: &str, request: ContinuePairingRequest) -> AdminResult<PairingResponse> {
+    fn continue_pairing(&mut self, pairing_id: &str, request: ContinuePairingRequest) -> AdminResult<PairingResponse> {
         let current = self.pairing(pairing_id)?;
         if let Some(key) = request.values.keys().next() {
             return Err(err(
@@ -1721,8 +1620,7 @@ impl Inner {
             PairingState::Pairing => return Err(pairing_in_progress_any()),
             _ => return Ok(current),
         }
-        let mut pairings = self.pairings.lock().map_err(|_| internal("pairing lock"))?;
-        let session = pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
+        let session = self.pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
         let spec = catalog::spec(session.integration).ok_or_else(unknown_integration)?;
         let flow_id = session.flow_id.clone().ok_or_else(|| internal("pairing has no flow"))?;
         let mut inputs = BTreeMap::new();
@@ -1733,20 +1631,12 @@ impl Inner {
         };
         inputs.insert(confirm.to_string(), Value::Bool(true));
         inputs.insert("replace_existing".to_string(), Value::Bool(true));
-        let mut step = self
-            .registry
-            .lock()
-            .map_err(|_| internal("setup engine lock"))?
-            .begin_step(
-                &root(),
-                &SetupFlowStepRequest {
-                    flow_id: flow_id.clone(),
-                    action: StepAction::Submit,
-                    inputs,
-                },
-            );
+        let mut step = self.registry.begin_step(
+            &root(),
+            &SetupFlowStepRequest { flow_id: flow_id.clone(), action: StepAction::Submit, inputs },
+        );
         let Some(invocation) = step.pairing.take() else {
-            let problem = step_snapshot(&spec, &step).err();
+            let problem = step_snapshot(&spec, step).err();
             session.status = PairingState::Failed;
             session.error = Some(PairingProblem {
                 code: "pairing_failed".into(),
@@ -1757,39 +1647,36 @@ impl Inner {
             });
             return Ok(session.response(pairing_id));
         };
+        if !self.runtime.plugins().claim_builtin(session.integration) {
+            self.registry.abort_pairing(&flow_id);
+            return Err(plugin_conflict());
+        }
         session.status = PairingState::Pairing;
         session.error = None;
         let response = session.response(pairing_id);
-        drop(pairings);
-        let inner = Arc::clone(self);
+
         let pairing_id = pairing_id.to_string();
-        tokio::spawn(async move {
+        let commands = self.commands.clone();
+        self.pending.spawn(async move {
             let outcome = execute_pairing(invocation.call, invocation.cancel_rx).await;
-            let completed = inner
-                .registry
-                .lock()
-                .map(|mut registry| registry.complete_pairing(&flow_id, outcome))
-                .ok();
-            inner.finish_pairing(&pairing_id, completed).await;
+            if let Some(tx) = commands.upgrade() {
+                let _ = tx.send(AdminCmd::Completed(pairing_id, flow_id, Box::new(outcome))).await;
+            }
         });
         Ok(response)
     }
 
-    async fn finish_pairing(&self, pairing_id: &str, completed: Option<StepResponse>) {
-        let snapshot = completed.and_then(|response| response.snapshot);
-        let (integration, values) = match self.pairings.lock() {
-            Ok(pairings) => match pairings.get(pairing_id) {
-                Some(session) if session.status == PairingState::Pairing => {
-                    (session.integration, session.values.clone())
-                }
-                _ => return,
-            },
-            Err(_) => return,
+    async fn finish_pairing(&mut self, pairing_id: &str, completed: StepResponse) {
+        let snapshot = completed.snapshot;
+        let Some(session) = self.pairings.get(pairing_id).filter(|s| s.status == PairingState::Pairing) else {
+            return;
         };
+        let (integration, values) = (session.integration, session.values.clone());
         let Some(spec) = catalog::spec(integration) else {
             return;
         };
-        let outcome: Result<IntegrationStatus, PairingProblem> = match snapshot {
+        let problem = |err: AdminError| PairingProblem { code: err.code, message: err.message };
+        let outcome = match snapshot {
             Some(snapshot) if snapshot.status == SetupFlowStatus::Completed => {
                 let mut handles = BTreeMap::new();
                 for (suffix, key) in [
@@ -1802,49 +1689,35 @@ impl Inner {
                         handles.insert(key.to_string(), handle.clone());
                     }
                 }
-                let mut books = self.books.lock().await;
-                let config = self.runtime.config();
-                match Self::check_addable(&books, &config, &spec) {
-                    Err(problem) => Err(PairingProblem {
-                        code: problem.code,
-                        message: problem.message,
-                    }),
-                    Ok(()) => match self.apply(&mut books, &spec, &values, &handles, true).await {
-                        Ok(added) => Ok(from_wire(&added.integration)),
-                        Err(problem) => {
+                match Self::check_addable(&self.books, &self.runtime.config(), &spec) {
+                    Err(err) => Err(problem(err)),
+                    Ok(()) => self.apply(&spec, &values, &handles, true).await
+                        .map(|added| added.integration)
+                        .map_err(|err| {
                             self.forget_secrets(integration, &handles, &BTreeMap::new());
-                            Err(PairingProblem {
-                                code: problem.code,
-                                message: problem.message,
-                            })
-                        }
-                    },
+                            problem(err)
+                        }),
                 }
             }
-            Some(snapshot) if snapshot.status == SetupFlowStatus::Cancelled => return,
-            Some(snapshot) => {
-                let raw = snapshot.error.unwrap_or_default();
+            snapshot => {
+                let raw = snapshot.and_then(|s| s.error).unwrap_or_default();
                 tracing::debug!(error = %raw, "pairing did not finish");
                 if missed_the_button(spec.engine, &raw) {
                     // Ready for another press: a fresh flow waiting on the button step.
                     match self.link_flow(&spec, &values) {
                         Ok(flow_id) => {
-                            if let Ok(mut pairings) = self.pairings.lock() {
-                                if let Some(session) = pairings.get_mut(pairing_id) {
-                                    session.status = PairingState::Waiting;
-                                    session.flow_id = Some(flow_id);
-                                    session.error = Some(PairingProblem {
-                                        code: "button_not_pressed".into(),
-                                        message: pairing_words(spec.engine).0.into(),
-                                    });
-                                }
+                            self.runtime.plugins().release_builtin(integration);
+                            if let Some(session) = self.pairings.get_mut(pairing_id) {
+                                session.status = PairingState::Waiting;
+                                session.flow_id = Some(flow_id);
+                                session.error = Some(PairingProblem {
+                                    code: "button_not_pressed".into(),
+                                    message: pairing_words(spec.engine).0.into(),
+                                });
                             }
                             return;
                         }
-                        Err(problem) => Err(PairingProblem {
-                            code: problem.code,
-                            message: problem.message,
-                        }),
+                        Err(err) => Err(problem(err)),
                     }
                 } else {
                     Err(PairingProblem {
@@ -1853,33 +1726,30 @@ impl Inner {
                     })
                 }
             }
-            None => Err(PairingProblem {
-                code: "pairing_failed".into(),
-                message: pairing_words(spec.engine).1.into(),
-            }),
         };
-        if let Ok(mut pairings) = self.pairings.lock() {
-            if let Some(session) = pairings.get_mut(pairing_id) {
-                session.flow_id = None;
-                match outcome {
-                    Ok(status) => {
-                        session.status = PairingState::Done;
-                        session.done = Some(status);
-                        session.error = None;
-                    }
-                    Err(problem) => {
-                        session.status = PairingState::Failed;
-                        session.error = Some(problem);
-                    }
+        if let Some(session) = self.pairings.get_mut(pairing_id) {
+            session.flow_id = None;
+            match outcome {
+                Ok(status) => {
+                    session.status = PairingState::Done;
+                    session.done = Some(status);
+                    session.error = None;
+                }
+                Err(problem) => {
+                    self.runtime.plugins().release_builtin(integration);
+                    session.status = PairingState::Failed;
+                    session.error = Some(problem);
                 }
             }
         }
     }
 
-    fn cancel_pairing(&self, pairing_id: &str) -> AdminResult<PairingResponse> {
-        let mut pairings = self.pairings.lock().map_err(|_| internal("pairing lock"))?;
-        let session = pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
+    fn cancel_pairing(&mut self, pairing_id: &str) -> AdminResult<PairingResponse> {
+        let session = self.pairings.get_mut(pairing_id).ok_or_else(pairing_not_found)?;
         let flow = if session.active() {
+            if session.status == PairingState::Pairing {
+                self.runtime.plugins().release_builtin(session.integration);
+            }
             session.status = PairingState::Cancelled;
             session.error = None;
             session.flow_id.take()
@@ -1887,12 +1757,16 @@ impl Inner {
             None
         };
         let response = session.response(pairing_id);
-        drop(pairings);
+
         if let Some(flow_id) = flow {
             self.cancel_flow(flow_id);
         }
         Ok(response)
     }
+}
+
+fn plugin_conflict() -> AdminError {
+    err(StatusCode::CONFLICT, "already_added", "A plugin has this name. Reload the catalog and try again.")
 }
 
 fn pairing_in_progress(id: &str) -> AdminError {
@@ -1911,51 +1785,30 @@ fn pairing_in_progress_any() -> AdminError {
     )
 }
 
-fn from_wire(status: &totem_protocol::IntegrationStatus) -> IntegrationStatus {
-    IntegrationStatus {
-        id: status.id.clone(),
-        name: status.name.clone(),
-        state: match status.state {
-            totem_protocol::IntegrationState::Running => IntegrationState::Running,
-            totem_protocol::IntegrationState::Failed => IntegrationState::Failed,
-            totem_protocol::IntegrationState::Retrying => IntegrationState::Retrying,
-            totem_protocol::IntegrationState::Stopped => IntegrationState::Stopped,
-            totem_protocol::IntegrationState::Starting | totem_protocol::IntegrationState::Unknown => {
-                IntegrationState::Starting
-            }
-        },
-        message: status.message.clone(),
-        since_ms: status.since_ms,
-        retry_at_ms: status.retry_at_ms,
-    }
-}
-
 fn new_pairing_id() -> String {
     let simple = uuid::Uuid::now_v7().simple().to_string();
     format!("p_{}", &simple[simple.len() - 12..])
 }
 
 /// Reads a guided-setup answer: the snapshot, or the field error it carries.
-fn step_snapshot(spec: &Spec, step: &StepResponse) -> AdminResult<totem_adapter_setup::SetupFlowSnapshot> {
-    match &step.snapshot {
+fn step_snapshot(spec: &Spec, step: StepResponse) -> AdminResult<SetupFlowSnapshot> {
+    match step.snapshot {
         Some(snapshot) => match (&snapshot.error, snapshot.status) {
             (Some(problem), _) => Err(flow_error(spec, problem)),
             (None, SetupFlowStatus::Failed | SetupFlowStatus::Cancelled) => {
                 Err(flow_error(spec, ""))
             }
-            (None, _) => Ok(snapshot.clone()),
+            (None, _) => Ok(snapshot),
         },
         None => Err(flow_error(spec, step.error.as_deref().unwrap_or_default())),
     }
 }
 
-#[async_trait]
-impl IntegrationAdmin for HubIntegrationAdmin {
-    async fn catalog(&self) -> AdminResult<CatalogResponse> {
-        let books = self.inner.books.lock().await;
-        let config = self.inner.runtime.config();
-        let watch = Inner::watch_only(&config);
-        let ports = offered_serial_ports(&config);
+impl AdminSnapshot {
+    fn catalog(&self, runtime: &IntegrationRuntime) -> AdminResult<CatalogResponse> {
+        let books = &self.books;
+        let watch = AdminActor::watch_only(&self.config);
+        let ports = offered_serial_ports(&self.config);
         let integrations = catalog::catalog_ids()
             .filter_map(catalog::spec)
             .map(|spec| {
@@ -1990,8 +1843,8 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             .collect::<Vec<CatalogEntry>>();
         // Installed plugins, each with the form its manifest derives. A plugin with the id of a
         // built-in device integration that is not set up takes its place.
-        let plugins = self.inner.runtime.plugins();
-        plugins.scan(&|id| managed::has_section(&books.base, id) || books.managed.contains_key(id));
+        let plugins = runtime.plugins();
+        books.scan(plugins);
         let installed = plugins.all();
         let mut integrations: Vec<CatalogEntry> = integrations
             .into_iter()
@@ -2008,90 +1861,43 @@ impl IntegrationAdmin for HubIntegrationAdmin {
         Ok(CatalogResponse { integrations })
     }
 
-    async fn found(&self) -> AdminResult<FoundResponse> {
-        let config = self.inner.runtime.config();
-        let cidrs = local_cidrs(&config);
-        let candidates = self
-            .inner
-            .registry
-            .lock()
-            .map(|mut registry| {
-                let expired = self
-                    .inner
-                    .found
-                    .lock()
-                    .map(|mut cache| cache.expire(chrono::Utc::now()))
-                    .unwrap_or_default();
-                for fingerprint in expired {
-                    registry.forget_candidate(&fingerprint);
-                }
-                registry
-                    .list(&root(), &SetupFlowListRequest::default())
-                    .discovered_candidates
-            })
-            .unwrap_or_default();
-        let mut found: Vec<FoundItem> = candidates
-            .iter()
-            .filter_map(|candidate| found_item(candidate, &config, &cidrs))
-            .collect();
-        found.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms).then_with(|| a.found_id.cmp(&b.found_id)));
-        found.dedup_by(|a, b| a.found_id == b.found_id);
-        Ok(FoundResponse {
-            found: one_per_device(found),
-        })
-    }
-
-    async fn settings(&self, id: &str) -> AdminResult<IntegrationSettings> {
-        {
-            let books = self.inner.books.lock().await;
-            if let Some(plugin) = self.inner.plugin(&books, id) {
-                return crate::plugins::manage::settings(&self.inner.runtime, &plugin);
-            }
+    fn settings(&self, runtime: &IntegrationRuntime, id: &str) -> AdminResult<IntegrationSettings> {
+        if let Some(saved) = self.editing.as_ref().filter(|saved| saved.id == id) {
+            return Ok(saved.clone());
         }
-        let config = self.inner.runtime.config();
-        // A part of the hub has no form: its settings are what totem.toml says, none here.
+        let books = &self.books;
+        books.scan(runtime.plugins());
+        if let Some(plugin) = runtime.plugins().get(id) {
+            return crate::plugins::manage::settings(runtime, &plugin);
+        }
+        let config = &self.config;
+        let no_form = |id: &'static str, enabled| Ok(IntegrationSettings {
+            id: id.to_owned(),
+            source: SettingsSource::ConfigFile,
+            enabled,
+            values: FieldValues::new(),
+            secrets: BTreeMap::new(),
+        });
         if let Some(part) = hub_part(id) {
-            let running = self
-                .inner
-                .runtime
-                .first_status(part, Duration::ZERO)
-                .await
-                .is_some_and(|status| status.state != IntegrationState::Stopped);
-            return Ok(IntegrationSettings {
-                id: part.to_owned(),
-                source: SettingsSource::ConfigFile,
-                enabled: running,
-                values: FieldValues::new(),
-                secrets: BTreeMap::new(),
-            });
+            return no_form(part, runtime.status(part).is_some_and(|status| status.state != IntegrationState::Stopped));
         }
         let (spec, id) = spec_or_404(id)?;
-        let books = self.inner.books.lock().await;
         let source = if managed::has_section(&books.base, id) {
             SettingsSource::ConfigFile
         } else if books.managed.contains_key(id) {
             SettingsSource::App
         } else if !spec.addable() {
             // Only totem.toml can set it up; when it is there, the hub runs it.
-            let status = self.inner.runtime.first_status(id, Duration::ZERO).await;
-            let Some(status) = status else {
-                return Err(not_added(id));
-            };
-            return Ok(IntegrationSettings {
-                id: id.to_string(),
-                source: SettingsSource::ConfigFile,
-                enabled: status.state != IntegrationState::Stopped,
-                values: FieldValues::new(),
-                secrets: BTreeMap::new(),
-            });
+            let status = runtime.status(id).ok_or_else(|| not_added(id))?;
+            return no_form(id, status.state != IntegrationState::Stopped);
         } else {
             return Err(not_added(id));
         };
-        let mut saved = catalog::values_from_config(id, &config).unwrap_or_default();
+        let mut saved = catalog::values_from_config(id, config).unwrap_or_default();
         let names = books.managed.get(id).map(|entry| entry.names.clone()).unwrap_or_default();
         catalog::with_typed_names(&mut saved, &names);
         let enabled = match source {
-            SettingsSource::ConfigFile => managed::section_enabled(&config, id),
+            SettingsSource::ConfigFile => managed::section_enabled(config, id),
             SettingsSource::App => saved.enabled,
         };
         let mut values: FieldValues = saved
@@ -2102,7 +1908,7 @@ impl IntegrationAdmin for HubIntegrationAdmin {
         // Every helper is listed, also those the form does not make (written in totem.toml):
         // read-only here, never sent back as settings to change.
         if id == "helpers" {
-            values.extend(catalog::helpers_beyond_the_form(&config));
+            values.extend(catalog::helpers_beyond_the_form(config));
         }
         // A secret counts as saved only while it can be used: in the vault, and allowed at the
         // address its device has.
@@ -2111,7 +1917,7 @@ impl IntegrationAdmin for HubIntegrationAdmin {
                 && saved
                     .handles
                     .get(key)
-                    .is_none_or(|handle| self.inner.secret_usable(id, key, handle, host))
+                    .is_none_or(|handle| AdminActor::secret_usable(runtime, id, key, handle, host))
         };
         // The guided setups bind what they seal their own way; only the hub's own sealing is
         // checked against the address.
@@ -2165,100 +1971,110 @@ impl IntegrationAdmin for HubIntegrationAdmin {
             secrets,
         })
     }
+}
+
+#[async_trait]
+impl IntegrationAdmin for HubIntegrationAdmin {
+    async fn catalog(&self) -> AdminResult<CatalogResponse> {
+        self.read(AdminSnapshot::catalog).await
+    }
+
+    async fn settings(&self, id: &str) -> AdminResult<IntegrationSettings> {
+        let id = id.to_owned();
+        self.read(move |snapshot, runtime| snapshot.settings(runtime, &id)).await
+    }
+
+    async fn found(&self) -> AdminResult<FoundResponse> {
+        let snapshot = self.snapshots.borrow().clone();
+        let mut found: Vec<_> = snapshot.found_items().collect();
+        found.sort_by(|a, b| b.last_seen_ms.cmp(&a.last_seen_ms).then_with(|| a.found_id.cmp(&b.found_id)));
+        found.dedup_by(|a, b| a.found_id == b.found_id);
+        Ok(FoundResponse {
+            found: one_per_device(found),
+        })
+    }
 
     async fn add(&self, id: &str, request: AddIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
-        self.inner.form_add(id, request).await
+        self.request(|tx| AdminCmd::Add(id.to_owned(), request, tx)).await
     }
 
     async fn change(&self, id: &str, request: ChangeIntegrationRequest) -> AdminResult<IntegrationChangeResponse> {
-        self.inner.change(id, request).await
+        self.request(|tx| AdminCmd::Change(id.to_owned(), request, tx)).await
     }
 
     async fn remove(&self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
-        self.inner.remove(id).await
+        self.request(|tx| AdminCmd::Remove(id.to_owned(), tx)).await
     }
 
     async fn start_pairing(&self, id: &str, request: AddIntegrationRequest) -> AdminResult<PairingResponse> {
-        self.inner.start_pairing(id, request).await
+        self.request(|tx| AdminCmd::Start(id.to_owned(), request, tx)).await
     }
 
     async fn pairing(&self, pairing_id: &str) -> AdminResult<PairingResponse> {
-        self.inner.pairing(pairing_id)
+        self.request(|tx| AdminCmd::Pairing(pairing_id.to_owned(), tx)).await
     }
 
     async fn continue_pairing(&self, pairing_id: &str, request: ContinuePairingRequest) -> AdminResult<PairingResponse> {
-        self.inner.continue_pairing(pairing_id, request)
+        self.request(|tx| AdminCmd::Continue(pairing_id.to_owned(), request, tx)).await
     }
 
     async fn cancel_pairing(&self, pairing_id: &str) -> AdminResult<PairingResponse> {
-        self.inner.cancel_pairing(pairing_id)
+        self.request(|tx| AdminCmd::Cancel(pairing_id.to_owned(), tx)).await
     }
 
     async fn homekit_pairing(&self) -> AdminResult<HomekitPairingResponse> {
-        let config = self.inner.runtime.config();
-        let Some(section) = config.homekit.as_ref().filter(|section| section.enabled) else {
-            return Err(not_added("homekit"));
-        };
-        let configured = section.setup_code.trim().to_string();
-        let code = if crate::config::is_vault_handle(&configured) {
-            crate::runtime::resolve_config_secret(
-                self.inner.runtime.vault(),
-                "homekit.setup_code",
-                "/adapters/homekit",
-                &configured,
-            )
-            .map_err(internal)?
-        } else {
-            configured
-        };
-        let store = config.homekit_pairing_store();
-        let vault = self.inner.runtime.vault().cloned();
-        let details = tokio::task::spawn_blocking(move || {
-            crate::homekit_setup::load_pairing_details(&store, &code, vault.as_ref())
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-        Ok(HomekitPairingResponse {
-            setup_code: details.setup_code,
-            setup_uri: details.setup_uri.ok_or_else(|| internal("no setup link"))?,
-            paired: details.paired,
-            locked: details.locked,
-        })
+        self.read(|snapshot, runtime| {
+            let config = &snapshot.config;
+            let Some(section) = config.homekit.as_ref().filter(|section| section.enabled) else {
+                return Err(not_added("homekit"));
+            };
+            let configured = section.setup_code.trim().to_string();
+            let code = if crate::config::is_vault_handle(&configured) {
+                crate::runtime::resolve_config_secret(
+                    runtime.vault(),
+                    "homekit.setup_code",
+                    "/adapters/homekit",
+                    &configured,
+                )
+                .map_err(internal)?
+            } else {
+                configured
+            };
+            let store = config.homekit_pairing_store();
+            let details = crate::homekit_setup::load_pairing_details(&store, &code, runtime.vault()).map_err(internal)?;
+            Ok(HomekitPairingResponse {
+                setup_code: details.setup_code,
+                setup_uri: details.setup_uri.ok_or_else(|| internal("no setup link"))?,
+                paired: details.paired,
+                locked: details.locked,
+            })
+        }).await
     }
+}
+
+// A trailing ** includes the prefix itself. Keep found and lost on the
+// same FIFO so a withdrawal cannot overtake the sighting it supersedes.
+pub(crate) fn discovery_filter() -> RouteFilter {
+    let glob = PathGlob::new(format!("{DISCOVERY_PRINCIPAL}/**")).expect("static discovery path");
+    RouteFilter::new(GrantTarget::PathGlob(glob), SchemaPattern::Any)
 }
 
 /// Listens for `discovery.found@1` / `discovery.lost@1` and keeps the found table.
 pub struct FoundWatcher {
     manifest: AdapterManifest,
-    sink: FoundSink,
+    commands: mpsc::Sender<AdminCmd>,
 }
 
 impl FoundWatcher {
-    /// Builds the listener over `sink`.
-    pub fn new(sink: FoundSink) -> Result<Self, CoreError> {
+    /// Feeds discovery changes to the admin actor.
+    pub(crate) fn new(admin: &HubIntegrationAdmin) -> Result<Self, CoreError> {
         let principal = PrincipalId::new(FOUND_WATCHER_PRINCIPAL)?;
-        let discovery = TotemPath::new(DISCOVERY_PRINCIPAL)?;
-        let discovery_glob = PathGlob::new(format!("{DISCOVERY_PRINCIPAL}/**"))?;
-        let mut bus_grants = Vec::new();
-        for schema in [discovery_found(), discovery_lost()] {
-            for target in [
-                GrantTarget::ExactPath(discovery.clone()),
-                GrantTarget::PathGlob(discovery_glob.clone()),
-            ] {
-                bus_grants.push(
-                    Grant::new(
-                        principal.clone(),
-                        BusAction::Receive,
-                        target,
-                        SchemaPattern::Exact(schema.clone()),
-                        GrantEffect::Allow,
-                        PrincipalId::root(),
-                    )
-                    .with_follow_new(true),
-                );
-            }
-        }
+        let target = discovery_filter().target;
+        let bus_grants = [discovery_found(), discovery_lost()].into_iter().map(|schema| {
+            Grant::new(principal.clone(), BusAction::Receive, target.clone(),
+                SchemaPattern::Exact(schema), GrantEffect::Allow, PrincipalId::root())
+                .with_follow_new(true)
+        }).collect();
         Ok(Self {
             manifest: AdapterManifest {
                 name: "totem-integration-admin".to_string(),
@@ -2273,7 +2089,7 @@ impl FoundWatcher {
                 bus_grants,
                 sandbox: vec![SandboxCapability::Egress(EgressRule::None)],
             },
-            sink,
+            commands: admin.commands.clone(),
         })
     }
 }
@@ -2286,30 +2102,11 @@ impl Adapter for FoundWatcher {
 
     async fn run(&self, ctx: AdapterContext, mut shutdown: watch::Receiver<bool>) -> Result<(), CoreError> {
         let trusted = PrincipalId::new(DISCOVERY_PRINCIPAL)?;
-        let subscribe = |target: GrantTarget, schema| {
-            ctx.subscribe_observer(
-                RouteFilter::new(target, SchemaPattern::Exact(schema)).with_retained(true),
-                DeliveryClass::Latest { capacity: 256 },
-            )
-        };
-        let exact = GrantTarget::ExactPath(TotemPath::new(DISCOVERY_PRINCIPAL)?);
-        let glob = GrantTarget::PathGlob(PathGlob::new(format!("{DISCOVERY_PRINCIPAL}/**"))?);
-        let found_exact = subscribe(exact.clone(), discovery_found());
-        let found_glob = subscribe(glob.clone(), discovery_found());
-        let lost_exact = subscribe(exact, discovery_lost());
-        let lost_glob = subscribe(glob, discovery_lost());
+        let events = ctx.subscribe_observer(discovery_filter(), DeliveryClass::Latest { capacity: 512 });
         loop {
             let delivery = tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return Ok(());
-                    }
-                    continue;
-                }
-                maybe = found_exact.recv() => maybe,
-                maybe = found_glob.recv() => maybe,
-                maybe = lost_exact.recv() => maybe,
-                maybe = lost_glob.recv() => maybe,
+                _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+                item = events.recv() => item,
             };
             let Some(delivery) = delivery else {
                 return Ok(());
@@ -2322,13 +2119,20 @@ impl Adapter for FoundWatcher {
                 tracing::debug!(emitter = %event.emitter, "ignoring discovery from an untrusted part");
                 continue;
             }
-            if event.schema == discovery_found() {
-                match serde_json::from_value::<DiscoveryFoundPayload>(event.payload) {
-                    Ok(payload) => self.sink.found(&payload),
-                    Err(problem) => tracing::debug!(error = %problem, "ignoring an unreadable discovery"),
-                }
-            } else if let Ok(payload) = serde_json::from_value::<DiscoveryLostPayload>(event.payload) {
-                self.sink.lost(&payload);
+            let command = if event.schema == discovery_found() {
+                serde_json::from_value(event.payload).map(|payload| AdminCmd::Found(Box::new(payload)))
+            } else if event.schema == discovery_lost() {
+                serde_json::from_value::<DiscoveryLostPayload>(event.payload)
+                    .map(|payload| AdminCmd::Lost(payload.fingerprint))
+            } else {
+                continue;
+            };
+            match command {
+                Ok(command) => tokio::select! {
+                    _ = shutdown.changed() => return Ok(()),
+                    result = self.commands.send(command) => if result.is_err() { return Ok(()); },
+                },
+                Err(problem) => tracing::debug!(error = %problem, "ignoring an unreadable discovery"),
             }
         }
     }
@@ -2339,60 +2143,23 @@ pub use totem_protocol::{
     ErrorLogsResponse,
 };
 
-/// Hub-side backing implementation of [`totem_server::ErrorLogAdmin`] over
-/// [`crate::error_log::LocalErrorLogStore`].
-pub(crate) struct HubErrorLogAdmin {
-    store: Arc<crate::error_log::LocalErrorLogStore>,
-}
-
-impl HubErrorLogAdmin {
-    /// Wraps `store` for the hub HTTP admin API.
-    pub(crate) fn new(store: Arc<crate::error_log::LocalErrorLogStore>) -> Self {
-        Self { store }
-    }
-}
-
 #[async_trait]
-impl totem_server::ErrorLogAdmin for HubErrorLogAdmin {
+impl totem_server::ErrorLogAdmin for crate::error_log::LocalErrorLogStore {
     async fn read_recent(&self, limit: Option<usize>) -> AdminResult<ErrorLogsResponse> {
-        let limit = limit.unwrap_or(crate::error_log::DEFAULT_READ_LIMIT);
-        let store = Arc::clone(&self.store);
-        let (snapshot, text) = tokio::task::spawn_blocking(move || {
-            let snapshot = store.read_recent(limit)?;
-            let text = crate::error_log::format_export_text(&snapshot, limit);
-            Ok::<_, crate::error_log::ErrorLogError>((snapshot, text))
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-
-        Ok(ErrorLogsResponse {
-            enabled: snapshot.enabled,
-            path: snapshot.path,
-            bytes: snapshot.bytes,
-            total_entries: snapshot.total_entries,
-            entries: snapshot.entries,
-            text,
-        })
+        self.read_recent(limit.unwrap_or(crate::error_log::DEFAULT_READ_LIMIT))
+            .await
+            .map_err(internal)
     }
 
     async fn set_enabled(&self, enabled: bool) -> AdminResult<ErrorLogSettingsResponse> {
-        let store = Arc::clone(&self.store);
-        let updated = tokio::task::spawn_blocking(move || store.set_enabled(enabled))
+        self.set_enabled(enabled)
             .await
-            .map_err(internal)?
-            .map_err(|err| not_kept(self.store.logs_dir(), err))?;
-
-        Ok(ErrorLogSettingsResponse { enabled: updated })
+            .map(|enabled| ErrorLogSettingsResponse { enabled })
+            .map_err(|err| not_kept(self.logs_dir(), err))
     }
 
     async fn clear(&self) -> AdminResult<ErrorLogsClearResponse> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.clear())
-            .await
-            .map_err(internal)?
-            .map_err(|err| not_kept(self.store.logs_dir(), err))?;
-
+        self.clear().await.map_err(|err| not_kept(self.logs_dir(), err))?;
         Ok(ErrorLogsClearResponse {
             cleared: true,
             bytes: 0,
@@ -2426,6 +2193,74 @@ mod tests {
     use super::*;
     use chrono::Utc;
 
+    #[tokio::test]
+    async fn queued_cancel_precedes_bridge_credentials_returned_during_tls() {
+        use crate::runtime::{DaemonOptions, DaemonRuntime};
+        use tokio::sync::Notify;
+        use totem_adapter_setup::{HueCredentials, HuePairer};
+
+        #[derive(Default)]
+        struct Gate { learning: Notify, paired: Notify, finish: Notify, release: Notify }
+
+        #[async_trait]
+        impl HuePairer for Gate {
+            async fn pair(&self, _: totem_adapter_hue::HuePairingConfig, _: watch::Receiver<bool>)
+                -> Result<HueCredentials, String> {
+                self.finish.notified().await;
+                self.paired.notify_one();
+                Ok(HueCredentials::new("fixture-key", None))
+            }
+        }
+        #[async_trait]
+        impl crate::cert_pin::CertificateLearner for Gate {
+            async fn learn(&self, _: &str, _: u16, _: &[String]) -> Result<String, String> {
+                self.learning.notify_one();
+                self.release.notified().await;
+                Err("offline".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = DaemonConfig::from_toml_str_with_env(&format!(r#"
+            [daemon]
+            data_dir = "{0}"
+            state_db = "{0}/state.db"
+            bind_addr = "127.0.0.1:0"
+            root_token = "${{ROOT}}"
+            [vault]
+            enabled = true
+            path = "{0}/vault.bin"
+            passphrase = "${{KEY}}"
+        "#, dir.path().display()), |_| Some("fixture-token-0123456789abcdef0123456789".into())).unwrap();
+        let gate = Arc::new(Gate::default());
+        let daemon = DaemonRuntime::start_with_options(config, DaemonOptions {
+            hue_pairer: Some(gate.clone()), certificate_learner: Some(gate.clone()), ..Default::default()
+        }).await.unwrap();
+        let admin = daemon.admin.upgrade().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let request = |values| serde_json::from_value(json!({"values": values})).unwrap();
+            let id = admin.start_pairing("hue", request(json!({"host":"127.0.0.1"}))).await.unwrap().pairing_id;
+            admin.continue_pairing(&id, Default::default()).await.unwrap();
+            let (reply, add) = oneshot::channel();
+            admin.commands.send(AdminCmd::Add("bambu".into(), request(json!({"devices":[{
+                "name":"X1","host":"127.0.0.1","serial":"01S00A000000001","access_code":"test1234"
+            }]})), reply)).await.unwrap();
+            gate.learning.notified().await;
+            let (reply, cancel) = oneshot::channel();
+            admin.commands.send(AdminCmd::Cancel(id.clone(), reply)).await.unwrap();
+            gate.finish.notify_one();
+            gate.paired.notified().await;
+            gate.release.notify_one();
+            assert!(add.await.unwrap().is_err());
+            assert_eq!(cancel.await.unwrap().unwrap().status, PairingState::Cancelled);
+            assert_eq!(admin.pairing(&id).await.unwrap().status, PairingState::Cancelled);
+            let owner = PrincipalId::new("/adapters/hue").unwrap();
+            assert!(daemon.vault_store().unwrap().list_metadata(Some(&owner)).unwrap().is_empty());
+            assert!(!dir.path().join("integrations/hue.toml").exists());
+            daemon.shutdown().await.unwrap();
+        }).await.unwrap();
+    }
+
     fn config() -> DaemonConfig {
         DaemonConfig::from_toml_str_with_env(
             "[daemon]\ndata_dir = \"/tmp/t\"\nstate_db = \"/tmp/t/state.db\"\n\
@@ -2449,7 +2284,7 @@ mod tests {
             port: Some(1883),
             suggested_endpoint: None,
             unverified: true,
-            discovered_at: Utc::now(),
+            discovered_at: chrono::DateTime::<Utc>::UNIX_EPOCH,
         }
     }
 

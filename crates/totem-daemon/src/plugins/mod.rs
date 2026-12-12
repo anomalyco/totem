@@ -20,7 +20,7 @@ pub use totem_plugin_host as host;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -96,12 +96,18 @@ pub struct PluginSettings {
     pub secrets: Vec<String>,
 }
 
+// One outcome per id, so a loaded plugin can never also be refused.
+#[derive(Clone, Default)]
+struct PluginSnapshot {
+    entries: BTreeMap<String, Result<Arc<Installed>, String>>,
+    builtins: BTreeSet<&'static str>,
+}
+
 /// Every plugin the hub knows.
 pub struct Plugins {
     data_dir: PathBuf,
     network: Option<PluginNetwork>,
-    loaded: RwLock<BTreeMap<String, Arc<Installed>>>,
-    refused: RwLock<BTreeMap<String, String>>,
+    snapshot: watch::Sender<Arc<PluginSnapshot>>,
 }
 
 /// Why a plugin cannot take `id`, given whether a built-in integration of that id is set up.
@@ -143,8 +149,7 @@ impl Plugins {
         Self {
             data_dir: data_dir.to_path_buf(),
             network,
-            loaded: RwLock::new(BTreeMap::new()),
-            refused: RwLock::new(BTreeMap::new()),
+            snapshot: watch::Sender::new(Arc::default()),
         }
     }
 
@@ -201,32 +206,12 @@ impl Plugins {
             .collect();
         names.sort();
         for name in names {
-            if self
-                .loaded
-                .read()
-                .map(|l| l.contains_key(&name))
-                .unwrap_or(true)
-            {
+            if self.get(&name).is_some() {
                 continue;
             }
-            match self.load_one(&name, set_up) {
-                Ok(installed) => {
-                    tracing::info!(plugin = %name, "loaded the plugin {}", installed.derived.name);
-                    if let Ok(mut refused) = self.refused.write() {
-                        refused.remove(&name);
-                    }
-                    if let Ok(mut loaded) = self.loaded.write() {
-                        loaded.insert(name, Arc::new(installed));
-                    }
-                }
-                Err(sentence) => {
-                    let known = self.refused.read().ok().and_then(|r| r.get(&name).cloned());
-                    if known.as_deref() != Some(sentence.as_str()) {
-                        tracing::warn!("The plugin in plugins/{name} was not loaded: {sentence}");
-                    }
-                    if let Ok(mut refused) = self.refused.write() {
-                        refused.insert(name, sentence);
-                    }
+            if let Err(sentence) = self.load_one(&name, set_up) {
+                if self.refuse(&name, &sentence) {
+                    tracing::warn!("The plugin in plugins/{name} was not loaded: {sentence}");
                 }
             }
         }
@@ -258,32 +243,45 @@ impl Plugins {
     fn check_missing_saved(&self) {
         let folder = self.folder();
         for id in self.saved_ids() {
-            if self
-                .loaded
-                .read()
-                .map(|l| l.contains_key(&id))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            if std::fs::symlink_metadata(folder.join(&id)).is_ok() {
+            if self.get(&id).is_some() || std::fs::symlink_metadata(folder.join(&id)).is_ok() {
                 continue;
             }
             let sentence = format!("added, but its plugin folder is missing: install {id} again");
-            let known = self.refused.read().ok().and_then(|r| r.get(&id).cloned());
-            if known.as_deref() != Some(sentence.as_str()) {
+            if self.refuse(&id, &sentence) {
                 tracing::warn!(
                     plugin = %id,
                     "the saved plugin {id} was not loaded because its folder is missing"
                 );
             }
-            if let Ok(mut refused) = self.refused.write() {
-                refused.insert(id, sentence);
-            }
         }
     }
 
-    fn load_one(&self, name: &str, set_up: &dyn Fn(&str) -> bool) -> Result<Installed, String> {
+    fn refuse(&self, id: &str, reason: &str) -> bool {
+        self.snapshot.send_if_modified(|plugins| {
+            match plugins.entries.get(id) {
+                Some(Ok(_)) => return false, // Another scan finished first.
+                Some(Err(known)) if known == reason => return false,
+                _ => {}
+            }
+            Arc::make_mut(plugins).entries.insert(id.to_owned(), Err(reason.to_owned()));
+            true
+        })
+    }
+
+    // A scan may have started with an older admin snapshot. Claim the id under
+    // the same publication boundary as load_one, through removal or rollback.
+    pub(crate) fn claim_builtin(&self, id: &'static str) -> bool {
+        self.snapshot.send_if_modified(|plugins| {
+            !matches!(plugins.entries.get(id), Some(Ok(_)))
+                && Arc::make_mut(plugins).builtins.insert(id)
+        })
+    }
+
+    pub(crate) fn release_builtin(&self, id: &str) {
+        self.snapshot.send_if_modified(|plugins| Arc::make_mut(plugins).builtins.remove(id));
+    }
+
+    fn load_one(&self, name: &str, set_up: &dyn Fn(&str) -> bool) -> Result<(), String> {
         let dir = self.folder().join(name);
         let ranges: Option<Vec<&str>> = self
             .network
@@ -297,30 +295,43 @@ impl Plugins {
         if let Some(problem) = id_problem(&id, set_up(&id)) {
             return Err(problem);
         }
-        Ok(Installed {
-            id: Box::leak(id.into_boxed_str()),
-            dir,
-            derived: loaded.derived,
-            codec: loaded.codec,
-        })
+        let title = loaded.derived.name.clone();
+        if self.snapshot.send_if_modified(|plugins| {
+            if plugins.builtins.contains(name) || matches!(plugins.entries.get(name), Some(Ok(_))) {
+                return false;
+            }
+            let installed = Installed {
+                id: Box::leak(id.into_boxed_str()),
+                dir,
+                derived: loaded.derived,
+                codec: loaded.codec,
+            };
+            Arc::make_mut(plugins).entries.insert(name.to_owned(), Ok(Arc::new(installed)));
+            true
+        }) {
+            tracing::info!(plugin = %name, "loaded the plugin {title}");
+        }
+        Ok(())
     }
 
     /// The plugin `id`, when it is loaded.
     pub fn get(&self, id: &str) -> Option<Arc<Installed>> {
-        self.loaded.read().ok()?.get(id).cloned()
+        self.snapshot.borrow().entries.get(id)?.as_ref().ok().cloned()
     }
 
     /// Every loaded plugin, by id.
     pub fn all(&self) -> Vec<Arc<Installed>> {
-        self.loaded
-            .read()
-            .map(|l| l.values().cloned().collect())
-            .unwrap_or_default()
+        let plugins = self.snapshot.borrow().clone();
+        plugins.entries.values().filter_map(|p| p.as_ref().ok()).cloned().collect()
     }
 
     /// The folders that were not loaded, with why.
     pub fn refused(&self) -> BTreeMap<String, String> {
-        self.refused.read().map(|r| r.clone()).unwrap_or_default()
+        let plugins = self.snapshot.borrow().clone();
+        plugins.entries
+            .iter()
+            .filter_map(|(id, p)| p.as_ref().err().map(|reason| (id.clone(), reason.clone())))
+            .collect()
     }
 
     fn settings_file(&self, id: &str) -> PathBuf {

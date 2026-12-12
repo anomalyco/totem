@@ -1,6 +1,6 @@
 //! End-to-end tests for `totem logs` and `totem logs errors` against a real in-process hub.
 
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 
@@ -14,33 +14,6 @@ use totem_daemon::runtime::{DaemonOptions, DaemonRuntime};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 const ROOT_TOKEN: &str = "totem_cli_error_logs_e2e_token_0123456789";
-
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "totem-cli-error-logs-e2e-{}",
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(dir.join("home")).expect("scratch home");
-        Self(dir)
-    }
-
-    fn path(&self) -> &FsPath {
-        &self.0
-    }
-
-    fn home(&self) -> PathBuf {
-        self.0.join("home")
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn config(dir: &FsPath) -> DaemonConfig {
     let dir = dir.display();
@@ -65,8 +38,8 @@ max_file_bytes = 65536
     .expect("fixture config")
 }
 
-async fn totem(scratch: &Scratch, url: &str, token: &str, args: &[&str]) -> Output {
-    let home = scratch.home();
+async fn totem(scratch: &tempfile::TempDir, url: &str, token: &str, args: &[&str]) -> Output {
+    let home = scratch.path().join("home");
     Command::new(env!("CARGO_BIN_EXE_totem"))
         .args(["--url", url, "--token", token])
         .args(args)
@@ -85,7 +58,8 @@ async fn totem(scratch: &Scratch, url: &str, token: &str, args: &[&str]) -> Outp
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn totem_logs_errors_tail_export_toggle_clear_and_permissions_e2e() {
-    let scratch = Scratch::new();
+    let scratch = tempfile::tempdir().expect("scratch");
+    std::fs::create_dir(scratch.path().join("home")).expect("scratch home");
     let cfg = config(scratch.path());
     let store = Arc::new(LocalErrorLogStore::from_config(&cfg));
     let daemon = DaemonRuntime::start_with_options(
@@ -152,7 +126,7 @@ async fn totem_logs_errors_tail_export_toggle_clear_and_permissions_e2e() {
     );
 
     // 3. `totem logs errors --export <PATH>` writes redacted plain-text export safely.
-    let export_path = scratch.home().join("exported-errors.txt");
+    let export_path = scratch.path().join("home").join("exported-errors.txt");
     let export_str = export_path.display().to_string();
     let export_out = totem(
         &scratch,
@@ -210,7 +184,7 @@ async fn totem_logs_errors_tail_export_toggle_clear_and_permissions_e2e() {
     tracing::subscriber::with_default(subscriber, || {
         tracing::error!("ignored while disabled via cli");
     });
-    assert_eq!(store.read_recent(50).expect("read").total_entries, 2);
+    assert_eq!(store.read_recent(50).await.expect("read").total_entries, 2);
 
     // 5. `--enable --json` re-enables local collection.
     let enable_out = totem(
@@ -243,7 +217,7 @@ async fn totem_logs_errors_tail_export_toggle_clear_and_permissions_e2e() {
         after_clear_text.contains("No errors or warnings recorded"),
         "{after_clear_text}"
     );
-    assert_eq!(store.read_recent(50).expect("read").bytes, 0);
+    assert_eq!(store.read_recent(50).await.expect("read").bytes, 0);
 
     // 7. Non-admin member token gets exit code 4 (NotAllowed).
     let family_token = daemon

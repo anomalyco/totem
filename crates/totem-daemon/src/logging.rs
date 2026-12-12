@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::IsTerminal as _;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use tokio::time::Instant;
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
@@ -33,15 +34,18 @@ pub struct RepeatFilter {
 
 impl RepeatFilter {
     /// Returns `true` when `line` should be written at `now`.
-    pub fn admit(&mut self, line: &str, now: Instant) -> bool {
+    pub fn admit(&mut self, line: &str, now: Instant, window: Duration) -> bool {
+        if window.is_zero() {
+            return true;
+        }
         if let Some(last) = self.seen.get(line) {
-            if now.saturating_duration_since(*last) < REPEAT_WINDOW {
+            if now.saturating_duration_since(*last) < window {
                 return false;
             }
         }
         if self.seen.len() >= REPEAT_MEMORY {
             self.seen
-                .retain(|_, last| now.saturating_duration_since(*last) < REPEAT_WINDOW);
+                .retain(|_, last| now.saturating_duration_since(*last) < window);
             if self.seen.len() >= REPEAT_MEMORY {
                 self.seen.clear();
             }
@@ -107,7 +111,7 @@ where
         }
         let key = format!("{level} {body}");
         let admitted = match self.repeats.lock() {
-            Ok(mut repeats) => repeats.admit(&key, Instant::now()),
+            Ok(mut repeats) => repeats.admit(&key, Instant::now(), REPEAT_WINDOW),
             Err(_) => true,
         };
         if !admitted {
@@ -153,7 +157,7 @@ pub fn init(level: &str, format: LogFormat) {
 pub fn init_with_error_log(
     level: &str,
     format: LogFormat,
-    error_log: Option<std::sync::Arc<crate::error_log::LocalErrorLogStore>>,
+    error_log: Option<&crate::error_log::LocalErrorLogStore>,
 ) {
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
@@ -202,63 +206,51 @@ pub fn init_with_error_log(
 mod tests {
     use super::*;
 
-    #[test]
-    fn identical_lines_are_written_once_a_minute() {
+    #[tokio::test(start_paused = true)]
+    async fn identical_lines_are_written_once_a_minute() {
         let mut filter = RepeatFilter::default();
         let start = Instant::now();
-        assert!(filter.admit("WARN mqtt: connection refused", start));
-        assert!(!filter.admit("WARN mqtt: connection refused", start + Duration::from_secs(1)));
-        assert!(!filter.admit("WARN mqtt: connection refused", start + Duration::from_secs(59)));
-        assert!(filter.admit("WARN hue: timed out", start + Duration::from_secs(2)));
-        assert!(filter.admit("WARN mqtt: connection refused", start + Duration::from_secs(61)));
+        let mqtt = "WARN mqtt: connection refused";
+        assert!(filter.admit(mqtt, start, REPEAT_WINDOW));
+        assert!(!filter.admit(mqtt, start + Duration::from_secs(1), REPEAT_WINDOW));
+        assert!(!filter.admit(mqtt, start + Duration::from_secs(59), REPEAT_WINDOW));
+        assert!(filter.admit("WARN hue: timed out", start + Duration::from_secs(2), REPEAT_WINDOW));
+        assert!(filter.admit(mqtt, start + Duration::from_secs(61), REPEAT_WINDOW));
     }
 
-    #[test]
-    fn repeat_memory_stays_bounded() {
+    #[tokio::test(start_paused = true)]
+    async fn repeat_memory_stays_bounded() {
         let mut filter = RepeatFilter::default();
         let now = Instant::now();
         for index in 0..(REPEAT_MEMORY * 3) {
-            assert!(filter.admit(&format!("line {index}"), now));
+            assert!(filter.admit(&format!("line {index}"), now, REPEAT_WINDOW));
         }
         assert!(filter.seen.len() <= REPEAT_MEMORY);
     }
 
-    /// What the human format writes for the events `emit` sends, with `level` as the filter.
-    fn written(level: &str, emit: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buffer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().map_or(Ok(bytes.len()), |mut kept| {
-                    kept.extend_from_slice(bytes);
-                    Ok(bytes.len())
-                })
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(EnvFilter::new(level))
-            .with_writer(move || writer.clone())
+    fn written(level: &str, log: Option<crate::error_log::ErrorLogLayer>, emit: impl FnOnce()) -> String {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::Layer as _;
+
+        let output = tempfile::NamedTempFile::new().expect("output");
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .with_writer(output.reopen().expect("writer"))
             .event_format(HumanFormat::new(false))
-            .finish();
+            .with_filter(EnvFilter::new(level));
+        let subscriber = tracing_subscriber::registry().with(fmt_layer).with(log);
         tracing::subscriber::with_default(subscriber, emit);
-        let bytes = buffer.0.lock().map(|kept| kept.clone()).unwrap_or_default();
-        String::from_utf8_lossy(&bytes).into_owned()
+        std::fs::read_to_string(output.path()).expect("formatted log")
     }
 
     #[test]
     fn a_line_people_read_is_its_sentence_without_the_details_kept_for_debugging() {
-        let line = written("info", || {
+        let line = written("info", None, || {
             tracing::warn!(attempt = 1, error = "websocket transport error: IO error", "Home Assistant did not answer");
         });
         assert!(line.ends_with("WARN  Home Assistant did not answer\n"), "{line:?}");
         assert!(!line.contains("attempt=") && !line.contains("error="), "{line:?}");
         // Debugging keeps every detail.
-        let line = written("debug", || {
+        let line = written("debug", None, || {
             tracing::debug!(attempt = 1, error = "connect timed out", "a reconnect failed");
         });
         assert!(line.contains("a reconnect failed") && line.contains("attempt=1"), "{line:?}");
@@ -271,65 +263,23 @@ mod tests {
         assert!(level_label(Level::ERROR, true).contains('\u{1b}'));
     }
 
-    #[test]
-    fn human_format_composes_cleanly_with_local_error_log_layer() {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        use tracing_subscriber::Layer as _;
-
-        let scratch = std::env::temp_dir().join(format!(
-            "totem-logging-compose-{}",
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&scratch).expect("scratch dir");
-        let store = std::sync::Arc::new(crate::error_log::LocalErrorLogStore::new(
-            &scratch,
-            true,
-            65_536,
-        ));
-
-        #[derive(Clone, Default)]
-        struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buffer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().map_or(Ok(bytes.len()), |mut kept| {
-                    kept.extend_from_slice(bytes);
-                    Ok(bytes.len())
-                })
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
-        let fmt_layer = tracing_subscriber::fmt::layer()
-            .with_writer(move || writer.clone())
-            .event_format(HumanFormat::new(false))
-            .with_filter(EnvFilter::new("info"));
-        let subscriber = tracing_subscriber::registry()
-            .with(fmt_layer)
-            .with(store.tracing_layer());
-
-        tracing::subscriber::with_default(subscriber, || {
+    #[tokio::test]
+    async fn human_format_composes_cleanly_with_local_error_log_layer() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let store = crate::error_log::LocalErrorLogStore::new(scratch.path(), true, 65_536);
+        let stderr_text = written("info", Some(store.tracing_layer()), || {
             tracing::info!("hub ready");
             tracing::error!(password = "hunter2", "bridge unreachable");
         });
-
-        let stderr_text = String::from_utf8_lossy(
-            &buffer.0.lock().map(|kept| kept.clone()).unwrap_or_default(),
-        )
-        .into_owned();
         assert!(stderr_text.contains("INFO  hub ready"), "{stderr_text:?}");
         assert!(stderr_text.contains("ERROR bridge unreachable"), "{stderr_text:?}");
 
-        let snapshot = store.read_recent(10).expect("read");
+        let snapshot = store.read_recent(10).await.expect("read");
         assert_eq!(snapshot.entries.len(), 1);
         assert_eq!(snapshot.entries[0].message, "bridge unreachable");
         assert_eq!(
             snapshot.entries[0].fields.get("password").map(String::as_str),
             Some("[redacted]")
         );
-
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

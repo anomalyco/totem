@@ -98,7 +98,7 @@ pub(crate) struct HubRooms {
     members: Arc<StateStore>,
     published: watch::Sender<HomeLayout>,
     /// The hub's settings, for the notes about its files.
-    config: crate::config::DaemonConfig,
+    admin: watch::Receiver<Arc<crate::admin::AdminSnapshot>>,
 }
 
 /// Why the rooms are not loaded, in one sentence, when `rooms.toml` cannot be used.
@@ -122,7 +122,7 @@ impl HubRooms {
     pub(crate) fn open(
         store: Arc<ConfigStore>,
         members: Arc<StateStore>,
-        config: crate::config::DaemonConfig,
+        admin: watch::Receiver<Arc<crate::admin::AdminSnapshot>>,
     ) -> (Self, watch::Receiver<HomeLayout>) {
         let layout = match store.load_rooms() {
             Ok(rooms) => layout_of(&rooms),
@@ -143,7 +143,7 @@ impl HubRooms {
                 store,
                 members,
                 published,
-                config,
+                admin,
             },
             receiver,
         )
@@ -190,9 +190,9 @@ impl RoomsStore for HubRooms {
 
     async fn notes(&self) -> Vec<String> {
         let store = Arc::clone(&self.store);
-        let config = self.config.clone();
+        let snapshot = self.admin.borrow().clone();
         tokio::task::spawn_blocking(move || {
-            crate::hand_files::status_notes(&config, Some(&store))
+            snapshot.notes(&store)
                 .into_iter()
                 // Said once, by `not_loaded`.
                 .filter(|note| !note.starts_with("rooms.toml "))

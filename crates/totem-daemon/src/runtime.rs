@@ -20,7 +20,7 @@ use axum::Json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, mpsc, watch};
 use totem_adapter_adaptive_lighting::build_adapter as build_adaptive_lighting_adapter;
 use totem_adapter_aladdin::{build_aladdin_adapter_with_broker, AladdinApiMode, AladdinConfig};
 use totem_adapter_alarm::{build_alarm_adapter, AlarmUserConfig, PinHash, PinInput};
@@ -44,7 +44,8 @@ use totem_adapter_clock::{build_clock_adapter, ClockConfig, ClockDriver, TickSch
 use totem_adapter_config::{ConfigAdapter, ConfigAdapterConfig, ConfigStore};
 use totem_adapter_diagnostics::{build_diagnostics_app, DiagnosticsConfig, LivenessPolicy};
 use totem_adapter_discovery::{
-    DiscoveryAdapter, DiscoveryAdapterConfig, DiscoveryListener, UdpMdnsListener, UdpSsdpListener,
+    DiscoveryAdapter, DiscoveryAdapterConfig, DiscoveryFoundPayload, DiscoveryListener,
+    DiscoveryLostPayload, DiscoveryTransport, UdpMdnsListener, UdpSsdpListener,
 };
 use totem_adapter_energy::{EnergyAdapter, EnergyConfig, EnergyRole, TariffSchedule, TariffTier};
 use totem_adapter_esphome::mdns::{is_esphome_service, ESPHOME_MDNS_SERVICE};
@@ -82,6 +83,7 @@ use totem_adapter_homekit::{
 use totem_adapter_homekit_controller::{
     mdns_observation_channel, ControllerPairingStore, FileControllerStore,
     HomeKitControllerAdapter, HomeKitControllerConfig, MdnsObservation, VaultControllerStore,
+    MDNS_OBSERVATION_CHANNEL_CAPACITY,
 };
 use totem_adapter_http::{
     HttpAdapter, PayloadMapping, PollTargetConfig, UnifiedHttpConfig, WebhookEndpointConfig,
@@ -157,7 +159,7 @@ use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
     Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, CriticalRule, DeliveryClass,
     EgressRule, EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob,
-    PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, SandboxCapability, SchemaName,
+    PrincipalId, PrincipalKind, Route, SafetyClass, SandboxCapability, SchemaName,
     SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 use totem_protocol::ApiErrorResponse;
@@ -242,6 +244,7 @@ pub struct RunningDaemon {
     supervisor: Arc<Supervisor>,
     state_store: Arc<StateStore>,
     http_addr: SocketAddr,
+    http_bound: watch::Receiver<Option<SocketAddr>>,
     root_token: Zeroizing<String>,
     token_source: crate::access::TokenSource,
     restore_report: StartupRestoreReport,
@@ -251,9 +254,12 @@ pub struct RunningDaemon {
     critical_adapters: Vec<PrincipalId>,
     enabled_adapters: Vec<&'static str>,
     safety_profile: SafetyProfile,
-    ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
     integrations: watch::Receiver<StatusBoard>,
     integration_runtime: Arc<IntegrationRuntime>,
+    admin_done: tokio::sync::oneshot::Receiver<()>,
+    rooms_done: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(test)]
+    pub(crate) admin: std::sync::Weak<crate::admin::HubIntegrationAdmin>,
     revocation_stop_tx: watch::Sender<bool>,
     revocation_task: Option<tokio::task::JoinHandle<()>>,
     _hub_lock: std::fs::File,
@@ -268,12 +274,10 @@ pub struct RunningDaemon {
     /// Starts the routines once every integration had its first attempt, for a hub that
     /// answers at once; ends with the hub.
     _routines_opener: Option<AbortOnDrop>,
-    /// Forwards mDNS `_hap._tcp` discovery sightings to running HomeKit controllers; ends with the hub.
-    _homekit_mdns_bridge: AbortOnDrop,
-    /// Validated local ESPHome nodes discovered over mDNS (`_esphomelib._tcp`), keyed by discovery fingerprint.
-    esphome_discovered_nodes: Arc<StdMutex<BTreeMap<String, DiscoveredEsphomeNode>>>,
-    /// Parses mDNS `_esphomelib._tcp` sightings into validated local ESPHome nodes; ends with the hub.
-    _esphome_mdns_bridge: AbortOnDrop,
+    /// Validated local ESPHome nodes, keyed by discovery fingerprint.
+    esphome_discovered_nodes: watch::Receiver<Arc<EsphomeNodes>>,
+    /// Dispatches mDNS sightings to HomeKit controllers and ESPHome until the hub stops.
+    _mdns_bridge: AbortOnDrop,
     /// Strictly local-only redacted error log store shared with the HTTP admin API.
     error_log_store: Arc<crate::error_log::LocalErrorLogStore>,
 }
@@ -287,10 +291,8 @@ impl RunningDaemon {
 
     /// Snapshot of validated local ESPHome nodes discovered over mDNS (`_esphomelib._tcp`).
     pub fn discovered_esphome_nodes(&self) -> Vec<DiscoveredEsphomeNode> {
-        self.esphome_discovered_nodes
-            .lock()
-            .map(|guard| guard.values().cloned().collect())
-            .unwrap_or_default()
+        let nodes = self.esphome_discovered_nodes.borrow().clone();
+        nodes.values().cloned().collect()
     }
 
     /// Returns the shared event bus.
@@ -374,37 +376,30 @@ impl RunningDaemon {
         self.safety_profile
     }
 
+    fn ha_bridge(&self) -> Option<Arc<HaBridgeStartup>> {
+        self.integration_runtime.context.ha_bridge.borrow().clone()
+    }
+
     /// Returns whether the Home Assistant bridge booted as a read-only mirror.
     ///
     /// `None` means the bridge Adapter is not enabled.
     pub fn ha_bridge_read_only(&self) -> Option<bool> {
-        self.ha_bridge
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|startup| startup.read_only))
+        self.ha_bridge().map(|startup| startup.read_only)
     }
 
     /// Returns how many outbound Home Assistant commands the read-only wire
     /// firewall has blocked so far (`0` when the bridge is not read-only).
     pub fn ha_bridge_blocked_writes(&self) -> u64 {
-        self.ha_bridge
-            .lock()
-            .ok()
-            .and_then(|slot| {
-                slot.as_ref()
-                    .and_then(|startup| startup.blocked_writes.as_ref())
-                    .map(|counter| counter.load(Ordering::Relaxed))
-            })
+        self.ha_bridge()
+            .and_then(|startup| startup.blocked_writes.as_ref().map(|n| n.load(Ordering::Relaxed)))
             .unwrap_or(0)
     }
 
     /// Returns the last observed Home Assistant bridge status, if it booted.
     pub fn ha_bridge_status(&self) -> Option<BridgeStatus> {
-        self.ha_bridge.lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .and_then(|startup| startup.status.as_ref())
-                .map(|status| status.borrow().clone())
-        })
+        let startup = self.ha_bridge()?;
+        let status = startup.status.as_ref()?.borrow().clone();
+        Some(status)
     }
 
     /// Starts a root Adapter dynamically and returns its principal.
@@ -474,6 +469,10 @@ impl RunningDaemon {
             task.finish(Duration::from_secs(2)).await;
         }
 
+        // Finish the current admin change before tearing down the tasks it can start.
+        if (&mut self.admin_done).await.is_err() {
+            tracing::error!("integration admin stopped unexpectedly");
+        }
         // Stop the integration retry loops first so nothing restarts while Adapters stop.
         self.integration_runtime.shutdown_all().await;
         let _ = self.revocation_stop_tx.send(true);
@@ -484,22 +483,24 @@ impl RunningDaemon {
         let first_err = self.sync_state().err();
         self.supervisor.shutdown_all();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while self.supervisor.running_count() > 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        // Yield briefly so final blocking SQLite writes observe the shutdown signal.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Supervisor entries disappear at signal time. The HTTP adapter alone
+        // owns the bound-address sender until its connections and approvals exit.
+        while self.http_bound.changed().await.is_ok() {}
+        let rooms_err = match self.rooms_done.take() {
+            Some(writer) => writer.await.err().map(|e| adapter_failed("rooms", e)),
+            None => None,
+        };
 
         let checkpoint_err = self
             .state_store
             .checkpoint_wal()
             .err()
             .map(DaemonError::from);
-        if let Some(err) = first_err.or(checkpoint_err) {
+        let flushed = self.error_log_store.flush().await;
+        if let Some(err) = first_err.or(rooms_err).or(checkpoint_err) {
             return Err(err);
         }
-        Ok(())
+        flushed.map_err(|err| DaemonError::Io(std::io::Error::other(err)))
     }
 }
 
@@ -553,9 +554,9 @@ struct IntegrationContext {
     /// The bus whose path tree remembers each device's identity.
     bus: Arc<EventBus>,
     grants: Arc<GrantTable>,
-    config: std::sync::RwLock<Arc<DaemonConfig>>,
+    config: watch::Sender<Arc<DaemonConfig>>,
     vault_store: Option<Arc<VaultStore>>,
-    ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>>,
+    ha_bridge: watch::Sender<Option<Arc<HaBridgeStartup>>>,
     /// The one store for the home's configuration tree, shared with the rooms routes.
     config_store: Option<Arc<ConfigStore>>,
     /// The hub's clock, when it runs: integrations that only report on a tick are given one as
@@ -566,18 +567,10 @@ struct IntegrationContext {
     started: Arc<StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>>,
     /// The plugins installed in the data folder.
     plugins: Arc<crate::plugins::Plugins>,
-    /// Active HomeKit controller mDNS refresh sinks fed from LAN discovery events.
-    homekit_mdns_sinks: Arc<StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>>,
+    homekit_mdns: broadcast::Sender<MdnsObservation>,
 }
 
 impl IntegrationContext {
-    fn config(&self) -> Arc<DaemonConfig> {
-        match self.config.read() {
-            Ok(config) => Arc::clone(&config),
-            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
-        }
-    }
-
     /// Unmounts the devices of `id`'s stopped Adapters that the current settings no longer
     /// start (a device removed from the integration, or one that now runs under another
     /// name), so a removed device is gone and a renamed one can mount its path again.
@@ -667,16 +660,12 @@ pub(crate) struct IntegrationRuntime {
 impl IntegrationRuntime {
     /// The configuration integrations start from.
     pub(crate) fn config(&self) -> Arc<DaemonConfig> {
-        self.context.config()
+        self.context.config.borrow().clone()
     }
 
     /// Replaces the configuration; the next start attempt of every integration reads it.
     pub(crate) fn swap_config(&self, config: DaemonConfig) {
-        let config = Arc::new(config);
-        match self.context.config.write() {
-            Ok(mut slot) => *slot = config,
-            Err(poisoned) => *poisoned.into_inner() = config,
-        }
+        self.context.config.send_replace(Arc::new(config));
     }
 
     /// The vault, when it is turned on.
@@ -720,7 +709,7 @@ impl IntegrationRuntime {
             Arc::clone(&self.start_fn),
             Arc::clone(&self.context.supervisor),
             self.board.clone(),
-            Arc::clone(&self.health),
+            self.health.clone(),
             stop_rx,
         ));
         tasks.insert(id, (stop_tx, handle));
@@ -783,10 +772,9 @@ impl IntegrationRuntime {
     /// Unmounts every Thing the removed integration `id` mounted and forgets their ids, so its
     /// devices are gone and adding it again later makes new devices.
     ///
-    /// Call it after [`Self::stop`], like [`Self::retire_things`].
-    ///
-    /// Returns the paths of the devices it forgot.
-    pub(crate) fn unmount_things(&self, id: &str) -> Vec<totem_core::Path> {
+    /// Stop first, then forget layout assignments through the HTTP writer.
+    pub(crate) async fn unmount_things(&self, id: &str, rooms: Option<&totem_server::RoomsActor>) {
+        self.stop(id).await;
         let mut owners = self.retire_things(id);
         // Devices it mounted before this hub started, or before it was last turned off, are
         // remembered under its Adapters' names too.
@@ -804,7 +792,15 @@ impl IntegrationRuntime {
             tracing::debug!(principal = %owner, count = forgotten.len(), "forgot a removed integration's devices");
             all.extend(forgotten);
         }
-        all
+        if let Some(rooms) = rooms {
+            if let Err(problem) = rooms.forget_devices(all).await {
+                tracing::warn!("Could not forget the rooms and names of {}'s devices: {problem}", crate::integrations::display_name(id));
+            }
+        }
+    }
+
+    pub(crate) fn status(&self, id: &str) -> Option<IntegrationStatus> {
+        self.board.borrow().get(id).cloned()
     }
 
     /// Waits until `id` leaves `starting`, for at most `limit`, and returns its status.
@@ -1071,9 +1067,11 @@ pub fn resolve_config_secret(
 
 /// Starts one integration by id. Every Adapter it starts is recorded through
 /// [`STARTED_PRINCIPALS`] by [`start_guarded_root_adapter`].
-async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result<(), DaemonError> {
-    let snapshot = ctx.config();
-    let config = snapshot.as_ref();
+async fn start_integration(
+    id: &'static str,
+    ctx: &IntegrationContext,
+    config: &DaemonConfig,
+) -> Result<(), DaemonError> {
     let supervisor = &ctx.supervisor;
     let grants = ctx.grants.as_ref();
     let vault = ctx.vault_store.as_ref();
@@ -1119,9 +1117,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                 resolve_config_secret(vault, "ha_bridge.token", "/adapters/ha-bridge", &bridge.token)?;
             let startup =
                 start_ha_bridge_adapter(supervisor, grants, &bridge, config.daemon.safety_profile)?;
-            if let Ok(mut slot) = ctx.ha_bridge.lock() {
-                *slot = Some(startup);
-            }
+            ctx.ha_bridge.send_replace(Some(Arc::new(startup)));
             Ok(())
         }
         "hue" => {
@@ -1167,7 +1163,7 @@ async fn start_integration(id: &'static str, ctx: &IntegrationContext) -> Result
                     &controller,
                     config.daemon.camera_event_history(),
                     vault,
-                    &ctx.homekit_mdns_sinks,
+                    ctx.homekit_mdns.subscribe(),
                 )?;
             }
             Ok(())
@@ -1406,8 +1402,10 @@ impl DaemonRuntime {
     ) -> Result<RunningDaemon, DaemonError> {
         config.validate()?;
         config.check_folders_are_folders()?;
-        let base_config = config;
-        let merge = crate::managed::merge_managed(&base_config);
+        let (base_config, merge) = tokio::task::spawn_blocking(move || {
+            let merge = crate::managed::merge_managed(&config);
+            (config, merge)
+        }).await.map_err(std::io::Error::other)?;
         let config = merge.config.clone();
 
         ensure_private_dir(&config.daemon.data_dir).map_err(|err| {
@@ -1706,11 +1704,11 @@ impl DaemonRuntime {
         critical_adapters.push(status_principal);
 
         // What integrations report about their own connections (see `supervise`).
-        let health_inbox = crate::supervise::HealthInbox::default();
+        let health_inbox = crate::supervise::HealthInbox::new(Arc::default());
         start_guarded_root_adapter(
             &supervisor,
             grants.as_ref(),
-            Arc::new(crate::supervise::HealthWatcher::new(Arc::clone(&health_inbox))?)
+            Arc::new(crate::supervise::HealthWatcher::new(health_inbox.clone())?)
                 as Arc<dyn Adapter>,
         )?;
 
@@ -1724,7 +1722,6 @@ impl DaemonRuntime {
                 dir.display()
             );
         }
-        let ha_bridge: Arc<StdMutex<Option<HaBridgeStartup>>> = Arc::new(StdMutex::new(None));
         // Rooms live in the home's configuration tree. The hub opens its one store here and
         // shares it with the configuration integration; a tree that cannot be opened leaves
         // the hub running with rooms read-only from what devices suggest.
@@ -1740,24 +1737,25 @@ impl DaemonRuntime {
                 None
             }
         };
+        let admin_view = crate::admin::AdminSnapshot::channel(base_config, merge);
         // A rooms.toml the hub cannot use leaves the rooms part running with no rooms loaded
         // and says why (see `HubRooms::open`); it never makes the rooms vanish silently.
-        let hub_rooms = match config_store.as_ref() {
+        let (hub_rooms, rooms_done) = match config_store.as_ref() {
             Some(store) => {
                 let (rooms, layout) = crate::rooms::HubRooms::open(
                     Arc::clone(store),
                     Arc::clone(&state_store),
-                    config.clone(),
+                    admin_view.subscribe(),
                 );
                 start_guarded_root_adapter(
                     &supervisor,
                     grants.as_ref(),
                     Arc::new(crate::rooms::HomeLayoutAdapter::new(layout)?) as Arc<dyn Adapter>,
                 )?;
-                Some(Arc::new(rooms))
+                Some(totem_server::RoomsActor::start(Arc::new(rooms)))
             }
             None => None,
-        };
+        }.unzip();
         let started_principals: Arc<
             StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
         > = Arc::default();
@@ -1765,38 +1763,30 @@ impl DaemonRuntime {
             &config.daemon.data_dir,
             options.plugin_network.clone(),
         ));
-        plugins.scan(&|id| {
-            crate::managed::has_section(&base_config, id) || merge.managed.contains_key(id)
-        });
+        let books = admin_view.borrow().books.clone();
+        let plugins = tokio::task::spawn_blocking(move || {
+            books.scan(&plugins);
+            plugins
+        }).await.map_err(std::io::Error::other)?;
         // The hub's own definition of every trait a plugin may name, before any plugin mounts.
         if !plugins.all().is_empty() {
             crate::plugins::schemas::register(&bus)?;
         }
-        let homekit_mdns_sinks: Arc<
-            StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>,
-        > = Arc::new(StdMutex::new(Vec::new()));
-        let homekit_mdns_bridge = AbortOnDrop::new(spawn_homekit_mdns_bridge(
-            Arc::clone(&bus),
-            Arc::clone(&homekit_mdns_sinks),
-        ));
-        let esphome_discovered_nodes: Arc<StdMutex<BTreeMap<String, DiscoveredEsphomeNode>>> =
-            Arc::new(StdMutex::new(BTreeMap::new()));
-        let esphome_mdns_bridge = AbortOnDrop::new(spawn_esphome_mdns_bridge(
-            Arc::clone(&bus),
-            Arc::clone(&esphome_discovered_nodes),
-        ));
+        let homekit_mdns = broadcast::Sender::new(MDNS_OBSERVATION_CHANNEL_CAPACITY);
+        let (nodes, esphome_discovered_nodes) = watch::channel(Arc::default());
+        let mdns_bridge = AbortOnDrop::new(spawn_mdns_bridge(&bus, homekit_mdns.clone(), nodes));
         let context = Arc::new(IntegrationContext {
             plugins,
             supervisor: Arc::clone(&supervisor),
             bus: Arc::clone(&bus),
             grants: Arc::clone(&grants),
-            config: std::sync::RwLock::new(Arc::new(config.clone())),
+            config: watch::Sender::new(Arc::new(config.clone())),
             vault_store: vault_store.clone(),
-            ha_bridge: Arc::clone(&ha_bridge),
+            ha_bridge: watch::Sender::new(None),
             config_store: config_store.clone(),
             clock_driver: clock_driver.clone(),
             started: Arc::clone(&started_principals),
-            homekit_mdns_sinks,
+            homekit_mdns,
         });
         let start_fn: StartFn = {
             let context = Arc::clone(&context);
@@ -1813,13 +1803,14 @@ impl DaemonRuntime {
                         collected: Arc::clone(&collected),
                         known: Arc::clone(&started_principals),
                     };
+                    let config = context.config.borrow().clone();
                     let names = Arc::new(totem_adapter_sdk::names::TypedNames::new(
-                        context.config().typed_names.get(id).cloned().unwrap_or_default(),
+                        config.typed_names.get(id).cloned().unwrap_or_default(),
                     ));
                     let result = STARTED_PRINCIPALS
                         .scope(
                             Arc::clone(&collected),
-                            TYPED_NAMES.scope(Arc::clone(&names), start_integration(id, &context)),
+                            TYPED_NAMES.scope(Arc::clone(&names), start_integration(id, &context, &config)),
                         )
                         .await;
                     let principals = collected
@@ -1845,15 +1836,14 @@ impl DaemonRuntime {
         });
 
         // The app's integration routes, and the found-on-network table they read.
-        let admin = crate::admin::HubIntegrationAdmin::new(
+        let (admin, admin_done) = crate::admin::HubIntegrationAdmin::new(
             Arc::clone(&integration_runtime),
-            base_config.clone(),
-            merge.managed.clone(),
-            options.hue_pairer.clone(),
-            options.lutron_pairer.clone(),
-            options.certificate_learner.clone(),
-        );
-        let found_watcher = Arc::new(crate::admin::FoundWatcher::new(admin.found_sink())?);
+            admin_view,
+            &options,
+            hub_rooms.clone(),
+            hub_parts_stop_tx.subscribe(),
+        ).await?;
+        let found_watcher = Arc::new(crate::admin::FoundWatcher::new(&admin)?);
         start_guarded_root_adapter(
             &supervisor,
             grants.as_ref(),
@@ -1865,6 +1855,7 @@ impl DaemonRuntime {
             .clone()
             .unwrap_or_else(|| Arc::new(crate::error_log::LocalErrorLogStore::from_config(&config)));
 
+        let admin = Arc::new(admin);
         let http_adapter = Arc::new(
             DaemonHttpAdapter::new(
                 bind_addr,
@@ -1875,8 +1866,8 @@ impl DaemonRuntime {
             .map_err(|err| http_failed(bind_addr, err.into()))?
             .with_ui(web_app.assets())
             .with_host_policy(config.daemon.host_policy()?)
-            .with_integration_admin(Arc::new(admin.with_rooms(hub_rooms.clone())))
-            .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>))
+            .with_integration_admin(admin.clone())
+            .with_rooms(hub_rooms)
             .with_error_log_store(Arc::clone(&error_log_store)),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
@@ -1990,6 +1981,7 @@ impl DaemonRuntime {
             supervisor,
             state_store,
             http_addr,
+            http_bound: bound_addr,
             root_token,
             token_source: access.source,
             restore_report,
@@ -1999,9 +1991,12 @@ impl DaemonRuntime {
             critical_adapters,
             enabled_adapters,
             safety_profile: config.daemon.safety_profile,
-            ha_bridge,
             integrations: board_rx,
             integration_runtime,
+            admin_done,
+            rooms_done,
+            #[cfg(test)]
+            admin: Arc::downgrade(&admin),
             revocation_stop_tx,
             revocation_task: Some(revocation_task),
             hub_parts_stop_tx,
@@ -2009,9 +2004,8 @@ impl DaemonRuntime {
             _vault_key_task: vault_key_task,
             routines_started,
             _routines_opener: routines_opener,
-            _homekit_mdns_bridge: homekit_mdns_bridge,
+            _mdns_bridge: mdns_bridge,
             esphome_discovered_nodes,
-            _esphome_mdns_bridge: esphome_mdns_bridge,
             error_log_store,
             _hub_lock: hub_lock,
         })
@@ -2799,51 +2793,12 @@ fn start_homekit_adapter(
     Ok(())
 }
 
-fn spawn_homekit_mdns_bridge(
-    bus: Arc<EventBus>,
-    sinks: Arc<StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>>,
-) -> tokio::task::JoinHandle<()> {
-    let route = Route::observer(
-        PrincipalId::root(),
-        SubscriberClass::Standard,
-        RouteFilter::new(
-            GrantTarget::PathGlob(PathGlob::any()),
-            SchemaPattern::Exact(totem_adapter_discovery::schemas::discovery_found()),
-        ),
-        DeliveryClass::Latest { capacity: 64 },
-    );
-    let subscription = bus.subscribe(route);
-    tokio::spawn(async move {
-        while let Some(delivery) = subscription.recv().await {
-            if let Some(ack) = delivery.ack {
-                ack.ack();
-            }
-            let Ok(found) = serde_json::from_value::<
-                totem_adapter_discovery::DiscoveryFoundPayload,
-            >(delivery.event.payload.clone()) else {
-                continue;
-            };
-            if found.transport != totem_adapter_discovery::DiscoveryTransport::Mdns {
-                continue;
-            }
-            if !found
-                .service_type
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-                .starts_with("_hap._tcp")
-            {
-                continue;
-            }
-            let txt: Vec<(String, String)> = found.properties.into_iter().collect();
-            let observation = MdnsObservation::new(txt, found.addresses, found.port);
-            if let Ok(mut guard) = sinks.lock() {
-                guard.retain(|tx| !tx.is_closed());
-                for tx in guard.iter() {
-                    let _ = tx.try_send(observation.clone());
-                }
-            }
-        }
-    })
+type EsphomeNodes = BTreeMap<String, DiscoveredEsphomeNode>;
+
+fn esphome_sighting(found: &DiscoveryFoundPayload) -> bool {
+    let service = found.service_type.trim().trim_end_matches('.');
+    found.transport == DiscoveryTransport::Mdns
+        && (service.eq_ignore_ascii_case("_esphomelib._tcp") || is_esphome_service(service))
 }
 
 /// Maximum number of discovered ESPHome mDNS nodes tracked simultaneously.
@@ -2853,20 +2808,10 @@ const MAX_DISCOVERED_ESPHOME_NODES: usize = 256;
 ///
 /// Rejects non-mDNS sightings, non-`_esphomelib._tcp` services, malformed TXT/instance names,
 /// and any advertisement whose addresses are not strictly local.
-pub fn parse_esphome_mdns_discovery(
-    found: &totem_adapter_discovery::DiscoveryFoundPayload,
-) -> Option<DiscoveredEsphomeNode> {
-    if found.transport != totem_adapter_discovery::DiscoveryTransport::Mdns {
+pub fn parse_esphome_mdns_discovery(found: &DiscoveryFoundPayload) -> Option<DiscoveredEsphomeNode> {
+    if !esphome_sighting(found) {
         return None;
     }
-    let trimmed = found.service_type.trim().trim_end_matches('.');
-    let service_type = if trimmed.eq_ignore_ascii_case("_esphomelib._tcp")
-        || is_esphome_service(trimmed)
-    {
-        ESPHOME_MDNS_SERVICE.to_string()
-    } else {
-        return None;
-    };
     let addresses: Vec<std::net::IpAddr> = found
         .addresses
         .iter()
@@ -2884,7 +2829,7 @@ pub fn parse_esphome_mdns_discovery(
         })
         .collect();
     let advert = EsphomeMdnsAdvert {
-        service_type,
+        service_type: ESPHOME_MDNS_SERVICE.to_string(),
         instance: found.instance_name.clone(),
         port: found.port.unwrap_or(0),
         addresses,
@@ -2893,82 +2838,82 @@ pub fn parse_esphome_mdns_discovery(
     DiscoveredEsphomeNode::from_advert(&advert).ok()
 }
 
-fn spawn_esphome_mdns_bridge(
-    bus: Arc<EventBus>,
-    nodes: Arc<StdMutex<BTreeMap<String, DiscoveredEsphomeNode>>>,
+fn spawn_mdns_bridge(
+    bus: &Arc<EventBus>,
+    homekit: broadcast::Sender<MdnsObservation>,
+    nodes: watch::Sender<Arc<EsphomeNodes>>,
 ) -> tokio::task::JoinHandle<()> {
-    let found_route = Route::observer(
-        PrincipalId::root(),
-        SubscriberClass::Standard,
-        RouteFilter::new(
-            GrantTarget::PathGlob(PathGlob::any()),
-            SchemaPattern::Exact(totem_adapter_discovery::schemas::discovery_found()),
-        ),
-        DeliveryClass::Latest { capacity: 64 },
-    );
-    let lost_route = Route::observer(
-        PrincipalId::root(),
-        SubscriberClass::Standard,
-        RouteFilter::new(
-            GrantTarget::PathGlob(PathGlob::any()),
-            SchemaPattern::Exact(totem_adapter_discovery::schemas::discovery_lost()),
-        ),
-        DeliveryClass::Latest { capacity: 64 },
-    );
-    let found_sub = bus.subscribe(found_route);
-    let lost_sub = bus.subscribe(lost_route);
+    use totem_adapter_discovery::schemas::{discovery_found, discovery_lost};
+    let events = bus.subscribe(Route::observer(
+        PrincipalId::root(), SubscriberClass::Standard, crate::admin::discovery_filter(),
+        DeliveryClass::Latest { capacity: 128 },
+    ));
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                maybe = found_sub.recv() => {
-                    let Some(delivery) = maybe else { break };
-                    if let Some(ack) = delivery.ack {
-                        ack.ack();
-                    }
-                    let Ok(found) = serde_json::from_value::<
-                        totem_adapter_discovery::DiscoveryFoundPayload,
-                    >(delivery.event.payload.clone()) else {
-                        continue;
-                    };
-                    if let Some(node) = parse_esphome_mdns_discovery(&found) {
-                        if let Ok(mut guard) = nodes.lock() {
-                            if guard.len() >= MAX_DISCOVERED_ESPHOME_NODES
-                                && !guard.contains_key(&found.fingerprint)
-                            {
-                                if let Some(first_key) = guard.keys().next().cloned() {
-                                    guard.remove(&first_key);
-                                }
-                            }
-                            guard.insert(found.fingerprint, node);
-                        }
-                    } else if found.transport == totem_adapter_discovery::DiscoveryTransport::Mdns {
-                        let trimmed = found.service_type.trim().trim_end_matches('.');
-                        if trimmed.eq_ignore_ascii_case("_esphomelib._tcp")
-                            || is_esphome_service(trimmed)
-                        {
-                            if let Ok(mut guard) = nodes.lock() {
-                                guard.remove(&found.fingerprint);
-                            }
-                        }
-                    }
-                }
-                maybe = lost_sub.recv() => {
-                    let Some(delivery) = maybe else { break };
-                    if let Some(ack) = delivery.ack {
-                        ack.ack();
-                    }
-                    let Ok(lost) = serde_json::from_value::<
-                        totem_adapter_discovery::DiscoveryLostPayload,
-                    >(delivery.event.payload.clone()) else {
-                        continue;
-                    };
-                    if let Ok(mut guard) = nodes.lock() {
-                        guard.remove(&lost.fingerprint);
-                    }
-                }
+        while let Some(delivery) = events.recv().await {
+            if let Some(ack) = delivery.ack {
+                ack.ack();
             }
+            let event = delivery.event;
+            let (key, node) = if event.schema == discovery_found() {
+                let Ok(found) = serde_json::from_value::<DiscoveryFoundPayload>(event.payload) else {
+                    continue;
+                };
+                if found.transport == DiscoveryTransport::Mdns
+                    && found.service_type.to_ascii_lowercase().starts_with("_hap._tcp")
+                {
+                    let txt = found.properties.into_iter().collect();
+                    let _ = homekit.send(MdnsObservation::new(txt, found.addresses, found.port));
+                    continue;
+                }
+                let node = parse_esphome_mdns_discovery(&found);
+                if node.is_none() && !esphome_sighting(&found) {
+                    continue;
+                }
+                // An invalid update withdraws a previously valid node.
+                (found.fingerprint, node)
+            } else if event.schema == discovery_lost() {
+                let Ok(lost) = serde_json::from_value::<DiscoveryLostPayload>(event.payload) else {
+                    continue;
+                };
+                (lost.fingerprint, None)
+            } else {
+                continue;
+            };
+            nodes.send_if_modified(|snapshot| {
+                if snapshot.get(&key) == node.as_ref() {
+                    return false;
+                }
+                let nodes = Arc::make_mut(snapshot);
+                if let Some(node) = node {
+                    if nodes.len() >= MAX_DISCOVERED_ESPHOME_NODES && !nodes.contains_key(&key) {
+                        nodes.pop_first();
+                    }
+                    nodes.insert(key, node);
+                } else {
+                    nodes.remove(&key);
+                }
+                true
+            });
         }
     })
+}
+
+/// Each controller owns a bounded SDK feed. A slow one skips stale announcements
+/// without delaying discovery or other controllers. Unsubscribe even when idle.
+async fn forward_homekit_mdns(
+    mut observations: broadcast::Receiver<MdnsObservation>,
+    feed: mpsc::Sender<MdnsObservation>,
+) {
+    loop {
+        tokio::select! {
+            _ = feed.closed() => break,
+            result = observations.recv() => match result {
+                Ok(observation) => { let _ = feed.try_send(observation); }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
 }
 
 fn start_homekit_controller_adapter(
@@ -2977,7 +2922,7 @@ fn start_homekit_controller_adapter(
     controller: &crate::config::HomeKitControllerSection,
     event_history: totem_adapter_sdk::schemas::CameraEventHistory,
     vault: Option<&Arc<VaultStore>>,
-    mdns_sinks: &Arc<StdMutex<Vec<tokio::sync::mpsc::Sender<MdnsObservation>>>>,
+    observations: broadcast::Receiver<MdnsObservation>,
 ) -> Result<(), DaemonError> {
     let target = controller.target.ok_or_else(|| {
         adapter_failed(
@@ -3049,10 +2994,7 @@ fn start_homekit_controller_adapter(
     let adapter = HomeKitControllerAdapter::build_with_mdns(config, store, mdns_rx)
         .map_err(|err| adapter_failed("homekit-controller", err))?;
     start_guarded_root_adapter(supervisor, grants, adapter.app() as Arc<dyn Adapter>)?;
-    if let Ok(mut guard) = mdns_sinks.lock() {
-        guard.retain(|tx| !tx.is_closed());
-        guard.push(mdns_tx);
-    }
+    tokio::spawn(forward_homekit_mdns(observations, mdns_tx));
     Ok(())
 }
 
@@ -5947,7 +5889,7 @@ pub struct DaemonHttpAdapter {
     root_token_sha256: [u8; 32],
     ui: UiAssets,
     integration_admin: Option<Arc<dyn totem_server::IntegrationAdmin>>,
-    rooms: Option<Arc<dyn totem_server::RoomsStore>>,
+    rooms: Option<Arc<totem_server::RoomsActor>>,
     error_log_store: Option<Arc<crate::error_log::LocalErrorLogStore>>,
     host_policy: totem_server::HostPolicy,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
@@ -6015,7 +5957,7 @@ impl DaemonHttpAdapter {
     }
 
     /// Keeps rooms in `rooms`, when the hub could open them.
-    pub(crate) fn with_rooms(mut self, rooms: Option<Arc<dyn totem_server::RoomsStore>>) -> Self {
+    pub(crate) fn with_rooms(mut self, rooms: Option<Arc<totem_server::RoomsActor>>) -> Self {
         self.rooms = rooms;
         self
     }
@@ -6065,41 +6007,33 @@ impl Adapter for DaemonHttpAdapter {
             root_token_sha256: self.root_token_sha256,
             access_records: Arc::default(),
         };
-        let error_logs = self.error_log_store.clone().map(|store| {
-            Arc::new(crate::admin::HubErrorLogAdmin::new(store))
-                as Arc<dyn totem_server::ErrorLogAdmin>
-        });
-        let router = totem_server::build_hub_router(
+        let error_logs = self
+            .error_log_store
+            .clone()
+            .map(|store| store as Arc<dyn totem_server::ErrorLogAdmin>);
+        let (router, approvals) = totem_server::build_hub_router(
             ctx,
             self.ui.clone(),
             self.integration_admin.clone(),
             self.rooms.clone(),
             error_logs,
-        )
-        .layer(axum::middleware::from_fn_with_state(auth_state, authorize_request))
-        .layer(ConcurrencyLimitLayer::new(256));
-
-        let stopped = async move {
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if shutdown.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
+        );
+        let router = router
+            .layer(axum::middleware::from_fn_with_state(auth_state, authorize_request))
+            .layer(ConcurrencyLimitLayer::new(256));
+        let stopped = async move { let _ = shutdown.wait_for(|stop| *stop).await; };
         // The front door (allowed names, cross-site changes, hardening headers, limits on
         // slow, stuck and oversized clients) wraps everything above.
-        totem_server::serve(
+        let result = totem_server::serve(
             listener,
             router,
             self.host_policy.clone(),
             totem_server::ServeLimits::default(),
             stopped,
         )
-        .await
-        .map_err(|err| CoreError::Adapter(format!("http server terminated: {err}")))
+        .await;
+        approvals.await.map_err(|e| CoreError::Adapter(e.to_string()))?;
+        result.map_err(|err| CoreError::Adapter(format!("http server terminated: {err}")))
     }
 }
 
@@ -7833,6 +7767,40 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCertificate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn homekit_mdns_survives_lag_and_unsubscribes_on_either_close() {
+        let (tx, lagged) = broadcast::channel(1);
+        let sighting = |port| MdnsObservation::new(vec![], vec![], Some(port));
+        tx.send(sighting(1)).unwrap();
+        tx.send(sighting(2)).unwrap();
+        let (feed, mut first) = mdns_observation_channel();
+        let (other, mut second) = mdns_observation_channel();
+        let a = tokio::spawn(forward_homekit_mdns(lagged, feed.clone()));
+        let b = tokio::spawn(forward_homekit_mdns(tx.subscribe(), other));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert_eq!(first.recv().await, Some(sighting(2)));
+            tx.send(sighting(3)).unwrap();
+            assert_eq!(first.recv().await, Some(sighting(3)));
+            assert_eq!(second.recv().await, Some(sighting(3)));
+            // A saturated SDK feed cannot hold up the other controller.
+            for _ in 0..feed.max_capacity() {
+                feed.try_send(sighting(4)).unwrap();
+            }
+            tx.send(sighting(5)).unwrap();
+            assert_eq!(second.recv().await, Some(sighting(5)));
+            assert_eq!(first.capacity(), 0);
+            drop(first);
+            a.await.unwrap();
+            assert_eq!(tx.receiver_count(), 1);
+            drop(tx);
+            b.await.unwrap();
+            assert_eq!(second.recv().await, None);
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn a_vault_key_is_called_missing_only_when_it_is_gone() {

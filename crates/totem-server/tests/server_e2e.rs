@@ -643,6 +643,13 @@ async fn http_approvals_endpoint_enforces_payload_hash_and_resumes_suspended_req
     assert_eq!(pending.payload, Some(json!({"step": "engage"})));
     assert_eq!(pending.change.as_deref(), Some("Set step to engage"));
 
+    let restricted = bus.grants()
+        .mint_stream_token(&root, GrantTarget::PathGlob(PathGlob::new("/other/**").unwrap()), SchemaPattern::Any, 300)
+        .unwrap().encode_bearer().unwrap();
+    let view = http_request(addr, "GET", "/v1/approvals", Some(&restricted), None).await;
+    let view: ApprovalsResponse = serde_json::from_str(&view.body).unwrap();
+    assert!(view.approvals.is_empty(), "out-of-scope HTTP payload: {view:?}");
+
     let agent_view = http_request(addr, "GET", "/v1/approvals", Some(&agent_list_tok), None).await;
     let agent_view: ApprovalsResponse = serde_json::from_str(&agent_view.body).unwrap();
     assert_eq!(agent_view.approvals.len(), 1, "the requester sees its own pending change");
