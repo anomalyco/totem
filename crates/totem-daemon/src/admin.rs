@@ -535,7 +535,7 @@ struct AdminActor {
     pending: tokio::task::JoinSet<()>,
     commands: mpsc::WeakSender<AdminCmd>,
     certificates: Arc<dyn crate::cert_pin::CertificateLearner>,
-    rooms: Option<Arc<crate::rooms::HubRooms>>,
+    rooms: Option<Arc<totem_server::RoomsActor>>,
     stop: watch::Receiver<bool>,
 }
 
@@ -640,7 +640,7 @@ impl HubIntegrationAdmin {
         runtime: Arc<IntegrationRuntime>,
         published: watch::Sender<Arc<AdminSnapshot>>,
         options: &crate::runtime::DaemonOptions,
-        rooms: Option<Arc<crate::rooms::HubRooms>>,
+        rooms: Option<Arc<totem_server::RoomsActor>>,
         stop: watch::Receiver<bool>,
     ) -> std::io::Result<(Self, oneshot::Receiver<()>)> {
         let books = published.borrow().books.clone();
@@ -1408,7 +1408,7 @@ impl AdminActor {
 
     async fn remove(&mut self, id: &str) -> AdminResult<RemovedIntegrationResponse> {
         if let Some(plugin) = self.plugin(id) {
-            return crate::plugins::manage::remove(&self.runtime, &plugin).await;
+            return crate::plugins::manage::remove(&self.runtime, &plugin, self.rooms.as_deref()).await;
         }
         let (_, id) = spec_or_404(id)?;
         let books = &self.books;
@@ -1421,9 +1421,7 @@ impl AdminActor {
         self.cancel_pairings_for(id);
         let config = self.runtime.config();
         let saved = catalog::values_from_config(id, &config).unwrap_or_default();
-        self.runtime.stop(id).await;
-        let forgotten = self.runtime.unmount_things(id);
-        self.forget_layout_of(id, &forgotten).await;
+        self.runtime.unmount_things(id, self.rooms.as_deref()).await;
         Arc::make_mut(&mut self.books).known.remove_file(&config.daemon.data_dir, id)
             .map_err(|problem| not_kept(&config.daemon.data_dir, problem))?;
         self.forget_secrets(id, &saved.handles, &BTreeMap::new());
@@ -1500,32 +1498,6 @@ impl AdminActor {
                     display_name(id)
                 );
             }
-        }
-    }
-
-    /// Forgets the names and rooms the person gave the devices at `paths`, which belonged to
-    /// the integration `id` being removed: added again later, its devices are called what is
-    /// typed then. Undoing a removal is what backups are for.
-    async fn forget_layout_of(&self, id: &str, paths: &[totem_core::Path]) {
-        let Some(rooms) = self.rooms.as_ref() else {
-            return;
-        };
-        let forgotten: std::collections::BTreeSet<&str> = paths.iter().map(totem_core::Path::as_str).collect();
-        let mut layout = match totem_server::RoomsStore::load(rooms.as_ref()).await {
-            Ok(layout) => layout,
-            Err(problem) => {
-                tracing::warn!("Could not forget the rooms and names of {}'s devices: {problem}", display_name(id));
-                return;
-            }
-        };
-        let before = (layout.device_rooms.len(), layout.device_names.len());
-        layout.device_rooms.retain(|path, _| !forgotten.contains(path.as_str()));
-        layout.device_names.retain(|path, _| !forgotten.contains(path.as_str()));
-        if before == (layout.device_rooms.len(), layout.device_names.len()) {
-            return;
-        }
-        if let Err(problem) = totem_server::RoomsStore::save(rooms.as_ref(), layout, &root()).await {
-            tracing::warn!("Could not forget the rooms and names of {}'s devices: {problem}", display_name(id));
         }
     }
 

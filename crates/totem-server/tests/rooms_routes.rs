@@ -15,7 +15,7 @@ use totem_core::{
     PrincipalKind, SchemaName, SchemaPattern, SubscriberClass, Supervisor,
 };
 use totem_routines::rooms::HomeLayout;
-use totem_server::{RoomsStore, ServerAdapter};
+use totem_server::{RoomsActor, RoomsStore, ServerAdapter};
 
 struct Reply {
     status: u16,
@@ -85,6 +85,7 @@ struct Hub {
     family: String,
     guest: String,
     store: Arc<MemoryRooms>,
+    writer: Arc<RoomsActor>,
     bus: Arc<EventBus>,
 }
 
@@ -145,10 +146,12 @@ async fn start(with_store: bool) -> Hub {
     let (tx, mut rx) = mpsc::channel(1);
     supervisor.start_root_adapter(Arc::new(Capture(ServerAdapter::default_manifest(), tx))).unwrap();
     let ctx = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    let (writer, _) = RoomsActor::start(store.clone());
     let hub = Hub {
         supervisor,
         router: totem_server::build_hub_router(ctx, totem_server::UiAssets::None, None,
-            with_store.then(|| store.clone() as Arc<dyn RoomsStore>), None),
+            with_store.then(|| writer.clone()), None).0,
+        writer,
         root: token_for(&bus, &PrincipalId::root()),
         family: token_for(&bus, &family),
         guest: token_for(&bus, &guest),
@@ -423,6 +426,41 @@ async fn hue_utf8_room_names_and_room_scenes_flow_through_http_devices_and_rooms
         !rooms.iter().any(|(_, name, _)| name == "G Strum"),
         "must not leak ASCII-slug G Strum: {rooms:?}"
     );
+}
+
+#[tokio::test]
+async fn removal_and_http_edits_share_one_writer_in_either_order() {
+    for remove_first in [false, true] {
+        let hub = start(true).await;
+        let gate = hub.store.gate.get_or_init(SaveGate::default);
+        let path = "/shelly/plug";
+        {
+            let mut layout = hub.store.layout.lock().unwrap();
+            layout.device_names.insert(path.into(), "Plug".into());
+            layout.device_rooms.insert(path.into(), None);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut remove = Box::pin(hub.writer.forget_devices(vec![Path::new(path).unwrap()]));
+            let mut edit = Box::pin(hub.send("POST", "/v1/rooms", &hub.family, Some(r#"{"name":"Den"}"#)));
+            for cleanup in [remove_first, !remove_first] {
+                if cleanup {
+                    assert!(futures_util::poll!(&mut remove).is_pending());
+                } else {
+                    assert!(futures_util::poll!(&mut edit).is_pending());
+                }
+                if cleanup == remove_first { gate.saving.notified().await; }
+            }
+            assert_eq!(gate.loads.load(Ordering::SeqCst), 1);
+            gate.release.notify_one();
+            remove.await.unwrap();
+            assert_eq!(edit.await.status, 201);
+            let layout = hub.store.load().await.unwrap();
+            assert_eq!(layout.rooms[0].name, "Den");
+            assert!(!layout.device_rooms.contains_key(path));
+            assert!(!layout.device_names.contains_key(path));
+            assert_eq!(hub.store.saves.lock().unwrap().len(), 2);
+        }).await.expect("room writer stalled");
+    }
 }
 
 #[tokio::test]

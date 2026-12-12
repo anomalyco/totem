@@ -856,7 +856,14 @@ async fn shutdown_joins_pending_bridge_pairing_and_open_stream() {
     let (status, _) = api.post(&format!("/v1/integrations/pairing/{id}"), json!({"values":{}})).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     tokio::time::timeout(Duration::from_secs(3), bridge.1.notified()).await.unwrap();
+    let writer = Arc::downgrade(daemon.error_log_store());
+    let mut stream = api.client.get(format!("{}/v1/events?include_retained=false", api.base))
+        .bearer_auth(ROOT_TOKEN).timeout(Duration::from_secs(8)).send().await.unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    assert!(stream.chunk().await.unwrap().is_some());
     tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()).await.unwrap().unwrap();
+    assert!(writer.upgrade().is_none(), "HTTP retained the error writer");
+    assert!(stream.chunk().await.unwrap().is_none());
     assert_eq!(bridge.0.receiver_count(), 0);
     assert!(!dir.0.join("integrations/hue.toml").exists());
 }

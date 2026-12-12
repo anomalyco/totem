@@ -244,6 +244,7 @@ pub struct RunningDaemon {
     supervisor: Arc<Supervisor>,
     state_store: Arc<StateStore>,
     http_addr: SocketAddr,
+    http_bound: watch::Receiver<Option<SocketAddr>>,
     root_token: Zeroizing<String>,
     token_source: crate::access::TokenSource,
     restore_report: StartupRestoreReport,
@@ -256,6 +257,7 @@ pub struct RunningDaemon {
     integrations: watch::Receiver<StatusBoard>,
     integration_runtime: Arc<IntegrationRuntime>,
     admin_done: tokio::sync::oneshot::Receiver<()>,
+    rooms_done: Option<tokio::task::JoinHandle<()>>,
     #[cfg(test)]
     pub(crate) admin: std::sync::Weak<crate::admin::HubIntegrationAdmin>,
     revocation_stop_tx: watch::Sender<bool>,
@@ -481,12 +483,13 @@ impl RunningDaemon {
         let first_err = self.sync_state().err();
         self.supervisor.shutdown_all();
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while self.supervisor.running_count() > 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        // Yield briefly so final blocking SQLite writes observe the shutdown signal.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Supervisor entries disappear at signal time. The HTTP adapter alone
+        // owns the bound-address sender until its connections and approvals exit.
+        while self.http_bound.changed().await.is_ok() {}
+        let rooms_err = match self.rooms_done.take() {
+            Some(writer) => writer.await.err().map(|e| adapter_failed("rooms", e)),
+            None => None,
+        };
 
         let checkpoint_err = self
             .state_store
@@ -494,7 +497,7 @@ impl RunningDaemon {
             .err()
             .map(DaemonError::from);
         let flushed = self.error_log_store.flush().await;
-        if let Some(err) = first_err.or(checkpoint_err) {
+        if let Some(err) = first_err.or(rooms_err).or(checkpoint_err) {
             return Err(err);
         }
         flushed.map_err(|err| DaemonError::Io(std::io::Error::other(err)))
@@ -769,10 +772,9 @@ impl IntegrationRuntime {
     /// Unmounts every Thing the removed integration `id` mounted and forgets their ids, so its
     /// devices are gone and adding it again later makes new devices.
     ///
-    /// Call it after [`Self::stop`], like [`Self::retire_things`].
-    ///
-    /// Returns the paths of the devices it forgot.
-    pub(crate) fn unmount_things(&self, id: &str) -> Vec<totem_core::Path> {
+    /// Stop first, then forget layout assignments through the HTTP writer.
+    pub(crate) async fn unmount_things(&self, id: &str, rooms: Option<&totem_server::RoomsActor>) {
+        self.stop(id).await;
         let mut owners = self.retire_things(id);
         // Devices it mounted before this hub started, or before it was last turned off, are
         // remembered under its Adapters' names too.
@@ -790,7 +792,11 @@ impl IntegrationRuntime {
             tracing::debug!(principal = %owner, count = forgotten.len(), "forgot a removed integration's devices");
             all.extend(forgotten);
         }
-        all
+        if let Some(rooms) = rooms {
+            if let Err(problem) = rooms.forget_devices(all).await {
+                tracing::warn!("Could not forget the rooms and names of {}'s devices: {problem}", crate::integrations::display_name(id));
+            }
+        }
     }
 
     pub(crate) fn status(&self, id: &str) -> Option<IntegrationStatus> {
@@ -1734,7 +1740,7 @@ impl DaemonRuntime {
         let admin_view = crate::admin::AdminSnapshot::channel(base_config, merge);
         // A rooms.toml the hub cannot use leaves the rooms part running with no rooms loaded
         // and says why (see `HubRooms::open`); it never makes the rooms vanish silently.
-        let hub_rooms = match config_store.as_ref() {
+        let (hub_rooms, rooms_done) = match config_store.as_ref() {
             Some(store) => {
                 let (rooms, layout) = crate::rooms::HubRooms::open(
                     Arc::clone(store),
@@ -1746,10 +1752,10 @@ impl DaemonRuntime {
                     grants.as_ref(),
                     Arc::new(crate::rooms::HomeLayoutAdapter::new(layout)?) as Arc<dyn Adapter>,
                 )?;
-                Some(Arc::new(rooms))
+                Some(totem_server::RoomsActor::start(Arc::new(rooms)))
             }
             None => None,
-        };
+        }.unzip();
         let started_principals: Arc<
             StdMutex<BTreeMap<&'static str, std::collections::BTreeSet<PrincipalId>>>,
         > = Arc::default();
@@ -1861,7 +1867,7 @@ impl DaemonRuntime {
             .with_ui(web_app.assets())
             .with_host_policy(config.daemon.host_policy()?)
             .with_integration_admin(admin.clone())
-            .with_rooms(hub_rooms.map(|rooms| rooms as Arc<dyn totem_server::RoomsStore>))
+            .with_rooms(hub_rooms)
             .with_error_log_store(Arc::clone(&error_log_store)),
         );
         let mut bound_addr = http_adapter.bound_addr_watcher();
@@ -1975,6 +1981,7 @@ impl DaemonRuntime {
             supervisor,
             state_store,
             http_addr,
+            http_bound: bound_addr,
             root_token,
             token_source: access.source,
             restore_report,
@@ -1987,6 +1994,7 @@ impl DaemonRuntime {
             integrations: board_rx,
             integration_runtime,
             admin_done,
+            rooms_done,
             #[cfg(test)]
             admin: Arc::downgrade(&admin),
             revocation_stop_tx,
@@ -5891,7 +5899,7 @@ pub struct DaemonHttpAdapter {
     root_token_sha256: [u8; 32],
     ui: UiAssets,
     integration_admin: Option<Arc<dyn totem_server::IntegrationAdmin>>,
-    rooms: Option<Arc<dyn totem_server::RoomsStore>>,
+    rooms: Option<Arc<totem_server::RoomsActor>>,
     error_log_store: Option<Arc<crate::error_log::LocalErrorLogStore>>,
     host_policy: totem_server::HostPolicy,
     bound_addr_tx: watch::Sender<Option<SocketAddr>>,
@@ -5959,7 +5967,7 @@ impl DaemonHttpAdapter {
     }
 
     /// Keeps rooms in `rooms`, when the hub could open them.
-    pub(crate) fn with_rooms(mut self, rooms: Option<Arc<dyn totem_server::RoomsStore>>) -> Self {
+    pub(crate) fn with_rooms(mut self, rooms: Option<Arc<totem_server::RoomsActor>>) -> Self {
         self.rooms = rooms;
         self
     }
@@ -6013,37 +6021,29 @@ impl Adapter for DaemonHttpAdapter {
             .error_log_store
             .clone()
             .map(|store| store as Arc<dyn totem_server::ErrorLogAdmin>);
-        let router = totem_server::build_hub_router(
+        let (router, approvals) = totem_server::build_hub_router(
             ctx,
             self.ui.clone(),
             self.integration_admin.clone(),
             self.rooms.clone(),
             error_logs,
-        )
-        .layer(axum::middleware::from_fn_with_state(auth_state, authorize_request))
-        .layer(ConcurrencyLimitLayer::new(256));
-
-        let stopped = async move {
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if shutdown.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
+        );
+        let router = router
+            .layer(axum::middleware::from_fn_with_state(auth_state, authorize_request))
+            .layer(ConcurrencyLimitLayer::new(256));
+        let stopped = async move { let _ = shutdown.wait_for(|stop| *stop).await; };
         // The front door (allowed names, cross-site changes, hardening headers, limits on
         // slow, stuck and oversized clients) wraps everything above.
-        totem_server::serve(
+        let result = totem_server::serve(
             listener,
             router,
             self.host_policy.clone(),
             totem_server::ServeLimits::default(),
             stopped,
         )
-        .await
-        .map_err(|err| CoreError::Adapter(format!("http server terminated: {err}")))
+        .await;
+        approvals.await.map_err(|e| CoreError::Adapter(e.to_string()))?;
+        result.map_err(|err| CoreError::Adapter(format!("http server terminated: {err}")))
     }
 }
 

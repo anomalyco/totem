@@ -173,20 +173,34 @@ fn layout_error(err: LayoutError, what: &str) -> AdminError {
     }
 }
 
-type Request = (PrincipalSession, Change, oneshot::Sender<Response>);
+enum Request {
+    Edit(Box<(PrincipalSession, Change)>, oneshot::Sender<Response>),
+    Forget(Vec<totem_core::Path>, oneshot::Sender<Result<(), String>>),
+}
 
-/// Readers use the store directly. Only this router's writer can commit an edit.
-pub(crate) struct RoomsActor {
-    pub store: Arc<dyn RoomsStore>,
+/// One writer shared by the hub's integration lifecycle and every HTTP edit.
+pub struct RoomsActor {
+    pub(crate) store: Arc<dyn RoomsStore>,
     changes: mpsc::Sender<Request>,
 }
 
 impl RoomsActor {
-    pub fn start(store: Arc<dyn RoomsStore>) -> Arc<Self> {
+    /// The task drains committed edits when the last handle goes away.
+    pub fn start(store: Arc<dyn RoomsStore>) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let (changes, mut rx) = mpsc::channel::<Request>(32);
         let actor = Arc::new(Self { store: store.clone(), changes });
-        tokio::spawn(async move {
-            while let Some((session, change, mut reply)) = rx.recv().await {
+        let task = tokio::spawn(async move {
+            while let Some(request) = rx.recv().await {
+                let (edit, mut reply) = match request {
+                    Request::Edit(edit, reply) => (edit, reply),
+                    Request::Forget(paths, reply) => {
+                        // The devices are already unmounted. Finish cleanup even
+                        // if the client that requested removal disconnected.
+                        let _ = reply.send(forget(&*store, paths).await);
+                        continue;
+                    }
+                };
+                let (session, change) = *edit;
                 // Cancel queued edits and reads, but never abandon a save: the store
                 // may already be writing on another thread when the caller leaves.
                 let prepared = tokio::select! {
@@ -205,8 +219,31 @@ impl RoomsActor {
                 let _ = reply.send(response);
             }
         });
-        actor
+        (actor, task)
     }
+
+    /// Remove the names and room assignments of devices the hub unmounted.
+    pub async fn forget_devices(&self, paths: Vec<totem_core::Path>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let (reply, result) = oneshot::channel();
+        self.changes.send(Request::Forget(paths, reply)).await.map_err(|e| e.to_string())?;
+        result.await.map_err(|e| e.to_string())?
+    }
+}
+
+async fn forget(store: &dyn RoomsStore, paths: Vec<totem_core::Path>) -> Result<(), String> {
+    let mut layout = store.load().await?;
+    let mut changed = false;
+    for path in paths {
+        changed |= layout.device_rooms.remove(path.as_str()).is_some();
+        changed |= layout.device_names.remove(path.as_str()).is_some();
+    }
+    if changed {
+        store.save(layout, &PrincipalId::root()).await?;
+    }
+    Ok(())
 }
 
 async fn submit(state: AppState, headers: HeaderMap, change: Change) -> Response {
@@ -219,7 +256,7 @@ async fn submit(state: AppState, headers: HeaderMap, change: Change) -> Response
             "This hub keeps no rooms, so they cannot be changed here.").into_response();
     };
     let (reply, result) = oneshot::channel();
-    let _ = actor.changes.send((session, change, reply)).await;
+    let _ = actor.changes.send(Request::Edit(Box::new((session, change)), reply)).await;
     result.await.unwrap_or_else(|_| AdminError::new(StatusCode::SERVICE_UNAVAILABLE, "internal",
         "The hub could not finish the change. Reload the rooms and try again.").into_response())
 }

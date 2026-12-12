@@ -281,13 +281,13 @@ pub(crate) async fn change(
 pub(crate) async fn remove(
     runtime: &IntegrationRuntime,
     installed: &Installed,
+    rooms: Option<&totem_server::RoomsActor>,
 ) -> AdminResult<RemovedIntegrationResponse> {
     let saved = runtime
         .plugins()
         .settings(installed.id)
         .ok_or_else(|| not_added(installed))?;
-    runtime.stop(installed.id).await;
-    runtime.unmount_things(installed.id);
+    runtime.unmount_things(installed.id, rooms).await;
     runtime.plugins().forget(installed.id).map_err(not_kept)?;
     forget_secrets(runtime.vault(), installed, &saved.secrets);
     runtime.forget(installed.id).await;

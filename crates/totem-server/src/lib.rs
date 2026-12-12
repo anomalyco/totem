@@ -60,7 +60,7 @@ use crate::approvals::ApprovalIndex;
 pub use crate::error_logs::ErrorLogAdmin;
 pub use crate::integration_admin::{AdminError, AdminResult, IntegrationAdmin};
 pub use crate::envelope_io::{EnvelopeIo, EnvelopeListener};
-pub use crate::rooms::RoomsStore;
+pub use crate::rooms::{RoomsActor, RoomsStore};
 pub use crate::guard::{AllowedHost, HostPolicy};
 pub use crate::listen::{serve, ServeLimits};
 pub use crate::ui::UiAssets;
@@ -252,10 +252,10 @@ enum ApprovalCmd {
 }
 
 impl ApprovalActor {
-    fn start([asks, routines]: [Subscription; 2]) -> Self {
+    fn start([asks, routines]: [Subscription; 2]) -> (Self, tokio::task::JoinHandle<()>) {
         let (commands, mut rx) = mpsc::channel(2 * approvals::MAX_IN_FLIGHT_REQUESTS + 1);
         let (published, index) = watch::channel(Arc::new(ApprovalIndex::new()));
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             use ApprovalCmd::*;
             let observe = |sub: &Subscription, event: Event| {
                 if sub.is_lagged() {
@@ -302,7 +302,7 @@ impl ApprovalActor {
                 tokio::task::consume_budget().await;
             }
         });
-        Self { commands, index }
+        (Self { commands, index }, task)
     }
 
     async fn snapshot(&self, now: chrono::DateTime<Utc>) -> Result<Arc<ApprovalIndex>, ApiError> {
@@ -352,12 +352,12 @@ pub fn hub_view_grants() -> Vec<Grant> {
 
 /// Builds the Axum HTTP + SSE router strictly over a public `AdapterContext`, with no web app.
 pub fn build_router(ctx: AdapterContext) -> Router {
-    build_router_inner(ctx, None, UiAssets::None, None, None, None)
+    build_router_inner(ctx, None, UiAssets::None, None, None, None).0
 }
 
 /// Builds the router and serves the web app from `ui` on every non-`/v1` GET.
 pub fn build_router_with_ui(ctx: AdapterContext, ui: UiAssets) -> Router {
-    build_router_inner(ctx, None, ui, None, None, None)
+    build_router_inner(ctx, None, ui, None, None, None).0
 }
 
 /// Builds the router with the web app and the routes that add, change and remove
@@ -367,19 +367,19 @@ pub fn build_router_with_integration_admin(
     ui: UiAssets,
     admin: Arc<dyn IntegrationAdmin>,
 ) -> Router {
-    build_router_inner(ctx, None, ui, Some(admin), None, None)
+    build_router_inner(ctx, None, ui, Some(admin), None, None).0
 }
 
 /// Builds the router the hub serves: the web app, the integration routes backed by `admin`,
 /// the room routes backed by `rooms`, and the local error log routes backed by `error_logs`,
-/// each when given.
+/// each when given. Await the approval worker after dropping the last router.
 pub fn build_hub_router(
     ctx: AdapterContext,
     ui: UiAssets,
     admin: Option<Arc<dyn IntegrationAdmin>>,
-    rooms: Option<Arc<dyn RoomsStore>>,
+    rooms: Option<Arc<RoomsActor>>,
     error_logs: Option<Arc<dyn ErrorLogAdmin>>,
-) -> Router {
+) -> (Router, tokio::task::JoinHandle<()>) {
     build_router_inner(ctx, None, ui, admin, rooms, error_logs)
 }
 
@@ -388,19 +388,19 @@ fn build_router_inner(
     root_auth: Option<RootBearerAuth>,
     ui: UiAssets,
     integration_admin: Option<Arc<dyn IntegrationAdmin>>,
-    rooms: Option<Arc<dyn RoomsStore>>,
+    rooms: Option<Arc<RoomsActor>>,
     error_logs: Option<Arc<dyn ErrorLogAdmin>>,
-) -> Router {
-    let approvals = Arc::new(ApprovalActor::start(approval_filters().map(|filter| {
+) -> (Router, tokio::task::JoinHandle<()>) {
+    let (approvals, task) = ApprovalActor::start(approval_filters().map(|filter| {
         ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: approvals::MAX_TRACKED_APPROVALS })
-    })));
+    }));
     let state = AppState {
         ctx: Arc::new(ctx),
         root_auth: root_auth.map(Arc::new),
         ui: Arc::new(ui),
-        approvals,
+        approvals: Arc::new(approvals),
         integration_admin,
-        rooms: rooms.map(rooms::RoomsActor::start),
+        rooms,
         error_logs,
     };
     // Every route but the three open ones checks the access token before it reads a path,
@@ -420,7 +420,7 @@ fn build_router_inner(
         .merge(rooms::routes())
         .merge(error_logs::routes())
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), require_token));
-    Router::new()
+    let router = Router::new()
         .route("/v1/hub", get(handle_hub))
         .route("/v1/health", get(handle_health))
         .route("/v1/openapi.json", get(handle_openapi))
@@ -428,7 +428,8 @@ fn build_router_inner(
         .fallback(handle_fallback)
         .method_not_allowed_fallback(handle_method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(state)
+        .with_state(state);
+    (router, task)
 }
 
 /// Totem HTTP + SSE server implemented strictly as an `Adapter`.
@@ -578,27 +579,22 @@ impl Adapter for ServerAdapter {
             let _ = self.bound_addr_tx.send(Some(addr));
         }
 
-        let app = build_router_inner(
+        let (rooms, writer) = self.rooms.clone().map(RoomsActor::start).unzip();
+        let (app, approvals) = build_router_inner(
             ctx,
             self.root_auth.clone(),
             self.ui.clone(),
             self.integration_admin.clone(),
-            self.rooms.clone(),
+            rooms,
             self.error_logs.clone(),
         );
-        let stopped = async move {
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if shutdown.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
-        serve(listener, app, self.host_policy.clone(), self.serve_limits, stopped)
-            .await
-            .map_err(|e| CoreError::Adapter(format!("server terminated with error: {e}")))
+        let stopped = async move { let _ = shutdown.wait_for(|stop| *stop).await; };
+        let result = serve(listener, app, self.host_policy.clone(), self.serve_limits, stopped).await;
+        approvals.await.map_err(|e| CoreError::Adapter(e.to_string()))?;
+        if let Some(writer) = writer {
+            writer.await.map_err(|e| CoreError::Adapter(e.to_string()))?;
+        }
+        result.map_err(|e| CoreError::Adapter(format!("server terminated with error: {e}")))
     }
 }
 
@@ -1346,6 +1342,7 @@ async fn handle_openapi() -> Response {
 
 async fn handle_stream_events(
     State(state): State<AppState>,
+    shutdown: Option<axum::Extension<watch::Receiver<bool>>>,
     headers: HeaderMap,
     ApiQuery(query): ApiQuery<EventStreamQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
@@ -1423,7 +1420,7 @@ async fn handle_stream_events(
     // which never touches this principal's per-principal `GrantEpoch`).
     let revocation_reason = "grant epoch invalidated";
 
-    tokio::spawn(async move {
+    let forward = async move {
         let mut last_reported_dropped = 0u64;
         loop {
             // Hot-path revocation check: a plain comparison against the per-principal epoch
@@ -1526,8 +1523,19 @@ async fn handle_stream_events(
                 }
             }
         }
+    };
+    tokio::spawn(async move {
+        // Cancel even a blocked send to a stalled client. Dropping the
+        // forwarder closes the stream and releases its bus subscription.
+        if let Some(axum::Extension(mut stop)) = shutdown {
+            tokio::select! {
+                _ = stop.wait_for(|stop| *stop) => {}
+                () = forward => {}
+            }
+        } else {
+            forward.await;
+        }
     });
-
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
 
@@ -1770,7 +1778,7 @@ mod tests {
             bus.grants().add_grant(Grant::new(flow.clone(), action, GrantTarget::Thing(thing_id),
                 SchemaPattern::Any, effect, PrincipalId::root())).unwrap();
         }
-        let actor = ApprovalActor::start(approval_filters().map(|filter| bus.subscribe(Route::observer(
+        let (actor, task) = ApprovalActor::start(approval_filters().map(|filter| bus.subscribe(Route::observer(
             ServerAdapter::default_manifest().principal, SubscriberClass::Standard, filter,
             DeliveryClass::Latest { capacity: 1 },
         ))));
@@ -1813,7 +1821,7 @@ mod tests {
             let next = actor.snapshot(DateTime::UNIX_EPOCH).await.unwrap();
             assert!(next.in_flight.is_empty());
             drop(actor);
-            while updates.changed().await.is_ok() {}
+            task.await.unwrap();
             assert_eq!(bus.route_count(), 0);
         }).await.expect("approval actor stalled");
     }
