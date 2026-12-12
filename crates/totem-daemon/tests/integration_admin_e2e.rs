@@ -630,11 +630,35 @@ async fn a_lutron_bridge_pairs_from_the_app_and_its_certificates_stay_in_the_vau
     daemon.shutdown().await.expect("clean shutdown");
 }
 
+/// Keep the two loopback destinations, but use a port this test owns. The
+/// machine running the test may have a service answering on port 80 or 443.
+struct SilentShellyPort(tokio::net::TcpSocket);
+
+#[async_trait]
+impl totem_adapter_vault::DnsResolver for SilentShellyPort {
+    async fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<Vec<std::net::SocketAddr>, totem_adapter_vault::VaultError> {
+        assert!(matches!((host, port), ("127.0.0.1", 80) | ("127.0.0.2", 443)));
+        let port = self.0.local_addr().unwrap().port();
+        Ok(vec![std::net::SocketAddr::new(host.parse().unwrap(), port)])
+    }
+}
+
 #[tokio::test]
 async fn devices_added_together_that_do_not_answer_read_as_not_working_and_leave_with_it() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = Arc::new(SimulatedBridge { calls: AtomicUsize::new(0) });
-    let daemon = start(dir.path(), &bridge).await;
+    // Bind without listening so nothing else can take the port during the test.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("0.0.0.0:0".parse().unwrap()).unwrap();
+    let daemon = DaemonRuntime::start_with_options(
+        load(dir.path()),
+        DaemonOptions { shelly_resolver: Some(Arc::new(SilentShellyPort(socket))), ..Default::default() },
+    )
+    .await
+    .expect("hub starts");
     let api = Api::new(&daemon, ROOT_TOKEN);
 
     let (_, catalog) = api.get("/v1/integrations/catalog").await;
