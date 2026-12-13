@@ -51,6 +51,7 @@ fn grant(who: &PrincipalId, action: BusAction, target: GrantTarget, effect: Gran
 
 async fn start_home() -> Home {
     let bus = EventBus::new("home-color");
+    totem_adapter_state::policy::install(&bus);
     bus.grants().set_policy_active(true);
     let agent = PrincipalId::new("/principals/assistant").unwrap();
     bus.grants().register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
@@ -132,6 +133,11 @@ async fn start_home() -> Home {
         Origin::Adapter,
     ))
     .unwrap();
+
+    bus.emit(Event::fact(
+        office, p(OFFICE_LIGHT), schema("brightness@1"),
+        json!({"level":0.4,"min":0.2,"max":0.8}), owner.clone(), Origin::Adapter,
+    )).unwrap();
 
     let (tx, received) = mpsc::unbounded_channel();
     let requests = bus.subscribe(Route::new(
@@ -296,4 +302,30 @@ async fn control_device_set_color_accepts_hex_rgb_names_and_option_fallback() {
     .await;
     assert!(is_err, "{refused}");
     assert_eq!(refused["status"], "not_supported", "{refused}");
+}
+#[tokio::test]
+async fn brightness_limits_and_refusals_use_the_same_percent_as_control() {
+    let mut home = start_home().await;
+    let server = McpServer::try_new(&home.url, &home.agent_token).unwrap();
+    let (_, detail) = call_tool(&server, "get_device", json!({"device":OFFICE_LIGHT})).await;
+    let limits = &detail["capabilities"].as_array().unwrap().iter()
+        .find(|c| c["action"] == "set_brightness").unwrap()["clamps"];
+    assert_eq!(limits, &json!([{"field":"value","min":20.0,"max":80.0,"integral":false}]));
+    for dry_run in [true,false] {
+        for value in [90,101] {
+            let (failed, answer) = call_tool(&server, "control_device", json!({
+                "device":OFFICE_LIGHT,"action":"set_brightness","value":value,"dry_run":dry_run
+            })).await;
+            assert!(failed,"{answer}");
+            assert_eq!(answer["clamps"],*limits,"{answer}");
+        }
+    }
+    assert!(home.received.try_recv().is_err());
+    let command = |dry_run| json!({"device":OFFICE_LIGHT,"action":"set_brightness","value":60,"dry_run":dry_run});
+    let (_, preview) = call_tool(&server,"control_device",command(true)).await;
+    assert_eq!(preview["would_apply"][0]["payload"],json!({"level":0.6}));
+    assert!(home.received.try_recv().is_err());
+    let (failed, answer) = call_tool(&server,"control_device",command(false)).await;
+    assert!(!failed,"{answer}");
+    assert_eq!(home.received.try_recv().unwrap().2,preview["would_apply"][0]["payload"]);
 }
