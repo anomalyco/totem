@@ -622,7 +622,7 @@ impl EventHub {
                                 if matches!(event.kind, EventKind::Fact) {
                                     if changes_directory(event) {
                                         self.index.dirty();
-                                    } else if is_device_report(event) || event.schema.family() == "device.health" {
+                                    } else if is_device_report(event) || event.schema.as_str() == "device.health@1" {
                                         self.index.observe(event, &mut pending);
                                     }
                                 }

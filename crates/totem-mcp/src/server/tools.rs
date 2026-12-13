@@ -259,9 +259,9 @@ impl McpServer {
             "status": if not_working == 0 { "ok" } else { "something needs attention" },
             "integration_count":integrations.len(),
             "integrations": integrations.iter().take(16).map(|i| json!({
-                "name": i.name,
-                "state": i.state,
-                "offline_devices":inventory.devices.iter().filter(|d| d.integration == i.id && !d.available).count(),
+                "id":i.id, "name": i.name,
+                "state": i.state, "since_ms":i.since_ms, "retry_at_ms":i.retry_at_ms,
+                "offline_devices":inventory.devices.iter().filter(|d| d.integration == i.id && !discovery::available(d)).count(),
             })).collect::<Vec<_>>(),
             "approvals_waiting": waiting.approvals.len(),
             "pending_approvals":waiting.approvals.iter().take(5).map(discovery::approval).collect::<Vec<_>>(),

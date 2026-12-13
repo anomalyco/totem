@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 pub(crate) const MAX_DEVICES: usize = 4096;
 
+const LIVENESS: [&str; 4] = ["liveness", "last_seen", "evaluated_at", "missed_intervals"];
+
 #[derive(Default, Clone)]
 pub(crate) struct Inventory {
     pub devices: Vec<Device>,
@@ -88,7 +90,7 @@ impl Inventory {
     /// Rebuild that device from the same inputs as the directory, never by
     /// merging fields into yesterday's rendered attributes.
     fn report(&mut self, event: &Event) -> bool {
-        if event.schema.family() == "device.health" {
+        if event.schema.as_str() == "device.health@1" {
             self.record_health(&event.payload);
             return true;
         }
@@ -143,8 +145,10 @@ impl Inventory {
             Some(&policy.readings),
             device.not_answering_since_ms,
         );
-        if let Some(tag) = device.state.remove("liveness") {
-            next.state.insert("liveness".into(), tag);
+        for key in LIVENESS {
+            if let Some(value) = device.state.remove(key) {
+                next.state.insert(key.into(), value);
+            }
         }
         device.state = next.state;
         device.summary = next.summary;
@@ -162,10 +166,27 @@ impl Inventory {
         let Some(state @ ("online" | "offline" | "stale")) = payload["state"].as_str() else {
             return;
         };
-        if self.devices[i].id == id {
-            self.devices[i]
-                .state
-                .insert("liveness".into(), state.into());
+        if self.devices[i].id != id {
+            return;
+        }
+        let fields = &mut self.devices[i].state;
+        for key in LIVENESS {
+            fields.remove(key);
+        }
+        fields.insert("liveness".into(), state.into());
+        for key in ["last_seen", "evaluated_at"] {
+            if let Some(at) = payload[key]
+                .as_str()
+                .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+            {
+                fields.insert(key.into(), serde_json::json!(at));
+            }
+        }
+        if let Some(n) = payload["missed_intervals"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            fields.insert("missed_intervals".into(), n.into());
         }
     }
 }
@@ -356,12 +377,12 @@ impl McpIndex {
     ) -> Option<Arc<Inventory>> {
         let last = ticket.labels();
         for device in &mut inventory.devices {
-            if let Some(tag) = last
-                .get(device.path.as_str())
-                .filter(|d| d.id == device.id)
-                .and_then(|d| d.state.get("liveness"))
-            {
-                device.state.insert("liveness".into(), tag.clone());
+            if let Some(previous) = last.get(device.path.as_str()).filter(|d| d.id == device.id) {
+                for key in LIVENESS {
+                    if let Some(value) = previous.state.get(key) {
+                        device.state.insert(key.into(), value.clone());
+                    }
+                }
             }
         }
         // A changed identity or bound must come from the hub. The next

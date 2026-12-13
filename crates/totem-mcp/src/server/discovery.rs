@@ -208,28 +208,32 @@ enum Issue {
     StaleReading,
 }
 
-fn issue(d: &Device) -> Option<Issue> {
+pub(super) fn available(d: &Device) -> bool {
+    d.available && !d.state.get("liveness").is_some_and(|v| v == "offline")
+}
+
+/// The directory shows the highest priority issue. The digest includes every
+/// signal, so an offline device does not hide a battery that needs attention.
+fn issues(d: &Device) -> impl Iterator<Item = Issue> {
     let s = &d.state;
-    if !d.available || s.get("liveness").is_some_and(|v| v == "offline") {
-        Some(Issue::Offline)
-    } else if s
+    let low = s
         .get("battery_percent")
         .and_then(Value::as_f64)
         .is_some_and(|n| n < 20.)
-        || s.get("battery_low") == Some(&Value::Bool(true))
-    {
-        Some(Issue::LowBattery)
-    } else if s.get("lqi").and_then(Value::as_u64).is_some_and(|n| n < 50)
+        || s.get("battery_low") == Some(&Value::Bool(true));
+    let weak = s.get("lqi").and_then(Value::as_u64).is_some_and(|n| n < 50)
         || s.get("rssi_dbm")
             .and_then(Value::as_i64)
-            .is_some_and(|n| n < -80)
-    {
-        Some(Issue::WeakSignal)
-    } else if s.get("liveness").is_some_and(|v| v == "stale") {
-        Some(Issue::StaleReading)
-    } else {
-        None
-    }
+            .is_some_and(|n| n < -80);
+    let stale = s.get("liveness").is_some_and(|v| v == "stale");
+    [
+        (!available(d)).then_some(Issue::Offline),
+        low.then_some(Issue::LowBattery),
+        weak.then_some(Issue::WeakSignal),
+        stale.then_some(Issue::StaleReading),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 #[derive(Serialize)]
@@ -275,8 +279,8 @@ impl Inventory {
             room: d.room.as_deref().map(compact),
             kind: d.kind,
             state: compact(&d.summary),
-            available: d.available,
-            issue: issue(d),
+            available: available(d),
+            issue: issues(d).next(),
             hazard: self.hazard(d).filter(|h| *h != HazardClass::Normal),
             override_until_ms: self.active(d).map(|l| l.expires_at_ms),
             can: actions.then(|| self.actions(d)),
@@ -297,8 +301,8 @@ impl Inventory {
                             .is_some_and(|id| find::normalize(id) == *r)
                 }) && f.kind.is_none_or(|v| d.kind == v)
                     && f.hazard.is_none_or(|v| self.hazard(d) == Some(v))
-                    && f.available.is_none_or(|v| d.available == v)
-                    && f.has_issue.is_none_or(|v| issue(d).is_some() == v)
+                    && f.available.is_none_or(|v| available(d) == v)
+                    && f.has_issue.is_none_or(|v| issues(d).next().is_some() == v)
                     && f.overridden.is_none_or(|v| self.active(d).is_some() == v)
                     && query.as_ref().is_none_or(|q| {
                         find::normalize(&find::label(d)).contains(q)
@@ -429,6 +433,9 @@ impl Inventory {
         let mut health = json!({});
         for key in [
             "liveness",
+            "last_seen",
+            "evaluated_at",
+            "missed_intervals",
             "battery_percent",
             "battery_low",
             "rssi_dbm",
@@ -479,10 +486,7 @@ impl Inventory {
                 .filter(|d| d.kind == DeviceKind::Light
                     && d.state.get("on") == Some(&Value::Bool(true)))
                 .count());
-        result["offline_count"] = json!(devices
-            .iter()
-            .filter(|d| matches!(issue(d), Some(Issue::Offline)))
-            .count());
+        result["offline_count"] = json!(devices.iter().filter(|d| !available(d)).count());
         result["overridden"] = json!(devices.iter().any(|d| self.active(d).is_some()));
         if let Some(temp) = devices
             .iter()
@@ -494,7 +498,7 @@ impl Inventory {
     }
 
     pub(super) fn digest(&self, rooms: &[Room], body: &mut Value) {
-        let mut issues =
+        let mut groups =
             json!({"offline_devices":[], "low_battery":[], "weak_links":[], "stale_readings":[]});
         let mut overrides = Vec::new();
         let mut total = 0;
@@ -502,18 +506,32 @@ impl Inventory {
             if let Some(l) = self.active(d) {
                 overrides.push(l);
             }
-            if let Some(tag) = issue(d) {
+            let mut tags = issues(d).peekable();
+            total += usize::from(tags.peek().is_some());
+            for tag in tags {
                 let key = match tag {
                     Issue::Offline => "offline_devices",
                     Issue::LowBattery => "low_battery",
                     Issue::WeakSignal => "weak_links",
                     Issue::StaleReading => "stale_readings",
                 };
-                total += 1;
-                if let Some(list) = issues[key].as_array_mut().filter(|v| v.len() < 5) {
+                if let Some(list) = groups[key].as_array_mut() {
+                    if list.len() == 5 {
+                        body["truncated"] = json!(true);
+                        continue;
+                    }
                     let mut entry =
                         json!({"id":d.id,"name":echo(&d.name),"room":d.room.as_deref().map(echo)});
-                    for key in ["battery_percent", "rssi_dbm", "lqi"] {
+                    entry["integration"] = json!(echo(&d.integration));
+                    for key in [
+                        "battery_percent",
+                        "battery_low",
+                        "rssi_dbm",
+                        "lqi",
+                        "route_flaps_24h",
+                        "last_seen",
+                        "missed_intervals",
+                    ] {
                         if let Some(val) = d.state.get(key) {
                             entry[key] = val.clone();
                         }
@@ -525,7 +543,14 @@ impl Inventory {
                 }
             }
         }
-        body["issues"] = issues;
+        if rooms.len() > 20
+            || overrides.len() > 8
+            || body["integration_count"].as_u64().is_some_and(|n| n > 16)
+            || body["approvals_waiting"].as_u64().is_some_and(|n| n > 5)
+        {
+            body["truncated"] = json!(true);
+        }
+        body["issues"] = groups;
         body["issue_count"] = json!(total);
         body["rooms"] = Value::Array(rooms.iter().take(20).map(|r| self.room(r)).collect());
         body["room_count"] = json!(rooms.len());
@@ -716,10 +741,13 @@ mod tests {
                     "active_override":{"thing_id":id,"started_at_ms":1,"expires_at_ms":300001,"anchor_rev":1}}));
             }
         }
-        let inventory = Inventory::new(serde_json::from_value(json!({"devices":devices,"policies":policies})).unwrap()).unwrap();
+        let inventory = Inventory::new(
+            serde_json::from_value(json!({"devices":devices,"policies":policies})).unwrap(),
+        )
+        .unwrap();
         inventory.digest(&rooms, &mut body);
-        assert_eq!(body["issue_count"],20);
-        assert_eq!(body["override_count"],8);
+        assert_eq!(body["issue_count"], 20);
+        assert_eq!(body["override_count"], 8);
         let response = crate::JsonRpcResponse::ok(json!(1), super::super::tool_ok(&body));
         let bytes = serde_json::to_vec(&response).unwrap().len();
         eprintln!("status: 20 rooms, 16 integrations, 20 issues, 8 overrides and 5 approvals: {bytes} bytes");
