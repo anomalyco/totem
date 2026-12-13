@@ -407,6 +407,10 @@ pub struct SceneActivateResponse {
     pub requested: usize,
     /// Settings a device confirmed.
     pub confirmed: usize,
+    /// Devices that answered successfully, once per path. A different
+    /// setting on the same path can still be refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_paths: Vec<String>,
     /// Settings a device (or the hub) refused: they were not applied.
     pub rejected: usize,
     pub unresolved: usize,

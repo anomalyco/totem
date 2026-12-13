@@ -173,6 +173,9 @@ async fn a_door_that_did_not_confirm_may_still_be_moving() {
     assert!(is_error, "{answer}");
     assert_eq!(answer["status"], json!("not_confirmed"), "{answer}");
     assert_eq!(answer["message"], json!("Garage Door may still be moving. Check it before trying again."));
+    assert_eq!(answer["outcome"],"in_flight");
+    assert_eq!(answer["settlement"]["state"],"in_flight_slow_change");
+    assert!(answer["settlement"]["idempotency_key"].as_str().is_some_and(totem_protocol::valid_change_key));
 
     let (_, answer) = control(&home, "front door", "unlock").await;
     assert_eq!(answer["status"], json!("not_confirmed"), "{answer}");

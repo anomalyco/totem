@@ -4322,6 +4322,7 @@ fn spawn_scene_activation(
                 id: scene_id,
                 requested,
                 confirmed: outcome.confirmed,
+                confirmed_paths: outcome.confirmed_paths,
                 rejected: outcome.refused,
                 unresolved: plan.unresolved,
                 no_answer: outcome.no_answer,
@@ -4463,6 +4464,7 @@ enum SettingState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SceneOutcome {
     confirmed: usize,
+    confirmed_paths: Vec<String>,
     refused: usize,
     no_answer: usize,
     not_sent: usize,
@@ -4709,7 +4711,10 @@ async fn dispatch_scene_activation(
     }
     for ((state, reason), path) in states.into_iter().zip(&paths) {
         match state {
-            SettingState::Confirmed => outcome.confirmed += 1,
+            SettingState::Confirmed => {
+                outcome.confirmed += 1;
+                note_path(&mut outcome.confirmed_paths, path);
+            }
             SettingState::Refused => {
                 outcome.refused += 1;
                 note_path(&mut outcome.refused_paths, path);

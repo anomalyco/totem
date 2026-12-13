@@ -1400,7 +1400,7 @@ impl McpServer {
         if parsed.idempotency_key.as_deref().is_some_and(|key| !totem_protocol::valid_change_key(key)) {
             return JsonRpcResponse::ok(id, tool_error(&json!({"status":"invalid_arguments","message":"Use 1 to 128 visible ASCII characters for the key."})));
         }
-        let key = parsed.idempotency_key.or_else(|| (control::takes_time(&device) || kind == DeviceKind::Thermostat)
+        let key = parsed.idempotency_key.or_else(|| (SlowChange::of(kind).is_some() || kind == DeviceKind::Thermostat)
             .then(|| Uuid::now_v7().to_string()));
         let mut request = SubmitRequestBody {
             path,schema,payload:plan.payload.clone(),deadline_ms,caused_by:parsed.caused_by.map(EventId),
@@ -1484,7 +1484,12 @@ impl McpServer {
             })),
             Sent::Reply(_) if door_words.is_some() => {
                 let (status, message) = door_words.unwrap_or_default();
-                tool_error(&json!({ "status": status, "message": message, "device": device_json }))
+                let mut body = json!({"status":status,"message":message,"device":device_json,"outcome":ActionOutcome::Refused});
+                if let ("not_confirmed",Some(key)) = (status,key.as_deref()) {
+                    body["outcome"] = json!(ActionOutcome::InFlight);
+                    body["settlement"] = json!(Settlement::InFlightSlowChange{idempotency_key:key});
+                }
+                tool_error(&body)
             }
             Sent::Reply(reply) => match &reply.outcome.kind {
                 EventKind::Rejection { reason, .. } => {
@@ -1763,7 +1768,28 @@ impl McpServer {
         let name = display_name(scene);
         let what = format!("Activating the scene {name}");
         if args.dry_run {
-            let reply = self.manage(SCENE_LIST,json!({"preview_activation":{"id":scene_id}}),&what,args.caused_by).await;
+            // Check this token's exact activation scope before asking the
+            // read-only directory operation to project the stored members.
+            let (Ok(path), Ok(schema)) = (Path::new(ROUTINES_PATH), SchemaName::parse(SCENE_ACTIVATE)) else {
+                return JsonRpcResponse::ok(id,worker_stopped());
+            };
+            let activation = SubmitRequestBody {
+                path,schema,payload:json!({"id":scene_id}),deadline_ms:30_000,
+                caused_by:args.caused_by.map(EventId),
+            };
+            match self.client.preview_request(&activation).await {
+                Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
+                Ok(plan) => match plan.admission(false) {
+                    Err(reason) => return JsonRpcResponse::ok(id,outcomes::refusal(reason,&plan,
+                        json!({"scene":scene_id}),&what)),
+                    Ok(true) => return JsonRpcResponse::ok(id,tool_ok(&json!({
+                        "outcome":ActionOutcome::DryRunPreview,"would_apply":[],
+                        "excluded":[{"scene":scene_id,"reason":"approval_required"}]
+                    }))),
+                    Ok(false) => {}
+                },
+            }
+            let reply = self.manage(SCENE_LIST,json!({"preview_activation":activation.payload}),&what,args.caused_by).await;
             let result = match reply {
                 Err(problem) => problem,
                 Ok(data) => {
@@ -2470,6 +2496,7 @@ fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str) -> String)
             "partly_done" => ActionOutcome::Partial,
             _ => ActionOutcome::Refused,
         },
+        "applied": paths("confirmed_paths").iter().map(|path|json!({"path":path,"device":name_of(path)})).collect::<Vec<_>>(),
         "excluded": named,
         "settings": {
             "requested": requested,

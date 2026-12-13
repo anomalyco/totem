@@ -514,6 +514,11 @@ async fn a_scene_does_for_each_role_exactly_what_that_role_may_do_directly() {
                         .map(move |entry|(entry["path"].as_str().unwrap().to_string(),came))).collect();
                 assert_eq!(predicted,direct,"{preview}");
                 let body = call(&server, "activate_scene", json!({ "scene": "Everything" })).await;
+                let confirmed: std::collections::BTreeSet<_> = body["applied"].as_array().unwrap()
+                    .iter().map(|item|item["path"].as_str().unwrap()).collect();
+                let expected: std::collections::BTreeSet<_> = preview["would_apply"].as_array().unwrap()
+                    .iter().map(|item|item["path"].as_str().unwrap()).collect();
+                assert_eq!(confirmed,expected);
                 let left_out: BTreeMap<String, String> = body["left_out"]
                     .as_array()
                     .unwrap_or_else(|| panic!("the scene's answer names nothing it left out: {body}"))
