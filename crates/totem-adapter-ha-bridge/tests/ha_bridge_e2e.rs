@@ -1166,7 +1166,7 @@ async fn reconnect_promotes_id_to_uid_without_collision_preserves_thing_id_and_s
 }
 
 #[tokio::test]
-async fn critical_grant_enforcement_blocks_untrusted_llm_unlock_until_human_ask_approval() {
+async fn critical_grant_enforcement_refuses_llm_and_holds_member_unlock_for_approval() {
     let mock = MockHaServer::start("lock-token").await;
     mock.set_areas(vec![
         HaAreaRecord {
@@ -1237,6 +1237,14 @@ async fn critical_grant_enforcement_blocks_untrusted_llm_unlock_until_human_ask_
                 }),
             )
             .unwrap();
+    }
+
+    let member = principal("/principals/member");
+    bus.grants().register_principal(member.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    for action in [BusAction::Request, BusAction::Receive] {
+        bus.grants().add_grant(Grant::new(member.clone(), action,
+            GrantTarget::PathGlob(pg("/ha/**")), SchemaPattern::Any, GrantEffect::Allow,
+            PrincipalId::root())).unwrap();
     }
 
     // Register an external untrusted webhook source to test authentic causal prompt-injection taint!
@@ -1395,7 +1403,17 @@ async fn critical_grant_enforcement_blocks_untrusted_llm_unlock_until_human_ask_
         Origin::LlmDerived,
     );
     let bypass_outcome = bus.request(bypass_req).await.unwrap();
-    assert_eq!(bypass_outcome.schema, schema_ha_error());
+    assert!(matches!(bypass_outcome.kind, EventKind::Rejection {
+        reason: RejectionReason::Denied { .. }, ..
+    }));
+    // Even a person with access cannot use the generic state schema to actuate.
+    let owner_bypass = Event::request(lock_tid, lock_path.clone(), schema_state(),
+        json!({ "state": "unlocked" }), 2_000, human.clone(), Origin::Human);
+    for action in [BusAction::Request, BusAction::Receive] {
+        bus.grants().add_grant(Grant::new(human.clone(), action, GrantTarget::Thing(lock_tid),
+            SchemaPattern::Any, GrantEffect::Allow, PrincipalId::root())).unwrap();
+    }
+    assert_eq!(bus.request(owner_bypass).await.unwrap().schema, schema_ha_error());
     assert!(
         mock.recorded_service_calls()
             .iter()
@@ -1428,9 +1446,15 @@ async fn critical_grant_enforcement_blocks_untrusted_llm_unlock_until_human_ask_
         "fail-closed Critical Ask MUST NOT trigger HA lock.unlock"
     );
 
-    // 4b. Activate policy/approval handler: untainted LLM agent attempting to unlock bridged
-    //     HA lock@1 (SafetyClass::Critical) is SUSPENDED for explicit human Ask approval!
+    // 4b. Enabling approvals still cannot give an assistant access. A member's
+    // pre-existing glob grant, on the other hand, must wait for the owner.
     bus.grants().set_policy_active(true);
+    let clean = Event::request(lock_tid, lock_path.clone(), schema_lock(),
+        json!({"locked":false}), 4_000, llm_agent, Origin::LlmDerived);
+    assert!(matches!(bus.request(clean).await.unwrap().kind, EventKind::Rejection {
+        reason: RejectionReason::Denied { .. }, ..
+    }));
+    assert!(ask_sub.try_recv().is_none());
 
     let unlock_req = Event::request(
         lock_tid,
@@ -1438,8 +1462,8 @@ async fn critical_grant_enforcement_blocks_untrusted_llm_unlock_until_human_ask_
         schema_lock(),
         json!({ "locked": false }),
         4_000,
-        llm_agent.clone(),
-        Origin::LlmDerived,
+        member.clone(),
+        Origin::Human,
     );
     let unlock_corr = unlock_req.correlation_id().unwrap();
 
@@ -1501,8 +1525,8 @@ async fn critical_grant_enforcement_blocks_untrusted_llm_unlock_until_human_ask_
         schema_lock(),
         json!({ "locked": false }),
         4_000,
-        llm_agent,
-        Origin::LlmDerived,
+        member,
+        Origin::Human,
     );
     let denied_corr = denied_req.correlation_id().unwrap();
     let bus_for_deny = Arc::clone(&bus);

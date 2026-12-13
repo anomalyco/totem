@@ -1197,16 +1197,15 @@ async fn repoint_requires_clean_owner_and_refuses_non_owner_family_and_assistant
     grant_principal(&harness, &family, BusAction::Receive, proxy_sw, switch(), false);
 
     for (proxy, new_target) in [(proxy_sw, sw_b), (proxy_lock, lock_b)] {
-        let reply = harness
-            .request_as(
-                &family,
-                proxy,
-                helper_proxy_repoint(),
-                json!({ "target": new_target }),
-                3000,
-            )
-            .await
-            .expect("family repoint returns error");
+        let payload = json!({ "target": new_target });
+        let reply = if proxy == proxy_lock {
+            // Even approving the request cannot give the member owner authority.
+            harness.assert_ask_required(&family, proxy, helper_proxy_repoint(), payload)
+                .await.approve().await.unwrap()
+        } else {
+            harness.request_as(&family, proxy, helper_proxy_repoint(), payload, 3000)
+                .await.expect("family repoint returns error")
+        };
         assert_eq!(
             reply.schema,
             totem_adapter_sdk::schemas::adapter_error(),
@@ -1315,12 +1314,10 @@ async fn repoint_requires_clean_owner_and_refuses_non_owner_family_and_assistant
             .request(llm_event)
             .await
             .expect("llm-derived repoint returns error");
-        assert_eq!(
-            reply.schema,
-            totem_adapter_sdk::schemas::adapter_error(),
-            "llm_derived (tainted={tainted_by_external}) repoint must return adapter.error@1, got {reply:?}"
-        );
-        assert_eq!(reply.payload["code"], json!("denied"));
+        assert!(matches!(reply.kind, EventKind::Rejection {
+            reason: RejectionReason::Denied { .. }, ..
+        }), "llm_derived repoint must be denied before delivery, got {reply:?}");
+        assert_eq!(harness.bus().pending_ask_count(), 0);
     }
 
     // 5. Clean owner succeeds on both standard and Critical lock proxies.

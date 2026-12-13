@@ -1116,6 +1116,12 @@ async fn controller_bus_management_surface_enforces_owner_only_and_drives_full_l
                 tainted_by_external: tainted,
             });
             let reply = harness.bus().request(req).await.unwrap();
+            if llm_derived && tainted {
+                assert!(matches!(reply.kind, totem_core::EventKind::Rejection {
+                    reason: totem_core::RejectionReason::Denied { .. }, ..
+                }), "tainted LLM must be stopped at the bus on {schema}");
+                continue;
+            }
             assert_eq!(
                 reply.schema,
                 schemas::adapter_error(),
