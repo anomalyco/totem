@@ -15,7 +15,7 @@ use totem_adapter_flow::{
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
-    PrincipalKind, RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern,
+    PrincipalKind, Route, RouteFilter, SandboxCapability, Schema, SchemaName, SchemaPattern,
     SubscriberClass, Supervisor,
 };
 
@@ -109,7 +109,8 @@ impl Adapter for Lamps {
                 )
             })
             .collect();
-        let _ = self.ready.send(true);
+        // A worker can finish startup before start() subscribes.
+        self.ready.send_replace(true);
         loop {
             let delivery = tokio::select! {
                 _ = shutdown.changed() => break,
@@ -144,6 +145,29 @@ impl Adapter for Lamps {
         }
         Ok(())
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lamps_remember_readiness_when_the_first_subscriber_is_late() {
+    let bus = EventBus::new("bus-lamp-startup");
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let lamps = Lamps::new();
+    let initial = bus.subscribe(Route::observer(
+        lamps.manifest().principal.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::ExactPath(p(LATE)), SchemaPattern::Exact(switch())),
+        DeliveryClass::Latest { capacity: 1 },
+    ));
+    supervisor.start_root_adapter(Arc::clone(&lamps) as Arc<dyn Adapter>).unwrap();
+
+    // On this runtime the lamp task cannot yield between its last initial report
+    // and publishing readiness. Subscribe only after that entire poll has finished.
+    tokio::time::timeout(Duration::from_secs(5), initial.recv())
+        .await
+        .expect("lamps did not start")
+        .expect("initial report");
+    assert!(*lamps.ready.subscribe().borrow(), "startup lost the ready signal");
+    supervisor.shutdown_all();
 }
 
 struct Home {
