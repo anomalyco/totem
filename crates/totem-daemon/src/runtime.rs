@@ -1755,6 +1755,7 @@ impl DaemonRuntime {
                 let (rooms, layout) = crate::rooms::HubRooms::open(
                     Arc::clone(store),
                     Arc::clone(&state_store),
+                    Arc::clone(&bus),
                     admin_view.subscribe(),
                 );
                 start_guarded_root_adapter(
@@ -2251,9 +2252,6 @@ fn bootstrap_root_grants(bus: &Arc<EventBus>) -> Result<(), DaemonError> {
     let grants = bus.grants();
     // The owner's access, the same on every hub built on the core (the demo hub included).
     totem_core::household::grant_owner_access(grants)?;
-    // Every lock, garage door, cover, valve and the alarm is decided for people as a Critical
-    // Thing is, also one an integration reports under an everyday schema (a blind's `blind@1`).
-    grants.set_protected_kinds(totem_adapter_sdk::schemas::PROTECTED_DEVICE_KINDS);
     // S1-01: root may still Request `setup.flow.step@1` and Receive the resulting
     // `setup.flow.state@1`, but it must never passively observe the ephemeral step itself.
     deny_setup_step_receive(grants.as_ref(), &PrincipalId::root())?;

@@ -18,6 +18,7 @@ pub mod integration_admin;
 pub use integration_admin::*;
 pub mod error_logs;
 pub use error_logs::*;
+pub use totem_core::safety;
 pub mod rooms;
 pub use rooms::*;
 
@@ -236,6 +237,27 @@ pub struct Device {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct DevicesResponse {
     pub devices: Vec<Device>,
+    /// Effective command gates by UUID, for callers requesting policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<DevicePolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct DevicePolicy {
+    pub id: Uuid,
+    pub commands: Vec<CommandPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CommandPolicy {
+    pub schema: SchemaName,
+    pub plan: safety::ActuationPlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetProtectedLoad {
+    pub protected: bool,
 }
 
 /// One room, returned by `GET /v1/rooms`.
@@ -374,6 +396,13 @@ pub struct SchemasResponse {
 /// Response body for `GET /v1/grants` returning the authenticated principal's own grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GrantsResponse {
+    /// Absent on older hubs. A client requiring a specific principal must fail closed.
+    #[serde(default)]
+    pub kind: Option<PrincipalKind>,
+    #[serde(default)]
+    pub subscriber_class: Option<SubscriberClass>,
+    #[serde(default)]
+    pub critical_rule: Option<totem_core::CriticalRule>,
     pub principal: PrincipalId,
     pub grant_epoch: GrantEpoch,
     pub grants: Vec<Grant>,
@@ -506,6 +535,7 @@ mod openapi_paths {
     #[utoipa::path(
         get,
         path = "/v1/devices",
+        params(("policy" = Option<bool>, Query, description = "Include effective command gates and revisions")),
         tag = "home",
         security(("bearer_capability" = [])),
         responses(
@@ -598,6 +628,28 @@ mod openapi_paths {
         )
     )]
     pub fn submit_request() {}
+
+    #[utoipa::path(
+        post, path = "/v1/requests/preview", tag = "requests",
+        request_body = SubmitRequestBody, security(("bearer_capability" = [])),
+        responses(
+            (status = 200, description = "Current effective gate, limits and state revision without dispatch", body = safety::ActuationPlan),
+            (status = 403, description = "The target is outside this access", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn preview_request() {}
+
+    #[utoipa::path(
+        put, path = "/v1/devices/{id}/protected-load", tag = "home",
+        params(("id" = Uuid, Path, description = "The device UUID")),
+        request_body = SetProtectedLoad, security(("bearer_capability" = [])),
+        responses(
+            (status = 204, description = "The owner's assignment was saved"),
+            (status = 403, description = "Only an owner may assign protection", body = ApiErrorEnvelope),
+            (status = 404, description = "Unknown device", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn set_protected_load() {}
 
     #[utoipa::path(
         get,
@@ -700,6 +752,8 @@ impl Modify for BearerSecurityAddon {
         openapi_paths::stream_events,
         openapi_paths::emit_event,
         openapi_paths::submit_request,
+        openapi_paths::preview_request,
+        openapi_paths::set_protected_load,
         openapi_paths::list_paths,
         openapi_paths::list_schemas,
         openapi_paths::list_grants,
@@ -741,6 +795,17 @@ impl Modify for BearerSecurityAddon {
         RoomResponse,
         RemovedRoomResponse,
         DeviceRoomRequest,
+        SetProtectedLoad,
+        DevicePolicy,
+        CommandPolicy,
+        safety::ActuationPlan,
+        safety::ActionGate,
+        safety::PolicyRefusal,
+        safety::ValueClamp,
+        safety::HumanOverrideLease,
+        safety::HazardClass,
+        safety::StateRevision,
+        totem_core::CriticalRule,
         DeviceNameRequest,
         DeviceResponse,
         EventFrame,

@@ -408,6 +408,7 @@ fn build_router_inner(
     let protected = Router::new()
         .route("/v1/events", get(handle_stream_events).post(handle_emit_event))
         .route("/v1/requests", post(handle_submit_request))
+        .route("/v1/requests/preview", post(handle_preview_request))
         .route("/v1/paths", get(handle_list_paths))
         .route("/v1/schemas", get(handle_list_schemas))
         .route("/v1/grants", get(handle_list_grants))
@@ -1211,15 +1212,38 @@ fn session_devices(
     Ok(listed)
 }
 
+#[derive(serde::Deserialize)]
+struct DevicesQuery {
+    #[serde(default)]
+    policy: bool,
+}
+
 async fn handle_list_devices(
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<DevicesQuery>,
     headers: HeaderMap,
 ) -> Result<Json<DevicesResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let layout = rooms::current_layout(&state).await;
-    Ok(Json(DevicesResponse {
-        devices: session_devices(&session, &layout)?,
-    }))
+    let devices = session_devices(&session, &layout)?;
+    let mut policies = Vec::new();
+    if query.policy {
+        for device in &devices {
+            let Some(id) = session.resolve_path(&device.path).filter(|id| id.id == device.id) else {
+                continue;
+            };
+            let Some(record) = session.thing_record(id) else { continue };
+            let commands = record.schemas_accepted.into_iter().filter_map(|schema| {
+                let event = Event::request(id, device.path.clone(), schema.clone(),
+                    serde_json::json!({}), totem_core::MAX_REQUEST_DEADLINE_MS,
+                    session.principal().clone(), Origin::Adapter);
+                let plan = session.preview(event).ok()?;
+                (plan.revision.thing_id == id).then_some(totem_protocol::CommandPolicy { schema, plan })
+            }).collect();
+            policies.push(totem_protocol::DevicePolicy { id: device.id, commands });
+        }
+    }
+    Ok(Json(DevicesResponse { devices, policies }))
 }
 
 async fn handle_list_rooms(
@@ -1591,12 +1615,7 @@ async fn handle_emit_event(
     Ok((StatusCode::ACCEPTED, Json(EmitEventResponse { event_id })))
 }
 
-async fn handle_submit_request(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    ApiJson(body): ApiJson<SubmitRequestBody>,
-) -> Result<Json<RequestResponse>, ApiError> {
-    let session = authenticate(&state, &headers)?;
+fn request_event(session: &PrincipalSession, body: SubmitRequestBody) -> Result<Event, ApiError> {
     // C1: Resolve thing_id authoritatively from PathTree (never caller-supplied).
     let thing_id = session
         .resolve_path(&body.path)
@@ -1619,6 +1638,26 @@ async fn handle_submit_request(
         event = event.with_causality(causality);
     }
 
+    Ok(event)
+}
+
+async fn handle_preview_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<SubmitRequestBody>,
+) -> Result<Json<totem_core::safety::ActuationPlan>, ApiError> {
+    let session = authenticate(&state, &headers)?;
+    let event = request_event(&session, body)?;
+    session.preview(event).map(Json).map_err(ApiError::from_core)
+}
+
+async fn handle_submit_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<SubmitRequestBody>,
+) -> Result<Json<RequestResponse>, ApiError> {
+    let session = authenticate(&state, &headers)?;
+    let event = request_event(&session, body)?;
     let correlation_id = match event.kind {
         EventKind::Request { correlation_id, .. } => correlation_id,
         _ => unreachable!("Event::request always produces EventKind::Request"),
@@ -1719,7 +1758,11 @@ async fn handle_list_grants(
 ) -> Result<Json<GrantsResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let grants = session.list_grants().map_err(ApiError::from_core)?;
+    let (kind, subscriber_class, critical_rule) = session.classification().map_err(ApiError::from_core)?;
     Ok(Json(GrantsResponse {
+        kind: Some(kind),
+        subscriber_class: Some(subscriber_class),
+        critical_rule,
         principal: session.principal().clone(),
         grant_epoch: session.grant_epoch(),
         grants,

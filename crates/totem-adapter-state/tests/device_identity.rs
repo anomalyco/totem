@@ -139,3 +139,65 @@ fn ids_kept_before_this_store_had_identities_are_carried_over() {
     );
     assert_eq!(bus.paths().resolve(&lamp), Some(id));
 }
+
+#[test]
+fn protection_is_restored_before_remount_and_applies_to_aliases() {
+    use totem_core::{Event, Origin, Schema, safety::HazardClass};
+    let dir = TempDir::new("protected");
+    let owner = principal("/adapters/helpers");
+    let load = path("/helpers/load");
+    let switch = SchemaName::parse("switch@1").unwrap();
+    let mount = |bus: &EventBus| {
+        bus.schemas().register(Schema::new(switch.clone(), serde_json::json!({}))).unwrap();
+        bus.paths().register_owned(load.clone(), vec![switch.clone()], vec![switch.clone()], owner.clone()).unwrap()
+    };
+    let id = {
+        let (store, bus) = boot(&dir.storage());
+        let id = mount(&bus);
+        store.set_protected_load(&bus, id, true).unwrap();
+        id
+    };
+    let (store, bus) = boot(&dir.storage());
+    assert_eq!(id, mount(&bus));
+    let alias = path("/home/load");
+    bus.paths().mount_alias(id, alias.clone()).unwrap();
+    let command = Event::request(id, alias, switch.clone(), serde_json::json!({"on":false}),
+        5000, PrincipalId::root(), Origin::Human);
+    assert_eq!(bus.preview(command.clone()).unwrap().hazard, HazardClass::ProtectedLoad);
+    store.set_protected_load(&bus, id, false).unwrap();
+    assert_eq!(bus.preview(command).unwrap().hazard, HazardClass::Normal);
+    assert!(store.protected_loads().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hub_raw_commands_respect_native_units_and_reported_limits() {
+    use totem_core::{Event, Origin, Schema, safety::{ActionGate, PolicyRefusal}};
+    let (_, bus) = boot(&StateStorage::InMemory);
+    totem_core::household::grant_owner_access(bus.grants()).unwrap();
+    for (raw, field, bad, good) in [
+        ("thermostat@1", "target_celsius", 36., 35.),
+        ("color_temp@1", "kelvin", 10001., 10000.),
+        ("brightness@1", "level", 1.1, 1.),
+        ("brightness.request@1", "level", 101., 100.),
+        ("helper.number.request@1", "value", 21., 20.),
+    ] {
+        let schema = SchemaName::parse(raw).unwrap();
+        let target = path(&format!("/home/{}", schema.family()));
+        bus.schemas().register(Schema::new(schema.clone(), serde_json::json!({}))).unwrap();
+        let id = bus.paths().register(target.clone(), vec![], vec![schema.clone()]).unwrap();
+        if raw == "helper.number.request@1" {
+            let report = SchemaName::parse("helper.number@1").unwrap();
+            bus.schemas().register(Schema::new(report.clone(), serde_json::json!({})).with_retained(true)).unwrap();
+            bus.emit(Event::fact(id, target.clone(), report, serde_json::json!({"min": 10,"max":20}),
+                PrincipalId::root(), Origin::Human)).unwrap();
+        }
+        let mut command = Event::request(id, target, schema, serde_json::json!({(field):bad}), 5000,
+            PrincipalId::root(), Origin::Human);
+        let preview = bus.preview(command.clone()).unwrap();
+        assert_eq!(preview.gate, ActionGate::Refuse { refusal: PolicyRefusal::ValueOutOfRange }, "{raw}");
+        let answer = bus.request(command.clone()).await.unwrap();
+        assert!(matches!(answer.kind, totem_core::EventKind::Rejection { reason: totem_core::RejectionReason::Denied { .. }, .. }));
+        command.payload = serde_json::json!({(field):good});
+        assert_eq!(bus.preview(command).unwrap().gate, ActionGate::Refuse { refusal: PolicyRefusal::NoRoute });
+    }
+}

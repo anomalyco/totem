@@ -4,7 +4,7 @@ use crate::{SchemaName, ThingRecord};
 use serde::{Deserialize, Serialize};
 
 #[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum HazardClass {
@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const OVERRIDE_MS: u64 = 300_000;
 pub const MAX_TRACKED_THINGS: usize = 65_536;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct HumanOverrideLease {
     pub thing_id: ThingId,
     /// Monotonic time since this hub started, not a calendar timestamp.
@@ -55,7 +55,7 @@ pub struct HumanOverrideLease {
     pub anchor_rev: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct StateRevision {
     pub thing_id: ThingId,
     /// Scoped to this boot. Undo handles must never survive a hub restart.
@@ -80,7 +80,7 @@ pub struct NumericRule {
     pub integral: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ValueClamp {
     pub field: String,
     pub min: f64,
@@ -98,7 +98,7 @@ impl ValueClamp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema, thiserror::Error)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum PolicyRefusal {
     #[error("grant denied")]
@@ -137,7 +137,7 @@ impl PolicyRefusal {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "gate", rename_all = "snake_case")]
 pub enum ActionGate {
     Allow,
@@ -145,7 +145,7 @@ pub enum ActionGate {
     Refuse { refusal: PolicyRefusal },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ActuationPlan {
     pub revision: StateRevision,
     pub hazard: HazardClass,

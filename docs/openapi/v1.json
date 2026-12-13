@@ -1,6 +1,116 @@
 {
   "components": {
     "schemas": {
+      "ActionGate": {
+        "oneOf": [
+          {
+            "properties": {
+              "gate": {
+                "enum": [
+                  "allow"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "gate"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "explicit": {
+                "type": "boolean"
+              },
+              "gate": {
+                "enum": [
+                  "ask"
+                ],
+                "type": "string"
+              },
+              "ttl_ms": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "explicit",
+              "ttl_ms",
+              "gate"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "gate": {
+                "enum": [
+                  "refuse"
+                ],
+                "type": "string"
+              },
+              "refusal": {
+                "$ref": "#/components/schemas/PolicyRefusal"
+              }
+            },
+            "required": [
+              "refusal",
+              "gate"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ActuationPlan": {
+        "properties": {
+          "active_override": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HumanOverrideLease"
+              }
+            ]
+          },
+          "clamps": {
+            "items": {
+              "$ref": "#/components/schemas/ValueClamp"
+            },
+            "type": "array"
+          },
+          "gate": {
+            "$ref": "#/components/schemas/ActionGate"
+          },
+          "hazard": {
+            "$ref": "#/components/schemas/HazardClass"
+          },
+          "now_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rate_remaining": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "$ref": "#/components/schemas/StateRevision"
+          }
+        },
+        "required": [
+          "revision",
+          "hazard",
+          "gate",
+          "now_ms",
+          "clamps"
+        ],
+        "type": "object"
+      },
       "AdapterHealth": {
         "description": "Public health summary for an adapter.",
         "properties": {
@@ -468,6 +578,21 @@
         },
         "type": "object"
       },
+      "CommandPolicy": {
+        "properties": {
+          "plan": {
+            "$ref": "#/components/schemas/ActuationPlan"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/SchemaName"
+          }
+        },
+        "required": [
+          "schema",
+          "plan"
+        ],
+        "type": "object"
+      },
       "ContinuePairingRequest": {
         "description": "Body of `POST /v1/integrations/pairing/{pairing_id}` (Continue).",
         "properties": {
@@ -494,6 +619,15 @@
           "name"
         ],
         "type": "object"
+      },
+      "CriticalRule": {
+        "description": "What a principal may do with Critical Things: every `SafetyClass::Critical` schema, the\nones whose actions reach the physical world in ways a household protects.\n\nSet only by the host, from the household role it gave a person or from what one of its own\nparts is for ([`GrantTable::set_critical_rule`]); no grant, manifest or API call can\nset it. It is applied after the principal's grants have chosen a winner, so it holds whatever\nthose grants say and however specific they are (a grant pinned to one Thing included). A\nprincipal without a rule keeps the plain grant decision and the newly-mounted protection.",
+        "enum": [
+          "owner",
+          "ask_first",
+          "never"
+        ],
+        "type": "string"
       },
       "DeliveryClass": {
         "description": "Delivery semantics of a Route (Invariant 4).",
@@ -678,6 +812,25 @@
         ],
         "type": "object"
       },
+      "DevicePolicy": {
+        "properties": {
+          "commands": {
+            "items": {
+              "$ref": "#/components/schemas/CommandPolicy"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "commands"
+        ],
+        "type": "object"
+      },
       "DeviceResponse": {
         "description": "Response of `PUT /v1/devices/{id}/room` and `PATCH /v1/devices/{id}`.",
         "properties": {
@@ -712,6 +865,13 @@
           "devices": {
             "items": {
               "$ref": "#/components/schemas/Device"
+            },
+            "type": "array"
+          },
+          "policies": {
+            "description": "Effective command gates by UUID, for callers requesting policy.",
+            "items": {
+              "$ref": "#/components/schemas/DevicePolicy"
             },
             "type": "array"
           }
@@ -1600,6 +1760,16 @@
       "GrantsResponse": {
         "description": "Response body for `GET /v1/grants` returning the authenticated principal's own grants.",
         "properties": {
+          "critical_rule": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CriticalRule"
+              }
+            ]
+          },
           "grant_epoch": {
             "$ref": "#/components/schemas/GrantEpoch"
           },
@@ -1609,8 +1779,29 @@
             },
             "type": "array"
           },
+          "kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PrincipalKind",
+                "description": "Absent on older hubs. A client requiring a specific principal must fail closed."
+              }
+            ]
+          },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "subscriber_class": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubscriberClass"
+              }
+            ]
           }
         },
         "required": [
@@ -1619,6 +1810,14 @@
           "grants"
         ],
         "type": "object"
+      },
+      "HazardClass": {
+        "enum": [
+          "normal",
+          "protected_load",
+          "critical"
+        ],
+        "type": "string"
       },
       "HealthResponse": {
         "description": "Response returned by `GET /v1/health` (no authentication).",
@@ -1704,6 +1903,36 @@
           "version",
           "hub_id",
           "api"
+        ],
+        "type": "object"
+      },
+      "HumanOverrideLease": {
+        "properties": {
+          "anchor_rev": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_at_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_at_ms": {
+            "description": "Monotonic time since this hub started, not a calendar timestamp.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thing_id": {
+            "$ref": "#/components/schemas/ThingId"
+          }
+        },
+        "required": [
+          "thing_id",
+          "started_at_ms",
+          "expires_at_ms",
+          "anchor_rev"
         ],
         "type": "object"
       },
@@ -1887,6 +2116,7 @@
       "Origin": {
         "description": "Origin actor classification for Invariant 9 (provenance tracking).",
         "enum": [
+          "physical_control",
           "human",
           "adapter",
           "external_untrusted",
@@ -2121,6 +2351,170 @@
           "expires_at"
         ],
         "type": "object"
+      },
+      "PolicyRefusal": {
+        "oneOf": [
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "grant_denied"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "critical_target_forbidden"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "protected_load_requires_approval"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "tainted_causal_chain"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "hop_budget_exhausted"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "value_out_of_range"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "blocked_by_override"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "revision_conflict"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "rate_limited"
+                ],
+                "type": "string"
+              },
+              "retry_after_ms": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "retry_after_ms",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "no_route"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "policy_unavailable"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "PrincipalId": {
         "$ref": "#/components/schemas/Path",
@@ -2803,6 +3197,18 @@
         ],
         "type": "object"
       },
+      "SetProtectedLoad": {
+        "additionalProperties": false,
+        "properties": {
+          "protected": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "protected"
+        ],
+        "type": "object"
+      },
       "SettingsSource": {
         "description": "Who manages an integration's settings.",
         "enum": [
@@ -2810,6 +3216,24 @@
           "config_file"
         ],
         "type": "string"
+      },
+      "StateRevision": {
+        "properties": {
+          "state_rev": {
+            "description": "Scoped to this boot. Undo handles must never survive a hub restart.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thing_id": {
+            "$ref": "#/components/schemas/ThingId"
+          }
+        },
+        "required": [
+          "thing_id",
+          "state_rev"
+        ],
+        "type": "object"
       },
       "StreamCapabilityToken": {
         "description": "Short-lived capability token bound to `(principal, grant_epoch, target, schema, expires_at)` (Invariant 10).\n\nRevoking any grant for `principal` increments their `GrantEpoch` and immediately\ninvalidates all previously minted tokens and active streams.",
@@ -3059,6 +3483,31 @@
           "schemas_accepted",
           "created_at",
           "mount_timestamps"
+        ],
+        "type": "object"
+      },
+      "ValueClamp": {
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "integral": {
+            "type": "boolean"
+          },
+          "max": {
+            "format": "double",
+            "type": "number"
+          },
+          "min": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "field",
+          "min",
+          "max",
+          "integral"
         ],
         "type": "object"
       }
@@ -3492,6 +3941,17 @@
     "/v1/devices": {
       "get": {
         "operationId": "list_devices",
+        "parameters": [
+          {
+            "description": "Include effective command gates and revisions",
+            "in": "query",
+            "name": "policy",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -3639,6 +4099,106 @@
               }
             },
             "description": "`not_available`"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "home"
+        ]
+      }
+    },
+    "/v1/devices/{id}/protected-load": {
+      "put": {
+        "operationId": "set_protected_load",
+        "parameters": [
+          {
+            "description": "The device UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetProtectedLoad"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The owner's assignment was saved"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Only an owner may assign protection"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unknown device"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           }
         },
         "security": [
@@ -5425,6 +5985,91 @@
               }
             },
             "description": "Pending request or ask limit exceeded"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "requests"
+        ]
+      }
+    },
+    "/v1/requests/preview": {
+      "post": {
+        "operationId": "preview_request",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActuationPlan"
+                }
+              }
+            },
+            "description": "Current effective gate, limits and state revision without dispatch"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "The target is outside this access"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
           }
         },
         "security": [

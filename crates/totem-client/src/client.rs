@@ -526,6 +526,18 @@ impl TotemClient {
         self.get_public_json("/v1/openapi.json").await
     }
 
+    /// Fetch the visible inventory and the hub's current command gates together.
+    pub async fn device_policies(&self) -> Result<DevicesResponse, ClientError> {
+        let resp = self.http.get(self.endpoint("/v1/devices"))
+            .query(&[("policy", true)]).bearer_auth(self.require_token()?).send().await?;
+        self.parse_json_response(resp).await
+    }
+
+    pub async fn preview_request(&self, req: &SubmitRequestBody)
+        -> Result<totem_protocol::safety::ActuationPlan, ClientError> {
+        self.post_json("/v1/requests/preview", req).await
+    }
+
     /// Calls `GET /v1/paths`.
     pub async fn list_paths(&self) -> Result<PathsResponse, ClientError> {
         self.get_json("/v1/paths").await
@@ -1158,6 +1170,9 @@ mod tests {
             schemas: Vec::new(),
         };
         let grants = GrantsResponse {
+            kind: None,
+            subscriber_class: None,
+            critical_rule: None,
             principal: PrincipalId::new("/agents/test").unwrap(),
             grant_epoch: GrantEpoch(7),
             grants: Vec::new(),

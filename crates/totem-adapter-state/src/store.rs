@@ -1,8 +1,9 @@
 //! Removable durable state store for Totem.
 //!
-//! Persists five things across daemon restarts:
+//! Persists household state across daemon restarts:
 //! - `thing_mounts`: the canonical `ThingId` behind every mounted [`Path`], so identity
 //!   survives restarts and Grants pinned to a Thing keep pointing at the same Thing.
+//! - `protected_loads`: owner assignments by full Thing identity.
 //! - `grants`: serialized [`Grant`]s.
 //! - `principals`: household principals with **only** a SHA-256 digest of their bearer
 //!   token. The plaintext token is returned once at mint time and never stored.
@@ -121,6 +122,12 @@ impl StateStore {
             );
             CREATE INDEX IF NOT EXISTS idx_thing_mounts_thing
                 ON thing_mounts (thing_uuid, generation);
+
+            CREATE TABLE IF NOT EXISTS protected_loads (
+                thing_uuid TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                PRIMARY KEY (thing_uuid, generation)
+            );
 
             CREATE TABLE IF NOT EXISTS grants (
                 grant_id TEXT PRIMARY KEY,
@@ -251,6 +258,43 @@ impl StateStore {
                 .map(|_| ()),
         }
         .map_err(|e| CoreError::Adapter(format!("failed to keep a Thing identity: {e}")))
+    }
+
+    /// Called serially by the household writer after it checks owner access.
+    /// A tightening takes effect before persistence; a relaxation only after
+    /// persistence. A failed write can therefore never lower protection.
+    pub fn set_protected_load(&self, bus: &totem_adapter_sdk::totem_core::EventBus,
+        id: ThingId, protected: bool) -> Result<(), CoreError> {
+        if protected {
+            bus.protect_load(id, true)?;
+        }
+        let sql = if protected {
+            "INSERT OR IGNORE INTO protected_loads (thing_uuid, generation) VALUES (?1, ?2)"
+        } else {
+            "DELETE FROM protected_loads WHERE thing_uuid = ?1 AND generation = ?2"
+        };
+        self.conn.lock().execute(sql, params![id.id.to_string(), id.generation])
+            .map_err(|err| CoreError::Adapter(format!("could not keep load protection: {err}")))?;
+        if !protected {
+            bus.protect_load(id, false)?;
+        }
+        Ok(())
+    }
+
+    /// Never truncate the protection list: an incomplete restore must fail closed.
+    pub fn protected_loads(&self) -> Result<Vec<ThingId>, CoreError> {
+        let read = |err| CoreError::Adapter(format!("could not read protected loads: {err}"));
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT thing_uuid, generation FROM protected_loads").map_err(read)?;
+        let mut rows = stmt.query([]).map_err(read)?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().map_err(read)? {
+            if ids.len() >= totem_adapter_sdk::totem_core::safety::MAX_TRACKED_THINGS {
+                return Err(CoreError::ResourceExhausted("protected loads".into()));
+            }
+            ids.push(thing_id_from_parts(&row.get::<_, String>(0).map_err(read)?, row.get(1).map_err(read)?)?);
+        }
+        Ok(ids)
     }
 
     /// Every kept Thing identity, ordered by path.
@@ -1087,12 +1131,18 @@ fn principal_from_row(row: &Row<'_>) -> Result<PrincipalRecord, CoreError> {
         .get("updated_at")
         .map_err(|e| CoreError::Adapter(format!("failed to read principal timestamp: {e}")))?;
 
+    let role = PrincipalRole::parse(&role)?;
+    let kind = decode_json(&kind, "PrincipalKind")?;
+    let subscriber_class = decode_json(&subscriber_class, "SubscriberClass")?;
+    if role.principal_kind() != kind || role.subscriber_class() != subscriber_class {
+        return Err(CoreError::Denied("inconsistent household principal classification".into()));
+    }
     Ok(PrincipalRecord {
         principal: PrincipalId::new(&principal_id)?,
-        role: PrincipalRole::parse(&role)?,
+        role,
         display_name,
-        kind: decode_json(&kind, "PrincipalKind")?,
-        subscriber_class: decode_json(&subscriber_class, "SubscriberClass")?,
+        kind,
+        subscriber_class,
         revoked: revoked != 0,
         created_at: parse_timestamp(&created_at)?,
         updated_at: parse_timestamp(&updated_at)?,

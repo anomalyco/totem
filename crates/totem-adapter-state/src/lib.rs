@@ -15,6 +15,7 @@
 //! and a confirmed `scene.remove.response@1` names the Scene it removed.
 
 mod principal;
+pub mod policy;
 mod restore;
 mod scene_change;
 mod store;

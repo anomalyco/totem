@@ -37,6 +37,10 @@ pub trait RoomsStore: Send + Sync {
     async fn load(&self) -> Result<HomeLayout, String>;
     /// Keeps `layout` (and tells clients it changed). `by` is who changed it.
     async fn save(&self, layout: HomeLayout, by: &PrincipalId) -> Result<(), String>;
+    /// Persist the owner's assignment and install it on the same running hub.
+    async fn protect_load(&self, _id: totem_core::ThingId, _protect: bool) -> Result<(), String> {
+        Err("load assignments unavailable".into())
+    }
     /// Whether the member `principal` may change rooms. The hub's own token always may.
     async fn may_change(&self, principal: &PrincipalId) -> bool;
     /// The folder the rooms are kept in, named when a change cannot be kept there.
@@ -69,6 +73,7 @@ pub(crate) fn routes() -> Router<AppState> {
             patch(handle_rename_room).delete(handle_delete_room),
         )
         .route("/v1/devices/{id}/room", put(handle_set_device_room))
+        .route("/v1/devices/{id}/protected-load", put(handle_protect_load))
         .route("/v1/devices/{id}", patch(handle_rename_device))
 }
 
@@ -92,6 +97,7 @@ enum Change {
     Delete(String),
     Move(String, DeviceRoomRequest),
     Name(String, DeviceNameRequest),
+    Protection(Uuid, bool),
 }
 
 fn unknown_room() -> AdminError {
@@ -201,6 +207,12 @@ impl RoomsActor {
                     }
                 };
                 let (session, change) = *edit;
+                if let Change::Protection(id, protect) = change {
+                    if !reply.is_closed() {
+                        let _ = reply.send(protect_load(&*store, &session, id, protect).await);
+                    }
+                    continue;
+                }
                 // Cancel queued edits and reads, but never abandon a save: the store
                 // may already be writing on another thread when the caller leaves.
                 let prepared = tokio::select! {
@@ -280,6 +292,40 @@ async fn handle_delete_room(
     submit(state, headers, Change::Delete(id)).await
 }
 
+async fn handle_protect_load(
+    State(state): State<AppState>, headers: HeaderMap,
+    ApiPath(id): ApiPath<Uuid>, ApiJson(body): ApiJson<totem_protocol::SetProtectedLoad>,
+) -> impl IntoResponse {
+    submit(state, headers, Change::Protection(id, body.protected)).await
+}
+
+async fn protect_load(store: &dyn RoomsStore, session: &PrincipalSession, id: Uuid, protect: bool) -> Response {
+    use totem_core::{CriticalRule, PrincipalKind, SubscriberClass};
+    if !matches!(session.classification(), Ok((PrincipalKind::Human,
+        SubscriberClass::Standard, Some(CriticalRule::Owner)))) {
+        return AdminError::new(StatusCode::FORBIDDEN, "not_allowed",
+            "Only a household owner can change load protection.").into_response();
+    }
+    let Ok(records) = session.list_paths() else { return unknown_device().into_response() };
+    let Some(target) = records.iter().find(|r| r.thing_id.id == id) else {
+        return unknown_device().into_response();
+    };
+    if !target.schemas_accepted.iter().any(|schema|
+        matches!(schema.family().split('.').next(), Some("switch" | "outlet"))
+            && session.may_receive(target, schema)) {
+        return AdminError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field",
+            "Choose a switch or outlet.").into_response();
+    }
+    match store.protect_load(target.thing_id, protect).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => {
+            tracing::error!(error = %err, "could not keep load protection");
+            AdminError::new(StatusCode::SERVICE_UNAVAILABLE, "not_kept",
+                "Load protection could not be saved. Check the hub storage.").into_response()
+        }
+    }
+}
+
 async fn handle_set_device_room(
     State(state): State<AppState>, headers: HeaderMap,
     ApiPath(id): ApiPath<String>, ApiJson(body): ApiJson<DeviceRoomRequest>,
@@ -322,6 +368,7 @@ async fn prepare(
     let listed = rooms::list_rooms(&layout, &placements);
     let room_error = |err| layout_error(err, "room").into_response();
     let response = match change {
+        Change::Protection(..) => unreachable!("handled by the household writer"),
         Change::Create(name) => {
             let room = rooms::create_room(&mut layout, &listed, &name).map_err(room_error)?;
             let room = Room { id: room.id, name: room.name, device_count: 0 };

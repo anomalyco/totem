@@ -1159,7 +1159,7 @@ impl fmt::Display for DenyReason {
 /// set it. It is applied after the principal's grants have chosen a winner, so it holds whatever
 /// those grants say and however specific they are (a grant pinned to one Thing included). A
 /// principal without a rule keeps the plain grant decision and the newly-mounted protection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CriticalRule {
     /// The hub's owner, or someone the owner trusts like themselves: reads, acts on and approves

@@ -96,6 +96,7 @@ pub(crate) fn set_layout(rooms: &mut RoomsConfig, layout: &HomeLayout) {
 pub(crate) struct HubRooms {
     store: Arc<ConfigStore>,
     members: Arc<StateStore>,
+    bus: Arc<totem_core::EventBus>,
     published: watch::Sender<HomeLayout>,
     /// The hub's settings, for the notes about its files.
     admin: watch::Receiver<Arc<crate::admin::AdminSnapshot>>,
@@ -122,6 +123,7 @@ impl HubRooms {
     pub(crate) fn open(
         store: Arc<ConfigStore>,
         members: Arc<StateStore>,
+        bus: Arc<totem_core::EventBus>,
         admin: watch::Receiver<Arc<crate::admin::AdminSnapshot>>,
     ) -> (Self, watch::Receiver<HomeLayout>) {
         let layout = match store.load_rooms() {
@@ -142,6 +144,7 @@ impl HubRooms {
             Self {
                 store,
                 members,
+                bus,
                 published,
                 admin,
             },
@@ -200,6 +203,13 @@ impl RoomsStore for HubRooms {
         })
         .await
         .unwrap_or_default()
+    }
+
+    async fn protect_load(&self, id: ThingId, protect: bool) -> Result<(), String> {
+        let members = Arc::clone(&self.members);
+        let bus = Arc::clone(&self.bus);
+        tokio::task::spawn_blocking(move || members.set_protected_load(&bus, id, protect))
+            .await.map_err(|err| err.to_string())?.map_err(|err| err.to_string())
     }
 
     async fn may_change(&self, principal: &PrincipalId) -> bool {
