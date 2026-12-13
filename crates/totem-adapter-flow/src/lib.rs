@@ -9,7 +9,9 @@
 //! authorization on dynamic flow management (`flow.upsert.request@1`,
 //! `flow.remove.request@1`, `flow.list.request@1`).
 
+pub mod causality;
 pub mod clock;
+pub mod replay;
 pub mod conditions;
 pub mod eval;
 pub mod protected;

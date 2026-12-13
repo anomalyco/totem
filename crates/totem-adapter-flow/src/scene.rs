@@ -854,6 +854,19 @@ pub fn settable_part(schema: &SchemaName, payload: &Value) -> Option<Value> {
 /// Why a device was left out of a scene when it has nothing that can be set back.
 pub const LEFT_OUT_ONLY_READINGS: &str = "it only reports readings, nothing a scene can set back";
 
+impl SceneSpec {
+    pub(crate) fn activation_entries(&self) -> impl Iterator<Item = &SceneEntry> {
+        self.entries
+            .iter()
+            .take(MAX_SCENE_ENTRIES)
+            .filter(|entry| !is_repeat(entry, &self.entries))
+    }
+}
+
+pub(crate) fn activation_deadline(deadline_ms: u64) -> u64 {
+    deadline_ms.clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS)
+}
+
 /// Whether `entry` repeats another state the same device is kept under in `entries`.
 fn is_repeat(entry: &SceneEntry, entries: &[SceneEntry]) -> bool {
     REPEATED_STATES.iter().any(|(repeat, original)| {
@@ -948,19 +961,14 @@ pub fn build_scene_activation_events(
     extra_provenances: &[Provenance],
     deadline_ms: u64,
 ) -> SceneActivationPlan {
-    let bounded_deadline_ms =
-        deadline_ms.clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS);
+    let bounded_deadline_ms = activation_deadline(deadline_ms);
 
     let total = scene.entries.len();
     let mut events: Vec<Event> = Vec::with_capacity(total.min(MAX_SCENE_ENTRIES));
     let mut unresolved = 0usize;
     let mut unresolved_paths: Vec<String> = Vec::new();
 
-    for entry in scene.entries.iter().take(MAX_SCENE_ENTRIES) {
-        // A scene kept before repeats were dropped still sets each device once.
-        if is_repeat(entry, &scene.entries) {
-            continue;
-        }
+    for entry in scene.activation_entries() {
         let Some(thing_id) = resolve_thing(&entry.target_path) else {
             unresolved = unresolved.saturating_add(1);
             let gone = entry.target_path.as_str().to_owned();

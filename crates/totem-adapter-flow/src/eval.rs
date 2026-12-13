@@ -903,6 +903,46 @@ pub struct BuiltOutputs {
     pub unresolved_count: usize,
 }
 
+impl EmitAction {
+    pub(crate) fn fields(
+        &self,
+    ) -> (
+        &Path,
+        &totem_adapter_sdk::totem_core::SchemaName,
+        Option<u64>,
+        Option<&Value>,
+        Option<&str>,
+    ) {
+        match self {
+            Self::EmitFact {
+                target_path,
+                schema,
+                payload_override,
+                idempotency_key_template,
+            } => (
+                target_path,
+                schema,
+                None,
+                payload_override.as_ref(),
+                idempotency_key_template.as_deref(),
+            ),
+            Self::EmitRequest {
+                target_path,
+                schema,
+                deadline_ms,
+                payload_override,
+                idempotency_key_template,
+            } => (
+                target_path,
+                schema,
+                Some(*deadline_ms),
+                payload_override.as_ref(),
+                idempotency_key_template.as_deref(),
+            ),
+        }
+    }
+}
+
 /// Builds derived output `Event`s for every [`EmitAction`] in `spec`.
 ///
 /// - Always resolves target `ThingId` strictly from `target_path` via `resolve_thing`;
@@ -927,70 +967,32 @@ pub fn build_derived_events(
             continue;
         };
 
-        let mut ev = match action {
-            EmitAction::EmitFact {
-                target_path,
-                schema,
-                payload_override,
-                idempotency_key_template,
-            } => {
-                let payload = match payload_override {
-                    Some(tmpl) => render_template(tmpl, trigger, transformed_payload),
-                    None => transformed_payload.clone(),
-                };
-                let mut ev = Event::derived_from(
-                    trigger,
-                    thing_id,
-                    target_path.clone(),
-                    schema.clone(),
-                    payload,
-                    EventKind::Fact,
-                    emitter.clone(),
-                    Origin::Adapter,
-                );
-                if let Some(key_tmpl) = idempotency_key_template {
-                    ev = ev.with_idempotency_key(render_string_template(
-                        key_tmpl,
-                        trigger,
-                        transformed_payload,
-                    ));
-                }
-                ev
-            }
-            EmitAction::EmitRequest {
-                target_path,
-                schema,
-                deadline_ms,
-                payload_override,
-                idempotency_key_template,
-            } => {
-                let payload = match payload_override {
-                    Some(tmpl) => render_template(tmpl, trigger, transformed_payload),
-                    None => transformed_payload.clone(),
-                };
-                let mut ev = Event::derived_from(
-                    trigger,
-                    thing_id,
-                    target_path.clone(),
-                    schema.clone(),
-                    payload,
-                    EventKind::Request {
-                        correlation_id: CorrelationId::mint(),
-                        deadline_ms: *deadline_ms,
-                    },
-                    emitter.clone(),
-                    Origin::Adapter,
-                );
-                if let Some(key_tmpl) = idempotency_key_template {
-                    ev = ev.with_idempotency_key(render_string_template(
-                        key_tmpl,
-                        trigger,
-                        transformed_payload,
-                    ));
-                }
-                ev
-            }
-        };
+        let (target, schema, deadline, template, key) = action.fields();
+        let payload = template.map_or_else(
+            || transformed_payload.clone(),
+            |t| render_template(t, trigger, transformed_payload),
+        );
+        let kind = deadline.map_or(EventKind::Fact, |deadline_ms| EventKind::Request {
+            correlation_id: CorrelationId::mint(),
+            deadline_ms,
+        });
+        let mut ev = Event::derived_from(
+            trigger,
+            thing_id,
+            target.clone(),
+            schema.clone(),
+            payload,
+            kind,
+            emitter.clone(),
+            Origin::Adapter,
+        );
+        if let Some(template) = key {
+            ev = ev.with_idempotency_key(render_string_template(
+                template,
+                trigger,
+                transformed_payload,
+            ));
+        }
 
         // Monotonically merge all additional causal provenances (installer + coalesce buckets).
         for extra in extra_provenances {

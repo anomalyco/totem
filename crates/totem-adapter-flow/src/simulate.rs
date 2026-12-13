@@ -17,11 +17,8 @@
 //! is the anchor plus `at_ms` rendered as RFC 3339, so a report can be read against the
 //! historical log it replayed.
 //!
-//! Derived events are built through `totem_adapter_sdk::totem_core`'s own derivation helpers so causality
-//! (`trace_id`, `caused_by`, remaining `hop_count`) and monotonic provenance are exactly what
-//! the live engine would produce. The bus decrements `hop_count` once more on dispatch; the
-//! reported value is the derived event's own budget. Minted identifiers and the core's
-//! internal event timestamps never appear in the report, so determinism is preserved.
+//! Predictions use the same templates, scene entries and causality as live execution.
+//! No event is minted, so replay never reads a clock or consumes a random identifier.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
@@ -30,14 +27,12 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use totem_adapter_sdk::totem_core::{
-    CorrelationId, Event, EventKind, Origin, Path, PrincipalId, Provenance, SafetyClass, Schema,
-    SchemaName, ThingId,
+    Event, Origin, Path, Provenance, SafetyClass, Schema, SchemaName,
 };
 
 use crate::eval::{
-    apply_transform_at_elapsed, build_derived_events, evaluate_predicate,
-    evaluate_predicate_on_payload, render_template, FlowRuntimeState,
-    TransformOutcome, MAX_STATE_KEYS,
+    apply_transform_at_elapsed, evaluate_predicate, evaluate_predicate_on_payload, render_template,
+    FlowRuntimeState, TransformOutcome, MAX_STATE_KEYS,
 };
 use crate::script::{
     ExecutionMode, ScriptStep, MAX_SCRIPT_DEPTH, MAX_SCRIPT_RETRY_ATTEMPTS, MAX_SCRIPT_RUN_MS,
@@ -45,7 +40,7 @@ use crate::script::{
 };
 use crate::conditions::{evaluate_condition, ObservedStates, StateCondition};
 use crate::zone::HomeZone;
-use crate::scene::{build_scene_activation_events, SceneSpec};
+use crate::scene::SceneSpec;
 use crate::spec::{flow_has_script, FilterPredicate, FlowSpec, TransformSpec};
 
 /// Schema name of the dry-run replay request.
@@ -390,10 +385,6 @@ fn timestamp_at(base: DateTime<Utc>, at_ms: u64) -> Option<String> {
     let millis = i64::try_from(at_ms).ok()?;
     let delta = TimeDelta::try_milliseconds(millis)?;
     base.checked_add_signed(delta).map(|dt| dt.to_rfc3339())
-}
-
-fn simulator_principal() -> PrincipalId {
-    PrincipalId::new("/adapters/flow").unwrap_or_else(|_| PrincipalId::root())
 }
 
 fn path_is_unresolved(unresolved: &[String], path: &Path) -> bool {
@@ -778,6 +769,10 @@ impl<'a> Sim<'a> {
             return;
         }
 
+        if !self.spec.enabled {
+            self.suppress(event, now_ms, "routine_paused");
+            return;
+        }
         let mut matches = true;
         for predicate in &self.spec.filter_predicates {
             let outcome = evaluate_predicate(predicate, event, self.zone);
@@ -1134,103 +1129,63 @@ impl<'a> Sim<'a> {
         at_ms: u64,
         run_id: Option<u64>,
     ) {
-        let spec = self.spec;
-        let principal = simulator_principal();
-        let extras = [provenance];
-        let flags: Vec<bool> = spec
-            .emit_actions
-            .iter()
-            .map(|action| self.is_unresolved(action.target_path()))
-            .collect();
-
-        // The live engine skips unmounted targets; a dry run must still SHOW the intent,
-        // so unresolved targets are built in a second pass and flagged.
-        let (mounted_events, unmounted_events) = {
-            let unresolved: &[String] = &self.unresolved;
-            let mounted = build_derived_events(
-                spec,
+        for (index, action) in self.spec.emit_actions.iter().enumerate() {
+            let (target, schema, deadline, template, _) = action.fields();
+            let rendered =
+                template.map_or_else(|| payload.clone(), |t| render_template(t, trigger, payload));
+            self.predict(
                 trigger,
-                payload,
-                &principal,
-                &|path: &Path| {
-                    if path_is_unresolved(unresolved, path) {
-                        None
-                    } else {
-                        Some(ThingId::mint())
-                    }
-                },
-                &extras,
-            );
-            let unmounted = build_derived_events(
-                spec,
-                trigger,
-                payload,
-                &principal,
-                &|path: &Path| {
-                    if path_is_unresolved(unresolved, path) {
-                        Some(ThingId::mint())
-                    } else {
-                        None
-                    }
-                },
-                &extras,
-            );
-            (mounted.events, unmounted.events)
-        };
-
-        let mut mounted_iter = mounted_events.into_iter();
-        let mut unmounted_iter = unmounted_events.into_iter();
-
-        for index in 0..spec.emit_actions.len() {
-            let unresolved_flag = flags.get(index).copied().unwrap_or(false);
-            let built = if unresolved_flag {
-                unmounted_iter.next()
-            } else {
-                mounted_iter.next()
-            };
-            let Some(event) = built else {
-                self.truncated = true;
-                break;
-            };
-            let predicted = self.action_from_event(
-                &event,
+                target,
+                schema,
+                deadline,
+                rendered,
+                provenance,
                 format!("emit_actions[{index}]"),
                 at_ms,
-                trigger,
-                unresolved_flag,
+                run_id,
             );
-            self.push_action(predicted, run_id);
         }
     }
 
-    fn action_from_event(
-        &self,
-        event: &Event,
+    #[allow(clippy::too_many_arguments)]
+    fn predict(
+        &mut self,
+        trigger: &Event,
+        path: &Path,
+        schema: &SchemaName,
+        deadline_ms: Option<u64>,
+        payload: Value,
+        provenance: Provenance,
         step: String,
         at_ms: u64,
-        trigger: &Event,
-        unresolved: bool,
-    ) -> PredictedAction {
-        let (kind, deadline_ms) = match &event.kind {
-            EventKind::Request { deadline_ms, .. } => ("request".to_string(), Some(*deadline_ms)),
-            _ => ("fact".to_string(), None),
-        };
-        PredictedAction {
-            step,
-            kind,
-            target_path: event.path.as_str().to_string(),
-            schema: event.schema.as_str().to_string(),
-            payload: event.payload.clone(),
-            deadline_ms,
-            trigger_event_id: trigger.id.to_string(),
-            caused_by: event.causality.caused_by.map(|id| id.to_string()),
-            trace_id: event.causality.trace_id.to_string(),
-            hop_count: event.causality.hop_count,
-            provenance: event.provenance,
-            at_ms,
-            at_timestamp: timestamp_at(self.anchor, at_ms),
-            unresolved,
-        }
+        run_id: Option<u64>,
+    ) {
+        let cause = totem_adapter_sdk::totem_core::Causality::caused_by_event(trigger);
+        self.push_action(
+            PredictedAction {
+                step,
+                kind: if deadline_ms.is_some() {
+                    "request"
+                } else {
+                    "fact"
+                }
+                .into(),
+                target_path: path.to_string(),
+                schema: schema.to_string(),
+                payload,
+                deadline_ms,
+                trigger_event_id: trigger.id.to_string(),
+                caused_by: cause.caused_by.map(|id| id.to_string()),
+                trace_id: cause.trace_id.to_string(),
+                hop_count: cause.hop_count,
+                provenance: Provenance::derive(&trigger.provenance, Origin::Adapter)
+                    .merge_parent(&provenance),
+                at_ms,
+                at_timestamp: timestamp_at(self.anchor, at_ms),
+                unresolved: self.is_unresolved(path),
+            },
+            run_id,
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -1312,24 +1267,22 @@ impl<'a> Sim<'a> {
                     true,
                 );
                 // Every entry is shown, mounted or not; unmounted ones are flagged.
-                let plan = build_scene_activation_events(
-                    &scene,
-                    trigger,
-                    &simulator_principal(),
-                    &|_: &Path| Some(ThingId::mint()),
-                    &[env.provenance],
-                    *deadline_ms,
-                );
-                for (index, event) in plan.events.iter().enumerate() {
-                    let unresolved = self.is_unresolved(&event.path);
-                    let predicted = self.action_from_event(
-                        event,
+                for (index, entry) in scene.activation_entries().enumerate() {
+                    let provenance = env
+                        .provenance
+                        .merge_parent(&entry.provenance)
+                        .merge_parent(&scene.capture_provenance);
+                    self.predict(
+                        trigger,
+                        &entry.target_path,
+                        &entry.schema,
+                        Some(crate::scene::activation_deadline(*deadline_ms)),
+                        entry.payload.clone(),
+                        provenance,
                         format!("{path}:activate_scene[{index}]"),
                         env.now_ms,
-                        trigger,
-                        unresolved,
+                        run_id,
                     );
-                    self.push_action(predicted, run_id);
                 }
             }
             ScriptStep::EmitRequest {
@@ -1340,7 +1293,6 @@ impl<'a> Sim<'a> {
                 ..
             } => {
                 self.emit_script_action(
-                    true,
                     target_path,
                     schema,
                     Some(*deadline_ms),
@@ -1358,7 +1310,6 @@ impl<'a> Sim<'a> {
                 ..
             } => {
                 self.emit_script_action(
-                    false,
                     target_path,
                     schema,
                     None,
@@ -1578,7 +1529,6 @@ impl<'a> Sim<'a> {
     #[allow(clippy::too_many_arguments)]
     fn emit_script_action(
         &mut self,
-        is_request: bool,
         target_path: &Path,
         schema: &SchemaName,
         deadline_ms: Option<u64>,
@@ -1592,27 +1542,17 @@ impl<'a> Sim<'a> {
             Some(template) => render_template(template, trigger, &env.payload),
             None => env.payload.clone(),
         };
-        let kind = match (is_request, deadline_ms) {
-            (true, Some(deadline_ms)) => EventKind::Request {
-                correlation_id: CorrelationId::mint(),
-                deadline_ms,
-            },
-            _ => EventKind::Fact,
-        };
-        let unresolved = self.is_unresolved(target_path);
-        let mut derived = Event::derived_from(
+        self.predict(
             trigger,
-            ThingId::mint(),
-            target_path.clone(),
-            schema.clone(),
+            target_path,
+            schema,
+            deadline_ms,
             payload,
-            kind,
-            simulator_principal(),
-            Origin::Adapter,
+            env.provenance,
+            step,
+            env.now_ms,
+            run_id,
         );
-        derived.provenance = derived.provenance.merge_parent(&env.provenance);
-        let predicted = self.action_from_event(&derived, step, env.now_ms, trigger, unresolved);
-        self.push_action(predicted, run_id);
     }
 
     // ---------------------------------------------------------------------
@@ -1754,7 +1694,9 @@ mod tests {
     use super::*;
     use crate::script::ExecutionMode;
     use crate::spec::{DebounceMode, EmitAction, TriggerRoute};
-    use totem_adapter_sdk::totem_core::{GrantTarget, PathGlob, RouteFilter, SchemaPattern};
+    use totem_adapter_sdk::totem_core::{
+        EventKind, GrantTarget, PathGlob, PrincipalId, RouteFilter, SchemaPattern, ThingId,
+    };
 
     fn base_time() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
@@ -2540,5 +2482,98 @@ mod tests {
             .traces
             .iter()
             .any(|t| t.stage == "script:activate_scene" && !t.outcome));
+    }
+
+    #[test]
+    fn replay_compares_enabled_flows_and_finds_a_return_path_without_firing_it() {
+        use crate::replay::{Replay, Window};
+        let thing = ThingId::mint();
+        let mut spec = flow(
+            TransformSpec::Identity,
+            vec![FilterPredicate::FieldEquals {
+                pointer: "on".into(),
+                value: json!(true),
+            }],
+        );
+        spec.emit_actions = vec![EmitAction::EmitRequest {
+            target_path: path("/lights/a"),
+            schema: schema("switch@1"),
+            payload_override: Some(json!({"on":true})),
+            deadline_ms: 5000,
+            idempotency_key_template: None,
+        }];
+        let mut rival = spec.clone();
+        rival.id = "rival".into();
+        if let EmitAction::EmitRequest {
+            payload_override, ..
+        } = &mut rival.emit_actions[0]
+        {
+            *payload_override = Some(json!({"on":false}));
+        }
+        let mut feedback = spec.clone();
+        feedback.id = "return".into();
+        feedback.trigger_route.filter = RouteFilter::new(
+            GrantTarget::ExactPath(path("/lights/a")),
+            SchemaPattern::Exact(schema("switch@1")),
+        );
+        feedback.emit_actions = vec![fact_action("/sensors/a", "reading@1")];
+        let events = (0..2000)
+            .map(|i| {
+                event_at(
+                    thing,
+                    i * 302_400,
+                    "/sensors/a",
+                    "reading@1",
+                    json!({"on":i % 2 == 0}),
+                )
+            })
+            .collect();
+        let mut replay = Replay::new(Window::Week, base_time() + TimeDelta::days(7), events);
+        replay.active = vec![feedback, rival];
+        let zone = HomeZone::named("UTC").unwrap();
+        let report = replay.run(&spec, &zone);
+        assert_eq!(report.fire_count, 1000);
+        assert_eq!(report.simulation.suppressed.len(), 1000);
+        assert_eq!(report.blast_radius.devices_touched, ["/lights/a"]);
+        let encoded = serde_json::to_string(&report).unwrap();
+        assert!(encoded.contains("opposite_actuation"));
+        assert!(encoded.contains("feedback_oscillation"));
+        replay.active.reverse();
+        assert_eq!(
+            serde_json::to_string(&replay.run(&spec, &zone)).unwrap(),
+            encoded
+        );
+        for other in &mut replay.active {
+            other.enabled = false;
+        }
+        assert!(replay.run(&spec, &zone).conflicts.is_empty());
+    }
+
+    #[test]
+    fn a_shared_trace_is_not_a_parent_and_a_missing_link_is_not_a_root() {
+        let tid = ThingId::mint();
+        let parent = event_at(tid, 0, "/sensors/a", "reading@1", json!({}));
+        let mut nearby = event_at(
+            tid,
+            1,
+            "/sensors/b",
+            "reading@1",
+            json!({"secret":"hidden"}),
+        );
+        nearby.causality.trace_id = parent.causality.trace_id;
+        let mut effect = event_at(tid, 2, "/lights/a", "switch@1", json!({"on":true}));
+        effect.causality = totem_core::Causality::caused_by_event(&parent);
+        let trace =
+            crate::causality::trace(&effect, &[parent.clone(), nearby.clone(), effect.clone()]);
+        assert_eq!(trace["root_cause"]["event_id"], json!(parent.id));
+        assert_eq!(
+            trace["coincided_unrelated"][0]["event_id"],
+            json!(nearby.id)
+        );
+        assert!(!trace.to_string().contains("hidden"));
+        let gap = crate::causality::trace(&effect, &[effect.clone(), nearby]);
+        assert!(gap["root_cause"].is_null());
+        assert_eq!(gap["history_gap"], true);
+        assert_eq!(gap["coincided_unrelated"], json!([]));
     }
 }

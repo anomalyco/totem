@@ -1,0 +1,322 @@
+//! Bounded comparison of a candidate and the home's enabled routines on one timeline.
+//! Route cycles are potential feedback, not evidence that a device echoed a command.
+use crate::{
+    collect_scene_ids, flow_script_steps, simulate_in_world, FlowSpec, HomeZone, PredictedAction,
+    ScriptStep, SimulationOptions, SimulationReport, SimulationWorld,
+};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use totem_adapter_sdk::totem_core::{
+    safety::HazardClass, Event, EventKind, GrantTarget, Path, SchemaName, ThingId,
+    DEFAULT_HOP_COUNT,
+};
+
+const MAX_CONFLICTS: usize = 64;
+pub const MAX_COMPARISONS: usize = 64;
+
+#[derive(Debug, Copy, Clone, Default, Deserialize, Serialize)]
+pub enum Window {
+    #[serde(rename = "24h")]
+    Day,
+    #[default]
+    #[serde(rename = "7d")]
+    Week,
+}
+
+impl Window {
+    pub fn start(self, end: DateTime<Utc>) -> DateTime<Utc> {
+        end.checked_sub_signed(TimeDelta::days(self.days()))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
+    }
+
+    fn days(self) -> i64 {
+        match self {
+            Self::Day => 1,
+            Self::Week => 7,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct BlastRadius {
+    pub devices_touched: Vec<String>,
+    pub max_hazard: Option<HazardClass>,
+    pub touches_critical: bool,
+    pub avg_fires_per_day: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Conflict {
+    pub other_routine_id: String,
+    pub target_path: String,
+    pub conflict_kind: &'static str,
+    pub at_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    #[serde(flatten)]
+    pub simulation: SimulationReport,
+    pub source: &'static str,
+    pub window: Window,
+    pub window_start: DateTime<Utc>,
+    pub window_end: DateTime<Utc>,
+    pub history_gap: bool,
+    pub gaps: Vec<String>,
+    pub fire_count: usize,
+    pub active_compared: usize,
+    pub conflicts: Vec<Conflict>,
+    pub blast_radius: BlastRadius,
+    pub verdict: serde_json::Value,
+}
+
+/// Exact inputs prepared at the shell boundary. Never consult the current state when
+/// reconstructing an earlier window. A missing historical reading stays unknown.
+pub struct Replay {
+    pub window: Window,
+    pub end: DateTime<Utc>,
+    pub events: Vec<Event>,
+    pub world: SimulationWorld,
+    pub options: SimulationOptions,
+    pub active: Vec<FlowSpec>,
+    pub targets: BTreeMap<String, (ThingId, HazardClass)>,
+    pub source: &'static str,
+    pub gaps: BTreeSet<String>,
+}
+
+impl Replay {
+    pub fn new(window: Window, end: DateTime<Utc>, events: Vec<Event>) -> Self {
+        Self {
+            window,
+            end,
+            events,
+            world: SimulationWorld::default(),
+            options: Default::default(),
+            active: vec![],
+            targets: BTreeMap::new(),
+            source: "synthetic",
+            gaps: BTreeSet::new(),
+        }
+    }
+
+    pub fn run(&self, spec: &FlowSpec, zone: &HomeZone) -> Report {
+        let start = self.window.start(self.end);
+        let events: Vec<_> = self
+            .events
+            .iter()
+            .filter(|e| {
+                (start..=self.end).contains(&e.timestamp) && matches!(e.kind, EventKind::Fact)
+            })
+            .cloned()
+            .collect();
+        let mut simulation = simulate_in_world(spec, &events, &self.options, &self.world, zone);
+        let mut gaps = self.gaps.clone();
+        let mut others: Vec<_> = self
+            .active
+            .iter()
+            .filter(|f| f.enabled && f.id != spec.id)
+            .collect();
+        others.sort_by_key(|f| &f.id);
+        if others.len() > MAX_COMPARISONS {
+            gaps.insert("active_flow_limit".into());
+            others.truncate(MAX_COMPARISONS);
+        }
+        let mut flows = vec![spec];
+        flows.extend(&others);
+        let outputs: Vec<_> = flows.iter().map(|f| outputs(f, &self.world)).collect();
+        let touched: BTreeSet<_> = outputs[0]
+            .iter()
+            .map(|(path, _)| path.as_str().to_owned())
+            .collect();
+        let max_hazard = touched
+            .iter()
+            .filter_map(|p| self.targets.get(p).map(|t| t.1))
+            .max();
+        if touched.iter().any(|p| !self.targets.contains_key(p)) {
+            gaps.insert("target_policy_unknown".into());
+        }
+        let fire_count = simulation
+            .actions
+            .iter()
+            .map(|a| &a.trigger_event_id)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let blast_radius = BlastRadius {
+            devices_touched: touched.into_iter().collect(),
+            max_hazard,
+            touches_critical: max_hazard == Some(HazardClass::Critical),
+            avg_fires_per_day: fire_count as f64 / self.window.days() as f64,
+        };
+        let mut conflicts = Vec::new();
+        if spec.enabled {
+            if let Some(cycle) = self.cycle(&flows, &outputs) {
+                conflicts.push(cycle);
+            }
+        }
+        let mut compared = 0;
+        let mut commands = BTreeMap::<_, Vec<_>>::new();
+        for action in simulation.actions.iter().filter(|a| a.kind == "request") {
+            commands
+                .entry((&action.target_path, &action.schema))
+                .or_default()
+                .push(action);
+        }
+        for other in others {
+            let rival = simulate_in_world(other, &events, &self.options, &self.world, zone);
+            compared += 1;
+            if rival.truncated {
+                gaps.insert("active_replay_limit".into());
+            }
+            for action in &rival.actions {
+                if action.kind != "request" {
+                    continue;
+                }
+                let Some(candidates) = commands.get(&(&action.target_path, &action.schema)) else {
+                    continue;
+                };
+                if let Some(candidate) = candidates.iter().find(|a| opposite(a, action)) {
+                    if conflicts.len() == MAX_CONFLICTS {
+                        gaps.insert("conflict_limit".into());
+                        break;
+                    }
+                    conflicts.push(Conflict {
+                        other_routine_id: other.id.clone(),
+                        target_path: action.target_path.clone(),
+                        conflict_kind: "opposite_actuation",
+                        at_ms: Some(candidate.at_ms),
+                    });
+                }
+            }
+        }
+        if simulation.truncated {
+            gaps.insert("simulation_limit".into());
+        }
+        if gaps.iter().any(|s| s.ends_with("_limit")) {
+            simulation.truncated = true;
+        }
+        let unsafe_result = blast_radius.touches_critical
+            || conflicts
+                .iter()
+                .any(|c| c.conflict_kind == "feedback_oscillation");
+        let status = if unsafe_result {
+            "unsafe"
+        } else if !gaps.is_empty()
+            || !conflicts.is_empty()
+            || max_hazard == Some(HazardClass::ProtectedLoad)
+        {
+            "warnings"
+        } else {
+            "clean"
+        };
+        Report {
+            simulation,
+            source: self.source,
+            window: self.window,
+            window_start: start,
+            window_end: self.end,
+            history_gap: !gaps.is_empty(),
+            gaps: gaps.into_iter().collect(),
+            fire_count,
+            active_compared: compared,
+            conflicts,
+            blast_radius,
+            verdict: serde_json::json!({"status":status}),
+        }
+    }
+
+    fn cycle(&self, flows: &[&FlowSpec], outputs: &[Vec<(Path, SchemaName)>]) -> Option<Conflict> {
+        let mut queue = VecDeque::from([(0usize, 0u8)]);
+        let mut visited = BTreeSet::from([0usize]);
+        while let Some((index, depth)) = queue.pop_front() {
+            if depth >= DEFAULT_HOP_COUNT {
+                continue;
+            }
+            for (path, schema) in &outputs[index] {
+                for (next, flow) in flows.iter().enumerate() {
+                    let route = &flow.trigger_route.filter;
+                    let reaches = match &route.target {
+                        GrantTarget::Thing(id) => {
+                            self.targets.get(path.as_str()).is_some_and(|t| &t.0 == id)
+                        }
+                        GrantTarget::ExactPath(target) => path == target,
+                        GrantTarget::PathGlob(glob) => glob.matches(path),
+                    };
+                    if !reaches || !route.schema.matches(schema) {
+                        continue;
+                    }
+                    if next == 0 {
+                        return Some(Conflict {
+                            other_routine_id: flows[index].id.clone(),
+                            target_path: path.to_string(),
+                            conflict_kind: "feedback_oscillation",
+                            at_ms: None,
+                        });
+                    }
+                    if visited.insert(next) {
+                        queue.push_back((next, depth + 1));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+// A changed common setting is a conflict. Complementary settings (brightness and
+// colour, for instance), repeated commands and facts are not opposites.
+fn opposite(a: &PredictedAction, b: &PredictedAction) -> bool {
+    if a.at_ms.abs_diff(b.at_ms) > 60_000 {
+        return false;
+    }
+    match (a.payload.as_object(), b.payload.as_object()) {
+        (Some(left), Some(right)) => left
+            .iter()
+            .any(|(key, value)| right.get(key).is_some_and(|r| r != value)),
+        _ => a.payload != b.payload,
+    }
+}
+
+pub(crate) fn outputs(spec: &FlowSpec, world: &SimulationWorld) -> Vec<(Path, SchemaName)> {
+    let mut out = Vec::new();
+    for action in &spec.emit_actions {
+        let (target_path, schema, ..) = action.fields();
+        out.push((target_path.clone(), schema.clone()));
+    }
+    if let Some(steps) = flow_script_steps(spec) {
+        let mut ids = vec![];
+        collect_scene_ids(steps, &mut ids);
+        for scene in world.scenes.iter().filter(|s| ids.contains(&s.id)) {
+            out.extend(
+                scene
+                    .entries
+                    .iter()
+                    .map(|e| (e.target_path.clone(), e.schema.clone())),
+            );
+        }
+        let mut stack: Vec<_> = steps.iter().collect();
+        while let Some(step) = stack.pop() {
+            match step {
+                ScriptStep::EmitRequest {
+                    target_path,
+                    schema,
+                    ..
+                }
+                | ScriptStep::EmitFact {
+                    target_path,
+                    schema,
+                    ..
+                } => out.push((target_path.clone(), schema.clone())),
+                ScriptStep::Retry { step, .. } => stack.push(step),
+                ScriptStep::Condition {
+                    then_steps,
+                    else_steps,
+                    ..
+                } => stack.extend(then_steps.iter().chain(else_steps)),
+                ScriptStep::Parallel { branches } => stack.extend(branches.iter().flatten()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
