@@ -24,7 +24,7 @@ use totem_protocol::{
     RemovedRoomResponse, RenameRoomRequest, Room, RoomResponse,
 };
 use totem_routines::rooms::{self, HomeLayout, LayoutError};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::integration_admin::AdminError;
@@ -188,13 +188,15 @@ enum Request {
 pub struct RoomsActor {
     pub(crate) store: Arc<dyn RoomsStore>,
     changes: mpsc::Sender<Request>,
+    layout: watch::Receiver<()>,
 }
 
 impl RoomsActor {
     /// The task drains committed edits when the last handle goes away.
     pub fn start(store: Arc<dyn RoomsStore>) -> (Arc<Self>, tokio::task::JoinHandle<()>) {
         let (changes, mut rx) = mpsc::channel::<Request>(32);
-        let actor = Arc::new(Self { store: store.clone(), changes });
+        let (saved, layout) = watch::channel(());
+        let actor = Arc::new(Self { store: store.clone(), changes, layout });
         let task = tokio::spawn(async move {
             while let Some(request) = rx.recv().await {
                 let (edit, mut reply) = match request {
@@ -202,7 +204,7 @@ impl RoomsActor {
                     Request::Forget(paths, reply) => {
                         // The devices are already unmounted. Finish cleanup even
                         // if the client that requested removal disconnected.
-                        let _ = reply.send(forget(&*store, paths).await);
+                        let _ = reply.send(forget(&*store, paths, &saved).await);
                         continue;
                     }
                 };
@@ -224,7 +226,10 @@ impl RoomsActor {
                     Err(error) => error,
                     Ok(_) if reply.is_closed() => continue,
                     Ok((layout, response)) => match store.save(layout, session.principal()).await {
-                        Ok(()) => response,
+                        Ok(()) => {
+                            saved.send_replace(());
+                            response
+                        }
                         Err(err) => refused(&err, &*store).await.into_response(),
                     },
                 };
@@ -232,6 +237,13 @@ impl RoomsActor {
             }
         });
         (actor, task)
+    }
+
+    /// Coalesce committed edits without publishing paths or names outside their scope.
+    pub(crate) fn watch_layout(&self) -> watch::Receiver<()> {
+        let mut changes = self.layout.clone();
+        changes.mark_unchanged();
+        changes
     }
 
     /// Remove the names and room assignments of devices the hub unmounted.
@@ -245,7 +257,7 @@ impl RoomsActor {
     }
 }
 
-async fn forget(store: &dyn RoomsStore, paths: Vec<totem_core::Path>) -> Result<(), String> {
+async fn forget(store: &dyn RoomsStore, paths: Vec<totem_core::Path>, saved: &watch::Sender<()>) -> Result<(), String> {
     let mut layout = store.load().await?;
     let mut changed = false;
     for path in paths {
@@ -254,6 +266,7 @@ async fn forget(store: &dyn RoomsStore, paths: Vec<totem_core::Path>) -> Result<
     }
     if changed {
         store.save(layout, &PrincipalId::root()).await?;
+        saved.send_replace(());
     }
     Ok(())
 }

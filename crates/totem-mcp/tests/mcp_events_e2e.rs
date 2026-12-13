@@ -33,6 +33,9 @@ use totem_mcp::McpServer;
 use totem_protocol::{EventFrame, StreamControl};
 use totem_server::ServerAdapter;
 
+#[path = "mcp_events_e2e/layout.rs"]
+mod layout;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIET_WINDOW: Duration = Duration::from_millis(250);
 
@@ -219,10 +222,10 @@ impl TestHub {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = Arc::new(ServerAdapter::with_listener(listener).unwrap());
+        let rooms = layout::Rooms(tokio::sync::watch::channel(Default::default()).0);
+        let server = Arc::new(ServerAdapter::with_listener(listener).unwrap().with_rooms(Arc::new(rooms)));
         let supervisor = Supervisor::new(Arc::clone(&bus));
         supervisor.start_root_adapter(server).unwrap();
-        tokio::time::sleep(Duration::from_millis(25)).await;
 
         Self {
             bus,

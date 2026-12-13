@@ -605,7 +605,10 @@ impl EventHub {
                     } => {
                         expiry = None;
                         self.index.dirty();
-                        if !self.notify_policy(None,&devices).await { break 'reconnect; }
+                        if !self.notify_policy(None,&devices).await {
+                            out_closed = true;
+                            break 'reconnect;
+                        }
                     }
                     () = self.wake_pump.notified(), if seeded => {
                         if !self.flush_pending_active().await {
@@ -669,7 +672,10 @@ impl EventHub {
                             }
                             Some(Ok(SseMessage::Control(StreamControl::DevicePolicyChanged { id }))) => {
                                 self.index.dirty();
-                                if !self.notify_policy(id,&devices).await { break 'reconnect; }
+                                if !self.notify_policy(id, &devices).await {
+                                    out_closed = true;
+                                    break 'reconnect;
+                                }
                             }
                             Some(Ok(SseMessage::Control(_))) => {}
                             Some(Err(_)) | None => {
@@ -722,6 +728,7 @@ impl EventHub {
             guard.resources.iter().filter(|uri| match uri {
                 ResourceUri::DeviceId(target) => id.is_none_or(|id| id == *target),
                 ResourceUri::Device(path) => id.is_none_or(|id| devices.get(path.as_str()).is_some_and(|d|d.id == id)),
+                ResourceUri::Rooms => id.is_none(),
                 ResourceUri::Directory | ResourceUri::Devices | ResourceUri::Status |
                     ResourceUri::Access | ResourceUri::Room(_) => true,
                 _ => false,

@@ -515,7 +515,8 @@ pub(super) fn matching_resource_uris(
     let mut matched = Vec::new();
     for res in resources {
         let hit = match res {
-            ResourceUri::Status => is_device_event || family.starts_with("grant.") || family.starts_with("room")
+            ResourceUri::Status => is_device_event || family.starts_with("home.layout")
+                || family.starts_with("grant.") || family.starts_with("room")
                 || matches!(family,"adapter.health"|"integration.status"|"device.health"|"name"),
             ResourceUri::Room(_) | ResourceUri::Directory | ResourceUri::Devices => is_device_event
                 || family.starts_with("room") || family.starts_with("home.layout")
@@ -523,7 +524,8 @@ pub(super) fn matching_resource_uris(
             ResourceUri::DeviceId(id) => event.thing_id.id == *id || family.starts_with("room")
                 || family.starts_with("home.layout") || family == "device.health",
             ResourceUri::Device(target) => {
-                target.as_str() == path_str && (is_device_event || family == "name")
+                family.starts_with("home.layout") || family.starts_with("room")
+                    || target.as_str() == path_str && (is_device_event || family == "name")
             }
             ResourceUri::Rooms => {
                 matches!(family, "room" | "rooms" | "name")

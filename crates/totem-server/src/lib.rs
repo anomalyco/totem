@@ -1432,6 +1432,7 @@ async fn handle_stream_events(
     let agent_directory = headers.contains_key(totem_protocol::AGENT_SESSION_HEADER)
         && glob == PathGlob::any() && schema == SchemaPattern::Any;
     let mut policy = agent_directory.then(|| session.watch_policy());
+    let mut layout = state.rooms.as_ref().filter(|_| agent_directory).map(|r| r.watch_layout());
     let filter = if agent_directory {
         session.scope_filter()
     } else {
@@ -1526,7 +1527,16 @@ async fn handle_stream_events(
                 }
                 id = async {
                     match &mut policy {
-                        Some(changes) => changes.next_visible().await,
+                        Some(changes) => match &mut layout {
+                            Some(edits) => tokio::select! {
+                                id = changes.next_visible() => id,
+                                result = edits.changed() => {
+                                    if result.is_err() { layout = None; }
+                                    None
+                                }
+                            },
+                            None => changes.next_visible().await,
+                        },
                         None => std::future::pending().await,
                     }
                 } => {
