@@ -869,7 +869,38 @@ impl EventBus {
 
     /// Preview a fresh request. Unlike submission this never reserves a correlation,
     /// consumes a budget, creates a waiter or emits a rejection.
-    pub fn preview(&self, mut event: Event) -> Result<ActuationPlan, CoreError> {
+    pub fn preview(&self, event: Event) -> Result<ActuationPlan, CoreError> {
+        self.preview_step(event, false, None)
+    }
+
+    /// Check each child against the very same deputy binding as submission.
+    /// Charge the outer call and each admitted child only in a private copy.
+    pub(crate) fn preview_batch(&self, actor: &PrincipalId, cause: &Event, schema: SchemaName,
+        payload: serde_json::Value, steps: &[Event]) -> Result<crate::safety::BatchPlan, CoreError> {
+        let mut outer = Event::request(cause.thing_id, cause.path.clone(), schema, payload,
+            crate::MAX_REQUEST_DEADLINE_MS, actor.clone(), crate::Origin::Adapter);
+        outer.causality.caused_by = Some(cause.id);
+        let parent = self.causality_ring.read().get(cause.id).cloned();
+        outer.emitter = kernel::caller_to_act_for(self.grants.acts_for_callers(actor), actor,
+            &outer, parent.as_ref())?;
+        outer.causality.caused_by = cause.causality.caused_by;
+        outer.provenance = cause.provenance;
+        let mut budget = self.rate_limiter.read().clone();
+        let activation = self.preview_step(outer, false, Some(&mut budget))?;
+        let mut children = Vec::new();
+        if activation.gate == ActionGate::Allow {
+            for step in steps {
+                if step.causality.caused_by != Some(cause.id) || &step.emitter != actor {
+                    return Err(CoreError::Denied("the command has a different caller".into()));
+                }
+                children.push(self.preview_step(step.clone(), true, Some(&mut budget)));
+            }
+        }
+        Ok(crate::safety::BatchPlan { activation, children })
+    }
+
+    pub(crate) fn preview_step(&self, mut event: Event, for_caller: bool, budget: Option<&mut KernelRateLimiter>)
+        -> Result<ActuationPlan, CoreError> {
         let schema = self.schemas.get_arc(&event.schema);
         let resolved = self.paths.resolve(&event.path);
         let schema = kernel::validate_request_shape(&mut event, schema, resolved)?;
@@ -877,7 +908,12 @@ impl EventBus {
         if self.seen_correlations.read().contains(correlation) {
             return Err(kernel::duplicate_correlation_error(correlation));
         }
-        let PreparedRequest { mut plan, now, .. } = self.prepare_request(&mut event, &schema, None)?;
+        let charged_to = event.emitter.clone();
+        if self.bind_deputy(&mut event, &schema, for_caller)?.is_err() {
+            return Err(CoreError::Denied("deputy cannot issue that command".into()));
+        }
+        let PreparedRequest { mut plan, now, rate_limits, .. } =
+            self.prepare_request(&mut event, &schema, None, budget.as_deref())?;
         match plan.gate {
             ActionGate::Allow => {
                 let dispatched = kernel::prepare_dispatched_copy(&self.bus_id, &event);
@@ -887,8 +923,8 @@ impl EventBus {
                     plan.gate = ActionGate::Refuse { refusal: PolicyRefusal::NoRoute };
                 } else {
                     let pending = self.pending_requests.read();
-                    let active = kernel::count_pending_requests(pending.values().map(|w| &w.charged_to), &event.emitter);
-                    kernel::check_pending_request_cap(active, &event.emitter)?;
+                    let active = kernel::count_pending_requests(pending.values().map(|w| &w.charged_to), &charged_to);
+                    kernel::check_pending_request_cap(active, &charged_to)?;
                 }
             }
             ActionGate::Ask { ttl_ms, .. } => {
@@ -902,6 +938,10 @@ impl EventBus {
             }
             ActionGate::Refuse { .. } => {}
         }
+        if let (ActionGate::Allow, Some(budget)) = (plan.gate,budget) {
+            budget.check_and_record_all(&rate_limits, self.rate_now_ns())
+                .map_err(kernel::rate_limited_error)?;
+        }
         Ok(plan)
     }
 
@@ -913,7 +953,7 @@ impl EventBus {
         if !matches!(self.bind_deputy(&mut event, &schema, for_caller), Ok(Ok(()))) {
             return false;
         }
-        self.prepare_request(&mut event, &schema, None)
+        self.prepare_request(&mut event, &schema, None, None)
             .is_ok_and(|request| request.plan.admission(false) == Ok(true))
     }
 
@@ -952,7 +992,7 @@ impl EventBus {
         Ok(Ok(()))
     }
 
-    fn prepare_request(&self, event: &mut Event, schema_desc: &Schema, expected: Option<StateRevision>)
+    fn prepare_request(&self, event: &mut Event, schema_desc: &Schema, expected: Option<StateRevision>, budget: Option<&KernelRateLimiter>)
         -> Result<PreparedRequest, CoreError> {
         // C4 & M3: Causality loop check + bus-stamped provenance & hop_count.
         let (emitter_kind, registered_class) = self.principal_view(&event.emitter);
@@ -993,7 +1033,8 @@ impl EventBus {
             schema: schema_desc, intrinsic: self.intrinsic(event), kind: emitter_kind,
             rule: self.grants.critical_rule(&event.emitter), grant: &decision,
             policy_active: self.grants.is_policy_active(),
-            budget: self.rate_limiter.read().remaining(&rate_limits, time),
+            budget: budget.map_or_else(|| self.rate_limiter.read().remaining(&rate_limits, time),
+                |snapshot| snapshot.remaining(&rate_limits,time)),
             now_ms: time/1_000_000, expected,
         };
         let plan = self.changes.read().safety.plan_actuation(inputs, event);
@@ -1067,7 +1108,7 @@ impl EventBus {
         let total_deadline = StdDuration::from_millis(deadline_ms);
 
         let PreparedRequest { pre_dispatch_visited, withheld, decision, mut rate_limits, plan, now } =
-            match self.prepare_request(&mut event, &schema_desc, expected) {
+            match self.prepare_request(&mut event, &schema_desc, expected, None) {
                 Ok(prepared) => prepared,
                 Err(CoreError::LoopDetected(detail)) => return Ok(self.emit_synthetic_rejection(
                     &event, correlation_id, RejectionReason::LoopDetected { detail })),

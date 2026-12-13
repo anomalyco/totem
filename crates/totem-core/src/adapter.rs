@@ -401,6 +401,18 @@ impl AdapterContext {
         self.bus.request_for_caller(event).await
     }
 
+    /// Preview a command on behalf of the verified causal caller.
+    pub fn preview_for_caller(&self, mut event: Event) -> Result<crate::safety::ActuationPlan, CoreError> {
+        event.emitter = self.manifest.principal.clone();
+        self.bus.preview_step(event, true, None)
+    }
+
+    /// Preview a composite command without charging or sending any of its steps.
+    pub fn preview_batch(&self, cause: &Event, schema: SchemaName, payload: serde_json::Value, steps: &[Event])
+        -> Result<crate::safety::BatchPlan, CoreError> {
+        self.bus.preview_batch(self.principal(), cause, schema, payload, steps)
+    }
+
     /// Subscribes to events matching `filter` as an active request handler using this
     /// adapter's fixed principal and `SubscriberClass`.
     pub fn subscribe(&self, filter: RouteFilter, delivery: DeliveryClass) -> Subscription {
@@ -627,7 +639,9 @@ impl PrincipalSession {
             &event.path,
             &event.schema,
         )?;
-        event.thing_id = resolved_id;
+        if event.thing_id != resolved_id {
+            return Err(CoreError::Denied("device identity changed before submission".into()));
+        }
         event.emitter = self.token.principal.clone();
         Ok(event)
     }

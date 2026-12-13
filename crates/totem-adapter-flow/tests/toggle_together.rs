@@ -196,7 +196,7 @@ async fn toggle(bus: &EventBus, who: &PrincipalId, device: &str) -> DeviceToggle
         thing,
         path,
         device_toggle_request_schema_name(),
-        serde_json::to_value(DeviceToggleRequest { path: p(device) }).unwrap(),
+        serde_json::to_value(DeviceToggleRequest { path: p(device), dry_run:false, expected_id:None }).unwrap(),
         10_000,
         who.clone(),
         Origin::Human,

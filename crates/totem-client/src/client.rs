@@ -588,17 +588,26 @@ impl TotemClient {
         &self,
         req: &SubmitRequestBody,
     ) -> Result<RequestResponse, ClientError> {
+        self.send_bound_request(req,None,None).await
+    }
+
+    /// Bind a change to the inventoried device and optionally coalesce retries.
+    pub async fn send_bound_request(&self, req: &SubmitRequestBody, expected: Option<Uuid>, key: Option<&str>)
+        -> Result<RequestResponse, ClientError> {
         let token = self.require_token()?;
         let mut clamped = req.clone();
         clamped.deadline_ms = clamp_deadline_ms(clamped.deadline_ms);
         let http_timeout =
             Duration::from_millis(clamped.deadline_ms).saturating_add(self.request_deadline_grace);
-        let resp = self
+        let mut request = self
             .http
             .post(self.endpoint("/v1/requests"))
             .bearer_auth(token)
             .timeout(http_timeout)
-            .json(&clamped)
+            .json(&clamped);
+        if let Some(id) = expected { request = request.header(totem_protocol::EXPECTED_DEVICE,id.to_string()); }
+        if let Some(key) = key { request = request.header(totem_protocol::IDEMPOTENCY_KEY,key); }
+        let resp = request
             .send()
             .await?;
         self.parse_json_response(resp).await

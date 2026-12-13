@@ -2,6 +2,7 @@
 //! compiling against the public `AdapterContext` API only (zero private core hooks).
 
 mod envelope_io;
+mod idempotency;
 pub mod approvals;
 pub mod devices;
 pub mod error_logs;
@@ -229,6 +230,7 @@ impl RootBearerAuth {
 /// Per-router handles cloned by Axum on each request.
 #[derive(Clone)]
 struct AppState {
+    changes: idempotency::Ledger,
     ctx: Arc<AdapterContext>,
     root_auth: Option<Arc<RootBearerAuth>>,
     ui: Arc<UiAssets>,
@@ -395,6 +397,7 @@ fn build_router_inner(
         ctx.subscribe_observer(filter, DeliveryClass::Latest { capacity: approvals::MAX_TRACKED_APPROVALS })
     }));
     let state = AppState {
+        changes: idempotency::Ledger::start(),
         ctx: Arc::new(ctx),
         root_auth: root_auth.map(Arc::new),
         ui: Arc::new(ui),
@@ -599,7 +602,7 @@ impl Adapter for ServerAdapter {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -1684,6 +1687,28 @@ async fn handle_submit_request(
 ) -> Result<Json<RequestResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let event = request_event(&session, body)?;
+    if let Some(expected) = headers.get(totem_protocol::EXPECTED_DEVICE) {
+        if expected.to_str().ok().and_then(|s| Uuid::parse_str(s).ok()) != Some(event.thing_id.id) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "device_replaced", "This device has changed. Refresh the directory."));
+        }
+    }
+    let claim = if let Some(key) = headers.get(totem_protocol::IDEMPOTENCY_KEY) {
+        let key = key.to_str().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "Use a plain text key."))?;
+        match state.changes.begin(&session,&event,key).await? {
+            idempotency::Decision::Submit(claim) => Some(claim),
+            idempotency::Decision::Replay(answer) => {
+                session.verify_active().map_err(ApiError::from_core)?;
+                return *answer;
+            }
+        }
+    } else { None };
+    let result = submit_bound_request(&state,&session,event).await;
+    if let Some(claim) = claim { claim.finish(&result); }
+    result
+}
+
+async fn submit_bound_request(state:&AppState, session:&PrincipalSession, event:Event)
+    -> Result<Json<RequestResponse>,ApiError> {
     let correlation_id = match event.kind {
         EventKind::Request { correlation_id, .. } => correlation_id,
         _ => unreachable!("Event::request always produces EventKind::Request"),

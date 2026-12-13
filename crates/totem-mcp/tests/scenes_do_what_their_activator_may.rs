@@ -504,6 +504,15 @@ async fn a_scene_does_for_each_role_exactly_what_that_role_may_do_directly() {
             }
             // The assistant, through its own tool: what was left out is named, with why.
             Some(PrincipalRole::Agent) => {
+                let before = owner.list_devices().await.unwrap();
+                let preview = call(&server, "activate_scene", json!({"scene":"Everything","dry_run":true})).await;
+                assert_eq!(preview["outcome"],"dry_run_preview","{preview}");
+                assert_eq!(owner.list_devices().await.unwrap(),before,"preview changed a device");
+                assert!(owner.list_approvals().await.unwrap().approvals.is_empty());
+                let predicted: BTreeMap<_,_> = [("would_apply",Came::Done),("excluded",Came::Refused)].into_iter()
+                    .flat_map(|(key, came)|preview[key].as_array().unwrap().iter()
+                        .map(move |entry|(entry["path"].as_str().unwrap().to_string(),came))).collect();
+                assert_eq!(predicted,direct,"{preview}");
                 let body = call(&server, "activate_scene", json!({ "scene": "Everything" })).await;
                 let left_out: BTreeMap<String, String> = body["left_out"]
                     .as_array()

@@ -356,6 +356,14 @@ pub struct EmitEventResponse {
     pub event_id: EventId,
 }
 
+/// Optional request bindings for HTTP callers, checked before submission.
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+pub const EXPECTED_DEVICE: &str = "x-totem-expected-device";
+
+pub fn valid_change_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// Request body for `POST /v1/requests`.
 ///
 /// `thing_id` is resolved authoritatively from `path` in the `PathTree` (C1), and
@@ -626,6 +634,10 @@ mod openapi_paths {
         post,
         path = "/v1/requests",
         tag = "requests",
+        params(
+            ("Idempotency-Key" = Option<String>, Header, description = "Reuse the same key for retries of the same request, for five minutes on this hub boot"),
+            ("X-Totem-Expected-Device" = Option<Uuid>, Header, description = "Refuse if the path now resolves to another device")
+        ),
         request_body = SubmitRequestBody,
         security(("bearer_capability" = [])),
         responses(
@@ -633,6 +645,7 @@ mod openapi_paths {
             (status = 400, description = "Invalid request body, unknown path, or unregistered schema", body = ApiErrorEnvelope),
             (status = 401, description = "Unauthorized or revoked token", body = ApiErrorEnvelope),
             (status = 403, description = "`not_allowed`: this access may not make that change, or no one approved it; also a reserved schema", body = ApiErrorEnvelope),
+            (status = 409, description = "Device replaced, request still in flight, or key used for another change", body = ApiErrorEnvelope),
             (status = 422, description = "`invalid_payload`: the device does not take that payload", body = ApiErrorEnvelope),
             (status = 429, description = "Pending request or ask limit exceeded", body = ApiErrorEnvelope)
         )

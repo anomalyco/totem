@@ -47,6 +47,8 @@ use crate::events::{
 };
 use crate::index::McpIndex;
 pub mod discovery;
+pub mod outcomes;
+use outcomes::{ActionOutcome, Settlement};
 use discovery::{DeviceFilter, McpError, McpErrorCode};
 use crate::jsonrpc::{
     JsonRpcResponse, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
@@ -842,6 +844,8 @@ impl McpServer {
         });
         let string = json!({"type":"string"});
         let boolean = json!({"type":"boolean"});
+        let cause = json!({"type":"string","format":"uuid"});
+        let key = json!({"type":"string","minLength":1,"maxLength":128,"description":"Reuse for retries of this exact change."});
         let mut tools = vec![
             json!({"name":"home_status","description":"Rooms, health issues, overrides and pending approvals.","inputSchema":no_args}),
             json!({"name":"list_devices","description":"Find visible devices. Pass next_cursor as cursor for the next page.",
@@ -855,6 +859,7 @@ impl McpServer {
             json!({"name":"control_device","description":"Change one device. Inspect its actions first. Use Celsius for temperature, kelvin for color temperature and percent for levels.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action"],"properties":{
                     "device":string,"action":{"type":"string","enum":CONTROL_ACTIONS},
+                    "dry_run":boolean,"idempotency_key":key,"caused_by":cause,
                     "value":{"type":"number"},"option":string,"color":string,
                     "seconds":{"type":"integer","minimum":control::MIN_IDENTIFY_SECS,
                         "maximum":control::MAX_IDENTIFY_SECS,"default":control::DEFAULT_IDENTIFY_SECS}
@@ -863,7 +868,7 @@ impl McpServer {
             json!({"name":"list_scenes","description":"List saved scenes and their device counts.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean}}}),
             json!({"name":"activate_scene","description":"Activate a saved scene by id or name.",
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"scene":string},"required":["scene"]}}),
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"scene":string,"dry_run":boolean,"caused_by":cause},"required":["scene"]}}),
             json!({
                 "name": "list_technical_paths",
                 "description": "Advanced: list the technical paths and message types of everything this assistant may see. Prefer list_devices.",
@@ -1044,7 +1049,9 @@ impl McpServer {
         let (asked_path, asked_schema) = (path.clone(), schema.clone());
 
         let sent = self
-            .send_watching(path, schema, parsed.payload, deadline_ms, parsed.caused_by)
+            .send_watching(SubmitRequestBody {
+                path, schema, payload:parsed.payload, deadline_ms, caused_by:parsed.caused_by.map(EventId)
+            }, None, None)
             .await;
         let result = match sent {
             Sent::Reply(reply) => match &reply.outcome.kind {
@@ -1119,28 +1126,19 @@ impl McpServer {
     /// until a person answers or it expires.
     async fn send_watching(
         &self,
-        path: Path,
-        schema: SchemaName,
-        payload: Value,
-        deadline_ms: u64,
-        caller_caused_by: Option<Uuid>,
+        body: SubmitRequestBody,
+        expected: Option<Uuid>,
+        key: Option<String>,
     ) -> Sent {
-        let caused_by = caller_caused_by.map(EventId);
-
         // Ensure the SSE watcher for `grant.ask@1` is connected and resolve our
         // exact authenticated principal before submitting the request.
         if let Err(err) = self.index.read(false).await { return Sent::from_error(err); }
         let my_principal = self.authenticated.get().cloned();
         let mut ask_rx = self.index.asks.subscribe();
 
-        let request_payload = payload;
-        let body = SubmitRequestBody {
-            path: path.clone(),
-            schema: schema.clone(),
-            payload: request_payload.clone(),
-            deadline_ms,
-            caused_by,
-        };
+        let path = body.path.clone();
+        let schema = body.schema.clone();
+        let request_payload = body.payload.clone();
 
         // Spawn POST /v1/requests in a background task so that if a Grant suspends
         // the request on `Ask`, returning `pending_approval` keeps the HTTP request
@@ -1148,7 +1146,7 @@ impl McpServer {
         let client = self.client.clone();
         let (done_tx, mut done_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let _ = done_tx.send(client.send_request(&body).await);
+            let _ = done_tx.send(client.send_bound_request(&body, expected, key.as_deref()).await);
         });
 
         loop {
@@ -1372,10 +1370,56 @@ impl McpServer {
         };
         let kind = effective_kind(device.kind, &plan.schema);
         let deadline_ms = totem_protocol::deadlines::default_deadline_ms(kind, CONTROL_DEADLINE_MS);
-        let sent = self
-            .send_watching(path, schema, plan.payload.clone(), deadline_ms, None)
-            .await;
+        if parsed.idempotency_key.as_deref().is_some_and(|key| !totem_protocol::valid_change_key(key)) {
+            return JsonRpcResponse::ok(id, tool_error(&json!({"status":"invalid_arguments","message":"Use 1 to 128 visible ASCII characters for the key."})));
+        }
+        let key = parsed.idempotency_key.or_else(|| (control::takes_time(&device) || kind == DeviceKind::Thermostat)
+            .then(|| Uuid::now_v7().to_string()));
+        let mut request = SubmitRequestBody {
+            path,schema,payload:plan.payload.clone(),deadline_ms,caused_by:parsed.caused_by.map(EventId),
+        };
+        if plan.is_toggle() {
+            request.payload["expected_id"] = json!(device.id);
+            request.payload["dry_run"] = json!(parsed.dry_run);
+        }
         let device_json = json!({ "id": device.id, "name": device.name, "room": device.room });
+        if parsed.dry_run && !plan.is_toggle() {
+            let result = match self.client.preview_request(&request).await {
+                Ok(gate) if gate.revision.thing_id.id == device.id =>
+                    outcomes::preview(&gate,&request,&device,&plan.doing),
+                Ok(_) => tool_error(&json!({"status":"device_replaced","message":"Refresh the device directory."})),
+                Err(err) => self.client_err(&err),
+            };
+            return JsonRpcResponse::ok(id,result);
+        }
+        let sent = self.send_watching(request.clone(), (!plan.is_toggle()).then_some(device.id),
+            if parsed.dry_run { None } else { key.clone() }).await;
+        if parsed.dry_run {
+            let result = match sent {
+                Sent::Reply(reply) => {
+                    let preview = &reply.outcome.payload["preview"];
+                    match (serde_json::from_value::<totem_core::safety::ActuationPlan>(preview["plan"].clone()),
+                        serde_json::from_value::<SchemaName>(preview["schema"].clone())) {
+                        (Ok(gate),Ok(schema)) if gate.revision.thing_id.id == device.id => {
+                            request.schema=schema;
+                            request.payload=preview["payload"].clone();
+                            outcomes::preview(&gate,&request,&device,&plan.doing)
+                        }
+                        _ => denied_result(&plan.doing),
+                    }
+                }
+                Sent::Failed(err) => self.client_err(&err),
+                _ => denied_result(&plan.doing),
+            };
+            return JsonRpcResponse::ok(id,result);
+        }
+        if matches!(sent, Sent::Denied) && !plan.is_toggle() {
+            if let Ok(gate) = self.client.preview_request(&request).await {
+                if gate.revision.thing_id.id == device.id && gate.admission(false).is_err() {
+                    return JsonRpcResponse::ok(id,outcomes::preview(&gate,&request,&device,&plan.doing));
+                }
+            }
+        }
         // A group answers for each of its devices: say which did it and which did not.
         let group = match &sent {
             Sent::Reply(reply) if matches!(reply.outcome.kind, EventKind::Response { .. }) => {
@@ -1399,6 +1443,8 @@ impl McpServer {
                     only.iter().find(|d| d.path.as_str() == path).map(|d| d.name.clone())
                 });
                 tool_error(&json!({
+                    "outcome":if group.changed.is_empty() { ActionOutcome::Refused } else { ActionOutcome::Partial },
+                    "applied":group.changed,"excluded":group.not_done,
                     "status": if group.changed.is_empty() { "failed" } else { "partly_done" },
                     "message": message,
                     "device": device_json,
@@ -1416,7 +1462,15 @@ impl McpServer {
             Sent::Reply(reply) => match &reply.outcome.kind {
                 EventKind::Rejection { reason, .. } => {
                     let (status, message) = control_rejection(reason, &plan.doing, &device.name, kind);
-                    tool_error(&json!({ "status": status, "message": message, "device": device_json }))
+                    let mut body = json!({"outcome":ActionOutcome::Refused,"status":status,"message":message,"device":device_json});
+                    if let RejectionReason::RateLimited { retry_after_ms } = reason {
+                        body["retry_after_ms"] = json!(retry_after_ms);
+                    }
+                    if let (RejectionReason::Timeout,Some(key)) = (reason,key.as_deref()) {
+                        body["outcome"] = json!(ActionOutcome::InFlight);
+                        body["settlement"] = json!(Settlement::InFlightSlowChange{idempotency_key:key});
+                    }
+                    tool_error(&body)
                 }
                 EventKind::Response { .. } if plan.is_toggle() => {
                     match (
@@ -1431,6 +1485,8 @@ impl McpServer {
                         })),
                         (None, Some(done)) => tool_ok(&json!({
                             "status": "ok",
+                            "outcome":ActionOutcome::Applied,"settlement":Settlement::Confirmed,
+                            "idempotency_key":key,"applied":[{"target":device_json,"schema":request.schema,"payload":request.payload}],
                             "message": done,
                             "device": device_json,
                         })),
@@ -1462,6 +1518,8 @@ impl McpServer {
                     } else {
                         tool_ok(&json!({
                             "status": "ok",
+                            "outcome":ActionOutcome::Applied,"settlement":Settlement::Confirmed,
+                            "idempotency_key":key,"applied":[{"target":device_json,"schema":request.schema,"payload":request.payload}],
                             "message": control::settled(&device.name, &plan, &reply.outcome.payload),
                             "device": device_json,
                         }))
@@ -1479,6 +1537,11 @@ impl McpServer {
                 "device": device_json,
             })),
             Sent::Denied => denied_result(&plan.doing),
+            Sent::Failed(ClientError::Api { code, .. }) if code == "in_flight" => tool_ok(&json!({
+                "outcome":ActionOutcome::InFlight,"status":"in_flight","device":device_json,
+                "settlement":Settlement::InFlightSlowChange{idempotency_key:key.as_deref().unwrap_or_default()},
+                "message":"The original change is still in progress. Do not repeat it."
+            })),
             Sent::Failed(err) => self.client_err(&err),
             Sent::Stopped => worker_stopped(),
         };
@@ -1486,7 +1549,7 @@ impl McpServer {
     }
 
     /// Sends one routines-engine request and returns the answer's payload, or a tool error.
-    async fn manage(&self, schema: &str, payload: Value, what: &str) -> Result<Value, Value> {
+    async fn manage(&self, schema: &str, payload: Value, what: &str, caused_by: Option<Uuid>) -> Result<Value, Value> {
         let (Ok(path), Ok(schema)) = (Path::new(ROUTINES_PATH), SchemaName::parse(schema)) else {
             return Err(worker_stopped());
         };
@@ -1496,7 +1559,9 @@ impl McpServer {
                 "message": format!("{what} are not available on this hub: its routines engine is not running."),
             }))
         };
-        match self.send_watching(path, schema, payload, 30_000, None).await {
+        match self.send_watching(SubmitRequestBody {
+            path,schema,payload,deadline_ms:30_000,caused_by:caused_by.map(EventId),
+        }, None, None).await {
             Sent::Reply(reply) => match &reply.outcome.kind {
                 EventKind::Rejection { reason: RejectionReason::NoRoute, .. } => Err(unavailable()),
                 EventKind::Rejection { reason, .. } => Err(tool_error(&json!({
@@ -1527,7 +1592,7 @@ impl McpServer {
     }
 
     async fn exec_list_routines(&self, id: Value) -> JsonRpcResponse {
-        let payload = match self.manage(ROUTINE_LIST, json!({}), "Routines").await {
+        let payload = match self.manage(ROUTINE_LIST, json!({}), "Routines",None).await {
             Ok(payload) => payload,
             Err(result) => return JsonRpcResponse::ok(id, result),
         };
@@ -1553,7 +1618,7 @@ impl McpServer {
     /// The scenes this assistant may see, and for each that sets a device no longer in the
     /// hub, those devices' paths (by scene id).
     async fn scenes(&self) -> Result<(Vec<Value>, Value), Value> {
-        let payload = self.manage(SCENE_LIST, json!({}), "Scenes").await?;
+        let payload = self.manage(SCENE_LIST, json!({}), "Scenes",None).await?;
         let scenes = payload
             .get("scenes")
             .and_then(Value::as_array)
@@ -1626,14 +1691,13 @@ impl McpServer {
     }
 
     async fn exec_activate_scene(&self, id: Value, args: Value) -> JsonRpcResponse {
-        let Some(wanted) = args.get("scene").and_then(Value::as_str).map(find::normalize) else {
-            return JsonRpcResponse::err(
-                id,
-                ERR_INVALID_PARAMS,
-                "The scene must be a scene's name or id from list_scenes, as text.",
-                None,
-            );
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Activation { scene: String, #[serde(default)] dry_run:bool, caused_by:Option<Uuid> }
+        let Ok(args) = serde_json::from_value::<Activation>(args) else {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a scene name or id, optional dry_run and one event id.", None);
         };
+        let wanted = find::normalize(&args.scene);
         let (scenes, _) = match self.scenes().await {
             Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
@@ -1659,8 +1723,26 @@ impl McpServer {
         let scene_id = scene.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
         let name = display_name(scene);
         let what = format!("Activating the scene {name}");
+        if args.dry_run {
+            let reply = self.manage(SCENE_LIST,json!({"preview_activation":{"id":scene_id}}),&what,args.caused_by).await;
+            let result = match reply {
+                Err(problem) => problem,
+                Ok(data) => {
+                    let mut preview = data["preview"].clone();
+                    if preview["gate"]["gate"] != "allow" {
+                        tool_error(&json!({"outcome":ActionOutcome::Refused, "status":"denied",
+                            "reason":preview["gate"]["refusal"]["reason"], "message":"This scene cannot be activated."}))
+                    } else {
+                        preview["outcome"] = json!(ActionOutcome::DryRunPreview);
+                        preview["status"] = json!("preview");
+                        tool_ok(&preview)
+                    }
+                }
+            };
+            return JsonRpcResponse::ok(id,result);
+        }
         match self
-            .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what)
+            .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what, args.caused_by)
             .await
         {
             Ok(result) => {
@@ -1727,7 +1809,7 @@ impl McpServer {
                 JsonRpcResponse::ok(id.clone(),tool_ok(&json!({"room":inventory.room(room),"devices":page})))
             }
             ResourceUri::Routine(wanted) => {
-                let Ok(data) = self.manage(ROUTINE_LIST,json!({}),"Routines").await else {
+                let Ok(data) = self.manage(ROUTINE_LIST,json!({}),"Routines",None).await else {
                     return JsonRpcResponse::err(id,ERR_INTERNAL,"The routines could not be read.",None);
                 };
                 let Some(spec) = data["flows"].as_array().into_iter().flatten().find(|f|f["id"]==wanted) else {
@@ -1941,6 +2023,10 @@ struct RequestToolArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlToolArgs {
+    #[serde(default)]
+    dry_run: bool,
+    idempotency_key: Option<String>,
+    caused_by: Option<Uuid>,
     device: String,
     action: String,
     #[serde(default)]
@@ -2350,6 +2436,13 @@ fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str) -> String)
         "message": message,
         "devices": devices,
         "devices_not_confirmed": not_confirmed,
+        "outcome":match status {
+            "ok" => ActionOutcome::Applied,
+            "pending_approval" => ActionOutcome::ApprovalRequired,
+            "partly_done" => ActionOutcome::Partial,
+            _ => ActionOutcome::Refused,
+        },
+        "excluded": named,
         "settings": {
             "requested": requested,
             "confirmed": confirmed,
@@ -2466,6 +2559,7 @@ fn rejection_message(reason: &RejectionReason, what: &str) -> String {
 fn pending_result(approval_id: Uuid, what: &str) -> Value {
     tool_ok(&json!({
         "status": "pending_approval",
+        "outcome":ActionOutcome::ApprovalRequired,
         "approval_id": approval_id,
         "summary": format!(
             "{what} needs a person's approval before it happens (approval {approval_id}). It is \

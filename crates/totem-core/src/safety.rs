@@ -192,6 +192,13 @@ pub struct ActuationPlan {
     pub clamps: Vec<ValueClamp>,
 }
 
+/// An admitted activation previews children in stored order. A refusal
+/// has no child commands and carries the activation's own policy reason.
+pub struct BatchPlan {
+    pub activation: ActuationPlan,
+    pub children: Vec<Result<ActuationPlan, CoreError>>,
+}
+
 impl ActuationPlan {
     /// An explicit request for approval must never become a direct command.
     pub fn admission(&self, explicit: bool) -> Result<bool, PolicyRefusal> {

@@ -96,6 +96,12 @@ async fn toggles_at_once_each_flip_the_switch_and_answer_the_state_they_left() {
     let agents = ["one", "two"].map(|name| Arc::new(assistant(
         &daemon, &format!("/principals/{name}"), PrincipalRole::Agent)));
 
+    let (failed,preview) = call(&agents[0],"control_device",
+        json!({"device":"Porch light","action":"toggle","dry_run":true})).await;
+    assert!(!failed,"{preview}");
+    assert_eq!(preview["would_apply"][0]["schema"],"switch.toggle.request@1","{preview}");
+    assert!(!porch_light_on(&daemon));
+
     let calls: Vec<_> = (0..TOGETHER)
         .map(|i| {
             let agent = Arc::clone(&agents[i % agents.len()]);

@@ -434,3 +434,36 @@ async fn compact_discovery_budget_and_stable_pages() {
     assert_eq!(device["attributes"]["on"],false);
     assert!(device["capabilities"].as_array().unwrap().iter().any(|c|c["action"]=="turn_on" && c["gate"]=="allow"));
 }
+#[tokio::test]
+async fn preview_is_pure_and_the_hub_coalesces_retries() {
+    let mut home = start_home().await;
+    let agent = home.assistant(GrantEffect::Allow);
+    let args = json!({"device":"ceiling lamp","action":"turn_on","idempotency_key":"one-change"});
+    let mut preview = args.clone();
+    preview["dry_run"] = json!(true);
+    let (bad,body) = call(&agent,"control_device",preview).await;
+    assert!(!bad,"{body}");
+    assert_eq!(body["outcome"],"dry_run_preview");
+    assert!(home.received.try_recv().is_err());
+    let (first,second) = tokio::join!(call(&agent,"control_device",args.clone()),call(&agent,"control_device",args.clone()));
+    for (bad, result) in [first,second] {
+        assert!(!bad,"{result}");
+        assert!(matches!(result["outcome"].as_str(),Some("applied"|"in_flight")),"{result}");
+    }
+    let (_, payload, origin) = next_request(&mut home).await;
+    assert_eq!(origin,Origin::LlmDerived);
+    assert_eq!(payload, body["would_apply"][0]["payload"]);
+    let mut conflict = args;
+    conflict["action"] = json!("turn_off");
+    let (failed,problem) = call(&agent,"control_device",conflict).await;
+    assert!(failed,"{problem}");
+    assert_eq!(problem["status"],"idempotency_conflict");
+    assert!(home.received.try_recv().is_err());
+    home.bus.protect_load(home.lamp,true).unwrap();
+    for dry_run in [true,false] {
+        let (_,refusal) = call(&agent,"control_device",json!({"device":"ceiling lamp","action":"turn_off","dry_run":dry_run})).await;
+        assert_eq!(refusal["reason"],"protected_load_requires_approval","{refusal}");
+    }
+    assert_eq!(home.bus.pending_ask_count(),0);
+    assert!(home.received.try_recv().is_err());
+}

@@ -3777,6 +3777,20 @@ impl Adapter for FlowEngineAdapter {
                             Origin::Adapter,
                         );
                         let _ = ctx.emit(resp_ev);
+                    } else if req.schema == scene_list_schema && req.payload.get("preview_activation").is_some() {
+                        let parsed = serde_json::from_value::<SceneActivateRequest>(req.payload["preview_activation"].clone());
+                        let preview = parsed.ok()
+                            .filter(|_| self.authorize_management(&req,"list scenes").is_ok()
+                                && self.authorize_management(&req,"activate scenes").is_ok())
+                            .and_then(|parsed|self.prepare_scene_activation(&scenes,&req,&parsed).ok())
+                            .filter(|(scene,_)| !activating.get(&scene.id).is_some_and(|task| !task.is_finished()))
+                            .and_then(|(scene, ms)|preview_scene(&ctx,&req,&scene,ms).ok());
+                        let payload = match preview {
+                            Some(plan) => serde_json::json!({"ok":true,"scenes":[],"preview":plan}),
+                            None => serde_json::json!({"ok":false,"scenes":[],"error":"This scene could not be previewed."}),
+                        };
+                        let _ = ctx.emit(Event::response_to(&req,scene_list_response_schema_name(),payload,
+                            ctx.principal().clone(), Origin::Adapter));
                     } else if req.schema == scene_list_schema {
                         let response_payload = match self.authorize_management(&req, "list scenes") {
                             Ok(()) => {
@@ -4194,18 +4208,8 @@ impl Adapter for FlowEngineAdapter {
     }
 }
 
-/// Runs one Scene activation off the management loop and emits its response.
-fn spawn_scene_activation(
-    ctx: AdapterContext,
-    semaphore: Arc<Semaphore>,
-    stats: Arc<FlowEngineStats>,
-    req: Event,
-    scene: SceneSpec,
-    (deadline_ms, total_ms): (u64, u64),
-    mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let scene_id = scene.id.clone();
+fn activation_events(ctx: &AdapterContext, scene: &SceneSpec, req: &Event, deadline_ms: u64)
+    -> (Option<PrincipalSession>, SceneActivationPlan) {
         let session = ctx
             .mint_stream_token(
                 GrantTarget::PathGlob(PathGlob::any()),
@@ -4218,13 +4222,65 @@ fn spawn_scene_activation(
             session.as_ref().and_then(|s| s.resolve_path(path))
         };
         let plan = build_scene_activation_events(
-            &scene,
-            &req,
+            scene,
+            req,
             ctx.principal(),
             &resolve,
             &[req.provenance],
             deadline_ms,
         );
+        (session, plan)
+}
+
+/// A read-only variant on scene.list: old engines can only answer with a
+/// directory, never accidentally run the scene. Use the stored scene, the
+/// actual deputy, capture provenance and the caller's projected rate budget.
+fn preview_scene(ctx: &AdapterContext, req: &Event, scene: &SceneSpec, deadline_ms: u64)
+    -> Result<serde_json::Value, CoreError> {
+    use totem_adapter_sdk::totem_core::safety::PolicyRefusal;
+    let (_, plan) = activation_events(ctx, scene, req, deadline_ms);
+    let batch = ctx.preview_batch(req,scene_activate_request_schema_name(),
+        serde_json::json!({"id":scene.id}), &plan.events)?;
+    let mut would_apply = Vec::new();
+    let mut excluded: Vec<_> = plan.unresolved_paths.iter().map(|path|
+        serde_json::json!({"path":path,"reason":"unresolved"})).collect();
+    let mut remaining = batch.activation.rate_remaining.map(|n| n.saturating_sub(1));
+    for (event, result) in plan.events.iter().zip(batch.children) {
+        let reason = match result {
+            Ok(step) => match step.admission(false) {
+                Ok(false) => {
+                    remaining = step.rate_remaining.map(|n| n.saturating_sub(1)).or(remaining);
+                    would_apply.push(serde_json::json!({"path":event.path,"schema":event.schema,"payload":event.payload}));
+                    continue;
+                }
+                Ok(true) if protected::already_done(ctx,event) => serde_json::json!({"reason":"already_set"}),
+                Ok(true) => serde_json::json!({"reason":"approval_required"}),
+                Err(why) => serde_json::json!(why),
+            },
+            Err(_) => serde_json::json!(PolicyRefusal::PolicyUnavailable),
+        };
+        let mut item = reason;
+        item["path"] = serde_json::json!(event.path);
+        item["schema"] = serde_json::json!(event.schema);
+        excluded.push(item);
+    }
+    Ok(serde_json::json!({"gate":batch.activation.gate,"rate_budget_remaining":remaining,
+        "would_apply":would_apply,"excluded":excluded}))
+}
+
+/// Runs one Scene activation off the management loop and emits its response.
+fn spawn_scene_activation(
+    ctx: AdapterContext,
+    semaphore: Arc<Semaphore>,
+    stats: Arc<FlowEngineStats>,
+    req: Event,
+    scene: SceneSpec,
+    (deadline_ms, total_ms): (u64, u64),
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let scene_id = scene.id.clone();
+        let (session, plan) = activation_events(&ctx, &scene, &req, deadline_ms);
         stats.scene_activations.fetch_add(1, Ordering::Relaxed);
         stats
             .scene_entries_unresolved

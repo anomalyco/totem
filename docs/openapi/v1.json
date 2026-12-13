@@ -814,11 +814,24 @@
       },
       "DevicePolicy": {
         "properties": {
+          "active_override": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HumanOverrideLease"
+              }
+            ]
+          },
           "commands": {
             "items": {
               "$ref": "#/components/schemas/CommandPolicy"
             },
             "type": "array"
+          },
+          "hazard": {
+            "$ref": "#/components/schemas/HazardClass"
           },
           "id": {
             "format": "uuid",
@@ -826,6 +839,7 @@
           }
         },
         "required": [
+          "hazard",
           "id",
           "commands"
         ],
@@ -1793,6 +1807,16 @@
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
           },
+          "role": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PrincipalRole"
+              }
+            ]
+          },
           "subscriber_class": {
             "oneOf": [
               {
@@ -2527,6 +2551,16 @@
           "adapter",
           "external_untrusted",
           "llm_agent"
+        ],
+        "type": "string"
+      },
+      "PrincipalRole": {
+        "description": "Household role of a minted principal.",
+        "enum": [
+          "admin",
+          "family",
+          "guest",
+          "agent"
         ],
         "type": "string"
       },
@@ -5895,6 +5929,33 @@
     "/v1/requests": {
       "post": {
         "operationId": "submit_request",
+        "parameters": [
+          {
+            "description": "Reuse the same key for retries of the same request, for five minutes on this hub boot",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Refuse if the path now resolves to another device",
+            "in": "header",
+            "name": "X-Totem-Expected-Device",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -5945,6 +6006,16 @@
               }
             },
             "description": "`not_allowed`: this access may not make that change, or no one approved it; also a reserved schema"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Device replaced, request still in flight, or key used for another change"
           },
           "413": {
             "content": {
