@@ -56,10 +56,10 @@
 //!     `ConfigStore` on the same root fails while the Adapter runs and succeeds once
 //!     it has stopped.
 //! 15. A tainted LLM agent's denied read and denied mutation leave the Adapter's session
-//!     clean, so a clean LLM agent can still apply two mutations in a row and both audit
+//!     clean, so a clean deterministic agent can still apply two mutations in a row and both audit
 //!     Facts come back untainted.
 //! 16. A tainted read from a non-LLM `ExternalUntrusted` caller is served, and marks only
-//!     its own Response: a clean human mutation succeeds, and a clean LLM agent applies two
+//!     its own Response: a clean human mutation succeeds, and a clean deterministic agent applies two
 //!     mutations in a row with untainted Responses (decision 0007).
 //!
 //! `home.toml`, `rooms.toml` and `flows/*.toml` are machine-owned, and the store holds
@@ -1120,7 +1120,7 @@ async fn tainted_llm_agent_is_blocked_from_writing_config() {
 // ---------------------------------------------------------------------------
 
 /// A tainted LLM agent's read and mutation are both refused at the grant layer, so nothing
-/// tainted is ever delivered to the Adapter, its session stays clean, and a clean LLM agent
+/// tainted is ever delivered to the Adapter, its session stays clean, and an authorized deterministic agent
 /// can still apply mutations in a row with untainted audit Facts.
 #[tokio::test]
 async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
@@ -1136,7 +1136,7 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
     };
 
     // The tainted LLM agent holds ThingId-pinned, unconstrained Request and Receive grants;
-    // only the Adapter's own `deny_tainted_llm` Receive grants stand in its way.
+    // neither grant can override the bus's taint and Critical ceilings.
     let tainted = rig
         .harness
         .register_principal(
@@ -1221,16 +1221,27 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
     assert_eq!(revisions(&rig).await.len(), 1);
     assert_no_change_fact(&rig).await;
 
-    // A clean LLM agent: `llm_derived` but not tainted, with a pinned Request grant and
+    // Even a clean LLM with an explicit Thing grant may not write a Critical
+    // configuration schema. The grant that used to permit this is still pinned.
+    let blocked = rig.harness.bus().request(Event::request(
+        rig.thing_id, config_path(), flow_upsert_request_schema_name(),
+        flow_payload("unapproved"), 2_000, tainted.clone(), Origin::LlmDerived,
+    )).await.unwrap();
+    assert!(matches!(blocked.kind, EventKind::Rejection { .. }));
+    assert!(!blocked.provenance.tainted_by_external);
+    assert!(flow_files(&rig.root).is_empty());
+    assert_eq!(revisions(&rig).await.len(), 1);
+
+    // A clean deterministic agent, with a pinned Request grant and
     // pinned Receive grants for the response and for `config.changed@1`.
     let clean = rig
         .harness
         .register_principal(
             "/agents/clean",
-            PrincipalKind::LlmAgent,
+            PrincipalKind::Adapter,
             SubscriberClass::Agent,
         )
-        .expect("register the clean LLM agent");
+        .expect("register the clean deterministic agent");
     rig.harness
         .pin_thing(
             &clean,
@@ -1263,9 +1274,9 @@ async fn a_clean_agent_can_still_mutate_after_a_tainted_llm_attempt() {
             flow_payload(id),
             2_000,
             clean.clone(),
-            Origin::LlmDerived,
+            Origin::Adapter,
         );
-        request.provenance.llm_derived = true;
+        request.provenance.llm_derived = false;
         request.provenance.tainted_by_external = false;
 
         let response = rig
@@ -1417,17 +1428,17 @@ async fn a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers() {
     );
     assert!(rig.root.join("home.toml").is_file());
 
-    // (b) A clean LLM agent is not locked out: the earlier tainted read marked nothing about
+    // (b) A clean deterministic agent is not locked out: the earlier tainted read marked nothing about
     // the Adapter, so its answers to the agent are unmarked and each mutation is judged on
     // its own.
     let agent = rig
         .harness
         .register_principal(
             "/agents/clean",
-            PrincipalKind::LlmAgent,
+            PrincipalKind::Adapter,
             SubscriberClass::Agent,
         )
-        .expect("register the clean LLM agent");
+        .expect("register the clean deterministic agent");
     rig.harness
         .pin_thing(
             &agent,
@@ -1466,9 +1477,9 @@ async fn a_non_llm_tainted_read_never_marks_the_adapter_or_its_later_answers() {
             flow_payload(id),
             2_000,
             agent.clone(),
-            Origin::LlmDerived,
+            Origin::Adapter,
         );
-        request.provenance.llm_derived = true;
+        request.provenance.llm_derived = false;
         request.provenance.tainted_by_external = false;
         request
     };

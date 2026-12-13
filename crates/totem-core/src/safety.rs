@@ -562,7 +562,11 @@ impl SafetyState {
         let critical = plan.hazard == HazardClass::Critical;
         let grant_asks = matches!(inputs.grant, GrantDecision::Ask { .. });
         if event.provenance.tainted_by_external
-            && (self.strict_taint || follows_agent || grant_asks || protected || critical)
+            && (self.strict_taint
+                || follows_agent
+                || grant_asks
+                || protected
+                || critical && inputs.rule == Some(CriticalRule::AskFirst))
         {
             return Err(TaintedCausalChain);
         }
