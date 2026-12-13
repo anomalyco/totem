@@ -982,7 +982,8 @@ impl EventBus {
             },
             |candidate| {
                 let pending = self.pending_asks.read();
-                kernel::check_ask(pending.values().map(|entry| &entry.ask), candidate)
+                let count = kernel::pending_ask_load(pending.values().map(|entry| &entry.ask), candidate)?;
+                kernel::check_pending_ask_cap(count, &candidate.principal)
             },
         )?;
         if let (ActionGate::Allow, Some(budget)) = (plan.gate,budget) {
@@ -1207,7 +1208,7 @@ impl EventBus {
                 let (ask_tx, ask_rx) = oneshot::channel();
                 {
                     let mut pending = self.pending_asks.write();
-                    match kernel::check_ask(pending.values().map(|e| &e.ask), &ask_payload) {
+                    let count = match kernel::pending_ask_load(pending.values().map(|e| &e.ask), &ask_payload) {
                         Err(CoreError::Denied(detail)) => {
                             drop(pending);
                             return Ok(self.emit_synthetic_rejection(
@@ -1217,7 +1218,8 @@ impl EventBus {
                             ));
                         }
                         result => result?,
-                    }
+                    };
+                    kernel::check_pending_ask_cap(count, &ask_payload.principal)?;
                     pending.insert(
                         approval_id,
                         PendingAskEntry {

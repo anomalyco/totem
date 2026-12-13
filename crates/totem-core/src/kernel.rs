@@ -3584,15 +3584,14 @@ where
 }
 
 /// A duplicate takes precedence over the quota even when the queue is full.
-pub(crate) fn check_ask<'a>(
+pub(crate) fn pending_ask_load<'a>(
     waiting: impl Iterator<Item = &'a GrantAskPayload> + Clone,
     candidate: &GrantAskPayload,
-) -> Result<(), CoreError> {
+) -> Result<usize, CoreError> {
     if same_change_waiting(waiting.clone(), candidate) {
         return Err(CoreError::Denied(ALREADY_WAITING_FOR_APPROVAL.into()));
     }
-    let principal = &candidate.principal;
-    check_pending_ask_cap(count_pending_asks(waiting, principal), principal)
+    Ok(count_pending_asks(waiting, &candidate.principal))
 }
 
 /// Finish both previews against the caller's live routes and pending entries.
@@ -4985,7 +4984,8 @@ impl KernelState {
     // A preview at `now` must see the same slots as a step after its expiry sweep.
     fn check_pending_ask(&self, candidate: &GrantAskPayload, now: DateTime<Utc>) -> Result<(), CoreError> {
         let active = self.pending_asks.values().filter(|entry| entry.deadline_at > now);
-        check_ask(active.map(|entry| &entry.ask), candidate)
+        let count = pending_ask_load(active.map(|entry| &entry.ask), candidate)?;
+        check_pending_ask_cap(count, &candidate.principal)
     }
 
     fn prepare_dispatch(
