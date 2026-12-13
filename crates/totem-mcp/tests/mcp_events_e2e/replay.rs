@@ -174,6 +174,7 @@ async fn replay_never_uses_grants_superseded_without_an_epoch_bump() {
     session.finish().await;
     hub.shutdown().await;
 }
+
 #[tokio::test]
 async fn scoped_health_edges_replay_without_duplicate_or_raw_diagnostics() {
     let hub = TestHub::start().await;
@@ -246,6 +247,56 @@ async fn scoped_health_edges_replay_without_duplicate_or_raw_diagnostics() {
     for event in events {
         assert_eq!(next(&mut session, 2).await["cursor"], event["cursor"]);
     }
+    session.finish().await;
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn last_stream_can_resume_without_a_second_event_subscriber() {
+    let hub = TestHub::start().await;
+    let path = "/home/den/button";
+    let button = hub.register_device(path, &["button@1"], "Button");
+    let mut session = Session::start(McpServer::new(&hub.url, &hub.agent_token));
+    let start = open(&mut session, 1, json!({"name":"button.pressed"})).await;
+    cancel(&mut session, 1).await;
+    let uri = "totem://devices";
+    let response = session
+        .ask(json!({"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":uri}}))
+        .await;
+    assert_eq!(response["result"], json!({}));
+    // The resource update is a wire barrier, not an events/stream listener.
+    for _ in 0..2 {
+        hub.emit_fact(button, path, "button@1", json!({"press":"single"}));
+        session
+            .wait_for("processed while cancelled", |m| {
+                m["method"] == "notifications/resources/updated" && m["params"]["uri"] == uri
+            })
+            .await;
+    }
+    let resume = json!({"name":"button.pressed","cursor":start["cursor"]});
+    let active = open(&mut session, 3, resume.clone()).await;
+    assert_eq!(active["truncated"], false);
+    assert_eq!(active["cursor"], start["cursor"]);
+    assert_eq!(active["replayed"], 2);
+    let first = next(&mut session, 3).await;
+    let last = next(&mut session, 3).await;
+    assert_ne!(first["eventId"], last["eventId"]);
+    assert_eq!(sequence(&last["cursor"]), sequence(&first["cursor"]) + 1);
+    let mut expired = resume;
+    expired["maxAgeMs"] = json!(0);
+    let gap = open(&mut session, 4, expired).await;
+    assert_eq!(gap["truncated"], true);
+    assert_eq!(gap["replayed"], 0);
+    assert_eq!(gap["cursor"], last["cursor"]);
+    let tail = open(
+        &mut session,
+        5,
+        json!({"name":"button.pressed","cursor":last["cursor"]}),
+    )
+    .await;
+    assert_eq!(tail["truncated"], false);
+    assert_eq!(tail["replayed"], 0);
+    assert!(session.buffered.is_empty());
     session.finish().await;
     hub.shutdown().await;
 }

@@ -56,6 +56,21 @@ impl Replay {
         )
     }
 
+    /// No suffix is safe if even the first match exceeds the client's age budget.
+    fn matching(&self, request: &EventStreamRequest) -> Option<Vec<&Entry>> {
+        let cursor = request.cursor.as_deref()?;
+        let matches: Vec<_> = self
+            .after(cursor)?
+            .filter(|entry| entry.event.matches(&request.filter))
+            .collect();
+        if let (Some(max_age), Some(first)) = (request.max_age_ms, matches.first()) {
+            if first.at.elapsed() > Duration::from_millis(max_age) {
+                return None;
+            }
+        }
+        Some(matches)
+    }
+
     fn record(&mut self, entry: Entry) {
         // Each source is a bounded SSE frame or a scoped directory row. Cap
         // retained payload bytes as well as count for unusually large reports.
@@ -168,33 +183,25 @@ impl EventHub {
         };
         for sub in pending {
             let request = &sub.request;
-            let mut truncated = sub.force_gap;
-            let mut items = Vec::new();
-            if let Some(raw) = request.cursor.as_deref().filter(|_| !truncated) {
-                truncated = true;
-                if let Some(entries) = replay.after(raw) {
-                    match self.replay_allowed().await {
-                        Ok(true) => {
-                            items.extend(entries.filter(|e| e.event.matches(&request.filter)));
-                            truncated = request.max_age_ms.is_some_and(|ms| {
-                                items
-                                    .first()
-                                    .is_some_and(|e| e.at.elapsed() > Duration::from_millis(ms))
-                            });
-                            if truncated {
-                                items.clear();
-                            }
+            let items = if sub.force_gap {
+                None
+            } else if request.cursor.is_none() {
+                Some(Vec::new())
+            } else {
+                match self.replay_allowed().await {
+                    Ok(true) => replay.matching(request),
+                    Ok(false) => None,
+                    Err(err) => {
+                        if let Some((message, reason)) = fatal_auth_error(&err) {
+                            self.terminate_all_streams(message, reason).await;
+                            return false;
                         }
-                        Ok(false) => {}
-                        Err(err) => {
-                            if let Some((message, reason)) = fatal_auth_error(&err) {
-                                self.terminate_all_streams(message, reason).await;
-                                return false;
-                            }
-                        }
+                        None
                     }
                 }
-            }
+            };
+            let truncated = items.is_none();
+            let items = items.unwrap_or_default();
             // An interrupted replay must be resumable even when the client
             // received only the active frame and no event yet.
             let cursor = if items.is_empty() {
@@ -202,9 +209,15 @@ impl EventHub {
             } else {
                 request.cursor.clone()
             };
-            if !self.push(&sub,"notifications/events/active",json!({
-                "cursor":cursor,"truncated":truncated,"replayed":items.len(),"heartbeatMs":self.heartbeat_ms
-            })).await { return false }
+            let active = json!({
+                "cursor": cursor,
+                "truncated": truncated,
+                "replayed": items.len(),
+                "heartbeatMs": self.heartbeat_ms
+            });
+            if !self.push(&sub, "notifications/events/active", active).await {
+                return false;
+            }
             for entry in items {
                 if !self.deliver(&sub, entry).await {
                     return false;
