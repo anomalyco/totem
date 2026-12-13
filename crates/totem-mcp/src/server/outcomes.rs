@@ -29,11 +29,18 @@ pub(super) fn preview(
     plan: &ActuationPlan,
     request: &SubmitRequestBody,
     device: &Device,
+    action: &totem_client::home::control::Action,
     doing: &str,
 ) -> Value {
     let target = json!({"id":device.id,"name":device.name,"room":device.room});
     match plan.admission(false) {
-        Err(reason) => refusal(reason, plan, target, doing),
+        Err(reason) => refusal(
+            reason,
+            plan,
+            target,
+            doing,
+            action.input_clamp(request.schema.as_str(), &plan.clamps),
+        ),
         Ok(held) => {
             let mut result = json!({
                 "status":"preview", "outcome":ActionOutcome::DryRunPreview,
@@ -55,6 +62,7 @@ pub(super) fn refusal(
     plan: &ActuationPlan,
     target: Value,
     doing: &str,
+    limit: Option<totem_protocol::safety::ValueClamp>,
 ) -> Value {
     use PolicyRefusal::*;
     let mut body = json!(reason);
@@ -84,7 +92,9 @@ pub(super) fn refusal(
         }
         ValueOutOfRange => {
             body["message"] = json!("This value is outside the device's allowed range.");
-            body["clamps"] = json!(plan.clamps);
+            if let Some(limit) = limit {
+                body["clamps"] = json!([limit]);
+            }
             body["next_action"] = json!({"tool":"get_device","hint":"Check the allowed range."});
             tool_error(&body)
         }

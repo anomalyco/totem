@@ -250,8 +250,8 @@ async fn the_hub_refuses_a_critical_ask_and_holds_an_ordinary_one_for_the_owner(
     assert!(home.received.try_recv().is_err(), "the lamp must not change before approval");
 
     // The assistant can see that it is waiting, in words, without what answering needs.
-    let (_, waiting) = call(&assistant, "list_approvals", json!({})).await;
-    let entry = &waiting["approvals"][0];
+    let (_, waiting) = call(&assistant, "home_status", json!({})).await;
+    let entry = &waiting["pending_approvals"][0];
     assert_eq!(entry["approval_id"], json!(approval_id));
     assert_eq!(entry["change"], json!("Turn on"));
     assert_eq!(entry["device"], json!("Ceiling Lamp"));
@@ -335,10 +335,10 @@ async fn ordinary_changes_go_straight_through_and_mistakes_read_as_words() {
     assert!(is_error);
     assert_eq!(wrong["message"], json!("Front Door can't change brightness."));
 
-    let (is_error, rooms) = call(&assistant, "list_rooms", json!({})).await;
+    let (is_error, rooms) = call(&assistant, "home_status", json!({})).await;
     assert!(!is_error);
     assert_eq!(rooms["rooms"].as_array().unwrap().len(), 2, "{rooms}");
-    let (_, status) = call(&assistant, "hub_status", json!({})).await;
+    let (_, status) = call(&assistant, "home_status", json!({})).await;
     assert_eq!(status["hub"]["name"], json!("Totem"));
 }
 
@@ -346,6 +346,10 @@ async fn ordinary_changes_go_straight_through_and_mistakes_read_as_words() {
 async fn instructions_and_tool_list_speak_the_homes_language() {
     let home = start_home().await;
     let assistant = home.assistant(GrantEffect::Ask);
+    for name in ["hub_status","list_rooms","list_approvals"] {
+        let raw = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name}}).to_string();
+        assert_eq!(assistant.handle_raw_message(&raw).await.unwrap().error.unwrap().code,-32602);
+    }
     let init = assistant
         .handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         .await

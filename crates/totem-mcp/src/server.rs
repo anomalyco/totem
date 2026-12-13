@@ -941,7 +941,7 @@ impl McpServer {
     }
 
     fn tool_enabled(&self, name: &str) -> bool {
-        self.raw_bus || !matches!(name, "list_technical_paths" | "list_message_types" | "show_my_access" | "send_device_request")
+        self.raw_bus || !matches!(name, "hub_status" | "list_rooms" | "list_approvals" | "list_technical_paths" | "list_message_types" | "show_my_access" | "send_device_request")
     }
 
     fn resource_enabled(&self, uri: &ResourceUri) -> bool {
@@ -1248,8 +1248,8 @@ impl McpServer {
             .filter(|i| matches!(i.state, IntegrationState::Failed | IntegrationState::Retrying))
             .count();
         let mut body = json!({
-            "hub": { "name": hub.name, "version": hub.version },
-            "hub_name":hub.name,"hub_version":hub.version,
+            "hub": { "name": echo(&hub.name), "version": echo(&hub.version) },
+            "hub_name":echo(&hub.name),"hub_version":echo(&hub.version),
             "status": if not_working == 0 { "ok" } else { "something needs attention" },
             "integration_count":integrations.len(),
             "integrations": integrations.iter().take(16).map(|i| json!({
@@ -1360,6 +1360,13 @@ impl McpServer {
         ) {
             Ok(action) => action,
             Err(message) => {
+                if parsed.action == "identify" {
+                    let limit = Action::Identify { seconds: None }.input_clamp(control::IDENTIFY_REQUEST, &[]);
+                    return JsonRpcResponse::ok(id, tool_error(&json!({
+                        "status":"invalid_action", "code":McpErrorCode::ValueOutOfClampedRange,
+                        "message":message, "clamps":[limit]
+                    })));
+                }
                 return JsonRpcResponse::ok(
                     id,
                     tool_error(&json!({ "status": "invalid_action", "message": message })),
@@ -1383,9 +1390,14 @@ impl McpServer {
         };
         let accepted = inventory.schemas(&device);
         let done_words = control::done_words(&action);
-        let plan = match control::plan(&device, &accepted, action) {
+        let plan = match control::plan(&device, &accepted, action.clone()) {
             Ok(plan) => plan,
             Err(cannot) => {
+                if let Some(limit) = inventory.input_limit(&device, &parsed.action) {
+                    return JsonRpcResponse::ok(id, tool_error(&json!({
+                        "status":"out_of_range", "message":cannot.0, "clamps":[limit],
+                    })));
+                }
                 return JsonRpcResponse::ok(
                     id,
                     tool_error(&json!({
@@ -1420,7 +1432,7 @@ impl McpServer {
         if parsed.dry_run && !plan.is_toggle() {
             let result = match self.client.preview_request(&request).await {
                 Ok(gate) if gate.revision.thing_id.id == device.id =>
-                    outcomes::preview(&gate,&request,&device,&plan.doing),
+                    outcomes::preview(&gate,&request,&device,&action,&plan.doing),
                 Ok(_) => self.device_replaced().await,
                 Err(err) => self.client_err(&err),
             };
@@ -1452,7 +1464,7 @@ impl McpServer {
                             && (parsed.dry_run || gate.admission(false).is_err()) => {
                             request.schema=schema;
                             request.payload=preview["payload"].clone();
-                            outcomes::preview(&gate,&request,&device,&plan.doing)
+                            outcomes::preview(&gate,&request,&device,&action,&plan.doing)
                         }
                         _ => denied_result(&plan.doing),
                     }
@@ -1467,7 +1479,7 @@ impl McpServer {
         if refused && !plan.is_toggle() {
             if let Ok(gate) = self.client.preview_request(&request).await {
                 if gate.revision.thing_id.id == device.id && gate.admission(false).is_err() {
-                    return JsonRpcResponse::ok(id,outcomes::preview(&gate,&request,&device,&plan.doing));
+                    return JsonRpcResponse::ok(id,outcomes::preview(&gate,&request,&device,&action,&plan.doing));
                 }
             }
         }
@@ -1805,7 +1817,7 @@ impl McpServer {
                 Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
                 Ok(plan) => match plan.admission(false) {
                     Err(reason) => return JsonRpcResponse::ok(id,outcomes::refusal(reason,&plan,
-                        json!({"scene":scene_id}),&what)),
+                        json!({"scene":scene_id}),&what,None)),
                     Ok(true) => return JsonRpcResponse::ok(id,tool_ok(&json!({
                         "outcome":ActionOutcome::DryRunPreview,"would_apply":[],
                         "excluded":[{"scene":scene_id,"reason":"approval_required"}]
@@ -2989,7 +3001,7 @@ mod tests {
             for word in CONTROL_ACTIONS {
                 let (value, option, color) = sample_for(word, &device);
                 let action = control_action(word, value, option, color, None).unwrap();
-                match control::plan(&device, &accepted, action) {
+                match control::plan(&device, &accepted, action.clone()) {
                     Ok(_) => assert!(can.contains(&word), "{accepted:?} takes {word} but does not say so: {can:?}"),
                     Err(cannot) => {
                         assert!(!can.contains(&word), "{accepted:?} says it can {word} but refuses it");

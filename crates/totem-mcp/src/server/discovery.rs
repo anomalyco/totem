@@ -360,14 +360,18 @@ impl Inventory {
     fn capabilities<'a>(
         &'a self,
         d: &Device,
-    ) -> Vec<(&'static str, &'a totem_protocol::CommandPolicy)> {
+    ) -> Vec<(
+        &'static str,
+        control::Action,
+        &'a totem_protocol::CommandPolicy,
+    )> {
         let schemas = self.schemas(d);
         CONTROL_ACTIONS
             .into_iter()
             .filter_map(|word| {
                 let (v, option, color) = sample_for(word, d);
                 let action = control_action(word, v, option, color, None).ok()?;
-                let planned = control::plan(d, &schemas, action).ok()?;
+                let planned = control::plan(d, &schemas, action.clone()).ok()?;
                 let schema = if planned.is_toggle() {
                     control::plan(d, &schemas, control::Action::On).ok()?.schema
                 } else {
@@ -380,15 +384,24 @@ impl Inventory {
                 if matches!(command.plan.gate, ActionGate::Refuse { .. }) {
                     return None;
                 }
-                Some((word, command))
+                Some((word, action, command))
             })
             .collect()
+    }
+
+    pub(super) fn input_limit(
+        &self,
+        d: &Device,
+        word: &str,
+    ) -> Option<totem_protocol::safety::ValueClamp> {
+        let (_, action, command) = self.capabilities(d).into_iter().find(|c| c.0 == word)?;
+        action.input_clamp(command.schema.as_str(), &command.plan.clamps)
     }
 
     pub(super) fn actions(&self, d: &Device) -> Vec<&'static str> {
         self.capabilities(d)
             .into_iter()
-            .filter_map(|(word, c)| {
+            .filter_map(|(word, _, c)| {
                 matches!(
                     c.plan.gate,
                     ActionGate::Allow
@@ -436,11 +449,13 @@ impl Inventory {
         result["capabilities"] = Value::Array(
             self.capabilities(d)
                 .into_iter()
-                .map(|(word, command)| {
+                .map(|(word, action, command)| {
                     let mut cap = json!(command.plan.gate);
                     cap["action"] = json!(word);
-                    if !command.plan.clamps.is_empty() {
-                        cap["clamps"] = json!(command.plan.clamps);
+                    if let Some(limit) =
+                        action.input_clamp(command.schema.as_str(), &command.plan.clamps)
+                    {
+                        cap["clamps"] = json!([limit]);
                     }
                     cap
                 })
@@ -523,10 +538,171 @@ impl Inventory {
         } else {
             "healthy"
         });
+        bound_digest(body);
+    }
+}
+
+/// Spend the escaped wire budget across sections, leaving room for the
+/// protocol envelope. Keep the totals even when a long entry cannot fit.
+fn bound_digest(body: &mut Value) {
+    let size = |value: &Value| json!(json_text(value)).to_string().len();
+    if size(body) <= 6700 {
+        return;
+    }
+    body["truncated"] = json!(true);
+    let mut groups = Vec::new();
+    for key in [
+        "pending_approvals",
+        "active_overrides",
+        "integrations",
+        "rooms",
+    ] {
+        if let Some(rows) = body[key].as_array_mut() {
+            groups.push((key, std::mem::take(rows)));
+        }
+    }
+    for key in [
+        "offline_devices",
+        "low_battery",
+        "weak_links",
+        "stale_readings",
+    ] {
+        if let Some(rows) = body["issues"][key].as_array_mut() {
+            groups.push((key, std::mem::take(rows)));
+        }
+    }
+    let mut remaining = 6700usize.saturating_sub(size(body));
+    let mut count = groups.iter().filter(|(_, rows)| !rows.is_empty()).count();
+    for (key, rows) in groups {
+        if rows.is_empty() {
+            continue;
+        }
+        let mut allowance = remaining / count;
+        count -= 1;
+        let dest = if body.get(key).is_some() {
+            &mut body[key]
+        } else {
+            &mut body["issues"][key]
+        };
+        if let Some(list) = dest.as_array_mut() {
+            for row in rows {
+                let cost = size(&row) + 1;
+                if cost > allowance {
+                    break;
+                }
+                list.push(row);
+                allowance -= cost;
+                remaining -= cost;
+            }
+        }
     }
 }
 
 pub(super) fn approval(a: &PendingApproval) -> Value {
     json!({"approval_id":a.id, "device":a.device_name, "change":a.change.as_ref().unwrap_or(&a.action),
         "requested_by":a.requested_by,"reason":a.reason,"expires_ms":a.expires_ms})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use totem_core::ThingId;
+
+    #[test]
+    fn capabilities_describe_only_the_selected_actions_input_units() {
+        let id = ThingId::mint();
+        let commands = [
+            ("brightness@1", vec![("level", 0.2, 0.8)]),
+            ("fan@1", vec![("speed", 0., 100.)]),
+            ("media_player@1", vec![("volume", 0., 1.)]),
+            (
+                "blind@1",
+                vec![("position", 0., 1.), ("target_position", 0., 0.9)],
+            ),
+            (
+                "thermostat@1",
+                vec![
+                    ("target_celsius", 5., 35.),
+                    ("cool_setpoint_celsius", 10., 30.),
+                ],
+            ),
+            ("identify.request@1", vec![("duration_s", 1., 60.)]),
+            (
+                "color_temp@1",
+                vec![("kelvin", 1000., 10000.), ("mireds", 100., 1000.)],
+            ),
+            (
+                "helper.number.request@1",
+                vec![("value", f64::MIN, f64::MAX)],
+            ),
+        ]
+        .map(|(schema, ranges)| {
+            json!({"schema":schema,"plan":{
+                "revision":{"thing_id":id,"state_rev":1},"hazard":"normal","gate":{"gate":"allow"},
+                "now_ms":1,"clamps":ranges.into_iter().map(|(field,min,max)|
+                    json!({"field":field,"min":min,"max":max,"integral":false})).collect::<Vec<_>>()
+            }})
+        });
+        let inventory = Inventory::new(serde_json::from_value(json!({
+            "devices":[{"id":id.id,"path":"/home/lamp","name":"Lamp","integration":"sim",
+                "kind":"switch","available":true,"summary":"On","state":{"on":true},"capabilities":[]}],
+            "policies":[{"id":id.id,"hazard":"normal","commands":commands}]
+        })).unwrap()).unwrap();
+        let detail = inventory.detail(&inventory.devices[0]);
+        let cap = |action: &str| {
+            detail["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["action"] == action)
+                .unwrap_or_else(|| panic!("{action}: {detail}"))
+        };
+        for (action, field, min, max) in [
+            ("set_brightness", "value", 20., 80.),
+            ("set_volume", "value", 0., 100.),
+            ("set_position", "value", 0., 90.),
+            ("set_temperature", "value", 5., 35.),
+            ("set_speed", "value", 0., 100.),
+            ("set_color_temperature", "value", 1000., 10000.),
+            ("identify", "seconds", 1., 60.),
+        ] {
+            let limits = cap(action)["clamps"].as_array().unwrap();
+            assert_eq!(limits.len(), 1, "{action}");
+            assert_eq!(limits[0]["field"], field, "{action}");
+            assert_eq!(limits[0]["min"], min);
+            assert_eq!(limits[0]["max"], max);
+        }
+        for action in [
+            "turn_on",
+            "turn_off",
+            "toggle",
+            "set_mode",
+            "set_value",
+            "open",
+            "close",
+        ] {
+            assert!(cap(action).get("clamps").is_none(), "{action}");
+        }
+    }
+
+    #[test]
+    fn status_bounds_the_escaped_envelope_and_keeps_counts() {
+        let long = "\"\\\u{202e}".repeat(80);
+        let rows = |n| vec![json!({"name":long, "state":"failed"}); n];
+        let mut body = json!({"hub":{"name":"Demo","version":"1"},"status":"ok",
+            "integrations":rows(16),"pending_approvals":rows(5),"integration_count":16,"approvals_waiting":5});
+        let rooms: Vec<_> = (0..20)
+            .map(|i| Room {
+                id: i.to_string(),
+                name: long.clone(),
+                device_count: 0,
+            })
+            .collect();
+        Inventory::default().digest(&rooms, &mut body);
+        let response = crate::JsonRpcResponse::ok(json!(1), super::super::tool_ok(&body));
+        let bytes = serde_json::to_vec(&response).unwrap().len();
+        assert!(bytes <= 7200, "{bytes}");
+        assert_eq!(body["room_count"], 20);
+        assert_eq!(body["truncated"], true);
+    }
 }

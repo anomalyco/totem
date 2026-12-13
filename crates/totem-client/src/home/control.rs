@@ -225,6 +225,51 @@ pub enum Action {
     Identify { seconds: Option<u16> },
 }
 
+impl Action {
+    /// The numeric argument this action accepts, in the units used by
+    /// `plan_setting`. Other setters on the same wire schema are unrelated.
+    pub fn input_clamp(
+        &self,
+        schema: &str,
+        limits: &[totem_protocol::safety::ValueClamp],
+    ) -> Option<totem_protocol::safety::ValueClamp> {
+        use Setting::*;
+        let (wire, scale, (mut min, mut max), integral) = match self {
+            Self::Set(setting, _) => {
+                let (wire, scale) = match setting {
+                    Brightness if schema == "brightness.request@1" => ("level", 1.),
+                    Brightness => ("level", 100.),
+                    Volume if schema.starts_with("tv.") || schema == "tv@1" => ("level", 100.),
+                    Volume => ("volume", 100.),
+                    Position if schema.starts_with("blind") => ("target_position", 100.),
+                    Position => ("position", 100.),
+                    Speed => ("speed", 1.),
+                    Temperature => ("target_celsius", 1.),
+                    ColorTemperature => ("kelvin", 1.),
+                };
+                (wire, scale, setting.range(), matches!(setting, ColorTemperature | Speed))
+            }
+            Self::Identify { .. } => ("duration_s", 1., (f64::from(MIN_IDENTIFY_SECS), f64::from(MAX_IDENTIFY_SECS)), true),
+            Self::SetValue(_) => ("value", 1., (f64::MIN, f64::MAX), false),
+            _ => return None,
+        };
+        let limit = limits.iter().find(|c| c.field == wire);
+        if let Some(c) = limit {
+            min = min.max(c.min * scale);
+            max = max.min(c.max * scale);
+        }
+        if min == f64::MIN || max == f64::MAX || min > max {
+            return None;
+        }
+        Some(totem_protocol::safety::ValueClamp {
+            field: if matches!(self, Self::Identify { .. }) { "seconds" } else { "value" }.into(),
+            min,
+            max,
+            integral: integral || limit.is_some_and(|c| c.integral),
+        })
+    }
+}
+
 /// Color parsing lives in totem-protocol under the name parse_color_str; the shorter
 /// name used by client callers is kept here as an alias.
 pub use totem_protocol::{parse_color_str as parse_color, ParsedColor};
