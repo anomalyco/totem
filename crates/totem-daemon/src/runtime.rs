@@ -1654,7 +1654,7 @@ impl DaemonRuntime {
                     _writing: writing,
                 },
             };
-            match start_flow_adapter(&supervisor, &grants, &config.flows, &restore_report, timing).await {
+            match start_flow_adapter(&supervisor, &grants, &config.flows, &restore_report, timing, recorder_handle.as_ref()).await {
                 Ok(flow_principal) => {
                     soft_parts.push(SoftPart::running("flows", vec![flow_principal]));
                     enabled_adapters.push("flows");
@@ -2389,6 +2389,8 @@ fn start_vault_adapter(
     Ok((principal, vault_store))
 }
 
+mod history;
+
 fn start_recorder_adapter(
     supervisor: &Arc<Supervisor>,
     recorder: &crate::config::RecorderSection,
@@ -2477,6 +2479,7 @@ async fn start_flow_adapter(
     flows: &crate::config::FlowsSection,
     restore_report: &StartupRestoreReport,
     timing: RoutineTiming,
+    recorder: Option<&RecorderHandle>,
 ) -> Result<PrincipalId, DaemonError> {
     let mut merged: BTreeMap<String, FlowSpec> = BTreeMap::new();
     for flow in &restore_report.flows {
@@ -2486,7 +2489,7 @@ async fn start_flow_adapter(
         merged.insert(flow.id.clone(), flow.clone());
     }
 
-    let config = FlowEngineConfig::new()
+    let mut config = FlowEngineConfig::new()
         .with_initial_flows(merged.into_values().collect())
         .with_initial_scenes(restore_report.scenes.clone())
         .with_max_concurrent_requests(flows.max_concurrent_requests)
@@ -2498,6 +2501,9 @@ async fn start_flow_adapter(
         .with_start_gate(timing.started)
         // Who manages routines and scenes and who may activate a scene, the same on every hub.
         .with_household(Arc::clone(grants));
+    if let Some(handle) = recorder {
+        config.history = Some(Arc::new(history::Recorded(Arc::clone(handle.recorder().store()))));
+    }
     let adapter =
         Arc::new(FlowEngineAdapter::new(config).map_err(|err| adapter_failed("flow", err))?);
     // It reads every protected device, its own changes to one wait for a person, and what it

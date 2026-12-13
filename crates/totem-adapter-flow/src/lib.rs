@@ -15,6 +15,7 @@ pub mod replay;
 pub mod conditions;
 pub mod eval;
 pub mod protected;
+pub mod proposal;
 pub mod scene;
 pub mod script;
 pub mod script_exec;
@@ -276,6 +277,8 @@ pub struct FlowEngineConfig {
     /// them. A scene's changes are sent for the one who activates it, with their access
     /// (decision 0008), so a lock or alarm in it is decided as their own change would be.
     pub scene_users: PrincipalCheck,
+    household: Option<Arc<totem_adapter_sdk::totem_core::GrantTable>>,
+    pub history: Option<Arc<dyn proposal::History>>,
     /// Maximum concurrent in-flight `EmitRequest` tasks.
     pub max_concurrent_requests: usize,
     /// Injectable monotonic clock driving `Hold` and `Debounce` timers (defaults to [`SystemFlowClock`]).
@@ -378,6 +381,8 @@ impl FlowEngineConfig {
             manager_policies: Vec::new(),
             owners: PrincipalCheck::nobody(),
             scene_users: PrincipalCheck::nobody(),
+            household: None,
+            history: None,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             clock: Arc::new(SystemFlowClock::new()),
             scene_capture_target: GrantTarget::PathGlob(PathGlob::any()),
@@ -492,7 +497,8 @@ impl FlowEngineConfig {
     /// the hub gave a household rule sees them and may activate a scene. Parts of the hub
     /// (`/adapters/...`) are never scene users. What anyone may reach is still decided by their
     /// own access first.
-    pub fn with_household(self, grants: Arc<totem_adapter_sdk::totem_core::GrantTable>) -> Self {
+    pub fn with_household(mut self, grants: Arc<totem_adapter_sdk::totem_core::GrantTable>) -> Self {
+        self.household = Some(Arc::clone(&grants));
         let owners = Arc::clone(&grants);
         self.with_manager(PrincipalId::root())
             .with_owners(PrincipalCheck::new(move |who| owners.acts_as_owner(who)))
@@ -683,12 +689,17 @@ struct Engine {
     refused: BTreeMap<(String, EventId), String>,
     marks: ScheduleMarks,
     store: Option<Arc<dyn RoutineStore>>,
+    drafts: proposal::Drafts,
+    control_thing: ThingId,
+    clock: Arc<dyn FlowClock>,
 }
 
 impl Engine {
     fn observe(&mut self, delivery: totem_adapter_sdk::totem_core::Delivery) {
-        if matches!(delivery.event.kind, EventKind::Fact) {
+        if matches!(delivery.event.kind, EventKind::Fact) && !proposal::shadow_fact(&delivery.event) {
             self.snapshot.send_modify(|s| Arc::make_mut(s).states.observe(&delivery.event));
+            self.drafts.observe(&self.ctx, self.control_thing, &delivery.event,
+                &self.zone, self.clock.now());
         }
         if let Some(ack) = delivery.ack {
             ack.ack();
@@ -922,7 +933,7 @@ impl FlowEngineAdapter {
             ));
             // Every management schema is either a request this adapter receives or a
             // response it emits; both are covered explicitly (no wildcard shortcuts).
-            let action = if schema.name.as_str().ends_with(".request@1") {
+            let action = if proposal::is_request(&schema.name) {
                 BusAction::Receive
             } else {
                 BusAction::Emit
@@ -957,7 +968,7 @@ impl FlowEngineAdapter {
         let mut schemas_accepted = Vec::new();
         let mut schemas_emitted = vec![SchemaName::adapter_health()];
         for schema in flow_management_schemas() {
-            if schema.name.as_str().ends_with(".request@1") {
+            if proposal::is_request(&schema.name) {
                 schemas_accepted.push(schema.name);
             } else {
                 schemas_emitted.push(schema.name);
@@ -2018,21 +2029,19 @@ impl ScriptHost for FlowScriptHost {
             .clock
             .now()
             .saturating_add(Duration::from_millis(timeout_ms));
-        tokio::select! {
-            changed = cancel.changed() => {
-                if changed.is_err() || *cancel.borrow() {
-                    return None;
+        loop {
+            tokio::select! {
+                _ = cancel.changed() => return None,
+                _ = self.clock.sleep_until(deadline) => return None,
+                delivery = sub.recv() => {
+                    let delivery = delivery?;
+                    if let Some(ack) = delivery.ack { ack.ack(); }
+                    let event = delivery.event;
+                    if !proposal::shadow_fact(&event) && !proposal::is_replay(&event.schema) {
+                        return Some(event);
+                    }
                 }
-                None
             }
-            _ = self.clock.sleep_until(deadline) => None,
-            maybe_delivery = sub.recv() => maybe_delivery.map(|delivery| {
-                let event = delivery.event;
-                if let Some(ack) = delivery.ack {
-                    ack.ack();
-                }
-                event
-            }),
         }
     }
 }
@@ -2765,7 +2774,7 @@ async fn run_flow_loop(
 
                 // A routine starts on a change of state: a request to a device and its answer
                 // are not changes of their own, so one change sets it off once.
-                if !matches!(incoming.kind, EventKind::Fact) {
+                if !matches!(incoming.kind, EventKind::Fact) || proposal::shadow_fact(&incoming) {
                     stats.events_filtered_out.fetch_add(1, Ordering::Relaxed);
                     if let Some(ack) = delivery.ack {
                         ack.ack();
@@ -3384,38 +3393,10 @@ impl Adapter for FlowEngineAdapter {
             ctx.register_schema(schema)?;
         }
 
-        let _control_thing_id = ctx.register_thing(
+        let control_thing = ctx.register_thing(
             self.config.owned_prefix.clone(),
-            vec![
-                flow_upsert_response_schema_name(),
-                flow_remove_response_schema_name(),
-                flow_list_response_schema_name(),
-                scene_capture_response_schema_name(),
-                scene_activate_response_schema_name(),
-                scene_list_response_schema_name(),
-                scene_remove_response_schema_name(),
-                scene_rename_response_schema_name(),
-                flow_simulate_response_schema_name(),
-                flow_script_run_schema_name(),
-                flow_run_response_schema_name(),
-                device_toggle_response_schema_name(),
-                timing::routine_run_schema_name(),
-                protected::routine_asks_schema_name(),
-                scene::scene_run_schema_name(),
-            ],
-            vec![
-                flow_upsert_request_schema_name(),
-                flow_remove_request_schema_name(),
-                flow_list_request_schema_name(),
-                scene_capture_request_schema_name(),
-                scene_activate_request_schema_name(),
-                scene_list_request_schema_name(),
-                scene_remove_request_schema_name(),
-                scene_rename_request_schema_name(),
-                flow_simulate_request_schema_name(),
-                flow_run_request_schema_name(),
-                device_toggle_request_schema_name(),
-            ],
+            self.manifest.schemas_emitted.iter().filter(|s| **s != SchemaName::adapter_health()).cloned().collect(),
+            self.manifest.schemas_accepted.clone(),
         )?;
 
         // Management route is an active Request Handler (RouteRole::Handler).
@@ -3500,7 +3481,11 @@ impl Adapter for FlowEngineAdapter {
             refused: BTreeMap::new(),
             marks: kept_marks.unwrap_or_default(),
             store,
+            drafts: proposal::Drafts::default(),
+            control_thing,
+            clock: self.config.clock.clone(),
         };
+        let mut replays = JoinSet::<proposal::Completed>::new();
         // Clock ticks, for the routines' times: the first one after the hub has finished
         // starting runs (or records as missed) what came due while it was down or starting.
         let tick_sub = ctx.subscribe_observer(
@@ -3572,6 +3557,7 @@ impl Adapter for FlowEngineAdapter {
                     }
                 }
                 Some(update) = engine.updates.recv() => engine.apply(update).await,
+                Some(Ok(result)) = replays.join_next() => result.finish(&ctx, &mut engine.drafts),
                 Some(delivery) = observed.next() => engine.observe(delivery),
                 Some(delivery) = tick_sub.recv() => {
                     if shared.started() {
@@ -3589,7 +3575,7 @@ impl Adapter for FlowEngineAdapter {
                     let req = delivery.event;
                     // Capture must include reports already queued when the request arrived,
                     // even if select chose management first. Bound the drain under load.
-                    if req.schema == scene_capture_schema || req.schema == simulate_schema || req.schema == run_schema {
+                    if req.schema == scene_capture_schema || req.schema == simulate_schema || req.schema == run_schema || req.schema.as_str()==proposal::PROPOSE {
                         for sub in &observers {
                             for delivery in std::iter::from_fn(|| sub.try_recv()).take(OBSERVER_CAPACITY) {
                                 engine.observe(delivery);
@@ -3598,8 +3584,16 @@ impl Adapter for FlowEngineAdapter {
                     }
                     let scenes = engine.snapshot.borrow().scenes.clone();
 
-                    if req.schema == upsert_schema {
-                        let response_payload = match serde_json::from_value::<FlowUpsertRequest>(req.payload.clone()) {
+                    let promoting = req.schema.as_str() == proposal::PROMOTE;
+                    if req.schema == upsert_schema || promoting {
+                        let parsed = if !promoting {
+                            serde_json::from_value::<FlowUpsertRequest>(req.payload.clone()).map_err(|e|e.to_string())
+                        } else if self.is_untainted_root(&req) {
+                            engine.drafts.promote(&req, &active, &scenes)
+                        } else {
+                            Err("Only an administrator may promote a draft.".into())
+                        };
+                        let response_payload = match parsed {
                             Ok(parsed) => match parsed.spec.validate() {
                                 Ok(()) => {
                                     let existing = active.get(&parsed.spec.id);
@@ -3683,7 +3677,10 @@ impl Adapter for FlowEngineAdapter {
                         };
                         let resp_ev = Event::response_to(
                             &req,
-                            flow_upsert_response_schema_name(),
+                            if promoting {
+                                if response_payload.ok {engine.drafts.remove(&req);}
+                                proposal::name("flow.promote.response@1")
+                            } else {flow_upsert_response_schema_name()},
                             serde_json::to_value(&response_payload).unwrap_or_default(),
                             ctx.principal().clone(),
                             Origin::Adapter,
@@ -3750,11 +3747,20 @@ impl Adapter for FlowEngineAdapter {
                     } else if req.schema == list_schema {
                         let response_payload = match self.authorize_list(&req) {
                             Ok(()) => {
-                                let flows: Vec<FlowSpec> =
-                                    active.values().map(|r| r.spec.clone()).collect();
+                                // The detail resource uses this same list. Neither it nor
+                                // the last-run summary may name an out-of-scope routine.
+                                let scoped = req.provenance.llm_derived && self.config.household.is_some();
+                                let access = scoped.then(||self.replay_access(&ctx,&req)).flatten();
+                                let world = SimulationWorld {
+                                    states: Vec::new(),
+                                    scenes: access.as_ref().map(|a|proposal::visible_scenes(a,&scenes)).unwrap_or_default(),
+                                };
+                                let flows: Vec<FlowSpec> = active.values()
+                                    .filter(|r| !scoped || access.as_ref().is_some_and(|a|proposal::visible(a,&r.spec,&world)))
+                                    .map(|r| r.spec.clone()).collect();
                                 let runs = engine.runs
                                     .iter()
-                                    .filter(|(id, _)| active.contains_key(*id))
+                                    .filter(|(id, _)| flows.iter().any(|s|s.id == **id))
                                     .map(|(id, (_, run))| (id.clone(), run.clone()))
                                     .collect();
                                 FlowListResponse {
@@ -3774,7 +3780,13 @@ impl Adapter for FlowEngineAdapter {
                         let resp_ev = Event::response_to(
                             &req,
                             flow_list_response_schema_name(),
-                            serde_json::to_value(&response_payload).unwrap_or_default(),
+                            {
+                                let mut payload=serde_json::to_value(&response_payload).unwrap_or_default();
+                                if response_payload.ok {
+                                    payload["proposals"]=serde_json::json!(engine.drafts.list(&req,self.is_untainted_root(&req)));
+                                }
+                                payload
+                            },
                             ctx.principal().clone(),
                             Origin::Adapter,
                         );
@@ -4062,124 +4074,8 @@ impl Adapter for FlowEngineAdapter {
                             Origin::Adapter,
                         );
                         let _ = ctx.emit(resp_ev);
-                    } else if req.schema == simulate_schema {
-                        // Dry-run replay is PURE: it never emits, requests or subscribes.
-                        // The only event produced is this request's own response, and the
-                        // replay runs on the blocking pool behind a single permit so it can
-                        // never stall the management loop or starve the async runtime.
-                        let events_len = req
-                            .payload
-                            .get("events")
-                            .and_then(Value::as_array)
-                            .map(|events| events.len())
-                            .unwrap_or(0);
-                        let response_payload = if events_len > MAX_SIMULATION_EVENTS {
-                            SimulationReport {
-                                ok: false,
-                                flow_id: String::new(),
-                                actions: Vec::new(),
-                                traces: Vec::new(),
-                                suppressed: Vec::new(),
-                                events_considered: 0,
-                                triggers_matched: 0,
-                                truncated: true,
-                                error: Some(format!(
-                                    "simulation input ({events_len} events) exceeds cap ({MAX_SIMULATION_EVENTS})"
-                                )),
-                            }
-                        } else {
-                            match self.authorize_management(&req, "simulate flows") {
-                                Ok(()) => match serde_json::from_value::<SimulationRequest>(
-                                    req.payload.clone(),
-                                ) {
-                                    Ok(parsed) => {
-                                        match self.authorize_spec_targets(&req, &parsed.spec) {
-                                            Ok(()) => match Arc::clone(&self.simulate_semaphore)
-                                                .try_acquire_owned()
-                                            {
-                                                Ok(permit) => {
-                                                    self.stats
-                                                        .simulations_run
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    spawn_simulation(
-                                                        ctx.clone(),
-                                                        req.clone(),
-                                                        Self::fill_simulation_world(&engine.snapshot.borrow(), parsed),
-                                                        permit,
-                                                        self.config.zone,
-                                                    );
-                                                    // The response is emitted by the task,
-                                                    // but this delivery must still be acked
-                                                    // or it is retained in the Reliable queue
-                                                    // for the lifetime of the adapter.
-                                                    if let Some(ack) = delivery.ack {
-                                                        ack.ack();
-                                                    }
-                                                    continue;
-                                                }
-                                                Err(_) => SimulationReport {
-                                                    ok: false,
-                                                    flow_id: parsed.spec.id.clone(),
-                                                    actions: Vec::new(),
-                                                    traces: Vec::new(),
-                                                    suppressed: Vec::new(),
-                                                    events_considered: 0,
-                                                    triggers_matched: 0,
-                                                    truncated: false,
-                                                    error: Some(
-                                                        "a dry-run replay is already running"
-                                                            .to_string(),
-                                                    ),
-                                                },
-                                            },
-                                            Err(msg) => SimulationReport {
-                                                ok: false,
-                                                flow_id: parsed.spec.id.clone(),
-                                                actions: Vec::new(),
-                                                traces: Vec::new(),
-                                                suppressed: Vec::new(),
-                                                events_considered: 0,
-                                                triggers_matched: 0,
-                                                truncated: false,
-                                                error: Some(msg),
-                                            },
-                                        }
-                                    }
-                                    Err(err) => SimulationReport {
-                                        ok: false,
-                                        flow_id: String::new(),
-                                        actions: Vec::new(),
-                                        traces: Vec::new(),
-                                        suppressed: Vec::new(),
-                                        events_considered: 0,
-                                        triggers_matched: 0,
-                                        truncated: false,
-                                        error: Some(format!(
-                                            "invalid flow.simulate.request@1 payload: {err}"
-                                        )),
-                                    },
-                                },
-                                Err(msg) => SimulationReport {
-                                    ok: false,
-                                    flow_id: String::new(),
-                                    actions: Vec::new(),
-                                    traces: Vec::new(),
-                                    suppressed: Vec::new(),
-                                    events_considered: 0,
-                                    triggers_matched: 0,
-                                    truncated: false,
-                                    error: Some(msg),
-                                },
-                            }
-                        };
-                        let resp_ev = Event::response_to(
-                            &req,
-                            flow_simulate_response_schema_name(),
-                            serde_json::to_value(&response_payload).unwrap_or_default(),
-                            ctx.principal().clone(),
-                            Origin::Adapter,
-                        );
-                        let _ = ctx.emit(resp_ev);
+                    } else if req.schema == simulate_schema || matches!(req.schema.as_str(), proposal::QUERY | proposal::PROPOSE) {
+                        self.start_replay(&engine, &active, &mut replays, req);
                     }
 
                     if let Some(ack) = delivery.ack {
@@ -4406,41 +4302,6 @@ fn spawn_manual_run(
             &req,
             flow_run_response_schema_name(),
             serde_json::to_value(&response).unwrap_or_default(),
-            ctx.principal().clone(),
-            Origin::Adapter,
-        );
-        let _ = ctx.emit(resp_ev);
-    });
-}
-
-/// Runs one dry-run replay on the blocking pool and emits its response.
-fn spawn_simulation(
-    ctx: AdapterContext,
-    req: Event,
-    parsed: SimulationRequest,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    zone: HomeZone,
-) {
-    tokio::spawn(async move {
-        let _permit = permit;
-        let report = match tokio::task::spawn_blocking(move || simulate_request(&parsed, &zone)).await {
-            Ok(report) => report,
-            Err(err) => SimulationReport {
-                ok: false,
-                flow_id: String::new(),
-                actions: Vec::new(),
-                traces: Vec::new(),
-                suppressed: Vec::new(),
-                events_considered: 0,
-                triggers_matched: 0,
-                truncated: false,
-                error: Some(format!("dry-run replay task failed: {err}")),
-            },
-        };
-        let resp_ev = Event::response_to(
-            &req,
-            flow_simulate_response_schema_name(),
-            serde_json::to_value(&report).unwrap_or_default(),
             ctx.principal().clone(),
             Origin::Adapter,
         );

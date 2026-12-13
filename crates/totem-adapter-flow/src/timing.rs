@@ -51,6 +51,7 @@ pub fn routine_run_schema() -> Schema {
             "properties": {
                 "routine_id": { "type": "string" },
                 "routine_name": { "type": "string" },
+                "mode": { "type": "string", "enum": ["active", "shadow"] },
                 "outcome": { "type": "string", "enum": ["ran", "ran_late", "missed", "failed", "skipped", "not_today"] },
                 "summary": { "type": "string" },
                 "at": { "type": "string", "format": "date-time" },

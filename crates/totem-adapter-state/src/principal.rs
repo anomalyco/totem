@@ -381,6 +381,9 @@ impl GrantDefaults {
         // never counted.
         for (schema, counted) in [
             ("flow.list.request@1", false),
+            ("flow.simulate.request@1", false),
+            ("causality.query@1", false),
+            ("flow.propose.request@1", true),
             ("scene.list.request@1", false),
             ("scene.activate.request@1", true),
         ] {

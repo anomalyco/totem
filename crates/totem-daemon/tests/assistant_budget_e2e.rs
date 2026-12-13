@@ -583,3 +583,325 @@ async fn local_stdio_inherits_family_denials_and_rebinds_after_revocation() {
     answered(&client, addr, &token, DESK_FAN, "switch@1", json!({"on":true})).await;
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_weekly_drafts_never_act_before_owner_promotion() {
+    let dir = TempDir::new();
+    let mut config = hub_config(&dir.0);
+    config.recorder = Some(totem_daemon::config::RecorderSection {
+        enabled: true,
+        ..Default::default()
+    });
+    let daemon = DaemonRuntime::start(config).await.unwrap();
+    let addr = daemon.http_addr();
+    let client = reqwest::Client::new();
+    let agent = mint(&daemon, "compiler", PrincipalRole::Agent);
+    let flow = "/adapters/flow";
+    let store = daemon.recorder_handle().unwrap().recorder().store();
+    let now = chrono::Utc::now();
+    let mut past = Vec::new();
+    for (path, hours) in [(PUMP, 180), (PORCH, 48), (PORCH, 2)] {
+        let mut e = Event::fact(
+            daemon.bus().paths().resolve(&p(path)).unwrap(),
+            p(path),
+            schema("switch@1"),
+            json!({"on":true}),
+            PrincipalId::root(),
+            Origin::Human,
+        );
+        e.timestamp = now - chrono::Duration::hours(hours);
+        store.record(&e, &Default::default(), now).unwrap();
+        past.push(e);
+    }
+    let mut spec = when_on_turn_on("test-night", PORCH, LAMP);
+    spec.conditions
+        .push(totem_adapter_flow::StateCondition::State {
+            path: p(PUMP),
+            schema: schema("switch@1"),
+            predicate: FilterPredicate::FieldEquals {
+                pointer: "on".into(),
+                value: json!(true),
+            },
+        });
+    for (window, fires) in [("24h", 1), ("7d", 2)] {
+        let report = answered(
+            &client,
+            addr,
+            &agent,
+            flow,
+            "flow.simulate.request@1",
+            json!({"spec":spec,"window":window}),
+        )
+        .await;
+        assert_eq!(report["fire_count"], fires, "{report}");
+        assert_eq!(report["source"], "recorder");
+        assert_eq!(report["history_gap"], true);
+    }
+    let trace = answered(
+        &client,
+        addr,
+        &agent,
+        flow,
+        "causality.query@1",
+        json!({"device": PORCH, "event_id":past[1].id}),
+    )
+    .await;
+    assert_eq!(
+        trace["root_cause"]["event_id"],
+        json!(past[1].id),
+        "{trace}"
+    );
+    spec.conditions.clear();
+    let synthetic = answered(
+        &client,
+        addr,
+        &agent,
+        flow,
+        "flow.simulate.request@1",
+        json!({"spec":spec, "window":"24h","synthetic_events":past}),
+    )
+    .await;
+    assert_eq!(synthetic["fire_count"], 1, "{synthetic}");
+    assert_eq!(synthetic["source"], "synthetic");
+    let bad = answered(
+        &client,
+        addr,
+        &agent,
+        flow,
+        "flow.propose.request@1",
+        json!({"spec":spec,"reason":"test","window":"24h","synthetic_events":[]}),
+    )
+    .await;
+    assert_eq!(bad["ok"], false);
+    let shadow = answered(
+        &client,
+        addr,
+        &agent,
+        flow,
+        "flow.propose.request@1",
+        json!({"spec":spec,"reason":"Test shadow","mode":"shadow"}),
+    )
+    .await;
+    assert_eq!(shadow["simulation"]["window"], "7d", "{shadow}");
+    assert_eq!(shadow["simulation"]["source"], "recorder");
+    let mut pending = spec.clone();
+    pending.id = "pending".into();
+    let draft = answered(
+        &client,
+        addr,
+        &agent,
+        flow,
+        "flow.propose.request@1",
+        json!({"spec":pending,"reason":"Test pending"}),
+    )
+    .await;
+    assert_eq!(draft["mode"], "pending_approval", "{draft}");
+    for (name, payload) in [
+        (
+            "flow.promote.request@1",
+            json!({"proposal_id":draft["proposal_id"]}),
+        ),
+        ("flow.upsert.request@1", json!({"spec":spec})),
+        ("flow.remove.request@1", json!({"id":spec.id})),
+        ("flow.run.request@1", json!({"id":spec.id})),
+    ] {
+        let (kind, body) = request(&client, addr, &agent, flow, name, payload).await;
+        assert_ne!(kind, "response", "{name}: {body}");
+    }
+    set(&client, addr, &daemon, PORCH, true).await;
+    let runs = totem_adapter_recorder::RecorderQueryRequest {
+        schema: Some(schema("routine.run@1")),
+        ..Default::default()
+    };
+    wait_for("shadow observation", || {
+        store
+            .query(&runs)
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.payload["mode"] == "shadow" && e.payload["routine_id"] == spec.id)
+    })
+    .await;
+    assert!(!is_on(&daemon, LAMP));
+    assert!(!store
+        .query(&runs)
+        .unwrap()
+        .events
+        .iter()
+        .any(|e| e.payload["routine_id"] == pending.id));
+    let review = json!({"proposal_id":draft["proposal_id"]});
+    let promoted = answered(
+        &client,
+        addr,
+        ROOT_TOKEN,
+        flow,
+        "flow.promote.request@1",
+        review.clone(),
+    )
+    .await;
+    assert_eq!(promoted["ok"], true, "{promoted}");
+    let again = answered(
+        &client,
+        addr,
+        ROOT_TOKEN,
+        flow,
+        "flow.promote.request@1",
+        review,
+    )
+    .await;
+    assert_eq!(again["ok"], false);
+    set(&client, addr, &daemon, PORCH, false).await;
+    set(&client, addr, &daemon, PORCH, true).await;
+    wait_for("approved routine", || is_on(&daemon, LAMP)).await;
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_proposal_cannot_substitute_an_empty_history_when_recording_is_off() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    let client = reqwest::Client::new();
+    let agent = mint(&daemon, "author", PrincipalRole::Agent);
+    let spec = when_on_turn_on("night", PORCH, LAMP);
+    let draft = answered(
+        &client,
+        daemon.http_addr(),
+        &agent,
+        "/adapters/flow",
+        "flow.propose.request@1",
+        json!({"spec":spec,"reason":"After sunset"}),
+    )
+    .await;
+    assert_eq!(draft["ok"], false, "{draft}");
+    let list = answered(
+        &client,
+        daemon.http_addr(),
+        &agent,
+        "/adapters/flow",
+        "flow.list.request@1",
+        json!({}),
+    )
+    .await;
+    assert_eq!(list["proposals"], json!([]));
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_never_promotes_a_denied_parent_to_a_root_or_exposes_it_as_a_coincidence() {
+    let dir = TempDir::new();
+    let mut config = hub_config(&dir.0);
+    config.recorder = Some(totem_daemon::config::RecorderSection {
+        enabled: true,
+        ..Default::default()
+    });
+    let daemon = DaemonRuntime::start(config).await.unwrap();
+    let client = reqwest::Client::new();
+    let agent = mint(&daemon, "scoped", PrincipalRole::Agent);
+    let who = PrincipalId::new("/principals/scoped").unwrap();
+    daemon
+        .state_store()
+        .upsert_grant(&Grant::new(
+            who.clone(),
+            BusAction::Receive,
+            GrantTarget::ExactPath(p(PUMP)),
+            SchemaPattern::Any,
+            GrantEffect::Deny,
+            PrincipalId::root(),
+        ))
+        .unwrap();
+    let store = daemon.recorder_handle().unwrap().recorder().store();
+    let bus = daemon.bus();
+    let now = chrono::Utc::now();
+    let mut parent = Event::fact(
+        bus.paths().resolve(&p(PUMP)).unwrap(),
+        p(PUMP),
+        schema("switch@1"),
+        json!({"on":true,"secret":"private reading"}),
+        PrincipalId::root(),
+        Origin::Human,
+    );
+    parent.timestamp = now - chrono::Duration::minutes(3);
+    let mut child = Event::derived_from(
+        &parent,
+        bus.paths().resolve(&p(LAMP)).unwrap(),
+        p(LAMP),
+        schema("switch@1"),
+        json!({"on":true}),
+        EventKind::Fact,
+        PrincipalId::root(),
+        Origin::Adapter,
+    );
+    child.timestamp = now - chrono::Duration::minutes(2);
+    for event in [&parent, &child] {
+        store.record(event, &Default::default(), now).unwrap();
+    }
+    let stream = bus.subscribe(totem_core::Route::observer(
+        who,
+        SubscriberClass::Agent,
+        RouteFilter::new(
+            GrantTarget::ExactPath(p("/adapters/flow")),
+            SchemaPattern::Any,
+        )
+        .with_retained(false),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let flow = "/adapters/flow";
+    let owner = answered(
+        &client,
+        daemon.http_addr(),
+        ROOT_TOKEN,
+        flow,
+        "causality.query@1",
+        json!({"device":LAMP,"event_id":child.id}),
+    )
+    .await;
+    assert_eq!(owner["root_cause"]["event_id"], json!(parent.id), "{owner}");
+    assert!(stream.try_recv().is_none());
+    let trace = answered(
+        &client,
+        daemon.http_addr(),
+        &agent,
+        flow,
+        "causality.query@1",
+        json!({"device":LAMP,"event_id":child.id}),
+    )
+    .await;
+    assert_eq!(trace["history_gap"], true, "{trace}");
+    assert_eq!(trace["chain"].as_array().unwrap().len(), 1);
+    assert!(trace["root_cause"].is_null());
+    assert!(!trace.to_string().contains(PUMP));
+    assert!(!trace.to_string().contains(&parent.id.to_string()));
+    let hidden = when_on_turn_on("hidden", PUMP, LAMP);
+    let saved = answered(
+        &client,
+        daemon.http_addr(),
+        ROOT_TOKEN,
+        flow,
+        "flow.upsert.request@1",
+        json!({"spec":hidden}),
+    )
+    .await;
+    assert_eq!(saved["ok"], true);
+    let list = answered(
+        &client,
+        daemon.http_addr(),
+        &agent,
+        flow,
+        "flow.list.request@1",
+        json!({}),
+    )
+    .await;
+    assert!(!list.to_string().contains(PUMP), "{list}");
+    let denied = answered(
+        &client,
+        daemon.http_addr(),
+        &agent,
+        flow,
+        "flow.simulate.request@1",
+        json!({"spec":when_on_turn_on("hidden",PUMP,LAMP)}),
+    )
+    .await;
+    assert_eq!(denied["ok"], false, "{denied}");
+    assert!(!denied.to_string().contains("private reading"));
+    daemon.shutdown().await.unwrap();
+}
