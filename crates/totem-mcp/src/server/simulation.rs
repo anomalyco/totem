@@ -153,7 +153,7 @@ fn sim_protected_load_freezer_and_lattice_monotonicity() {
         assert_eq!(s.step(ApproveAsAgent).await, false);
         assert_eq!(s.home().pending(), 1);
         let ttl = s.home().ttl();
-        assert!(ttl > 1);
+        assert_eq!(ttl, 300_000);
         s.step(Advance(ttl - 1)).await;
         assert_eq!(s.home().pending(), 1);
         s.step(Advance(1)).await;

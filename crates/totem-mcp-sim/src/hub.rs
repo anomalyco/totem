@@ -71,7 +71,8 @@ impl SimWorld {
         }
     }
 
-    fn ask(&mut self, body: RequestApproval) -> Result<Value, ClientError> {
+    fn ask(&mut self, mut body: RequestApproval) -> Result<Value, ClientError> {
+        body.request.deadline_ms = totem_protocol::deadlines::approval_and_confirm_ms();
         let event = self.request(body.request);
         if body.device_id != event.thing_id.id {
             return Err(error("device_replaced"));

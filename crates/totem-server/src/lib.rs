@@ -1382,7 +1382,7 @@ async fn handle_request_approval(
     if !session.is_household_agent() {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "not_allowed", "An assistant account is required."));
     }
-    body.request.deadline_ms = 300_000;
+    body.request.deadline_ms = totem_protocol::deadlines::approval_and_confirm_ms();
     let event = request_event(&session, body.request)?;
     if event.thing_id.id != body.device_id {
         return Err(ApiError::new(StatusCode::CONFLICT, "device_replaced", "Refresh the device directory."));
