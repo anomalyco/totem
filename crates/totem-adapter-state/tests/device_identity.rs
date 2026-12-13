@@ -191,13 +191,13 @@ async fn hub_raw_commands_respect_native_units_and_reported_limits() {
             bus.emit(Event::fact(id, target.clone(), report, serde_json::json!({"min": 10,"max":20}),
                 PrincipalId::root(), Origin::Human)).unwrap();
         }
-        let mut command = Event::request(id, target, schema, serde_json::json!({(field):bad}), 5000,
+        let change = |value: f64| Event::request(id, target.clone(), schema.clone(), serde_json::json!({(field):value}), 5000,
             PrincipalId::root(), Origin::Human);
+        let command = change(bad);
         let preview = bus.preview(command.clone()).unwrap();
         assert_eq!(preview.gate, ActionGate::Refuse { refusal: PolicyRefusal::ValueOutOfRange }, "{raw}");
         let answer = bus.request(command.clone()).await.unwrap();
         assert!(matches!(answer.kind, totem_core::EventKind::Rejection { reason: totem_core::RejectionReason::Denied { .. }, .. }));
-        command.payload = serde_json::json!({(field):good});
-        assert_eq!(bus.preview(command).unwrap().gate, ActionGate::Refuse { refusal: PolicyRefusal::NoRoute });
+        assert_eq!(bus.preview(change(good)).unwrap().gate, ActionGate::Refuse { refusal: PolicyRefusal::NoRoute });
     }
 }

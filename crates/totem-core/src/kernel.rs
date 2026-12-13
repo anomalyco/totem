@@ -2273,9 +2273,13 @@ pub struct KernelCorrelationRing {
 }
 
 impl KernelCorrelationRing {
+    pub(crate) fn contains(&self, id: CorrelationId) -> bool {
+        self.seen.contains(&id)
+    }
+
     /// Returns `false` if `id` was already seen (duplicate correlation_id, H2).
     pub fn insert_unique(&mut self, id: CorrelationId) -> bool {
-        if self.seen.contains(&id) {
+        if self.contains(id) {
             return false;
         }
         if self.order.len() >= MAX_SEEN_CORRELATIONS {

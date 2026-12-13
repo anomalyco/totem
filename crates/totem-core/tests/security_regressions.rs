@@ -4357,6 +4357,8 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
     };
     let ask: GrantAskPayload = serde_json::from_value(raised.event.payload).unwrap();
     assert_eq!(ask.reason, "Defrost");
+    assert!(matches!(session.preview(change()), Err(CoreError::Denied(_))));
+    assert_eq!(bus.pending_ask_count(), 1);
     let answer = GrantApprovalPayload { approval_id: ask.approval_id, correlation_id: ask.correlation_id,
         payload_hash: ask.payload_hash, expires_at: ask.expires_at, approved: true, reason: None };
     for wrong in [&agent, &other] {
@@ -4381,7 +4383,9 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
     let stale = session.compare_and_request(change(), expected).await.unwrap();
     assert!(matches!(stale.kind, EventKind::Rejection { reason: RejectionReason::Denied { detail }, .. }
         if detail == PolicyRefusal::RevisionConflict.to_string()));
-    assert!(device.try_recv().is_none_or(|sent| !matches!(sent.event.kind, EventKind::Request { .. })));
+    while let Some(sent) = device.try_recv() {
+        assert!(!matches!(sent.event.kind, EventKind::Request { .. }));
+    }
     supervisor.shutdown_all();
 }
 

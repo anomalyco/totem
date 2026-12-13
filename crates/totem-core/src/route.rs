@@ -310,6 +310,32 @@ impl RouteQueue {
         outcome
     }
 
+    /// Read-only admission uses the same capacity and duplicate checks as push.
+    pub(crate) fn would_enqueue(&self, event: &Event) -> bool {
+        self.admit(&self.state.read(), event).is_ok()
+    }
+
+    fn admit(&self, guard: &QueueState, event: &Event)
+        -> Result<Option<(PrincipalId, String)>, PushOutcome> {
+        if guard.closed {
+            return Err(PushOutcome::Closed);
+        }
+        if guard.track_replay_dedup && guard.delivered_ids.contains(&event.id) {
+            return Err(PushOutcome::Deduplicated);
+        }
+        if let DeliveryClass::Reliable { capacity } = self.delivery {
+            let key = event.idempotency_key.as_ref().map(|k| (event.emitter.clone(), k.clone()));
+            if key.as_ref().is_some_and(|key| guard.seen_set.contains(key)) {
+                return Err(PushOutcome::Deduplicated);
+            }
+            if guard.items.len() >= capacity.max(1) {
+                return Err(PushOutcome::QueueFull);
+            }
+            return Ok(key);
+        }
+        Ok(None)
+    }
+
     /// Enqueues `event` under an already-held write guard.
     ///
     /// While the retained-replay deduplication window is open (`track_replay_dedup`), an
@@ -317,12 +343,16 @@ impl RouteQueue {
     /// and the enqueue happen under a SINGLE write guard, so a retained replay can never
     /// interleave with a concurrent live push of the same event and deliver it twice.
     fn enqueue_locked(&self, guard: &mut QueueState, event: Arc<Event>) -> (PushOutcome, bool) {
-        if guard.closed {
-            return (PushOutcome::Closed, false);
-        }
-        if guard.track_replay_dedup && guard.delivered_ids.contains(&event.id) {
-            return (PushOutcome::Deduplicated, false);
-        }
+        let scoped_key = match self.admit(guard, &event) {
+            Ok(key) => key,
+            Err(reason) => {
+                if matches!(reason, PushOutcome::QueueFull) {
+                    guard.dropped_count = guard.dropped_count.saturating_add(1);
+                    guard.lagged = true;
+                }
+                return (reason, false);
+            }
+        };
         match self.delivery {
             DeliveryClass::Latest { capacity } => {
                 let cap = capacity.max(1);
@@ -335,26 +365,7 @@ impl RouteQueue {
                 guard.items.push_back(event);
                 (PushOutcome::Enqueued, true)
             }
-            DeliveryClass::Reliable { capacity } => {
-                let scoped_key = event
-                    .idempotency_key
-                    .as_ref()
-                    .map(|k| (event.emitter.clone(), k.clone()));
-
-                if let Some(ref scoped) = scoped_key {
-                    if guard.seen_set.contains(scoped) {
-                        return (PushOutcome::Deduplicated, false);
-                    }
-                }
-
-                // H4: Check queue capacity FIRST before recording idempotency key!
-                let cap = capacity.max(1);
-                if guard.items.len() >= cap {
-                    guard.dropped_count = guard.dropped_count.saturating_add(1);
-                    guard.lagged = true;
-                    return (PushOutcome::QueueFull, false);
-                }
-
+            DeliveryClass::Reliable { .. } => {
                 // Enqueue succeeded -> now record bounded replay-dedup ID and idempotency key.
                 guard.record_delivered_id(event.id);
                 guard.items.push_back(event);
@@ -549,6 +560,10 @@ mod tests {
         );
         assert!(!q.is_lagged());
 
+        assert!(!q.would_enqueue(&sample_event(&emitter_a, 2, Some("k2"))));
+        assert!(!q.is_lagged());
+        assert_eq!(q.dropped_count(), 0);
+
         // Queue is full -> returns QueueFull, marks lagged, does NOT record "k2"!
         assert_eq!(
             q.try_enqueue(sample_event(&emitter_a, 2, Some("k2"))),
@@ -562,6 +577,7 @@ mod tests {
         assert_eq!(d1.event.payload["n"], 1);
         d1.ack.unwrap().ack();
 
+        assert!(q.would_enqueue(&sample_event(&emitter_a, 2, Some("k2"))));
         // Retry event 2 with the SAME key "k2" -> MUST enqueue (not deduplicated)!
         assert_eq!(
             q.try_enqueue(sample_event(&emitter_a, 2, Some("k2"))),
@@ -571,6 +587,7 @@ mod tests {
         assert_eq!(d2.event.payload["n"], 2);
         d2.ack.unwrap().ack();
 
+        assert!(!q.would_enqueue(&sample_event(&emitter_a, 2, Some("k2"))));
         // Duplicate "k2" from emitter_a IS deduplicated, while emitter_b's "k1" is independent.
         assert_eq!(
             q.try_enqueue(sample_event(&emitter_a, 2, Some("k2"))),

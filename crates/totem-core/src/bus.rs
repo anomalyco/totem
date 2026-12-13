@@ -865,12 +865,34 @@ impl EventBus {
         let schema = self.schemas.get_arc(&event.schema);
         let resolved = self.paths.resolve(&event.path);
         let schema = kernel::validate_request_shape(&mut event, schema, resolved)?;
-        let mut plan = self.prepare_request(&mut event, &schema, None)?.plan;
-        if matches!(plan.gate, ActionGate::Allow) {
-            let dispatched = kernel::prepare_dispatched_copy(&self.bus_id, &event);
-            if self.request_routes(&dispatched, &schema, Utc::now()).2.is_empty() {
-                plan.gate = ActionGate::Refuse { refusal: PolicyRefusal::NoRoute };
+        let correlation = event.correlation_id().ok_or(CoreError::NotARequest)?;
+        if self.seen_correlations.read().contains(correlation) {
+            return Err(kernel::duplicate_correlation_error(correlation));
+        }
+        let PreparedRequest { mut plan, now, .. } = self.prepare_request(&mut event, &schema, None)?;
+        match plan.gate {
+            ActionGate::Allow => {
+                let dispatched = kernel::prepare_dispatched_copy(&self.bus_id, &event);
+                let (routes, deliveries, _) = self.request_routes(&dispatched, &schema, now);
+                if !routes.iter().zip(deliveries).any(|(route, delivery)|
+                    delivery.counts_as_handler && route.queue.would_enqueue(&dispatched)) {
+                    plan.gate = ActionGate::Refuse { refusal: PolicyRefusal::NoRoute };
+                } else {
+                    let pending = self.pending_requests.read();
+                    let active = kernel::count_pending_requests(pending.values().map(|w| &w.charged_to), &event.emitter);
+                    kernel::check_pending_request_cap(active, &event.emitter)?;
+                }
             }
+            ActionGate::Ask { ttl_ms, .. } => {
+                let candidate = kernel::build_ask_payload(Uuid::nil(), &event, correlation, now, ttl_ms, "");
+                let pending = self.pending_asks.read();
+                if kernel::same_change_waiting(pending.values().map(|entry| &entry.ask), &candidate) {
+                    return Err(CoreError::Denied(kernel::ALREADY_WAITING_FOR_APPROVAL.into()));
+                }
+                let active = kernel::count_pending_asks(pending.values().map(|entry| &entry.ask), &event.emitter);
+                kernel::check_pending_ask_cap(active, &event.emitter)?;
+            }
+            ActionGate::Refuse { .. } => {}
         }
         Ok(plan)
     }
