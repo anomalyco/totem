@@ -1101,6 +1101,7 @@ pub struct GrantCheck<'a> {
 /// Reason a grant check was denied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DenyReason {
+    AgentCeiling,
     EphemeralRestricted,
     ExplicitDeny { grant_id: Uuid },
     TaintedLlmBlocked { grant_id: Uuid },
@@ -1122,6 +1123,7 @@ pub enum DenyReason {
 impl fmt::Display for DenyReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AgentCeiling => write!(f, "an agent cannot administer the hub"),
             Self::EphemeralRestricted => {
                 write!(f, "ephemeral schema cannot be delivered to storage or agent subscribers")
             }

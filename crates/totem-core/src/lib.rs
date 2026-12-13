@@ -21,6 +21,7 @@ pub mod household;
 pub mod kernel;
 pub mod path;
 pub mod route;
+pub mod safety;
 pub mod schema;
 pub mod settled;
 

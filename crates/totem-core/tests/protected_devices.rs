@@ -289,3 +289,17 @@ fn the_rules_hold_for_every_protected_kind_whatever_its_safety_class() {
         );
     }
 }
+
+#[test]
+fn registered_agent_ceiling_survives_owner_rule_and_broad_grants() {
+    let home = home();
+    let who = person(&home, "/principals/agent", Some(CriticalRule::Owner));
+    let grants = home.bus.grants();
+    grants.register_principal(who.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+    for action in [BusAction::Mount, BusAction::RegisterSchema, BusAction::Spawn,
+                   BusAction::Approve, BusAction::Request] {
+        grants.add_grant(grant(&who, action, any(), GrantEffect::Allow)).unwrap();
+        assert!(matches!(grants.evaluate(&check(&home, &who, action, mounted(&home))),
+            GrantDecision::Deny(_)), "{action:?}");
+    }
+}

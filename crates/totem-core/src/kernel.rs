@@ -1720,6 +1720,13 @@ impl KernelGrantState {
             return (GrantDecision::Deny(DenyReason::EphemeralRestricted), Vec::new());
         }
 
+        let agent = self.principal_kind(req.principal) == PrincipalKind::LlmAgent;
+        if agent && matches!(req.action, BusAction::Approve | BusAction::Mount
+            | BusAction::RegisterSchema | BusAction::Spawn)
+        {
+            return (GrantDecision::Deny(DenyReason::AgentCeiling), Vec::new());
+        }
+
         // A principal that must ask before it acts on a Critical Thing, or may never act on one,
         // never answers an approval: otherwise it could allow what it was told to ask for.
         let protected_rule = self.protected_rules.get(req.principal).copied();
@@ -1733,7 +1740,7 @@ impl KernelGrantState {
         // one by another is decided the same way for both).
         let on_critical = req.action == BusAction::Request
             && (req.schema_safety == SafetyClass::Critical || self.is_protected_kind(req.schema));
-        if on_critical && protected_rule == Some(CriticalRule::Never) {
+        if on_critical && (agent || protected_rule == Some(CriticalRule::Never)) {
             return (GrantDecision::Deny(DenyReason::CriticalRefused), Vec::new());
         }
 
@@ -1820,6 +1827,14 @@ impl KernelGrantState {
         let rate_limits = rate_limits.unwrap_or_default();
 
         // Constraint check: deny_tainted_llm across ALL matching grants (Invariant 9, M1).
+        if req.action == BusAction::Request && req.provenance.tainted_by_external
+            && (agent || req.provenance.llm_derived)
+        {
+            return (
+                GrantDecision::Deny(DenyReason::TaintedLlmBlocked { grant_id: winner.id }),
+                Vec::new(),
+            );
+        }
         if let Some(grant_id) = tainted_blocker {
             if req.provenance.is_tainted_llm() {
                 return (

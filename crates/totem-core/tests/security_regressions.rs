@@ -970,7 +970,8 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
             name: "parent".to_string(),
             version: "0.1.0".to_string(),
             principal: parent_p.clone(),
-            principal_kind: PrincipalKind::LlmAgent,
+            // A restricted parent that may still delegate. LLM parents cannot spawn at all.
+            principal_kind: PrincipalKind::ExternalUntrusted,
             subscriber_class: SubscriberClass::Agent,
             owned_prefix: p("/adapters/parent"),
             is_policy_adapter: false,
@@ -998,6 +999,12 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
             sandbox: vec![SandboxCapability::Egress(EgressRule::HostPattern {
                 hosts: vec!["api.example.com".to_string()],
             })],
+        },
+    });
+    let agent = Arc::new(IdleAdapter {
+        manifest: AdapterManifest {
+            principal_kind: PrincipalKind::LlmAgent,
+            ..parent.manifest.clone()
         },
     });
     supervisor.start_root_adapter(parent).unwrap();
@@ -1042,12 +1049,21 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
         },
     });
 
+    let agent_bus = EventBus::new("no-agent-spawn");
+    let restricted = Supervisor::new(agent_bus);
+    restricted.start_root_adapter(agent).unwrap();
+    assert!(matches!(
+        restricted.spawn_child_adapter(&parent_p, child.clone()),
+        Err(CoreError::Denied(detail)) if detail.contains("Spawn")
+    ));
+    restricted.shutdown_all();
+
     let handle = supervisor.spawn_child_adapter(&parent_p, child).unwrap();
     let child_p = handle.principal.clone();
 
     // 1. Inherited SubscriberClass & PrincipalKind from Agent parent!
     assert_eq!(handle.effective_subscriber_class, SubscriberClass::Agent);
-    assert_eq!(handle.effective_principal_kind, PrincipalKind::LlmAgent);
+    assert_eq!(handle.effective_principal_kind, PrincipalKind::ExternalUntrusted);
     assert_eq!(bus.grants().subscriber_class(&child_p), SubscriberClass::Agent);
 
     // 2. LocalOnly ∩ HostPattern == None (empty sandbox)!
@@ -1073,7 +1089,7 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
         schema_ephemeral: false,
         schema_safety: SafetyClass::Critical,
         thing_mounted_at: Some(parent_created_at - chrono::Duration::seconds(5)),
-        provenance: Provenance::from_origin(Origin::LlmDerived),
+        provenance: Provenance::from_origin(Origin::ExternalUntrusted),
         hop_count: 1,
         now: Utc::now(),
     });
@@ -1096,7 +1112,7 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
         schema_ephemeral: false,
         schema_safety: SafetyClass::Critical,
         thing_mounted_at: bus.paths().mounted_at(newly_mounted_tid, &p("/zone/new-unit")),
-        provenance: Provenance::from_origin(Origin::LlmDerived),
+        provenance: Provenance::from_origin(Origin::ExternalUntrusted),
         hop_count: 1,
         now: Utc::now(),
     });
@@ -1131,7 +1147,7 @@ async fn h1_monotonic_delegation_enforces_narrower_ask_created_at_cascade_and_eg
         schema_ephemeral: false,
         schema_safety: SafetyClass::Critical,
         thing_mounted_at: Some(parent_created_at - chrono::Duration::seconds(5)),
-        provenance: Provenance::from_origin(Origin::LlmDerived),
+        provenance: Provenance::from_origin(Origin::ExternalUntrusted),
         hop_count: 1,
         now: Utc::now(),
     });
