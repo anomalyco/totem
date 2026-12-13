@@ -1905,7 +1905,7 @@ async fn pending_approvals_use_device_name_fact_when_present() {
 #[tokio::test]
 async fn scoped_switch_access_includes_command_policy_but_cannot_probe_a_lock() {
     let bus = EventBus::new("scoped-policy");
-    totem_protocol::safety::install(&bus);
+    totem_adapter_sdk::schemas::install_home_safety(&bus);
     let (supervisor, addr) = start_test_server(&bus).await;
     let agent = principal("/principals/scoped");
     bus.grants().register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);

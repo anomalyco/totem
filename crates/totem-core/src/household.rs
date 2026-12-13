@@ -113,13 +113,6 @@ pub(crate) fn scoped_ceiling(
     requested
 }
 
-/// Install the shared device rules before accepting any reports or requests.
-pub fn install_home_safety(bus: &crate::EventBus) {
-    use crate::safety::{COMMAND_RANGES, EXTERNAL_TEXT, PROTECTED_DEVICE_KINDS, REVERSIBLE};
-    bus.grants().set_protected_kinds(PROTECTED_DEVICE_KINDS);
-    bus.install_safety(COMMAND_RANGES, EXTERNAL_TEXT, REVERSIBLE);
-}
-
 /// Every action the owner may take, everywhere.
 const OWNER_ACTIONS: [BusAction; 7] = [
     BusAction::Emit,

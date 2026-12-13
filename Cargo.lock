@@ -5072,6 +5072,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-stream",
+ "totem-adapter-sdk",
  "totem-core",
  "totem-protocol",
  "totem-routines",

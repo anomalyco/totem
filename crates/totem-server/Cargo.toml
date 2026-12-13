@@ -23,6 +23,7 @@ subtle.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tower.workspace = true
+totem-adapter-sdk = { path = "../totem-adapter-sdk", default-features = false }
 totem-core = { path = "../totem-core" }
 totem-protocol = { path = "../totem-protocol" }
 totem-routines = { path = "../totem-routines" }
