@@ -4926,10 +4926,29 @@ dependencies = [
  "totem-client",
  "totem-core",
  "totem-daemon",
+ "totem-mcp-sim",
  "totem-protocol",
  "totem-routines",
  "totem-server",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "totem-mcp-sim"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rand_chacha",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "totem-adapter-flow",
+ "totem-adapter-sdk",
+ "totem-client",
+ "totem-core",
+ "totem-protocol",
+ "totem-server",
  "uuid",
 ]
 

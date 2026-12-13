@@ -26,6 +26,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+totem-client = { path = "../totem-client", features = ["in-process"] }
+totem-mcp-sim = { path = "../totem-mcp-sim" }
 async-trait.workspace = true
 reqwest = { workspace = true, features = ["json"] }
 totem-adapter-state = { path = "../totem-adapter-state" }

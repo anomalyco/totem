@@ -4746,7 +4746,8 @@ impl KernelState {
     }
 
     fn actuation(&self, event: &Event, schema: &Schema, decision: &GrantDecision,
-        limits: &[(PrincipalId, Uuid, RateLimit)], now: DateTime<Utc>) -> ActuationPlan {
+        limits: &[(PrincipalId, Uuid, RateLimit)], now: DateTime<Utc>,
+        expected: Option<crate::safety::StateRevision>) -> ActuationPlan {
         let intrinsic = match self.paths.get(event.thing_id) {
             Some(record) if !self.critical(&event.schema) =>
                 HazardClass::intrinsic(&record, |name| self.critical(name)),
@@ -4758,7 +4759,7 @@ impl KernelState {
             rule: self.grants.critical_rule(&event.emitter),
             grant: decision, policy_active: self.grants.is_policy_active(),
             budget: self.rate_limiter.remaining(limits, now_ns(now)),
-            now_ms: now_ns(now)/NANOS_PER_MS, expected: None,
+            now_ms: now_ns(now)/NANOS_PER_MS, expected,
         }, event)
     }
 
@@ -4906,15 +4907,25 @@ impl KernelState {
     }
 
     /// Preview a direct request without reserving a correlation, budget or revision.
-    pub fn preview(&self, mut event: Event, now: DateTime<Utc>) -> Result<ActuationPlan, CoreError> {
+    pub fn preview(
+        &self,
+        mut event: Event,
+        now: DateTime<Utc>,
+        expected: Option<crate::safety::StateRevision>,
+    ) -> Result<ActuationPlan, CoreError> {
         let descriptor = self.schemas.get_arc(&event.schema);
         let resolved = self.paths.resolve(&event.path);
         let schema = validate_request_shape(&mut event, descriptor, resolved)?;
-        Ok(self.plan_request(&mut event, &schema, now)?.plan)
+        Ok(self.plan_request(&mut event, &schema, now, expected)?.plan)
     }
 
-    fn plan_request(&self, event: &mut Event, schema_desc: &Schema, now: DateTime<Utc>)
-        -> Result<RequestPlan, CoreError> {
+    fn plan_request(
+        &self,
+        event: &mut Event,
+        schema_desc: &Schema,
+        now: DateTime<Utc>,
+        expected: Option<crate::safety::StateRevision>,
+    ) -> Result<RequestPlan, CoreError> {
         let emitter_kind = self.grants.principal_kind(&event.emitter);
         let emitter_class = self.grants.subscriber_class(&event.emitter);
         let parent = event
@@ -4946,7 +4957,7 @@ impl KernelState {
         }
         let (decision, rate_limits) = decide_request_grant(&self.grants, grant_inputs, event);
 
-        let plan = self.actuation(event, schema_desc, &decision, &rate_limits, now);
+        let plan = self.actuation(event, schema_desc, &decision, &rate_limits, now, expected);
 
         Ok(RequestPlan { pre_dispatch_visited, withheld, decision, rate_limits, plan })
     }
@@ -5013,7 +5024,7 @@ impl KernelState {
             decision,
             rate_limits,
             plan,
-        } = match self.plan_request(&mut event, &schema_desc, now) {
+        } = match self.plan_request(&mut event, &schema_desc, now, None) {
             Ok(outcome) => outcome,
             Err(CoreError::LoopDetected(detail)) => {
                 self.emit_rejection(
@@ -5339,7 +5350,7 @@ impl KernelState {
             emitter_class, schema: &schema_desc,
             thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path), now,
         }, &event);
-        let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now);
+        let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now, None);
         if pending.ask.explicit && plan.revision != pending.revision {
             self.emit_rejection(&event, correlation_id, crate::safety::PolicyRefusal::RevisionConflict.rejection(), now, effects);
             return;
