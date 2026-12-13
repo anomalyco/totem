@@ -19,6 +19,7 @@ use serde_json::json;
 use totem_core::kernel::{
     step, IdGen, KernelEffect, KernelInput, KernelState, RetainedReplayInputs, RouteView,
 };
+use totem_core::safety::{ActionGate, PolicyRefusal};
 use totem_core::{
     BusAction, Causality, CorrelationId, DeliveryClass, Event, EventBus, EventId, EventKind,
     Grant, GrantApprovalPayload, GrantConstraints, GrantEffect, GrantTarget, Origin, Path,
@@ -1604,24 +1605,29 @@ fn bus_and_kernel_agree_on_request_routing_and_approval() {
 
     // No route at all: both worlds must report NoRoute.
     let correlation = CorrelationId(uuid(0x0000_A5C0_0004));
+    let unrouted = event(
+        900,
+        kernel_thing,
+        &thing_path,
+        &schema("tick@1"),
+        json!({ "cmd": "noop" }),
+        &c.emitter,
+        EventKind::Request {
+            correlation_id: correlation,
+            deadline_ms: 1_000,
+        },
+        Provenance::from_origin(Origin::Adapter),
+        None,
+        16,
+    );
+    assert_eq!(
+        state.preview(unrouted.clone(), at(1), None).unwrap().gate,
+        ActionGate::Refuse { refusal: PolicyRefusal::NoRoute }
+    );
     let kernel_effects = step(
         &mut state,
         KernelInput::Request {
-            event: event(
-                900,
-                kernel_thing,
-                &thing_path,
-                &schema("tick@1"),
-                json!({ "cmd": "noop" }),
-                &c.emitter,
-                EventKind::Request {
-                    correlation_id: correlation,
-                    deadline_ms: 1_000,
-                },
-                Provenance::from_origin(Origin::Adapter),
-                None,
-                16,
-            ),
+            event: unrouted,
         },
         at(1),
     )
@@ -1730,28 +1736,34 @@ fn a_rejected_request_never_burns_its_correlation_id_or_rate_token() {
     );
 
     let before = state.clone();
+    let request = event(
+        2000,
+        thing,
+        &thing_path,
+        &schema("tick@1"),
+        json!({ "n": "over" }),
+        &c.emitter,
+        EventKind::Request {
+            correlation_id: correlation,
+            deadline_ms: 60_000,
+        },
+        Provenance::from_origin(Origin::Adapter),
+        None,
+        16,
+    );
+    let preview_error = state.preview(request.clone(), at(2), None).unwrap_err();
+    assert!(matches!(preview_error, totem_core::CoreError::ResourceExhausted(_)));
+    assert_eq!(state.preview(request.clone(), at(61), None).unwrap().gate, ActionGate::Allow);
+    assert_eq!(state, before, "preview must not sweep expired waiters");
     let over_cap = step(
         &mut state,
         KernelInput::Request {
-            event: event(
-                2000,
-                thing,
-                &thing_path,
-                &schema("tick@1"),
-                json!({ "n": "over" }),
-                &c.emitter,
-                EventKind::Request {
-                    correlation_id: correlation,
-                    deadline_ms: 60_000,
-                },
-                Provenance::from_origin(Origin::Adapter),
-                None,
-                16,
-            ),
+            event: request,
         },
         at(2),
     );
     assert!(over_cap.is_err(), "the per-principal cap must reject");
+    assert_eq!(over_cap.unwrap_err(), preview_error);
     assert_eq!(state, before, "a cap rejection must leave the state untouched");
 
     // The same correlation_id is still usable once the cap frees up: it was never burned.
@@ -1780,6 +1792,73 @@ fn a_rejected_request_never_burns_its_correlation_id_or_rate_token() {
         at(3),
     )
     .expect("the correlation_id must not have been burned by the rejected attempt");
+}
+
+#[test]
+fn preview_checks_correlation_and_approval_capacity_without_reserving_either() {
+    let c = cast();
+    let mut state = KernelState::new("preview-bus", SEED, t0());
+    let thing = bootstrap(&mut state, &c);
+    state.safety_mut().protect(thing, true).unwrap();
+    let target = path("/zones/alpha/one");
+    step(
+        &mut state,
+        KernelInput::AddGrant {
+            grant: allow(
+                &c.llm,
+                BusAction::Request,
+                GrantTarget::ExactPath(target.clone()),
+                GrantEffect::Allow,
+                31,
+            ),
+        },
+        at(0),
+    )
+    .unwrap();
+    let request = |id: usize, value: usize| {
+        event(
+            id as u128,
+            thing,
+            &target,
+            &schema("tick@1"),
+            json!({ "n": value }),
+            &c.llm,
+            EventKind::Request {
+                correlation_id: CorrelationId(uuid(id as u128)),
+                deadline_ms: 1_000,
+            },
+            Provenance::from_origin(Origin::Adapter),
+            None,
+            16,
+        )
+    };
+    let queue = |event| KernelInput::RequestApproval { event, reason: "Defrost".into() };
+    let cap = totem_core::MAX_PENDING_ASKS_PER_PRINCIPAL;
+    for n in 1..=cap {
+        let event = request(n, n);
+        assert!(matches!(state.preview(event.clone(), at(1), None).unwrap().gate, ActionGate::Ask { explicit: true, .. }));
+        step(&mut state, queue(event), at(1)).unwrap();
+    }
+    assert_eq!(state.pending_ask_count(), cap);
+    let before = state.clone();
+    let reused = request(1, cap + 1);
+    assert_eq!(
+        state.preview(reused.clone(), at(1), None).unwrap_err(),
+        step(&mut state, queue(reused), at(1)).unwrap_err()
+    );
+    let duplicate = request(cap + 1, 1);
+    assert_eq!(
+        state.preview(duplicate.clone(), at(1), None).unwrap_err(),
+        totem_core::CoreError::Denied(totem_core::kernel::ALREADY_WAITING_FOR_APPROVAL.into())
+    );
+    let fresh = request(cap + 1, cap + 1);
+    let error = state.preview(fresh.clone(), at(1), None).unwrap_err();
+    assert!(matches!(error, totem_core::CoreError::ResourceExhausted(_)));
+    assert_eq!(step(&mut state, queue(fresh), at(1)).unwrap_err(), error);
+    assert!(matches!(state.preview(duplicate.clone(), at(2), None).unwrap().gate, ActionGate::Ask { explicit: true, .. }));
+    assert_eq!(state, before, "preview must not expire or reserve approvals");
+    step(&mut state, queue(duplicate), at(2)).unwrap();
+    assert_eq!(state.pending_ask_count(), 1);
 }
 
 #[test]

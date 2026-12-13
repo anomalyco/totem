@@ -40,7 +40,7 @@ use crate::grant::{
 };
 use crate::path::{KnownThing, Path, PathGlob, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{Route, RouteFilter, RouteId, RouteRole};
-use crate::safety::{ActuationInputs, ActuationPlan, HazardClass, SafetyState};
+use crate::safety::{ActionGate, ActuationInputs, ActuationPlan, HazardClass, PolicyRefusal, SafetyState};
 use crate::schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass};
 
 /// Upper bound on any single request deadline to prevent arithmetic overflow (H5).
@@ -2312,6 +2312,14 @@ impl KernelCorrelationRing {
         self.seen.contains(&id)
     }
 
+    pub(crate) fn preview(&self, event: &Event) -> Result<CorrelationId, CoreError> {
+        let id = event.correlation_id().ok_or(CoreError::NotARequest)?;
+        if self.contains(id) {
+            return Err(duplicate_correlation_error(id));
+        }
+        Ok(id)
+    }
+
     /// Returns `false` if `id` was already seen (duplicate correlation_id, H2).
     pub fn insert_unique(&mut self, id: CorrelationId) -> bool {
         if self.contains(id) {
@@ -3575,6 +3583,42 @@ where
     })
 }
 
+/// A duplicate takes precedence over the quota even when the queue is full.
+pub(crate) fn check_ask<'a>(
+    waiting: impl Iterator<Item = &'a GrantAskPayload> + Clone,
+    candidate: &GrantAskPayload,
+) -> Result<(), CoreError> {
+    if same_change_waiting(waiting.clone(), candidate) {
+        return Err(CoreError::Denied(ALREADY_WAITING_FOR_APPROVAL.into()));
+    }
+    let principal = &candidate.principal;
+    check_pending_ask_cap(count_pending_asks(waiting, principal), principal)
+}
+
+/// Finish both previews against the caller's live routes and pending entries.
+/// Only the bus has queue backpressure. Neither preview reserves a slot.
+pub(crate) fn finish_preview(
+    mut plan: ActuationPlan,
+    event: &Event,
+    correlation: CorrelationId,
+    now: DateTime<Utc>,
+    can_dispatch: impl FnOnce() -> Result<bool, CoreError>,
+    can_ask: impl FnOnce(&GrantAskPayload) -> Result<(), CoreError>,
+) -> Result<ActuationPlan, CoreError> {
+    match plan.gate {
+        ActionGate::Allow => {
+            if !can_dispatch()? {
+                plan.gate = ActionGate::Refuse { refusal: PolicyRefusal::NoRoute };
+            }
+        }
+        ActionGate::Ask { ttl_ms, explicit } => {
+            can_ask(&build_ask_payload(Uuid::nil(), event, correlation, now, ttl_ms, "", explicit))?;
+        }
+        ActionGate::Refuse { .. } => {}
+    }
+    Ok(plan)
+}
+
 /// Builds the `grant.ask@1` payload binding an approval to the exact request (C3, BUG-4).
 pub fn build_ask_payload(
     approval_id: Uuid,
@@ -4427,6 +4471,12 @@ fn now_ns(now: DateTime<Utc>) -> u64 {
         .max(0) as u64
 }
 
+struct RequestDispatch {
+    dispatched: Arc<Event>,
+    decisions: Vec<DeliveryDecision>,
+    handler_responders: BTreeSet<PrincipalId>,
+}
+
 struct RequestPlan {
     pre_dispatch_visited: Vec<BusId>,
     withheld: Option<WithheldHops>,
@@ -4586,39 +4636,43 @@ impl KernelState {
         self.clock.tick(now)
     }
 
-    /// Fans `event` out to every route the pure decision selects and reports the per-route
-    /// effects.
-    fn dispatch(
-        &mut self,
-        event: &Arc<Event>,
+    fn deliveries(
+        &self,
+        event: &Event,
         schema: &Schema,
         now: DateTime<Utc>,
         explicit_owner: Option<&PrincipalId>,
-        effects: &mut Vec<KernelEffect>,
-    ) -> usize {
-        let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
-        let routes: Vec<Route> = self.routes.values().cloned().collect();
-        let views: Vec<RouteView<'_>> = routes
-            .iter()
-            .map(|route| RouteView {
-                id: route.id,
-                subscriber: &route.subscriber,
-                subscriber_class: route.subscriber_class,
-                filter: &route.filter,
-                role: route.role,
-            })
-            .collect();
+    ) -> Vec<DeliveryDecision> {
+        let views = self.routes.values().map(|route| RouteView {
+            id: route.id,
+            subscriber: &route.subscriber,
+            subscriber_class: route.subscriber_class,
+            filter: &route.filter,
+            role: route.role,
+        });
         let inputs = FanoutInputs {
             event,
             now,
             schema,
-            thing_mounted_at: mounted_at,
+            thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
         };
-        let mut decisions: Vec<DeliveryDecision> = Vec::new();
+        let mut decisions = Vec::new();
         for_each_request_delivery(&self.grants, views, inputs, explicit_owner, |decision| {
             decisions.push(decision);
         });
+        decisions
+    }
 
+    /// Fans `event` out to every route the pure decision selects and reports the per-route
+    /// effects.
+    fn dispatch(
+        &self,
+        event: &Arc<Event>,
+        schema: &Schema,
+        now: DateTime<Utc>,
+        effects: &mut Vec<KernelEffect>,
+    ) -> usize {
+        let decisions = self.deliveries(event, schema, now, None);
         let delivered = decisions.len();
         for decision in decisions {
             effects.push(KernelEffect::DeliverEvent {
@@ -4638,7 +4692,7 @@ impl KernelState {
     ) {
         if let Some(schema_desc) = self.schemas.get_arc(&event.schema) {
             let shared = Arc::new(event.clone());
-            self.dispatch(&shared, &schema_desc, now, None, effects);
+            self.dispatch(&shared, &schema_desc, now, effects);
         }
         effects.push(KernelEffect::SystemEvent { event });
     }
@@ -4664,7 +4718,7 @@ impl KernelState {
         );
         if let Some(schema_desc) = self.schemas.get_arc(&rejection.schema) {
             let shared = Arc::new(rejection.clone());
-            self.dispatch(&shared, &schema_desc, now, None, effects);
+            self.dispatch(&shared, &schema_desc, now, effects);
             effects.push(KernelEffect::SystemEvent {
                 event: rejection.clone(),
             });
@@ -4843,7 +4897,7 @@ impl KernelState {
         );
         apply_retained_update(&mut self.retained, &original, update);
 
-        self.dispatch(&dispatched, &decision.schema, now, None, effects);
+        self.dispatch(&dispatched, &decision.schema, now, effects);
 
         // H2, C4 & C5: Resolve an awaiting request waiter only if authorized AND the
         // requester is permitted to receive the response.
@@ -4916,7 +4970,44 @@ impl KernelState {
         let descriptor = self.schemas.get_arc(&event.schema);
         let resolved = self.paths.resolve(&event.path);
         let schema = validate_request_shape(&mut event, descriptor, resolved)?;
-        Ok(self.plan_request(&mut event, &schema, now, expected)?.plan)
+        let correlation = self.seen_correlations.preview(&event)?;
+        let plan = self.plan_request(&mut event, &schema, now, expected)?.plan;
+        finish_preview(
+            plan,
+            &event,
+            correlation,
+            now,
+            || Ok(self.prepare_dispatch(&event, &schema, &event.emitter, now)?.is_some()),
+            |candidate| self.check_pending_ask(candidate, now),
+        )
+    }
+
+    // A preview at `now` must see the same slots as a step after its expiry sweep.
+    fn check_pending_ask(&self, candidate: &GrantAskPayload, now: DateTime<Utc>) -> Result<(), CoreError> {
+        let active = self.pending_asks.values().filter(|entry| entry.deadline_at > now);
+        check_ask(active.map(|entry| &entry.ask), candidate)
+    }
+
+    fn prepare_dispatch(
+        &self,
+        event: &Event,
+        schema: &Schema,
+        charged_to: &PrincipalId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<RequestDispatch>, CoreError> {
+        let dispatched = Arc::new(prepare_dispatched_copy(&self.bus_id, event));
+        let owner = self.paths.owner_of(event.thing_id);
+        let decisions = self.deliveries(&dispatched, schema, now, owner.as_ref());
+        let handler_responders = collect_handler_responders(
+            decisions.iter().map(|d| (&self.routes[&d.route_id].subscriber, d.counts_as_handler)),
+        );
+        if handler_responders.is_empty() {
+            return Ok(None);
+        }
+        let active = self.pending_requests.values().filter(|entry| entry.deadline_at > now);
+        let count = count_pending_requests(active.map(|entry| &entry.charged_to), charged_to);
+        check_pending_request_cap(count, charged_to)?;
+        Ok(Some(RequestDispatch { dispatched, decisions, handler_responders }))
     }
 
     fn plan_request(
@@ -5086,23 +5177,19 @@ impl KernelState {
                     explicit,
                 );
 
-                if same_change_waiting(self.pending_asks.values().map(|entry| &entry.ask), &ask) {
-                    self.emit_rejection(
-                        &event,
-                        correlation_id,
-                        RejectionReason::Denied {
-                            detail: ALREADY_WAITING_FOR_APPROVAL.to_string(),
-                        },
-                        now,
-                        effects,
-                    );
-                    return Ok(());
+                match self.check_pending_ask(&ask, now) {
+                    Err(CoreError::Denied(detail)) => {
+                        self.emit_rejection(
+                            &event,
+                            correlation_id,
+                            RejectionReason::Denied { detail },
+                            now,
+                            effects,
+                        );
+                        return Ok(());
+                    }
+                    result => result?,
                 }
-                let active_for_principal = count_pending_asks(
-                    self.pending_asks.values().map(|entry| &entry.ask),
-                    &event.emitter,
-                );
-                check_pending_ask_cap(active_for_principal, &event.emitter)?;
                 self.pending_asks.insert(
                     approval_id,
                     PendingAsk {
@@ -5185,61 +5272,13 @@ impl KernelState {
             }
         }
 
-        let dispatched = Arc::new(prepare_dispatched_copy(&self.bus_id, &event));
-
-        // M4 & H2: Identify eligible request handlers vs passive observers before dispatching.
-        let explicit_owner = self.paths.owner_of(event.thing_id);
-        let routes: Vec<Route> = self.routes.values().cloned().collect();
-        let views: Vec<RouteView<'_>> = routes
-            .iter()
-            .map(|route| RouteView {
-                id: route.id,
-                subscriber: &route.subscriber,
-                subscriber_class: route.subscriber_class,
-                filter: &route.filter,
-                role: route.role,
-            })
-            .collect();
-        let mounted_at = self.paths.mounted_at(dispatched.thing_id, &dispatched.path);
-        let inputs = FanoutInputs {
-            event: &dispatched,
-            now,
-            schema: &schema_desc,
-            thing_mounted_at: mounted_at,
-        };
-        let mut decisions: Vec<DeliveryDecision> = Vec::new();
-        for_each_request_delivery(
-            &self.grants,
-            views,
-            inputs,
-            explicit_owner.as_ref(),
-            |decision| decisions.push(decision),
-        );
-
-        let handler_responders = collect_handler_responders(
-            decisions
-                .iter()
-                .map(|d| (&routes[d.route_index].subscriber, d.counts_as_handler)),
-        );
-
-        if handler_responders.is_empty() {
-            self.emit_rejection(
-                &event,
-                correlation_id,
-                RejectionReason::NoRoute,
-                now,
-                effects,
-            );
+        let Some(RequestDispatch { dispatched, decisions, handler_responders }) =
+            self.prepare_dispatch(&event, &schema_desc, &charged_to, now)?
+        else {
+            self.emit_rejection(&event, correlation_id, RejectionReason::NoRoute, now, effects);
             return Ok(());
-        }
+        };
 
-        // H5: Enforce the per-principal pending request cap and register the waiter BEFORE
-        // dispatching.
-        let active_for_principal = count_pending_requests(
-            self.pending_requests.values().map(|waiter| &waiter.charged_to),
-            &charged_to,
-        );
-        check_pending_request_cap(active_for_principal, &charged_to)?;
         self.changes.dispatch(&event, &self.retained, plan, &charged_to,
             self.grants.current_epoch(&event.emitter), || self.ids.next_uuid())?;
         let asked = AskedOf {
@@ -5515,7 +5554,9 @@ pub fn step(
     // wholesale: only the entries the sweep actually expired are moved into the undo record.
     let is_request = matches!(
         input,
-        KernelInput::Request { .. } | KernelInput::RequestForCaller { .. }
+        KernelInput::Request { .. }
+            | KernelInput::RequestForCaller { .. }
+            | KernelInput::RequestApproval { .. }
     );
     let mut undo = ExpiryUndo {
         ids: state.ids,

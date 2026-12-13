@@ -12,7 +12,11 @@ would only show that the test agrees with itself.
 
 Keep the simulation on the existing isolated `KernelState`. Extract the
 pre-dispatch calculation so previews and submitted requests share ancestry,
-grant, budget and safety decisions. Expose receipt consumption on the pure
+grant, budget and safety decisions. Both preview paths check correlation
+reuse, handler availability, pending capacity and duplicate approvals.
+A preview at virtual time ignores entries the next step would expire,
+without consuming a slot or sweeping state. Only live queues can apply
+backpressure. Expose receipt consumption on the pure
 ledger, including the original path, settings and post-change revision. A
 simulated restore checks that revision in the same single-owner turn as
 dispatch and uses the previous setting's confirmed revision for the next.

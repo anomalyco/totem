@@ -959,40 +959,32 @@ impl EventBus {
         let schema = self.schemas.get_arc(&event.schema);
         let resolved = self.paths.resolve(&event.path);
         let schema = kernel::validate_request_shape(&mut event, schema, resolved)?;
-        let correlation = event.correlation_id().ok_or(CoreError::NotARequest)?;
-        if self.seen_correlations.read().contains(correlation) {
-            return Err(kernel::duplicate_correlation_error(correlation));
-        }
+        let correlation = self.seen_correlations.read().preview(&event)?;
         let charged_to = event.emitter.clone();
         if self.bind_deputy(&mut event, &schema, for_caller)?.is_err() {
             return Err(CoreError::Denied("deputy cannot issue that command".into()));
         }
-        let PreparedRequest { mut plan, now, rate_limits, .. } =
+        let PreparedRequest { plan, now, rate_limits, .. } =
             self.prepare_request(&mut event, &schema, None, budget.as_deref())?;
-        match plan.gate {
-            ActionGate::Allow => {
+        let plan = kernel::finish_preview(
+            plan, &event, correlation, now,
+            || {
                 let dispatched = kernel::prepare_dispatched_copy(&self.bus_id, &event);
                 let (routes, deliveries, _) = self.request_routes(&dispatched, &schema, now);
                 if !routes.iter().zip(deliveries).any(|(route, delivery)|
                     delivery.counts_as_handler && route.queue.would_enqueue(&dispatched)) {
-                    plan.gate = ActionGate::Refuse { refusal: PolicyRefusal::NoRoute };
-                } else {
-                    let pending = self.pending_requests.read();
-                    let active = kernel::count_pending_requests(pending.values().map(|w| &w.charged_to), &charged_to);
-                    kernel::check_pending_request_cap(active, &charged_to)?;
+                    return Ok(false);
                 }
-            }
-            ActionGate::Ask { ttl_ms, .. } => {
-                let candidate = kernel::build_ask_payload(Uuid::nil(), &event, correlation, now, ttl_ms, "", false);
+                let pending = self.pending_requests.read();
+                let active = kernel::count_pending_requests(pending.values().map(|w| &w.charged_to), &charged_to);
+                kernel::check_pending_request_cap(active, &charged_to)?;
+                Ok(true)
+            },
+            |candidate| {
                 let pending = self.pending_asks.read();
-                if kernel::same_change_waiting(pending.values().map(|entry| &entry.ask), &candidate) {
-                    return Err(CoreError::Denied(kernel::ALREADY_WAITING_FOR_APPROVAL.into()));
-                }
-                let active = kernel::count_pending_asks(pending.values().map(|entry| &entry.ask), &event.emitter);
-                kernel::check_pending_ask_cap(active, &event.emitter)?;
-            }
-            ActionGate::Refuse { .. } => {}
-        }
+                kernel::check_ask(pending.values().map(|entry| &entry.ask), candidate)
+            },
+        )?;
         if let (ActionGate::Allow, Some(budget)) = (plan.gate,budget) {
             budget.check_and_record_all(&rate_limits, self.rate_now_ns())
                 .map_err(kernel::rate_limited_error)?;
@@ -1215,19 +1207,17 @@ impl EventBus {
                 let (ask_tx, ask_rx) = oneshot::channel();
                 {
                     let mut pending = self.pending_asks.write();
-                    if kernel::same_change_waiting(pending.values().map(|e| &e.ask), &ask_payload) {
-                        drop(pending);
-                        return Ok(self.emit_synthetic_rejection(
-                            &event,
-                            correlation_id,
-                            RejectionReason::Denied {
-                                detail: kernel::ALREADY_WAITING_FOR_APPROVAL.to_string(),
-                            },
-                        ));
+                    match kernel::check_ask(pending.values().map(|e| &e.ask), &ask_payload) {
+                        Err(CoreError::Denied(detail)) => {
+                            drop(pending);
+                            return Ok(self.emit_synthetic_rejection(
+                                &event,
+                                correlation_id,
+                                RejectionReason::Denied { detail },
+                            ));
+                        }
+                        result => result?,
                     }
-                    let active_for_principal =
-                        kernel::count_pending_asks(pending.values().map(|e| &e.ask), &event.emitter);
-                    kernel::check_pending_ask_cap(active_for_principal, &event.emitter)?;
                     pending.insert(
                         approval_id,
                         PendingAskEntry {
