@@ -214,3 +214,47 @@ dedicated agent whose grants are limited by both the credential and the agent ro
 Revoking the credential ends the stream. `--enable-raw-bus`
 adds technical path, message, access and request tools and their technical resources,
 still at agent permissions. Neither option enables event publication.
+
+### Resuming an MCP event stream
+
+`events/list` describes nine push events and their filters. To open a live stream,
+send `events/stream` without a cursor. Save the `cursor` on each processed
+`notifications/events/event` or `notifications/events/heartbeat`. To resume after
+a cancellation, send a new request in the same stdio session:
+
+```json
+{"jsonrpc":"2.0","id":42,"method":"events/stream","params":{"name":"device.changed","arguments":{"room":"Kitchen"},"cursor":"019abcde123470008000000000000001:0000002a"}}
+```
+
+`notifications/events/active` arrives first. When `truncated` is false, `replayed`
+counts the matching events strictly after the cursor. They arrive in order before
+live events, with the original event IDs, data and cursors and the new subscription
+ID. A replay in progress starts at the supplied cursor, so interruption before the
+first event is safe. When there are no matches the active cursor advances to the
+current head. The stream applies the new filter to the original event labels.
+Sequence numbers can skip because other events share the window.
+
+One scoped hub feed keeps at most 2,048 projected events and 16 MiB of serialized
+event data in memory, even when the last subscription is cancelled. Cursors are
+opaque `<epoch>:<sequence>` strings. A new stdio session, hub disconnect, lag or
+seed overflow breaks continuity. A foreign, invalid, future or evicted position,
+or a matching event older than `maxAgeMs`, also results in `truncated: true` and
+`replayed: 0`. Re-read the relevant resources and continue from the fresh cursor.
+The hub SSE feed itself is live only.
+
+Before replay, the server checks the session's grants again. A changed grant set,
+an unavailable check or delegated access with an unobservable parent scope gives
+a gap instead of cached data. Revocation terminates the stream. Replay never
+reissues commands or resource updates.
+
+`health.alert` and `override.changed` accept `device` and `room` filters:
+
+- `health.alert` reports a new `offline`, `low_battery` (below 15%) or `route_flaps`
+  issue. The last requires an integration to report `route_flaps_24h` on a link
+  quality or signal fact and triggers at three or more. Recovery rearms each alert.
+- `override.changed` reports `acquired` (including renewals) or `expired` when a
+  refreshed hub policy confirms a lease change for the same visible device.
+  `expires_at_ms` uses the hub's monotonic clock. Seeding and replacing a device
+  do not count as lease changes.
+
+`routine.ran` preserves `mode: "active"` or `"shadow"` on both live and replayed events.

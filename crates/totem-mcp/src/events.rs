@@ -61,6 +61,7 @@ const MAX_BACKOFF_MS: u64 = 5_000;
 /// Capacity requested on the live-only hub SSE stream.
 const LIVE_SSE_CAPACITY: usize = 256;
 
+mod alerts;
 mod catalog;
 mod projection;
 mod replay;
@@ -82,6 +83,7 @@ struct StreamSub {
 #[derive(Default)]
 struct Feed {
     replay: Replay,
+    alerts: alerts::Alerts,
     approvals: ApprovalCache,
     seen_paths: HashSet<String>,
 }
@@ -481,9 +483,24 @@ impl EventHub {
                         fetch = Box::pin(self.index.fetch(&self.client));
                         match result {
                             Ok(inventory) => {
+                                // Seed edge detectors before the pending overlay folds
+                                // the early frames into the directory's final state.
+                                if !seeded {
+                                    feed.alerts = alerts::Alerts::default();
+                                    feed.alerts.reconcile(&inventory);
+                                }
                                 let Some(devices) = self.index.publish(&ticket, inventory, &mut pending) else { continue };
                                 expiry = devices.next_expiry();
-                                if !seeded {
+                                if seeded {
+                                    let previous = ticket.labels();
+                                    for change in alerts::override_changes(&previous, &devices) {
+                                        if !self.publish_event(&mut feed.replay, change).await {
+                                            out_closed = true;
+                                            break 'reconnect;
+                                        }
+                                    }
+                                    feed.alerts.reconcile(&devices);
+                                } else {
                                     {
                                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                                         if guard.pump_gen != generation { break 'reconnect; }
@@ -718,6 +735,9 @@ impl EventHub {
         for event in matched_events {
             if !self.publish_event(&mut feed.replay, event).await { return false; }
         }
+        if let Some(alert) = feed.alerts.observe(frame, devices) {
+            if !self.publish_event(&mut feed.replay, alert).await { return false; }
+        }
         let resource_uris = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             matching_resource_uris(&guard.resources, event, is_new_path || identity_changed, devices)
@@ -801,10 +821,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn event_list_exposes_all_seven_push_event_types() {
+    fn event_list_exposes_all_nine_push_event_types() {
         let list = event_types_list();
         let events = list["events"].as_array().expect("events array");
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 9);
         let names: Vec<&str> = events
             .iter()
             .map(|e| e["name"].as_str().expect("name"))

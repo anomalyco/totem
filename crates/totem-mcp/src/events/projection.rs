@@ -55,6 +55,11 @@ pub(super) struct ClassifiedEvent {
 }
 
 enum MatchContext {
+    Subject {
+        path: String,
+        device: String,
+        room: Option<String>,
+    },
     Device {
         path: String,
         device: String,
@@ -79,6 +84,30 @@ enum MatchContext {
 }
 
 impl ClassifiedEvent {
+    pub(super) fn notice(
+        d: &totem_protocol::Device,
+        name: &'static str,
+        id: Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+        mut data: Value,
+    ) -> Self {
+        let event_id = id.to_string();
+        let timestamp = at.to_rfc3339();
+        data["event_id"] = json!(event_id);
+        data["timestamp"] = json!(timestamp);
+        data["path"] = json!(d.path);
+        data["device"] = json!(d.name);
+        data["room"] = json!(d.room);
+        Self {
+            name, event_id, timestamp, data,
+            match_ctx: MatchContext::Subject {
+                path: d.path.to_string(),
+                device: d.name.clone(),
+                room: d.room.clone(),
+            },
+        }
+    }
+
     pub(super) fn matches(&self, filter: &EventFilter) -> bool {
         if self.name != filter.event_name() {
             return false;
@@ -110,6 +139,10 @@ impl ClassifiedEvent {
                         .is_none_or(|s| ev_schema == s || schema_family == s)
             }
             (
+                EventFilter::HealthAlert { device, room }
+                | EventFilter::OverrideChanged { device, room },
+                MatchContext::Subject { path, device: dev_name, room: dev_room },
+            ) | (
                 EventFilter::ButtonPressed { device, room }
                 | EventFilter::MotionDetected { device, room },
                 MatchContext::Device {

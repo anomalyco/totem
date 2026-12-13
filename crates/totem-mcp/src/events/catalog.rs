@@ -9,6 +9,8 @@ pub const EVENT_TYPE_NAMES: &[&str] = &[
     "approval.resolved",
     "routine.ran",
     "integration.status",
+    "health.alert",
+    "override.changed",
 ];
 
 /// Returns the static `events/list` payload (`{ "events": [...] }`).
@@ -29,6 +31,25 @@ pub fn event_types_list() -> Value {
         "description": "Filter by room name."
     });
 
+    let notice = |name: &str, description: &str, extra: Value| {
+        let mut fields = json!({
+            "event_id": {"type":"string"}, "timestamp": {"type":"string"},
+            "path": {"type":"string"}, "device": {"type":"string"}, "room": nullable_string
+        });
+        fields.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let required: Vec<_> = fields.as_object().unwrap().keys().collect();
+        json!({
+            "name": name, "description": description, "delivery": ["push"],
+            "inputSchema": {
+                "type":"object", "properties":{"device":device_filter,"room":room_filter},
+                "additionalProperties":false
+            },
+            "payloadSchema": {
+                "type":"object", "properties":fields, "required":required,
+                "additionalProperties":false
+            }
+        })
+    };
     json!({
         "events": [
             {
@@ -239,12 +260,19 @@ pub fn event_types_list() -> Value {
                     "required": ["event_id", "timestamp", "integration", "name", "state", "message"],
                     "additionalProperties": false
                 }
-            }
+            },
+            notice("health.alert", "A device went offline, dropped below 15% battery or reported frequent route changes.", json!({
+                "issue":{"type":"string","enum":["offline","low_battery","route_flaps"]}
+            })),
+            notice("override.changed", "The hub confirmed a physical control override or its expiry.", json!({
+                "state":{"type":"string","enum":["acquired","expired"]},
+                "expires_at_ms":{"type":"integer","minimum":0}
+            }))
         ]
     })
 }
 
-/// Validated subscription filter for one of the 7 SEP-3415 event types.
+/// Validated subscription filter for a SEP-3415 event type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventFilter {
     DeviceChanged {
@@ -252,6 +280,14 @@ pub enum EventFilter {
         room: Option<String>,
         kind: Option<String>,
         schema: Option<String>,
+    },
+    HealthAlert {
+        device: Option<String>,
+        room: Option<String>,
+    },
+    OverrideChanged {
+        device: Option<String>,
+        room: Option<String>,
     },
     ButtonPressed {
         device: Option<String>,
@@ -279,6 +315,8 @@ impl EventFilter {
     pub fn event_name(&self) -> &'static str {
         match self {
             Self::DeviceChanged { .. } => "device.changed",
+            Self::HealthAlert { .. } => "health.alert",
+            Self::OverrideChanged { .. } => "override.changed",
             Self::ButtonPressed { .. } => "button.pressed",
             Self::MotionDetected { .. } => "motion.detected",
             Self::ApprovalRequested { .. } => "approval.requested",
@@ -374,7 +412,7 @@ fn parse_event_filter(
 ) -> Result<EventFilter, (i32, String)> {
     let allowed: &[&str] = match name {
         "device.changed" => &["device", "room", "kind", "schema"],
-        "button.pressed" | "motion.detected" => &["device", "room"],
+        "button.pressed" | "motion.detected" | "health.alert" | "override.changed" => &["device", "room"],
         "approval.requested" | "approval.resolved" => &["device"],
         "routine.ran" => &["routine"],
         "integration.status" => &["integration"],
@@ -438,6 +476,14 @@ fn parse_event_filter(
             room: opt_str("room")?,
             kind: opt_str("kind")?,
             schema: opt_str("schema")?,
+        }),
+        "health.alert" => Ok(EventFilter::HealthAlert {
+            device: opt_str("device")?,
+            room: opt_str("room")?,
+        }),
+        "override.changed" => Ok(EventFilter::OverrideChanged {
+            device: opt_str("device")?,
+            room: opt_str("room")?,
         }),
         "button.pressed" => Ok(EventFilter::ButtonPressed {
             device: opt_str("device")?,

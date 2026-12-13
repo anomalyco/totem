@@ -9,6 +9,7 @@ pub(super) enum Interruption {
     Revoke,
     Replace,
     Outage,
+    Override,
 }
 
 fn switch_frame(lamp: ThingId, on: bool) -> String {
@@ -30,6 +31,7 @@ fn switch_frame(lamp: ThingId, on: bool) -> String {
 
 pub(super) async fn check_reconnect(interruption: Interruption) {
     let revoke_on_refresh = interruption == Interruption::Replace;
+    let lease = interruption == Interruption::Override;
     let outage = interruption == Interruption::Outage;
     let flood = interruption == Interruption::Revoke;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -136,6 +138,13 @@ pub(super) async fn check_reconnect(interruption: Interruption) {
                                 "readings":{"switch":{"on":true},"power":{"watts":25}},"commands":[{"schema":"switch@1","plan":{
                                     "revision":{"thing_id":thing,"state_rev":1},"hazard":"normal","gate":{"gate":"allow"},
                                     "rate_remaining":null,"active_override":null,"now_ms":1,"clamps":[]}}]}));
+                        }
+                        if lease && before == 2 {
+                            let active = json!({"thing_id":lamp,"started_at_ms":1,"expires_at_ms":300001,"anchor_rev":42});
+                            policies[0]["active_override"] = active.clone();
+                            let plan = &mut policies[0]["commands"][0]["plan"];
+                            plan["active_override"] = active;
+                            plan["now_ms"] = json!(300000);
                         }
                         json!({"devices":devices,"policies":policies})
                     }.to_string();
@@ -396,6 +405,30 @@ pub(super) async fn check_reconnect(interruption: Interruption) {
         warm + 1,
         "reconnect needs a fresh inventory"
     );
+    assert_ne!(reconnected_active["params"]["cursor"], first_active["params"]["cursor"]);
+    assert_eq!(reconnected_active["params"]["replayed"], 0);
+    if lease {
+        let start = replay::open(&mut session,8,json!({"name":"override.changed","arguments":{"device":"Lamp"},
+            "cursor":first_active["params"]["cursor"]})).await;
+        assert_eq!(start["truncated"], true);
+        emit.notify_one();
+        session.wait_for("held policy refresh",report).await;
+        release.notify_one();
+        for state in ["acquired","expired"] {
+            let change = replay::next(&mut session,8).await;
+            assert_eq!(change["data"]["state"],state);
+            assert_eq!(change["data"]["path"],"/home/den/lamp");
+            assert_eq!(change["data"]["expires_at_ms"],300001);
+        }
+        let replay = replay::open(&mut session,9,json!({"name":"override.changed","cursor":start["cursor"]})).await;
+        assert_eq!(replay["replayed"],2);
+        assert_eq!(replay::next(&mut session,9).await["data"]["state"],"acquired");
+        assert_eq!(replay::next(&mut session,9).await["data"]["state"],"expired");
+        revoke.notify_one();
+        session.finish().await;
+        mock_hub.abort();
+        return;
+    }
     emit.notify_one();
     let ev = session
         .wait_for("reconnected event", |m| {
@@ -482,4 +515,9 @@ pub(super) async fn check_reconnect(interruption: Interruption) {
     assert!(!denied.to_string().contains("Lamp"));
     session.finish().await;
     mock_hub.abort();
+}
+
+#[tokio::test]
+async fn override_changes_follow_confirmed_hub_policy_through_expiry() {
+    check_reconnect(Interruption::Override).await;
 }

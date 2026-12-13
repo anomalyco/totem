@@ -60,6 +60,14 @@ impl Inventory {
 
     /// The hub clock is relative to its own boot. Convert only durations.
     pub fn next_expiry(&self) -> Option<tokio::time::Instant> {
+        // Read-only Things have no command plan. Use the same hub's
+        // clock from another plan or ask again if no clock is visible.
+        let now = self.policies.values()
+            .flat_map(|p| &p.commands).map(|c| c.plan.now_ms).max();
+        let overrides = self.policies.values().filter_map(|p| {
+            let lease = p.active_override?;
+            Some(now.map_or(1_000, |now| lease.expires_at_ms.saturating_sub(now)))
+        });
         let ms = self
             .policies
             .values()
@@ -75,6 +83,7 @@ impl Inventory {
                         .map(|lease| lease.expires_at_ms.saturating_sub(plan.now_ms)),
                 }
             })
+            .chain(overrides)
             .min()?;
         tokio::time::Instant::now().checked_add(std::time::Duration::from_millis(ms.max(1)))
     }
@@ -261,7 +270,7 @@ pub(crate) enum State {
 }
 
 impl State {
-    fn labels(&self) -> Arc<Inventory> {
+    pub(crate) fn labels(&self) -> Arc<Inventory> {
         match self {
             Self::Connected(last) | Self::Refreshing(last) => last.clone(),
             _ => Arc::default(),
@@ -526,6 +535,19 @@ mod tests {
         index.invalidate(false);
         index.dirty();
         assert!(matches!(index.read().await, Err(ClientError::Sse(_))));
+    }
+
+    #[test]
+    fn read_only_lease_needs_a_policy_refresh_even_without_a_command_clock() {
+        let sensor = ThingId::mint();
+        let inventory = Inventory::new(serde_json::from_value(json!({
+            "devices": [],
+            "policies":[{"id":sensor.id,"hazard":"normal","commands":[],"active_override":{
+                "thing_id":sensor,"started_at_ms":1,"expires_at_ms":300001,"anchor_rev":3
+            }}]
+        })).unwrap()).unwrap();
+        assert!(inventory.next_expiry().is_some());
+        assert!(Inventory::default().next_expiry().is_none());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! Exercises:
 //! - `initialize` and `server/discover` (2026-07-28) capability negotiation
-//! - `events/list` returning all 7 push event types with strict OpenCode-compatible schemas
+//! - `events/list` returning all 9 push event types with strict OpenCode-compatible schemas
 //! - `events/stream` filtering (`device.changed`, `button.pressed`, `motion.detected`,
 //!   `approval.requested`, `approval.resolved`, `routine.ran`, `integration.status`)
 //! - `notifications/cancelled` stopping delivery cleanly
@@ -316,7 +316,7 @@ async fn initialize_and_discover_advertise_events_and_resource_subscriptions() {
             .ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "events/list", "params": {} }))
             .await;
         let events = listed["result"]["events"].as_array().expect("events array");
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 9);
         let names: Vec<&str> = events.iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(names, EVENT_TYPE_NAMES);
         for ev in events {
@@ -390,7 +390,7 @@ async fn initialize_and_discover_advertise_events_and_resource_subscriptions() {
             }))
             .await;
         assert_eq!(listed["result"]["resultType"], "complete");
-        assert_eq!(listed["result"]["events"].as_array().unwrap().len(), 7);
+        assert_eq!(listed["result"]["events"].as_array().unwrap().len(), 9);
         let catalog = session.ask(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await;
         assert_eq!(catalog["result"]["resultType"],"complete");
         assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(),13);

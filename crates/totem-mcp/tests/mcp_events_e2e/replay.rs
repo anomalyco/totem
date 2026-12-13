@@ -174,3 +174,78 @@ async fn replay_never_uses_grants_superseded_without_an_epoch_bump() {
     session.finish().await;
     hub.shutdown().await;
 }
+#[tokio::test]
+async fn scoped_health_edges_replay_without_duplicate_or_raw_diagnostics() {
+    let hub = TestHub::start().await;
+    for name in [
+        "battery@1",
+        "link_quality@1",
+        "device.health@1",
+        "availability@1",
+    ] {
+        hub.bus
+            .schemas()
+            .register(Schema::new(schema(name), json!({})).with_retained(name != "device.health@1"))
+            .unwrap();
+    }
+    let path = "/home/den/plug";
+    let plug = hub.register_device(
+        path,
+        &["switch@1", "battery@1", "link_quality@1", "availability@1"],
+        "Plug",
+    );
+    let other = hub.register_device("/home/hall/light", &["switch@1", "battery@1"], "Light");
+    let diagnostics = "/adapters/diagnostics/health";
+    let monitor = hub
+        .bus
+        .paths()
+        .register(p(diagnostics), vec![schema("device.health@1")], vec![])
+        .unwrap();
+    hub.emit_fact(plug, path, "switch@1", json!({"on":true}));
+    let mut session = Session::start(McpServer::new(&hub.url, &hub.agent_token));
+    let mut params = json!({"name":"health.alert","arguments":{"device":"Plug"}});
+    let start = open(&mut session, 1, params.clone()).await;
+    hub.emit_fact(other, "/home/hall/light", "battery@1", json!({"level":5}));
+    for level in [15, 14, 13, 15, 12] {
+        hub.emit_fact(plug, path, "battery@1", json!({"level":level}));
+    }
+    for flaps in [1, 3, 4] {
+        hub.emit_fact(
+            plug,
+            path,
+            "link_quality@1",
+            json!({"route_flaps_24h":flaps}),
+        );
+    }
+    for status in ["down", "down", "up"] {
+        hub.emit_fact(plug, path, "availability@1", json!({"status":status}));
+    }
+    for state in ["offline", "offline", "online", "offline"] {
+        hub.emit_fact(monitor,diagnostics,"device.health@1",json!({
+            "subject_path":path,"subject_thing_id":plug.to_string(),"state":state,"last_schema":"private@1"
+        }));
+    }
+    let mut events = Vec::new();
+    for issue in [
+        "low_battery",
+        "low_battery",
+        "route_flaps",
+        "offline",
+        "offline",
+        "offline",
+    ] {
+        let event = next(&mut session, 1).await;
+        assert_eq!(event["data"]["issue"], issue);
+        assert_eq!(event["data"]["path"], path);
+        assert!(!event.to_string().contains("private@1"));
+        events.push(event);
+    }
+    params["cursor"] = start["cursor"].clone();
+    let active = open(&mut session, 2, params).await;
+    assert_eq!(active["replayed"], 6);
+    for event in events {
+        assert_eq!(next(&mut session, 2).await["cursor"], event["cursor"]);
+    }
+    session.finish().await;
+    hub.shutdown().await;
+}
