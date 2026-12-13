@@ -840,6 +840,22 @@ async fn resource_subscribe_emits_updates_and_unsubscribe_stops_them() {
     let directory:Value = serde_json::from_str(reply["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(directory["items"][0]["id"],json!(lamp.id));
 
+    let access = "totem://home/access";
+    session.ask(json!({"jsonrpc":"2.0","id":22,"method":"resources/subscribe","params":{"uri":access}})).await;
+    hub.bus.protect_load(lamp,true).unwrap();
+    let mut expected = vec![detail.as_str(),"totem://home/status","totem://home/devices",access,
+        "totem://devices","totem://device/home/kitchen/lamp","totem://room/kitchen"];
+    while !expected.is_empty() {
+        let msg = session.wait_for("load protection", |m| m["method"] == "notifications/resources/updated").await;
+        let uri = msg["params"]["uri"].as_str().unwrap();
+        let at = expected.iter().position(|&target| target == uri).expect("one update per subscribed resource");
+        expected.remove(at);
+    }
+    let reply = session.ask(json!({"jsonrpc":"2.0","id":23,"method":"resources/read","params":{"uri":detail}})).await;
+    let state:Value = serde_json::from_str(reply["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(state["hazard"],"protected_load","{state}");
+    session.ask(json!({"jsonrpc":"2.0","id":24,"method":"resources/unsubscribe","params":{"uri":access}})).await;
+
     hub.emit_fact(lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": true }));
 
     let mut updated_uris = Vec::new();
@@ -977,7 +993,10 @@ async fn check_reconnect(revoke_on_refresh: bool) {
     let lamp = ThingId::mint();
     let (directory, current) = tokio::sync::watch::channel(Some(lamp));
     let replace = Arc::new(tokio::sync::Notify::new());
-    let gates = (drop_first.clone(), revoke.clone(), device_reads.clone(), submit_count.clone(),
+    let emit = Arc::new(tokio::sync::Notify::new());
+    let fetching = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gates = (emit.clone(),fetching.clone(),release.clone(),drop_first.clone(), revoke.clone(), device_reads.clone(), submit_count.clone(),
         replace.clone(), current);
     let mock_hub = tokio::spawn(async move {
         loop {
@@ -985,7 +1004,7 @@ async fn check_reconnect(revoke_on_refresh: bool) {
                 break;
             };
             let sse_counter = Arc::clone(&sse_counter);
-            let (drop_first, revoke, device_reads, submit_count, replace, current) = gates.clone();
+            let (emit,fetching,release,drop_first, revoke, device_reads, submit_count, replace, current) = gates.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -1018,7 +1037,11 @@ async fn check_reconnect(revoke_on_refresh: bool) {
                             principal("/adapters/sim"),Origin::Adapter);
                         json!({"correlation_id":req.correlation_id(),"outcome":response})
                     } else {
-                        device_reads.fetch_add(1,Ordering::SeqCst);
+                        let before = device_reads.fetch_add(1,Ordering::SeqCst);
+                        if before == 2 && revoke_on_refresh {
+                            fetching.notify_one();
+                            release.notified().await;
+                        }
                         json!({"devices":[{"id":lamp.id,"path":"/home/den/lamp","name":"Lamp","room":"Den",
                             "integration":"sim","kind":"switch","available":true,"summary":"On","state":{"on":true},
                             "capabilities":["switch@1"]}],
@@ -1057,7 +1080,8 @@ async fn check_reconnect(revoke_on_refresh: bool) {
                         return;
                     }
 
-                    // Second connection: emit one live switch event, then revoke the stream.
+                    // Send the live fact only after reconnect has seeded the index.
+                    emit.notified().await;
                     let ev = Event::fact(
                         lamp,
                         p("/home/den/lamp"),
@@ -1118,7 +1142,16 @@ async fn check_reconnect(revoke_on_refresh: bool) {
         .await;
     assert_eq!(first_active["params"]["truncated"], false);
 
+    let discovery = |id, name, arguments| json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":name,"arguments":arguments}});
+    let list = session.ask(discovery(91,"list_devices",json!({}))).await;
+    assert_eq!(list["result"]["isError"],false,"{list}");
     let warm = device_reads.load(Ordering::SeqCst);
+    for request in [discovery(92,"list_devices",json!({})), discovery(93,"get_device",json!({"device":"Lamp"}))] {
+        let result = session.ask(request).await;
+        assert_eq!(result["result"]["isError"],false,"{result}");
+    }
+    assert_eq!(device_reads.load(Ordering::SeqCst),warm,"warm discovery fetched the directory");
     for id in 11..14 {
         let reply = session.ask(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
             "name":"control_device","arguments":{"device":lamp.id,"action":"turn_on"}}})).await;
@@ -1126,6 +1159,7 @@ async fn check_reconnect(revoke_on_refresh: bool) {
     }
     assert_eq!(submit_count.load(Ordering::SeqCst),3);
     assert_eq!(device_reads.load(Ordering::SeqCst), warm,"control fetched the directory");
+    eprintln!("warm reads=2 controls=3 preflight directory requests={}",device_reads.load(Ordering::SeqCst)-warm);
     drop_first.notify_one();
 
     // 2. While the first SSE drops and reconnects, stdio ping still answers immediately!
@@ -1149,24 +1183,30 @@ async fn check_reconnect(revoke_on_refresh: bool) {
         .await;
     assert_eq!(reconnected_active["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
 
+    assert_eq!(device_reads.load(Ordering::SeqCst),warm+1,"reconnect needs a fresh inventory");
+    emit.notify_one();
     let ev = session
         .wait_for("reconnected event", |m| m["method"] == "notifications/events/event")
         .await;
     assert_eq!(ev["params"]["data"]["path"], "/home/den/lamp");
 
-    assert_eq!(device_reads.load(Ordering::SeqCst),warm+1,"reconnect needs a fresh inventory");
     if revoke_on_refresh {
+        // Hold a pre-replacement GET. A second frame must still be drained,
+        // and the old response cannot release the next reader.
+        tokio::time::timeout(IO_TIMEOUT, fetching.notified()).await.unwrap();
         let replacement = lamp.mint_replacement();
         directory.send_replace(Some(replacement));
         replace.notify_one();
         session.wait_for("replacement", |m| m["method"] == "notifications/events/event"
             && m["params"]["data"]["state"]["on"] == false).await;
         assert_eq!(device_reads.load(Ordering::SeqCst), warm + 2);
+        release.notify_one();
         let control = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
             "name":"control_device","arguments":{"device":"Lamp","action":"turn_on"}}});
         let reply = session.ask(control(41)).await;
         assert_eq!(reply["result"]["isError"], false, "{reply}");
 
+        assert_eq!(device_reads.load(Ordering::SeqCst), warm + 3);
         // Another replacement, this time before any SSE report. The failed
         // change must not be replayed automatically against new hardware.
         directory.send_replace(Some(replacement.mint_replacement()));
@@ -1175,7 +1215,7 @@ async fn check_reconnect(revoke_on_refresh: bool) {
         assert_eq!(submit_count.load(Ordering::SeqCst), 4);
         let reply = session.ask(control(43)).await;
         assert_eq!(reply["result"]["isError"], false, "{reply}");
-        assert_eq!(device_reads.load(Ordering::SeqCst), warm + 3);
+        assert_eq!(device_reads.load(Ordering::SeqCst), warm + 4);
         directory.send_replace(None);
     }
     revoke.notify_one();

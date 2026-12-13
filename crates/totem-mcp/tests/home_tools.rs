@@ -467,16 +467,16 @@ async fn preview_is_pure_and_the_hub_coalesces_retries() {
     assert_eq!(replay.1["outcome"],"applied");
     assert!(home.received.try_recv().is_err());
     home.bus.protect_load(home.lamp,true).unwrap();
+    for dry_run in [true,false] {
+        let (_,refusal) = call(&agent,"control_device",json!({"device":"ceiling lamp","action":"turn_off","dry_run":dry_run})).await;
+        assert_eq!(refusal["reason"],"protected_load_requires_approval","{refusal}");
+    }
     let (_,detail) = call(&agent,"get_device",json!({"device":LAMP})).await;
     assert_eq!(detail["hazard"],"protected_load");
     assert_eq!(detail["can"],json!([]));
     assert!(detail["capabilities"].as_array().is_some_and(|caps|!caps.is_empty() && caps.iter().all(|c| c["gate"]=="ask")));
     let (_,critical) = call(&agent,"get_device",json!({"device":DOOR})).await;
     assert_eq!(critical["capabilities"],json!([]));
-    for dry_run in [true,false] {
-        let (_,refusal) = call(&agent,"control_device",json!({"device":"ceiling lamp","action":"turn_off","dry_run":dry_run})).await;
-        assert_eq!(refusal["reason"],"protected_load_requires_approval","{refusal}");
-    }
     assert_eq!(home.bus.pending_ask_count(),0);
     assert!(home.received.try_recv().is_err());
 }

@@ -1160,7 +1160,7 @@ impl McpServer {
     ) -> Sent {
         // Ensure the SSE watcher for `grant.ask@1` is connected and resolve our
         // exact authenticated principal before submitting the request.
-        if let Err(err) = self.index.read(false).await { return Sent::from_error(err); }
+        if let Err(err) = self.index.read().await { return Sent::from_error(err); }
         let my_principal = self.authenticated.get().map(|(principal,_)|principal.clone());
         let mut ask_rx = self.index.asks.subscribe();
 
@@ -1230,14 +1230,14 @@ impl McpServer {
     /// Refresh through the sole SSE writer. Never repeat a command against
     /// the replacement: the caller chose the original device.
     async fn device_replaced(&self) -> Value {
-        let _ = self.index.read(true).await;
+        self.index.dirty();
         tool_error(&json!({"status":"device_replaced","message":"This device has changed. Check the device directory."}))
     }
 
     async fn exec_hub_status(&self, id: Value) -> JsonRpcResponse {
         let (hub, integrations, waiting, rooms, inventory) = match tokio::try_join!(
             self.client.hub(), self.client.list_integrations(), self.client.list_approvals(),
-            self.client.list_rooms(), self.index.read(true)
+            self.client.list_rooms(), self.index.read()
         ) {
             Ok(data) => data,
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
@@ -1284,7 +1284,7 @@ impl McpServer {
     /// Resolves the friendly name and kind of a device targeted by `send_device_request`,
     /// falling back to the path words and schema-inferred kind if the device is not listed.
     async fn target_name_and_kind(&self, path: &Path, schema: &SchemaName) -> (String, DeviceKind) {
-        if let Ok(list) = self.index.read(false).await {
+        if let Ok(list) = self.index.read().await {
             if let Some(device) = list.get(path.as_str()) {
                 return (device.name.clone(), effective_kind(device.kind, schema.as_str()));
             }
@@ -1315,7 +1315,7 @@ impl McpServer {
                 }
             }
         }
-        let result = match self.index.read(true).await {
+        let result = match self.index.read().await {
             Ok(inventory) => match inventory.page(&filter) {
                 Ok(page) => tool_ok(&page),
                 Err(err) => tool_error(&err),
@@ -1329,7 +1329,7 @@ impl McpServer {
         let Some(query) = args.get("device").and_then(Value::as_str).filter(|_|args.as_object().is_some_and(|m|m.len()==1)) else {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a device id, path or name.", None);
         };
-        let result = match self.index.read(true).await {
+        let result = match self.index.read().await {
             Ok(inventory) => match discovery::resolve(&inventory.devices, query) {
                 Ok(d) => tool_ok(&inventory.detail(d)),
                 Err(err) => tool_error(&err),
@@ -1373,16 +1373,10 @@ impl McpServer {
                 );
             }
         };
-        let mut inventory = match self.index.read(false).await {
+        let inventory = match self.index.read().await {
             Ok(list) => list,
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
-        if matches!(discovery::resolve(&inventory.devices, &parsed.device), Err(McpError {code:McpErrorCode::UnknownDevice, ..})) {
-            inventory = match self.index.read(true).await {
-                Ok(list) => list,
-                Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
-            };
-        }
         let only = &inventory.devices;
         let device = match discovery::resolve(only, &parsed.device) {
             Ok(device) => device.clone(),
@@ -1431,8 +1425,12 @@ impl McpServer {
         let device_json = json!({ "id": device.id, "name": device.name, "room": device.room });
         if parsed.dry_run && !plan.is_toggle() {
             let result = match self.client.preview_request(&request).await {
-                Ok(gate) if gate.revision.thing_id.id == device.id =>
-                    outcomes::preview(&gate,&request,&device,&action,&plan.doing),
+                Ok(gate) if gate.revision.thing_id.id == device.id => {
+                    if inventory.policy(&device).is_some_and(|p| p.hazard != gate.hazard || p.active_override != gate.active_override) {
+                        self.index.dirty();
+                    }
+                    outcomes::preview(&gate,&request,&device,&action,&plan.doing)
+                }
                 Ok(_) => self.device_replaced().await,
                 Err(err) => self.client_err(&err),
             };
@@ -1701,7 +1699,7 @@ impl McpServer {
     /// Names devices by path: the name the hub has for it now, else words from its path (a
     /// device no longer in the hub has no name there).
     async fn device_namer(&self) -> impl Fn(&str) -> String {
-        let inventory = self.index.read(false).await.unwrap_or_default();
+        let inventory = self.index.read().await.unwrap_or_default();
         move |path: &str| {
             inventory.get(path)
                 .map(|device| device.name.clone())
@@ -1719,7 +1717,7 @@ impl McpServer {
         let Ok(filter) = serde_json::from_value::<SceneFilter>(args) else {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a room name and a boolean include_members.", None);
         };
-        let inventory = match self.index.read(false).await {
+        let inventory = match self.index.read().await {
             Ok(list) => list,
             Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
         };
@@ -1897,7 +1895,7 @@ impl McpServer {
             ResourceUri::HomeRoutines | ResourceUri::Routines => self.exec_list_routines(id.clone(),json!({})).await,
             ResourceUri::Scenes => self.exec_list_scenes(id.clone(),json!({"include_members":true})).await,
             ResourceUri::Room(name) => {
-                let Ok((inventory, rooms)) = tokio::try_join!(self.index.read(true),self.client.list_rooms()) else {
+                let Ok((inventory, rooms)) = tokio::try_join!(self.index.read(),self.client.list_rooms()) else {
                     return JsonRpcResponse::err(id, ERR_INTERNAL, "The room could not be read.",None);
                 };
                 let Found::One(room) = find::find_room(&rooms.rooms,&name) else {
@@ -1919,7 +1917,7 @@ impl McpServer {
                 JsonRpcResponse::ok(id.clone(),tool_ok(&json!({"spec":spec,"last_run":data["runs"][&wanted]})))
             }
             ResourceUri::Device(_) | ResourceUri::DeviceId(_) => {
-                let Ok(inventory) = self.index.read(true).await else {
+                let Ok(inventory) = self.index.read().await else {
                     return JsonRpcResponse::err(id,ERR_INTERNAL,"The device could not be read.",None);
                 };
                 let device = inventory.devices.iter().find(|d| match &parsed {
@@ -1933,7 +1931,7 @@ impl McpServer {
                 JsonRpcResponse::ok(id.clone(),tool_ok(&inventory.detail(d)))
             }
             ResourceUri::Access => {
-                let Ok((access,inventory)) = tokio::try_join!(self.client.list_grants(),self.index.read(true)) else {
+                let Ok((access,inventory)) = tokio::try_join!(self.client.list_grants(),self.index.read()) else {
                     return JsonRpcResponse::err(id,ERR_INTERNAL,"The assistant's access could not be read.",None);
                 };
                 let mut gates = std::collections::BTreeSet::new();

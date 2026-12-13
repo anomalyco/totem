@@ -1093,29 +1093,15 @@ impl EventHub {
                     }
                 }
             }
-            let mut devices = self.index.publish(&self.client).await;
-            if self.index.revoked() {
-                self.terminate_all_streams("This assistant's access was revoked.",None).await;
-                break;
-            }
+            self.index.dirty();
+            let mut fetch = Box::pin(self.index.fetch(&self.client));
+            let mut devices = Arc::new(Inventory::default());
+            let mut lagged = false;
+            let mut seeded = false;
+            let mut early = VecDeque::<Box<EventFrame>>::new();
+            let mut expiry = None;
             seen_paths.clear();
-            seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
             let mut approvals = ApprovalCache::default();
-
-            {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.pump_gen != generation {
-                    break;
-                }
-                guard.pump_connected = true;
-            }
-            backoff_ms = INITIAL_BACKOFF_MS;
-            reported_outage = false;
-
-            if !self.flush_pending_active().await {
-                out_closed = true;
-                break;
-            }
 
             let mut heartbeat = tokio::time::interval(Duration::from_millis(self.heartbeat_ms));
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1130,20 +1116,78 @@ impl EventHub {
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => break 'reconnect,
-                    () = self.index.refresh.notified() => {
-                        devices = self.index.publish(&self.client).await;
-                        if self.index.revoked() {
-                            self.terminate_all_streams("This assistant's access was revoked.",None).await;
-                            break 'reconnect;
+                    (ticket, result) = &mut fetch => {
+                        fetch = Box::pin(self.index.fetch(&self.client));
+                        match result {
+                            Ok(inventory) => {
+                                let Some(next) = self.index.publish(&ticket,inventory,&devices) else { continue };
+                                devices = next;
+                                expiry = devices.next_expiry();
+                                if !seeded {
+                                    {
+                                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        if guard.pump_gen != generation { break 'reconnect; }
+                                        guard.pump_connected = true;
+                                    }
+                                    seeded = true;
+                                    backoff_ms = INITIAL_BACKOFF_MS;
+                                    reported_outage = false;
+                                    seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
+                                    if !self.flush_pending_active().await {
+                                        out_closed = true;
+                                        break 'reconnect;
+                                    }
+                                    while let Some(frame) = early.pop_front() {
+                                        if !self.dispatch_frame(&frame,&mut devices,&mut approvals,&mut seen_paths).await {
+                                            out_closed = true;
+                                            break 'reconnect;
+                                        }
+                                    }
+                                }
+                                if lagged {
+                                    lagged = false;
+                                    if !self.send_lagged_active().await {
+                                        out_closed = true;
+                                        break 'reconnect;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if let Some((message,reason)) = fatal_auth_error(&err) {
+                                    self.terminate_all_streams(message,reason).await;
+                                    break 'reconnect;
+                                }
+                                if !self.notify_transient_disconnect("Cannot load the device directory. Reconnecting.").await {
+                                    out_closed = true;
+                                    break 'reconnect;
+                                }
+                                reported_outage = true;
+                                let wait = Duration::from_millis(backoff_ms);
+                                backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+                                tokio::select! {
+                                    _ = stop_rx.changed() => break 'reconnect,
+                                    () = tokio::time::sleep(wait) => continue 'reconnect,
+                                }
+                            }
                         }
                     }
-                    () = self.wake_pump.notified() => {
+                    () = async {
+                        match expiry {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        expiry = None;
+                        self.index.dirty();
+                        if !self.notify_policy(None,&devices).await { break 'reconnect; }
+                    }
+                    () = self.wake_pump.notified(), if seeded => {
                         if !self.flush_pending_active().await {
                             out_closed = true;
                             break 'reconnect;
                         }
                     }
-                    _ = heartbeat.tick() => {
+                    _ = heartbeat.tick(), if seeded => {
                         if !self.flush_pending_active().await {
                             out_closed = true;
                             break 'reconnect;
@@ -1156,6 +1200,25 @@ impl EventHub {
                     maybe_msg = stream.next_message() => {
                         match maybe_msg {
                             Some(Ok(SseMessage::Event(frame))) => {
+                                // Forward asks immediately, even during a slow
+                                // refresh. Buffer only until initial naming is ready.
+                                let event = &frame.event;
+                                if event.schema == SchemaName::grant_ask() {
+                                    if let Ok(ask) = serde_json::from_value::<GrantAskPayload>(event.payload.clone()) {
+                                        let _ = self.index.asks.send(ask);
+                                    }
+                                }
+                                if matches!(event.kind,EventKind::Fact) && affects_inventory(event) {
+                                    self.index.dirty();
+                                }
+                                if !seeded {
+                                    if early.len() == LIVE_SSE_CAPACITY {
+                                        early.pop_front();
+                                        lagged = true;
+                                    }
+                                    early.push_back(frame);
+                                    continue;
+                                }
                                 if !self.flush_pending_active().await {
                                     out_closed = true;
                                     break 'reconnect;
@@ -1173,16 +1236,14 @@ impl EventHub {
                                 break 'reconnect;
                             }
                             Some(Ok(SseMessage::Control(StreamControl::Lagged { .. }))) => {
-                                self.index.invalidate(false);
-                                devices = self.index.publish(&self.client).await;
-                                if self.index.revoked() {
-                                    self.terminate_all_streams("This assistant's access was revoked.", None).await;
-                                    break 'reconnect;
-                                }
-                                if !self.send_lagged_active().await {
-                                    out_closed = true;
-                                    break 'reconnect;
-                                }
+                                devices = Arc::default();
+                                approvals = ApprovalCache::default();
+                                lagged = true;
+                                self.index.dirty();
+                            }
+                            Some(Ok(SseMessage::Control(StreamControl::DevicePolicyChanged { id }))) => {
+                                self.index.dirty();
+                                if !self.notify_policy(id,&devices).await { break 'reconnect; }
                             }
                             Some(Ok(SseMessage::Control(_))) => {}
                             Some(Err(_)) | None => {
@@ -1229,6 +1290,23 @@ impl EventHub {
         guard.shutdown || self.index.revoked()
     }
 
+    async fn notify_policy(&self,id:Option<Uuid>,devices:&Inventory) -> bool {
+        let uris: Vec<_> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.resources.iter().filter(|uri| match uri {
+                ResourceUri::DeviceId(target) => id.is_none_or(|id| id == *target),
+                ResourceUri::Device(path) => id.is_none_or(|id| devices.get(path.as_str()).is_some_and(|d|d.id == id)),
+                ResourceUri::Directory | ResourceUri::Devices | ResourceUri::Status |
+                    ResourceUri::Access | ResourceUri::Room(_) => true,
+                _ => false,
+            }).map(ResourceUri::as_uri).collect()
+        };
+        for uri in uris {
+            if !self.send_notification("notifications/resources/updated",json!({"uri":uri})).await {return false;}
+        }
+        true
+    }
+
     async fn dispatch_frame(
         &self,
         frame: &EventFrame,
@@ -1255,11 +1333,6 @@ impl EventHub {
         let path_str = event.path.as_str();
         if seen_paths.len() >= MAX_DEVICES { seen_paths.clear(); }
         let is_new_path = seen_paths.insert(path_str.to_owned());
-        if event.schema == SchemaName::grant_ask() {
-            if let Ok(ask) = serde_json::from_value::<GrantAskPayload>(event.payload.clone()) {
-                let _ = self.index.asks.send(ask);
-            }
-        }
         let schema_family = event.schema.family();
 
         if schema_family == "device.health" {
@@ -1270,20 +1343,15 @@ impl EventHub {
         // reports or commands using the previous occupant's identity.
         let identity_changed = !is_non_device_path(path_str)
             && devices.get(path_str).is_none_or(|d| d.id != event.thing_id.id);
-        let is_device_meta_update = matches!(schema_family, "name" | "room" | "rooms")
-            || schema_family.starts_with("thing.") || schema_family.starts_with("schema.")
-            || schema_family.starts_with("room.")
-            || schema_family.starts_with("home.layout");
-        if is_device_meta_update || identity_changed {
-            *devices = self.index.publish(&self.client).await;
-        }
-
         if self.index.revoked() {
             self.terminate_all_streams("This assistant's access was revoked.",None).await;
             return false;
         }
         let matched_events = if schema_family == "device.health" {
             Vec::new()
+        } else if identity_changed {
+            // Never label a replacement using the previous occupant's name.
+            classify_event(frame, &Inventory::default(), approvals)
         } else { classify_event(frame, devices, approvals) };
         let (stream_deliveries, resource_uris) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1929,6 +1997,14 @@ fn extract_motion_detected(family: &str, payload: &Value) -> Option<bool> {
         "camera.status" => payload.get("motion_detected").and_then(Value::as_bool),
         _ => None,
     }
+}
+
+fn affects_inventory(event: &Event) -> bool {
+    let family = event.schema.family();
+    matches!(family, "name" | "room" | "rooms" | "adapter.health")
+        || family.starts_with("thing.") || family.starts_with("schema.")
+        || family.starts_with("room.") || family.starts_with("home.layout")
+        || (!is_non_device_path(event.path.as_str()) && !is_internal_schema(family) && family != "device.health")
 }
 
 fn is_non_device_path(path: &str) -> bool {
