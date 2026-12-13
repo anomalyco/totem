@@ -4,7 +4,18 @@ use crate::{SchemaName, ThingRecord};
 use serde::{Deserialize, Serialize};
 
 #[derive(
-    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, utoipa::ToSchema,
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum HazardClass {
@@ -98,7 +109,9 @@ impl ValueClamp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema, thiserror::Error)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema, thiserror::Error,
+)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum PolicyRefusal {
     #[error("grant denied")]
@@ -187,6 +200,7 @@ pub struct SafetyState {
     protected: BTreeSet<ThingId>,
     emergency: Option<EmergencyShutoff>,
     rules: &'static [NumericRule],
+    external_text: &'static [(&'static str, &'static str)],
     strict_taint: bool,
 }
 
@@ -203,9 +217,27 @@ pub struct ActuationInputs<'a> {
 }
 
 impl SafetyState {
-    pub fn install(&mut self, rules: &'static [NumericRule]) {
+    pub fn install(
+        &mut self,
+        rules: &'static [NumericRule],
+        external_text: &'static [(&'static str, &'static str)],
+    ) {
+        self.external_text = external_text;
         self.rules = rules;
         self.strict_taint = true;
+    }
+
+    pub(crate) fn mark_external(&self, event: &mut Event) {
+        if matches!(
+            event.kind,
+            crate::EventKind::Fact | crate::EventKind::Response { .. }
+        ) {
+            event.provenance.tainted_by_external |=
+                self.external_text.iter().any(|&(family, field)| {
+                    event.schema.family() == family
+                        && event.payload.get(field).is_some_and(Value::is_string)
+                });
+        }
     }
 
     pub fn set_emergency(&mut self, command: Option<EmergencyShutoff>) {
@@ -459,7 +491,9 @@ impl SafetyState {
 
 pub(crate) fn validate_reason(reason: &str) -> Result<(), CoreError> {
     if reason.trim().is_empty() || reason.len() > 512 || reason.chars().any(char::is_control) {
-        return Err(CoreError::Denied("provide a short, single-line reason for approval".into()));
+        return Err(CoreError::Denied(
+            "provide a short, single-line reason for approval".into(),
+        ));
     }
     Ok(())
 }

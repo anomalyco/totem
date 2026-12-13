@@ -197,6 +197,13 @@ impl AdapterContext {
         self.bus.grants().critical_rule(principal) == Some(crate::grant::CriticalRule::AskFirst)
     }
 
+    /// Whether an ordinary command will wait for approval. A deputy's
+    /// requester is derived from the causal parent, as in live dispatch.
+    pub fn would_ask(&self, mut event: Event, for_caller: bool) -> bool {
+        event.emitter = self.principal().clone();
+        self.bus.would_ask(event, for_caller)
+    }
+
     /// Whether the state the hub holds for the Thing at `path` is the Thing's own word: its
     /// reports show every change handed to it (decision 0013).
     /// `false` for a path that names no Thing. Read-only.

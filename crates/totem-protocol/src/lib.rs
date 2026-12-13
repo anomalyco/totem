@@ -18,7 +18,7 @@ pub mod integration_admin;
 pub use integration_admin::*;
 pub mod error_logs;
 pub use error_logs::*;
-pub use totem_core::safety;
+pub mod safety;
 pub mod rooms;
 pub use rooms::*;
 

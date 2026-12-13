@@ -4669,7 +4669,7 @@ impl KernelState {
 
     fn step_emit(
         &mut self,
-        event: Event,
+        mut event: Event,
         physical: bool,
         now: DateTime<Utc>,
         effects: &mut Vec<KernelEffect>,
@@ -4697,6 +4697,7 @@ impl KernelState {
         // Invariant 1: the owner-fact rule needs the Thing's registered owner, if any.
         let thing_owner = self.paths.owner_of(event.thing_id);
 
+        self.safety.mark_external(&mut event);
         let mut decision = decide_emit(
             &self.grants,
             EmitInputs {

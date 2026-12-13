@@ -61,6 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr: SocketAddr = bind_raw.parse()?;
 
     let bus = EventBus::new("totem-local");
+    totem_protocol::safety::install(&bus);
     let root = PrincipalId::root();
 
     // Bootstrap root principal grants (even root is governed by GrantTable).

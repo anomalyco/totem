@@ -52,13 +52,10 @@ pub enum AskedBy {
     Scene(String),
 }
 
-/// Whether `request`, sent as `requester`, waits for a person: it changes a protected kind,
-/// `requester` must ask first (the routines engine itself, or a family member it acts for),
-/// and it does not follow from an assistant (that is refused, never asked).
+/// Ask the same planner that will send the request, including its actual
+/// caller, current budget, hazard, provenance and any active override.
 pub fn would_ask(ctx: &AdapterContext, request: &Event, requester: &PrincipalId) -> bool {
-    ctx.is_protected_schema(&request.schema)
-        && ctx.asks_first(requester)
-        && !request.provenance.llm_derived
+    ctx.would_ask(request.clone(), requester != ctx.principal())
 }
 
 /// Lets `request` wait [`APPROVAL_WAIT_MS`] for a person.

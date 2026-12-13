@@ -388,8 +388,8 @@ impl EventBus {
     }
 
     /// Host-only classification. These methods are not exposed on adapter sessions.
-    pub fn install_safety(&self, rules: &'static [NumericRule]) {
-        self.changes.write().safety.install(rules);
+    pub fn install_safety(&self, rules: &'static [NumericRule], external_text: &'static [(&'static str, &'static str)]) {
+        self.changes.write().safety.install(rules, external_text);
     }
 
     pub fn set_emergency_shutoff(&self, command: Option<EmergencyShutoff>) {
@@ -640,9 +640,10 @@ impl EventBus {
         self.report(event, false)
     }
 
-    pub(crate) fn report(&self, event: Event, physical: bool) -> Result<EventId, CoreError> {
+    pub(crate) fn report(&self, mut event: Event, physical: bool) -> Result<EventId, CoreError> {
         // Everything rejectable without state is rejected before a single guard is taken.
         kernel::precheck_emit(&event)?;
+        self.changes.read().safety.mark_external(&mut event);
 
         let schema_desc = self.schemas.get_arc(&event.schema);
         let resolved_id = self.paths.resolve(&event.path);
@@ -860,6 +861,53 @@ impl EventBus {
         Ok(plan)
     }
 
+    /// A deputy can only preview what it could actually send for its caller.
+    pub(crate) fn would_ask(&self, mut event: Event, for_caller: bool) -> bool {
+        let schema = self.schemas.get_arc(&event.schema);
+        let resolved = self.paths.resolve(&event.path);
+        let Ok(schema) = kernel::validate_request_shape(&mut event, schema, resolved) else { return false };
+        if !matches!(self.bind_deputy(&mut event, &schema, for_caller), Ok(Ok(()))) {
+            return false;
+        }
+        self.prepare_request(&mut event, &schema, None)
+            .is_ok_and(|request| request.plan.admission(false) == Ok(true))
+    }
+
+    fn bind_deputy(&self, event: &mut Event, schema_desc: &Schema, for_caller: bool)
+        -> Result<Result<(), RejectionReason>, CoreError> {
+        // Decision 0008: a deputy sends for the one who asked it, or not at all.
+        let caller = if for_caller {
+            let parent = event
+                .causality
+                .caused_by
+                .and_then(|id| self.causality_ring.read().get(id).cloned());
+            Some(kernel::caller_to_act_for(
+                self.grants.acts_for_callers(&event.emitter),
+                &event.emitter,
+                event,
+                parent.as_ref(),
+            )?)
+        } else {
+            None
+        };
+
+        if let Some(caller) = caller {
+            let (_, deputy_class) = self.principal_view(&event.emitter);
+            let deputy_inputs = kernel::RequestGrantInputs {
+                emitter_class: kernel::principal_subscriber_class(deputy_class),
+                schema: schema_desc,
+                thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
+                now: Utc::now(),
+            };
+            if let Err(reason) = kernel::deputy_permits(&self.grants, deputy_inputs, event) {
+                return Ok(Err(reason));
+            }
+            event.emitter = caller;
+        }
+
+        Ok(Ok(()))
+    }
+
     fn prepare_request(&self, event: &mut Event, schema_desc: &Schema, expected: Option<StateRevision>)
         -> Result<PreparedRequest, CoreError> {
         // C4 & M3: Causality loop check + bus-stamped provenance & hop_count.
@@ -957,22 +1005,8 @@ impl EventBus {
             _ => return Err(CoreError::NotARequest),
         };
 
-        // Decision 0008: a deputy sends for the one who asked it, or not at all.
-        let caller = if for_caller {
-            let parent = event
-                .causality
-                .caused_by
-                .and_then(|id| self.causality_ring.read().get(id).cloned());
-            Some(kernel::caller_to_act_for(
-                self.grants.acts_for_callers(&event.emitter),
-                &event.emitter,
-                &event,
-                parent.as_ref(),
-            )?)
-        } else {
-            None
-        };
-
+        let charged_to = event.emitter.clone();
+        let deputy = self.bind_deputy(&mut event, &schema_desc, for_caller)?;
         // H2: Reject duplicate correlation_ids.
         if !self.seen_correlations.write().insert_unique(correlation_id) {
             return Err(kernel::duplicate_correlation_error(correlation_id));
@@ -980,19 +1014,9 @@ impl EventBus {
         // From here until it ends, this is a change in flight to the Thing (decision 0013).
         let _change = ChangeGuard::start(self, event.thing_id);
 
-        let charged_to = event.emitter.clone();
-        if let Some(caller) = caller {
-            let (_, deputy_class) = self.principal_view(&event.emitter);
-            let deputy_inputs = kernel::RequestGrantInputs {
-                emitter_class: kernel::principal_subscriber_class(deputy_class),
-                schema: &schema_desc,
-                thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
-                now: Utc::now(),
-            };
-            if let Err(reason) = kernel::deputy_permits(&self.grants, deputy_inputs, &event) {
-                return Ok(self.emit_synthetic_rejection(&event, correlation_id, reason));
-            }
-            event.emitter = caller;
+
+        if let Err(reason) = deputy {
+            return Ok(self.emit_synthetic_rejection(&event, correlation_id, reason));
         }
 
         let start = Instant::now();
