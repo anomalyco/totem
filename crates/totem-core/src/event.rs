@@ -83,6 +83,8 @@ impl fmt::Display for BusId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
+    /// A local control reported by the owning adapter through its dedicated context.
+    PhysicalControl,
     /// Directly initiated by a verified human principal.
     Human,
     /// Initiated by a deterministic adapter or flow.

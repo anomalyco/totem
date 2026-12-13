@@ -84,7 +84,7 @@ impl PeerTrustPolicy {
                     Origin::ExternalUntrusted => Origin::ExternalUntrusted,
                     Origin::LlmDerived => Origin::LlmDerived,
                     Origin::Human if self.allow_human_origin => Origin::Human,
-                    Origin::Human | Origin::Adapter => Origin::Adapter,
+                    Origin::PhysicalControl | Origin::Human | Origin::Adapter => Origin::Adapter,
                 };
                 Provenance::derive(incoming, effective_origin)
             }

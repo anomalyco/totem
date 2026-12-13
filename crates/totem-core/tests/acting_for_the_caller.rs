@@ -371,3 +371,16 @@ fn the_pure_core_sends_a_deputys_request_as_the_one_who_asked() {
     let effects = step(&mut state, KernelInput::RequestForCaller { actor: engine.clone(), event: change(heater, "/home/heater", "heater@1", 3) }, t(4)).unwrap();
     assert!(delivered_by(&effects).is_empty(), "{effects:?}");
 }
+
+#[tokio::test]
+async fn protected_scene_member_never_borrows_the_engines_authority() {
+    let mut hub = hub();
+    hub.bus.grants().allow_acting_for_callers(hub.engine.clone());
+    hub.bus.grants().set_policy_active(true);
+    let (asked, _waiting) = hub.ask_engine(&hub.assistant).await;
+    let change = hub.change(&asked, "/home/lamp");
+    hub.bus.protect_load(change.thing_id, true).unwrap();
+    assert!(refused(&hub.bus.request_for_caller(change).await.unwrap()));
+    assert_eq!(hub.bus.pending_ask_count(), 0);
+    assert!(hub.heard_now().is_empty());
+}

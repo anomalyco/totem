@@ -267,7 +267,7 @@ pub enum IngestRejection {
 pub fn origin_rank(origin: Origin) -> u8 {
     match origin {
         Origin::Human => 0,
-        Origin::Adapter => 1,
+        Origin::PhysicalControl | Origin::Adapter => 1,
         Origin::LlmDerived => 2,
         Origin::ExternalUntrusted => 3,
     }

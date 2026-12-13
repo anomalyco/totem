@@ -346,6 +346,13 @@ impl AdapterContext {
         self.bus.emit(event)
     }
 
+    /// Only a local adapter can attest a physical action on a Thing it owns.
+    /// Ordinary emits, sessions and federated events never use this entry point.
+    pub fn report_physical_control(&self, mut event: Event) -> Result<EventId, CoreError> {
+        event.emitter = self.manifest.principal.clone();
+        self.bus.report(event, true)
+    }
+
     /// Publish one lifecycle Fact for this launch and its final value immediately
     /// before grant revocation. Both emissions go through normal bus checks.
     pub fn emit_lifecycle(
@@ -579,9 +586,16 @@ impl PrincipalSession {
         self.bus.emit(event)
     }
 
-    /// Submits a correlated request event as this session's authenticated principal,
-    /// enforcing token scope (M8).
-    pub async fn request(&self, mut event: Event) -> Result<Event, CoreError> {
+    /// Current registration, never inferred from a name or a grant.
+    pub fn classification(&self) -> Result<(PrincipalKind, SubscriberClass, Option<crate::CriticalRule>), CoreError> {
+        self.verify_active()?;
+        let grants = self.bus.grants();
+        let (kind, class) = grants.principal_meta(self.principal());
+        Ok((kind, class.ok_or_else(|| CoreError::Denied("unregistered principal".into()))?,
+            grants.critical_rule(self.principal())))
+    }
+
+    fn bind_request(&self, mut event: Event) -> Result<Event, CoreError> {
         let resolved_id = self
             .bus
             .paths()
@@ -595,7 +609,35 @@ impl PrincipalSession {
         )?;
         event.thing_id = resolved_id;
         event.emitter = self.token.principal.clone();
-        self.bus.request(event).await
+        Ok(event)
+    }
+
+    /// Preview only visible Things. A grant to request is not permission to
+    /// inspect a Thing's bounds, revision or human activity.
+    pub fn preview(&self, event: Event) -> Result<crate::safety::ActuationPlan, CoreError> {
+        let event = self.bind_request(event)?;
+        let record = self.thing_record(event.thing_id)
+            .ok_or_else(|| CoreError::ThingNotFound(event.thing_id.to_string()))?;
+        if !record.schemas_emitted.iter().all(|s| self.receives(&record, s))
+            || (record.schemas_emitted.is_empty() && !self.receives(&record, &event.schema)) {
+            return Err(CoreError::Denied("this Thing is not visible".into()));
+        }
+        self.bus.preview(event)
+    }
+
+    /// Suspend the exact change for an owner. This never sends an Allow directly.
+    pub async fn request_approval(&self, event: Event, reason: String) -> Result<Event, CoreError> {
+        crate::safety::validate_reason(&reason)?;
+        self.bus.submit_request(self.bind_request(event)?, false, Some(reason), None).await
+    }
+
+    /// Compare the full identity and revision again at the dispatch boundary.
+    pub async fn compare_and_request(&self, event: Event, expected: crate::safety::StateRevision) -> Result<Event, CoreError> {
+        self.bus.submit_request(self.bind_request(event)?, false, None, Some(expected)).await
+    }
+
+    pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
+        self.bus.request(self.bind_request(event)?).await
     }
 
     /// Subscribes to matching events as a passive observer using this principal's

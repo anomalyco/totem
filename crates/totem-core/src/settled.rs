@@ -33,6 +33,7 @@ struct Mark {
 /// The changes in flight to each Thing, and those it has not yet confirmed.
 #[derive(Debug, Default)]
 pub struct ChangeLedger {
+    pub(crate) safety: crate::safety::SafetyState,
     marks: HashMap<ThingId, Mark>,
 }
 

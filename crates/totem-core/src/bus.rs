@@ -41,6 +41,8 @@ use crate::path::{monotonic_utc_now, Path, PathTree, ThingId};
 use crate::route::{Delivery, PushOutcome, Route, RouteId, RouteQueue};
 use crate::schema::{Schema, SchemaName, SchemaRegistry, SubscriberClass};
 use crate::settled::ChangeLedger;
+use crate::safety::{ActionGate, ActuationInputs, ActuationPlan, EmergencyShutoff, HazardClass,
+    NumericRule, PolicyRefusal, StateRevision};
 
 /// Number of independent serialization stripes for retained emits.
 ///
@@ -125,6 +127,15 @@ impl Drop for PendingRequestGuard<'_> {
             .write()
             .remove(&self.correlation_id);
     }
+}
+
+struct PreparedRequest {
+    pre_dispatch_visited: Vec<BusId>,
+    withheld: Option<kernel::WithheldHops>,
+    decision: GrantDecision,
+    rate_limits: Vec<(PrincipalId, Uuid, crate::RateLimit)>,
+    plan: ActuationPlan,
+    now: DateTime<Utc>,
 }
 
 struct RouteEntry {
@@ -376,6 +387,35 @@ impl EventBus {
             .map(|entry| entry.payload.clone())
     }
 
+    /// Host-only classification. These methods are not exposed on adapter sessions.
+    pub fn install_safety(&self, rules: &'static [NumericRule]) {
+        self.changes.write().safety.install(rules);
+    }
+
+    pub fn set_emergency_shutoff(&self, command: Option<EmergencyShutoff>) {
+        self.changes.write().safety.set_emergency(command);
+    }
+
+    pub fn protect_load(&self, id: ThingId, protect: bool) -> Result<(), CoreError> {
+        self.changes.write().safety.protect(id, protect)
+    }
+
+    fn schema_hazard(&self, name: &SchemaName) -> HazardClass {
+        if self.schemas.safety_class(name) == crate::SafetyClass::Critical || self.grants.is_protected_kind(name) {
+            HazardClass::Critical
+        } else { HazardClass::Normal }
+    }
+
+    fn intrinsic(&self, event: &Event) -> HazardClass {
+        let Some(record) = self.paths.get(event.thing_id) else { return HazardClass::Critical };
+        HazardClass::intrinsic(&record, |name| self.schema_hazard(name) == HazardClass::Critical)
+            .join(self.schema_hazard(&event.schema))
+    }
+
+    pub fn state_revision(&self, id: ThingId) -> StateRevision {
+        self.changes.read().safety.revision(id)
+    }
+
     /// Current nanosecond reading on the pure rate limiter's monotonic scale.
     fn rate_now_ns(&self) -> u64 {
         self.rate_epoch.elapsed().as_nanos() as u64
@@ -597,6 +637,10 @@ impl EventBus {
     /// This shell then performs the effects: atomic rate-limit enforcement (M1 & H1), retained
     /// state update, isolated fan-out (N1), and pending-waiter resolution.
     pub fn emit(&self, event: Event) -> Result<EventId, CoreError> {
+        self.report(event, false)
+    }
+
+    pub(crate) fn report(&self, event: Event, physical: bool) -> Result<EventId, CoreError> {
         // Everything rejectable without state is rejected before a single guard is taken.
         kernel::precheck_emit(&event)?;
 
@@ -628,7 +672,7 @@ impl EventBus {
         let thing_owner = self.paths.owner_of(event.thing_id);
         let now = Utc::now();
 
-        let decision = kernel::decide_emit(
+        let mut decision = kernel::decide_emit(
             &self.grants,
             EmitInputs {
                 bus_id: &self.bus_id,
@@ -645,6 +689,10 @@ impl EventBus {
             event,
         )?;
 
+        if physical {
+            decision.attest_physical_control(emitter_kind, thing_owner.as_ref())?;
+        }
+
         // M1 & H1: Atomic rate-limit enforcement across ALL matching child + ancestor grants.
         if !decision.rate_limits.is_empty() {
             if let Err(retry_after_ms) = self
@@ -659,6 +707,10 @@ impl EventBus {
         // N1: Record causality, update retained state, fan out to all routes (isolating any
         // lagging Reliable route to its own queue so it NEVER fails emits/responses for anyone
         // else), and resolve pending request waiters immediately.
+        if matches!(decision.event.kind, EventKind::Fact) {
+            let intrinsic = self.schema_hazard(&decision.event.schema);
+            self.changes.write().safety.reported(&decision.event, intrinsic, self.rate_now_ns()/1_000_000)?;
+        }
         let event_id = decision.event.id;
         self.causality_ring
             .write()
@@ -780,7 +832,7 @@ impl EventBus {
     /// Submits a correlated `Request` event and awaits the owning adapter's `Response`
     /// or a synthetic bus `Rejection` (`NoRoute | Denied | Timeout | LoopDetected | RateLimited`).
     pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
-        self.submit_request(event, false).await
+        self.submit_request(event, false, None, None).await
     }
 
     /// Submits a request that its emitter, a part of the hub the host trusts with it, sends
@@ -789,10 +841,111 @@ impl EventBus {
     /// grants, rule for Critical Things, rate limits, mark and approvals), and the emitter's
     /// own grants must allow it too. See decision 0008 and [`kernel::caller_to_act_for`].
     pub async fn request_for_caller(&self, event: Event) -> Result<Event, CoreError> {
-        self.submit_request(event, true).await
+        self.submit_request(event, true, None, None).await
     }
 
-    async fn submit_request(&self, mut event: Event, for_caller: bool) -> Result<Event, CoreError> {
+    /// Preview a fresh request. Unlike submission this never reserves a correlation,
+    /// consumes a budget, creates a waiter or emits a rejection.
+    pub fn preview(&self, mut event: Event) -> Result<ActuationPlan, CoreError> {
+        let schema = self.schemas.get_arc(&event.schema);
+        let resolved = self.paths.resolve(&event.path);
+        let schema = kernel::validate_request_shape(&mut event, schema, resolved)?;
+        let mut plan = self.prepare_request(&mut event, &schema, None)?.plan;
+        if matches!(plan.gate, ActionGate::Allow) {
+            let dispatched = kernel::prepare_dispatched_copy(&self.bus_id, &event);
+            if self.request_routes(&dispatched, &schema, Utc::now()).2.is_empty() {
+                plan.gate = ActionGate::Refuse { refusal: PolicyRefusal::NoRoute };
+            }
+        }
+        Ok(plan)
+    }
+
+    fn prepare_request(&self, event: &mut Event, schema_desc: &Schema, expected: Option<StateRevision>)
+        -> Result<PreparedRequest, CoreError> {
+        // C4 & M3: Causality loop check + bus-stamped provenance & hop_count.
+        let (emitter_kind, registered_class) = self.principal_view(&event.emitter);
+        let emitter_class = registered_class.unwrap_or(SubscriberClass::Standard);
+        let parent = event
+            .causality
+            .caused_by
+            .and_then(|id| self.causality_ring.read().get(id).cloned());
+        let kernel::CausalityOutcome {
+            pre_dispatch_visited,
+            mut withheld,
+        } = kernel::enforce_causality_and_provenance(
+            CausalityInputs {
+                bus_id: &self.bus_id,
+                emitter_kind,
+                parent,
+            },
+            event,
+        )?;
+        let now = Utc::now();
+        let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
+
+        // Grant evaluation + Ask suspension (Invariants 3, 8, 9, H3, H5, M1, M5).
+        let grant_inputs = kernel::RequestGrantInputs {
+            emitter_class,
+            schema: schema_desc,
+            thing_mounted_at: mounted_at,
+            now,
+        };
+        if let Some(held) = kernel::fit_first_hand_hop_budget(&self.grants, grant_inputs, event) {
+            withheld = Some(held);
+        }
+        let (decision, rate_limits) =
+            kernel::decide_request_grant(&self.grants, grant_inputs, event);
+
+        let time = self.rate_now_ns();
+        let inputs = ActuationInputs {
+            schema: schema_desc, intrinsic: self.intrinsic(event), kind: emitter_kind,
+            rule: self.grants.critical_rule(&event.emitter), grant: &decision,
+            policy_active: self.grants.is_policy_active(),
+            budget: self.rate_limiter.read().remaining(&rate_limits, time),
+            now_ms: time/1_000_000, expected,
+        };
+        let plan = self.changes.read().safety.plan_actuation(inputs, event);
+        Ok(PreparedRequest { pre_dispatch_visited, withheld, decision, rate_limits, plan, now })
+    }
+
+    fn request_routes(&self, dispatched: &Event, schema_desc: &Schema, dispatch_now: DateTime<Utc>)
+        -> (Vec<Arc<RouteEntry>>, Vec<kernel::DeliveryDecision>, BTreeSet<PrincipalId>) {
+        // M4 & H2: Identify eligible request handlers vs passive observers before dispatching.
+        let explicit_owner = self.paths.owner_of(dispatched.thing_id);
+        let entries: Vec<Arc<RouteEntry>> = self.routes.read().values().cloned().collect();
+        let inputs = FanoutInputs {
+            event: dispatched,
+            now: dispatch_now,
+            schema: schema_desc,
+            thing_mounted_at: self.paths.mounted_at(dispatched.thing_id, &dispatched.path),
+        };
+        let mut candidate_routes: Vec<Arc<RouteEntry>> = Vec::new();
+        let mut candidate_decisions = Vec::new();
+        let views = entries.iter().map(|entry| Self::route_view(entry));
+        kernel::for_each_request_delivery(
+            &self.grants,
+            views,
+            inputs,
+            explicit_owner.as_ref(),
+            |decision| {
+                candidate_routes.push(Arc::clone(&entries[decision.route_index]));
+                candidate_decisions.push(decision);
+            },
+        );
+
+        let handler_responders = kernel::collect_handler_responders(
+            candidate_routes
+                .iter()
+                .zip(candidate_decisions.iter())
+                .map(|(entry, decision)| (&entry.route.subscriber, decision.counts_as_handler)),
+        );
+
+
+        (candidate_routes, candidate_decisions, handler_responders)
+    }
+
+    pub(crate) async fn submit_request(&self, mut event: Event, for_caller: bool,
+        approval_reason: Option<String>, expected: Option<StateRevision>) -> Result<Event, CoreError> {
         let request_schema = self.schemas.get_arc(&event.schema);
         let request_resolved = self.paths.resolve(&event.path);
         let schema_desc = kernel::validate_request_shape(&mut event, request_schema, request_resolved)?;
@@ -845,73 +998,28 @@ impl EventBus {
         let start = Instant::now();
         let total_deadline = StdDuration::from_millis(deadline_ms);
 
-        // C4 & M3: Causality loop check + bus-stamped provenance & hop_count.
-        let (emitter_kind, registered_class) = self.principal_view(&event.emitter);
-        let emitter_class = registered_class.unwrap_or(SubscriberClass::Standard);
-        let parent = event
-            .causality
-            .caused_by
-            .and_then(|id| self.causality_ring.read().get(id).cloned());
-        let kernel::CausalityOutcome {
-            pre_dispatch_visited,
-            mut withheld,
-        } = match kernel::enforce_causality_and_provenance(
-            CausalityInputs {
-                bus_id: &self.bus_id,
-                emitter_kind,
-                parent,
-            },
-            &mut event,
-        ) {
-            Ok(outcome) => outcome,
-            Err(CoreError::LoopDetected(detail)) => {
-                return Ok(self.emit_synthetic_rejection(
-                    &event,
-                    correlation_id,
-                    RejectionReason::LoopDetected { detail },
-                ));
+        let PreparedRequest { pre_dispatch_visited, withheld, decision, mut rate_limits, plan, now } =
+            match self.prepare_request(&mut event, &schema_desc, expected) {
+                Ok(prepared) => prepared,
+                Err(CoreError::LoopDetected(detail)) => return Ok(self.emit_synthetic_rejection(
+                    &event, correlation_id, RejectionReason::LoopDetected { detail })),
+                Err(other) => return Ok(self.emit_synthetic_rejection(&event, correlation_id,
+                    RejectionReason::Denied { detail: other.to_string() })),
+            };
+        match plan.admission(approval_reason.is_some()) {
+            Ok(false) => {}
+            Err(refusal) => {
+                let rejection = match decision {
+                    GrantDecision::Deny(reason) => RejectionReason::Denied { detail: reason.to_string() },
+                    _ => refusal.rejection(),
+                };
+                return Ok(self.emit_synthetic_rejection(&event, correlation_id, rejection));
             }
-            // Causality enforcement only ever yields `LoopDetected`, handled above. Any future
-            // variant is surfaced to the requester as a rejection rather than abandoning a
-            // half-applied transition, exactly as the pure core does.
-            Err(other) => {
-                return Ok(self.emit_synthetic_rejection(
-                    &event,
-                    correlation_id,
-                    RejectionReason::Denied {
-                        detail: other.to_string(),
-                    },
-                ));
-            }
-        };
-
-        let now = Utc::now();
-        let mounted_at = self.paths.mounted_at(event.thing_id, &event.path);
-
-        // Grant evaluation + Ask suspension (Invariants 3, 8, 9, H3, H5, M1, M5).
-        let grant_inputs = kernel::RequestGrantInputs {
-            emitter_class,
-            schema: &schema_desc,
-            thing_mounted_at: mounted_at,
-            now,
-        };
-        if let Some(held) = kernel::fit_first_hand_hop_budget(&self.grants, grant_inputs, &mut event) {
-            withheld = Some(held);
-        }
-        let (decision, mut rate_limits) =
-            kernel::decide_request_grant(&self.grants, grant_inputs, &event);
-        match decision {
-            GrantDecision::Allow { .. } => {}
-            GrantDecision::Deny(reason) => {
-                return Ok(self.emit_synthetic_rejection(
-                    &event,
-                    correlation_id,
-                    RejectionReason::Denied {
-                        detail: reason.to_string(),
-                    },
-                ));
-            }
-            GrantDecision::Ask { reason, .. } => {
+            Ok(true) => {
+                let reason = approval_reason.unwrap_or_else(|| match decision {
+                    GrantDecision::Ask { reason, .. } => reason.to_string(),
+                    _ => "The owner must approve this protected change.".to_string(),
+                });
                 let approval_id = Uuid::now_v7();
                 let ask_payload = kernel::build_ask_payload(
                     approval_id,
@@ -919,7 +1027,7 @@ impl EventBus {
                     correlation_id,
                     now,
                     deadline_ms,
-                    &reason.to_string(),
+                    &reason,
                 );
 
                 let (ask_tx, ask_rx) = oneshot::channel();
@@ -1028,35 +1136,8 @@ impl EventBus {
         let dispatched = Arc::new(kernel::prepare_dispatched_copy(&self.bus_id, &event));
         let dispatch_now = Utc::now();
 
-        // M4 & H2: Identify eligible request handlers vs passive observers before dispatching.
-        let explicit_owner = self.paths.owner_of(event.thing_id);
-        let entries: Vec<Arc<RouteEntry>> = self.routes.read().values().cloned().collect();
-        let inputs = FanoutInputs {
-            event: &dispatched,
-            now: dispatch_now,
-            schema: &schema_desc,
-            thing_mounted_at: self.paths.mounted_at(dispatched.thing_id, &dispatched.path),
-        };
-        let mut candidate_routes: Vec<Arc<RouteEntry>> = Vec::new();
-        let mut candidate_decisions = Vec::new();
-        let views = entries.iter().map(|entry| Self::route_view(entry));
-        kernel::for_each_request_delivery(
-            &self.grants,
-            views,
-            inputs,
-            explicit_owner.as_ref(),
-            |decision| {
-                candidate_routes.push(Arc::clone(&entries[decision.route_index]));
-                candidate_decisions.push(decision);
-            },
-        );
-
-        let handler_responders = kernel::collect_handler_responders(
-            candidate_routes
-                .iter()
-                .zip(candidate_decisions.iter())
-                .map(|(entry, decision)| (&entry.route.subscriber, decision.counts_as_handler)),
-        );
+        let (candidate_routes, candidate_decisions, handler_responders) =
+            self.request_routes(&dispatched, &schema_desc, dispatch_now);
 
         if handler_responders.is_empty() {
             return Ok(self.emit_synthetic_rejection(
@@ -1091,6 +1172,40 @@ impl EventBus {
             correlation_id,
         };
 
+        // Serialize the revision comparison and reservation with physical reports.
+        // Never hold the ledger across an await. Re-plan after a suspended approval:
+        // a press, tighter range or new classification invalidates stale authority.
+        let commit = {
+            let (_, class) = self.principal_view(&event.emitter);
+            let inputs = kernel::RequestGrantInputs {
+                emitter_class: kernel::principal_subscriber_class(class), schema: &schema_desc,
+                thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path), now: Utc::now(),
+            };
+            let (live_grant, _) = kernel::decide_request_grant(&self.grants, inputs, &event);
+            let mut ledger = self.changes.write();
+            let live = ledger.safety.plan_actuation(ActuationInputs {
+                schema: &schema_desc, intrinsic: self.intrinsic(&event),
+                kind: self.grants.principal_kind(&event.emitter),
+                rule: self.grants.critical_rule(&event.emitter), grant: &live_grant,
+                policy_active: self.grants.is_policy_active(), budget: Ok(None),
+                now_ms: self.rate_now_ns()/1_000_000, expected,
+            }, &event);
+            let approved = matches!(plan.gate, ActionGate::Ask { .. });
+            match live.gate {
+                ActionGate::Refuse { refusal } => Err(refusal),
+                ActionGate::Ask { .. } if !approved || live.hazard > plan.hazard => Err(PolicyRefusal::GrantDenied),
+                _ if self.paths.resolve(&event.path) != Some(event.thing_id) => Err(PolicyRefusal::RevisionConflict),
+                _ => {
+                    ledger.safety.changed(event.thing_id)?;
+                    ledger.delivered(event.thing_id, event.payload.clone());
+                    Ok(())
+                }
+            }
+        };
+        if let Err(refusal) = commit {
+            return Ok(self.emit_synthetic_rejection(&event, correlation_id, refusal.rejection()));
+        }
+
         // Record causality/provenance for the request so responses and downstream hops inherit it.
         self.causality_ring.write().record(
             event.id,
@@ -1107,10 +1222,6 @@ impl EventBus {
             },
         );
 
-        // The Thing has the change from the moment its handler can see it: until it reports it,
-        // the state the hub holds may be stale. Entered before the handler can answer, so a
-        // report it makes while answering confirms the change (decision 0013).
-        self.changes.write().delivered(event.thing_id, event.payload.clone());
         let mut delivered_to_handler = 0usize;
         for (entry, decision) in candidate_routes.iter().zip(candidate_decisions.iter()) {
             let outcome = entry.queue.push(Arc::clone(&dispatched));
@@ -1197,6 +1308,12 @@ impl EventBus {
             &approval,
         )?;
 
+        if let Some(ask) = &ask_snapshot {
+            if self.changes.read().safety.hazard(ask.thing_id, HazardClass::Normal) == HazardClass::ProtectedLoad
+                && !self.grants.acts_as_owner(approver) {
+                return Err(CoreError::Denied("only the owner can approve a protected load".into()));
+            }
+        }
         // Verify exact binding and consume atomically (single-use).
         let entry = {
             let mut guard = self.pending_asks.write();

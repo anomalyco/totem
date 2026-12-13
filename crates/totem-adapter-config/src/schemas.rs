@@ -681,6 +681,7 @@ pub const CHANGE_RECONCILE: &str = "reconcile";
 /// `config.changed@1` audit Fact.
 pub fn origin_label(origin: Origin) -> &'static str {
     match origin {
+        Origin::PhysicalControl => "physical_control",
         Origin::Human => "human",
         Origin::Adapter => "adapter",
         Origin::ExternalUntrusted => "external_untrusted",

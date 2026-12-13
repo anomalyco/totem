@@ -623,6 +623,25 @@ async fn physical_paddle_press_emits_switch_and_brightness_facts_immediately() {
         .await
         .unwrap();
     assert_eq!(wall_sw.payload, json!({ "on": true }));
+    use totem_core::{safety::{ActionGate, PolicyRefusal}, BusAction, Grant, GrantEffect,
+        GrantTarget, Origin, PrincipalId, PrincipalKind, SchemaPattern, SubscriberClass};
+    assert_eq!(wall_sw.provenance.origin, Origin::PhysicalControl);
+    assert_eq!(cleanup_br_ev.provenance.origin, Origin::Adapter);
+    let bus = harness.bus();
+    for kind in [PrincipalKind::LlmAgent, PrincipalKind::Adapter] {
+        let actor = PrincipalId::new("/principals/automation").unwrap();
+        bus.grants().register_principal(actor.clone(), kind, SubscriberClass::Standard);
+        bus.grants().add_grant(Grant::new(actor.clone(), BusAction::Request,
+            GrantTarget::Thing(wall_sw.thing_id), SchemaPattern::Any, GrantEffect::Allow,
+            PrincipalId::root())).unwrap();
+        let change = totem_core::Event::request(wall_sw.thing_id, wall_sw.path.clone(),
+            schemas::switch(), json!({"on":false,"emergency":true}), 1000, actor, Origin::Human);
+        let plan = bus.preview(change.clone()).unwrap();
+        assert_eq!(plan.gate, ActionGate::Refuse { refusal: PolicyRefusal::BlockedByOverride });
+        assert_eq!(plan.active_override.unwrap().anchor_rev, plan.revision.state_rev);
+        assert!(matches!(bus.request(change).await.unwrap().kind, totem_core::EventKind::Rejection { .. }));
+        assert_eq!(bus.state_revision(wall_sw.thing_id), plan.revision);
+    }
 
     // 5. Unsolicited 0x51 Extended Thermostat Status Report emits temperature@1, humidity@1, thermostat@1!
     let mut ext = [0u8; 14];

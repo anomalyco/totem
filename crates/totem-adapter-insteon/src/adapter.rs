@@ -86,7 +86,7 @@ struct AdapterState {
 impl AdapterState {
     /// Publishes what a device said, read at `position` by the modem router, unless something
     /// the router read later was already published for the device.
-    fn say<T: TypedSchema>(&self, device: &ManagedDevice, position: u64, payload: &T) {
+    fn say<T: TypedSchema>(&self, device: &ManagedDevice, position: u64, local: bool, payload: &T) {
         let Ok(value) = serde_json::to_value(payload) else {
             return;
         };
@@ -95,7 +95,7 @@ impl AdapterState {
             T::schema_name().as_str(),
             &value,
             position,
-            || device.thing.emit_typed(payload),
+            || if local { device.thing.physical_control(payload) } else { device.thing.emit_typed(payload) },
         );
     }
 }
@@ -795,11 +795,11 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
                     if let Some(entry) = state.by_address.write().get_mut(&device.address) {
                         entry.last_level = Some(level_raw);
                     }
-                    state.say(&device, position, &SwitchState { on: true });
+                    state.say(&device, position, msg_type == MessageType::GroupBroadcast, &SwitchState { on: true });
                     if device.category == DeviceCategory::Dimmer {
                         state.say(
                             &device,
-                            position,
+                            position, msg_type == MessageType::GroupBroadcast,
                             &BrightnessState {
                                 level: insteon_to_brightness(level_raw),
                             },
@@ -810,9 +810,9 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
                     if let Some(entry) = state.by_address.write().get_mut(&device.address) {
                         entry.last_level = Some(0x00);
                     }
-                    state.say(&device, position, &SwitchState { on: false });
+                    state.say(&device, position, msg_type == MessageType::GroupBroadcast, &SwitchState { on: false });
                     if device.category == DeviceCategory::Dimmer {
-                        state.say(&device, position, &BrightnessState { level: 0.0 });
+                        state.say(&device, position, msg_type == MessageType::GroupBroadcast, &BrightnessState { level: 0.0 });
                     }
                 }
                 _ => {}
@@ -827,7 +827,7 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
                     }
                     state.say(
                         &device,
-                        position,
+                        position, false,
                         &TemperatureReading {
                             celsius,
                             raw_value: Some(f64::from(msg.cmd2) / 2.0),
@@ -838,7 +838,7 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
             }
             CMD_THERMOSTAT_HUMIDITY_CHANGE => {
                 let percent = f64::from(msg.cmd2.min(100));
-                state.say(&device, position, &HumidityReading { percent });
+                state.say(&device, position, false, &HumidityReading { percent });
             }
             CMD_THERMOSTAT_MODE_CHANGE | CMD_THERMOSTAT_CONTROL => {
                 if let Some(mode) = ThermostatMode::from_wire_byte(msg.cmd2) {
@@ -846,7 +846,7 @@ fn handle_unsolicited_standard(state: &AdapterState, msg: StandardMessage, posit
                         entry.thermostat_mode = Some(mode);
                     }
                     let snapshot = current_thermostat_state(state, device.address);
-                    state.say(&device, position, &snapshot);
+                    state.say(&device, position, false, &snapshot);
                 }
             }
             _ => {}
@@ -966,7 +966,7 @@ fn emit_fact<T: totem_adapter_sdk::TypedSchema>(
     payload: &T,
 ) {
     match req {
-        Reported::At(position) => state.say(device, position, payload),
+        Reported::At(position) => state.say(device, position, false, payload),
         Reported::ForRequest(req) => {
             let _ = req.emit_typed_fact_caused_by(payload);
         }

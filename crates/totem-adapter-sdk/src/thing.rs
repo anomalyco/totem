@@ -69,6 +69,13 @@ impl ThingHandle {
         Ok(self.ctx.emit(event)?)
     }
 
+    /// Report a confirmed local press. Never use for polls or command echoes.
+    pub fn physical_control<T: TypedSchema>(&self, payload: &T) -> SdkResult<EventId> {
+        let event = Event::fact(self.thing_id, self.path.clone(), T::schema_name(),
+            serde_json::to_value(payload)?, self.ctx.principal().clone(), self.origin);
+        Ok(self.ctx.report_physical_control(event)?)
+    }
+
     /// Emits a strongly typed [`TypedSchema`] `Fact` Event for this Thing in one line.
     pub fn emit_typed<T: TypedSchema>(&self, payload: &T) -> SdkResult<EventId> {
         let value = serde_json::to_value(payload)?;

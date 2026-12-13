@@ -303,3 +303,54 @@ fn registered_agent_ceiling_survives_owner_rule_and_broad_grants() {
             GrantDecision::Deny(_)), "{action:?}");
     }
 }
+
+#[tokio::test]
+async fn critical_mount_cannot_be_downgraded_through_a_standard_alias() {
+    use totem_core::safety::{ActionGate, HazardClass, PolicyRefusal};
+    let home = home();
+    let who = person(&home, "/principals/agent", None);
+    let bus = &home.bus;
+    bus.grants().register_principal(who.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+    let switch = schema("switch@1");
+    bus.schemas().register(Schema::new(switch.clone(), json!({}))).unwrap();
+    let alias = p("/home/comfort");
+    bus.paths().mount_alias(home.alarm, alias.clone()).unwrap();
+    for protected in [true, false] {
+        bus.protect_load(home.alarm, protected).unwrap();
+        let request = totem_core::Event::request(home.alarm, alias.clone(), switch.clone(),
+            json!({"on":false}), 1000, who.clone(), Origin::Human);
+        let preview = bus.preview(request.clone()).unwrap();
+        assert_eq!(preview.hazard, HazardClass::Critical);
+        assert_eq!(preview.gate, ActionGate::Refuse { refusal: PolicyRefusal::CriticalTargetForbidden });
+        assert!(matches!(bus.request(request).await.unwrap().kind, totem_core::EventKind::Rejection { .. }));
+        assert_eq!(bus.pending_ask_count(), 0);
+    }
+}
+
+#[test]
+fn only_the_registered_exact_shutoff_may_preempt_an_unexpired_lease() {
+    use totem_core::safety::*;
+    let home = home();
+    let actor = person(&home, "/principals/safety", None);
+    let command = home.bus.schemas().get(&home.control).unwrap();
+    let grant = home.bus.grants().evaluate(&check(&home, &actor, BusAction::Request, mounted(&home)));
+    let mut state = SafetyState::default();
+    let press = totem_core::Event::fact(home.alarm, p("/security/panel"), home.control.clone(),
+        json!({}), actor.clone(), Origin::PhysicalControl);
+    state.reported(&press, HazardClass::Critical, 100).unwrap();
+    state.reported(&press, HazardClass::Normal, 120).unwrap();
+    let mut change = totem_core::Event::request(home.alarm, press.path.clone(), home.control.clone(),
+        json!({"active":false}), 1000, actor.clone(), Origin::Adapter);
+    let view = |state: &SafetyState, change: &totem_core::Event, now_ms| state.plan_actuation(ActuationInputs {
+        schema: &command, intrinsic: HazardClass::Normal, grant: &grant, kind: PrincipalKind::Adapter,
+        rule: None, policy_active: true, now_ms, budget: Ok(None), expected: None,
+    }, change);
+    let blocked = ActionGate::Refuse { refusal: PolicyRefusal::BlockedByOverride };
+    assert_eq!(view(&state, &change, OVERRIDE_MS+119).gate, blocked);
+    assert_eq!(view(&state, &change, OVERRIDE_MS+120).gate, ActionGate::Allow);
+    state.set_emergency(Some(EmergencyShutoff { principal: actor, thing_id: home.alarm,
+        schema: home.control.clone(), payload: change.payload.clone() }));
+    assert_eq!(view(&state, &change, 121).gate, ActionGate::Allow);
+    change.payload = json!({"active":false,"priority":"emergency"});
+    assert_eq!(view(&state, &change, 121).gate, blocked);
+}

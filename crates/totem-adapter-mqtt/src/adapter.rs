@@ -752,7 +752,7 @@ impl MqttAdapter {
             schemas::mqtt_thing_mounted(),
             mounted_payload,
             ctx.principal().clone(),
-            Origin::Adapter,
+            Origin::ExternalUntrusted,
         );
         if let Err(err) = ctx.emit(event) {
             warn!(error = %err, "Could not announce a new MQTT device");

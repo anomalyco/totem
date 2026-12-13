@@ -40,6 +40,7 @@ use crate::grant::{
 };
 use crate::path::{KnownThing, Path, PathGlob, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{Route, RouteFilter, RouteId, RouteRole};
+use crate::safety::{ActuationInputs, ActuationPlan, HazardClass, SafetyState, ActionGate};
 use crate::schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass};
 
 /// Upper bound on any single request deadline to prevent arithmetic overflow (H5).
@@ -2339,8 +2340,32 @@ impl KernelRateLimiter {
         limits: &[(PrincipalId, Uuid, RateLimit)],
         now_ns: u64,
     ) -> Result<(), u64> {
+        self.remaining(limits, now_ns)?;
+        // Phase 2: all passed -> prune and record `now_ns` in every matching bucket.
+        for (index, (owner, _grant_id, limit)) in limits.iter().enumerate() {
+            if limits[..index].iter().any(|(o, _, l)| o == owner && l == limit) {
+                continue;
+            }
+            let window_ns = limit.window_ms.max(1).saturating_mul(NANOS_PER_MS);
+            let entry = self.buckets.entry((owner.clone(), *limit)).or_default();
+            while let Some(&front) = entry.timestamps.front() {
+                if now_ns.saturating_sub(front) >= window_ns {
+                    entry.timestamps.pop_front();
+                } else {
+                    break;
+                }
+            }
+            entry.timestamps.push_back(now_ns);
+            entry.last_event = Some(now_ns);
+        }
+        Ok(())
+    }
+
+    /// Check the tightest live budget without creating or pruning buckets.
+    pub fn remaining(&self, limits: &[(PrincipalId, Uuid, RateLimit)], now_ns: u64) -> Result<Option<u32>, u64> {
+        let mut remaining = None;
         if limits.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         // Phase 1: decide WITHOUT mutating anything — no bucket is created and no expired
@@ -2377,6 +2402,8 @@ impl KernelRateLimiter {
                     .collect()
             });
 
+            let left = limit.max_events.saturating_sub(live.len() as u32);
+            remaining = Some(remaining.map_or(left, |n: u32| n.min(left)));
             if live.len() >= limit.max_events as usize {
                 let retry = live
                     .first()
@@ -2393,24 +2420,7 @@ impl KernelRateLimiter {
             return Err(retry_after_ms);
         }
 
-        // Phase 2: all passed -> prune and record `now_ns` in every matching bucket.
-        for (index, (owner, _grant_id, limit)) in limits.iter().enumerate() {
-            if limits[..index].iter().any(|(o, _, l)| o == owner && l == limit) {
-                continue;
-            }
-            let window_ns = limit.window_ms.max(1).saturating_mul(NANOS_PER_MS);
-            let entry = self.buckets.entry((owner.clone(), *limit)).or_default();
-            while let Some(&front) = entry.timestamps.front() {
-                if now_ns.saturating_sub(front) >= window_ns {
-                    entry.timestamps.pop_front();
-                } else {
-                    break;
-                }
-            }
-            entry.timestamps.push_back(now_ns);
-            entry.last_event = Some(now_ns);
-        }
-        Ok(())
+        Ok(remaining)
     }
 
     /// Returns the number of tracked buckets.
@@ -3167,6 +3177,20 @@ pub struct EmitDecision {
     pub causality_record: CausalityRecord,
     /// Rate-limit buckets to enforce atomically before committing (M1, H1).
     pub rate_limits: Vec<(PrincipalId, Uuid, RateLimit)>,
+}
+
+impl EmitDecision {
+    /// Only the root report of the registered local owner can start a lease.
+    pub(crate) fn attest_physical_control(&mut self, kind: PrincipalKind, owner: Option<&PrincipalId>) -> Result<(), CoreError> {
+        if kind != PrincipalKind::Adapter || owner != Some(&self.event.emitter)
+            || !matches!(self.event.kind, EventKind::Fact) || self.event.causality.caused_by.is_some()
+            || self.event.provenance.llm_derived || self.event.provenance.tainted_by_external {
+            return Err(CoreError::Denied("only a local owner can report physical control".into()));
+        }
+        self.event.provenance.origin = Origin::PhysicalControl;
+        self.causality_record.provenance = self.event.provenance;
+        Ok(())
+    }
 }
 
 /// The stateless half of emit validation: everything that can be rejected without reading any
@@ -4261,6 +4285,10 @@ pub enum KernelInput {
     Unsubscribe { route_id: RouteId },
     /// Emit a `Fact` or `Response` event.
     Emit { event: Event },
+    /// Host-attested local report, distinct from an ordinary emit.
+    PhysicalControl { event: Event },
+    /// Raise an explicit approval for an Ask-gated change only.
+    RequestApproval { event: Event, reason: String },
     /// Submit a correlated `Request` event.
     Request { event: Event },
     /// Submit a correlated `Request` event that `actor` sends for the one who asked it
@@ -4299,6 +4327,7 @@ pub struct KernelState {
     pending_requests: BTreeMap<CorrelationId, PendingRequest>,
     pending_asks: BTreeMap<Uuid, PendingAsk>,
     rate_limiter: KernelRateLimiter,
+    safety: SafetyState,
     ids: IdGen,
     clock: MonotonicClock,
 }
@@ -4346,6 +4375,7 @@ impl KernelState {
             pending_requests: BTreeMap::new(),
             pending_asks: BTreeMap::new(),
             rate_limiter: KernelRateLimiter::default(),
+            safety: SafetyState::default(),
             ids,
             clock,
         }
@@ -4608,9 +4638,39 @@ impl KernelState {
         }
     }
 
+    pub fn safety_mut(&mut self) -> &mut SafetyState {
+        &mut self.safety
+    }
+
+    pub fn safety(&self) -> &SafetyState {
+        &self.safety
+    }
+
+    fn critical(&self, name: &SchemaName) -> bool {
+        self.schemas.safety_class(name) == SafetyClass::Critical || self.grants.is_protected_kind(name)
+    }
+
+    fn actuation(&self, event: &Event, schema: &Schema, decision: &GrantDecision,
+        limits: &[(PrincipalId, Uuid, RateLimit)], now: DateTime<Utc>) -> ActuationPlan {
+        let intrinsic = match self.paths.get(event.thing_id) {
+            Some(record) if !self.critical(&event.schema) =>
+                HazardClass::intrinsic(&record, |name| self.critical(name)),
+            _ => HazardClass::Critical,
+        };
+        self.safety.plan_actuation(ActuationInputs {
+            schema, intrinsic,
+            kind: self.grants.principal_kind(&event.emitter),
+            rule: self.grants.critical_rule(&event.emitter),
+            grant: decision, policy_active: self.grants.is_policy_active(),
+            budget: self.rate_limiter.remaining(limits, now_ns(now)),
+            now_ms: now_ns(now)/NANOS_PER_MS, expected: None,
+        }, event)
+    }
+
     fn step_emit(
         &mut self,
         event: Event,
+        physical: bool,
         now: DateTime<Utc>,
         effects: &mut Vec<KernelEffect>,
     ) -> Result<(), CoreError> {
@@ -4637,7 +4697,7 @@ impl KernelState {
         // Invariant 1: the owner-fact rule needs the Thing's registered owner, if any.
         let thing_owner = self.paths.owner_of(event.thing_id);
 
-        let decision = decide_emit(
+        let mut decision = decide_emit(
             &self.grants,
             EmitInputs {
                 bus_id: &self.bus_id,
@@ -4654,6 +4714,9 @@ impl KernelState {
             event,
         )?;
 
+        if physical {
+            decision.attest_physical_control(emitter_kind, thing_owner.as_ref())?;
+        }
         // M1 & H1: Atomic rate-limit enforcement across ALL matching child + ancestor grants.
         if !decision.rate_limits.is_empty() {
             if let Err(retry_after_ms) = self
@@ -4664,6 +4727,10 @@ impl KernelState {
             }
         }
 
+        if matches!(decision.event.kind, EventKind::Fact) {
+            let hazard = if self.critical(&decision.event.schema) { HazardClass::Critical } else { HazardClass::Normal };
+            self.safety.reported(&decision.event, hazard, now_ns(now)/NANOS_PER_MS)?;
+        }
         let event_id = decision.event.id;
         self.causality.record(event_id, decision.causality_record);
 
@@ -4746,6 +4813,7 @@ impl KernelState {
         &mut self,
         event: Event,
         deputy: Option<PrincipalId>,
+        approval_reason: Option<String>,
         now: DateTime<Utc>,
         effects: &mut Vec<KernelEffect>,
     ) -> Result<(), CoreError> {
@@ -4860,21 +4928,22 @@ impl KernelState {
         }
         let (decision, rate_limits) = decide_request_grant(&self.grants, grant_inputs, &event);
 
-        match decision {
-            GrantDecision::Allow { .. } => {}
-            GrantDecision::Deny(reason) => {
-                self.emit_rejection(
-                    &event,
-                    correlation_id,
-                    RejectionReason::Denied {
-                        detail: reason.to_string(),
-                    },
-                    now,
-                    effects,
-                );
+        let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now);
+        match plan.admission(approval_reason.is_some()) {
+            Ok(false) => {}
+            Err(refusal) => {
+                let rejection = match decision {
+                    GrantDecision::Deny(reason) => RejectionReason::Denied { detail: reason.to_string() },
+                    _ => refusal.rejection(),
+                };
+                self.emit_rejection(&event, correlation_id, rejection, now, effects);
                 return Ok(());
             }
-            GrantDecision::Ask { reason, .. } => {
+            Ok(true) => {
+                let reason = approval_reason.unwrap_or_else(|| match decision {
+                    GrantDecision::Ask { reason, .. } => reason.to_string(),
+                    _ => "The owner must approve this protected change.".to_string(),
+                });
                 let deadline_ms = request_deadline_ms;
                 let approval_id = self.ids.next_uuid();
                 let ask = build_ask_payload(
@@ -4883,7 +4952,7 @@ impl KernelState {
                     correlation_id,
                     now,
                     deadline_ms,
-                    &reason.to_string(),
+                    &reason,
                 );
 
                 if same_change_waiting(self.pending_asks.values().map(|entry| &entry.ask), &ask) {
@@ -5036,6 +5105,7 @@ impl KernelState {
             &charged_to,
         );
         check_pending_request_cap(active_for_principal, &charged_to)?;
+        self.safety.changed(event.thing_id)?;
         let asked = AskedOf {
             requester: event.emitter.clone(),
             handlers: handler_responders.clone(),
@@ -5140,6 +5210,15 @@ impl KernelState {
             }
         };
 
+        let (decision, _) = decide_request_grant(&self.grants, RequestGrantInputs {
+            emitter_class, schema: &schema_desc,
+            thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path), now,
+        }, &event);
+        let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now);
+        if let ActionGate::Refuse { refusal } = plan.gate {
+            self.emit_rejection(&event, correlation_id, refusal.rejection(), now, effects);
+            return;
+        }
         if let Err(err) = self.dispatch_request(
             event.clone(),
             pending.charged_to,
@@ -5204,6 +5283,12 @@ impl KernelState {
             &approval,
         )?;
 
+        if let Some(ask) = &ask_snapshot {
+            if self.safety.hazard(ask.thing_id, HazardClass::Normal) == HazardClass::ProtectedLoad
+                && !approver.is_root() && self.grants.critical_rule(&approver) != Some(CriticalRule::Owner) {
+                return Err(CoreError::Denied("only the owner can approve a protected load".into()));
+            }
+        }
         // Verify the exact binding and consume atomically (single-use).
         let Some(entry) = self.pending_asks.get(&approval.approval_id) else {
             return Err(CoreError::ApprovalNotFound(approval.approval_id));
@@ -5541,13 +5626,20 @@ fn apply_input(
             state.routes.remove(&route_id);
         }
         KernelInput::Emit { event } => {
-            state.step_emit(event, now, effects)?;
+            state.step_emit(event, false, now, effects)?;
+        }
+        KernelInput::PhysicalControl { event } => {
+            state.step_emit(event, true, now, effects)?;
+        }
+        KernelInput::RequestApproval { event, reason } => {
+            crate::safety::validate_reason(&reason)?;
+            state.step_request(event, None, Some(reason), now, effects)?;
         }
         KernelInput::Request { event } => {
-            state.step_request(event, None, now, effects)?;
+            state.step_request(event, None, None, now, effects)?;
         }
         KernelInput::RequestForCaller { actor, event } => {
-            state.step_request(event, Some(actor), now, effects)?;
+            state.step_request(event, Some(actor), None, now, effects)?;
         }
         KernelInput::AllowActingForCallers { principal } => {
             state.grants.allow_acting_for_callers(principal);
