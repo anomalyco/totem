@@ -366,6 +366,12 @@ async fn instructions_and_tool_list_speak_the_homes_language() {
         .unwrap();
     let catalog = tools["tools"].as_array().unwrap();
     assert_eq!(catalog.len(), 13);
+    assert_eq!(catalog.iter().map(|t|t["name"].as_str().unwrap()).collect::<Vec<_>>(), [
+        "home_status","list_devices","get_device","control_device","list_scenes","activate_scene",
+        "undo_action","request_approval","list_routines","get_routine","simulate_routine",
+        "propose_routine","explain_causality"
+    ]);
+    assert!(catalog[12]["inputSchema"]["properties"]["at_or_window"].is_object());
     for name in ["request_approval", "undo_action"] {
         assert!(catalog.iter().any(|t|t["name"]==name));
     }
@@ -422,6 +428,7 @@ async fn compact_discovery_budget_and_stable_pages() {
     eprintln!("catalog={} bytes ({} estimated tokens), 200 devices={} bytes ({} estimated tokens)",
         serde_json::to_vec(&catalog).unwrap().len(), estimate(&catalog), serde_json::to_vec(&page).unwrap().len(), estimate(&page));
     assert!(estimate(&catalog) < 1350 && estimate(&page) < 1500);
+    assert!(estimate(&catalog) < 1300);
     let mut body: Value = serde_json::from_str(page.result.unwrap()["content"][0]["text"].as_str().unwrap()).unwrap();
     let mut ids = std::collections::BTreeSet::new();
     loop {

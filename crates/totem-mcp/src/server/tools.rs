@@ -19,13 +19,13 @@ impl McpServer {
         let key = json!({"type":"string","minLength":1,"maxLength":128,"description":"Reuse for retries of this exact change."});
         let mut tools = vec![
             json!({"name":"home_status","description":"Rooms, health issues, overrides and pending approvals.","inputSchema":no_args}),
-            json!({"name":"list_devices","description":"Find visible devices. Pass next_cursor as cursor for the next page.",
+            json!({"name":"list_devices","description":"Find devices. Continue with next_cursor.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{
                     "room":string,"kind":string,"hazard":{"enum":["normal","protected_load","critical"]},
                     "available":boolean,"has_issue":boolean,"overridden":boolean,"query":string,
                     "include_actions":boolean,"limit":{"type":"integer","default":40},"cursor":string
                 }}}),
-            json!({"name":"get_device","description":"Inspect a device by id, path, name or Room/Name. Includes action gates and limits.",
+            json!({"name":"get_device","description":"Inspect actions and limits by id, path, name or Room/Name.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"device":string},"required":["device"]}}),
             json!({"name":"control_device","description":"Change one device. Inspect its actions first. Use Celsius for temperature, kelvin for color temperature and percent for levels.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action"],"properties":{
@@ -35,6 +35,10 @@ impl McpServer {
                     "seconds":{"type":"integer","minimum":control::MIN_IDENTIFY_SECS,
                         "maximum":control::MAX_IDENTIFY_SECS,"default":control::DEFAULT_IDENTIFY_SECS}
                 }}}),
+            json!({"name":"list_scenes","description":"List saved scenes and their device counts.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean,"cursor":string,"limit":{"type":"integer"}}}}),
+            json!({"name":"activate_scene","description":"Activate a saved scene by id or name.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"scene":string,"dry_run":boolean,"caused_by":cause},"required":["scene"]}}),
             json!({"name":"undo_action","description":"Restore unchanged devices within five minutes.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["undo_token"],"properties":{"undo_token":string}}}),
             json!({"name":"request_approval","description":"Ask an administrator for a protected change. Give a reason.",
@@ -45,19 +49,15 @@ impl McpServer {
                     "lifecycle":{"enum":["active","paused","shadow","pending_approval"]}}}}),
             json!({"name":"get_routine","description":"Read a routine or draft by list id.",
                 "inputSchema":{"type":"object","required":["routine"],"additionalProperties":false,"properties":{"routine":string}}}),
-            json!({"name":"simulate_routine","description":"Replay one routine id or spec on recorded or synthetic events. No changes.",
+            json!({"name":"simulate_routine","description":"Replay a routine or spec. See totem://spec/flow-v1.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"routine":string,"spec":{"type":"object"},
                     "window":{"enum":["24h","7d"]},"synthetic_events":{"type":"array"},"initial_states":{"type":"array"}}}}),
-            json!({"name":"propose_routine","description":"Replay seven days and stage a draft. Only an administrator can activate it.",
+            json!({"name":"propose_routine","description":"Stage a draft after seven-day replay. Admin activation only.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["spec","reason"],"properties":{
                     "spec":{"type":"object"},"reason":string,"replaces":string,"mode":{"enum":["shadow","pending_approval"]},"caused_by":cause}}}),
-            json!({"name":"explain_causality","description":"Trace a device change or explain a routine's missed triggers.",
+            json!({"name":"explain_causality","description":"Trace a device or routine. Use 24h, 7d, RFC3339 or start/end.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"device":string,"routine":string,
-                    "window":{"enum":["24h","7d"]},"at":{"type":"string","format":"date-time"},"event_id":event_id}}}),
-            json!({"name":"list_scenes","description":"List saved scenes and their device counts.",
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean,"cursor":string,"limit":{"type":"integer"}}}}),
-            json!({"name":"activate_scene","description":"Activate a saved scene by id or name.",
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"scene":string,"dry_run":boolean,"caused_by":cause},"required":["scene"]}}),
+                    "at_or_window":string,"window":{"enum":["24h","7d"]},"at":{"type":"string","format":"date-time"},"event_id":event_id}}}),
             json!({
                 "name": "list_technical_paths",
                 "description": "Advanced: list the technical paths and message types of everything this assistant may see. Prefer list_devices.",
@@ -172,6 +172,9 @@ impl McpServer {
 
         // Earlier tool names keep working for assistants configured before the rename.
         let name = match call.name.as_str() {
+            "explain_routine" | "explain_device_history" => "explain_causality",
+            "home_health" => "home_status",
+            "undo" => "undo_action",
             "totem_list_paths" => "list_technical_paths",
             "totem_list_schemas" => "list_message_types",
             "totem_get_grants" => "show_my_access",
@@ -206,7 +209,13 @@ impl McpServer {
             }
             "simulate_routine" | "get_routine" | "propose_routine" | "explain_causality" => self.exec_replay(id,name,args).await,
             "list_routines" => self.exec_list_routines(id,args).await,
-            "list_scenes" => self.exec_list_scenes(id, args).await,
+            "list_scenes" => self.exec_list_scenes(id, args, None).await,
+            "get_scene" => {
+                let Some(scene) = args["scene"].as_str().filter(|_|args.as_object().is_some_and(|m|m.len()==1)) else {
+                    return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Give one scene name or id.",None);
+                };
+                self.exec_list_scenes(id, json!({}), Some(scene)).await
+            }
             "activate_scene" => self.exec_activate_scene(id, args).await,
             "list_approvals" => self.exec_list_approvals(id).await,
             "list_technical_paths" => match self.client.list_paths().await {
@@ -368,7 +377,7 @@ impl McpServer {
             ResourceUri::Directory | ResourceUri::Devices => self.exec_list_devices(id.clone(),json!({})).await,
             ResourceUri::HomeApprovals | ResourceUri::Approvals => self.exec_list_approvals(id.clone()).await,
             ResourceUri::HomeRoutines | ResourceUri::Routines => self.exec_list_routines(id.clone(),json!({})).await,
-            ResourceUri::Scenes => self.exec_list_scenes(id.clone(),json!({"include_members":true})).await,
+            ResourceUri::Scenes => self.exec_list_scenes(id.clone(),json!({"include_members":true}),None).await,
             ResourceUri::Room(name) => {
                 let Ok((inventory, rooms)) = tokio::try_join!(self.index.read(),self.client.list_rooms()) else {
                     return JsonRpcResponse::err(id, ERR_INTERNAL, "The room could not be read.",None);

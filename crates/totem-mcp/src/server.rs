@@ -88,9 +88,10 @@ const CONTROL_DEADLINE_MS: u64 = 60_000;
 
 /// Where routines and scenes are managed.
 const ROUTINES_PATH: &str = "/adapters/flow";
-const ROUTINE_LIST: &str = "flow.list.request@1";
-const SCENE_LIST: &str = "scene.list.request@1";
-const SCENE_ACTIVATE: &str = "scene.activate.request@1";
+use totem_adapter_flow::{
+    FLOW_LIST_REQUEST_SCHEMA as ROUTINE_LIST, SCENE_LIST_REQUEST_SCHEMA as SCENE_LIST,
+    SCENE_ACTIVATE_REQUEST_SCHEMA as SCENE_ACTIVATE,
+};
 
 /// What the assistant is told when it connects.
 const INSTRUCTIONS: &str = "Use home_status, list_devices and get_device before changing a home. \

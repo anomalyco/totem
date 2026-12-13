@@ -1,5 +1,70 @@
 use super::*;
 
+fn routine_summary(spec: &Value, draft: Option<&Value>, last: &Value) -> Value {
+    let enabled = draft.is_none() && spec["enabled"].as_bool().unwrap_or(true);
+    let lifecycle = draft.map_or_else(
+        || json!(if enabled { "active" } else { "paused" }),
+        |p| p["mode"].clone(),
+    );
+    let filter = &spec["trigger_route"]["filter"];
+    let trigger = totem_routines::wire::read(spec)
+        .map(|r| r.trigger_summary())
+        .or_else(|| {
+            let path = filter["target"]["value"].as_str()?;
+            let schema = filter["schema"]["value"].as_str()?;
+            Some(format!("{} reports {}", name_from_path(path), schema))
+        });
+    let mut summary = json!({
+        "id": draft.map_or(&spec["id"],|p|&p["proposal_id"]),
+        "name":display_name(spec), "on":enabled, "lifecycle":lifecycle,
+        "trigger_summary":trigger.as_deref().map(echo),
+        "last_outcome":last["outcome"],
+        "last_fired_at":matches!(last["outcome"].as_str(),Some("ran"|"ran_late")).then_some(&last["at"])
+    });
+    if spec["details_unavailable"] == true {
+        summary["details_unavailable"] = json!(true);
+    }
+    summary
+}
+
+fn select_scene<'a>(scenes: &'a [Value], name: &str) -> Result<&'a Value, Value> {
+    let wanted = find::normalize(name);
+    if wanted.is_empty() {
+        return Err(tool_error(&McpError::new(
+            McpErrorCode::UnknownScene,
+            "Choose a scene by name or id.".into(),
+        )));
+    }
+    let found: Vec<&Value> = scenes
+        .iter()
+        .filter(|s| {
+            find::normalize(&display_name(s)) == wanted
+                || s.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sid| find::normalize(sid) == wanted)
+        })
+        .collect();
+    let [scene] = found.as_slice() else {
+        let mut problem = McpError::new(
+            McpErrorCode::UnknownScene,
+            "No single scene has that name. Call list_scenes to see them.".into(),
+        );
+        problem.did_you_mean = scenes
+            .iter()
+            .filter(|s| find::normalize(&display_name(s)).contains(&wanted))
+            .take(5)
+            .filter_map(|s| {
+                Some(discovery::CandidateSuggestion {
+                    id: s["id"].as_str()?.to_string(),
+                    label: echo(&display_name(s)),
+                })
+            })
+            .collect();
+        return Err(tool_error(&problem));
+    };
+    Ok(scene)
+}
+
 impl McpServer {
     /// Sends one routines-engine request and returns the answer's payload, or a tool error.
     pub(super) async fn manage(&self, schema: &str, payload: Value, what: &str, caused_by: Option<Uuid>) -> Result<Value, Value> {
@@ -78,12 +143,22 @@ impl McpServer {
             Ok(v) => v,
             Err(e) => return JsonRpcResponse::ok(id, e),
         };
-        let mut list:Vec<_>=data["flows"].as_array().into_iter().flatten().map(|f|{
-            let on=f["enabled"].as_bool().unwrap_or(true);
-            json!({"id":f["id"],"name":display_name(f),"on":on,"lifecycle":if on {"active"} else {"paused"}})
-        }).chain(data["proposals"].as_array().into_iter().flatten().map(|p|json!({
-            "id":p["proposal_id"],"name":display_name(&p["spec"]),"on":false,"lifecycle":p["mode"]
-        }))).collect();
+        let mut list: Vec<_> = data["flows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| {
+                let key = f["id"].as_str().unwrap_or_default();
+                routine_summary(f, None, &data["runs"][key])
+            })
+            .chain(
+                data["proposals"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|p| routine_summary(&p["spec"], Some(p), &p["recent_runs"][0])),
+            )
+            .collect();
         if let Some(filter) = lifecycle {
             list.retain(|v| v["lifecycle"] == filter);
         }
@@ -91,7 +166,10 @@ impl McpServer {
     }
 
     pub(super) async fn get_routine(&self, wanted: &str) -> Value {
-        let data = match self.manage(ROUTINE_LIST, json!({}), "Routines", None).await {
+        let data = match self
+            .manage(ROUTINE_LIST, json!({"routine":wanted}), "Routines", None)
+            .await
+        {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -100,17 +178,33 @@ impl McpServer {
             .into_iter()
             .flatten()
             .filter(|f| f["id"] == wanted && f["details_unavailable"] != true)
-            .map(|s| json!({"spec":s,"last_run":data["runs"][wanted]}))
+            .map(|s| {
+                let last = &data["runs"][wanted];
+                let mut detail = routine_summary(s, None, last);
+                detail["spec"] = s.clone();
+                detail["last_run"] = last.clone();
+                detail["recent_runs"] = data["detail"]["recent_runs"].clone();
+                detail["blast_radius"] = data["detail"]["blast_radius"].clone();
+                detail
+            })
             .chain(
                 data["proposals"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter(|p| p["proposal_id"] == wanted)
-                    .cloned(),
+                    .map(|p| {
+                        let mut detail = p.clone();
+                        detail["name"] = json!(display_name(&p["spec"]));
+                        detail["lifecycle"] = p["mode"].clone();
+                        detail["blast_radius"] = p["simulation"]["blast_radius"].clone();
+                        detail
+                    }),
             );
         match (matches.next(), matches.next()) {
-            (Some(item), None) => routine_result(item),
+            // A single requested definition must round-trip, even when its spec
+            // is larger than a page of execution samples.
+            (Some(item), None) => tool_ok(&item),
             _ => tool_error(
                 &json!({"status":"unknown_routine","message":"Choose one id from list_routines."}),
             ),
@@ -151,7 +245,7 @@ impl McpServer {
                     };
                     args["device"] = json!(path);
                 }
-                "causality.query@1"
+                totem_adapter_flow::proposal::QUERY
             }
             "propose_routine" => {
                 if let Some(parent) = args.as_object_mut().and_then(|m| m.remove("caused_by")) {
@@ -165,9 +259,9 @@ impl McpServer {
                     };
                     cause = Some(event);
                 }
-                "flow.propose.request@1"
+                totem_adapter_flow::proposal::PROPOSE
             }
-            _ => "flow.simulate.request@1",
+            _ => totem_adapter_flow::FLOW_SIMULATE_REQUEST_SCHEMA,
         };
         let result = match self.manage(schema, args, "Routines", cause).await {
             Ok(v) => routine_result(v),
@@ -199,59 +293,111 @@ impl McpServer {
         }
     }
 
-    pub(super) async fn exec_list_scenes(&self, id: Value, args: Value) -> JsonRpcResponse {
+    pub(super) async fn exec_list_scenes(
+        &self,
+        id: Value,
+        args: Value,
+        selection: Option<&str>,
+    ) -> JsonRpcResponse {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct SceneFilter {
-            room: Option<String>, #[serde(default)] include_members: bool,
-            cursor:Option<String>, limit:Option<u16>,
+            room: Option<String>,
+            #[serde(default)]
+            include_members: bool,
+            cursor: Option<String>,
+            limit: Option<u16>,
         }
         let Ok(filter) = serde_json::from_value::<SceneFilter>(args) else {
-            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a room name and a boolean include_members.", None);
+            return JsonRpcResponse::err(
+                id,
+                ERR_INVALID_PARAMS,
+                "Use a room name and a boolean include_members.",
+                None,
+            );
         };
         let inventory = match self.index.read().await {
             Ok(list) => list,
-            Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
+            Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
         let (scenes, gone) = match self.scenes().await {
             Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
         };
-        let list: Vec<Value> = scenes
+        let project = |s: &Value| {
+            let mut item = json!({
+                "id": s.get("id"),
+                "name": display_name(s),
+                "devices": scene_devices(s),
+            });
+            if filter.include_members || selection.is_some() {
+                item["members"] = Value::Array(
+                    s["entries"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|entry| {
+                            let device = inventory.get(entry["target_path"].as_str()?)?;
+                            if !device
+                                .capabilities
+                                .iter()
+                                .any(|s| entry["schema"] == s.as_str())
+                            {
+                                return None;
+                            }
+                            Some(
+                                json!({"id":device.id,"name":device.name,"target_path":device.path,
+                            "schema":entry["schema"],"settings":entry["payload"]}),
+                            )
+                        })
+                        .collect(),
+                );
+            }
+            let missing = gone_paths(&gone, s);
+            if !missing.is_empty() {
+                let names: Vec<String> = missing.iter().map(|path| name_from_path(path)).collect();
+                item["devices_no_longer_in_the_hub"] = json!(names);
+                item["note"] = json!(format!(
+                    "{} of its devices {} no longer in the hub: {}. Activating it sets the rest.",
+                    names.len(),
+                    if names.len() == 1 { "is" } else { "are" },
+                    names.join(", ")
+                ));
+            }
+            item
+        };
+        if let Some(name) = selection {
+            return JsonRpcResponse::ok(
+                id,
+                match select_scene(&scenes, name) {
+                    Ok(scene) => tool_ok(&project(scene)),
+                    Err(error) => error,
+                },
+            );
+        }
+        let list = scenes
             .iter()
-            .filter(|s| filter.room.as_deref().is_none_or(|room| {
-                s["entries"].as_array().into_iter().flatten().any(|entry|
-                    entry["target_path"].as_str().and_then(|p|inventory.get(p)).is_some_and(|d|
-                        [d.room.as_deref(), d.room_id.as_deref()].into_iter().flatten()
-                            .any(|r|find::normalize(r)==find::normalize(room))))
-            }))
-            .map(|s| {
-                let mut item = json!({
-                    "id": s.get("id"),
-                    "name": display_name(s),
-                    "devices": scene_devices(s),
-                });
-                if filter.include_members {
-                    item["members"] = Value::Array(s["entries"].as_array().into_iter().flatten().filter_map(|entry| {
-                        let device = inventory.get(entry["target_path"].as_str()?)?;
-                        Some(json!({"id":device.id,"name":device.name,"schema":entry["schema"],"settings":entry["payload"]}))
-                    }).collect());
-                }
-                let missing = gone_paths(&gone, s);
-                if !missing.is_empty() {
-                    let names: Vec<String> = missing.iter().map(|path| name_from_path(path)).collect();
-                    item["devices_no_longer_in_the_hub"] = json!(names);
-                    item["note"] = json!(format!(
-                        "{} of its devices {} no longer in the hub: {}. Activating it sets the rest.",
-                        names.len(),
-                        if names.len() == 1 { "is" } else { "are" },
-                        names.join(", ")
-                    ));
-                }
-                item
+            .filter(|s| {
+                filter.room.as_deref().is_none_or(|room| {
+                    s["entries"].as_array().into_iter().flatten().any(|entry| {
+                        entry["target_path"]
+                            .as_str()
+                            .and_then(|p| inventory.get(p))
+                            .is_some_and(|d| {
+                                [d.room.as_deref(), d.room_id.as_deref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|r| find::normalize(r) == find::normalize(room))
+                            })
+                    })
+                })
             })
+            .map(project)
             .collect();
-        let page = discovery::ListPage { cursor:filter.cursor, limit:filter.limit };
+        let page = discovery::ListPage {
+            cursor: filter.cursor,
+            limit: filter.limit,
+        };
         JsonRpcResponse::ok(id, page.render("scenes", list))
     }
 
@@ -262,33 +408,13 @@ impl McpServer {
         let Ok(args) = serde_json::from_value::<Activation>(args) else {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a scene name or id, optional dry_run and one event id.", None);
         };
-        let wanted = find::normalize(&args.scene);
-        if wanted.is_empty() {
-            return JsonRpcResponse::ok(id,tool_error(&McpError::new(McpErrorCode::UnknownScene,
-                "Choose a scene by name or id.".into())));
-        }
         let (scenes, _) = match self.scenes().await {
             Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
         };
-        let found: Vec<&Value> = scenes
-            .iter()
-            .filter(|s| {
-                find::normalize(&display_name(s)) == wanted
-                    || s.get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|sid| find::normalize(sid) == wanted)
-            })
-            .collect();
-        let [scene] = found.as_slice() else {
-            let mut problem = McpError::new(McpErrorCode::UnknownScene,
-                "No single scene has that name. Call list_scenes to see them.".into());
-            problem.did_you_mean = scenes.iter()
-                .filter(|s|find::normalize(&display_name(s)).contains(&wanted))
-                .take(5).filter_map(|s|Some(discovery::CandidateSuggestion {
-                    id:s["id"].as_str()?.to_string(),label:echo(&display_name(s)),
-                })).collect();
-            return JsonRpcResponse::ok(id,tool_error(&problem));
+        let scene = match select_scene(&scenes, &args.scene) {
+            Ok(scene) => scene,
+            Err(error) => return JsonRpcResponse::ok(id,error),
         };
         let scene_id = scene.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
         let name = display_name(scene);

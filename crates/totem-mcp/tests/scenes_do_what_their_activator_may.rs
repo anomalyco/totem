@@ -607,6 +607,34 @@ async fn scene_undo_compares_each_light_and_restores_both_settings() {
     let bus = daemon.bus();
     let id = |path| bus.paths().resolve(&p(path)).unwrap();
     let state = |path,name| bus.retained_event(id(path),&schema(name)).unwrap().payload;
+    let saved = call(&assistant, "get_scene", json!({"scene":"Everything"})).await;
+    let listed = call(&assistant, "list_scenes", json!({"include_members":true})).await;
+    assert_eq!(saved["id"], SCENE, "{saved}");
+    assert_eq!(saved, listed["scenes"][0]);
+    let contents = assistant
+        .handle_raw_message(
+            &json!({"jsonrpc":"2.0","id":1,
+        "method":"resources/read","params":{"uri":"totem://home/scenes"}})
+            .to_string(),
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        listed,
+        serde_json::from_str::<Value>(contents["contents"][0]["text"].as_str().unwrap()).unwrap()
+    );
+    assert_eq!(saved["members"].as_array().unwrap().len(), LIGHTS.len() * 2);
+    for entry in &scene.entries {
+        assert!(saved["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["target_path"] == entry.target_path.as_str()
+                && m["schema"] == entry.schema.as_str()
+                && m["settings"] == entry.payload));
+    }
     let preview = call(&assistant,"activate_scene",json!({"scene":SCENE,"dry_run":true})).await;
     assert_eq!(preview["outcome"],"dry_run_preview","{preview}");
     assert!(preview.get("undo").is_none());
@@ -619,6 +647,7 @@ async fn scene_undo_compares_each_light_and_restores_both_settings() {
     let undo = json!({"undo_token":result["undo"]["undo_token"]});
     assert!(undo["undo_token"].is_string(),"{result}");
     assert_eq!(call(&other,"undo_action",undo.clone()).await["status"],"undo_expired_or_not_found");
+    assert_eq!(call(&other,"undo",undo.clone()).await["status"],"undo_expired_or_not_found");
     let changed = LIGHTS[2];
     controls.report_physical_control(Event::fact(id(changed),p(changed),schema("brightness@1"),
         json!({"level":0.9}),controls.principal().clone(),Origin::Adapter)).unwrap();
@@ -630,5 +659,23 @@ async fn scene_undo_compares_each_light_and_restores_both_settings() {
         assert_eq!(state(path,"color_temp@1")["kelvin"],if path==changed {2700} else {4500});
     }
     assert_eq!(call(&assistant,"undo_action",undo).await["status"],"undo_expired_or_not_found");
+    let change = call(
+        &assistant,
+        "control_device",
+        json!({"device":LIGHTS[0],"action":"set_brightness","value":55}),
+    )
+    .await;
+    let restored = call(
+        &assistant,
+        "undo",
+        json!({"undo_token":change["undo"]["undo_token"]}),
+    )
+    .await;
+    assert_eq!(
+        restored["reverted"][0]["id"],
+        json!(id(LIGHTS[0]).id),
+        "{restored}"
+    );
+    assert_eq!(state(LIGHTS[0], "brightness@1")["level"], 0.75);
     daemon.shutdown().await.unwrap();
 }

@@ -553,5 +553,198 @@ async fn assistant_replays_visible_history_and_stages_a_review_only() {
     let (failed, list) = call(&assistant, "list_routines", json!({"lifecycle":"active"})).await;
     assert!(!failed, "{list}");
     assert_eq!(list["total_matched"], 0);
+    let at = &trace["occurred_at"];
+    let window = format!(
+        "{}/{}",
+        at.as_str().unwrap(),
+        trace["window_end"].as_str().unwrap()
+    );
+    let (failed, history) = call(
+        &assistant,
+        "explain_device_history",
+        json!({"device":PORCH_ONE,"at_or_window":window}),
+    )
+    .await;
+    assert!(!failed, "{history}");
+    assert_eq!(history["window_start"], *at);
+    assert_eq!(history["root_cause"], trace["root_cause"]);
+    assert!(
+        call(
+            &assistant,
+            "explain_causality",
+            json!({"device":PORCH_ONE,"at_or_window":"2020-01-01T00:00:00Z/2026-01-01T00:00:00Z"})
+        )
+        .await
+        .0
+    );
+    let (failed, shadow) = call(
+        &assistant,
+        "propose_routine",
+        json!({"spec":spec,"reason":"Observe only","mode":"shadow"}),
+    )
+    .await;
+    assert!(!failed, "{shadow}");
+    let (_, shadows) = call(&assistant, "list_routines", json!({"lifecycle":"shadow"})).await;
+    assert_eq!(shadows["routines"][0]["id"], shadow["proposal_id"]);
+    assert_eq!(shadows["routines"][0]["on"], false);
+    let (failed, replay) = call(
+        &assistant,
+        "simulate_routine",
+        json!({"routine":shadow["proposal_id"]}),
+    )
+    .await;
+    assert!(!failed, "{replay}");
+    assert_eq!(replay["fire_count"], 1);
+    let (failed, why) = call(
+        &assistant,
+        "explain_causality",
+        json!({"routine":shadow["proposal_id"]}),
+    )
+    .await;
+    assert!(!failed, "{why}");
+    assert_eq!(why["diagnosis"]["reason"], "shadow_mode_only");
+    let other = daemon
+        .state_store()
+        .mint_principal(
+            PrincipalId::new("/principals/other").unwrap(),
+            PrincipalRole::Agent,
+            "Other",
+        )
+        .unwrap()
+        .bearer_token;
+    let stranger = McpServer::new(format!("http://{}", daemon.http_addr()), other);
+    for tool in ["get_routine", "explain_routine", "simulate_routine"] {
+        let (failed, problem) =
+            call(&stranger, tool, json!({"routine":shadow["proposal_id"]})).await;
+        assert!(failed, "{problem}");
+        assert!(!problem.to_string().contains(PORCH_ONE));
+    }
+    let owner = totem_client::TotemClient::new(
+        format!("http://{}", daemon.http_addr()),
+        Some(ROOT_TOKEN.to_string()),
+    )
+    .unwrap();
+    let bus = daemon.bus();
+    let source = PrincipalId::new("/adapters/sim-assistant-home").unwrap();
+    let observed = bus.subscribe(totem_core::Route::observer(
+        source.clone(),
+        SubscriberClass::Standard,
+        RouteFilter::new(
+            GrantTarget::ExactPath(p(LAMP)),
+            SchemaPattern::Exact(schema("switch@1")),
+        )
+        .with_retained(false),
+        DeliveryClass::Latest { capacity: 16 },
+    ));
+    let saved = owner
+        .send_request(&totem_protocol::SubmitRequestBody {
+            path: p("/adapters/flow"),
+            schema: schema("flow.upsert.request@1"),
+            payload: json!({"spec":spec}),
+            deadline_ms: 5000,
+            caused_by: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.outcome.payload["ok"], true, "{saved:?}");
+    let porch = bus.paths().resolve(&p(PORCH_ONE)).unwrap();
+    for n in 0..6 {
+        bus.emit(Event::fact(
+            porch,
+            p(PORCH_ONE),
+            schema("switch@1"),
+            json!({"on":n%2==0}),
+            source.clone(),
+            Origin::Adapter,
+        ))
+        .unwrap();
+        let command = tokio::time::timeout(std::time::Duration::from_secs(5), observed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(command.event.kind, EventKind::Request { .. }));
+    }
+    // A manual run on the same task is a barrier after recording the sixth trigger.
+    let manual = owner
+        .send_request(&totem_protocol::SubmitRequestBody {
+            path: p("/adapters/flow"),
+            schema: schema("flow.run.request@1"),
+            payload: json!({"id":"entry"}),
+            deadline_ms: 5000,
+            caused_by: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(manual.outcome.payload["ran"], true, "{manual:?}");
+    let (failed, active) = call(&assistant, "get_routine", json!({"routine":"entry"})).await;
+    assert!(!failed, "{active}");
+    assert_eq!(
+        active["blast_radius"]["devices_touched"],
+        json!([LAMP]),
+        "{active}"
+    );
+    assert_eq!(active["blast_radius"]["max_hazard"], "normal");
+    assert_eq!(active["recent_runs"].as_array().unwrap().len(), 5);
+    assert_eq!(active["recent_runs"][0], active["last_run"]);
+    let resource = assistant
+        .handle_raw_message(
+            &json!({"jsonrpc":"2.0","id":11,
+        "method":"resources/read","params":{"uri":"totem://routine/entry"}})
+            .to_string(),
+        )
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(
+        active,
+        serde_json::from_str::<Value>(resource["contents"][0]["text"].as_str().unwrap()).unwrap()
+    );
+    let (_, list) = call(&assistant, "list_routines", json!({"lifecycle":"active"})).await;
+    let summary = &list["routines"][0];
+    assert!(summary["trigger_summary"].is_string(), "{list}");
+    assert_eq!(summary["last_fired_at"], active["last_run"]["at"]);
+    assert_eq!(summary["last_outcome"], active["last_run"]["outcome"]);
+    let (failed, why) = call(
+        &assistant,
+        "explain_routine",
+        json!({"routine":"entry","at_or_window":"24h"}),
+    )
+    .await;
+    assert!(!failed, "{why}");
+    assert_eq!(why["explanation_kind"], "why_not");
+    assert_eq!(why["diagnosis"]["reason"], "would_run");
+    let mut event = daemon
+        .bus()
+        .retained_event(
+            daemon.bus().paths().resolve(&p(PORCH_ONE)).unwrap(),
+            &schema("switch@1"),
+        )
+        .unwrap();
+    let mut synthetic = Vec::new();
+    for _ in 0..100 {
+        event.id = totem_core::EventId(Uuid::now_v7());
+        synthetic.push(event.clone());
+    }
+    let request = json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{
+        "name":"simulate_routine","arguments":{"routine":"entry","synthetic_events":synthetic}
+    }})
+    .to_string();
+    let frame = assistant.handle_raw_message(&request).await.unwrap();
+    let bytes = serde_json::to_vec(&frame).unwrap().len();
+    eprintln!(
+        "100 event replay: {bytes} bytes ({} estimated tokens)",
+        bytes.div_ceil(4)
+    );
+    assert!(bytes <= 7200);
+    let report: Value = serde_json::from_str(
+        frame.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["fire_count"], 100, "{report}");
+    assert_eq!(report["details_truncated"], true);
+    assert_eq!(report["source"], "synthetic");
     daemon.shutdown().await.unwrap();
 }
