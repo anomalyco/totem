@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 use totem_adapter_state::PrincipalRole;
-use totem_core::PrincipalId;
+use totem_core::{BusAction, Grant, GrantEffect, GrantTarget, PathGlob, PrincipalId, SchemaPattern};
 use totem_daemon::config::DaemonConfig;
 use totem_daemon::runtime::DaemonRuntime;
 
@@ -67,11 +67,25 @@ name = "Porch light"
     assert_ne!(owner["hidden"], Value::Bool(true), "{owner}");
 
     for (name, role) in [("bot", PrincipalRole::Agent), ("visitor", PrincipalRole::Guest)] {
+        let principal = PrincipalId::new(format!("/principals/{name}")).unwrap();
         let token = daemon
             .state_store()
-            .mint_principal(PrincipalId::new(format!("/principals/{name}")).unwrap(), role, name)
+            .mint_principal(principal.clone(), role, name)
             .expect("token minted")
             .bearer_token;
+        if role == PrincipalRole::Agent {
+            // The default role gets status summaries. A more restrictive
+            // household policy must still hide the whole directory.
+            let summary = list(token.clone()).await;
+            let rows = summary["integrations"].as_array().unwrap();
+            assert!(rows.iter().any(|row| row["id"] == "helpers" && row["name"] == "Helpers"));
+            assert!(rows.iter().all(|row| row["state"].is_string() && row.get("message").is_none()));
+            assert_ne!(summary["hidden"], Value::Bool(true));
+            daemon.bus().grants().add_revoking_deny(Grant::new(
+                principal, BusAction::Receive, GrantTarget::PathGlob(PathGlob::new("/system/**").unwrap()),
+                SchemaPattern::Any, GrantEffect::Deny, PrincipalId::root(),
+            )).unwrap();
+        }
         let seen = list(token).await;
         assert_eq!(seen["integrations"], Value::Array(Vec::new()), "{name}: {seen}");
         assert_eq!(seen["hidden"], Value::Bool(true), "{name}: {seen}");
