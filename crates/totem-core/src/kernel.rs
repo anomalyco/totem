@@ -5199,7 +5199,8 @@ impl KernelState {
             &charged_to,
         );
         check_pending_request_cap(active_for_principal, &charged_to)?;
-        self.changes.dispatch(&event, &self.retained, plan, || self.ids.next_uuid())?;
+        self.changes.dispatch(&event, &self.retained, plan, &charged_to,
+            self.grants.current_epoch(&event.emitter), || self.ids.next_uuid())?;
         let asked = AskedOf {
             requester: event.emitter.clone(),
             handlers: handler_responders.clone(),

@@ -45,13 +45,19 @@ impl ChangeLedger {
         event: &crate::Event,
         retained: &crate::kernel::RetainedMap,
         plan: &crate::safety::ActuationPlan,
+        charged_to: &crate::PrincipalId,
+        epoch: crate::GrantEpoch,
         mint: impl FnOnce() -> uuid::Uuid,
     ) -> Result<(), crate::CoreError> {
+        // Only an authenticated deputy is charged separately from the requester.
+        // A caller-supplied causal parent by itself must never join two changes.
+        let action = if *charged_to == event.emitter { event.id }
+            else { event.causality.caused_by.unwrap_or(event.id) };
         let previous = retained.get(&event.thing_id)
             .and_then(|states| states.get(&event.schema))
-            .filter(|_| self.settled(event.thing_id))
+            .filter(|_| self.settled(event.thing_id) || self.safety.continues(event, action))
             .map(std::sync::Arc::as_ref);
-        self.safety.dispatched(event, previous, plan, mint)?;
+        self.safety.dispatched(event, previous, plan, action, epoch, mint)?;
         self.delivered(event.thing_id, event.payload.clone());
         Ok(())
     }

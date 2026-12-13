@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::bus::{EventBus, Subscription};
+use crate::bus::{EventBus, RequestMode, Subscription};
 use crate::error::{CoreError, ManifestError};
 use crate::event::{BusId, Event, EventId, GrantApprovalPayload, GrantAskPayload, Provenance};
 use crate::grant::{
@@ -404,7 +404,7 @@ impl AdapterContext {
     /// Return the exact policy decision when a deputy's command is refused.
     pub async fn submit_for_caller(&self, mut event: Event) -> Result<crate::bus::Submission, CoreError> {
         event.emitter = self.manifest.principal.clone();
-        self.bus.submit_request(event, true, None, None).await
+        self.bus.submit_request(event, RequestMode::ForCaller).await
     }
 
     /// Preview a command on behalf of the verified causal caller.
@@ -539,6 +539,55 @@ impl AdapterContext {
             token: token.clone(),
             bus: Arc::clone(&self.bus),
         })
+    }
+}
+
+/// A single-use, principal-bound component of a device or scene change.
+pub struct UndoTarget {
+    session: PrincipalSession,
+    point: crate::safety::StateSnapshot,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UndoFailure {
+    #[error("the device changed")]
+    Modified,
+    #[error("the restore was not confirmed")]
+    Unconfirmed,
+}
+
+impl UndoTarget {
+    pub fn id(&self) -> ThingId {
+        self.point.expected_post.thing_id
+    }
+
+    /// Every setting compares and reserves under the bus's dispatch guard.
+    /// Only the exact previous restore's own report can advance that anchor.
+    pub async fn restore(self) -> Result<Event, UndoFailure> {
+        use UndoFailure::{Modified, Unconfirmed};
+        let mut expected = self.point.expected_post;
+        let mut answer = None;
+        for setting in self.point.settings {
+            if self.session.resolve_path(&self.point.path) != Some(expected.thing_id) {
+                return Err(Modified);
+            }
+            let command = Event::request(expected.thing_id, self.point.path.clone(), setting.schema,
+                setting.restore, 5_000, self.session.principal().clone(), crate::Origin::Adapter);
+            let id = command.id;
+            let event = self.session.bind_request(command).map_err(|_| Unconfirmed)?;
+            let mode = RequestMode::Restore { expected, expires_at_ms:self.point.expires_at_ms };
+            let result = self.session.bus.submit_request(event, mode).await.map_err(|_| Unconfirmed)?;
+            if let Some(refused) = result.refused {
+                return Err(if refused.plan.revision != expected { Modified } else { Unconfirmed });
+            }
+            if !matches!(result.outcome.kind, crate::EventKind::Response { .. })
+                || crate::answer::Refusal::of(&result.outcome.payload).is_some() {
+                return Err(Unconfirmed);
+            }
+            expected = self.session.bus.confirmed_revision(self.session.principal(), id).ok_or(Unconfirmed)?;
+            answer = Some(result.outcome);
+        }
+        answer.ok_or(Unconfirmed)
     }
 }
 
@@ -724,30 +773,43 @@ impl PrincipalSession {
     /// Suspend the exact change for an owner. This never sends an Allow directly.
     pub async fn request_approval(&self, event: Event, reason: String) -> Result<Event, CoreError> {
         crate::safety::validate_reason(&reason)?;
-        self.bus.submit_request(self.bind_request(event)?, false, Some((reason, &self.token)), None).await.map(|result| result.outcome)
+        self.bus.submit_request(self.bind_request(event)?, RequestMode::Approval(reason, &self.token)).await.map(|result| result.outcome)
     }
 
-    /// An undo receipt exists only once the target has confirmed the exact
-    /// absolute change. A response alone is not confirmation.
+    /// An answer alone never confirms a change. A retry can observe a later report.
+    pub fn change_receipt(&self, request: EventId) -> Result<Option<crate::safety::ChangeReceipt>, CoreError> {
+        self.verify_active()?;
+        Ok(self.bus.receipt(&self.token, request))
+    }
+
     pub fn undo_handle(&self, request: EventId) -> Result<Option<crate::safety::UndoHandle>, CoreError> {
-        self.verify_active()?;
-        Ok(self.bus.undo_handle(&self.token, request))
+        Ok(match self.change_receipt(request)? {
+            Some(crate::safety::ChangeReceipt::Confirmed { undo_token, .. }) => Some(undo_token),
+            _ => None,
+        })
     }
 
-    /// Consume a single-use receipt. The original caller's current scope and
-    /// grants, plus the authoritative post-change revision, all have to match.
-    pub async fn undo(&self, handle: crate::safety::UndoHandle) -> Result<Event, CoreError> {
+    /// Claim an entire receipt exactly once. Each target is independently
+    /// executable, with its original session, identity and revision sealed in.
+    pub fn take_undo(&self, handle: crate::safety::UndoHandle) -> Result<Vec<UndoTarget>, CoreError> {
         self.verify_active()?;
-        let point = self.bus.take_snapshot(&self.token, handle)
-            .ok_or_else(|| CoreError::Denied("undo expired, changed or not found".into()))?;
-        let command = Event::request(point.expected_post.thing_id, point.path, point.schema,
-            point.restore, 5_000, self.principal().clone(), crate::Origin::Adapter);
-        self.compare_and_request(command, point.expected_post).await
+        let points = self.bus.take_snapshot(&self.token, handle)
+            .ok_or_else(|| CoreError::Denied("undo expired or not found".into()))?;
+        Ok(points.into_iter().map(|point| UndoTarget { session:self.clone(), point }).collect())
+    }
+
+    /// Restore a single-device receipt and return the device's answer.
+    pub async fn undo(&self, handle: crate::safety::UndoHandle) -> Result<Event, CoreError> {
+        let mut targets = self.take_undo(handle)?;
+        if targets.len() != 1 {
+            return Err(CoreError::Denied("Use a batch for this change".into()));
+        }
+        targets.remove(0).restore().await.map_err(|err| CoreError::Denied(err.to_string()))
     }
 
     /// Compare the full identity and revision again at the dispatch boundary.
     pub async fn compare_and_request(&self, event: Event, expected: crate::safety::StateRevision) -> Result<Event, CoreError> {
-        self.bus.submit_request(self.bind_request(event)?, false, None, Some(expected)).await.map(|result| result.outcome)
+        self.bus.submit_request(self.bind_request(event)?, RequestMode::Compare(expected)).await.map(|result| result.outcome)
     }
 
     pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
@@ -759,7 +821,7 @@ impl PrincipalSession {
         let event = self.bind_request(event)?;
         let id = event.thing_id;
         let schema = event.schema.clone();
-        let mut result = self.bus.submit_request(event, false, None, None).await?;
+        let mut result = self.bus.submit_request(event, RequestMode::Direct).await?;
         if result.refused.is_some() && (self.verify_active().is_err()
             || !self.thing_record(id).is_some_and(|record| self.visible(&record, &schema)))
         {

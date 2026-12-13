@@ -4471,7 +4471,7 @@ async fn only_confirmed_scalar_changes_get_one_scoped_undo_and_a_press_invalidat
         json!({"title":"External text"}), adapter.clone(), Origin::Adapter)).unwrap());
     assert!(matches!(assistant.preview(linked).unwrap().gate, totem_core::safety::ActionGate::Refuse {
         refusal: totem_core::safety::PolicyRefusal::TaintedCausalChain }));
-    for round in 0..2 {
+    for round in 0..3 {
         let request = change();
         let request_id = request.id;
         let send = assistant.request(request);
@@ -4504,6 +4504,15 @@ async fn only_confirmed_scalar_changes_get_one_scoped_undo_and_a_press_invalidat
             let (outcome, ()) = tokio::join!(revert, handler);
             assert!(matches!(outcome.unwrap().kind, EventKind::Response { .. }));
             while sink.try_recv().is_some() {}
+        } else if round == 1 {
+            // The input arrives after the receipt was consumed, while the
+            // restore is queued. Reading an anchor once at lookup is not CAS.
+            let target = assistant.take_undo(handle).unwrap().remove(0);
+            ctx.emit(report()).unwrap();
+            assert!(matches!(target.restore().await, Err(totem_core::adapter::UndoFailure::Modified)));
+            while let Some(delivery) = sink.try_recv() {
+                assert!(!matches!(delivery.event.kind, EventKind::Request { .. }));
+            }
         } else {
             ctx.report_physical_control(report()).unwrap();
         }

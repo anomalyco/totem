@@ -54,28 +54,8 @@ use crate::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const UNDO_TTL_MS: u64 = 300_000;
-const MAX_UNDO_POINTS: usize = 1024;
-
-/// A lookup key, not authority. Only the original principal can use it, and
-/// every restore goes back through normal grant, range and CAS checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(transparent)]
-pub struct UndoHandle(uuid::Uuid);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateSnapshot {
-    pub handle: UndoHandle,
-    request_id: crate::EventId,
-    pub expected_post: StateRevision,
-    pub expires_at_ms: u64,
-    pub(crate) principal: PrincipalId,
-    pub(crate) path: crate::Path,
-    pub(crate) schema: SchemaName,
-    pub(crate) restore: Value,
-    requested: Value,
-    confirmed: bool,
-}
+mod undo;
+pub use undo::{ChangeReceipt, StateSnapshot, UndoHandle, UNDO_TTL_MS};
 
 pub const OVERRIDE_MS: u64 = 300_000;
 pub const MAX_TRACKED_THINGS: usize = 65_536;
@@ -98,6 +78,7 @@ pub struct StateRevision {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Observation {
+    action: Option<crate::EventId>,
     revision: u64,
     lease: Option<HumanOverrideLease>,
     intrinsic: HazardClass,
@@ -245,7 +226,7 @@ pub struct SafetyState {
     rules: &'static [NumericRule],
     external_text: &'static [(&'static str, &'static str)],
     reversible: &'static [(&'static str, &'static str)],
-    snapshots: BTreeMap<ThingId, StateSnapshot>,
+    snapshots: BTreeMap<(crate::EventId, ThingId), StateSnapshot>,
 }
 
 pub struct ActuationInputs<'a> {
@@ -338,112 +319,6 @@ impl SafetyState {
         Ok(self.revision(id))
     }
 
-    /// Reserve a revision even before a slow response. Only reversible scalar
-    /// setters with a known previous value can produce a snapshot. A second
-    /// command to the Thing invalidates the first, even if it sets the same value.
-    pub(crate) fn dispatched(
-        &mut self,
-        event: &Event,
-        previous: Option<&Event>,
-        plan: &ActuationPlan,
-        mint: impl FnOnce() -> uuid::Uuid,
-    ) -> Result<(), CoreError> {
-        let id = event.thing_id;
-        let revision = self.changed(id)?;
-        self.snapshots.remove(&id);
-        if !event.provenance.llm_derived
-            || plan.hazard != HazardClass::Normal
-            || self.reversible.is_empty()
-        {
-            return Ok(());
-        }
-        let Some(previous) = previous.filter(|p| {
-            !p.provenance.tainted_by_external && p.schema == event.schema && p.thing_id == id
-        }) else {
-            return Ok(());
-        };
-        let Some(wanted) = event.payload.as_object().filter(|v| v.len() == 1) else {
-            return Ok(());
-        };
-        let Some((key, value)) = wanted.iter().next() else {
-            return Ok(());
-        };
-        if !self
-            .reversible
-            .contains(&(event.schema.as_str(), key.as_str()))
-        {
-            return Ok(());
-        }
-        let Some(before) = previous.payload.get(key) else {
-            return Ok(());
-        };
-        if !((value.is_number() && before.is_number())
-            || (value.is_boolean() && before.is_boolean()))
-            || value == before
-        {
-            return Ok(());
-        }
-        if self.snapshots.len() >= MAX_UNDO_POINTS {
-            self.snapshots
-                .retain(|_, point| point.expires_at_ms > plan.now_ms);
-            if self.snapshots.len() >= MAX_UNDO_POINTS {
-                return Ok(());
-            }
-        }
-        self.snapshots.insert(
-            id,
-            StateSnapshot {
-                handle: UndoHandle(mint()),
-                request_id: event.id,
-                expected_post: revision,
-                principal: event.emitter.clone(),
-                path: event.path.clone(),
-                schema: event.schema.clone(),
-                expires_at_ms: plan.now_ms.saturating_add(UNDO_TTL_MS),
-                restore: serde_json::json!({(key): before}),
-                requested: event.payload.clone(),
-                confirmed: false,
-            },
-        );
-        Ok(())
-    }
-
-    fn current_point(&self, point: &StateSnapshot, principal: &PrincipalId, now_ms: u64) -> bool {
-        point.confirmed
-            && now_ms < point.expires_at_ms
-            && point.principal == *principal
-            && self.revision(point.expected_post.thing_id) == point.expected_post
-    }
-
-    pub fn snapshot(
-        &self,
-        principal: &PrincipalId,
-        request: crate::EventId,
-        now_ms: u64,
-    ) -> Option<&StateSnapshot> {
-        self.snapshots.values().find(|point| {
-            point.request_id == request && self.current_point(point, principal, now_ms)
-        })
-    }
-
-    pub(crate) fn take_snapshot(
-        &mut self,
-        principal: &PrincipalId,
-        handle: UndoHandle,
-        now_ms: u64,
-        allowed: impl FnOnce(&StateSnapshot) -> bool,
-    ) -> Option<StateSnapshot> {
-        let point = self
-            .snapshots
-            .values()
-            .find(|point| point.handle == handle)?;
-        if !self.current_point(point, principal, now_ms) || !allowed(point) {
-            return None;
-        }
-        let id = point.expected_post.thing_id;
-        self.snapshots.remove(&id)
-    }
-
     /// Called only for accepted reports. Polling, echoes and responses
     /// do not refresh an override. A second press extends the deadline.
     pub fn reported(
@@ -454,22 +329,7 @@ impl SafetyState {
     ) -> Result<(), CoreError> {
         let id = event.thing_id;
         let revision = self.changed(id)?;
-        if let Some(point) = self.snapshots.get_mut(&id) {
-            // Only a report in this exact command's chain may advance the anchor.
-            // An independent poll, a press or a different command invalidates it.
-            if event.causality.caused_by != Some(point.request_id)
-                || event.provenance.tainted_by_external
-                || event.provenance.origin == crate::Origin::PhysicalControl
-                || now_ms >= point.expires_at_ms
-            {
-                self.snapshots.remove(&id);
-            } else {
-                point.expected_post = revision;
-                if event.schema == point.schema {
-                    point.confirmed = crate::settled::holds(&point.requested, &event.payload);
-                }
-            }
-        }
+        self.confirm(event, revision, now_ms);
         let entry = self.observations.get_mut(&id).expect("recorded");
         entry.intrinsic = entry.intrinsic.join(intrinsic);
         if event.provenance.origin == crate::Origin::PhysicalControl {
