@@ -255,6 +255,7 @@ pub struct EventBus {
     pending_asks: RwLock<HashMap<Uuid, PendingAskEntry>>,
     /// Changes in flight to each Thing, and those its reports have not yet shown (decision 0013).
     changes: RwLock<ChangeLedger>,
+    pub(crate) policy_changes: tokio::sync::broadcast::Sender<ThingId>,
 }
 
 impl EventBus {
@@ -302,6 +303,7 @@ impl EventBus {
             pending_requests: RwLock::new(HashMap::new()),
             pending_asks: RwLock::new(HashMap::new()),
             changes: RwLock::new(ChangeLedger::default()),
+            policy_changes: tokio::sync::broadcast::channel(64).0,
         })
     }
 
@@ -434,7 +436,17 @@ impl EventBus {
     }
 
     pub fn protect_load(&self, id: ThingId, protect: bool) -> Result<(), CoreError> {
-        self.changes.write().safety.protect(id, protect)
+        let changed = {
+            let mut ledger = self.changes.write();
+            let before = ledger.safety.hazard(id, HazardClass::Normal);
+            ledger.safety.protect(id, protect)?;
+            before != ledger.safety.hazard(id, HazardClass::Normal)
+        };
+        if changed {
+            // No observers is normal during restore.
+            let _ = self.policy_changes.send(id);
+        }
+        Ok(())
     }
 
     pub(crate) fn schema_hazard(&self, name: &SchemaName) -> HazardClass {

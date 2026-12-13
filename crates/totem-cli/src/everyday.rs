@@ -1990,7 +1990,7 @@ pub async fn watch<W: Write, E: Write>(hub: &Hub, args: &HomeWatchArgs, out: &mu
             SseMessage::Control(StreamControl::Revoked { .. }) => {
                 return Err(hub.problem(&ClientError::StreamRevoked { reason: String::new() }));
             }
-            SseMessage::Control(StreamControl::Heartbeat { .. }) => continue,
+            SseMessage::Control(StreamControl::Heartbeat { .. } | StreamControl::DevicePolicyChanged { .. }) => continue,
             SseMessage::Event(frame) => frame,
         };
         let event = frame.event;

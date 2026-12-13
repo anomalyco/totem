@@ -3312,6 +3312,28 @@
         "description": "SSE control frame emitted under `event: control` for stream lifecycle transitions.",
         "oneOf": [
           {
+            "description": "Agent directory invalidation. A missing id means the full projection.",
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "device_policy_changed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
             "properties": {
               "grant_epoch": {
                 "$ref": "#/components/schemas/GrantEpoch"

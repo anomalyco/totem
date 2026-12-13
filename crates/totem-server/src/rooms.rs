@@ -310,11 +310,11 @@ async fn protect_load(store: &dyn RoomsStore, session: &PrincipalSession, id: Uu
     let Some(target) = records.iter().find(|r| r.thing_id.id == id) else {
         return unknown_device().into_response();
     };
-    if !target.schemas_accepted.iter().any(|schema|
-        matches!(schema.family().split('.').next(), Some("switch" | "outlet"))
-            && session.may_receive(target, schema)) {
+    if !target.schemas_accepted.iter().any(|schema| session.may_receive(target, schema))
+        || session.thing_safety(target.thing_id).is_none_or(|(hazard, _)|
+            hazard == totem_core::safety::HazardClass::Critical) {
         return AdminError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_field",
-            "Choose a switch or outlet.").into_response();
+            "Choose a controllable device that is not already critical.").into_response();
     }
     match store.protect_load(target.thing_id, protect).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),

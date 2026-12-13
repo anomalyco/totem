@@ -552,7 +552,32 @@ pub struct PrincipalSession {
     bus: Arc<EventBus>,
 }
 
+/// Scoped invalidation, separate from telemetry: changing protection is not
+/// a physical report, a revision change or an event that can trigger a flow.
+pub struct PolicyChanges {
+    session: PrincipalSession,
+    changes: tokio::sync::broadcast::Receiver<ThingId>,
+}
+
+impl PolicyChanges {
+    /// None means a gap: discard the projection and load it again.
+    pub async fn next_visible(&mut self) -> Option<ThingId> {
+        loop {
+            let id = self.changes.recv().await.ok()?;
+            let Some(record) = self.session.thing_record(id) else { continue };
+            if self.session.verify_not_revoked().is_ok()
+                && self.session.visible(&record, &SchemaName::parse("state@1").ok()?) {
+                return Some(id);
+            }
+        }
+    }
+}
+
 impl PrincipalSession {
+    pub fn watch_policy(&self) -> PolicyChanges {
+        PolicyChanges { session: self.clone(), changes: self.bus.policy_changes.subscribe() }
+    }
+
     pub fn principal(&self) -> &PrincipalId {
         &self.token.principal
     }

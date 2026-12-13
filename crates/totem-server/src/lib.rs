@@ -1429,9 +1429,10 @@ async fn handle_stream_events(
         }
     };
 
-    let filter = if headers.contains_key(totem_protocol::AGENT_SESSION_HEADER)
-        && glob == PathGlob::any() && schema == SchemaPattern::Any
-    {
+    let agent_directory = headers.contains_key(totem_protocol::AGENT_SESSION_HEADER)
+        && glob == PathGlob::any() && schema == SchemaPattern::Any;
+    let mut policy = agent_directory.then(|| session.watch_policy());
+    let filter = if agent_directory {
         session.scope_filter()
     } else {
         RouteFilter::new(GrantTarget::PathGlob(glob), schema)
@@ -1522,6 +1523,17 @@ async fn handle_stream_events(
                 // H5: Drop the route immediately when the SSE client disconnects.
                 _ = tx.closed() => {
                     break;
+                }
+                id = async {
+                    match &mut policy {
+                        Some(changes) => changes.next_visible().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let changed = StreamControl::DevicePolicyChanged { id: id.map(|thing| thing.id) };
+                    if let Ok(frame) = SseEvent::default().event("control").json_data(&changed) {
+                        if tx.send(Ok(frame)).await.is_err() { break; }
+                    }
                 }
                 maybe_delivery = sub.recv() => {
                     let Some(delivery) = maybe_delivery else {

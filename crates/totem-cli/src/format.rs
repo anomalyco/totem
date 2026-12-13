@@ -366,6 +366,7 @@ pub fn write_stream_control<W: Write, E: Write>(
         StreamControl::Revoked { reason } => {
             writeln!(err, "[control] revoked: {}", sanitize_terminal(reason))?
         }
+        StreamControl::DevicePolicyChanged { .. } => writeln!(err, "[control] device policy changed")?,
         StreamControl::Lagged { dropped } => writeln!(err, "[control] lagged: dropped={dropped}")?,
     }
     out.flush()?;

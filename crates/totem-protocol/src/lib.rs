@@ -299,6 +299,8 @@ pub struct EventFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamControl {
+    /// Agent directory invalidation. A missing id means the full projection.
+    DevicePolicyChanged { id: Option<Uuid> },
     Connected {
         principal: PrincipalId,
         grant_epoch: GrantEpoch,
