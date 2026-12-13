@@ -17,8 +17,7 @@ use crate::schema::{SchemaPattern, SubscriberClass};
 pub enum PrincipalRole {
     /// Full household administrator.
     Admin,
-    /// Household member: controls devices, asks the owner before acting on locks, garage
-    /// doors, covers, valves and the alarm, and never answers approvals.
+    /// Household member: asks the owner before acting on Critical Things and never answers approvals.
     Family,
     /// Visitor with read-only and constrained comfort access.
     Guest,

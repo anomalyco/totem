@@ -5915,9 +5915,45 @@ fn spawn_revocation_watcher(
     })
 }
 
+/// Developer access never reuses a human's grants. Create one isolated
+/// agent per local credential owner on first use, bounded for this hub boot.
+#[derive(Clone)]
+struct DevAgents(mpsc::Sender<(PrincipalId, tokio::sync::oneshot::Sender<PrincipalId>)>);
+
+impl DevAgents {
+    fn start(grants: Arc<GrantTable>) -> Self {
+        let (tx,mut rx) = mpsc::channel::<(PrincipalId,tokio::sync::oneshot::Sender<PrincipalId>)>(32);
+        tokio::spawn(async move {
+            let mut agents = BTreeMap::new();
+            while let Some((owner,reply)) = rx.recv().await {
+                if !agents.contains_key(&owner) && agents.len() < 32 {
+                    let Ok(id) = PrincipalId::new(format!("/local/stdio/{}",uuid::Uuid::now_v7())) else {continue};
+                    grants.register_household(id.clone(), PrincipalRole::Agent);
+                    if deny_setup_step_receive(&grants, &id).is_err()
+                        || PrincipalRole::Agent.default_grants(&id).into_iter().any(|g| grants.add_grant(g).is_err()) {
+                        let _ = grants.revoke_all_for_principal(&id,&PrincipalId::root());
+                        break;
+                    }
+                    agents.insert(owner.clone(),id);
+                }
+                if let Some(id) = agents.get(&owner) {
+                    let _ = reply.send(id.clone());
+                }
+            }
+        });
+        Self(tx)
+    }
+
+    async fn for_owner(&self, owner: PrincipalId) -> Option<PrincipalId> {
+        let (tx,rx) = tokio::sync::oneshot::channel();
+        self.0.try_send((owner,tx)).ok()?;
+        rx.await.ok()
+    }
+}
+
 #[derive(Clone)]
 struct HttpAuthState {
-    dev_agent: Option<PrincipalId>,
+    dev_agent: Option<DevAgents>,
     grants: Arc<GrantTable>,
     store: Arc<StateStore>,
     root_token_sha256: [u8; 32],
@@ -6060,17 +6096,8 @@ impl Adapter for DaemonHttpAdapter {
 
         // No bearer is ever issued to the developer. The normal HTTP gateway
         // exchanges the original credential on every request, including SSE.
-        let dev_agent = if self.bind_addr.ip().is_loopback() {
-            let id = PrincipalId::new(format!("/local/stdio/{}", uuid::Uuid::now_v7()))?;
-            self.grants.register_household(id.clone(), PrincipalRole::Agent);
-            deny_setup_step_receive(&self.grants, &id)?;
-            for grant in PrincipalRole::Agent.default_grants(&id) {
-                self.grants.add_grant(grant)?;
-            }
-            Some(id)
-        } else {
-            None
-        };
+        let dev_agent = self.bind_addr.ip().is_loopback()
+            .then(|| DevAgents::start(Arc::clone(&self.grants)));
         let auth_state = HttpAuthState {
             dev_agent,
             grants: Arc::clone(&self.grants),
@@ -6237,7 +6264,10 @@ async fn authorize_request(
         if totem_server::remote_request_meta(request.headers()).is_some() {
             return unauthorized_response();
         }
-        let Some(agent) = state.dev_agent.clone() else { return unauthorized_response() };
+        let Some(agents) = state.dev_agent.as_ref() else { return unauthorized_response() };
+        let epoch = state.grants.watch_epoch(&principal);
+        let Some(agent) = agents.for_owner(principal).await else {return unauthorized_response()};
+        request.extensions_mut().insert(totem_server::ParentEpoch(epoch));
         agent
     } else {
         principal

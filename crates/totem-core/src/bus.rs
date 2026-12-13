@@ -412,7 +412,7 @@ impl EventBus {
             .join(self.schema_hazard(&event.schema))
     }
 
-    pub(crate) fn device_safety(&self, record: &crate::ThingRecord)
+    pub(crate) fn thing_safety(&self, record: &crate::ThingRecord)
         -> (HazardClass, Option<crate::safety::HumanOverrideLease>) {
         let intrinsic = HazardClass::intrinsic(record, |name| self.schema_hazard(name) == HazardClass::Critical);
         let state = self.changes.read();

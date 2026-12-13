@@ -663,6 +663,7 @@ struct HubState {
 /// Manages active SEP-3415 event streams, MCP resource subscriptions, and the single
 /// shared background hub SSE pump for one stdio session.
 pub struct EventHub {
+    identity: (totem_core::PrincipalId,totem_core::GrantEpoch),
     index: McpIndex,
     client: TotemClient,
     out_tx: mpsc::Sender<String>,
@@ -672,8 +673,9 @@ pub struct EventHub {
 }
 
 impl EventHub {
-    pub(crate) fn new(client: TotemClient, out_tx: mpsc::Sender<String>, heartbeat_ms: u64, index: McpIndex) -> Arc<Self> {
+    pub(crate) fn new(client: TotemClient, out_tx: mpsc::Sender<String>, heartbeat_ms: u64, index: McpIndex, identity:(totem_core::PrincipalId,totem_core::GrantEpoch)) -> Arc<Self> {
         let hub = Arc::new(Self {
+            identity,
             index,
             client,
             out_tx,
@@ -994,7 +996,7 @@ impl EventHub {
     async fn run_sse_pump(self: Arc<Self>, generation: u64, mut stop_rx: watch::Receiver<bool>) {
         let mut backoff_ms = INITIAL_BACKOFF_MS;
 
-        let mut approvals = ApprovalCache::default();
+
         let mut seen_paths: HashSet<String> = HashSet::new();
         let mut reported_outage = false;
         let mut out_closed = false;
@@ -1047,22 +1049,16 @@ impl EventHub {
                 }
             };
 
-            // Connected to the hub SSE endpoint. Wait briefly for initial Connected frame or first
-            // message, refresh the device metadata snapshot, then mark the stream active.
-            let mut devices = self.index.publish(&self.client).await;
-            seen_paths.clear();
-            seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
-
-            // Read the leading StreamControl::Connected frame if the hub sends it immediately.
+            // Publish only after the stream proves the handshake identity and epoch.
             let initial_frame = tokio::select! {
                 biased;
                 _ = stop_rx.changed() => break,
                 msg = tokio::time::timeout(Duration::from_millis(500), stream.next_message()) => msg,
             };
 
-            let mut pending_first_event: Option<EventFrame> = None;
             match initial_frame {
-                Ok(Some(Ok(SseMessage::Control(StreamControl::Connected { .. })))) => {}
+                Ok(Some(Ok(SseMessage::Control(StreamControl::Connected { principal, grant_epoch }))))
+                    if principal == self.identity.0 && grant_epoch == self.identity.1 => {}
                 Ok(Some(Ok(SseMessage::Control(StreamControl::Revoked { reason })))) => {
                     self.terminate_all_streams(
                         "This assistant's access was revoked.",
@@ -1071,11 +1067,11 @@ impl EventHub {
                     .await;
                     break;
                 }
-                Ok(Some(Ok(SseMessage::Event(frame)))) => {
-                    pending_first_event = Some(*frame);
+                Ok(Some(Ok(_))) => {
+                    self.terminate_all_streams("This stream does not match the assistant session.",None).await;
+                    break;
                 }
-                Ok(Some(Ok(SseMessage::Control(_)))) => {}
-                Ok(Some(Err(_)) | None) => {
+                Err(_) | Ok(Some(Err(_)) | None) => {
                     if !reported_outage {
                         reported_outage = true;
                         if !self
@@ -1096,10 +1092,15 @@ impl EventHub {
                         () = tokio::time::sleep(wait) => continue,
                     }
                 }
-                Err(_) => {
-                    // Timeout waiting for optional Connected control frame: stream is still open.
-                }
             }
+            let mut devices = self.index.publish(&self.client).await;
+            if self.index.revoked() {
+                self.terminate_all_streams("This assistant's access was revoked.",None).await;
+                break;
+            }
+            seen_paths.clear();
+            seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
+            let mut approvals = ApprovalCache::default();
 
             {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1114,16 +1115,6 @@ impl EventHub {
             if !self.flush_pending_active().await {
                 out_closed = true;
                 break;
-            }
-
-            if let Some(frame) = pending_first_event {
-                if !self
-                    .dispatch_frame(&frame, &mut devices, &mut approvals, &mut seen_paths)
-                    .await
-                {
-                    out_closed = true;
-                    break;
-                }
             }
 
             let mut heartbeat = tokio::time::interval(Duration::from_millis(self.heartbeat_ms));
@@ -1141,6 +1132,10 @@ impl EventHub {
                     _ = stop_rx.changed() => break 'reconnect,
                     () = self.index.refresh.notified() => {
                         devices = self.index.publish(&self.client).await;
+                        if self.index.revoked() {
+                            self.terminate_all_streams("This assistant's access was revoked.",None).await;
+                            break 'reconnect;
+                        }
                     }
                     () = self.wake_pump.notified() => {
                         if !self.flush_pending_active().await {
@@ -1278,6 +1273,10 @@ impl EventHub {
             *devices = self.index.publish(&self.client).await;
         }
 
+        if self.index.revoked() {
+            self.terminate_all_streams("This assistant's access was revoked.",None).await;
+            return false;
+        }
         let matched_events = if schema_family == "device.health" {
             Vec::new()
         } else { classify_event(frame, devices, approvals) };

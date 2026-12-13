@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch, Notify};
 use totem_client::{ClientError, TotemClient};
-use totem_core::safety::ActionGate;
 use totem_protocol::{CommandPolicy, Device, DevicePolicy, DevicesResponse, GrantAskPayload};
 use uuid::Uuid;
 
@@ -49,20 +48,9 @@ impl Inventory {
         self.policy(d).map_or(&[], |p| &p.commands)
     }
 
-    pub fn schemas(&self, d: &Device, direct: bool) -> Vec<String> {
+    pub fn schemas(&self, d: &Device) -> Vec<String> {
         self.commands(d)
             .iter()
-            .filter(|c| {
-                !direct
-                    || matches!(
-                        c.plan.gate,
-                        ActionGate::Allow
-                            | ActionGate::Ask {
-                                explicit: false,
-                                ..
-                            }
-                    )
-            })
             .map(|c| c.schema.to_string())
             .collect()
     }

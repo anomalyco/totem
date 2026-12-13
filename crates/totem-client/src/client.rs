@@ -551,7 +551,7 @@ impl TotemClient {
     /// Fetch the visible inventory and the hub's current command gates together.
     pub async fn device_policies(&self) -> Result<DevicesResponse, ClientError> {
         let resp = self.http.get(self.endpoint("/v1/devices"))
-            .query(&[("policy", true)]).bearer_auth(self.require_token()?).send().await?;
+            .query(&[("policy", true)]).bearer_auth(self.require_token()?).timeout(self.request_timeout).send().await?;
         self.parse_json_response(resp).await
     }
 

@@ -961,12 +961,19 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
     let sse_connections = Arc::new(AtomicUsize::new(0));
     let sse_counter = Arc::clone(&sse_connections);
 
+    let drop_first = Arc::new(tokio::sync::Notify::new());
+    let revoke = Arc::new(tokio::sync::Notify::new());
+    let device_reads = Arc::new(AtomicUsize::new(0));
+    let submit_count = Arc::new(AtomicUsize::new(0));
+    let lamp = ThingId::mint();
+    let gates = (drop_first.clone(),revoke.clone(),device_reads.clone(),submit_count.clone());
     let mock_hub = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let sse_counter = Arc::clone(&sse_counter);
+            let (drop_first,revoke,device_reads,submit_count) = gates.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -975,10 +982,27 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
                 }
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
-                if first_line.starts_with("GET /v1/devices") || first_line.starts_with("GET /v1/grants") {
+                if first_line.starts_with("GET /v1/devices") || first_line.starts_with("GET /v1/grants")
+                    || first_line.starts_with("POST /v1/requests ") {
                     let body = if first_line.starts_with("GET /v1/grants") {
-                        r#"{"role":"agent","kind":"llm_agent","subscriber_class":"agent","critical_rule":"never","principal":"/principals/assistant","grant_epoch":1,"grants":[]}"#
-                    } else { r#"{"devices":[]}"# };
+                        json!({"role":"agent","kind":"llm_agent","subscriber_class":"agent","critical_rule":"never",
+                            "principal":"/principals/assistant","grant_epoch":1,"grants":[]})
+                    } else if first_line.starts_with("POST") {
+                        submit_count.fetch_add(1,Ordering::SeqCst);
+                        let req = Event::request(lamp,p("/home/den/lamp"),schema("switch@1"),json!({"on":true}),5000,
+                            principal("/principals/assistant"),Origin::LlmDerived);
+                        let response = Event::response_to(&req,schema("switch@1"),json!({"on":true}),
+                            principal("/adapters/sim"),Origin::Adapter);
+                        json!({"correlation_id":req.correlation_id(),"outcome":response})
+                    } else {
+                        device_reads.fetch_add(1,Ordering::SeqCst);
+                        json!({"devices":[{"id":lamp.id,"path":"/home/den/lamp","name":"Lamp","room":"Den",
+                            "integration":"sim","kind":"switch","available":true,"summary":"On","state":{"on":true},
+                            "capabilities":["switch@1"]}],
+                            "policies":[{"id":lamp.id,"hazard":"normal","commands":[{"schema":"switch@1","plan":{
+                                "revision":{"thing_id":lamp,"state_rev":1},"hazard":"normal","gate":{"gate":"allow"},
+                                "rate_remaining":null,"active_override":null,"now_ms":1,"clamps":[]}}]}]})
+                    }.to_string();
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
@@ -1005,15 +1029,14 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
 
                     if conn_num == 1 {
                         // Drop the first SSE connection abruptly after sending Connected.
-                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        drop_first.notified().await;
                         let _ = socket.shutdown().await;
                         return;
                     }
 
                     // Second connection: emit one live switch event, then revoke the stream.
-                    tokio::time::sleep(Duration::from_millis(40)).await;
                     let ev = Event::fact(
-                        ThingId::mint(),
+                        lamp,
                         p("/home/den/lamp"),
                         schema("switch@1"),
                         json!({ "on": true }),
@@ -1029,7 +1052,7 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
                     let _ = socket.write_all(sse_ev.as_bytes()).await;
                     let _ = socket.flush().await;
 
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    revoke.notified().await;
                     let revoked = StreamControl::Revoked {
                         reason: "grant epoch invalidated".to_owned(),
                     };
@@ -1062,6 +1085,16 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
         .await;
     assert_eq!(first_active["params"]["truncated"], false);
 
+    let warm = device_reads.load(Ordering::SeqCst);
+    for id in 11..14 {
+        let reply = session.ask(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"control_device","arguments":{"device":lamp.id,"action":"turn_on"}}})).await;
+        assert_eq!(reply["result"]["isError"],false,"{reply}");
+    }
+    assert_eq!(submit_count.load(Ordering::SeqCst),3);
+    assert_eq!(device_reads.load(Ordering::SeqCst), warm,"control fetched the directory");
+    drop_first.notify_one();
+
     // 2. While the first SSE drops and reconnects, stdio ping still answers immediately!
     let pong = session
         .ask(json!({ "jsonrpc": "2.0", "id": 50, "method": "ping" }))
@@ -1088,6 +1121,8 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
         .await;
     assert_eq!(ev["params"]["data"]["path"], "/home/den/lamp");
 
+    assert_eq!(device_reads.load(Ordering::SeqCst),warm+1,"reconnect needs a fresh inventory");
+    revoke.notify_one();
     // 4. Revocation sends notifications/events/terminated with SEP-3415 -32024 Forbidden.
     let term = session
         .wait_for("terminated", |m| m["method"] == "notifications/events/terminated")
@@ -1096,6 +1131,10 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
     assert_eq!(term["params"]["error"]["code"], -32024);
     assert!(sse_connections.load(Ordering::SeqCst) >= 2);
 
+    let denied = session.ask(json!({"jsonrpc":"2.0","id":51,"method":"tools/call","params":{
+        "name":"get_device","arguments":{"device":lamp.id}}})).await;
+    assert_eq!(denied["error"]["code"],-32001,"{denied}");
+    assert!(!denied.to_string().contains("Lamp"));
     session.finish().await;
     mock_hub.abort();
 }

@@ -192,7 +192,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 pub struct McpServer {
     raw_bus: bool,
     privileged_dev: bool,
-    authenticated: tokio::sync::OnceCell<PrincipalId>,
+    authenticated: tokio::sync::OnceCell<(PrincipalId, totem_core::GrantEpoch)>,
     client: TotemClient,
     index: McpIndex,
     raw_pump: tokio::sync::OnceCell<Arc<EventHub>>,
@@ -351,9 +351,11 @@ impl McpServer {
         })
     }
 
-    async fn verify_agent(&self) -> Result<PrincipalId, AuthRefused> {
+    async fn verify_agent(&self) -> Result<(PrincipalId, totem_core::GrantEpoch), AuthRefused> {
         use totem_core::household::PrincipalRole;
         let access = self.client.list_grants().await.map_err(|err| match err {
+            ClientError::Api { status:403, ref code, .. } if code == "privileged_token_rejected" =>
+                AuthRefused::PrivilegedTokenRejected,
             ClientError::Api { status: 401 | 403, .. } | ClientError::Decode(_) => AuthRefused::AgentRequired,
             _ => AuthRefused::HubUnavailable,
         })?;
@@ -364,11 +366,11 @@ impl McpServer {
         if access.role != Some(agent) || access.kind != Some(agent.principal_kind())
             || access.subscriber_class != Some(agent.subscriber_class())
             || access.critical_rule != Some(agent.critical_rule()) || access.principal.is_root()
-            || self.authenticated.get().is_some_and(|id| id != &access.principal)
+            || self.authenticated.get().is_some_and(|(id,epoch)| id != &access.principal || *epoch != access.grant_epoch)
         {
             return Err(AuthRefused::AgentRequired);
         }
-        Ok(access.principal)
+        Ok((access.principal,access.grant_epoch))
     }
 
     /// Overrides the heartbeat interval advertised by SEP-3415 event streams (minimum 50 ms).
@@ -387,7 +389,7 @@ impl McpServer {
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        self.authenticated.get_or_try_init(|| self.verify_agent()).await
+        let identity = self.authenticated.get_or_try_init(|| self.verify_agent()).await
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::PermissionDenied, err))?;
         let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
         let writer_task = tokio::spawn(async move {
@@ -405,7 +407,7 @@ impl McpServer {
             Ok::<(), std::io::Error>(())
         });
 
-        let event_hub = EventHub::new(self.client.clone(), out_tx.clone(), self.heartbeat_ms, self.index.clone());
+        let event_hub = EventHub::new(self.client.clone(), out_tx.clone(), self.heartbeat_ms, self.index.clone(), identity.clone());
         let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let mut tasks = JoinSet::new();
 
@@ -651,11 +653,14 @@ impl McpServer {
             return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, error.to_string(), None));
         }
         if self.index.revoked() {
-            return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, "This assistant’s access has ended.", None));
+            return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, "This assistant's access has ended.", None));
         }
         if event_hub.is_none() && matches!(method, "initialize" | "server/discover" | "tools/call" | "resources/read") {
+            let Some(identity) = self.authenticated.get() else {
+                return DispatchOutcome::Reply(JsonRpcResponse::err(id,-32001,"Agent access is required.",None));
+            };
             self.raw_pump.get_or_init(|| async {
-                EventHub::new(self.client.clone(), mpsc::channel(1).0, self.heartbeat_ms, self.index.clone())
+                EventHub::new(self.client.clone(), mpsc::channel(1).0, self.heartbeat_ms, self.index.clone(), identity.clone())
             }).await;
         }
         let modern_request = method == "server/discover" || params_has_modern_envelope(&params);
@@ -802,10 +807,11 @@ impl McpServer {
                 return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None);
             }
         };
-        if let Some(hub) = event_hub {
-            if let Err((code, message)) = hub.subscribe_resource(uri) {
-                return JsonRpcResponse::err(id, code, message, None);
-            }
+        let Some(hub) = event_hub else {
+            return JsonRpcResponse::err(id,ERR_INTERNAL,"Subscriptions require a stdio session.",None);
+        };
+        if let Err((code, message)) = hub.subscribe_resource(uri) {
+            return JsonRpcResponse::err(id, code, message, None);
         }
         JsonRpcResponse::ok(id, json!({}))
     }
@@ -825,9 +831,10 @@ impl McpServer {
                 return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None);
             }
         };
-        if let Some(hub) = event_hub {
-            hub.unsubscribe_resource(&uri);
-        }
+        let Some(hub) = event_hub else {
+            return JsonRpcResponse::err(id,ERR_INTERNAL,"Subscriptions require a stdio session.",None);
+        };
+        hub.unsubscribe_resource(&uri);
         JsonRpcResponse::ok(id, json!({}))
     }
 
@@ -844,7 +851,8 @@ impl McpServer {
         });
         let string = json!({"type":"string"});
         let boolean = json!({"type":"boolean"});
-        let cause = json!({"type":"string","format":"uuid"});
+        let event_id = json!({"type":"string","format":"uuid"});
+        let cause = json!({"oneOf":[event_id,{"type":"array","minItems":1,"maxItems":1,"items":event_id}]});
         let key = json!({"type":"string","minLength":1,"maxLength":128,"description":"Reuse for retries of this exact change."});
         let mut tools = vec![
             json!({"name":"home_status","description":"Rooms, health issues, overrides and pending approvals.","inputSchema":no_args}),
@@ -864,9 +872,10 @@ impl McpServer {
                     "seconds":{"type":"integer","minimum":control::MIN_IDENTIFY_SECS,
                         "maximum":control::MAX_IDENTIFY_SECS,"default":control::DEFAULT_IDENTIFY_SECS}
                 }}}),
-            json!({"name":"list_routines","description":"List routines and whether they are enabled.","inputSchema":no_args}),
+            json!({"name":"list_routines","description":"List routines and whether they are enabled.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"cursor":string,"limit":{"type":"integer"}}}}),
             json!({"name":"list_scenes","description":"List saved scenes and their device counts.",
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean}}}),
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean,"cursor":string,"limit":{"type":"integer"}}}}),
             json!({"name":"activate_scene","description":"Activate a saved scene by id or name.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"scene":string,"dry_run":boolean,"caused_by":cause},"required":["scene"]}}),
             json!({
@@ -960,7 +969,26 @@ impl McpServer {
             }
         };
 
-        let args = call.arguments.unwrap_or_else(|| json!({}));
+        let mut args = call.arguments.unwrap_or_else(|| json!({}));
+        if !args.is_object() {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "The tool arguments must be an object.",None);
+        }
+        // The hub tracks one immediate parent. Never silently discard a second
+        // cause, or turn an invalid parent into an untainted root request.
+        if matches!(call.name.as_str(), "activate_scene" | "control_device") {
+            if let Some(Value::Array(causes)) = args.get_mut("caused_by") {
+                if causes.len() != 1 {
+                    return JsonRpcResponse::ok(id,tool_error(&json!({"status":"invalid_arguments",
+                        "message":"A request must have one immediate causal parent."})));
+                }
+                let cause = causes.remove(0);
+                if !cause.is_string() {
+                    return JsonRpcResponse::ok(id,tool_error(&json!({"status":"invalid_arguments",
+                        "message":"The causal parent must be an event id."})));
+                }
+                args["caused_by"] = cause;
+            }
+        }
 
         // Earlier tool names keep working for assistants configured before the rename.
         let name = match call.name.as_str() {
@@ -983,7 +1011,7 @@ impl McpServer {
                 Err(err) => JsonRpcResponse::ok(id, self.client_err(&err)),
             },
             "control_device" => self.exec_control_device(id, args).await,
-            "list_routines" => self.exec_list_routines(id).await,
+            "list_routines" => self.exec_list_routines(id,args).await,
             "list_scenes" => self.exec_list_scenes(id, args).await,
             "activate_scene" => self.exec_activate_scene(id, args).await,
             "list_approvals" => self.exec_list_approvals(id).await,
@@ -1133,7 +1161,7 @@ impl McpServer {
         // Ensure the SSE watcher for `grant.ask@1` is connected and resolve our
         // exact authenticated principal before submitting the request.
         if let Err(err) = self.index.read(false).await { return Sent::from_error(err); }
-        let my_principal = self.authenticated.get().cloned();
+        let my_principal = self.authenticated.get().map(|(principal,_)|principal.clone());
         let mut ask_rx = self.index.asks.subscribe();
 
         let path = body.path.clone();
@@ -1346,8 +1374,7 @@ impl McpServer {
             Ok(device) => device.clone(),
             Err(error) => return JsonRpcResponse::ok(id,tool_error(&error)),
         };
-        let accepted = inventory.schemas(&device, false);
-        let available = inventory.schemas(&device, true);
+        let accepted = inventory.schemas(&device);
         let done_words = control::done_words(&action);
         let plan = match control::plan(&device, &accepted, action) {
             Ok(plan) => plan,
@@ -1356,7 +1383,7 @@ impl McpServer {
                     id,
                     tool_error(&json!({
                         "status": "not_supported",
-                        "message": cannot_words(&cannot.0, &can_do(&device, &available)),
+                        "message": cannot_words(&cannot.0, &inventory.actions(&device)),
                     })),
                 );
             }
@@ -1591,7 +1618,10 @@ impl McpServer {
         }
     }
 
-    async fn exec_list_routines(&self, id: Value) -> JsonRpcResponse {
+    async fn exec_list_routines(&self, id: Value, args:Value) -> JsonRpcResponse {
+        let Ok(page) = serde_json::from_value::<discovery::ListPage>(args) else {
+            return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Use an optional limit and cursor.",None);
+        };
         let payload = match self.manage(ROUTINE_LIST, json!({}), "Routines",None).await {
             Ok(payload) => payload,
             Err(result) => return JsonRpcResponse::ok(id, result),
@@ -1612,7 +1642,7 @@ impl McpServer {
                     .collect()
             })
             .unwrap_or_default();
-        JsonRpcResponse::ok(id, tool_ok(&json!({ "routines": list })))
+        JsonRpcResponse::ok(id, page.render("routines", list))
     }
 
     /// The scenes this assistant may see, and for each that sets a device no longer in the
@@ -1641,7 +1671,10 @@ impl McpServer {
     async fn exec_list_scenes(&self, id: Value, args: Value) -> JsonRpcResponse {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct SceneFilter { room: Option<String>, #[serde(default)] include_members: bool }
+        struct SceneFilter {
+            room: Option<String>, #[serde(default)] include_members: bool,
+            cursor:Option<String>, limit:Option<u16>,
+        }
         let Ok(filter) = serde_json::from_value::<SceneFilter>(args) else {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a room name and a boolean include_members.", None);
         };
@@ -1687,7 +1720,8 @@ impl McpServer {
                 item
             })
             .collect();
-        JsonRpcResponse::ok(id, tool_ok(&json!({ "scenes": list })))
+        let page = discovery::ListPage { cursor:filter.cursor, limit:filter.limit };
+        JsonRpcResponse::ok(id, page.render("scenes", list))
     }
 
     async fn exec_activate_scene(&self, id: Value, args: Value) -> JsonRpcResponse {
@@ -1698,6 +1732,10 @@ impl McpServer {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a scene name or id, optional dry_run and one event id.", None);
         };
         let wanted = find::normalize(&args.scene);
+        if wanted.is_empty() {
+            return JsonRpcResponse::ok(id,tool_error(&McpError::new(McpErrorCode::UnknownScene,
+                "Choose a scene by name or id.".into())));
+        }
         let (scenes, _) = match self.scenes().await {
             Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
@@ -1712,13 +1750,14 @@ impl McpServer {
             })
             .collect();
         let [scene] = found.as_slice() else {
-            return JsonRpcResponse::ok(
-                id,
-                tool_error(&json!({
-                    "status": "unknown_scene",
-                    "message": "No single scene has that name. Call list_scenes to see them.",
-                })),
-            );
+            let mut problem = McpError::new(McpErrorCode::UnknownScene,
+                "No single scene has that name. Call list_scenes to see them.".into());
+            problem.did_you_mean = scenes.iter()
+                .filter(|s|find::normalize(&display_name(s)).contains(&wanted))
+                .take(5).filter_map(|s|Some(discovery::CandidateSuggestion {
+                    id:s["id"].as_str()?.to_string(),label:echo(&display_name(s)),
+                })).collect();
+            return JsonRpcResponse::ok(id,tool_error(&problem));
         };
         let scene_id = scene.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
         let name = display_name(scene);
@@ -1793,7 +1832,7 @@ impl McpServer {
             ResourceUri::Status => self.exec_hub_status(id.clone()).await,
             ResourceUri::Directory | ResourceUri::Devices => self.exec_list_devices(id.clone(),json!({})).await,
             ResourceUri::HomeApprovals | ResourceUri::Approvals => self.exec_list_approvals(id.clone()).await,
-            ResourceUri::HomeRoutines | ResourceUri::Routines => self.exec_list_routines(id.clone()).await,
+            ResourceUri::HomeRoutines | ResourceUri::Routines => self.exec_list_routines(id.clone(),json!({})).await,
             ResourceUri::Scenes => self.exec_list_scenes(id.clone(),json!({"include_members":true})).await,
             ResourceUri::Room(name) => {
                 let Ok((inventory, rooms)) = tokio::try_join!(self.index.read(true),self.client.list_rooms()) else {
@@ -1859,7 +1898,10 @@ impl McpServer {
             other => {
                 let result = match other {
                     ResourceUri::Rooms => self.client.list_rooms().await.map(|x|tool_ok(&x)),
-                    ResourceUri::Integrations => self.client.list_integrations().await.map(|x|tool_ok(&x)),
+                    ResourceUri::Integrations => self.client.list_integrations().await.map(|mut x|{
+                        for integration in &mut x.integrations { integration.message = None; }
+                        tool_ok(&x)
+                    }),
                     ResourceUri::Paths => self.client.list_paths().await.map(|x|tool_ok(&x)),
                     ResourceUri::Schemas => self.client.list_schemas().await.map(|x|tool_ok(&x)),
                     ResourceUri::Grants => self.client.list_grants().await.map(|x|tool_ok(&x)),
@@ -2072,20 +2114,6 @@ const CONTROL_ACTIONS: [&str; 30] = [
     "finish_timer",
     "identify",
 ];
-
-/// What `device` (which takes `accepted`) can do, as the `control_device` actions it takes:
-/// exactly those the tool would send, so what a device says it can do and what it accepts
-/// are one list.
-fn can_do(device: &Device, accepted: &[String]) -> Vec<&'static str> {
-    CONTROL_ACTIONS
-        .into_iter()
-        .filter(|word| {
-            let (value, option, color) = sample_for(word, device);
-            control_action(word, value, option, color, None)
-                .is_ok_and(|action| control::plan(device, accepted, action).is_ok())
-        })
-        .collect()
-}
 
 /// A value, option and color `word` can be asked with on `device`, to learn whether it takes it.
 fn sample_for(word: &str, device: &Device) -> (Option<f64>, Option<&'static str>, Option<&'static str>) {
@@ -2889,7 +2917,21 @@ mod tests {
                 state: serde_json::Map::new(),
                 capabilities: Vec::new(),
             };
-            let can = can_do(&device, &accepted);
+            use totem_core::safety::{ActuationPlan, ActionGate, HazardClass, StateRevision};
+            use totem_protocol::{CommandPolicy, DevicePolicy, DevicesResponse};
+            let commands = accepted.iter().map(|name| CommandPolicy {
+                schema:SchemaName::parse(name).unwrap(),
+                plan:ActuationPlan {
+                    revision:StateRevision { thing_id:totem_core::ThingId { id:device.id,generation:1 },state_rev:0 },
+                    gate:ActionGate::Allow,hazard:HazardClass::Normal,active_override:None,
+                    rate_remaining:None,clamps:vec![],now_ms:0,
+                },
+            }).collect();
+            let inventory = crate::index::Inventory::new(DevicesResponse {
+                devices:vec![device.clone()],
+                policies:vec![DevicePolicy { id:device.id,hazard:HazardClass::Normal,active_override:None,commands }],
+            }).unwrap();
+            let can = inventory.actions(&device);
             for word in some {
                 assert!(can.contains(word), "{accepted:?} says it cannot {word}: {can:?}");
             }

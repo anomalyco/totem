@@ -117,7 +117,11 @@ impl Adapter for SimHome {
     ) -> Result<(), CoreError> {
         let mut subs = Vec::new();
         for (path, name) in things() {
-            ctx.register_thing(p(path), vec![schema(name)], vec![schema(name)])?;
+            let thing = ctx.register_thing(p(path), vec![schema(name)], vec![schema(name)])?;
+            if path == PORCH_ONE {
+                ctx.report_physical_control(Event::fact(thing,p(path),schema(name),json!({"on":true}),
+                    ctx.principal().clone(),Origin::Adapter))?;
+            }
             subs.push((
                 path,
                 ctx.subscribe(
@@ -301,6 +305,21 @@ async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
     assert_eq!(body["status"], json!("ambiguous_device"), "{body}");
     assert_eq!(body["candidates"].as_array().map(Vec::len), Some(2), "{body}");
 
+    let (failed, status) = call(&assistant, "home_status",json!({})).await;
+    assert!(!failed,"{status}");
+    assert_eq!(status["override_count"],1,"{status}");
+    let (_,overridden) = call(&assistant,"list_devices",json!({"overridden":true})).await;
+    assert_eq!(overridden["total_matched"],1,"{overridden}");
+    for dry_run in [false,true] {
+        let (_,answer) = call(&assistant,"control_device",json!({"device":PORCH_ONE,
+            "action":"turn_off","dry_run":dry_run})).await;
+        assert_eq!(answer["outcome"],"blocked_by_override","{answer}");
+        assert_eq!(answer["lease"]["expires_at_ms"],overridden["items"][0]["override_until_ms"]);
+        let (_,answer) = call(&assistant,"control_device",json!({"device":"Lamp",
+            "action":"turn_off","dry_run":dry_run,"caused_by":Uuid::now_v7()})).await;
+        assert_eq!(answer["reason"],"tainted_causal_chain","{answer}");
+    }
+
     // Routines and scenes are what the promise says they are.
     for tool in ["list_routines", "list_scenes"] {
         let (failed, body) = call(&assistant, tool, json!({})).await;
@@ -442,6 +461,11 @@ async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_u
             let raw = json!({"jsonrpc":"2.0","id":1,"method":method}).to_string();
             assert_eq!(denied.handle_raw_message(&raw).await.unwrap().error.unwrap().code, -32001);
         }
+    }
+    for token in [&admin_token, &family, &guest_token] {
+        let server = Arc::new(McpServer::new(&url,token));
+        let denied = server.serve(tokio::io::empty(),tokio::io::sink()).await.unwrap_err();
+        assert_eq!(denied.kind(),std::io::ErrorKind::PermissionDenied);
     }
     for token in [admin_token, family] {
         let dev = McpServer::stdio(url.clone(), token, true, true).unwrap();

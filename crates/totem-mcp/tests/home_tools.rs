@@ -459,11 +459,39 @@ async fn preview_is_pure_and_the_hub_coalesces_retries() {
     assert!(failed,"{problem}");
     assert_eq!(problem["status"],"idempotency_conflict");
     assert!(home.received.try_recv().is_err());
+    let replay = call(&agent,"control_device",json!({"device":"ceiling lamp","action":"turn_on","idempotency_key":"one-change"})).await;
+    assert_eq!(replay.1["outcome"],"applied");
+    assert!(home.received.try_recv().is_err());
     home.bus.protect_load(home.lamp,true).unwrap();
+    let (_,detail) = call(&agent,"get_device",json!({"device":LAMP})).await;
+    assert_eq!(detail["hazard"],"protected_load");
+    assert_eq!(detail["can"],json!([]));
+    assert!(detail["capabilities"].as_array().is_some_and(|caps|!caps.is_empty() && caps.iter().all(|c| c["gate"]=="ask")));
+    let (_,critical) = call(&agent,"get_device",json!({"device":DOOR})).await;
+    assert_eq!(critical["capabilities"],json!([]));
     for dry_run in [true,false] {
         let (_,refusal) = call(&agent,"control_device",json!({"device":"ceiling lamp","action":"turn_off","dry_run":dry_run})).await;
         assert_eq!(refusal["reason"],"protected_load_requires_approval","{refusal}");
     }
     assert_eq!(home.bus.pending_ask_count(),0);
     assert!(home.received.try_recv().is_err());
+}
+#[tokio::test]
+async fn health_digest_and_issues_use_only_visible_telemetry() {
+    let home = start_home().await;
+    let owner = PrincipalId::new("/adapters/demo").unwrap();
+    home.bus.schemas().register(Schema::new(schema("battery@1"),json!({})).with_retained(true)).unwrap();
+    for (path,level,signal) in [("/home/den/meter",14,100),("/home/hall/relay",80,24)] {
+        let thing = home.bus.paths().register_owned(p(path), vec![schema("battery@1")],vec![],owner.clone()).unwrap();
+        home.bus.grants().add_grant(grant(&owner,BusAction::Emit,GrantTarget::Thing(thing),GrantEffect::Allow)).unwrap();
+        home.bus.emit(Event::fact(thing,p(path),schema("battery@1"),json!({"level":level,"lqi":signal}),owner.clone(),Origin::Adapter)).unwrap();
+    }
+    let assistant = home.assistant(GrantEffect::Deny);
+    let (_,status) = call(&assistant,"home_status",json!({})).await;
+    assert_eq!(status["issues"]["low_battery"][0]["battery_percent"].as_f64(),Some(14.0),"{status}");
+    assert_eq!(status["issues"]["weak_links"][0]["lqi"],24);
+    let (_,page) = call(&assistant,"list_devices",json!({"has_issue":true})).await;
+    assert_eq!(page["total_matched"],2);
+    let (_,detail) = call(&assistant,"get_device",json!({"device":"/home/hall/relay"})).await;
+    assert_eq!(detail["health"]["lqi"],24);
 }

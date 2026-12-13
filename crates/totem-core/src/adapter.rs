@@ -640,7 +640,7 @@ impl PrincipalSession {
             &event.schema,
         )?;
         if event.thing_id != resolved_id {
-            return Err(CoreError::Denied("device identity changed before submission".into()));
+            return Err(CoreError::Denied("Thing identity changed before submission".into()));
         }
         event.emitter = self.token.principal.clone();
         Ok(event)
@@ -652,13 +652,13 @@ impl PrincipalSession {
     }
 
     /// Policy for visible sensors too, even when they accept no commands.
-    pub fn device_safety(&self, id: ThingId)
+    pub fn thing_safety(&self, id: ThingId)
         -> Option<(crate::safety::HazardClass, Option<crate::safety::HumanOverrideLease>)> {
         let record = self.thing_record(id)?;
         if record.schemas_emitted.is_empty() || !record.schemas_emitted.iter().all(|s| self.may_receive(&record, s)) {
             return None;
         }
-        Some(self.bus.device_safety(&record))
+        Some(self.bus.thing_safety(&record))
     }
 
     /// Preview only visible Things. A grant to request is not permission to

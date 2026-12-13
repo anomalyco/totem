@@ -1005,11 +1005,15 @@ async fn require_token(
 ) -> Response {
     match check_token(&state, request.headers(), remote_request_meta(request.headers()).as_ref()) {
         Ok(session) => {
-            if request.uri().path() != "/v1/grants"
-                && request.headers().contains_key(totem_protocol::AGENT_SESSION_HEADER)
+            if request.headers().contains_key(totem_protocol::AGENT_SESSION_HEADER)
                 && !session.is_household_agent()
             {
-                return ApiError::new(StatusCode::FORBIDDEN, "agent_required",
+                use totem_core::household::PrincipalRole;
+                let code = match session.household_role() {
+                    Ok(Some(PrincipalRole::Admin | PrincipalRole::Family)) => "privileged_token_rejected",
+                    _ => "agent_required",
+                };
+                return ApiError::new(StatusCode::FORBIDDEN, code,
                     "Use an assistant access token.").into_response();
             }
             next.run(request).await
@@ -1252,7 +1256,7 @@ async fn handle_list_devices(
                 let plan = session.preview(event).ok()?;
                 (plan.revision.thing_id == id).then_some(totem_protocol::CommandPolicy { schema, plan })
             }).collect();
-            let Some((hazard, active_override)) = session.device_safety(id).or_else(||
+            let Some((hazard, active_override)) = session.thing_safety(id).or_else(||
                 commands.first().map(|c| (c.plan.hazard, c.plan.active_override))) else { continue };
             policies.push(totem_protocol::DevicePolicy { id: device.id, commands, hazard, active_override });
         }
@@ -1378,7 +1382,12 @@ async fn handle_openapi() -> Response {
     response
 }
 
+/// A downscoped stream ends when either the human credential or the agent is revoked.
+#[derive(Clone)]
+pub struct ParentEpoch(pub watch::Receiver<totem_core::GrantEpoch>);
+
 async fn handle_stream_events(
+    parent: Option<axum::Extension<ParentEpoch>>,
     State(state): State<AppState>,
     shutdown: Option<axum::Extension<watch::Receiver<bool>>>,
     headers: HeaderMap,
@@ -1431,6 +1440,7 @@ async fn handle_stream_events(
     let sub = session
         .subscribe(filter, delivery)
         .map_err(ApiError::from_core)?;
+    let mut parent_epoch = parent.map(|axum::Extension(ParentEpoch(rx))| rx);
     let mut epoch_rx = session.watch_epoch();
     let initial_epoch = session.grant_epoch();
     let principal = session.principal().clone();
@@ -1486,6 +1496,18 @@ async fn handle_stream_events(
             tokio::select! {
                 // Poll revocation first so a revoked stream never emits another event.
                 biased;
+                () = async {
+                    match &mut parent_epoch {
+                        Some(rx) => { let _ = rx.changed().await; }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let revoked = StreamControl::Revoked { reason: revocation_reason.to_string() };
+                    if let Ok(frame) = SseEvent::default().event("control").json_data(&revoked) {
+                        let _ = tx.send(Ok(frame)).await;
+                    }
+                    break;
+                }
                 changed = epoch_rx.changed() => {
                     if changed.is_err() || *epoch_rx.borrow() != initial_epoch {
                         let revoked = StreamControl::Revoked {
@@ -1542,7 +1564,7 @@ async fn handle_stream_events(
                             .and_then(|p| Path::new(p).ok())
                             .and_then(|p| stream_session.resolve_path(&p))
                             .is_some_and(|id| payload.get("subject_thing_id").and_then(serde_json::Value::as_str)
-                                == Some(id.to_string().as_str()) && stream_session.device_safety(id).is_some())
+                                == Some(id.to_string().as_str()) && stream_session.thing_safety(id).is_some())
                     };
                     if is_hidden || hidden_subject {
                         if let Some(ack) = delivery.ack {
