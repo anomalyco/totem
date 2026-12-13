@@ -62,6 +62,7 @@ struct McpProcess {
 impl McpProcess {
     fn spawn(base_url: &str, token: &str) -> Self {
         let mut child = Command::new(mcp_bin())
+            .arg("--enable-raw-bus")
             .env_remove("TOTEM_TOKEN")
             .env("TOTEM_URL", base_url)
             .env("TOTEM_AGENT_TOKEN", token)
@@ -189,7 +190,7 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
 
     let agent = principal("/agents/assistant-1");
     bus.grants()
-        .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        .register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
 
     for (act, pat) in [
         (BusAction::Receive, SchemaPattern::Exact(reading_s.clone())),
@@ -399,9 +400,7 @@ async fn mcp_initialize_static_tools_resources_and_llm_provenance_e2e() {
             }),
         )
         .await;
-    let (is_err, emit_val) = parse_tool_text_json(&emit_call);
-    assert!(is_err, "publishing is not available to an assistant: {emit_val}");
-    assert_eq!(emit_val["status"], "not_available");
+    assert_eq!(emit_call.error.unwrap().code, -32602);
     assert!(
         tokio::time::timeout(Duration::from_millis(200), fact_sub.recv())
             .await
@@ -506,7 +505,7 @@ async fn mcp_untrusted_content_marks_the_request_it_causes_never_the_session() {
         SubscriberClass::Standard,
     );
     bus.grants()
-        .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        .register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
 
     for who in [&feed_adapter, &clean_adapter, &safety_owner] {
         for act in [BusAction::Emit, BusAction::Receive] {
@@ -745,10 +744,7 @@ async fn mcp_untrusted_content_marks_the_request_it_causes_never_the_session() {
             }),
         )
         .await;
-    let (is_err, unauth_emit_body) = parse_tool_text_json(&unauth_emit);
-    assert!(is_err);
-    assert_eq!(unauth_emit_body["status"], "not_available");
-
+    assert_eq!(unauth_emit.error.unwrap().code, -32602);
     mcp.close().await;
     supervisor.shutdown_all();
 }
@@ -778,7 +774,7 @@ async fn mcp_ask_returns_only_approval_id_and_summary_and_executes_when_approved
         .unwrap();
 
     bus.grants()
-        .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        .register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
 
     bus.grants()
         .add_grant(Grant::new(
@@ -980,7 +976,7 @@ async fn mcp_requires_dedicated_totem_agent_token_env_var() {
 
     let agent = principal("/agents/env-check");
     bus.grants()
-        .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        .register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
     bus.grants()
         .add_grant(Grant::new(
             agent.clone(),
@@ -1064,7 +1060,7 @@ async fn mcp_handles_concurrent_requests_and_invalid_utf8_without_wedging() {
     let agent = principal("/agents/concurrent-agent");
     let owner = principal("/adapters/slow-owner");
     bus.grants()
-        .register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        .register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
 
     bus.grants()
         .add_grant(Grant::new(

@@ -281,7 +281,7 @@ async fn an_assistant_reads_acts_is_refused_and_acts_again_with_one_token() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let (daemon, token) = start_assistant(&dir.0).await;
     let url = format!("http://{}", daemon.http_addr());
-    let assistant = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
+    let assistant = McpServer::stdio(url.clone(), token.clone(), false, true).unwrap();
 
     // What every assistant does first: read the home.
     for tool in ["hub_status", "list_devices", "list_rooms", "list_technical_paths"] {
@@ -317,7 +317,7 @@ async fn an_assistant_reads_acts_is_refused_and_acts_again_with_one_token() {
     }
 
     // A second assistant process with the same token starts clean too.
-    let again = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
+    let again = McpServer::stdio(url.clone(), token.clone(), false, true).unwrap();
     lamp_on(&again, "in a new assistant process").await;
 
     daemon.shutdown().await.unwrap();
@@ -329,7 +329,7 @@ async fn a_failed_action_first_never_blocks_the_next() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let (daemon, token) = start_assistant(&dir.0).await;
     let url = format!("http://{}", daemon.http_addr());
-    let assistant = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
+    let assistant = McpServer::stdio(url.clone(), token.clone(), false, true).unwrap();
 
     let (failed, body) = call(&assistant, "send_device_request", json!({
         "path": BROKEN, "schema": "switch@1", "payload": { "on": true }

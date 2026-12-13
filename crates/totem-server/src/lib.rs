@@ -1001,7 +1001,16 @@ async fn require_token(
     next: axum::middleware::Next,
 ) -> Response {
     match check_token(&state, request.headers(), remote_request_meta(request.headers()).as_ref()) {
-        Ok(_) => next.run(request).await,
+        Ok(session) => {
+            if request.uri().path() != "/v1/grants"
+                && request.headers().contains_key(totem_protocol::AGENT_SESSION_HEADER)
+                && !session.is_household_agent()
+            {
+                return ApiError::new(StatusCode::FORBIDDEN, "agent_required",
+                    "Use an assistant access token.").into_response();
+            }
+            next.run(request).await
+        }
         Err(err) => err.into_response(),
     }
 }
@@ -1760,6 +1769,7 @@ async fn handle_list_grants(
     let grants = session.list_grants().map_err(ApiError::from_core)?;
     let (kind, subscriber_class, critical_rule) = session.classification().map_err(ApiError::from_core)?;
     Ok(Json(GrantsResponse {
+        role: session.household_role().map_err(ApiError::from_core)?,
         kind: Some(kind),
         subscriber_class: Some(subscriber_class),
         critical_rule,

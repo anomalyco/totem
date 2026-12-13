@@ -37,7 +37,8 @@ impl Drop for Home {
 async fn start_home() -> Home {
     let bus = EventBus::new("home");
     bus.grants().set_policy_active(true);
-    let root = PrincipalId::root();
+    let agent = PrincipalId::new("/principals/assistant").unwrap();
+    bus.grants().register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
     let owner = PrincipalId::new("/adapters/doors").unwrap();
     let allow = |who: &PrincipalId, action| {
         bus.grants()
@@ -52,7 +53,7 @@ async fn start_home() -> Home {
             .unwrap();
     };
     for action in [BusAction::Emit, BusAction::Receive, BusAction::Approve, BusAction::Request] {
-        allow(&root, action);
+        allow(&agent, action);
     }
     for action in [BusAction::Emit, BusAction::Receive] {
         allow(&owner, action);
@@ -138,7 +139,7 @@ async fn start_home() -> Home {
     });
     let token = bus
         .grants()
-        .mint_stream_token(&root, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+        .mint_stream_token(&agent, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
         .unwrap()
         .encode_bearer()
         .unwrap();
@@ -147,7 +148,7 @@ async fn start_home() -> Home {
     let hub = Arc::new(ServerAdapter::with_listener(listener).unwrap());
     let supervisor = Supervisor::new(Arc::clone(&bus));
     supervisor.start_root_adapter(hub).unwrap();
-    let server = McpServer::try_new(format!("http://{addr}").as_str(), token.as_str()).unwrap();
+    let server = McpServer::stdio(format!("http://{addr}"), token, false, true).unwrap();
     Home { supervisor, server, deadlines }
 }
 

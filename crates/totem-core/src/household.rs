@@ -11,6 +11,71 @@ use crate::grant::{BusAction, CriticalRule, Grant, GrantEffect, GrantTable, Gran
 use crate::path::PathGlob;
 use crate::schema::{SchemaPattern, SubscriberClass};
 
+/// Household role of a minted principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalRole {
+    /// Full household administrator.
+    Admin,
+    /// Household member: controls devices, asks the owner before acting on locks, garage
+    /// doors, covers, valves and the alarm, and never answers approvals.
+    Family,
+    /// Visitor with read-only and constrained comfort access.
+    Guest,
+    /// Autonomous language-model agent.
+    Agent,
+}
+
+impl PrincipalRole {
+    /// Parses a role name (`admin`, `family`, `guest`, `agent`).
+    pub fn parse(s: &str) -> Result<Self, CoreError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "admin" => Ok(Self::Admin),
+            "family" => Ok(Self::Family),
+            "guest" => Ok(Self::Guest),
+            "agent" => Ok(Self::Agent),
+            other => Err(CoreError::Adapter(format!(
+                "unknown principal role '{other}'"
+            ))),
+        }
+    }
+
+    /// Canonical lowercase name persisted in the state store.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::Family => "family",
+            Self::Guest => "guest",
+            Self::Agent => "agent",
+        }
+    }
+
+    /// Authoritative bus-stamped [`PrincipalKind`] for this role.
+    pub fn principal_kind(self) -> PrincipalKind {
+        match self {
+            Self::Admin | Self::Family | Self::Guest => PrincipalKind::Human,
+            Self::Agent => PrincipalKind::LlmAgent,
+        }
+    }
+
+    /// Fixed [`SubscriberClass`] for this role.
+    pub fn subscriber_class(self) -> SubscriberClass {
+        match self {
+            Self::Admin | Self::Family | Self::Guest => SubscriberClass::Standard,
+            Self::Agent => SubscriberClass::Agent,
+        }
+    }
+
+
+    pub fn critical_rule(self) -> CriticalRule {
+        match self {
+            Self::Admin => CriticalRule::Owner,
+            Self::Family => CriticalRule::AskFirst,
+            Self::Guest | Self::Agent => CriticalRule::Never,
+        }
+    }
+}
+
 /// Every action the owner may take, everywhere.
 const OWNER_ACTIONS: [BusAction; 7] = [
     BusAction::Emit,
@@ -27,7 +92,7 @@ const OWNER_ACTIONS: [BusAction; 7] = [
 /// requests are not held (the clients ask them to confirm first).
 pub fn grant_owner_access(grants: &GrantTable) -> Result<(), CoreError> {
     let root = PrincipalId::root();
-    grants.register_principal(root.clone(), PrincipalKind::Human, SubscriberClass::Standard);
+    grants.register_household(root.clone(), PrincipalRole::Admin);
     for action in OWNER_ACTIONS {
         grants.add_grant(Grant::new(
             root.clone(),
@@ -38,7 +103,6 @@ pub fn grant_owner_access(grants: &GrantTable) -> Result<(), CoreError> {
             root.clone(),
         ))?;
     }
-    grants.set_critical_rule(root, CriticalRule::Owner);
     Ok(())
 }
 

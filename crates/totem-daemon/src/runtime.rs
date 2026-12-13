@@ -129,7 +129,7 @@ use totem_adapter_solar::{
 use totem_adapter_sonoff::{build_sonoff_adapter_with_vault, SonoffConfig};
 use totem_adapter_sonos::{build_sonos_adapter, SonosConfig, SpeakerEndpoint};
 use totem_adapter_state::{
-    restore_state_into_bus, PrincipalRecord, PrincipalRole, StartupRestoreReport, StateAdapter,
+    restore_state_into_bus, PrincipalRecord, PrincipalRole, RoleGrants, StartupRestoreReport, StateAdapter,
     StateConfig, StateStorage, StateStore,
 };
 use totem_adapter_sun::{build_sun_adapter, SolarCoordinates, SunConfig};
@@ -159,7 +159,7 @@ use totem_adapter_zigbee::{
 };
 use totem_adapter_zwave::{build_zwave_adapter, ZwaveConfig};
 use totem_core::{
-    Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, CriticalRule, DeliveryClass,
+    Adapter, AdapterManifest, AdapterStatus, BusAction, CoreError, DeliveryClass,
     EgressRule, EventBus, Grant, GrantEffect, GrantTable, GrantTarget, Path as TotemPath, PathGlob,
     PrincipalId, PrincipalKind, Route, SafetyClass, SandboxCapability, SchemaName,
     SchemaPattern, SubscriberClass, Supervisor, ThingId,
@@ -2258,24 +2258,15 @@ fn bootstrap_root_grants(bus: &Arc<EventBus>) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// What a household role may do with locks, garage doors, covers, valves and the alarm.
-///
-/// Admins act like the owner; family members ask the owner first; guests and assistants never
-/// act on them. None of the last three may answer an approval.
-pub(crate) fn critical_rule_for(role: PrincipalRole) -> CriticalRule {
-    match role {
-        PrincipalRole::Admin => CriticalRule::Owner,
-        PrincipalRole::Family => CriticalRule::AskFirst,
-        PrincipalRole::Guest | PrincipalRole::Agent => CriticalRule::Never,
-    }
-}
-
 /// Gives a person what their role promises (see `docs/security.md`), whatever grants their
 /// token was minted with: the rule for protected devices, every grant the role has now, and
 /// none of the grants an older hub version gave the role that it no longer has. Only the live
 /// access changes; the stored token is untouched, so this runs again at every start.
 fn apply_household_role(grants: &GrantTable, record: &PrincipalRecord) -> Result<(), CoreError> {
-    grants.set_critical_rule(record.principal.clone(), critical_rule_for(record.role));
+    if record.kind != record.role.principal_kind() || record.subscriber_class != record.role.subscriber_class() {
+        return Err(CoreError::Denied("inconsistent household role".into()));
+    }
+    grants.register_household(record.principal.clone(), record.role);
     let live = grants.list_for_principal(&record.principal);
     for grant in live.iter().filter(|grant| record.role.retired_grant(grant)) {
         grants.revoke_grant(grant.id, &PrincipalId::root())?;
@@ -5926,6 +5917,7 @@ fn spawn_revocation_watcher(
 
 #[derive(Clone)]
 struct HttpAuthState {
+    dev_agent: Option<PrincipalId>,
     grants: Arc<GrantTable>,
     store: Arc<StateStore>,
     root_token_sha256: [u8; 32],
@@ -6066,7 +6058,21 @@ impl Adapter for DaemonHttpAdapter {
             let _ = self.bound_addr_tx.send(Some(addr));
         }
 
+        // No bearer is ever issued to the developer. The normal HTTP gateway
+        // exchanges the original credential on every request, including SSE.
+        let dev_agent = if self.bind_addr.ip().is_loopback() {
+            let id = PrincipalId::new(format!("/local/stdio/{}", uuid::Uuid::now_v7()))?;
+            self.grants.register_household(id.clone(), PrincipalRole::Agent);
+            deny_setup_step_receive(&self.grants, &id)?;
+            for grant in PrincipalRole::Agent.default_grants(&id) {
+                self.grants.add_grant(grant)?;
+            }
+            Some(id)
+        } else {
+            None
+        };
         let auth_state = HttpAuthState {
+            dev_agent,
             grants: Arc::clone(&self.grants),
             store: Arc::clone(&self.store),
             root_token_sha256: self.root_token_sha256,
@@ -6223,6 +6229,19 @@ async fn authorize_request(
         return next.run(request).await;
     };
 
+    let dev = request.headers().get(totem_protocol::AGENT_SESSION_HEADER)
+        .is_some_and(|mode| mode == totem_protocol::AGENT_DEV_SESSION);
+    let principal = if dev && matches!(state.grants.household_role(&principal),
+        Some(PrincipalRole::Admin | PrincipalRole::Family))
+    {
+        if totem_server::remote_request_meta(request.headers()).is_some() {
+            return unauthorized_response();
+        }
+        let Some(agent) = state.dev_agent.clone() else { return unauthorized_response() };
+        agent
+    } else {
+        principal
+    };
     let ttl_secs = if request.method() == Method::GET && request.uri().path() == "/v1/events" {
         300
     } else {

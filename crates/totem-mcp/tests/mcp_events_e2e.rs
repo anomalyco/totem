@@ -185,11 +185,7 @@ impl TestHub {
         }
 
         let agent = principal("/principals/assistant");
-        bus.grants().register_principal(
-            agent.clone(),
-            PrincipalKind::LlmAgent,
-            SubscriberClass::Agent,
-        );
+        bus.grants().register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
         bus.grants()
             .add_grant(Grant::new(
                 agent.clone(),
@@ -965,8 +961,10 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
                 }
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
-                if first_line.starts_with("GET /v1/devices") {
-                    let body = r#"{"devices":[]}"#;
+                if first_line.starts_with("GET /v1/devices") || first_line.starts_with("GET /v1/grants") {
+                    let body = if first_line.starts_with("GET /v1/grants") {
+                        r#"{"role":"agent","kind":"llm_agent","subscriber_class":"agent","critical_rule":"never","principal":"/principals/assistant","grant_epoch":1,"grants":[]}"#
+                    } else { r#"{"devices":[]}"# };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
@@ -1175,11 +1173,7 @@ async fn event_stream_respects_caller_grants_and_room_filter() {
 
     // Mint a restricted agent that may ONLY receive under /home/**, never /private/**.
     let limited = principal("/principals/limited-agent");
-    hub.bus.grants().register_principal(
-        limited.clone(),
-        PrincipalKind::LlmAgent,
-        SubscriberClass::Agent,
-    );
+    hub.bus.grants().register_household(limited.clone(), totem_core::household::PrincipalRole::Agent);
     let home_glob = PathGlob::new("/home/**").unwrap();
     hub.bus
         .grants()

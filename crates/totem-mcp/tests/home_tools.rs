@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use totem_client::TotemClient;
 use totem_core::{
     BusAction, DeliveryClass, Event, EventBus, EventKind, Grant, GrantEffect, GrantTarget, Origin,
-    Path, PathGlob, PrincipalId, PrincipalKind, Route, RouteFilter, SafetyClass, Schema,
+    Path, PathGlob, PrincipalId, Route, RouteFilter, SafetyClass, Schema,
     SchemaName, SchemaPattern, SubscriberClass, Supervisor, ThingId,
 };
 use totem_mcp::McpServer;
@@ -153,7 +153,7 @@ impl Home {
     fn assistant(&self, door_effect: GrantEffect) -> McpServer {
         let agent = PrincipalId::new("/principals/assistant").unwrap();
         let grants = self.bus.grants();
-        grants.register_principal(agent.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        grants.register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
         grants
             .add_grant(grant(&agent, BusAction::Receive, GrantTarget::PathGlob(PathGlob::any()), GrantEffect::Allow))
             .unwrap();
@@ -364,4 +364,31 @@ async fn instructions_and_tool_list_speak_the_homes_language() {
     for word in ["EventBus", "Grant", "principal", "Thing", "Fact", "taint", "\u{2014}", "\u{00B7}"] {
         assert!(!all.contains(word), "{word} in: {all}");
     }
+}
+
+#[tokio::test]
+async fn privileged_and_unknown_sessions_fail_closed_and_raw_dispatch_requires_opt_in() {
+    let home = start_home().await;
+    let unclassified = McpServer::new(&home.url, &home.root_token);
+    for method in ["initialize", "server/discover", "tools/list", "resources/list"] {
+        let raw = json!({"jsonrpc":"2.0","id":1,"method":method}).to_string();
+        assert!(unclassified.handle_raw_message(&raw).await.unwrap().error.is_some());
+    }
+    let assistant = home.assistant(GrantEffect::Allow);
+    for name in ["send_device_request", "totem_send_request", "publish_event", "totem_emit_event",
+        "list_technical_paths", "show_my_access", "totem_get_grants"] {
+        let raw = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":{"path":LAMP,"schema":"switch@1","payload":{"on":true}}}}).to_string();
+        assert_eq!(assistant.handle_raw_message(&raw).await.unwrap().error.unwrap().code, -32602);
+    }
+}
+
+#[test]
+fn developer_modes_require_literal_loopback() {
+    for url in ["http://localhost:8787", "https://192.0.2.1", "http://127.0.0.1.example"] {
+        for (privileged, raw) in [(true,false), (false,true), (true,true)] {
+            assert!(McpServer::stdio(url.into(), "test".into(), privileged, raw).is_err());
+        }
+    }
+    assert!(McpServer::stdio("http://[::1]:8787".into(), "test".into(), true, true).is_ok());
 }

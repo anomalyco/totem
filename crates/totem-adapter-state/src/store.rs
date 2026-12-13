@@ -33,7 +33,7 @@ use totem_adapter_sdk::totem_core::{
 };
 use uuid::Uuid;
 
-use crate::principal::{PrincipalRecord, PrincipalRole};
+use crate::principal::{PrincipalRecord, PrincipalRole, RoleGrants};
 
 /// Prefix of every household bearer token (`totem_p_<base64url of 32 CSPRNG bytes>`).
 pub const PRINCIPAL_TOKEN_PREFIX: &str = "totem_p_";

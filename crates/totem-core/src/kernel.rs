@@ -867,6 +867,7 @@ impl SchemaLookup for KernelSchemaState {
 /// Authoritative registration of a principal's kind and fixed subscriber class (C3, C4, C5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrincipalMeta {
+    pub role: Option<crate::household::PrincipalRole>,
     pub kind: PrincipalKind,
     pub subscriber_class: SubscriberClass,
 }
@@ -995,6 +996,7 @@ impl KernelGrantState {
         principals.insert(
             PrincipalId::root(),
             PrincipalMeta {
+                role: None,
                 kind: PrincipalKind::Human,
                 subscriber_class: SubscriberClass::Standard,
             },
@@ -1075,11 +1077,24 @@ impl KernelGrantState {
         self.principals.insert(
             principal.clone(),
             PrincipalMeta {
+                role: None,
                 kind,
                 subscriber_class: fixed_class,
             },
         );
         self.epochs.entry(principal).or_insert(GrantEpoch(1));
+    }
+
+    pub fn register_household(&mut self, principal: PrincipalId, role: crate::household::PrincipalRole) {
+        self.register_principal(principal.clone(), role.principal_kind(), role.subscriber_class());
+        if let Some(meta) = self.principals.get_mut(&principal) {
+            meta.role = Some(role);
+        }
+        self.set_critical_rule(principal, role.critical_rule());
+    }
+
+    pub fn household_role(&self, principal: &PrincipalId) -> Option<crate::household::PrincipalRole> {
+        self.principals.get(principal)?.role
     }
 
     /// Returns the registered kind for `principal`, defaulting fail-safely to

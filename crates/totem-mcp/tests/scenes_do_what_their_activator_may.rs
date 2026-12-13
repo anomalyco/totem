@@ -450,7 +450,30 @@ async fn a_scene_does_for_each_role_exactly_what_that_role_may_do_directly() {
 
     for (who, role, token) in &tokens {
         let server = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
-        let direct = directly(&server, &owner, &ids).await;
+        let direct = if *role == Some(PrincipalRole::Agent) {
+            directly(&server, &owner, &ids).await
+        } else {
+            // Non-agent principals are refused at MCP. Compare their scene
+            // against the actual hub's direct plan for each same setting.
+            assert!(server.handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#).await.unwrap().error.is_some());
+            let me = TotemClient::new(&url, Some(token.clone())).unwrap();
+            let mut planned = BTreeMap::new();
+            for s in settings() {
+                use totem_core::safety::ActionGate;
+                let plan = me.preview_request(&SubmitRequestBody {
+                    path:p(s.path), schema:schema(s.schema), payload:s.payload,
+                    deadline_ms:15000, caused_by:None,
+                }).await;
+                let came = match plan.map(|p|p.gate) {
+                    Ok(ActionGate::Allow) => Came::Done,
+                    Ok(ActionGate::Ask {..}) => Came::WaitsForApproval,
+                    Ok(ActionGate::Refuse {..}) | Err(ClientError::Api { status:403, .. }) => Came::Refused,
+                    other => panic!("{other:?}"),
+                };
+                planned.insert(s.path.to_string(), came);
+            }
+            planned
+        };
         // What each role may do directly, as `docs/security.md` promises.
         for (path, came) in &direct {
             let expected = match role {

@@ -92,13 +92,15 @@ async fn toggles_at_once_each_flip_the_switch_and_answer_the_state_they_left() {
     let dir = TempDir(std::env::temp_dir().join(format!("totem-mcp-toggles-{}", Uuid::now_v7())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
-    let admin = Arc::new(assistant(&daemon, "/principals/house-assistant", PrincipalRole::Admin));
+    // Spread the burst across two agents so neither exceeds the household rate ceiling.
+    let agents = ["one", "two"].map(|name| Arc::new(assistant(
+        &daemon, &format!("/principals/{name}"), PrincipalRole::Agent)));
 
     let calls: Vec<_> = (0..TOGETHER)
-        .map(|_| {
-            let admin = Arc::clone(&admin);
+        .map(|i| {
+            let agent = Arc::clone(&agents[i % agents.len()]);
             tokio::spawn(async move {
-                call(&admin, "control_device", json!({ "device": "Porch light", "action": "toggle" })).await
+                call(&agent, "control_device", json!({ "device": "Porch light", "action": "toggle" })).await
             })
         })
         .collect();

@@ -593,6 +593,19 @@ impl PrincipalSession {
         self.bus.emit(event)
     }
 
+    pub fn is_household_agent(&self) -> bool {
+        let role = crate::household::PrincipalRole::Agent;
+        self.household_role().ok().flatten() == Some(role)
+            && self.classification().is_ok_and(|meta| {
+                meta == (role.principal_kind(), role.subscriber_class(), Some(role.critical_rule()))
+            })
+    }
+
+    pub fn household_role(&self) -> Result<Option<crate::household::PrincipalRole>, CoreError> {
+        self.verify_active()?;
+        Ok(self.bus.grants().household_role(self.principal()))
+    }
+
     /// Current registration, never inferred from a name or a grant.
     pub fn classification(&self) -> Result<(PrincipalKind, SubscriberClass, Option<crate::CriticalRule>), CoreError> {
         self.verify_active()?;

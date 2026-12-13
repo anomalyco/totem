@@ -24,8 +24,8 @@ struct Session {
 }
 
 impl Session {
-    fn start(url: &str) -> Self {
-        let server = Arc::new(McpServer::try_new(url, "totem_test_token_protocol_rules").unwrap());
+    fn start(hub: &Hub) -> Self {
+        let server = Arc::new(McpServer::stdio(hub.url.clone(), hub.token.clone(), false, true).unwrap());
         let (input, server_in) = tokio::io::duplex(1 << 20);
         let (server_out, output) = tokio::io::duplex(1 << 20);
         let served = tokio::spawn(server.serve(BufReader::new(server_in), server_out));
@@ -60,10 +60,31 @@ impl Session {
     }
 }
 
-/// An address where nothing answers: a hub that never replies.
-async fn silent_hub() -> (String, TcpListener) {
+struct Hub {
+    url: String,
+    token: String,
+    supervisor: Arc<totem_core::Supervisor>,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) { self.supervisor.shutdown_all(); }
+}
+
+async fn start_hub() -> Hub {
+    use totem_core::{EventBus, GrantTarget, PathGlob, PrincipalId, SchemaPattern, Supervisor};
+    let bus = EventBus::new("protocol");
+    let agent = PrincipalId::new("/principals/agent").unwrap();
+    bus.grants().register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
+    bus.grants().add_grant(totem_core::Grant::new(agent.clone(), totem_core::BusAction::Receive,
+        GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, totem_core::GrantEffect::Allow,
+        PrincipalId::root())).unwrap();
+    let token = bus.grants().mint_stream_token(&agent, GrantTarget::PathGlob(PathGlob::any()),
+        SchemaPattern::Any, 600).unwrap().encode_bearer().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    (format!("http://{}", listener.local_addr().unwrap()), listener)
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let supervisor = Supervisor::new(bus);
+    supervisor.start_root_adapter(Arc::new(totem_server::ServerAdapter::with_listener(listener).unwrap())).unwrap();
+    Hub { url, token, supervisor }
 }
 
 fn assert_sentence(error: &Value, context: &str) {
@@ -78,9 +99,9 @@ fn assert_sentence(error: &Value, context: &str) {
 
 #[tokio::test]
 async fn every_accepted_version_is_negotiated_and_its_rules_kept() {
-    let (url, _hub) = silent_hub().await;
+    let hub = start_hub().await;
     for version in VERSIONS {
-        let mut session = Session::start(&url);
+        let mut session = Session::start(&hub);
         // Before initialize, a ping is answered.
         let pong = session.ask(json!({ "jsonrpc": "2.0", "id": 0, "method": "ping" })).await;
         assert_eq!(pong["result"], json!({}), "{version}: {pong}");
@@ -168,8 +189,8 @@ async fn every_accepted_version_is_negotiated_and_its_rules_kept() {
 
 #[tokio::test]
 async fn an_unknown_version_gets_the_latest_this_server_keeps() {
-    let (url, _hub) = silent_hub().await;
-    let mut session = Session::start(&url);
+    let hub = start_hub().await;
+    let mut session = Session::start(&hub);
     for (id, asked) in [(1, json!("1999-01-01")), (2, json!("2099-12-31")), (3, Value::Null)] {
         let init = session
             .ask(json!({ "jsonrpc": "2.0", "id": id, "method": "initialize", "params": { "protocolVersion": asked, "capabilities": {} } }))
@@ -181,8 +202,8 @@ async fn an_unknown_version_gets_the_latest_this_server_keeps() {
 
 #[tokio::test]
 async fn every_protocol_error_has_its_code_and_a_plain_sentence() {
-    let (url, _hub) = silent_hub().await;
-    let mut session = Session::start(&url);
+    let hub = start_hub().await;
+    let mut session = Session::start(&hub);
     let cases: Vec<(&str, String, i64)> = vec![
         ("broken JSON", r#"{"jsonrpc":"2.0","id":7,"method":"#.to_string(), -32700),
         ("not an object", "42".to_string(), -32600),
@@ -224,15 +245,8 @@ async fn every_protocol_error_has_its_code_and_a_plain_sentence() {
 
 #[tokio::test]
 async fn a_cancelled_request_is_never_answered_and_the_rest_go_on() {
-    // The hub takes the connection and never answers, so the call waits until it is cancelled.
-    let (url, hub) = silent_hub().await;
-    let accepted = tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((socket, _)) = hub.accept().await {
-            held.push(socket);
-        }
-    });
-    let mut session = Session::start(&url);
+    let hub = start_hub().await;
+    let mut session = Session::start(&hub);
     session
         .send(&json!({ "jsonrpc": "2.0", "id": "slow", "method": "tools/call", "params": { "name": "hub_status", "arguments": {} } }).to_string())
         .await;
@@ -251,5 +265,4 @@ async fn a_cancelled_request_is_never_answered_and_the_rest_go_on() {
     assert_eq!(init["id"], 1, "{init}");
     let rest = session.finish().await;
     assert!(rest.iter().all(|answer| answer["id"] != "slow"), "the cancelled request was answered: {rest:?}");
-    accepted.abort();
 }

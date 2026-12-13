@@ -393,9 +393,16 @@ pub struct SchemasResponse {
     pub schemas: Vec<Schema>,
 }
 
+/// A gateway may require the hub to reject every non-agent session, including
+/// after a change of role. The dev value requests a loopback-only downgrade.
+pub const AGENT_SESSION_HEADER: &str = "x-totem-agent-session";
+pub const AGENT_DEV_SESSION: &str = "local-stdio-dev";
+
 /// Response body for `GET /v1/grants` returning the authenticated principal's own grants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GrantsResponse {
+    #[serde(default)]
+    pub role: Option<totem_core::household::PrincipalRole>,
     /// Absent on older hubs. A client requiring a specific principal must fail closed.
     #[serde(default)]
     pub kind: Option<PrincipalKind>,
@@ -875,6 +882,7 @@ impl Modify for BearerSecurityAddon {
         EventKind,
         Event,
         PrincipalId,
+        totem_core::household::PrincipalRole,
         PrincipalKind,
         BusAction,
         EgressRule,

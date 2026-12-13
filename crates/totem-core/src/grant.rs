@@ -1310,6 +1310,17 @@ impl GrantTable {
         }
     }
 
+    /// Bind the host's household role, classification and safety ceiling atomically.
+    pub fn register_household(&self, principal: PrincipalId, role: crate::household::PrincipalRole) {
+        let mut guard = self.state.write();
+        guard.kernel.register_household(principal.clone(), role);
+        guard.ensure_epoch_channel(&principal);
+    }
+
+    pub fn household_role(&self, principal: &PrincipalId) -> Option<crate::household::PrincipalRole> {
+        self.state.read().kernel.household_role(principal)
+    }
+
     /// Registers a principal's authoritative [`PrincipalKind`] and fixed [`SubscriberClass`] (C3, C4, C5).
     ///
     /// Enforces that `PrincipalKind::LlmAgent` always receives `SubscriberClass::Agent`.

@@ -28,7 +28,7 @@ const HEATER: &str = "/home/garage/heater";
 struct Home {
     supervisor: Arc<Supervisor>,
     url: String,
-    root_token: String,
+    agent_token: String,
     received: mpsc::UnboundedReceiver<(String, String, Value)>,
 }
 
@@ -45,7 +45,8 @@ fn grant(who: &PrincipalId, action: BusAction, target: GrantTarget, effect: Gran
 async fn start_home() -> Home {
     let bus = EventBus::new("home");
     bus.grants().set_policy_active(true);
-    let root = PrincipalId::root();
+    let agent = PrincipalId::new("/principals/assistant").unwrap();
+    bus.grants().register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
     let owner = PrincipalId::new("/adapters/demo").unwrap();
 
     bus.schemas()
@@ -82,13 +83,13 @@ async fn start_home() -> Home {
         }
         for action in [BusAction::Emit, BusAction::Receive, BusAction::Request, BusAction::Approve] {
             bus.grants()
-                .add_grant(grant(&root, action, GrantTarget::Thing(thing), GrantEffect::Allow))
+                .add_grant(grant(&agent, action, GrantTarget::Thing(thing), GrantEffect::Allow))
                 .unwrap();
         }
     }
     for action in [BusAction::Receive, BusAction::Emit] {
         bus.grants()
-            .add_grant(grant(&root, action, GrantTarget::PathGlob(PathGlob::any()), GrantEffect::Allow))
+            .add_grant(grant(&agent, action, GrantTarget::PathGlob(PathGlob::any()), GrantEffect::Allow))
             .unwrap();
     }
 
@@ -126,9 +127,9 @@ async fn start_home() -> Home {
         }
     });
 
-    let root_token = bus
+    let agent_token = bus
         .grants()
-        .mint_stream_token(&root, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
+        .mint_stream_token(&agent, GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any, 600)
         .unwrap()
         .encode_bearer()
         .unwrap();
@@ -141,7 +142,7 @@ async fn start_home() -> Home {
     Home {
         supervisor,
         url: format!("http://{addr}"),
-        root_token,
+        agent_token,
         received,
     }
 }
@@ -167,7 +168,7 @@ async fn call_tool(server: &McpServer, name: &str, arguments: Value) -> (bool, V
 #[tokio::test]
 async fn control_device_identify_works_and_rejects_out_of_range_seconds() {
     let mut home = start_home().await;
-    let server = McpServer::try_new(home.url.clone(), home.root_token.clone()).unwrap();
+    let server = McpServer::try_new(home.url.clone(), home.agent_token.clone()).unwrap();
 
     // tools/list advertises identify and seconds cleanly
     let list_resp = server

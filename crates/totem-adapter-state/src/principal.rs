@@ -9,7 +9,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use totem_adapter_sdk::totem_core::{
-    BusAction, CoreError, Grant, GrantConstraints, GrantEffect, GrantTarget, Path, PathGlob,
+    BusAction, Grant, GrantConstraints, GrantEffect, GrantTarget, Path, PathGlob,
     PrincipalId, PrincipalKind, RateLimit, SchemaName, SchemaPattern, SubscriberClass,
 };
 
@@ -26,71 +26,58 @@ pub struct PrincipalRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Household role of a minted principal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrincipalRole {
-    /// Full household administrator.
-    Admin,
-    /// Household member: controls devices, asks the owner before acting on locks, garage
-    /// doors, covers, valves and the alarm, and never answers approvals.
-    Family,
-    /// Visitor with read-only and constrained comfort access.
-    Guest,
-    /// Autonomous language-model agent.
-    Agent,
+pub use totem_adapter_sdk::totem_core::household::PrincipalRole;
+
+/// Role grants depend on the installed adapter schemas.
+pub trait RoleGrants {
+    fn default_grants(self, principal: &PrincipalId) -> Vec<Grant>;
+    fn retired_grant(self, grant: &Grant) -> bool;
 }
 
-impl PrincipalRole {
-    /// Parses a role name (`admin`, `family`, `guest`, `agent`).
-    pub fn parse(s: &str) -> Result<Self, CoreError> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "admin" => Ok(Self::Admin),
-            "family" => Ok(Self::Family),
-            "guest" => Ok(Self::Guest),
-            "agent" => Ok(Self::Agent),
-            other => Err(CoreError::Adapter(format!(
-                "unknown principal role '{other}'"
-            ))),
-        }
-    }
-
-    /// Canonical lowercase name persisted in the state store.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Admin => "admin",
-            Self::Family => "family",
-            Self::Guest => "guest",
-            Self::Agent => "agent",
-        }
-    }
-
-    /// Authoritative bus-stamped [`PrincipalKind`] for this role.
-    pub fn principal_kind(self) -> PrincipalKind {
-        match self {
-            Self::Admin | Self::Family | Self::Guest => PrincipalKind::Human,
-            Self::Agent => PrincipalKind::LlmAgent,
-        }
-    }
-
-    /// Fixed [`SubscriberClass`] for this role.
-    pub fn subscriber_class(self) -> SubscriberClass {
-        match self {
-            Self::Admin | Self::Family | Self::Guest => SubscriberClass::Standard,
-            Self::Agent => SubscriberClass::Agent,
-        }
-    }
-
+impl RoleGrants for PrincipalRole {
     /// Least-privilege default Grants for a freshly minted principal in this role.
-    pub fn default_grants(self, principal: &PrincipalId) -> Vec<Grant> {
+    fn default_grants(self, principal: &PrincipalId) -> Vec<Grant> {
         match self {
-            Self::Admin => Self::admin_grants(principal),
-            Self::Family => Self::family_grants(principal),
-            Self::Guest => Self::guest_grants(principal),
-            Self::Agent => Self::agent_grants(principal),
+            Self::Admin => GrantDefaults::admin_grants(principal),
+            Self::Family => GrantDefaults::family_grants(principal),
+            Self::Guest => GrantDefaults::guest_grants(principal),
+            Self::Agent => GrantDefaults::agent_grants(principal),
         }
     }
 
+    /// Grants an older hub minted for this role that the role no longer has. The hub drops
+    /// them from a token's live access when it starts, so a token keeps working as its role
+    /// is defined now.
+    fn retired_grant(self, grant: &Grant) -> bool {
+        let everywhere = grant.target == any_target() && grant.schema == SchemaPattern::Any;
+        match self {
+            // Members never answer approvals.
+            Self::Family => {
+                grant.action == BusAction::Approve && grant.effect == GrantEffect::Allow && everywhere
+            }
+            // The routines engine was unreadable, so an assistant never heard its answers.
+            Self::Agent => {
+                grant.action == BusAction::Receive
+                    && grant.effect == GrantEffect::Deny
+                    && grant.schema == SchemaPattern::Any
+                    && grant.target == glob_target("/adapters/flow/**")
+            }
+            // Guests reached nothing under /adapters and heard nothing from the routines engine,
+            // so they could not toggle what they may turn on and off.
+            Self::Guest => {
+                grant.effect == GrantEffect::Deny
+                    && grant.schema == SchemaPattern::Any
+                    && ((grant.action == BusAction::Request && grant.target == glob_target("/adapters/**"))
+                        || (grant.action == BusAction::Receive && grant.target == glob_target("/adapters/flow/**")))
+            }
+            Self::Admin => false,
+        }
+    }
+}
+
+struct GrantDefaults;
+
+impl GrantDefaults {
     fn admin_grants(principal: &PrincipalId) -> Vec<Grant> {
         let mut grants = Vec::new();
         for action in [
@@ -440,34 +427,6 @@ impl PrincipalRole {
         grants
     }
 
-    /// Grants an older hub minted for this role that the role no longer has. The hub drops
-    /// them from a token's live access when it starts, so a token keeps working as its role
-    /// is defined now.
-    pub fn retired_grant(self, grant: &Grant) -> bool {
-        let everywhere = grant.target == any_target() && grant.schema == SchemaPattern::Any;
-        match self {
-            // Members never answer approvals.
-            Self::Family => {
-                grant.action == BusAction::Approve && grant.effect == GrantEffect::Allow && everywhere
-            }
-            // The routines engine was unreadable, so an assistant never heard its answers.
-            Self::Agent => {
-                grant.action == BusAction::Receive
-                    && grant.effect == GrantEffect::Deny
-                    && grant.schema == SchemaPattern::Any
-                    && grant.target == glob_target("/adapters/flow/**")
-            }
-            // Guests reached nothing under /adapters and heard nothing from the routines engine,
-            // so they could not toggle what they may turn on and off.
-            Self::Guest => {
-                grant.effect == GrantEffect::Deny
-                    && grant.schema == SchemaPattern::Any
-                    && ((grant.action == BusAction::Request && grant.target == glob_target("/adapters/**"))
-                        || (grant.action == BusAction::Receive && grant.target == glob_target("/adapters/flow/**")))
-            }
-            Self::Admin => false,
-        }
-    }
 }
 
 /// The everyday families a guest may request. A switch held in the hub also flips itself on

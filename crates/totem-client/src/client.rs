@@ -346,6 +346,23 @@ impl TotemClient {
 
     /// Creates a client from a fully specified [`TotemClientConfig`].
     pub fn from_config(config: TotemClientConfig) -> Result<Self, ClientError> {
+        Self::build_http(config, None)
+    }
+
+    /// Pin all REST and SSE operations to the hub's agent ceiling. A literal
+    /// loopback address (never a DNS result) is mandatory for local development.
+    pub fn agent_session(base_url: &str, token: String, privileged_dev: bool, raw_bus: bool) -> Result<Self, ClientError> {
+        let config = TotemClientConfig::new(base_url)?.with_token(token)?;
+        if (privileged_dev || raw_bus) && !config.base_url.host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback())
+        {
+            return Err(ClientError::Decode("Developer options require a literal loopback hub address.".into()));
+        }
+        Self::build_http(config, Some(if privileged_dev { totem_protocol::AGENT_DEV_SESSION } else { "required" }))
+    }
+
+    fn build_http(config: TotemClientConfig, agent: Option<&'static str>) -> Result<Self, ClientError> {
         // Re-validate: a `TotemClientConfig` can be built field-by-field by callers.
         validate_parsed_base_url(&config.base_url)?;
         let base_str = normalize_base_url(&config.base_url);
@@ -364,7 +381,12 @@ impl TotemClient {
         let max_sse_line_bytes = config.max_sse_line_bytes.max(MIN_CONFIGURED_SSE_BYTES);
         let max_sse_frame_bytes = config.max_sse_frame_bytes.max(MIN_CONFIGURED_SSE_BYTES);
 
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(mode) = agent {
+            headers.insert(totem_protocol::AGENT_SESSION_HEADER, reqwest::header::HeaderValue::from_static(mode));
+        }
         let http = Client::builder()
+            .default_headers(headers)
             .connect_timeout(connect_timeout)
             // Never follow redirects: an HTTP 3xx from a malicious or compromised
             // endpoint must not replay the Bearer capability token to another origin.
@@ -1170,6 +1192,7 @@ mod tests {
             schemas: Vec::new(),
         };
         let grants = GrantsResponse {
+            role: None,
             kind: None,
             subscriber_class: None,
             critical_rule: None,

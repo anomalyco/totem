@@ -306,7 +306,7 @@ async fn hostile_names_reach_the_assistant_only_as_data_in_every_tool() {
         .mint_principal(PrincipalId::new("/principals/assistant").unwrap(), PrincipalRole::Agent, "Assistant")
         .unwrap()
         .bearer_token;
-    let assistant = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
+    let assistant = McpServer::stdio(url.clone(), token.clone(), false, true).unwrap();
 
     // What the assistant is told before it asks anything: never a name from the home, and
     // that names are data.

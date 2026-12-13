@@ -268,7 +268,7 @@ async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
         .unwrap()
         .bearer_token;
     let url = format!("http://{}", daemon.http_addr());
-    let assistant = McpServer::try_new(url.as_str(), token.as_str()).unwrap();
+    let assistant = McpServer::stdio(url.clone(), token.clone(), false, true).unwrap();
 
     // An everyday device: done.
     let (failed, body) = call(&assistant, "control_device", json!({ "device": "Lamp", "action": "turn_on" })).await;
@@ -432,33 +432,31 @@ async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_u
         );
     }
 
-    // Guest: never sees or gets advertised protected lock/open/close/arm actions.
-    let (failed, guest_listed) = call(&guest, "list_devices", json!({})).await;
-    assert!(!failed, "{guest_listed}");
-    for dev in guest_listed["devices"].as_array().unwrap() {
-        let can = dev["can"].as_array().unwrap();
-        for forbidden in ["lock", "unlock", "open", "close", "arm_home", "arm_away", "arm_night", "disarm"] {
-            assert!(
-                !can.contains(&json!(forbidden)),
-                "guest must not be advertised {forbidden}: {dev}"
-            );
+    // Human credentials cannot be used through either RPC entry point.
+    let family = daemon.state_store().mint_principal(
+        PrincipalId::new("/principals/family").unwrap(), PrincipalRole::Family, "Family",
+    ).unwrap().bearer_token;
+    for denied in [&guest, &admin, &McpServer::new(&url, &family)] {
+        assert!(call(denied, "list_devices", json!({})).await.0);
+        for method in ["server/discover", "initialize"] {
+            let raw = json!({"jsonrpc":"2.0","id":1,"method":method}).to_string();
+            assert_eq!(denied.handle_raw_message(&raw).await.unwrap().error.unwrap().code, -32001);
         }
     }
-
-    // Admin: protected devices DO advertise their full actions.
-    let (failed, admin_listed) = call(&admin, "list_devices", json!({})).await;
-    assert!(!failed, "{admin_listed}");
-    let admin_devices = admin_listed["devices"].as_array().unwrap();
-    let admin_door = admin_devices
-        .iter()
-        .find(|d| d["name"] == "Front Door")
-        .expect("Front Door listed for admin");
-    assert_eq!(admin_door["can"], json!(["lock", "unlock"]), "{admin_door}");
-    let admin_garage = admin_devices
-        .iter()
-        .find(|d| d["name"] == "Garage Door")
-        .expect("Garage Door listed for admin");
-    assert_eq!(admin_garage["can"], json!(["set_position", "open", "close"]), "{admin_garage}");
-
+    for token in [admin_token, family] {
+        let dev = McpServer::stdio(url.clone(), token, true, true).unwrap();
+        assert!(call(&dev, "list_devices", json!({})).await.0);
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_device_request","arguments":{"path":"/home/entry/front-door","schema":"lock@1","payload":{"locked":false}}}}"#, "\n");
+        let (out, mut reader) = tokio::io::duplex(65536);
+        Arc::new(dev).serve(input.as_bytes(), out).await.unwrap();
+        let mut line = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut line).await.unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        let body: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["status"], "denied", "{reply}");
+    }
+    let guest = totem_client::TotemClient::new(&url, Some(guest_token)).unwrap();
+    assert!(guest.list_devices().await.unwrap().devices.iter().all(|d| d.name != "Front Door"));
     daemon.shutdown().await.unwrap();
 }

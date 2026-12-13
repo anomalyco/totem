@@ -40,6 +40,14 @@ struct Args {
     /// The hub's configuration file, used to find its address
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Ask a loopback-only daemon to run an Admin or Family credential as an isolated agent
+    #[arg(long)]
+    allow_privileged_dev: bool,
+
+    /// Enable technical bus tools on a literal loopback hub (agent permissions still apply)
+    #[arg(long)]
+    enable_raw_bus: bool,
 }
 
 #[tokio::main]
@@ -70,13 +78,12 @@ async fn main() -> ExitCode {
     }
     let url = found.url;
 
-    let server = match McpServer::try_new(url.as_str(), token.as_str()) {
+    let server = match McpServer::stdio(url, token, args.allow_privileged_dev, args.enable_raw_bus) {
         Ok(server) => Arc::new(server),
         Err(_) => {
             let _ = writeln!(
                 io::stderr(),
-                "\"{url}\" is not a hub address, or the token has characters that can't be sent. \
-                 Use an address like http://127.0.0.1:8787 and copy the token again."
+                "Check the hub address and token. Developer flags require a literal loopback address."
             );
             return ExitCode::from(2);
         }

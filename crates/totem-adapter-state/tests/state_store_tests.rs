@@ -14,7 +14,7 @@ use totem_adapter_flow::{
     FlowRemoveRequest, FlowSpec, FlowUpsertRequest, TransformSpec, TriggerRoute,
 };
 use totem_adapter_state::{
-    restore_state_into_bus, MintedPrincipal, PersistedThingMount, PrincipalRecord, PrincipalRole,
+    restore_state_into_bus, MintedPrincipal, PersistedThingMount, PrincipalRecord, PrincipalRole, RoleGrants,
     StartupRestoreReport, StateAdapter, StateConfig, StateStorage, StateStore,
 };
 use totem_core::{

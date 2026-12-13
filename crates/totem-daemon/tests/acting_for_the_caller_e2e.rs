@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 use totem_adapter_flow::{EmitAction, FlowSpec, FlowUpsertRequest, SceneCaptureRequest, TransformSpec, TriggerRoute};
-use totem_adapter_state::PrincipalRole;
+use totem_adapter_state::{PrincipalRole, RoleGrants};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, DeliveryClass, EgressRule,
     Event, EventKind, Grant, GrantEffect, GrantTarget, Origin, Path, PathGlob, PrincipalId,
