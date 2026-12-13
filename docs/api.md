@@ -223,7 +223,7 @@ send `events/stream` without a cursor. Save the `cursor` on each processed
 a cancellation, send a new request in the same stdio session:
 
 ```json
-{"jsonrpc":"2.0","id":42,"method":"events/stream","params":{"name":"device.changed","arguments":{"room":"Kitchen"},"cursor":"019abcde123470008000000000000001:0000002a"}}
+{"jsonrpc":"2.0","id":42,"method":"events/stream","params":{"name":"device.changed","arguments":{"room":"Kitchen"},"cursor":"9123456789abcdef:0000002a"}}
 ```
 
 `notifications/events/active` arrives first. When `truncated` is false, `replayed`
@@ -236,7 +236,7 @@ Sequence numbers can skip because other events share the window.
 
 One scoped hub feed keeps at most 2,048 projected events and 16 MiB of serialized
 event data in memory, even when the last subscription is cancelled. Cursors are
-opaque `<epoch>:<sequence>` strings. A new stdio session, hub disconnect, lag or
+opaque `<epoch>:<sequence>` strings with two 64-bit hexadecimal fields. A new stdio session, hub disconnect, lag or
 seed overflow breaks continuity. A foreign, invalid, future or evicted position,
 or a matching event older than `maxAgeMs`, also results in `truncated: true` and
 `replayed: 0`. Re-read the relevant resources and continue from the fresh cursor.

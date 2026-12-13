@@ -35,7 +35,7 @@ pub(super) async fn next(session: &mut Session, id: u64) -> Value {
 
 fn sequence(cursor: &Value) -> u64 {
     let (epoch, seq) = cursor.as_str().unwrap().split_once(':').unwrap();
-    assert!(epoch.bytes().all(|b| b.is_ascii_hexdigit()) && !epoch.is_empty());
+    u64::from_str_radix(epoch, 16).expect("64-bit epoch");
     u64::from_str_radix(seq, 16).unwrap()
 }
 

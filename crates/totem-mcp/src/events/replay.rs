@@ -8,7 +8,7 @@ const CAPACITY: usize = 2048;
 const BYTE_LIMIT: usize = totem_client::MAX_HTTP_RESPONSE_BYTES;
 
 pub(super) struct Replay {
-    epoch: Uuid,
+    epoch: u64,
     seq: u64,
     entries: VecDeque<Entry>,
     bytes: usize,
@@ -24,7 +24,8 @@ struct Entry {
 impl Default for Replay {
     fn default() -> Self {
         Self {
-            epoch: Uuid::now_v7(),
+            // The random half distinguishes feeds even within one millisecond.
+            epoch: Uuid::now_v7().as_u64_pair().1,
             seq: 0,
             entries: VecDeque::new(),
             bytes: 0,
@@ -34,14 +35,14 @@ impl Default for Replay {
 
 impl Replay {
     pub(super) fn head(&self) -> String {
-        format!("{}:{:08x}", self.epoch.simple(), self.seq)
+        format!("{:x}:{:08x}", self.epoch, self.seq)
     }
 
     /// The last evicted cursor itself is still resumable. A foreign, malformed,
     /// future or older position never silently returns a suffix.
     fn after(&self, raw: &str) -> Option<impl Iterator<Item = &Entry>> {
         let (epoch, seq) = raw.split_once(':')?;
-        if epoch != self.epoch.simple().to_string()
+        if epoch != format!("{:x}", self.epoch)
             || !(8..=16).contains(&seq.len())
             || !seq.bytes().all(|b| b.is_ascii_hexdigit())
         {
