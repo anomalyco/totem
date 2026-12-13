@@ -716,7 +716,11 @@ mod openapi_paths {
         request_body = RequestApproval, security(("bearer_capability" = [])),
         responses(
             (status = 202, description = "Change waiting for an administrator", body = ApprovalTicket),
-            (status = 403, description = "This change cannot be queued", body = ApiErrorEnvelope)
+            (status = 401, description = "A valid access token is required", body = ApiErrorEnvelope),
+            (status = 403, description = "This change cannot be queued", body = ApiErrorEnvelope),
+            (status = 409, description = "The device was replaced", body = ApiErrorEnvelope),
+            (status = 429, description = "Too many pending requests", body = ApiErrorEnvelope),
+            (status = 503, description = "Approval queue unavailable", body = ApiErrorEnvelope)
         )
     )]
     pub fn request_approval() {}
@@ -726,6 +730,7 @@ mod openapi_paths {
         request_body = UndoAction, security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Device outcomes", body = UndoReport),
+            (status = 401, description = "A valid access token is required", body = ApiErrorEnvelope),
             (status = 404, description = "No live receipt for this caller", body = ApiErrorEnvelope)
         )
     )]

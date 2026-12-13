@@ -4091,6 +4091,16 @@
             },
             "description": "`invalid_json`: the body is not valid JSON"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "A valid access token is required"
+          },
           "403": {
             "content": {
               "application/json": {
@@ -4100,6 +4110,16 @@
               }
             },
             "description": "This change cannot be queued"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "The device was replaced"
           },
           "413": {
             "content": {
@@ -4130,6 +4150,26 @@
               }
             },
             "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many pending requests"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "Approval queue unavailable"
           }
         },
         "security": [
@@ -6493,6 +6533,16 @@
               }
             },
             "description": "`invalid_json`: the body is not valid JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "A valid access token is required"
           },
           "404": {
             "content": {
