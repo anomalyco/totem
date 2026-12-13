@@ -542,7 +542,7 @@ impl AdapterContext {
     }
 }
 
-/// A single-use, principal-bound component of a device or scene change.
+/// A single-use, principal-bound component of a change to one or more Things.
 pub struct UndoTarget {
     session: PrincipalSession,
     point: crate::safety::StateSnapshot,
@@ -550,7 +550,7 @@ pub struct UndoTarget {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UndoFailure {
-    #[error("the device changed")]
+    #[error("the Thing changed")]
     Modified,
     #[error("the restore was not confirmed")]
     Unconfirmed,
@@ -798,7 +798,7 @@ impl PrincipalSession {
         Ok(points.into_iter().map(|point| UndoTarget { session:self.clone(), point }).collect())
     }
 
-    /// Restore a single-device receipt and return the device's answer.
+    /// Restore one Thing and return its answer.
     pub async fn undo(&self, handle: crate::safety::UndoHandle) -> Result<Event, CoreError> {
         let mut targets = self.take_undo(handle)?;
         if targets.len() != 1 {

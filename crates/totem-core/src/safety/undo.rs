@@ -325,12 +325,12 @@ mod tests {
     #[test]
     fn five_minutes_from_settlement_and_a_retry_never_extends_it() {
         let mut ledger = SafetyState::default();
-        ledger.install(&[], &[], &[("switch@1", "on")]);
+        ledger.install(&[], &[], &[("flag@1", "on")]);
         let id = ThingId::mint();
-        let path = Path::new("/home/lamp").unwrap();
-        let schema = SchemaName::parse("switch@1").unwrap();
+        let path = Path::new("/home/one").unwrap();
+        let schema = SchemaName::parse("flag@1").unwrap();
         let agent = PrincipalId::new("/principals/agent").unwrap();
-        let owner = PrincipalId::new("/adapters/lamp").unwrap();
+        let owner = PrincipalId::new("/adapters/one").unwrap();
         let before = Event::fact(
             id,
             path.clone(),

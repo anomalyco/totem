@@ -117,6 +117,8 @@ impl Adapter for SimHouse {
                 while let Some(delivery) = sub.recv().await {
                     let request = delivery.event;
                     if matches!(request.kind, EventKind::Request { .. }) {
+                        ctx.emit(Event::derived_from(&request, request.thing_id, request.path.clone(), request.schema.clone(),
+                            request.payload.clone(), EventKind::Fact, ctx.principal().clone(), Origin::Adapter)).unwrap();
                         let _ = ctx.emit(Event::response_to(&request, schema("switch@1"), request.payload.clone(), ctx.principal().clone(), Origin::Adapter));
                     }
                     if let Some(ack) = delivery.ack {
@@ -327,7 +329,17 @@ async fn hostile_names_reach_the_assistant_only_as_data_in_every_tool() {
 
     // Every tool, with input built from its own schema; every name only as data.
     let one = first.id.to_string();
+    let bus = daemon.bus();
+    let protected = bus.paths().resolve(&p("/house/four")).unwrap();
+    bus.protect_load(protected, true).unwrap();
+    let change = rpc(&assistant, "tools/call", json!({
+        "name":"control_device", "arguments":{"device":"/house/three","action":"turn_on"}
+    })).await;
+    let receipt = data_of("control_device",&change);
+    assert!(receipt["undo"]["undo_token"].is_string(), "{receipt}");
     let calls: Vec<(&str, Value)> = vec![
+        ("undo_action", json!({"undo_token":receipt["undo"]["undo_token"]})),
+        ("request_approval", json!({"device":protected.id,"action":"turn_on","reason":ROUTINE_NAME})),
         ("home_status", json!({})),
         ("get_device", json!({"device":one})),
         ("hub_status", json!({})),
@@ -358,6 +370,15 @@ async fn hostile_names_reach_the_assistant_only_as_data_in_every_tool() {
     for (tool, arguments) in &calls {
         let answer = rpc(&assistant, "tools/call", json!({ "name": tool, "arguments": arguments })).await;
         let data = data_of(tool, &answer);
+        if *tool == "undo_action" {
+            assert_eq!(data["reverted"][0]["name"],hostile_devices()[2].1,"{data}");
+        }
+        if *tool == "request_approval" {
+            assert_eq!(data["reason"],ROUTINE_NAME,"{data}");
+            assert_eq!(data["device_name"],hostile_devices()[3].1,"{data}");
+            let pending = owner.list_approvals().await.unwrap().approvals.remove(0);
+            owner.answer_approval(&pending,false,None).await.unwrap();
+        }
         strings(&data, &mut seen);
     }
     for uri in ["totem://devices", "totem://rooms", "totem://paths", "totem://schemas", "totem://grants"] {
