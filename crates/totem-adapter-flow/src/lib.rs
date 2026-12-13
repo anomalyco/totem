@@ -3617,13 +3617,14 @@ impl Adapter for FlowEngineAdapter {
                                                 } else {
                                                     StopReason::Changed
                                                 };
-                                                let cancel = prev.cancel_tx.clone();
-                                                cancel.send_replace(Some(why));
-                                                let carried = engine.join(prev).await.carried.map(|runs| (runs, cancel));
+                                                // Forget the old targets before joining. The join drains
+                                                // the interrupted run's final outcome into the new history.
                                                 if matches!(why, StopReason::Changed) {
                                                     engine.runs.remove(&id);
                                                 }
-                                                (true, carried)
+                                                let cancel = prev.cancel_tx.clone();
+                                                cancel.send_replace(Some(why));
+                                                (true, engine.join(prev).await.carried.map(|runs| (runs, cancel)))
                                             } else {
                                                 (false, None)
                                             };
