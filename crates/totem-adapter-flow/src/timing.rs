@@ -105,6 +105,41 @@ pub struct RoutineRun {
     pub due_at: Option<DateTime<Utc>>,
 }
 
+/// Only the engine owns the recent outcomes. A late refusal corrects the
+/// matching execution rather than becoming a second run.
+#[derive(Default)]
+pub(super) struct RecentRuns(std::collections::VecDeque<(Option<crate::EventId>, RoutineRun)>);
+
+impl RecentRuns {
+    pub(super) fn latest(&self) -> Option<&RoutineRun> {
+        self.0.front().map(|(_, run)| run)
+    }
+
+    pub(super) fn for_trigger(&self, trigger: crate::EventId) -> Option<&RoutineRun> {
+        self.0
+            .iter()
+            .find(|(id, _)| *id == Some(trigger))
+            .map(|(_, run)| run)
+    }
+
+    pub(super) fn record(&mut self, trigger: Option<crate::EventId>, run: RoutineRun) {
+        if let Some(previous) = self
+            .0
+            .iter_mut()
+            .find(|(id, _)| trigger.is_some() && *id == trigger)
+        {
+            previous.1 = run;
+            return;
+        }
+        self.0.push_front((trigger, run));
+        self.0.truncate(5);
+    }
+
+    pub(super) fn summaries(&self) -> impl Iterator<Item = &RoutineRun> {
+        self.0.iter().map(|(_, run)| run)
+    }
+}
+
 /// The name a routine is shown by: the one it was given, else the words of its id
 /// (`flow-porch-light-at-7` reads `Porch light at 7`).
 pub fn routine_display_name(spec: &FlowSpec) -> String {

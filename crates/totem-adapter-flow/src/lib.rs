@@ -684,7 +684,7 @@ struct Engine {
     zone: HomeZone,
     snapshot: watch::Sender<Arc<SceneStateSnapshot>>,
     updates: mpsc::Receiver<Update>,
-    runs: BTreeMap<String, (Option<EventId>, RoutineRun)>,
+    runs: BTreeMap<String, timing::RecentRuns>,
     // Refusals may arrive before the run, or while another run overlaps it.
     refused: BTreeMap<(String, EventId), String>,
     marks: ScheduleMarks,
@@ -724,7 +724,7 @@ impl Engine {
                 let _ = reply.send(());
             }
             Update::Refused(spec, trigger, words) => {
-                if let Some((_, run)) = self.runs.get(&spec.id).filter(|(id, _)| *id == Some(trigger)) {
+                if let Some(run) = self.runs.get(&spec.id).and_then(|runs| runs.for_trigger(trigger)) {
                     if matches!(run.outcome, RunOutcome::Ran | RunOutcome::RanLate) {
                         self.record(&spec, Some(trigger), refused_run(run.clone(), &words));
                     }
@@ -742,7 +742,7 @@ impl Engine {
         if let Some(words) = trigger.and_then(|id| self.refused.remove(&(spec.id.clone(), id))) {
             run = refused_run(run, &words);
         }
-        self.runs.insert(spec.id.clone(), (trigger, run.clone()));
+        self.runs.entry(spec.id.clone()).or_default().record(trigger, run.clone());
         self.tell(spec, &run);
     }
 
@@ -1787,7 +1787,7 @@ impl FlowEngineAdapter {
             let Some(event) = timing::sun_event_of(&running.spec) else { continue };
             let Some(reason) = timing::sun_not_today(event, &sun) else { continue };
             // Once it ran, or was told, on the home's day, the day is not told again.
-            let last = engine.runs.get(&running.spec.id).map(|(_, run)| run);
+            let last = engine.runs.get(&running.spec.id).and_then(timing::RecentRuns::latest);
             if !timing::tell_not_today(&engine.zone, last, now) {
                 continue;
             }
@@ -3619,7 +3619,11 @@ impl Adapter for FlowEngineAdapter {
                                                 };
                                                 let cancel = prev.cancel_tx.clone();
                                                 cancel.send_replace(Some(why));
-                                                (true, engine.join(prev).await.carried.map(|runs| (runs, cancel)))
+                                                let carried = engine.join(prev).await.carried.map(|runs| (runs, cancel));
+                                                if matches!(why, StopReason::Changed) {
+                                                    engine.runs.remove(&id);
+                                                }
+                                                (true, carried)
                                             } else {
                                                 (false, None)
                                             };
@@ -3704,7 +3708,9 @@ impl Adapter for FlowEngineAdapter {
                                         let (removed, cut_short) = match active.remove(&parsed.id) {
                                             Some(prev) => {
                                                 prev.cancel_tx.send_replace(Some(StopReason::Removed));
-                                                (true, engine.join(prev).await.cut_short)
+                                                let cut_short = engine.join(prev).await.cut_short;
+                                                engine.runs.remove(&parsed.id);
+                                                (true, cut_short)
                                             }
                                             None => (false, false),
                                         };
@@ -3746,6 +3752,7 @@ impl Adapter for FlowEngineAdapter {
                         let _ = ctx.emit(resp_ev);
                     } else if req.schema == list_schema {
                         let mut disconnected = Vec::new();
+                        let mut detail = None;
                         let response_payload = match self.authorize_list(&req) {
                             Ok(()) => {
                                 // The detail resource uses this same list. Neither it nor
@@ -3774,10 +3781,22 @@ impl Adapter for FlowEngineAdapter {
                                         proposal::visible(reader,&r.spec,&world)
                                     })
                                     .map(|r| r.spec.clone()).collect();
+                                if let (Some(reader),Some(wanted)) = (access.as_ref(),req.payload["routine"].as_str()) {
+                                    if let Some(spec) = flows.iter().find(|s| s.id == wanted) {
+                                        let radius = replay::BlastRadius::project(
+                                            &replay::outputs(spec, &world),
+                                            |path| reader.resolve_path(path).and_then(|id|reader.thing_safety(id)).map(|(hazard,_)|hazard),
+                                            None,
+                                        );
+                                        let recent = engine.runs.get(wanted).into_iter()
+                                            .flat_map(timing::RecentRuns::summaries).collect::<Vec<_>>();
+                                        detail = Some(serde_json::json!({"blast_radius":radius,"recent_runs":recent}));
+                                    }
+                                }
                                 let runs = engine.runs
                                     .iter()
                                     .filter(|(id, _)| flows.iter().any(|s|s.id == **id))
-                                    .map(|(id, (_, run))| (id.clone(), run.clone()))
+                                    .filter_map(|(id, history)| Some((id.clone(), history.latest()?.clone())))
                                     .collect();
                                 FlowListResponse {
                                     ok: true,
@@ -3800,6 +3819,7 @@ impl Adapter for FlowEngineAdapter {
                                 let mut payload=serde_json::to_value(&response_payload).unwrap_or_default();
                                 if response_payload.ok {
                                     if let Some(flows) = payload["flows"].as_array_mut() { flows.extend(disconnected); }
+                                    if let Some(detail) = detail { payload["detail"] = detail; }
                                     payload["proposals"]=serde_json::json!(engine.drafts.list(&req,self.is_untainted_root(&req)));
                                 }
                                 payload

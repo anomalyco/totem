@@ -80,6 +80,43 @@ struct Query {
     at: Option<DateTime<Utc>>,
 }
 
+impl Query {
+    /// Preserve the original at/window fields, but never combine two time selectors.
+    fn parse(mut body: Value) -> Result<Self, String> {
+        let selector = body.as_object_mut().and_then(|f| f.remove("at_or_window"));
+        if selector.is_some() && (body.get("window").is_some() || body.get("at").is_some()) {
+            return Err("Give only one time selector.".into());
+        }
+        let mut query: Self = serde_json::from_value(body).map_err(|e| e.to_string())?;
+        if query.device.is_some() == query.routine.is_some()
+            || (query.routine.is_some() && query.event_id.is_some())
+        {
+            return Err("Choose one device or routine. Event ids apply to devices.".into());
+        }
+        if let Some(selector) = selector {
+            let text = selector.as_str().ok_or("Give a date or window as text.")?;
+            let timestamp = |s: &str| {
+                s.parse::<DateTime<Utc>>()
+                    .map_err(|_| "Use an RFC 3339 timestamp.")
+            };
+            if let Ok(window) = serde_json::from_value::<Window>(selector.clone()) {
+                query.window = window;
+            } else if let Some((from, to)) = text.split_once('/') {
+                let start = timestamp(from)?;
+                let end = timestamp(to)?;
+                if start >= end || start < Window::Week.start(end) {
+                    return Err("Choose an increasing interval of at most seven days.".into());
+                }
+                query.window = Window::Interval { start };
+                query.at = Some(end);
+            } else {
+                query.at = Some(timestamp(text)?);
+            }
+        }
+        Ok(query)
+    }
+}
+
 pub(super) struct Draft {
     spec: FlowSpec,
     base: Option<FlowSpec>,
@@ -91,6 +128,13 @@ pub(super) struct Draft {
     targets: BTreeMap<String, ThingId>,
     scenes: Vec<SceneSpec>,
     runs: usize,
+    recent: timing::RecentRuns,
+}
+
+impl Draft {
+    fn visible_to(&self, req: &Event, owner: bool) -> bool {
+        self.access.verify_active().is_ok() && (owner || self.access.principal() == &req.emitter)
+    }
 }
 
 #[derive(Default)]
@@ -100,13 +144,11 @@ impl Drafts {
     pub(super) fn list(&self, req: &Event, owner: bool) -> Vec<Value> {
         self.0
             .values()
-            .filter(|draft| {
-                draft.access.verify_active().is_ok()
-                    && (owner || draft.access.principal() == &req.emitter)
-            })
+            .filter(|draft| draft.visible_to(req, owner))
             .map(|draft| {
                 let mut result = draft.details.clone();
                 result["shadow_fires"] = json!(draft.runs);
+                result["recent_runs"] = json!(draft.recent.summaries().collect::<Vec<_>>());
                 result
             })
             .collect()
@@ -224,6 +266,7 @@ impl Drafts {
             fact.provenance.llm_derived = true;
             if ctx.emit(fact).is_ok() {
                 draft.runs += 1;
+                draft.recent.record(Some(event.id), run);
             }
         }
     }
@@ -385,7 +428,22 @@ impl FlowEngineAdapter {
             reply(&engine.ctx, &req, Err(UNAVAILABLE.into()));
             return;
         };
+        // Resolve the requested id independently of the bounded set of rivals.
+        // A proposal id never silently selects an installed namesake.
+        let selected = req.payload["routine"].as_str().and_then(|id| {
+            let draft = engine
+                .drafts
+                .0
+                .get(id)
+                .filter(|d| d.visible_to(&req, self.is_untainted_root(&req)));
+            match (active.get(id), draft) {
+                (Some(flow), None) => Some((flow.spec.clone(), None)),
+                (None, Some(draft)) => Some((draft.spec.clone(), Some(draft.mode))),
+                _ => None,
+            }
+        });
         let job = Job {
+            selected,
             zone: self.config.zone,
             history: self.config.history.clone(),
             active: active
@@ -410,6 +468,7 @@ impl FlowEngineAdapter {
 }
 
 struct Job {
+    selected: Option<(FlowSpec, Option<Mode>)>,
     zone: HomeZone,
     history: Option<Arc<dyn History>>,
     active: Vec<FlowSpec>,
@@ -427,16 +486,13 @@ impl Job {
         let mut options = SimulationOptions::default();
         let spec = match req.schema.as_str() {
             QUERY => {
-                query = serde_json::from_value(body).map_err(|e| e.to_string())?;
-                if query.device.is_some() == query.routine.is_some() {
-                    return Err("Choose one device or routine.".into());
-                }
+                query = Query::parse(body)?;
                 if let Some(path) = &query.device {
                     return self
                         .explain_device(&query, path, req.timestamp)
                         .map(|v| (v, None));
                 }
-                self.routine(query.routine.as_deref().ok_or(UNAVAILABLE)?)?
+                self.routine()?
             }
             PROPOSE => {
                 let input: Proposal = serde_json::from_value(body).map_err(|e| e.to_string())?;
@@ -460,14 +516,11 @@ impl Job {
                 if let Some(w) = fields.remove("window") {
                     query.window = serde_json::from_value(w).map_err(|e| e.to_string())?;
                 }
-                if let Some(id) = fields.remove("routine") {
+                if fields.remove("routine").is_some() {
                     if fields.contains_key("spec") {
                         return Err("Choose one routine or spec.".into());
                     }
-                    fields.insert(
-                        "spec".into(),
-                        json!(self.routine(id.as_str().ok_or(UNAVAILABLE)?)?),
-                    );
+                    fields.insert("spec".into(), json!(self.routine()?));
                 }
                 if let Some(events) = fields.remove("synthetic_events") {
                     if fields.insert("events".into(), events).is_some() {
@@ -538,7 +591,12 @@ impl Job {
         }
         let mut report = replay.run(&spec, &self.zone);
         if req.schema.as_str() == QUERY {
-            let reason = if !spec.enabled {
+            let reason = if let Some((_, Some(mode))) = &self.selected {
+                match mode {
+                    Mode::Shadow => "shadow_mode_only",
+                    Mode::PendingApproval => "pending_approval",
+                }
+            } else if !spec.enabled {
                 "routine_paused"
             } else if report.fire_count > 0 {
                 "would_run"
@@ -555,6 +613,7 @@ impl Job {
             return Ok((
                 json!({"ok":true,"explanation_kind":"why_not","routine_id":spec.id,
                 "basis":"replay_of_current_spec","diagnosis":{"reason":reason},
+                "routine_name":timing::routine_display_name(&spec),"predicted_fires":report.fire_count,
                 "history_gap":report.history_gap,"gaps":report.gaps,
                 "window_start":report.window_start,"window_end":report.window_end,
                 "near_misses":report.simulation.suppressed.iter().filter(|s|s.reason!="route_mismatch").take(8).collect::<Vec<_>>(),
@@ -639,15 +698,15 @@ impl Job {
             details: details.clone(),
             state: FlowRuntimeState::new(),
             runs: 0,
+            recent: timing::RecentRuns::default(),
         };
         Ok((details, Some(draft)))
     }
 
-    fn routine(&self, id: &str) -> Result<FlowSpec, String> {
-        self.active
-            .iter()
-            .find(|s| s.id == id)
-            .cloned()
+    fn routine(&self) -> Result<FlowSpec, String> {
+        self.selected
+            .as_ref()
+            .map(|(spec, _)| spec.clone())
             .ok_or(UNAVAILABLE.into())
     }
 

@@ -22,19 +22,19 @@ pub enum Window {
     #[default]
     #[serde(rename = "7d")]
     Week,
+    #[serde(skip_deserializing)]
+    Interval { start: DateTime<Utc> },
 }
 
 impl Window {
     pub fn start(self, end: DateTime<Utc>) -> DateTime<Utc> {
-        end.checked_sub_signed(TimeDelta::days(self.days()))
-            .unwrap_or(DateTime::<Utc>::MIN_UTC)
-    }
-
-    fn days(self) -> i64 {
-        match self {
+        let days = match self {
             Self::Day => 1,
             Self::Week => 7,
-        }
+            Self::Interval { start } => return start,
+        };
+        end.checked_sub_signed(TimeDelta::days(days))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC)
     }
 }
 
@@ -43,7 +43,27 @@ pub struct BlastRadius {
     pub devices_touched: Vec<String>,
     pub max_hazard: Option<HazardClass>,
     pub touches_critical: bool,
-    pub avg_fires_per_day: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_fires_per_day: Option<f64>,
+}
+
+impl BlastRadius {
+    /// Inspection and replay expand the same script branches and stored scenes.
+    /// Only a replay has a measured frequency.
+    pub(crate) fn project(
+        outputs: &[(Path, SchemaName)],
+        hazard: impl Fn(&Path) -> Option<HazardClass>,
+        avg_fires_per_day: Option<f64>,
+    ) -> Self {
+        let paths: BTreeSet<_> = outputs.iter().map(|(path, _)| path).collect();
+        let max_hazard = paths.iter().filter_map(|path| hazard(path)).max();
+        Self {
+            devices_touched: paths.into_iter().map(ToString::to_string).collect(),
+            max_hazard,
+            touches_critical: max_hazard == Some(HazardClass::Critical),
+            avg_fires_per_day,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -187,29 +207,25 @@ impl Replay {
         let mut flows = vec![spec];
         flows.extend(&others);
         let outputs: Vec<_> = flows.iter().map(|f| outputs(f, &self.world)).collect();
-        let touched: BTreeSet<_> = outputs[0]
-            .iter()
-            .map(|(path, _)| path.as_str().to_owned())
-            .collect();
-        let max_hazard = touched
-            .iter()
-            .filter_map(|p| self.targets.get(p).map(|t| t.1))
-            .max();
-        if touched.iter().any(|p| !self.targets.contains_key(p)) {
-            gaps.insert("target_policy_unknown".into());
-        }
         let fire_count = simulation
             .actions
             .iter()
             .map(|a| &a.trigger_event_id)
             .collect::<BTreeSet<_>>()
             .len();
-        let blast_radius = BlastRadius {
-            devices_touched: touched.into_iter().collect(),
-            max_hazard,
-            touches_critical: max_hazard == Some(HazardClass::Critical),
-            avg_fires_per_day: fire_count as f64 / self.window.days() as f64,
-        };
+        let days = (self.end - start).num_milliseconds().max(1) as f64 / 86_400_000.;
+        let blast_radius = BlastRadius::project(
+            &outputs[0],
+            |path| self.targets.get(path.as_str()).map(|t| t.1),
+            Some(fire_count as f64 / days),
+        );
+        if blast_radius
+            .devices_touched
+            .iter()
+            .any(|p| !self.targets.contains_key(p))
+        {
+            gaps.insert("target_policy_unknown".into());
+        }
         let mut conflicts = Vec::new();
         if spec.enabled {
             if let Some(cycle) = self.cycle(&flows, &outputs) {
@@ -265,7 +281,7 @@ impl Replay {
             "unsafe"
         } else if !gaps.is_empty()
             || !conflicts.is_empty()
-            || max_hazard == Some(HazardClass::ProtectedLoad)
+            || blast_radius.max_hazard == Some(HazardClass::ProtectedLoad)
         {
             "warnings"
         } else {
