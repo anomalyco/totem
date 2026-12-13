@@ -8,8 +8,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use totem_adapter_sdk::totem_core::{
-    safety::HazardClass, Event, EventKind, GrantTarget, Path, SchemaName, ThingId,
-    DEFAULT_HOP_COUNT,
+    safety::{HazardClass, SafetyState, OVERRIDE_MS},
+    Event, EventKind, GrantTarget, Origin, Path, SchemaName, ThingId, DEFAULT_HOP_COUNT,
 };
 
 const MAX_CONFLICTS: usize = 64;
@@ -100,6 +100,68 @@ impl Replay {
         }
     }
 
+    /// Run the same interpreter and device lease ledger for the candidate and rivals.
+    /// Recorded timestamps approximate elapsed hub time; never use today's live leases.
+    fn evaluate(&self, spec: &FlowSpec, events: &[Event], zone: &HomeZone) -> SimulationReport {
+        let mut report = simulate_in_world(spec, events, &self.options, &self.world, zone);
+        let Some(anchor) = events.iter().map(|e| e.timestamp).min() else {
+            return report;
+        };
+        let first = self
+            .window
+            .start(self.end)
+            .checked_sub_signed(TimeDelta::milliseconds(OVERRIDE_MS as i64))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        let elapsed = |ts: DateTime<Utc>| (ts - first).num_milliseconds().max(0) as u64;
+        let mut presses: Vec<_> = self
+            .events
+            .iter()
+            .filter(|e| {
+                e.timestamp >= first
+                    && matches!(e.kind, EventKind::Fact)
+                    && e.provenance.origin == Origin::PhysicalControl
+            })
+            .collect();
+        presses.sort_by_key(|e| e.timestamp);
+        let mut presses = presses.into_iter().peekable();
+        let mut safety = SafetyState::default();
+        report.actions.sort_by_key(|a| a.at_ms);
+        report.actions.retain(|action| {
+            let now = elapsed(anchor).saturating_add(action.at_ms);
+            if now > elapsed(self.end) {
+                return false;
+            }
+            while let Some(e) = presses.next_if(|e| elapsed(e.timestamp) <= now) {
+                if safety
+                    .reported(e, HazardClass::Normal, elapsed(e.timestamp))
+                    .is_err()
+                {
+                    report.truncated = true;
+                    return false;
+                }
+            }
+            let blocked = action.kind == "request"
+                && self
+                    .targets
+                    .get(&action.target_path)
+                    .is_some_and(|(id, _)| safety.active_override(*id, now).is_some());
+            if blocked && self.options.include_suppressed {
+                if report.suppressed.len() < crate::MAX_SIMULATION_SUPPRESSED {
+                    report.suppressed.push(crate::SuppressedTrigger {
+                        at_ms: action.at_ms,
+                        event_id: action.trigger_event_id.clone(),
+                        reason: "blocked_by_human_override".into(),
+                    });
+                } else {
+                    report.truncated = true;
+                }
+            }
+            !blocked
+        });
+        report.suppressed.sort_by_key(|s| s.at_ms);
+        report
+    }
+
     pub fn run(&self, spec: &FlowSpec, zone: &HomeZone) -> Report {
         let start = self.window.start(self.end);
         let events: Vec<_> = self
@@ -110,7 +172,7 @@ impl Replay {
             })
             .cloned()
             .collect();
-        let mut simulation = simulate_in_world(spec, &events, &self.options, &self.world, zone);
+        let mut simulation = self.evaluate(spec, &events, zone);
         let mut gaps = self.gaps.clone();
         let mut others: Vec<_> = self
             .active
@@ -163,7 +225,7 @@ impl Replay {
                 .push(action);
         }
         for other in others {
-            let rival = simulate_in_world(other, &events, &self.options, &self.world, zone);
+            let rival = self.evaluate(other, &events, zone);
             compared += 1;
             if rival.truncated {
                 gaps.insert("active_replay_limit".into());

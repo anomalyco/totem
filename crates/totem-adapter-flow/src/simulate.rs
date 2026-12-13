@@ -99,9 +99,12 @@ pub fn simulation_schemas() -> Vec<Schema> {
             flow_simulate_request_schema_name(),
             json!({
                 "type": "object",
-                "required": ["spec"],
+                "oneOf": [{"required":["spec"]},{"required":["routine"]}],
                 "properties": {
                     "spec": { "type": "object" },
+                    "routine": {"type":"string"},
+                    "window": {"enum":["24h","7d"]},
+                    "synthetic_events": {"type":"array"},
                     "events": { "type": "array" },
                     "options": { "type": "object" }
                 }
@@ -142,6 +145,7 @@ fn default_true() -> bool {
 
 /// Request payload for `flow.simulate.request@1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimulationRequest {
     /// Flow definition to replay.
     pub spec: FlowSpec,
@@ -712,6 +716,18 @@ impl<'a> Sim<'a> {
             let detail = match condition {
                 StateCondition::Time { predicate } => {
                     format!("time {}", describe_predicate(predicate, 0))
+                }
+                StateCondition::State{path,schema,predicate} if !holds => {
+                    let observed=crate::StateLookup::latest(&self.world,path,schema);
+                    let actual=match predicate {
+                        FilterPredicate::FieldEquals{pointer,..} | FilterPredicate::FieldNotEquals{pointer,..}
+                        | FilterPredicate::GreaterThan{pointer,..}|FilterPredicate::GreaterOrEqual{pointer,..}
+                        | FilterPredicate::LessThan{pointer,..}|FilterPredicate::LessOrEqual{pointer,..} =>
+                            observed.as_ref().and_then(|v|crate::resolve_field(v,pointer))
+                                .map(|v|format!(", observed {v}")).unwrap_or_else(||", reading missing".into()),
+                        _=>String::new(),
+                    };
+                    format!("{}: {}{actual}",condition.describe(),describe_predicate(predicate,0))
                 }
                 other => other.describe(),
             };
@@ -2575,5 +2591,24 @@ mod tests {
         assert!(gap["root_cause"].is_null());
         assert_eq!(gap["history_gap"], true);
         assert_eq!(gap["coincided_unrelated"], json!([]));
+    }
+
+    #[test]
+    fn replay_yields_to_a_physical_control_across_the_window_boundary() {
+        use crate::replay::{Replay,Window};
+        let spec = routine(sensor_route(),vec![],TransformSpec::Identity,vec![]);
+        let lamp = ThingId::mint();
+        let sensor = ThingId::mint();
+        let mut press = event_at(lamp,-10_000,"/den/lamp","switch@1",json!({"on":false}));
+        press.provenance=Provenance::from_origin(Origin::PhysicalControl);
+        let mut replay = Replay::new(Window::Day, base_time()+TimeDelta::days(1),vec![
+            press,event_at(sensor,0,"/sensors/a","reading@1", json!({})),
+            event_at(sensor,290_000,"/sensors/a","reading@1",json!({})),
+        ]);
+        replay.targets.insert("/den/lamp".into(),(lamp,totem_core::safety::HazardClass::Normal));
+        let report=replay.run(&spec,&HomeZone::named("UTC").unwrap());
+        assert_eq!(report.fire_count,1);
+        assert_eq!(report.simulation.actions[0].at_ms,290_000);
+        assert_eq!(report.simulation.suppressed[0].reason,"blocked_by_human_override");
     }
 }
