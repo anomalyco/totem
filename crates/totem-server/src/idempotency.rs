@@ -30,7 +30,7 @@ pub(super) enum Decision {
 use Decision::{Replay, Submit};
 
 #[derive(PartialEq, Eq)]
-struct Binding {
+pub struct Binding {
     epoch: GrantEpoch,
     scope: RouteFilter,
     digest: String,
@@ -47,10 +47,10 @@ enum Command {
     Finish(Key, Box<Answer>),
 }
 
-struct Entry {
+struct Entry<T> {
     request: EventId,
     binding: Binding,
-    reply: Option<(Instant, Box<Answer>)>,
+    reply: Option<(Duration, T)>,
 }
 
 #[derive(Clone)]
@@ -61,69 +61,115 @@ pub(super) struct Claim {
     permit: Option<mpsc::OwnedPermit<Command>>,
 }
 
-fn prune(entries: &mut HashMap<Key, Entry>, now: Instant) {
-    entries.retain(|_, entry| entry.reply.as_ref().is_none_or(|(at, _)| now.duration_since(*at) < TTL));
+/// One owner, one boot. The caller supplies monotonic elapsed time, so
+/// idle pruning and admission use exactly the same expiry boundary.
+pub struct ChangeKeys<T> {
+    entries: HashMap<Key, Entry<T>>,
+}
+
+impl<T> Default for ChangeKeys<T> {
+    fn default() -> Self {
+        Self { entries: HashMap::new() }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyError {
+    Conflict,
+    InFlight,
+    Busy,
+}
+
+impl<T: Clone> ChangeKeys<T> {
+    fn prune(&mut self, now: Duration) {
+        self.entries.retain(|_, entry| {
+            entry.reply.as_ref().is_none_or(|(at, _)| now.saturating_sub(*at) < TTL)
+        });
+    }
+
+    /// None reserves the key. A retry only ever sees the original answer.
+    pub fn begin(
+        &mut self,
+        key: Key,
+        request: EventId,
+        binding: Binding,
+        now: Duration,
+    ) -> Result<Option<(EventId, T)>, KeyError> {
+        self.prune(now);
+        if let Some(entry) = self.entries.get(&key) {
+            if entry.binding != binding {
+                return Err(KeyError::Conflict);
+            }
+            return entry.reply.as_ref()
+                .map(|(_, reply)| Some((entry.request, reply.clone())))
+                .ok_or(KeyError::InFlight);
+        }
+        if self.entries.len() >= CAPACITY
+            || self.entries.keys().filter(|k| k.0 == key.0).count() >= PER_PRINCIPAL
+        {
+            return Err(KeyError::Busy);
+        }
+        self.entries.insert(key, Entry { request, binding, reply: None });
+        Ok(None)
+    }
+
+    pub fn finish(&mut self, key: &Key, answer: T, now: Duration) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.reply = Some((now, answer));
+        }
+    }
+}
+
+impl Binding {
+    pub fn new(epoch: GrantEpoch, scope: RouteFilter, event: &Event) -> Self {
+        Self {
+            epoch,
+            scope,
+            digest: compute_request_payload_hash(
+                event.thing_id,
+                &event.schema,
+                &serde_json::json!([event.path, event.payload, event.causality.caused_by]),
+            ),
+        }
+    }
 }
 
 impl Ledger {
     pub(super) fn start() -> Self {
         let (tx, mut rx) = mpsc::channel(2 * CAPACITY);
         tokio::spawn(async move {
-            let mut entries = HashMap::<Key, Entry>::new();
+            let boot = Instant::now();
+            let mut entries = ChangeKeys::default();
             let mut ticker = tokio::time::interval(TTL);
             loop {
                 let command = tokio::select! {
                     next = rx.recv() => match next { Some(cmd) => cmd, None => break },
                     _ = ticker.tick() => {
-                        prune(&mut entries, Instant::now());
+                        entries.prune(boot.elapsed());
                         continue;
                     }
                 };
                 match command {
                     Command::Begin(key, request, binding, permit, ack) => {
-                        // The ticker is for idle periods. Admission must account
-                        // for all expired keys, including a full principal quota.
-                        prune(&mut entries, Instant::now());
-                        let decision = if let Some(entry) = entries.get(&key) {
-                            if entry.binding != binding {
-                                Err(ApiError::new(
-                                    StatusCode::CONFLICT,
-                                    "idempotency_conflict",
-                                    "That key was used for a different change.",
-                                ))
-                            } else if let Some((_, reply)) = &entry.reply {
-                                Ok(Replay(entry.request, reply.clone()))
-                            } else {
-                                Err(ApiError::new(
-                                    StatusCode::CONFLICT,
-                                    "in_flight",
-                                    "That change is still in progress. Do not repeat it.",
-                                ))
-                            }
-                        } else if entries.len() >= CAPACITY
-                            || entries.keys().filter(|k| k.0 == key.0).count() >= PER_PRINCIPAL
-                        {
-                            Err(busy())
-                        } else {
-                            entries.insert(
-                                key.clone(),
-                                Entry {
-                                    request,
-                                    binding,
-                                    reply: None,
-                                },
-                            );
-                            Ok(Submit(Claim {
-                                key: Some(key),
-                                permit: Some(permit),
-                            }))
+                        let decision = match entries.begin(key.clone(), request, binding, boot.elapsed()) {
+                            Ok(None) => Ok(Submit(Claim { key: Some(key), permit: Some(permit) })),
+                            Ok(Some((request, reply))) => Ok(Replay(request, reply)),
+                            Err(KeyError::Conflict) => Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "idempotency_conflict",
+                                "That key was used for a different change.",
+                            )),
+                            Err(KeyError::InFlight) => Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "in_flight",
+                                "That change is still in progress. Do not repeat it.",
+                            )),
+                            Err(KeyError::Busy) => Err(busy()),
                         };
                         let _ = ack.send(decision);
                     }
                     Command::Finish(key, answer) => {
-                        if let Some(entry) = entries.get_mut(&key) {
-                            entry.reply = Some((Instant::now(), answer));
-                        }
+                        entries.finish(&key, answer, boot.elapsed());
                     }
                 }
             }
@@ -145,15 +191,7 @@ impl Ledger {
             ));
         }
         let key = (session.principal().clone(), key.to_owned());
-        let binding = Binding {
-            epoch: session.grant_epoch(),
-            scope: session.scope_filter(),
-            digest: compute_request_payload_hash(
-                event.thing_id,
-                &event.schema,
-                &serde_json::json!([event.path, event.payload, event.causality.caused_by]),
-            ),
-        };
+        let binding = Binding::new(session.grant_epoch(), session.scope_filter(), event);
         let (ack, rx) = oneshot::channel();
         let permit = self.0.clone().try_reserve_owned().map_err(|_| busy())?;
         self.0

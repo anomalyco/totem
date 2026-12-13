@@ -2,7 +2,7 @@
 //! compiling against the public `AdapterContext` API only (zero private core hooks).
 
 mod envelope_io;
-mod idempotency;
+pub mod idempotency;
 pub mod approvals;
 pub mod devices;
 pub mod error_logs;
