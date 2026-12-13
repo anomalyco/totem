@@ -573,6 +573,10 @@ impl TotemClient {
         &self,
         suffix: &str,
     ) -> Result<T, ClientError> {
+        #[cfg(feature = "in-process")]
+        if let Some(transport) = &self.local {
+            return transport.json(suffix, serde_json::Value::Null).await;
+        }
         let resp = self
             .http
             .get(self.endpoint(suffix))
@@ -1166,6 +1170,35 @@ mod tests {
         assert_eq!(client.request_deadline_grace, MIN_CONFIGURED_TIMEOUT);
         assert_eq!(client.max_sse_line_bytes, MIN_CONFIGURED_SSE_BYTES);
         assert_eq!(client.max_sse_frame_bytes, MIN_CONFIGURED_SSE_BYTES);
+    }
+
+    #[cfg(feature = "in-process")]
+    #[tokio::test]
+    async fn isolated_public_reads_use_only_the_local_exchange() {
+        let mut client = TotemClient::new("http://simulation.invalid", None).unwrap();
+        let mut requests = client.isolate();
+        let serve = async {
+            for (expected, response) in [
+                ("/v1/hub", json!({"name":"Totem","version":"1","hub_id":"sim","api":"v1"})),
+                ("/v1/health", json!({"status":"ok","bus_id":"sim","adapters_running":0})),
+                ("/v1/openapi.json", json!({"openapi":"3.1.0"})),
+            ] {
+                let Some(local::Exchange::Json { path, body, reply }) = requests.recv().await else {
+                    panic!("expected a local read of {expected}");
+                };
+                assert_eq!(path, expected);
+                assert!(body.is_null());
+                reply.send(Ok(response)).unwrap();
+            }
+            drop(requests);
+        };
+        let read = async {
+            assert_eq!(client.hub().await.unwrap().hub_id, "sim");
+            assert_eq!(client.health().await.unwrap().bus_id.as_str(), "sim");
+            assert_eq!(client.openapi().await.unwrap()["openapi"], "3.1.0");
+            assert!(matches!(client.hub().await, Err(ClientError::MissingToken)));
+        };
+        tokio::join!(serve, read);
     }
 
     #[tokio::test]
