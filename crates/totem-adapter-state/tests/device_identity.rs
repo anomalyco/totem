@@ -201,3 +201,81 @@ async fn hub_raw_commands_respect_native_units_and_reported_limits() {
         assert_eq!(bus.preview(change(good)).unwrap().gate, ActionGate::Refuse { refusal: PolicyRefusal::NoRoute });
     }
 }
+
+#[tokio::test]
+async fn installed_home_policy_keeps_external_facts_usable_for_deterministic_normal_changes() {
+    use serde_json::json;
+    use totem_core::{
+        safety::{ActionGate, PolicyRefusal}, BusAction, DeliveryClass, Event, EventKind, Grant,
+        GrantEffect, GrantTarget, Origin, PrincipalKind, Route, RouteFilter, Schema, SchemaPattern,
+        SubscriberClass,
+    };
+
+    let (_, bus) = boot(&StateStorage::InMemory);
+    let grants = bus.grants();
+    grants.set_policy_active(true);
+    totem_core::household::grant_owner_access(grants).unwrap();
+    let feed = principal("/adapters/transcript");
+    let intent = principal("/adapters/intent");
+    let agent = principal("/principals/assistant");
+    let ask = principal("/adapters/ask");
+    let switch = SchemaName::parse("switch@1").unwrap();
+    let transcript = SchemaName::parse("transcript@1").unwrap();
+    for name in [&switch, &transcript] {
+        bus.schemas().register(Schema::new(name.clone(), json!({}))).unwrap();
+    }
+    let lamp = path("/home/lamp");
+    let id = bus.paths().register(lamp.clone(), vec![switch.clone()], vec![switch.clone()]).unwrap();
+    let input = path("/external/speech");
+    let source = bus.paths().register(input.clone(), vec![transcript.clone()], vec![]).unwrap();
+    for (who, kind, action, effect) in [
+        (&feed, PrincipalKind::ExternalUntrusted, BusAction::Emit, GrantEffect::Allow),
+        (&agent, PrincipalKind::LlmAgent, BusAction::Request, GrantEffect::Allow),
+        (&agent, PrincipalKind::LlmAgent, BusAction::Emit, GrantEffect::Allow),
+        (&intent, PrincipalKind::Adapter, BusAction::Request, GrantEffect::Allow),
+        (&intent, PrincipalKind::Adapter, BusAction::Receive, GrantEffect::Allow),
+        (&ask, PrincipalKind::Adapter, BusAction::Request, GrantEffect::Ask),
+    ] {
+        grants.register_principal(who.clone(), kind, SubscriberClass::Standard);
+        grants.add_grant(Grant::new(who.clone(), action,
+            GrantTarget::Thing(if action == BusAction::Emit { source } else { id }),
+            SchemaPattern::Any, effect, PrincipalId::root())).unwrap();
+    }
+    let handler = bus.subscribe(Route::new(PrincipalId::root(), SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(id), SchemaPattern::Exact(switch.clone())),
+        DeliveryClass::Reliable { capacity: 8 }));
+    let parent = bus.emit(Event::fact(source, input.clone(), transcript.clone(), json!({}), feed, Origin::Adapter)).unwrap();
+    let change = |who: &PrincipalId| {
+        let mut request = Event::request(id, lamp.clone(), switch.clone(), json!({"on":true}),
+            5000, who.clone(), Origin::Human);
+        request.causality.caused_by = Some(parent);
+        request
+    };
+    assert_eq!(bus.preview(change(&intent)).unwrap().gate, ActionGate::Allow);
+    let mut sent = std::pin::pin!(bus.request(change(&intent)));
+    let command = tokio::select! {
+        result = &mut sent => panic!("deterministic command was refused: {result:?}"),
+        delivery = handler.recv() => delivery.unwrap().event,
+    };
+    assert!(command.provenance.tainted_by_external && !command.provenance.llm_derived);
+    bus.emit(Event::response_to(&command, switch.clone(), json!({"on":true}),
+        PrincipalId::root(), Origin::Human)).unwrap();
+    assert!(matches!(sent.await.unwrap().kind, EventKind::Response { .. }));
+
+    let refused = ActionGate::Refuse { refusal: PolicyRefusal::TaintedCausalChain };
+    for who in [&agent, &ask] {
+        assert_eq!(bus.preview(change(who)).unwrap().gate, refused);
+        assert!(matches!(bus.request(change(who)).await.unwrap().kind, EventKind::Rejection { .. }));
+    }
+    let mut derived = Event::fact(source, input, transcript, json!({}), agent, Origin::Human);
+    derived.causality.caused_by = Some(parent);
+    let mut via_agent = change(&intent);
+    via_agent.causality.caused_by = Some(bus.emit(derived).unwrap());
+    assert_eq!(bus.preview(via_agent.clone()).unwrap().gate, refused);
+    assert!(matches!(bus.request(via_agent).await.unwrap().kind, EventKind::Rejection { .. }));
+
+    bus.protect_load(id, true).unwrap();
+    assert_eq!(bus.preview(change(&intent)).unwrap().gate, refused);
+    assert!(matches!(bus.request(change(&intent)).await.unwrap().kind, EventKind::Rejection { .. }));
+    assert_eq!(bus.pending_ask_count(), 0);
+}

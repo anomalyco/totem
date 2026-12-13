@@ -129,6 +129,25 @@ impl Drop for PendingRequestGuard<'_> {
     }
 }
 
+/// A local result for gateways. Policy details belong to the requester,
+/// never to the synthetic rejection broadcast to other subscribers.
+pub struct Submission {
+    pub outcome: Event,
+    pub refused: Option<Box<RefusedCommand>>,
+}
+
+pub struct RefusedCommand {
+    pub plan: ActuationPlan,
+    pub payload: serde_json::Value,
+    pub schema: SchemaName,
+}
+
+impl From<Event> for Submission {
+    fn from(outcome: Event) -> Self {
+        Self { outcome, refused: None }
+    }
+}
+
 struct PreparedRequest {
     pre_dispatch_visited: Vec<BusId>,
     withheld: Option<kernel::WithheldHops>,
@@ -396,25 +415,6 @@ impl EventBus {
         self.changes.write().safety.set_emergency(command);
     }
 
-    pub fn protect_load(&self, id: ThingId, protect: bool) -> Result<(), CoreError> {
-        self.changes.write().safety.protect(id, protect)
-    }
-
-    fn schema_hazard(&self, name: &SchemaName) -> HazardClass {
-        if self.schemas.safety_class(name) == crate::SafetyClass::Critical || self.grants.is_protected_kind(name) {
-            HazardClass::Critical
-        } else { HazardClass::Normal }
-    }
-
-    fn intrinsic(&self, event: &Event) -> HazardClass {
-        let Some(record) = self.paths.get(event.thing_id) else { return HazardClass::Critical };
-        HazardClass::intrinsic(&record, |name| self.schema_hazard(name) == HazardClass::Critical)
-            .join(self.schema_hazard(&event.schema))
-    }
-
-    pub(crate) fn thing_safety(&self, record: &crate::ThingRecord)
-        -> (HazardClass, Option<crate::safety::HumanOverrideLease>) {
-        let intrinsic = HazardClass::intrinsic(record, |name| self.schema_hazard(name) == HazardClass::Critical);
     /// Install an agent ceiling as a child of a household credential. The
     /// normal grant evaluator also checks the live parent on every decision,
     /// including delivery, deputy actions, Ask constraints and rate debits.
@@ -433,6 +433,25 @@ impl EventBus {
         self.grants.install_delegated_grants(owner, agent, &effective)
     }
 
+    pub fn protect_load(&self, id: ThingId, protect: bool) -> Result<(), CoreError> {
+        self.changes.write().safety.protect(id, protect)
+    }
+
+    pub(crate) fn schema_hazard(&self, name: &SchemaName) -> HazardClass {
+        if self.schemas.safety_class(name) == crate::SafetyClass::Critical || self.grants.is_protected_kind(name) {
+            HazardClass::Critical
+        } else { HazardClass::Normal }
+    }
+
+    fn intrinsic(&self, event: &Event) -> HazardClass {
+        let Some(record) = self.paths.get(event.thing_id) else { return HazardClass::Critical };
+        HazardClass::intrinsic(&record, |name| self.schema_hazard(name) == HazardClass::Critical)
+            .join(self.schema_hazard(&event.schema))
+    }
+
+    pub(crate) fn thing_safety(&self, record: &crate::ThingRecord)
+        -> (HazardClass, Option<crate::safety::HumanOverrideLease>) {
+        let intrinsic = HazardClass::intrinsic(record, |name| self.schema_hazard(name) == HazardClass::Critical);
         let state = self.changes.read();
         (state.safety.hazard(record.thing_id, intrinsic),
             state.safety.active_override(record.thing_id, self.rate_now_ns() / 1_000_000))
@@ -873,7 +892,7 @@ impl EventBus {
     /// Submits a correlated `Request` event and awaits the owning adapter's `Response`
     /// or a synthetic bus `Rejection` (`NoRoute | Denied | Timeout | LoopDetected | RateLimited`).
     pub async fn request(&self, event: Event) -> Result<Event, CoreError> {
-        self.submit_request(event, false, None, None).await
+        self.submit_request(event, false, None, None).await.map(|result| result.outcome)
     }
 
     /// Submits a request that its emitter, a part of the hub the host trusts with it, sends
@@ -882,7 +901,7 @@ impl EventBus {
     /// grants, rule for Critical Things, rate limits, mark and approvals), and the emitter's
     /// own grants must allow it too. See decision 0008 and [`kernel::caller_to_act_for`].
     pub async fn request_for_caller(&self, event: Event) -> Result<Event, CoreError> {
-        self.submit_request(event, true, None, None).await
+        self.submit_request(event, true, None, None).await.map(|result| result.outcome)
     }
 
     /// Preview a fresh request. Unlike submission this never reserves a correlation,
@@ -1096,7 +1115,7 @@ impl EventBus {
     }
 
     pub(crate) async fn submit_request(&self, mut event: Event, for_caller: bool,
-        approval_reason: Option<String>, expected: Option<StateRevision>) -> Result<Event, CoreError> {
+        approval_reason: Option<String>, expected: Option<StateRevision>) -> Result<Submission, CoreError> {
         let request_schema = self.schemas.get_arc(&event.schema);
         let request_resolved = self.paths.resolve(&event.path);
         let schema_desc = kernel::validate_request_shape(&mut event, request_schema, request_resolved)?;
@@ -1140,7 +1159,9 @@ impl EventBus {
                     GrantDecision::Deny(reason) => RejectionReason::Denied { detail: reason.to_string() },
                     _ => refusal.rejection(),
                 };
-                return Ok(self.emit_synthetic_rejection(&event, correlation_id, rejection));
+                let mut result = self.emit_synthetic_rejection(&event, correlation_id, rejection);
+                result.refused = Some(Box::new(RefusedCommand { plan, payload: event.payload, schema: event.schema }));
+                return Ok(result);
             }
             Ok(true) => {
                 let reason = approval_reason.unwrap_or_else(|| match decision {
@@ -1319,7 +1340,7 @@ impl EventBus {
                 now_ms: self.rate_now_ns()/1_000_000, expected,
             }, &event);
             let approved = matches!(plan.gate, ActionGate::Ask { .. });
-            match live.gate {
+            let result = match live.gate {
                 ActionGate::Refuse { refusal } => Err(refusal),
                 ActionGate::Ask { .. } if !approved || live.hazard > plan.hazard => Err(PolicyRefusal::GrantDenied),
                 _ if self.paths.resolve(&event.path) != Some(event.thing_id) => Err(PolicyRefusal::RevisionConflict),
@@ -1363,15 +1384,19 @@ impl EventBus {
                         Ok(())
                     }
                 }
-            }
+            };
+            result.map_err(|refusal| (refusal, live))
         };
-        if let Err(refusal) = commit {
-            return Ok(self.emit_synthetic_rejection(&event, correlation_id, refusal.rejection()));
+        if let Err((refusal, mut live)) = commit {
+            live.gate = ActionGate::Refuse { refusal };
+            let mut result = self.emit_synthetic_rejection(&event, correlation_id, refusal.rejection());
+            result.refused = Some(Box::new(RefusedCommand { plan: live, payload: event.payload, schema: event.schema }));
+            return Ok(result);
         }
 
         let remaining = total_deadline.saturating_sub(start.elapsed());
         match tokio::time::timeout(remaining, resp_rx).await {
-            Ok(Ok(response)) => Ok(response),
+            Ok(Ok(response)) => Ok(response.into()),
             Ok(Err(_)) | Err(_) => Ok(self.emit_synthetic_rejection(
                 &event,
                 correlation_id,
@@ -1562,10 +1587,10 @@ impl EventBus {
         request: &Event,
         correlation_id: CorrelationId,
         reason: RejectionReason,
-    ) -> Event {
+    ) -> Submission {
         let rejection = self.synthetic_rejection(request, correlation_id, reason);
         let _ = self.dispatch_to_routes(&Arc::new(rejection.clone()), Utc::now());
-        rejection
+        rejection.into()
     }
 
     fn emit_system_event(

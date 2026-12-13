@@ -1741,7 +1741,23 @@ async fn submit_bound_request(state:&AppState, session:&PrincipalSession, event:
     let _in_flight = state
         .approvals
         .track_request(correlation_id, event.payload.clone());
-    let outcome = session.request(event).await.map_err(ApiError::from_core)?;
+    let result = session.submit(event).await.map_err(ApiError::from_core)?;
+    let outcome = result.outcome;
+    if let Some(command) = result.refused {
+        let plan = command.plan;
+        if plan.admission(false) == Err(totem_core::safety::PolicyRefusal::ValueOutOfRange) {
+            let detail = plan.clamps.iter().find(|c| !c.accepts(&command.payload))
+                .and_then(|c| {
+                    let value = command.payload.get(&c.field)?.as_f64()?;
+                    (!(c.min..=c.max).contains(&value)).then(|| format!(
+                        "The device does not take that value: {} {value} is outside the range it takes, {} to {}.",
+                        c.field, c.min, c.max
+                    ))
+                })
+                .unwrap_or_else(|| "The device does not take that value.".into());
+            return Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_payload", detail));
+        }
+    }
     // A refused change is a refusal at the HTTP level too, said in plain words: a client that
     // reads only the status must never take it for done.
     if let EventKind::Rejection { reason: RejectionReason::Denied { .. }, .. } = &outcome.kind {

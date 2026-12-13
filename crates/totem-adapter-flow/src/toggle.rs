@@ -343,7 +343,7 @@ pub(crate) async fn toggle(
         };
     }
     // The toggle is the caller's: their access, their mark and their approvals decide it.
-    let answer = match ctx.request_for_caller(request).await {
+    let submitted = match ctx.submit_for_caller(request).await {
         Ok(answer) => answer,
         Err(CoreError::LoopDetected(_)) => {
             return DeviceToggleResponse::refused(path, "loop_stopped", "The hub stopped a change that would repeat itself.");
@@ -353,6 +353,7 @@ pub(crate) async fn toggle(
             return DeviceToggleResponse::refused(path, "not_sent", "The toggle could not be sent.");
         }
     };
+    let answer = submitted.outcome;
     match &answer.kind {
         EventKind::Response { .. } => {}
         EventKind::Rejection { reason, .. } => {
@@ -371,7 +372,18 @@ pub(crate) async fn toggle(
                     secs,
                 );
             }
-            return DeviceToggleResponse::refused(path, code, message);
+            let mut response = DeviceToggleResponse::refused(path, code, message);
+            if let Some(command) = submitted.refused {
+                use totem_adapter_sdk::totem_core::safety::PolicyRefusal;
+                if matches!(command.plan.admission(false), Err(PolicyRefusal::BlockedByOverride
+                    | PolicyRefusal::ProtectedLoadRequiresApproval))
+                {
+                    response.preview = Some(json!({
+                        "plan": command.plan, "schema": command.schema, "payload": command.payload
+                    }));
+                }
+            }
+            return response;
         }
         EventKind::Fact | EventKind::Request { .. } => {
             return DeviceToggleResponse::refused(path, "failed", "The device gave no answer.");

@@ -657,6 +657,7 @@ mod openapi_paths {
         request_body = SubmitRequestBody, security(("bearer_capability" = [])),
         responses(
             (status = 200, description = "Current effective gate, limits and state revision without dispatch", body = safety::ActuationPlan),
+            (status = 401, description = "A valid access token is required", body = ApiErrorEnvelope),
             (status = 403, description = "The target is outside this access", body = ApiErrorEnvelope)
         )
     )]
@@ -668,6 +669,7 @@ mod openapi_paths {
         request_body = SetProtectedLoad, security(("bearer_capability" = [])),
         responses(
             (status = 204, description = "The owner's assignment was saved"),
+            (status = 401, description = "A valid access token is required", body = ApiErrorEnvelope),
             (status = 403, description = "Only an owner may assign protection", body = ApiErrorEnvelope),
             (status = 404, description = "Unknown device", body = ApiErrorEnvelope)
         )

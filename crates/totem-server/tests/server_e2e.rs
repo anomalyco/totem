@@ -1901,3 +1901,56 @@ async fn pending_approvals_use_device_name_fact_when_present() {
     }
     supervisor.shutdown_all();
 }
+
+#[tokio::test]
+async fn scoped_switch_access_includes_command_policy_but_cannot_probe_a_lock() {
+    let bus = EventBus::new("scoped-policy");
+    totem_protocol::safety::install(&bus);
+    let (supervisor, addr) = start_test_server(&bus).await;
+    let agent = principal("/principals/scoped");
+    bus.grants().register_household(agent.clone(), totem_core::household::PrincipalRole::Agent);
+    let switch = schema("switch@1");
+    let power = schema("power@1");
+    let lock = schema("lock@1");
+    for name in [&switch, &power, &lock] {
+        bus.schemas().register(Schema::new(name.clone(), json!({}))).unwrap();
+    }
+    let plug = p("/home/kitchen/plug");
+    let id = bus.paths().register(plug.clone(), vec![switch.clone(), power], vec![switch.clone()]).unwrap();
+    let door = p("/home/entry/door");
+    bus.paths().register(door.clone(), vec![switch.clone()], vec![switch.clone(), lock]).unwrap();
+    let scope = SchemaPattern::Exact(switch.clone());
+    let all = GrantTarget::PathGlob(PathGlob::any());
+    for action in [BusAction::Receive, BusAction::Request] {
+        bus.grants().add_grant(Grant::new(agent.clone(), action, all.clone(), scope.clone(),
+            GrantEffect::Allow, PrincipalId::root())).unwrap();
+    }
+    let token = bus.grants().mint_stream_token(&agent, all, scope.clone(), 300).unwrap().encode_bearer().unwrap();
+    totem_core::household::grant_owner_access(bus.grants()).unwrap();
+    let device = bus.subscribe(Route::new(PrincipalId::root(), SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(id), scope), DeliveryClass::Latest { capacity: 8 }));
+
+    let directory = http_request(addr, "GET", "/v1/devices?policy=true", Some(&token), None).await;
+    assert_eq!(directory.status, 200, "{}", directory.body);
+    let body: Value = serde_json::from_str(&directory.body).unwrap();
+    assert_eq!(body["devices"].as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(body["policies"][0]["id"], json!(id.id));
+    assert_eq!(body["policies"][0]["commands"][0]["plan"]["gate"]["gate"], "allow");
+    let change = |path: &Path| json!({"path":path,"schema":switch,"payload":{"on":true}});
+    let hidden = http_request(addr, "POST", "/v1/requests/preview", Some(&token), Some(&change(&door))).await;
+    assert_eq!(hidden.status, 403);
+    let request = change(&plug);
+    let preview = http_request(addr, "POST", "/v1/requests/preview", Some(&token), Some(&request)).await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(serde_json::from_str::<Value>(&preview.body).unwrap()["gate"]["gate"], "allow");
+    assert!(device.try_recv().is_none());
+    let mut live = std::pin::pin!(http_request(addr, "POST", "/v1/requests", Some(&token), Some(&request)));
+    let delivered = tokio::select! {
+        result = &mut live => panic!("not delivered: {}", result.body),
+        delivery = device.recv() => delivery.unwrap().event,
+    };
+    assert_eq!(delivered.emitter, agent);
+    bus.emit(Event::response_to(&delivered, switch, json!({"on":true}), PrincipalId::root(), Origin::Human)).unwrap();
+    assert_eq!(live.await.status, 200);
+    supervisor.shutdown_all();
+}

@@ -4184,6 +4184,16 @@
             },
             "description": "`invalid_json`: the body is not valid JSON"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "A valid access token is required"
+          },
           "403": {
             "content": {
               "application/json": {
@@ -6101,6 +6111,16 @@
               }
             },
             "description": "`invalid_json`: the body is not valid JSON"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "A valid access token is required"
           },
           "403": {
             "content": {

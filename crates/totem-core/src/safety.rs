@@ -123,7 +123,7 @@ pub struct ValueClamp {
 }
 
 impl ValueClamp {
-    fn accepts(&self, payload: &Value) -> bool {
+    pub fn accepts(&self, payload: &Value) -> bool {
         payload.get(&self.field).is_none_or(|v| {
             v.as_f64().is_some_and(|n| {
                 (self.min..=self.max).contains(&n) && (!self.integral || n.fract() == 0.0)
@@ -231,7 +231,6 @@ pub struct SafetyState {
     emergency: Option<EmergencyShutoff>,
     rules: &'static [NumericRule],
     external_text: &'static [(&'static str, &'static str)],
-    strict_taint: bool,
     reversible: &'static [(&'static str, &'static str)],
     snapshots: BTreeMap<ThingId, StateSnapshot>,
 }
@@ -258,7 +257,6 @@ impl SafetyState {
         self.reversible = reversible;
         self.external_text = external_text;
         self.rules = rules;
-        self.strict_taint = true;
     }
 
     pub(crate) fn mark_external(&self, event: &mut Event) {
@@ -569,8 +567,7 @@ impl SafetyState {
         let critical = plan.hazard == HazardClass::Critical;
         let grant_asks = matches!(inputs.grant, GrantDecision::Ask { .. });
         if event.provenance.tainted_by_external
-            && (self.strict_taint
-                || follows_agent
+            && (follows_agent
                 || grant_asks
                 || protected
                 || critical && inputs.rule == Some(CriticalRule::AskFirst))
