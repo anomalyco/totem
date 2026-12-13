@@ -18,6 +18,7 @@ pub mod integration_admin;
 pub use integration_admin::*;
 pub mod error_logs;
 pub use error_logs::*;
+pub mod readings;
 pub mod safety;
 pub mod rooms;
 pub use rooms::*;
