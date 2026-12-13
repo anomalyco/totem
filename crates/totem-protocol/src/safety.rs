@@ -80,8 +80,18 @@ pub const EXTERNAL_TEXT: &[(&str, &str)] = &[
     ("tv", "title"),
 ];
 
+/// Only absolute setters whose state and command use identical scalar fields.
+pub const REVERSIBLE: &[(&str, &str)] = &[
+    ("switch@1", "on"),
+    ("brightness@1", "level"),
+    ("color_temp@1", "kelvin"),
+    ("thermostat@1", "target_celsius"),
+    ("fan@1", "on"),
+    ("outlet@1", "on"),
+];
+
 /// Host bootstrap, before any reports or commands reach the bus.
 pub fn install(bus: &totem_core::EventBus) {
     bus.grants().set_protected_kinds(PROTECTED_DEVICE_KINDS);
-    bus.install_safety(COMMAND_RANGES, EXTERNAL_TEXT);
+    bus.install_safety(COMMAND_RANGES, EXTERNAL_TEXT, REVERSIBLE);
 }

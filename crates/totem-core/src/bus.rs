@@ -388,8 +388,8 @@ impl EventBus {
     }
 
     /// Host-only classification. These methods are not exposed on adapter sessions.
-    pub fn install_safety(&self, rules: &'static [NumericRule], external_text: &'static [(&'static str, &'static str)]) {
-        self.changes.write().safety.install(rules, external_text);
+    pub fn install_safety(&self, rules: &'static [NumericRule], external_text: &'static [(&'static str, &'static str)], reversible: &'static [(&'static str, &'static str)]) {
+        self.changes.write().safety.install(rules, external_text, reversible);
     }
 
     pub fn set_emergency_shutoff(&self, command: Option<EmergencyShutoff>) {
@@ -414,6 +414,17 @@ impl EventBus {
 
     pub fn state_revision(&self, id: ThingId) -> StateRevision {
         self.changes.read().safety.revision(id)
+    }
+
+    pub(crate) fn undo_handle(&self, token: &crate::StreamCapabilityToken, request: EventId) -> Option<crate::safety::UndoHandle> {
+        self.changes.read().safety.snapshot(&token.principal, request, self.rate_now_ns()/1_000_000)
+            .filter(|s| token.allows_event(s.expected_post.thing_id, &s.path, &s.schema))
+            .map(|s| s.handle)
+    }
+
+    pub(crate) fn take_snapshot(&self, token: &crate::StreamCapabilityToken, handle: crate::safety::UndoHandle) -> Option<crate::safety::StateSnapshot> {
+        self.changes.write().safety.take_snapshot(&token.principal, handle, self.rate_now_ns()/1_000_000,
+            |s| token.allows_event(s.expected_post.thing_id, &s.path, &s.schema))
     }
 
     /// Current nanosecond reading on the pure rate limiter's monotonic scale.
@@ -708,10 +719,6 @@ impl EventBus {
         // N1: Record causality, update retained state, fan out to all routes (isolating any
         // lagging Reliable route to its own queue so it NEVER fails emits/responses for anyone
         // else), and resolve pending request waiters immediately.
-        if matches!(decision.event.kind, EventKind::Fact) {
-            let intrinsic = self.schema_hazard(&decision.event.schema);
-            self.changes.write().safety.reported(&decision.event, intrinsic, self.rate_now_ns()/1_000_000)?;
-        }
         let event_id = decision.event.id;
         self.causality_ring
             .write()
@@ -754,6 +761,10 @@ impl EventBus {
                     &original.kind,
                     self.paths.has_mounts(original.thing_id),
                 );
+                // Snapshot readers take retained then changes in this same order.
+                if matches!(original.kind, EventKind::Fact) {
+                    self.changes.write().safety.reported(&original, self.schema_hazard(&original.schema), self.rate_now_ns()/1_000_000)?;
+                }
                 kernel::apply_retained_update(&mut retained_guard, &original, update);
                 self.routes.read().values().cloned().collect()
             };
@@ -766,6 +777,9 @@ impl EventBus {
                 fanout_mounted_at,
             );
         } else {
+            if matches!(original.kind, EventKind::Fact) {
+                self.changes.write().safety.reported(&original, self.schema_hazard(&original.schema), self.rate_now_ns()/1_000_000)?;
+            }
             let entries: Vec<Arc<RouteEntry>> = self.routes.read().values().cloned().collect();
             let fanout_mounted_at = self.paths.mounted_at(original.thing_id, &original.path);
             self.dispatch_to_entries(
@@ -1206,6 +1220,7 @@ impl EventBus {
                 thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path), now: Utc::now(),
             };
             let (live_grant, _) = kernel::decide_request_grant(&self.grants, inputs, &event);
+            let retained = self.retained.read();
             let mut ledger = self.changes.write();
             let live = ledger.safety.plan_actuation(ActuationInputs {
                 schema: &schema_desc, intrinsic: self.intrinsic(&event),
@@ -1220,49 +1235,49 @@ impl EventBus {
                 ActionGate::Ask { .. } if !approved || live.hazard > plan.hazard => Err(PolicyRefusal::GrantDenied),
                 _ if self.paths.resolve(&event.path) != Some(event.thing_id) => Err(PolicyRefusal::RevisionConflict),
                 _ => {
-                    ledger.safety.changed(event.thing_id)?;
+                    let previous = retained.get(&event.thing_id)
+                        .and_then(|states| states.get(&event.schema))
+                        .filter(|_| ledger.settled(event.thing_id)).map(Arc::as_ref);
+                    ledger.safety.dispatched(&event, previous, &live, Uuid::now_v7)?;
+                    drop(retained);
                     ledger.delivered(event.thing_id, event.payload.clone());
-                    Ok(())
+
+                    // Record causality/provenance for the request so responses and downstream hops inherit it.
+                    self.causality_ring.write().record(
+                        event.id,
+                        kernel::CausalityRecord {
+                            provenance: event.provenance,
+                            remaining_hop_count: dispatched.causality.hop_count,
+                            trace_id: event.causality.trace_id,
+                            pre_dispatch_visited_buses: pre_dispatch_visited,
+                            asked: Some(kernel::AskedOf {
+                                requester: event.emitter.clone(),
+                                handlers: handler_responders,
+                            }),
+                            withheld,
+                        },
+                    );
+
+                    let mut delivered_to_handler = 0usize;
+                    for (entry, decision) in candidate_routes.iter().zip(candidate_decisions.iter()) {
+                        let outcome = entry.queue.push(Arc::clone(&dispatched));
+                        if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated)
+                            && decision.counts_as_handler
+                        {
+                            delivered_to_handler += 1;
+                        }
+                    }
+                    if delivered_to_handler == 0 {
+                        ledger.not_delivered(event.thing_id, &event.payload);
+                        Err(PolicyRefusal::NoRoute)
+                    } else {
+                        Ok(())
+                    }
                 }
             }
         };
         if let Err(refusal) = commit {
             return Ok(self.emit_synthetic_rejection(&event, correlation_id, refusal.rejection()));
-        }
-
-        // Record causality/provenance for the request so responses and downstream hops inherit it.
-        self.causality_ring.write().record(
-            event.id,
-            kernel::CausalityRecord {
-                provenance: event.provenance,
-                remaining_hop_count: dispatched.causality.hop_count,
-                trace_id: event.causality.trace_id,
-                pre_dispatch_visited_buses: pre_dispatch_visited,
-                asked: Some(kernel::AskedOf {
-                    requester: event.emitter.clone(),
-                    handlers: handler_responders,
-                }),
-                withheld,
-            },
-        );
-
-        let mut delivered_to_handler = 0usize;
-        for (entry, decision) in candidate_routes.iter().zip(candidate_decisions.iter()) {
-            let outcome = entry.queue.push(Arc::clone(&dispatched));
-            if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated)
-                && decision.counts_as_handler
-            {
-                delivered_to_handler += 1;
-            }
-        }
-
-        if delivered_to_handler == 0 {
-            self.changes.write().not_delivered(event.thing_id, &event.payload);
-            return Ok(self.emit_synthetic_rejection(
-                &event,
-                correlation_id,
-                RejectionReason::NoRoute,
-            ));
         }
 
         let remaining = total_deadline.saturating_sub(start.elapsed());

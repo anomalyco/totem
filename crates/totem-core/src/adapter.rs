@@ -638,6 +638,24 @@ impl PrincipalSession {
         self.bus.submit_request(self.bind_request(event)?, false, Some(reason), None).await
     }
 
+    /// An undo receipt exists only once the target has confirmed the exact
+    /// absolute change. A response alone is not confirmation.
+    pub fn undo_handle(&self, request: EventId) -> Result<Option<crate::safety::UndoHandle>, CoreError> {
+        self.verify_active()?;
+        Ok(self.bus.undo_handle(&self.token, request))
+    }
+
+    /// Consume a single-use receipt. The original caller's current scope and
+    /// grants, plus the authoritative post-change revision, all have to match.
+    pub async fn undo(&self, handle: crate::safety::UndoHandle) -> Result<Event, CoreError> {
+        self.verify_active()?;
+        let point = self.bus.take_snapshot(&self.token, handle)
+            .ok_or_else(|| CoreError::Denied("undo expired, changed or not found".into()))?;
+        let command = Event::request(point.expected_post.thing_id, point.path, point.schema,
+            point.restore, 5_000, self.principal().clone(), crate::Origin::Adapter);
+        self.compare_and_request(command, point.expected_post).await
+    }
+
     /// Compare the full identity and revision again at the dispatch boundary.
     pub async fn compare_and_request(&self, event: Event, expected: crate::safety::StateRevision) -> Result<Event, CoreError> {
         self.bus.submit_request(self.bind_request(event)?, false, None, Some(expected)).await

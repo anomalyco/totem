@@ -5013,6 +5013,7 @@ impl KernelState {
             withheld,
             schema_desc,
             rate_limits,
+            &plan,
             ask_expires_at(now, request_deadline_ms),
             now,
             effects,
@@ -5030,6 +5031,7 @@ impl KernelState {
         withheld: Option<WithheldHops>,
         schema_desc: Arc<Schema>,
         rate_limits: Vec<(PrincipalId, Uuid, RateLimit)>,
+        plan: &ActuationPlan,
         deadline_at: DateTime<Utc>,
         now: DateTime<Utc>,
         effects: &mut Vec<KernelEffect>,
@@ -5106,7 +5108,9 @@ impl KernelState {
             &charged_to,
         );
         check_pending_request_cap(active_for_principal, &charged_to)?;
-        self.safety.changed(event.thing_id)?;
+        let previous = self.retained.get(&event.thing_id)
+            .and_then(|states| states.get(&event.schema)).map(Arc::as_ref);
+        self.safety.dispatched(&event, previous, plan, || self.ids.next_uuid())?;
         let asked = AskedOf {
             requester: event.emitter.clone(),
             handlers: handler_responders.clone(),
@@ -5228,6 +5232,7 @@ impl KernelState {
             pending.withheld,
             schema_desc,
             rate_limits,
+            &plan,
             pending.deadline_at,
             now,
             effects,

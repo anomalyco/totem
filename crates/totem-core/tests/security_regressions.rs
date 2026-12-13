@@ -4384,3 +4384,81 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
     assert!(device.try_recv().is_none_or(|sent| !matches!(sent.event.kind, EventKind::Request { .. })));
     supervisor.shutdown_all();
 }
+
+#[tokio::test]
+async fn only_confirmed_scalar_changes_get_one_scoped_undo_and_a_press_invalidates_it() {
+    let bus = EventBus::new("undo");
+    bus.install_safety(&[], &[("media_player", "title")], &[("switch@1", "on")]);
+    let supervisor = Supervisor::new(Arc::clone(&bus));
+    let ctx = gateway(&supervisor).await;
+    let adapter = ctx.principal().clone();
+    allow_all(&bus, &adapter);
+    let agent = principal("/principals/assistant");
+    let other = principal("/principals/another");
+    for who in [&agent, &other] {
+        bus.grants().register_principal(who.clone(), PrincipalKind::LlmAgent, SubscriberClass::Agent);
+        allow_all(&bus, who);
+    }
+    let session = |who| ctx.open_session(&bus.grants().mint_stream_token(who, GrantTarget::PathGlob(PathGlob::any()),
+        SchemaPattern::Any, 300).unwrap()).unwrap();
+    let assistant = session(&agent);
+    let second = session(&other);
+    let path = p("/adapters/gw/light");
+    let switch = SchemaName::parse("switch@1").unwrap();
+    bus.schemas().register(Schema::new(switch.clone(), json!({})).with_retained(true)).unwrap();
+    let id = ctx.register_thing(path.clone(), vec![switch.clone()], vec![switch.clone()]).unwrap();
+    let change = || Event::request(id, path.clone(), switch.clone(), json!({"on":true}),
+        5_000, adapter.clone(), Origin::Human);
+    let report = || Event::fact(id, path.clone(), switch.clone(), json!({"on":false}),
+        adapter.clone(), Origin::PhysicalControl);
+    // A forged origin on an ordinary report has no effect.
+    ctx.emit(report()).unwrap();
+    let sink = ctx.subscribe(RouteFilter::new(GrantTarget::Thing(id), SchemaPattern::Exact(switch.clone()))
+        .with_retained(false), DeliveryClass::Latest { capacity: 8 });
+    assert!(assistant.preview(change()).unwrap().active_override.is_none());
+    let media = reg_schema(&bus, "media_player@1");
+    let mut linked = change();
+    linked.causality.caused_by = Some(ctx.emit(Event::fact(id, path.clone(), media,
+        json!({"title":"External text"}), adapter.clone(), Origin::Adapter)).unwrap());
+    assert!(matches!(assistant.preview(linked).unwrap().gate, totem_core::safety::ActionGate::Refuse {
+        refusal: totem_core::safety::PolicyRefusal::TaintedCausalChain }));
+    for round in 0..2 {
+        let request = change();
+        let request_id = request.id;
+        let send = assistant.request(request);
+        let handler = async {
+            let delivered = sink.recv().await.unwrap().event;
+            assert_eq!(delivered.id, request_id);
+            assert!(assistant.undo_handle(request_id).unwrap().is_none());
+            let fact = Event::derived_from(&delivered, id, path.clone(), switch.clone(),
+                json!({"on":true}), EventKind::Fact, adapter.clone(), Origin::Adapter);
+            ctx.emit(fact).unwrap();
+            ctx.emit(Event::response_to(&delivered, switch.clone(), json!({"on":true}),
+                adapter.clone(), Origin::Adapter)).unwrap();
+        };
+        let (sent, ()) = tokio::join!(send, handler);
+        assert!(matches!(sent.unwrap().kind, EventKind::Response { .. }));
+        let handle = assistant.undo_handle(request_id).unwrap().unwrap();
+        assert!(second.undo_handle(request_id).unwrap().is_none());
+        assert!(second.undo(handle).await.is_err());
+        while sink.try_recv().is_some() {}
+        if round == 0 {
+            let revert = assistant.undo(handle);
+            let handler = async {
+                let delivered = sink.recv().await.unwrap().event;
+                assert_eq!(delivered.payload, json!({"on":false}));
+                ctx.emit(Event::derived_from(&delivered, id, path.clone(), switch.clone(),
+                    json!({"on":false}), EventKind::Fact, adapter.clone(), Origin::Adapter)).unwrap();
+                ctx.emit(Event::response_to(&delivered, switch.clone(), json!({}),
+                    adapter.clone(), Origin::Adapter)).unwrap();
+            };
+            let (outcome, ()) = tokio::join!(revert, handler);
+            assert!(matches!(outcome.unwrap().kind, EventKind::Response { .. }));
+            while sink.try_recv().is_some() {}
+        } else {
+            ctx.report_physical_control(report()).unwrap();
+        }
+        assert!(assistant.undo(handle).await.is_err());
+    }
+    supervisor.shutdown_all();
+}
