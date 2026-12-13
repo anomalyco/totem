@@ -1171,7 +1171,7 @@ fn session_devices(
 ) -> Result<Vec<totem_protocol::Device>, ApiError> {
     let records = session.list_paths().map_err(ApiError::from_core)?;
     let sub = session
-        .subscribe(path_filter("/**", SchemaPattern::Any), snapshot_delivery())
+        .subscribe(session.scope_filter(), snapshot_delivery())
         .map_err(ApiError::from_core)?;
     let mut retained: devices::RetainedState = BTreeMap::new();
     // The parts of integrations that say they cannot reach their device, and since when.
@@ -1242,14 +1242,16 @@ async fn handle_list_devices(
                 continue;
             };
             let Some(record) = session.thing_record(id) else { continue };
-            let commands = record.schemas_accepted.into_iter().filter_map(|schema| {
+            let commands: Vec<_> = record.schemas_accepted.into_iter().filter_map(|schema| {
                 let event = Event::request(id, device.path.clone(), schema.clone(),
                     serde_json::json!({}), totem_core::MAX_REQUEST_DEADLINE_MS,
                     session.principal().clone(), Origin::Adapter);
                 let plan = session.preview(event).ok()?;
                 (plan.revision.thing_id == id).then_some(totem_protocol::CommandPolicy { schema, plan })
             }).collect();
-            policies.push(totem_protocol::DevicePolicy { id: device.id, commands });
+            let Some((hazard, active_override)) = session.device_safety(id).or_else(||
+                commands.first().map(|c| (c.plan.hazard, c.plan.active_override))) else { continue };
+            policies.push(totem_protocol::DevicePolicy { id: device.id, commands, hazard, active_override });
         }
     }
     Ok(Json(DevicesResponse { devices, policies }))
@@ -1415,8 +1417,13 @@ async fn handle_stream_events(
         }
     };
 
-    let filter = RouteFilter::new(GrantTarget::PathGlob(glob), schema)
-        .with_retained(include_retained);
+    let filter = if headers.contains_key(totem_protocol::AGENT_SESSION_HEADER)
+        && glob == PathGlob::any() && schema == SchemaPattern::Any
+    {
+        session.scope_filter()
+    } else {
+        RouteFilter::new(GrantTarget::PathGlob(glob), schema)
+    }.with_retained(include_retained);
 
     let sub = session
         .subscribe(filter, delivery)
@@ -1524,7 +1531,17 @@ async fn handle_stream_events(
                             })
                         })
                     });
-                    if is_hidden {
+                    // Diagnostics publishes every subject on one path. A read
+                    // grant on that path is not a read grant on each subject.
+                    let hidden_subject = delivery.event.schema.family() == "device.health" && {
+                        let payload = &delivery.event.payload;
+                        !payload.get("subject_path").and_then(serde_json::Value::as_str)
+                            .and_then(|p| Path::new(p).ok())
+                            .and_then(|p| stream_session.resolve_path(&p))
+                            .is_some_and(|id| payload.get("subject_thing_id").and_then(serde_json::Value::as_str)
+                                == Some(id.to_string().as_str()) && stream_session.device_safety(id).is_some())
+                    };
+                    if is_hidden || hidden_subject {
                         if let Some(ack) = delivery.ack {
                             ack.ack();
                         }

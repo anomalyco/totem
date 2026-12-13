@@ -152,8 +152,8 @@ async fn every_action_a_device_lists_works_and_every_other_is_refused() {
         .map(|a| a.as_str().unwrap().to_owned())
         .collect();
 
-    let listed = call(&assistant, "list_devices", json!({})).await;
-    let devices = listed["devices"].as_array().unwrap().clone();
+    let listed = call(&assistant, "list_devices", json!({"include_actions":true})).await;
+    let devices = listed["items"].as_array().unwrap().clone();
     let expected = [
         ("Porch", &["turn_on", "turn_off", "toggle"][..]),
         ("Volume", &["set_value"][..]),

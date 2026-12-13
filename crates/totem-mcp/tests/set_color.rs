@@ -235,9 +235,9 @@ async fn control_device_set_color_accepts_hex_rgb_names_and_option_fallback() {
     assert!(!serialized.contains('\u{00b7}'), "no middle dot in tool schema");
 
     // list_devices advertises set_color on Office 1, not on Hall Bulb.
-    let (is_err, listed) = call_tool(&server, "list_devices", json!({})).await;
+    let (is_err, listed) = call_tool(&server, "list_devices", json!({"include_actions":true})).await;
     assert!(!is_err, "{listed}");
-    let devices = listed["devices"].as_array().unwrap();
+    let devices = listed["items"].as_array().unwrap();
     let office = devices.iter().find(|d| d["name"] == "Office 1").unwrap();
     let white = devices.iter().find(|d| d["name"] == "Hall Bulb").unwrap();
     assert!(office["can"].as_array().unwrap().iter().any(|a| a == "set_color"));

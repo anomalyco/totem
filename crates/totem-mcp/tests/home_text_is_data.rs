@@ -328,6 +328,8 @@ async fn hostile_names_reach_the_assistant_only_as_data_in_every_tool() {
     // Every tool, with input built from its own schema; every name only as data.
     let one = first.id.to_string();
     let calls: Vec<(&str, Value)> = vec![
+        ("home_status", json!({})),
+        ("get_device", json!({"device":one})),
         ("hub_status", json!({})),
         ("list_devices", json!({})),
         ("list_devices", json!({ "room": ROOM })),

@@ -1020,6 +1020,14 @@ fn project_readings(facts: &Facts<'_>, p: &mut Projection, lead: bool) {
             p.part(format!("{} kWh", number_text(kwh)));
         }
     }
+    // Only typed, bounded radio readings become part of the home view.
+    for (field, min, max) in [("lqi", 0, 255), ("rssi_dbm", -127, 20)] {
+        if let Some(value) = ["link_quality", "signal", "battery"].into_iter()
+            .find_map(|family| facts.int(family, field)).filter(|n| (min..=max).contains(n))
+        {
+            p.set(field, value);
+        }
+    }
     if let Some(level) = facts.num("battery", "level") {
         p.set("battery_percent", level.round());
         let low = facts.bool("battery", "low") == Some(true);

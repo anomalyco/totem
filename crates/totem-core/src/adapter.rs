@@ -632,6 +632,21 @@ impl PrincipalSession {
         Ok(event)
     }
 
+    /// The exact signed scope, including Thing-pinned capability tokens.
+    pub fn scope_filter(&self) -> RouteFilter {
+        RouteFilter::new(self.token.target.clone(), self.token.schema.clone())
+    }
+
+    /// Policy for visible sensors too, even when they accept no commands.
+    pub fn device_safety(&self, id: ThingId)
+        -> Option<(crate::safety::HazardClass, Option<crate::safety::HumanOverrideLease>)> {
+        let record = self.thing_record(id)?;
+        if record.schemas_emitted.is_empty() || !record.schemas_emitted.iter().all(|s| self.may_receive(&record, s)) {
+            return None;
+        }
+        Some(self.bus.device_safety(&record))
+    }
+
     /// Preview only visible Things. A grant to request is not permission to
     /// inspect a Thing's bounds, revision or human activity.
     pub fn preview(&self, event: Event) -> Result<crate::safety::ActuationPlan, CoreError> {

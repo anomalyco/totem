@@ -244,6 +244,9 @@ pub struct DevicesResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct DevicePolicy {
+    pub hazard: safety::HazardClass,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_override: Option<safety::HumanOverrideLease>,
     pub id: Uuid,
     pub commands: Vec<CommandPolicy>,
 }

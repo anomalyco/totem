@@ -197,9 +197,9 @@ async fn control_device_identify_works_and_rejects_out_of_range_seconds() {
     assert!(!serialized_tool.contains('\u{00b7}'), "no middle dot in tool schema");
 
     // list_devices advertises identify on lamp, not on heater
-    let (is_err, listed) = call_tool(&server, "list_devices", json!({})).await;
+    let (is_err, listed) = call_tool(&server, "list_devices", json!({"include_actions":true})).await;
     assert!(!is_err, "{listed}");
-    let devices = listed["devices"].as_array().unwrap();
+    let devices = listed["items"].as_array().unwrap();
     let lamp = devices.iter().find(|d| d["name"] == "Ceiling Lamp").unwrap();
     let heater = devices.iter().find(|d| d["name"] == "Heater").unwrap();
     assert!(lamp["can"].as_array().unwrap().iter().any(|a| a == "identify"), "{lamp}");

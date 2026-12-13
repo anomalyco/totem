@@ -415,9 +415,9 @@ async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_u
     let admin = McpServer::try_new(url.as_str(), admin_token.as_str()).unwrap();
 
     // Assistant: everyday Lamp keeps its actions; protected devices advertise NO control actions.
-    let (failed, listed) = call(&assistant, "list_devices", json!({})).await;
+    let (failed, listed) = call(&assistant, "list_devices", json!({"include_actions":true})).await;
     assert!(!failed, "{listed}");
-    let devices = listed["devices"].as_array().unwrap();
+    let devices = listed["items"].as_array().unwrap();
     let lamp = devices.iter().find(|d| d["name"] == "Lamp").expect("Lamp listed");
     assert_eq!(lamp["can"], json!(["turn_on", "turn_off", "toggle"]), "{lamp}");
     for protected_name in ["Front Door", "Garage Door", "Hall Blind", "Garden Valve", "Alarm"] {

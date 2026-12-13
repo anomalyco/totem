@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod events;
+mod index;
 pub mod jsonrpc;
 pub mod server;
 

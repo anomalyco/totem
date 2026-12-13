@@ -208,9 +208,9 @@ async fn the_hub_refuses_a_critical_ask_and_holds_an_ordinary_one_for_the_owner(
     let assistant = home.assistant(GrantEffect::Ask);
 
     // The assistant finds the door by the name people use.
-    let (is_error, devices) = call(&assistant, "list_devices", json!({})).await;
+    let (is_error, devices) = call(&assistant, "list_devices", json!({"include_actions":true})).await;
     assert!(!is_error, "{devices}");
-    let door = devices["devices"]
+    let door = devices["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -391,4 +391,46 @@ fn developer_modes_require_literal_loopback() {
         }
     }
     assert!(McpServer::stdio("http://[::1]:8787".into(), "test".into(), true, true).is_ok());
+}
+
+/// Count the serialized JSON-RPC frame, including escaped text, at four UTF-8
+/// bytes per estimated token (rounded up). No network tokenizer or wall clock.
+fn estimate(frame: &totem_mcp::JsonRpcResponse) -> usize {
+    serde_json::to_vec(frame).unwrap().len().div_ceil(4)
+}
+
+#[tokio::test]
+async fn compact_discovery_budget_and_stable_pages() {
+    let home = start_home().await;
+    let owner = PrincipalId::new("/adapters/demo").unwrap();
+    for i in 0..198 {
+        let path = p(&format!("/home/room-{}/lamp-{i}", i % 16));
+        home.bus.paths().register_owned(path, vec![schema("switch@1")], vec![schema("switch@1")], owner.clone()).unwrap();
+    }
+    let assistant = home.assistant(GrantEffect::Deny);
+    let catalog = assistant.handle_raw_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await.unwrap();
+    let page = assistant.handle_raw_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_devices","arguments":{}}}"#).await.unwrap();
+    eprintln!("catalog={} bytes ({} estimated tokens), 200 devices={} bytes ({} estimated tokens)",
+        serde_json::to_vec(&catalog).unwrap().len(), estimate(&catalog), serde_json::to_vec(&page).unwrap().len(), estimate(&page));
+    assert!(estimate(&catalog) < 1350 && estimate(&page) < 1500);
+    let mut body: Value = serde_json::from_str(page.result.unwrap()["content"][0]["text"].as_str().unwrap()).unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    loop {
+        assert_eq!(body["total_matched"], 200);
+        for row in body["items"].as_array().unwrap() {
+            assert!(row.get("can").is_none() && row.get("details").is_none());
+            assert!(ids.insert(row["id"].as_str().unwrap().to_owned()));
+        }
+        let Some(cursor) = body.get("next_cursor") else {break};
+        body = call(&assistant, "list_devices", json!({"cursor":cursor})).await.1;
+    }
+    assert_eq!(ids.len(),200);
+    assert_eq!(call(&assistant, "list_devices", json!({"cursor":"not-a-page"})).await.1["code"],"invalid_cursor");
+    let one = call(&assistant,"list_devices",json!({"query":"ceiling","kind":"switch","room":"Living Room",
+        "has_issue":false,"overridden":false,"available":true,"hazard":"normal","limit":0,"include_actions":true})).await.1;
+    assert_eq!(one["total_matched"],1,"{one}");
+    assert_eq!(one["items"][0]["id"],json!(home.lamp.id));
+    let device = call(&assistant,"get_device",json!({"device":home.lamp.id})).await.1;
+    assert_eq!(device["attributes"]["on"],false);
+    assert!(device["capabilities"].as_array().unwrap().iter().any(|c|c["action"]=="turn_on" && c["gate"]=="allow"));
 }

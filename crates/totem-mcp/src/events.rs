@@ -29,6 +29,7 @@ use totem_protocol::{
 };
 use uuid::Uuid;
 
+use crate::index::{Inventory, McpIndex, MAX_DEVICES};
 use crate::jsonrpc::{
     JsonRpcNotification, ERR_EVENT_FORBIDDEN, ERR_EVENT_NOT_FOUND, ERR_INTERNAL, ERR_INVALID_PARAMS,
 };
@@ -53,8 +54,6 @@ const MAX_FILTER_CHARS: usize = 256;
 const MAX_CURSOR_CHARS: usize = 256;
 /// Maximum tracked pending approval records for `approval.resolved` enrichment.
 const MAX_APPROVAL_CACHE: usize = 256;
-/// Maximum cached device metadata entries.
-const MAX_DEVICE_CACHE: usize = 4096;
 /// Initial reconnect backoff on transient hub SSE disconnects.
 const INITIAL_BACKOFF_MS: u64 = 100;
 /// Maximum reconnect backoff on transient hub SSE disconnects.
@@ -526,6 +525,15 @@ fn parse_event_filter(
 /// Validated `totem://` MCP resource URI.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ResourceUri {
+    Status,
+    Directory,
+    HomeApprovals,
+    HomeRoutines,
+    Scenes,
+    Access,
+    Room(String),
+    Routine(String),
+    DeviceId(Uuid),
     Devices,
     Rooms,
     Approvals,
@@ -541,6 +549,12 @@ impl ResourceUri {
     /// Parses a `totem://` resource URI, rejecting unknown or malformed URIs.
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
+            "totem://home/status" => Ok(Self::Status),
+            "totem://home/devices" => Ok(Self::Directory),
+            "totem://home/scenes" => Ok(Self::Scenes),
+            "totem://home/approvals" => Ok(Self::HomeApprovals),
+            "totem://home/routines" => Ok(Self::HomeRoutines),
+            "totem://home/access" => Ok(Self::Access),
             "totem://devices" => Ok(Self::Devices),
             "totem://rooms" => Ok(Self::Rooms),
             "totem://approvals" => Ok(Self::Approvals),
@@ -550,7 +564,13 @@ impl ResourceUri {
             "totem://schemas" => Ok(Self::Schemas),
             "totem://grants" => Ok(Self::Grants),
             other => {
+                let segment = |prefix| other.strip_prefix(prefix).filter(|v|
+                    !v.trim().is_empty() && v.len() <= 256 && !v.contains(['/', '?', '#'])
+                    && !v.chars().any(char::is_control));
+                if let Some(room) = segment("totem://room/") { return Ok(Self::Room(room.to_owned())); }
+                if let Some(id) = segment("totem://routine/") { return Ok(Self::Routine(id.to_owned())); }
                 if let Some(rest) = other.strip_prefix("totem://device/") {
+                    if let Ok(id) = Uuid::parse_str(rest) { return Ok(Self::DeviceId(id)); }
                     if rest.is_empty() || rest.starts_with('/') {
                         return Err(format!(
                             "There is no resource at \"{}\". Call resources/list to see them.",
@@ -577,6 +597,15 @@ impl ResourceUri {
     /// Canonical URI string for wire notifications and resource responses.
     pub fn as_uri(&self) -> String {
         match self {
+            Self::Status => "totem://home/status".into(),
+            Self::Directory => "totem://home/devices".into(),
+            Self::HomeRoutines => "totem://home/routines".into(),
+            Self::Scenes => "totem://home/scenes".into(),
+            Self::HomeApprovals => "totem://home/approvals".into(),
+            Self::Access => "totem://home/access".into(),
+            Self::Room(name) => format!("totem://room/{name}"),
+            Self::Routine(id) => format!("totem://routine/{id}"),
+            Self::DeviceId(id) => format!("totem://device/{id}"),
             Self::Devices => "totem://devices".to_owned(),
             Self::Rooms => "totem://rooms".to_owned(),
             Self::Approvals => "totem://approvals".to_owned(),
@@ -634,6 +663,7 @@ struct HubState {
 /// Manages active SEP-3415 event streams, MCP resource subscriptions, and the single
 /// shared background hub SSE pump for one stdio session.
 pub struct EventHub {
+    index: McpIndex,
     client: TotemClient,
     out_tx: mpsc::Sender<String>,
     heartbeat_ms: u64,
@@ -642,17 +672,27 @@ pub struct EventHub {
 }
 
 impl EventHub {
-    pub fn new(client: TotemClient, out_tx: mpsc::Sender<String>, heartbeat_ms: u64) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(client: TotemClient, out_tx: mpsc::Sender<String>, heartbeat_ms: u64, index: McpIndex) -> Arc<Self> {
+        let hub = Arc::new(Self {
+            index,
             client,
             out_tx,
             heartbeat_ms: heartbeat_ms.max(MIN_HEARTBEAT_MS),
             state: Mutex::new(HubState::default()),
             wake_pump: Arc::new(Notify::new()),
-        })
+        });
+        hub.start_pump_locked(&mut hub.state.lock().unwrap_or_else(|e| e.into_inner()));
+        hub
     }
 
-    /// Registers a validated `events/stream` subscription, lazily starting the shared SSE pump.
+    pub(crate) fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutdown = true;
+        if let Some(task) = state.pump_handle.take() { task.abort(); }
+        self.index.invalidate(true);
+    }
+
+    /// Registers a validated `events/stream` subscription.
     pub fn register_stream(
         self: &Arc<Self>,
         id: Value,
@@ -702,16 +742,14 @@ impl EventHub {
         Ok(())
     }
 
-    /// Cancels an open `events/stream` by JSON-RPC request id; stops the SSE pump if idle.
+    /// Cancels an open `events/stream` by JSON-RPC request id.
     pub fn cancel_stream(&self, id: &Value) {
         let key = id.to_string();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.streams.remove(&key).is_some() {
-            stop_pump_if_idle_locked(&mut guard);
-        }
+        guard.streams.remove(&key);
     }
 
-    /// Subscribes to `notifications/resources/updated` for `uri`, lazily starting the SSE pump.
+    /// Subscribes to `notifications/resources/updated` for `uri`.
     pub fn subscribe_resource(self: &Arc<Self>, uri: ResourceUri) -> Result<(), (i32, String)> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.shutdown {
@@ -735,12 +773,10 @@ impl EventHub {
         Ok(())
     }
 
-    /// Unsubscribes from `uri`; stops the SSE pump if no event or resource subscriptions remain.
+    /// Unsubscribes from `uri`.
     pub fn unsubscribe_resource(&self, uri: &ResourceUri) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.resources.remove(uri) {
-            stop_pump_if_idle_locked(&mut guard);
-        }
+        guard.resources.remove(uri);
     }
 
     /// Stops all subscriptions and awaits the shared SSE pump exit cleanly on session EOF.
@@ -888,6 +924,7 @@ impl EventHub {
     /// Emits a recoverable `notifications/events/error` to all active streams and marks them
     /// so they receive a fresh `active` (`truncated: true`) when the hub reconnects.
     async fn notify_transient_disconnect(&self, message: &str) -> bool {
+        self.index.invalidate(false);
         let ids: Vec<Value> = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.pump_connected = false;
@@ -923,6 +960,7 @@ impl EventHub {
 
     /// Emits fatal `notifications/events/terminated` to all open streams and clears them.
     async fn terminate_all_streams(&self, message: &str, reason: Option<&str>) {
+        self.index.invalidate(true);
         let ids: Vec<Value> = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.pump_connected = false;
@@ -955,7 +993,7 @@ impl EventHub {
 
     async fn run_sse_pump(self: Arc<Self>, generation: u64, mut stop_rx: watch::Receiver<bool>) {
         let mut backoff_ms = INITIAL_BACKOFF_MS;
-        let mut devices = DeviceCache::default();
+
         let mut approvals = ApprovalCache::default();
         let mut seen_paths: HashSet<String> = HashSet::new();
         let mut reported_outage = false;
@@ -1011,10 +1049,9 @@ impl EventHub {
 
             // Connected to the hub SSE endpoint. Wait briefly for initial Connected frame or first
             // message, refresh the device metadata snapshot, then mark the stream active.
-            devices.refresh(&self.client).await;
-            for path in devices.paths() {
-                seen_paths.insert(path);
-            }
+            let mut devices = self.index.publish(&self.client).await;
+            seen_paths.clear();
+            seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
 
             // Read the leading StreamControl::Connected frame if the hub sends it immediately.
             let initial_frame = tokio::select! {
@@ -1102,6 +1139,9 @@ impl EventHub {
                 tokio::select! {
                     biased;
                     _ = stop_rx.changed() => break 'reconnect,
+                    () = self.index.refresh.notified() => {
+                        devices = self.index.publish(&self.client).await;
+                    }
                     () = self.wake_pump.notified() => {
                         if !self.flush_pending_active().await {
                             out_closed = true;
@@ -1138,6 +1178,8 @@ impl EventHub {
                                 break 'reconnect;
                             }
                             Some(Ok(SseMessage::Control(StreamControl::Lagged { .. }))) => {
+                                self.index.invalidate(false);
+                                devices = self.index.publish(&self.client).await;
                                 if !self.send_lagged_active().await {
                                     out_closed = true;
                                     break 'reconnect;
@@ -1175,7 +1217,7 @@ impl EventHub {
             guard.pump_stop = None;
             guard.pump_handle = None;
             if !guard.shutdown
-                && !out_closed
+                && !out_closed && !self.index.revoked()
                 && (!guard.streams.is_empty() || !guard.resources.is_empty())
             {
                 self.start_pump_locked(&mut guard);
@@ -1185,36 +1227,60 @@ impl EventHub {
 
     fn is_idle(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.shutdown || (guard.streams.is_empty() && guard.resources.is_empty())
+        guard.shutdown || self.index.revoked()
     }
 
     async fn dispatch_frame(
         &self,
         frame: &EventFrame,
-        devices: &mut DeviceCache,
+        devices: &mut Arc<Inventory>,
         approvals: &mut ApprovalCache,
         seen_paths: &mut HashSet<String>,
     ) -> bool {
         let event = &frame.event;
         if !matches!(event.kind, EventKind::Fact) {
+            if matches!(event.kind, EventKind::Response { .. }) && event.path.as_str() == "/adapters/flow"
+                && !matches!(event.schema.family(),"flow.list.response"|"scene.list.response")
+            {
+                let uris = {
+                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    matching_resource_uris(&guard.resources, event, false)
+                };
+                for uri in uris {
+                    if !self.send_notification("notifications/resources/updated",json!({"uri":uri})).await {return false;}
+                }
+            }
             return true;
         }
 
         let path_str = event.path.as_str();
+        if seen_paths.len() >= MAX_DEVICES { seen_paths.clear(); }
         let is_new_path = seen_paths.insert(path_str.to_owned());
+        if event.schema == SchemaName::grant_ask() {
+            if let Ok(ask) = serde_json::from_value::<GrantAskPayload>(event.payload.clone()) {
+                let _ = self.index.asks.send(ask);
+            }
+        }
         let schema_family = event.schema.family();
+
+        if schema_family == "device.health" {
+            self.index.record_health(devices, &event.payload);
+        }
 
         // Refresh device metadata when a new device path appears or naming/rooms change.
         let is_device_meta_update = matches!(schema_family, "name" | "room" | "rooms")
+            || schema_family.starts_with("thing.") || schema_family.starts_with("schema.")
             || schema_family.starts_with("room.")
             || schema_family.starts_with("home.layout");
         if is_device_meta_update
-            || (is_new_path && !is_non_device_path(path_str) && !devices.contains(path_str))
+            || (is_new_path && !is_non_device_path(path_str) && devices.get(path_str).is_none())
         {
-            devices.refresh(&self.client).await;
+            *devices = self.index.publish(&self.client).await;
         }
 
-        let matched_events = classify_event(frame, devices, approvals);
+        let matched_events = if schema_family == "device.health" {
+            Vec::new()
+        } else { classify_event(frame, devices, approvals) };
         let (stream_deliveries, resource_uris) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut deliveries = Vec::new();
@@ -1270,16 +1336,6 @@ impl EventHub {
     }
 }
 
-fn stop_pump_if_idle_locked(guard: &mut HubState) {
-    if guard.streams.is_empty() && guard.resources.is_empty() {
-        guard.pump_running = false;
-        guard.pump_connected = false;
-        if let Some(stop) = guard.pump_stop.take() {
-            let _ = stop.send(true);
-        }
-    }
-}
-
 fn fatal_auth_error(err: &ClientError) -> Option<(&'static str, Option<&str>)> {
     match err {
         ClientError::StreamRevoked { reason } => Some((
@@ -1310,45 +1366,10 @@ struct DeviceMeta {
     kind: String,
 }
 
-#[derive(Default)]
-struct DeviceCache {
-    by_path: HashMap<String, DeviceMeta>,
-}
-
-impl DeviceCache {
-    fn contains(&self, path: &str) -> bool {
-        self.by_path.contains_key(path)
-    }
-
-    fn get(&self, path: &str) -> Option<&DeviceMeta> {
-        self.by_path.get(path)
-    }
-
-    fn paths(&self) -> Vec<String> {
-        self.by_path.keys().cloned().collect()
-    }
-
-    async fn refresh(&mut self, client: &TotemClient) {
-        let Ok(resp) = client.list_devices().await else {
-            return;
-        };
-        let mut next = HashMap::with_capacity(resp.devices.len().min(MAX_DEVICE_CACHE));
-        for device in resp.devices.into_iter().take(MAX_DEVICE_CACHE) {
-            next.insert(
-                device.path.as_str().to_owned(),
-                DeviceMeta {
-                    name: device.name,
-                    room: device.room,
-                    kind: device_kind_str(device.kind),
-                },
-            );
-        }
-        self.by_path = next;
-    }
-
+impl Inventory {
     fn resolve(&self, path: &str, schema: &SchemaName) -> DeviceMeta {
-        if let Some(meta) = self.by_path.get(path) {
-            return meta.clone();
+        if let Some(meta) = self.get(path) {
+            return DeviceMeta { name: meta.name.clone(), room: meta.room.clone(), kind: device_kind_str(meta.kind) };
         }
         DeviceMeta {
             name: name_from_path(path),
@@ -1529,7 +1550,7 @@ fn matches_opt_room(filter: Option<&str>, room: Option<&str>) -> bool {
 
 fn classify_event(
     frame: &EventFrame,
-    devices: &DeviceCache,
+    devices: &Inventory,
     approvals: &mut ApprovalCache,
 ) -> Vec<ClassifiedEvent> {
     let event = &frame.event;
@@ -1852,7 +1873,13 @@ fn matching_resource_uris(
     let mut matched = Vec::new();
     for res in resources {
         let hit = match res {
-            ResourceUri::Devices => is_device_event || family == "name",
+            ResourceUri::Status => is_device_event || family.starts_with("grant.") || family.starts_with("room")
+                || matches!(family,"adapter.health"|"integration.status"|"device.health"|"name"),
+            ResourceUri::Room(_) | ResourceUri::Directory | ResourceUri::Devices => is_device_event
+                || family.starts_with("room") || family.starts_with("home.layout")
+                || matches!(family,"name"|"device.health"|"adapter.health"),
+            ResourceUri::DeviceId(id) => event.thing_id.id == *id || family.starts_with("room")
+                || family.starts_with("home.layout") || family == "device.health",
             ResourceUri::Device(target) => {
                 target.as_str() == path_str && (is_device_event || family == "name")
             }
@@ -1861,12 +1888,12 @@ fn matching_resource_uris(
                     || family.starts_with("room.")
                     || family.starts_with("home.layout")
             }
-            ResourceUri::Approvals => {
+            ResourceUri::HomeApprovals | ResourceUri::Approvals => {
                 event.schema == SchemaName::grant_ask()
                     || event.schema == SchemaName::grant_approved()
                     || event.schema == SchemaName::grant_denied()
             }
-            ResourceUri::Routines => {
+            ResourceUri::HomeRoutines | ResourceUri::Routine(_) | ResourceUri::Routines => {
                 family == "routine.run" || path_str == "/adapters/flow"
             }
             ResourceUri::Integrations => {
@@ -1874,7 +1901,8 @@ fn matching_resource_uris(
             }
             ResourceUri::Paths => is_new_path || family.starts_with("thing."),
             ResourceUri::Schemas => family.starts_with("schema."),
-            ResourceUri::Grants => family.starts_with("grant."),
+            ResourceUri::Access | ResourceUri::Grants => family.starts_with("grant."),
+            ResourceUri::Scenes => family.starts_with("scene.") || path_str == "/adapters/flow",
         };
         if hit {
             matched.push(res.as_uri());

@@ -527,6 +527,10 @@ impl SafetyState {
         clamps
     }
 
+    pub fn active_override(&self, id: ThingId, now_ms: u64) -> Option<HumanOverrideLease> {
+        self.observations.get(&id).and_then(|o| o.lease).filter(|lease| now_ms < lease.expires_at_ms)
+    }
+
     /// No id allocation, suspension, dispatch or debit.
     pub fn plan_actuation(&self, inputs: ActuationInputs<'_>, event: &Event) -> ActuationPlan {
         let id = event.thing_id;
@@ -535,11 +539,7 @@ impl SafetyState {
             hazard: self.hazard(id, inputs.intrinsic),
             gate: ActionGate::Allow,
             rate_remaining: inputs.budget.unwrap_or(Some(0)),
-            active_override: self
-                .observations
-                .get(&id)
-                .and_then(|o| o.lease)
-                .filter(|lease| inputs.now_ms < lease.expires_at_ms),
+            active_override: self.active_override(id, inputs.now_ms),
             now_ms: inputs.now_ms,
             clamps: self.clamps(inputs.schema, id),
         };

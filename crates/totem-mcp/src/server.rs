@@ -17,14 +17,12 @@
 //!   is, and the hub carries that cause's marks into the request; the bus stamps every request
 //!   LLM-derived, so none can approve anything, and the `agent` role never reaches a lock,
 //!   garage door, cover, valve or alarm (decision 0007).
-//! - The `grant.ask@1` watcher mutex is never held across network awaits, so one slow
-//!   stream connect cannot stall unrelated tool calls.
+//! - One scoped SSE stream feeds index, approvals and subscriptions.
 //! - Concurrent JSON-RPC handling with bounded stdin line length and safe invalid-UTF-8 handling.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,13 +31,13 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Semaphore};
 use tokio::task::JoinSet;
 use totem_client::home::control::{self, Action, ArmMode, Count, Setting, ThermostatMode, TimerCommand};
 use totem_client::home::find::{self, Found};
-use totem_client::{clamp_deadline_ms, ClientError, SseMessage, TotemClient};
+use totem_client::{clamp_deadline_ms, ClientError, TotemClient};
 use totem_core::compute_request_payload_hash;
 use totem_protocol::answer::{device_answer_words, effective_kind, kind_of_schema, SlowChange};
 use totem_protocol::{
-    Device, DeviceKind, Event, EventId, EventKind, EventStreamQuery, GrantAskPayload,
+    Device, DeviceKind, Event, EventId, EventKind,
     IntegrationState, Path, PrincipalId, RejectionReason, RequestResponse,
-    SchemaName, StreamControl, SubmitRequestBody,
+    SchemaName, SubmitRequestBody,
 };
 use uuid::Uuid;
 
@@ -47,6 +45,9 @@ use crate::events::{
     event_types_list, parse_event_stream_params, parse_resource_uri_params, EventHub, ResourceUri,
     DEFAULT_HEARTBEAT_MS, EVENTS_EXTENSION_ID, MIN_HEARTBEAT_MS,
 };
+use crate::index::McpIndex;
+pub mod discovery;
+use discovery::{DeviceFilter, McpError, McpErrorCode};
 use crate::jsonrpc::{
     JsonRpcResponse, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
     ERR_METHOD_NOT_FOUND, ERR_PARSE, JSONRPC_VERSION,
@@ -72,9 +73,6 @@ pub const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 64;
 /// Maximum number of claimed `approval_id` entries retained for Ask deduplication.
 const MAX_CLAIMED_ASK_IDS: usize = 1024;
-/// How long `totem_send_request` waits for the SSE `connected` frame naming our principal
-/// before falling back to `GET /v1/grants`.
-const ASK_WATCHER_PRINCIPAL_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long `control_device` waits for an ordinary device. A lock, door, valve or the alarm
 /// gets [`totem_protocol::deadlines::approval_and_confirm_ms`]: it may wait for a person's
 /// approval, and then for the device to confirm it.
@@ -109,11 +107,6 @@ impl std::fmt::Display for AuthRefused {
 }
 
 impl std::error::Error for AuthRefused {}
-
-struct AskWatcherState {
-    active: bool,
-    principal: Option<PrincipalId>,
-}
 
 #[derive(Default)]
 struct ClaimedAsks {
@@ -199,8 +192,8 @@ pub struct McpServer {
     privileged_dev: bool,
     authenticated: tokio::sync::OnceCell<PrincipalId>,
     client: TotemClient,
-    ask_tx: broadcast::Sender<GrantAskPayload>,
-    ask_watcher: Arc<Mutex<AskWatcherState>>,
+    index: McpIndex,
+    raw_pump: tokio::sync::OnceCell<Arc<EventHub>>,
     claimed_asks: Arc<Mutex<ClaimedAsks>>,
     /// The requests in flight that a client may cancel, by their id.
     cancels: Cancels,
@@ -309,6 +302,12 @@ fn echo(text: &str) -> String {
     shown
 }
 
+impl Drop for McpServer {
+    fn drop(&mut self) {
+        if let Some(hub) = self.raw_pump.get() { hub.stop(); }
+    }
+}
+
 impl McpServer {
     /// Creates a new MCP server targeting `base_url` with the given Agent capability token.
     ///
@@ -336,17 +335,13 @@ impl McpServer {
         if token.trim().is_empty() {
             return Err(ClientError::MissingToken);
         }
-        let (ask_tx, _) = broadcast::channel(64);
         Ok(Self {
             client: TotemClient::agent_session(&base_url, token, privileged_dev, raw_bus)?,
             raw_bus,
             privileged_dev,
             authenticated: tokio::sync::OnceCell::new(),
-            ask_tx,
-            ask_watcher: Arc::new(Mutex::new(AskWatcherState {
-                active: false,
-                principal: None,
-            })),
+            index: McpIndex::default(),
+            raw_pump: tokio::sync::OnceCell::new(),
             claimed_asks: Arc::new(Mutex::new(ClaimedAsks::default())),
             cancels: Cancels::default(),
             heartbeat_ms: DEFAULT_HEARTBEAT_MS,
@@ -408,7 +403,7 @@ impl McpServer {
             Ok::<(), std::io::Error>(())
         });
 
-        let event_hub = EventHub::new(self.client.clone(), out_tx.clone(), self.heartbeat_ms);
+        let event_hub = EventHub::new(self.client.clone(), out_tx.clone(), self.heartbeat_ms, self.index.clone());
         let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let mut tasks = JoinSet::new();
 
@@ -486,8 +481,8 @@ impl McpServer {
         }
 
         // Stop the shared SSE pump and wait for all in-flight JSON-RPC requests before closing stdout.
-        event_hub.shutdown().await;
         while tasks.join_next().await.is_some() {}
+        event_hub.shutdown().await;
         // Drop event_hub before out_tx so writer_task observes all senders closed.
         drop(event_hub);
         drop(out_tx);
@@ -653,6 +648,14 @@ impl McpServer {
         if let Err(error) = auth {
             return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, error.to_string(), None));
         }
+        if self.index.revoked() {
+            return DispatchOutcome::Reply(JsonRpcResponse::err(id, -32001, "This assistant’s access has ended.", None));
+        }
+        if event_hub.is_none() && matches!(method, "initialize" | "server/discover" | "tools/call" | "resources/read") {
+            self.raw_pump.get_or_init(|| async {
+                EventHub::new(self.client.clone(), mpsc::channel(1).0, self.heartbeat_ms, self.index.clone())
+            }).await;
+        }
         let modern_request = method == "server/discover" || params_has_modern_envelope(&params);
         if modern_request {
             self.modern_session.store(true, Ordering::Relaxed);
@@ -670,6 +673,14 @@ impl McpServer {
             "resources/list" => match one_page(&params) {
                 Ok(()) => self.handle_resources_list(id),
                 Err(message) => JsonRpcResponse::err(id, ERR_INVALID_PARAMS, message, None),
+            },
+            "resources/templates/list" => match one_page(&params) {
+                Ok(()) => JsonRpcResponse::ok(id,json!({"resourceTemplates":[
+                    {"uriTemplate":"totem://device/{id_or_path}","name":"Device","mimeType":"application/json"},
+                    {"uriTemplate":"totem://room/{room}","name":"Room","mimeType":"application/json"},
+                    {"uriTemplate":"totem://routine/{id}","name":"Routine","mimeType":"application/json"}
+                ]})),
+                Err(message) => JsonRpcResponse::err(id,ERR_INVALID_PARAMS,message,None),
             },
             "resources/read" => self.handle_resources_read(id, params).await,
             "resources/subscribe" => self.handle_resources_subscribe(id, params, event_hub),
@@ -829,100 +840,30 @@ impl McpServer {
             "properties": {},
             "additionalProperties": false
         });
+        let string = json!({"type":"string"});
+        let boolean = json!({"type":"boolean"});
         let mut tools = vec![
-            json!({
-                "name": "hub_status",
-                "description": "Check the home hub: its version, whether each integration (such as Philips Hue or Z-Wave) is working, and how many changes are waiting for a person's approval.",
-                "inputSchema": no_args
-            }),
-            json!({
-                "name": "list_devices",
-                "description": "List the devices in the home: lights, switches, plugs, locks, doors, shades, thermostats, fans, speakers, alarms and sensors. Each has a name, a room (null when it is in no room), its current state in words (for example \"On, 80%\" or \"Locked\") and, under \"can\", the control_device actions it takes. Use this to find a device before changing it, or to answer questions such as whether the front door is locked.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "room": {
-                            "type": "string",
-                            "description": "Only devices in this room, for example \"Kitchen\". \"No room\" lists the devices that are in no room."
-                        }
-                    },
-                    "additionalProperties": false
-                }
-            }),
-            json!({
-                "name": "list_rooms",
-                "description": "List the rooms in the home and how many devices each has.",
-                "inputSchema": no_args
-            }),
-            json!({
-                "name": "control_device",
-                "description": "Change a device: turn it on or off, set brightness, color (set_color), color temperature, temperature, a thermostat's mode (set_mode), position, volume or speed, lock or unlock it, open or close it, arm or disarm an alarm, or identify it (blink or flash it so a person can find it). Numbers, choices, counters and timers that live in the hub can be set (set_value), chosen (choose_option), counted (count_up, count_down, reset_count) and run (start_timer, pause_timer, resume_timer, cancel_timer, finish_timer). Each device in list_devices lists under \"can\" exactly the actions it takes. Some changes need a person's approval: the result then has status \"pending_approval\" and the change waits until a person allows it. Some devices, often locks, doors and the alarm, may be off limits to this assistant: the result then has status \"denied\". Do not repeat a change that is waiting or was refused. Waits up to a minute for the device.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "device": {
-                            "type": "string",
-                            "description": "The device's id from list_devices, its name, or Room/Name"
-                        },
-                        "action": {
-                            "type": "string",
-                            "enum": CONTROL_ACTIONS,
-                            "description": "What to do"
-                        },
-                        "value": {
-                            "type": "number",
-                            "description": "For set_brightness, set_position, set_volume and set_speed: 0 to 100. For set_temperature: degrees Celsius. For set_color_temperature: kelvin. For set_value: the number, within the range list_devices shows. For start_timer: optional seconds to run for."
-                        },
-                        "color": {
-                            "type": "string",
-                            "description": "For set_color: a hex color (such as #FF6A00), rgb(255, 106, 0), or a color name (such as orange, red, blue or warm white)."
-                        },
-                        "option": {
-                            "type": "string",
-                            "description": "For choose_option: one of the device's options from list_devices, or next or previous. For set_mode: heat, cool, auto or off. For set_color: also accepted if color is omitted."
-                        },
-                        "seconds": {
-                            "type": "integer",
-                            "minimum": control::MIN_IDENTIFY_SECS,
-                            "maximum": control::MAX_IDENTIFY_SECS,
-                            "default": control::DEFAULT_IDENTIFY_SECS,
-                            "description": "For identify: optional duration in seconds (1 to 60, default 10)."
-                        }
-                    },
-                    "required": ["device", "action"],
-                    "additionalProperties": false
-                }
-            }),
-            json!({
-                "name": "list_routines",
-                "description": "List the home's routines (automations) and whether each is on.",
-                "inputSchema": no_args
-            }),
-            json!({
-                "name": "list_scenes",
-                "description": "List the home's saved scenes, such as \"Movie night\", and how many devices each sets.",
-                "inputSchema": no_args
-            }),
-            json!({
-                "name": "activate_scene",
-                "description": "Activate a saved scene by its name or id. A scene that changes a lock or door can need a person's approval, like control_device.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "scene": {
-                            "type": "string",
-                            "description": "The scene's name or id from list_scenes"
-                        }
-                    },
-                    "required": ["scene"],
-                    "additionalProperties": false
-                }
-            }),
-            json!({
-                "name": "list_approvals",
-                "description": "List changes waiting for a person's approval, including ones this assistant asked for: the device, the change and when it expires. Only a person can allow or deny them.",
-                "inputSchema": no_args
-            }),
+            json!({"name":"home_status","description":"Rooms, health issues, overrides and pending approvals.","inputSchema":no_args}),
+            json!({"name":"list_devices","description":"Find visible devices. Pass next_cursor as cursor for the next page.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+                    "room":string,"kind":string,"hazard":{"enum":["normal","protected_load","critical"]},
+                    "available":boolean,"has_issue":boolean,"overridden":boolean,"query":string,
+                    "include_actions":boolean,"limit":{"type":"integer","default":40},"cursor":string
+                }}}),
+            json!({"name":"get_device","description":"Inspect a device by id, path, name or Room/Name. Includes action gates and limits.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"device":string},"required":["device"]}}),
+            json!({"name":"control_device","description":"Change one device. Inspect its actions first. Use Celsius for temperature, kelvin for color temperature and percent for levels.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action"],"properties":{
+                    "device":string,"action":{"type":"string","enum":CONTROL_ACTIONS},
+                    "value":{"type":"number"},"option":string,"color":string,
+                    "seconds":{"type":"integer","minimum":control::MIN_IDENTIFY_SECS,
+                        "maximum":control::MAX_IDENTIFY_SECS,"default":control::DEFAULT_IDENTIFY_SECS}
+                }}}),
+            json!({"name":"list_routines","description":"List routines and whether they are enabled.","inputSchema":no_args}),
+            json!({"name":"list_scenes","description":"List saved scenes and their device counts.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean}}}),
+            json!({"name":"activate_scene","description":"Activate a saved scene by id or name.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"scene":string},"required":["scene"]}}),
             json!({
                 "name": "list_technical_paths",
                 "description": "Advanced: list the technical paths and message types of everything this assistant may see. Prefer list_devices.",
@@ -1029,7 +970,8 @@ impl McpServer {
             return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "This tool is unavailable. Call tools/list.", None);
         }
         match name {
-            "hub_status" => self.exec_hub_status(id).await,
+            "home_status" | "hub_status" => self.exec_hub_status(id).await,
+            "get_device" => self.exec_get_device(id, args).await,
             "list_devices" => self.exec_list_devices(id, args).await,
             "list_rooms" => match self.client.list_rooms().await {
                 Ok(resp) => JsonRpcResponse::ok(id, tool_ok(&resp)),
@@ -1037,7 +979,7 @@ impl McpServer {
             },
             "control_device" => self.exec_control_device(id, args).await,
             "list_routines" => self.exec_list_routines(id).await,
-            "list_scenes" => self.exec_list_scenes(id).await,
+            "list_scenes" => self.exec_list_scenes(id, args).await,
             "activate_scene" => self.exec_activate_scene(id, args).await,
             "list_approvals" => self.exec_list_approvals(id).await,
             "list_technical_paths" => match self.client.list_paths().await {
@@ -1187,8 +1129,9 @@ impl McpServer {
 
         // Ensure the SSE watcher for `grant.ask@1` is connected and resolve our
         // exact authenticated principal before submitting the request.
-        let my_principal = self.ensure_ask_watcher().await;
-        let mut ask_rx = self.ask_tx.subscribe();
+        if let Err(err) = self.index.read(false).await { return Sent::from_error(err); }
+        let my_principal = self.authenticated.get().cloned();
+        let mut ask_rx = self.index.asks.subscribe();
 
         let request_payload = payload;
         let body = SubmitRequestBody {
@@ -1259,31 +1202,30 @@ impl McpServer {
     }
 
     async fn exec_hub_status(&self, id: Value) -> JsonRpcResponse {
-        let hub = match self.client.hub().await {
-            Ok(hub) => hub,
+        let (hub, integrations, waiting, rooms, inventory) = match tokio::try_join!(
+            self.client.hub(), self.client.list_integrations(), self.client.list_approvals(),
+            self.client.list_rooms(), self.index.read(true)
+        ) {
+            Ok(data) => data,
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
-        let integrations = match self.client.list_integrations().await {
-            Ok(list) => list.integrations,
-            Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
-        };
-        let waiting = match self.client.list_approvals().await {
-            Ok(list) => list.approvals.len(),
-            Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
-        };
+        let integrations = integrations.integrations;
         let not_working = integrations
             .iter()
             .filter(|i| matches!(i.state, IntegrationState::Failed | IntegrationState::Retrying))
             .count();
         let mut body = json!({
             "hub": { "name": hub.name, "version": hub.version },
+            "hub_name":hub.name,"hub_version":hub.version,
             "status": if not_working == 0 { "ok" } else { "something needs attention" },
-            "integrations": integrations.iter().map(|i| json!({
+            "integration_count":integrations.len(),
+            "integrations": integrations.iter().take(16).map(|i| json!({
                 "name": i.name,
                 "state": i.state,
-                "message": i.message,
+                "offline_devices":inventory.devices.iter().filter(|d| d.integration == i.id && !d.available).count(),
             })).collect::<Vec<_>>(),
-            "approvals_waiting": waiting,
+            "approvals_waiting": waiting.approvals.len(),
+            "pending_approvals":waiting.approvals.iter().take(5).map(discovery::approval).collect::<Vec<_>>(),
         });
         // The hub shows integrations by name only to people who manage them. Its public
         // health still counts them, so an empty list is never passed off as "none".
@@ -1302,109 +1244,66 @@ impl McpServer {
                 }
             }
         }
+        inventory.digest(&rooms.rooms, &mut body);
         JsonRpcResponse::ok(id, tool_ok(&body))
     }
 
     /// Resolves the friendly name and kind of a device targeted by `send_device_request`,
     /// falling back to the path words and schema-inferred kind if the device is not listed.
     async fn target_name_and_kind(&self, path: &Path, schema: &SchemaName) -> (String, DeviceKind) {
-        if let Ok(list) = self.client.list_devices().await {
-            if let Some(device) = list.devices.into_iter().find(|d| d.path == *path) {
-                return (device.name, effective_kind(device.kind, schema.as_str()));
+        if let Ok(list) = self.index.read(false).await {
+            if let Some(device) = list.get(path.as_str()) {
+                return (device.name.clone(), effective_kind(device.kind, schema.as_str()));
             }
         }
         (device_words(path), kind_of_schema(schema.as_str()))
     }
 
-    /// The hub evaluates grants, classification, leases and budgets. Keep
-    /// declared schemas for planning, and advertise only effective actions.
-    async fn devices_with_records(&self) -> Result<Vec<(Device, Vec<String>, Vec<String>)>, ClientError> {
-        use totem_core::safety::ActionGate;
-        let inventory = self.client.device_policies().await?;
-        let mut policies: std::collections::HashMap<_, _> = inventory.policies.into_iter()
-            .map(|policy| (policy.id, policy.commands)).collect();
-        Ok(inventory.devices.into_iter().map(|device| {
-            let mut accepted = Vec::new();
-            let mut available = Vec::new();
-            for command in policies.remove(&device.id).unwrap_or_default() {
-                let name = command.schema.as_str().to_owned();
-                if matches!(command.plan.gate, ActionGate::Allow | ActionGate::Ask { explicit: false, .. }) {
-                    available.push(name.clone());
-                }
-                accepted.push(name);
-            }
-            (device, accepted, available)
-        }).collect())
-    }
-
     async fn exec_list_devices(&self, id: Value, args: Value) -> JsonRpcResponse {
-        let room = match args.get("room") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(raw)) => Some(raw.clone()),
-            Some(_) => {
-                return JsonRpcResponse::err(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "The room must be a room's name in words, for example \"Kitchen\".",
-                    None,
-                );
-            }
+        let Ok(mut filter) = serde_json::from_value::<DeviceFilter>(args) else {
+            return JsonRpcResponse::ok(id, tool_error(&json!({"status":"invalid_arguments","message":"Check the device filter names and values."})));
         };
-        let mut room = room;
-        if let Some(asked) = room.clone().filter(|r| find::normalize(r) != "no room") {
-            match self.client.list_rooms().await {
-                Ok(rooms) => match find::find_room(&rooms.rooms, &asked) {
-                    Found::One(found) => room = Some(found.name.clone()),
-                    Found::Many(_) => {}
-                    Found::None(close) => {
-                        let names: Vec<String> = close.iter().map(|r| r.name.clone()).collect();
-                        return JsonRpcResponse::ok(
-                            id,
-                            tool_error(&json!({
-                                "status": "unknown_room",
-                                "message": format!(
-                                    "No room is called \"{asked}\". Call list_rooms to see the rooms."
-                                ),
-                                "did_you_mean": names,
-                            })),
-                        );
-                    }
-                },
-                Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
+        if let Some(asked) = filter.room.as_ref().filter(|s|find::normalize(s) != "no room") {
+            if asked.len() > 512 {
+                return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a shorter room name.", None);
+            }
+            let rooms = match self.client.list_rooms().await {
+                Ok(list) => list.rooms,
+                Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
+            };
+            match find::find_room(&rooms,asked) {
+                Found::One(room) => filter.room = Some(room.name.clone()),
+                Found::Many(close) | Found::None(close) => {
+                    let mut err = McpError::new(McpErrorCode::UnknownRoom, "Choose a room by name or id from home_status.".into());
+                    err.did_you_mean = close.iter().take(5).map(|r|discovery::CandidateSuggestion {
+                        id:r.id.clone(),label:echo(&r.name),
+                    }).collect();
+                    return JsonRpcResponse::ok(id, tool_error(&err));
+                }
             }
         }
-        let room = room.map(|r| find::normalize(&r)).filter(|r| !r.is_empty());
-        let devices = match self.devices_with_records().await {
-            Ok(list) => list,
-            Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
+        let result = match self.index.read(true).await {
+            Ok(inventory) => match inventory.page(&filter) {
+                Ok(page) => tool_ok(&page),
+                Err(err) => tool_error(&err),
+            },
+            Err(err) => self.client_err(&err),
         };
-        let list: Vec<Value> = devices
-            .iter()
-            .filter(|(d, _, _)| {
-                room.as_ref().is_none_or(|r| {
-                    // A room by name or id; "No room" lists the devices in none.
-                    match (d.room.as_deref(), d.room_id.as_deref()) {
-                        (Some(name), id) => {
-                            find::normalize(name) == *r || id.is_some_and(|id| find::normalize(id) == *r)
-                        }
-                        (None, _) => r == "no room",
-                    }
-                })
-            })
-            .map(|(d, _, allowed_accepted)| {
-                json!({
-                    "id": d.id,
-                    "name": d.name,
-                    "room": d.room,
-                    "kind": d.kind,
-                    "state": d.summary,
-                    "available": d.available,
-                    "can": can_do(d, allowed_accepted),
-                    "details": d.state,
-                })
-            })
-            .collect();
-        JsonRpcResponse::ok(id, tool_ok(&json!({ "devices": list })))
+        JsonRpcResponse::ok(id,result)
+    }
+
+    async fn exec_get_device(&self, id: Value, args: Value) -> JsonRpcResponse {
+        let Some(query) = args.get("device").and_then(Value::as_str).filter(|_|args.as_object().is_some_and(|m|m.len()==1)) else {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a device id, path or name.", None);
+        };
+        let result = match self.index.read(true).await {
+            Ok(inventory) => match discovery::resolve(&inventory.devices, query) {
+                Ok(d) => tool_ok(&inventory.detail(d)),
+                Err(err) => tool_error(&err),
+            },
+            Err(err) => self.client_err(&err),
+        };
+        JsonRpcResponse::ok(id,result)
     }
 
     async fn exec_control_device(&self, id: Value, args: Value) -> JsonRpcResponse {
@@ -1434,63 +1333,23 @@ impl McpServer {
                 );
             }
         };
-        let devices = match self.devices_with_records().await {
+        let mut inventory = match self.index.read(false).await {
             Ok(list) => list,
             Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
         };
-        let only: Vec<Device> = devices.iter().map(|(d, _, _)| d.clone()).collect();
-        let found = match find::find_device(&only, &parsed.device) {
-            // A device found by its room and name can still share that exact name with a
-            // device in no room, whose full label is the bare name: that is two devices.
-            Found::One(device) => {
-                let same_name = same_named(&only, device, &parsed.device);
-                if same_name.len() > 1 {
-                    Found::Many(same_name)
-                } else {
-                    Found::One(device)
-                }
-            }
-            other => other,
+        if matches!(discovery::resolve(&inventory.devices, &parsed.device), Err(McpError {code:McpErrorCode::UnknownDevice, ..})) {
+            inventory = match self.index.read(true).await {
+                Ok(list) => list,
+                Err(err) => return JsonRpcResponse::ok(id, self.client_err(&err)),
+            };
+        }
+        let only = &inventory.devices;
+        let device = match discovery::resolve(only, &parsed.device) {
+            Ok(device) => device.clone(),
+            Err(error) => return JsonRpcResponse::ok(id,tool_error(&error)),
         };
-        let device = match found {
-            Found::One(device) => device.clone(),
-            Found::Many(list) => {
-                let labels: Vec<Value> = list
-                    .iter()
-                    .map(|d| json!({ "name": find::label(d), "id": d.id }))
-                    .collect();
-                return JsonRpcResponse::ok(
-                    id,
-                    tool_error(&json!({
-                        "status": "ambiguous_device",
-                        "message": format!(
-                            "\"{}\" could be more than one device. Use one of these names, or the device id from list_devices.",
-                            parsed.device
-                        ),
-                        "candidates": labels,
-                    })),
-                );
-            }
-            Found::None(close) => {
-                let labels: Vec<String> = close.iter().map(|d| find::label(d)).collect();
-                return JsonRpcResponse::ok(
-                    id,
-                    tool_error(&json!({
-                        "status": "unknown_device",
-                        "message": format!(
-                            "No device is called \"{}\". Call list_devices to see the devices.",
-                            parsed.device
-                        ),
-                        "did_you_mean": labels,
-                    })),
-                );
-            }
-        };
-        let (accepted, available) = devices
-            .iter()
-            .find(|(d, _, _)| d.id == device.id)
-            .map(|(_, a, allowed)| (a.clone(), allowed.clone()))
-            .unwrap_or_default();
+        let accepted = inventory.schemas(&device, false);
+        let available = inventory.schemas(&device, true);
         let done_words = control::done_words(&action);
         let plan = match control::plan(&device, &accepted, action) {
             Ok(plan) => plan,
@@ -1706,29 +1565,49 @@ impl McpServer {
     /// Names devices by path: the name the hub has for it now, else words from its path (a
     /// device no longer in the hub has no name there).
     async fn device_namer(&self) -> impl Fn(&str) -> String {
-        let devices = self.client.list_devices().await.map(|list| list.devices).unwrap_or_default();
+        let inventory = self.index.read(false).await.unwrap_or_default();
         move |path: &str| {
-            devices
-                .iter()
-                .find(|device| device.path.as_str() == path)
+            inventory.get(path)
                 .map(|device| device.name.clone())
                 .unwrap_or_else(|| name_from_path(path))
         }
     }
 
-    async fn exec_list_scenes(&self, id: Value) -> JsonRpcResponse {
+    async fn exec_list_scenes(&self, id: Value, args: Value) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SceneFilter { room: Option<String>, #[serde(default)] include_members: bool }
+        let Ok(filter) = serde_json::from_value::<SceneFilter>(args) else {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a room name and a boolean include_members.", None);
+        };
+        let inventory = match self.index.read(false).await {
+            Ok(list) => list,
+            Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
+        };
         let (scenes, gone) = match self.scenes().await {
             Ok(found) => found,
             Err(result) => return JsonRpcResponse::ok(id, result),
         };
         let list: Vec<Value> = scenes
             .iter()
+            .filter(|s| filter.room.as_deref().is_none_or(|room| {
+                s["entries"].as_array().into_iter().flatten().any(|entry|
+                    entry["target_path"].as_str().and_then(|p|inventory.get(p)).is_some_and(|d|
+                        [d.room.as_deref(), d.room_id.as_deref()].into_iter().flatten()
+                            .any(|r|find::normalize(r)==find::normalize(room))))
+            }))
             .map(|s| {
                 let mut item = json!({
                     "id": s.get("id"),
                     "name": display_name(s),
                     "devices": scene_devices(s),
                 });
+                if filter.include_members {
+                    item["members"] = Value::Array(s["entries"].as_array().into_iter().flatten().filter_map(|entry| {
+                        let device = inventory.get(entry["target_path"].as_str()?)?;
+                        Some(json!({"id":device.id,"name":device.name,"schema":entry["schema"],"settings":entry["payload"]}))
+                    }).collect());
+                }
                 let missing = gone_paths(&gone, s);
                 if !missing.is_empty() {
                     let names: Vec<String> = missing.iter().map(|path| name_from_path(path)).collect();
@@ -1797,134 +1676,19 @@ impl McpServer {
             // Words only: never the correlation id, payload hash or payload that answering
             // needs. Only a person answers approvals.
             Ok(list) => {
-                let approvals: Vec<Value> = list
-                    .approvals
-                    .iter()
-                    .map(|a| {
-                        json!({
-                            "approval_id": a.id,
-                            "device": a.device_name,
-                            "change": a.change.clone().unwrap_or_else(|| a.action.clone()),
-                            "requested_by": a.requested_by,
-                            "reason": a.reason,
-                            "expires_ms": a.expires_ms,
-                        })
-                    })
-                    .collect();
+                let approvals: Vec<_> = list.approvals.iter().map(discovery::approval).collect();
                 JsonRpcResponse::ok(id, tool_ok(&json!({ "approvals": approvals })))
             }
             Err(err) => JsonRpcResponse::ok(id, self.client_err(&err)),
         }
     }
 
-    /// Connects (once) the `grant.ask@1` SSE watcher and returns this session's principal.
-    ///
-    /// The watcher mutex is **never** held across a network await: a slow or hung server
-    /// would otherwise serialize every in-flight `totem_send_request` behind it. Losing a
-    /// concurrent start race simply drops the redundant stream.
-    async fn ensure_ask_watcher(&self) -> Option<PrincipalId> {
-        // Fast path: an active watcher with a known principal needs no I/O at all.
-        {
-            let guard = self.ask_watcher.lock().await;
-            if guard.active && guard.principal.is_some() {
-                return guard.principal.clone();
-            }
-        }
-
-        let ask_query = EventStreamQuery {
-            path_glob: Some("/system/bus".to_string()),
-            schema: Some("grant.ask@1".to_string()),
-            delivery: Some("latest".to_string()),
-            capacity: Some(64),
-            include_retained: Some(false),
-        };
-
-        // Connect and read the `connected` control frame with no lock held.
-        let opened = match self.client.watch_events(&ask_query).await {
-            Ok(mut stream) => {
-                let discovered_principal = match tokio::time::timeout(
-                    ASK_WATCHER_PRINCIPAL_TIMEOUT,
-                    stream.next_message(),
-                )
-                .await
-                {
-                    Ok(Some(Ok(SseMessage::Control(StreamControl::Connected {
-                        principal,
-                        ..
-                    })))) => Some(principal),
-                    _ => None,
-                };
-                Some((stream, discovered_principal))
-            }
-            Err(_) => None,
-        };
-
-        let mut stream_to_spawn = None;
-        let principal = {
-            let mut guard = self.ask_watcher.lock().await;
-            if let Some((stream, discovered_principal)) = opened {
-                if guard.active {
-                    // Another concurrent caller already started a watcher while we were
-                    // connecting: drop the duplicate subscription and reuse theirs.
-                    drop(stream);
-                } else {
-                    guard.active = true;
-                    if discovered_principal.is_some() {
-                        guard.principal = discovered_principal;
-                    }
-                    stream_to_spawn = Some(stream);
-                }
-            }
-            guard.principal.clone()
-        };
-
-        if let Some(mut stream) = stream_to_spawn {
-            let ask_tx = self.ask_tx.clone();
-            let watcher_state = Arc::clone(&self.ask_watcher);
-            tokio::spawn(async move {
-                while let Some(item) = stream.next_message().await {
-                    match item {
-                        Ok(SseMessage::Event(frame)) => {
-                            if frame.event.schema == SchemaName::grant_ask() {
-                                if let Ok(ask) =
-                                    serde_json::from_value::<GrantAskPayload>(frame.event.payload)
-                                {
-                                    let _ = ask_tx.send(ask);
-                                }
-                            }
-                        }
-                        Ok(SseMessage::Control(StreamControl::Revoked { .. })) | Err(_) => {
-                            break;
-                        }
-                        Ok(SseMessage::Control(_)) => {}
-                    }
-                }
-                let mut st = watcher_state.lock().await;
-                st.active = false;
-            });
-        }
-
-        if principal.is_some() {
-            return principal;
-        }
-
-        // If the principal was not learned from SSE Connected, resolve it authoritatively
-        // from /v1/grants — again with no lock held across the request.
-        if let Ok(grants) = self.client.list_grants().await {
-            let mut guard = self.ask_watcher.lock().await;
-            if guard.principal.is_none() {
-                guard.principal = Some(grants.principal.clone());
-            }
-            return guard.principal.clone();
-        }
-        None
-    }
-
     fn handle_resources_list(&self, id: Value) -> JsonRpcResponse {
         let resources: Vec<_> = [
-            (ResourceUri::Devices, "Devices"), (ResourceUri::Rooms, "Rooms"),
-            (ResourceUri::Approvals, "Pending approvals"), (ResourceUri::Routines, "Routines"),
-            (ResourceUri::Integrations, "Integrations"), (ResourceUri::Paths, "Technical paths"),
+            (ResourceUri::Status,"Home status"),(ResourceUri::Directory,"Devices"),
+            (ResourceUri::HomeApprovals,"Pending approvals"),(ResourceUri::HomeRoutines,"Routines"),
+            (ResourceUri::Scenes,"Scenes"),(ResourceUri::Access,"Assistant access"),
+            (ResourceUri::Paths,"Technical paths"),
             (ResourceUri::Schemas, "Message types"), (ResourceUri::Grants, "Access rules")
         ].into_iter().filter(|(uri, _)| self.resource_enabled(uri))
             .map(|(uri, name)| json!({"uri":uri.as_uri(),"name":name,"mimeType":"application/json"})).collect();
@@ -1943,86 +1707,91 @@ impl McpServer {
         };
         let uri_str = parsed.as_uri();
 
-        fn pretty<T: serde::Serialize>(value: T) -> Result<String, ClientError> {
-            Ok(json_text(&value))
-        }
-        let result_json = match parsed {
-            ResourceUri::Devices => self.client.list_devices().await.and_then(pretty),
-            ResourceUri::Rooms => self.client.list_rooms().await.and_then(pretty),
-            ResourceUri::Approvals => self.client.list_approvals().await.and_then(pretty),
-            ResourceUri::Integrations => self.client.list_integrations().await.and_then(pretty),
-            ResourceUri::Paths => self.client.list_paths().await.and_then(pretty),
-            ResourceUri::Schemas => self.client.list_schemas().await.and_then(pretty),
-            ResourceUri::Grants => self.client.list_grants().await.and_then(pretty),
-            ResourceUri::Routines => match self.manage(ROUTINE_LIST, json!({}), "Routines").await {
-                Ok(payload) => {
-                    let list: Vec<Value> = payload
-                        .get("flows")
-                        .and_then(Value::as_array)
-                        .map(|flows| {
-                            flows
-                                .iter()
-                                .map(|f| {
-                                    json!({
-                                        "id": f.get("id"),
-                                        "name": display_name(f),
-                                        "on": f.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    pretty(json!({ "routines": list }))
-                }
-                Err(_) => pretty(json!({ "routines": [] })),
-            },
-            ResourceUri::Device(target_path) => match self.client.list_devices().await {
-                Ok(resp) => match resp.devices.into_iter().find(|d| d.path == target_path) {
-                    Some(device) => pretty(device),
-                    None => {
-                        return JsonRpcResponse::err(
-                            id,
-                            ERR_INVALID_PARAMS,
-                            format!(
-                                "There is no device at \"{}\". Call list_devices to see them.",
-                                echo(target_path.as_str())
-                            ),
-                            None,
-                        );
-                    }
-                },
-                Err(err) => Err(err),
-            },
-        };
-
-        match result_json {
-            Ok(text) => JsonRpcResponse::ok(
-                id,
-                json!({
-                    "contents": [
-                        {
-                            "uri": uri_str,
-                            "mimeType": "application/json",
-                            "text": text
-                        }
-                    ]
-                }),
-            ),
-            Err(err) => {
-                let problem = tool_client_err(&err, self.client.base_url());
-                let message = problem["content"][0]["text"]
-                    .as_str()
-                    .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                    .and_then(|v| v["message"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "The hub could not be read.".to_owned());
-                JsonRpcResponse::err(
-                    id,
-                    ERR_INTERNAL,
-                    format!("Couldn't read {uri_str}: {message}"),
-                    None,
-                )
+        let body = match parsed {
+            ResourceUri::Status => self.exec_hub_status(id.clone()).await,
+            ResourceUri::Directory | ResourceUri::Devices => self.exec_list_devices(id.clone(),json!({})).await,
+            ResourceUri::HomeApprovals | ResourceUri::Approvals => self.exec_list_approvals(id.clone()).await,
+            ResourceUri::HomeRoutines | ResourceUri::Routines => self.exec_list_routines(id.clone()).await,
+            ResourceUri::Scenes => self.exec_list_scenes(id.clone(),json!({"include_members":true})).await,
+            ResourceUri::Room(name) => {
+                let Ok((inventory, rooms)) = tokio::try_join!(self.index.read(true),self.client.list_rooms()) else {
+                    return JsonRpcResponse::err(id, ERR_INTERNAL, "The room could not be read.",None);
+                };
+                let Found::One(room) = find::find_room(&rooms.rooms,&name) else {
+                    return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Choose one room from home_status.",None);
+                };
+                let filter = DeviceFilter {room:Some(room.name.clone()),..Default::default()};
+                let Ok(page) = inventory.page(&filter) else {
+                    return JsonRpcResponse::err(id,ERR_INTERNAL,"The room is too large to display.",None);
+                };
+                JsonRpcResponse::ok(id.clone(),tool_ok(&json!({"room":inventory.room(room),"devices":page})))
             }
+            ResourceUri::Routine(wanted) => {
+                let Ok(data) = self.manage(ROUTINE_LIST,json!({}),"Routines").await else {
+                    return JsonRpcResponse::err(id,ERR_INTERNAL,"The routines could not be read.",None);
+                };
+                let Some(spec) = data["flows"].as_array().into_iter().flatten().find(|f|f["id"]==wanted) else {
+                    return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Choose a routine from list_routines.",None);
+                };
+                JsonRpcResponse::ok(id.clone(),tool_ok(&json!({"spec":spec,"last_run":data["runs"][&wanted]})))
+            }
+            ResourceUri::Device(_) | ResourceUri::DeviceId(_) => {
+                let Ok(inventory) = self.index.read(true).await else {
+                    return JsonRpcResponse::err(id,ERR_INTERNAL,"The device could not be read.",None);
+                };
+                let device = inventory.devices.iter().find(|d| match &parsed {
+                    ResourceUri::Device(path) => d.path == *path,
+                    ResourceUri::DeviceId(id) => d.id == *id,
+                    _ => false,
+                });
+                let Some(d) = device else {
+                    return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Choose a device from list_devices.",None);
+                };
+                JsonRpcResponse::ok(id.clone(),tool_ok(&inventory.detail(d)))
+            }
+            ResourceUri::Access => {
+                let Ok((access,inventory)) = tokio::try_join!(self.client.list_grants(),self.index.read(true)) else {
+                    return JsonRpcResponse::err(id,ERR_INTERNAL,"The assistant's access could not be read.",None);
+                };
+                let mut gates = std::collections::BTreeSet::new();
+                let mut budget = None;
+                for d in &inventory.devices {
+                    for command in inventory.commands(d) {
+                        let plan = &command.plan;
+                        if let Some(left) = plan.rate_remaining {
+                            budget = Some(budget.map_or(left, |n:u32|n.min(left)));
+                        }
+                        let gate = match plan.gate {
+                            totem_core::safety::ActionGate::Allow => "allow",
+                            totem_core::safety::ActionGate::Ask {..} => "ask",
+                            totem_core::safety::ActionGate::Refuse {..} => "refuse",
+                        };
+                        gates.insert((plan.hazard,gate));
+                    }
+                }
+                let matrix:Vec<_> = gates.into_iter().map(|(hazard,gate)|json!({"hazard":hazard,"gate":gate})).collect();
+                JsonRpcResponse::ok(id.clone(),tool_ok(&json!({"role":access.role,"kind":access.kind,
+                    "subscriber_class":access.subscriber_class,"critical_rule":access.critical_rule,
+                    "grants":access.grants,"visible_gates":matrix,"rate_remaining":budget})))
+            }
+            other => {
+                let result = match other {
+                    ResourceUri::Rooms => self.client.list_rooms().await.map(|x|tool_ok(&x)),
+                    ResourceUri::Integrations => self.client.list_integrations().await.map(|x|tool_ok(&x)),
+                    ResourceUri::Paths => self.client.list_paths().await.map(|x|tool_ok(&x)),
+                    ResourceUri::Schemas => self.client.list_schemas().await.map(|x|tool_ok(&x)),
+                    ResourceUri::Grants => self.client.list_grants().await.map(|x|tool_ok(&x)),
+                    _ => unreachable!(),
+                };
+                JsonRpcResponse::ok(id.clone(),result.unwrap_or_else(|err|self.client_err(&err)))
+            }
+        };
+        let Some(result) = body.result else { return body };
+        if result["isError"] == true {
+            return JsonRpcResponse::err(id,ERR_INTERNAL,"The requested home resource is unavailable.",None);
         }
+        JsonRpcResponse::ok(id,json!({"contents":[{"uri":uri_str,"mimeType":"application/json",
+            "text":result["content"][0]["text"]}]}))
     }
 }
 
@@ -2718,7 +2487,7 @@ fn worker_stopped() -> Value {
 /// or reorder what is shown (direction overrides, zero-width joiners, line separators) are
 /// escaped too, so none of them can hide or rearrange what an answer says.
 fn json_text<T: serde::Serialize>(value: &T) -> String {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     if !text.chars().any(hides_or_reorders) {
         return text;
     }
@@ -2753,7 +2522,25 @@ fn tool_ok<T: serde::Serialize>(value: &T) -> Value {
 }
 
 fn tool_error<T: serde::Serialize>(value: &T) -> Value {
-    let text = json_text(value);
+    let mut body = json!(value);
+    if body.get("status").is_none() { body["status"] = body["code"].clone(); }
+    if body.get("code").is_none() {
+        let code = match body["status"].as_str().unwrap_or_default() {
+            "not_supported" => McpErrorCode::UnsupportedActionForDevice,
+            "invalid_action" | "invalid_arguments" => McpErrorCode::InvalidArguments,
+            "out_of_range" | "invalid_payload" => McpErrorCode::ValueOutOfClampedRange,
+            "rate_limited" => McpErrorCode::RateLimited,
+            "unknown_scene" => McpErrorCode::UnknownScene,
+            "unavailable" | "hub_unavailable" | "hub_unreachable" | "client_error" | "connection_failed" => McpErrorCode::HubUnavailable,
+            _ => McpErrorCode::Refused,
+        };
+        body["code"] = json!(code);
+        body["next_action"] = json!(McpError::new(code,String::new()).next_action);
+    }
+    if body["status"] == "ambiguous_device" {
+        body["candidates"] = body["did_you_mean"].clone();
+    }
+    let text = json_text(&body);
     json!({
         "content": [
             { "type": "text", "text": text }

@@ -827,13 +827,23 @@ async fn resource_subscribe_emits_updates_and_unsubscribe_stops_them() {
         .await;
     assert_eq!(sub2["result"], json!({}));
 
-    // Give the shared SSE pump a brief moment to complete handshake with the hub.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let detail = format!("totem://device/{}", lamp.id);
+    let extra = ["totem://home/status","totem://home/devices",detail.as_str(),"totem://room/kitchen"];
+    for (n,uri) in extra.iter().enumerate() {
+        let reply = session.ask(json!({"jsonrpc":"2.0","id":10+n,"method":"resources/subscribe","params":{"uri":uri}})).await;
+        assert_eq!(reply["result"],json!({}));
+    }
+    let templates = session.ask(json!({"jsonrpc":"2.0","id":20,"method":"resources/templates/list"})).await;
+    assert_eq!(templates["result"]["resourceTemplates"].as_array().unwrap().len(),3);
+    // A directory read synchronizes with the shared SSE pump.
+    let reply = session.ask(json!({"jsonrpc":"2.0","id":21,"method":"resources/read","params":{"uri":"totem://home/devices"}})).await;
+    let directory:Value = serde_json::from_str(reply["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(directory["items"][0]["id"],json!(lamp.id));
 
     hub.emit_fact(lamp, "/home/kitchen/lamp", "switch@1", json!({ "on": true }));
 
     let mut updated_uris = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..6 {
         let msg = session
             .wait_for("notifications/resources/updated", |m| {
                 m["method"] == "notifications/resources/updated"
@@ -842,13 +852,17 @@ async fn resource_subscribe_emits_updates_and_unsubscribe_stops_them() {
         updated_uris.push(msg["params"]["uri"].as_str().unwrap().to_owned());
     }
     updated_uris.sort();
-    assert_eq!(
-        updated_uris,
-        vec![
-            "totem://device/home/kitchen/lamp".to_owned(),
-            "totem://devices".to_owned(),
-        ]
-    );
+    let mut wanted = vec!["totem://device/home/kitchen/lamp","totem://devices"];
+    wanted.extend(extra);
+    wanted.sort();
+    assert_eq!(updated_uris,wanted);
+    for (n,uri) in extra.iter().enumerate() {
+        let reply = session.ask(json!({"jsonrpc":"2.0","id":30+n,"method":"resources/unsubscribe","params":{"uri":uri}})).await;
+        assert_eq!(reply["result"],json!({}));
+    }
+    let reply = session.ask(json!({"jsonrpc":"2.0","id":40,"method":"resources/read","params":{"uri":detail}})).await;
+    let state:Value = serde_json::from_str(reply["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(state["attributes"]["on"],true);
 
     // Unsubscribe from both resources.
     let unsub1 = session
