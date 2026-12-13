@@ -7,7 +7,7 @@ use tokio::time::Instant;
 const CAPACITY: usize = 2048;
 const BYTE_LIMIT: usize = totem_client::MAX_HTTP_RESPONSE_BYTES;
 
-pub(super) struct Replay {
+pub(crate) struct Replay {
     epoch: u64,
     seq: u64,
     entries: VecDeque<Entry>,
@@ -23,17 +23,26 @@ struct Entry {
 
 impl Default for Replay {
     fn default() -> Self {
+        // The random half distinguishes feeds even within one millisecond.
+        Self::new(Uuid::now_v7().as_u64_pair().1)
+    }
+}
+
+impl Replay {
+    pub(super) fn new(epoch: u64) -> Self {
         Self {
-            // The random half distinguishes feeds even within one millisecond.
-            epoch: Uuid::now_v7().as_u64_pair().1,
+            epoch,
             seq: 0,
             entries: VecDeque::new(),
             bytes: 0,
         }
     }
-}
 
-impl Replay {
+    #[cfg(test)]
+    pub(crate) fn bounded(&self) -> bool {
+        self.entries.len() <= CAPACITY && self.bytes <= BYTE_LIMIT
+    }
+
     pub(super) fn head(&self) -> String {
         format!("{:x}:{:08x}", self.epoch, self.seq)
     }
@@ -167,7 +176,7 @@ impl EventHub {
 
     /// No live append can interleave activation and catch-up: the same pump
     /// owns both. Reuse the original projection and the live filter matcher.
-    pub(super) async fn flush_pending_active(&self, replay: &Replay) -> bool {
+    pub(crate) async fn flush_pending_active(&self, replay: &Replay) -> bool {
         let pending: Vec<_> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state

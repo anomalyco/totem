@@ -328,6 +328,11 @@ impl McpIndex {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn refreshing(&self) -> bool {
+        matches!(&**self.state.borrow(), State::Refreshing(_))
+    }
+
     pub fn revoked(&self) -> bool {
         matches!(&**self.state.borrow(), State::Revoked)
     }

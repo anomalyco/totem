@@ -64,7 +64,7 @@ const LIVE_SSE_CAPACITY: usize = 256;
 mod alerts;
 mod catalog;
 mod projection;
-mod replay;
+pub(crate) mod replay;
 use replay::Replay;
 pub use catalog::{event_types_list, parse_event_stream_params, parse_resource_uri_params, EventFilter, EventStreamRequest, ResourceUri, EVENT_TYPE_NAMES};
 use projection::{
@@ -81,8 +81,8 @@ struct StreamSub {
 }
 
 #[derive(Default)]
-struct Feed {
-    replay: Replay,
+pub(crate) struct Feed {
+    pub(crate) replay: Replay,
     alerts: alerts::Alerts,
     approvals: ApprovalCache,
     seen_paths: HashSet<String>,
@@ -110,6 +110,18 @@ pub struct EventHub {
     heartbeat_ms: u64,
     state: Mutex<HubState>,
     wake_pump: Arc<Notify>,
+}
+
+#[cfg(test)]
+impl Feed {
+    pub(crate) fn seeded(epoch: u64) -> Self {
+        Self {
+            replay: Replay::new(epoch),
+            alerts: Default::default(),
+            approvals: Default::default(),
+            seen_paths: Default::default(),
+        }
+    }
 }
 
 impl EventHub {
@@ -254,6 +266,11 @@ impl EventHub {
         let (stop_tx, stop_rx) = watch::channel(false);
         guard.pump_running = true;
         guard.pump_connected = false;
+        #[cfg(test)]
+        if self.client.isolated() {
+            // The single-owner driver delivers each frame synchronously.
+            return;
+        }
         guard.pump_stop = Some(stop_tx);
         let hub = Arc::clone(self);
         let handle = tokio::spawn(async move {
@@ -571,21 +588,7 @@ impl EventHub {
                     maybe_msg = stream.next_message() => {
                         match maybe_msg {
                             Some(Ok(SseMessage::Event(frame))) => {
-                                // Forward asks immediately, even during a slow
-                                // refresh. Buffer only until initial naming is ready.
-                                let event = &frame.event;
-                                if event.schema == SchemaName::grant_ask() {
-                                    if let Ok(ask) = serde_json::from_value::<GrantAskPayload>(event.payload.clone()) {
-                                        let _ = self.index.asks.send(ask);
-                                    }
-                                }
-                                if matches!(event.kind, EventKind::Fact) {
-                                    if changes_directory(event) {
-                                        self.index.dirty();
-                                    } else if is_device_report(event) || event.schema.as_str() == "device.health@1" {
-                                        self.index.observe(event, &mut pending);
-                                    }
-                                }
+                                self.observe(&frame.event, &mut pending);
                                 if !seeded {
                                     if early.len() == LIVE_SSE_CAPACITY {
                                         early.pop_front();
@@ -691,7 +694,24 @@ impl EventHub {
         true
     }
 
-    async fn dispatch_frame(
+    pub(crate) fn observe(&self, event: &Event, pending: &mut Pending) {
+        // Forward asks immediately, even during a slow
+        // refresh. Buffer only until initial naming is ready.
+        if event.schema == SchemaName::grant_ask() {
+            if let Ok(ask) = serde_json::from_value::<GrantAskPayload>(event.payload.clone()) {
+                let _ = self.index.asks.send(ask);
+            }
+        }
+        if matches!(event.kind, EventKind::Fact) {
+            if changes_directory(event) {
+                self.index.dirty();
+            } else if is_device_report(event) || event.schema.as_str() == "device.health@1" {
+                self.index.observe(event, pending);
+            }
+        }
+    }
+
+    pub(crate) async fn dispatch_frame(
         &self,
         frame: &EventFrame,
         devices: &Inventory,

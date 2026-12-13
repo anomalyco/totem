@@ -51,6 +51,8 @@ mod routines;
 mod tools;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod simulation;
 use control_device::{control_action, sample_for, CONTROL_ACTIONS};
 pub mod discovery;
 pub mod outcomes;
