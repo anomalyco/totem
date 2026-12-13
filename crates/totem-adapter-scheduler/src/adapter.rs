@@ -33,7 +33,7 @@ use parking_lot::Mutex;
 use totem_adapter_sdk::schemas::ClockTick;
 use totem_adapter_sdk::totem_core::{
     CorrelationId, DeliveryClass, Event, EventKind, GrantTarget, Path, PathGlob, SchemaName,
-    SchemaPattern, ThingId,
+    SchemaPattern, CoreError,
 };
 use totem_adapter_sdk::{
     AdapterApp, AdapterAppBuilder, AdapterRuntime, HandlerResponse, RequestContext, SdkError,
@@ -339,9 +339,10 @@ async fn try_dispatch(rt: &AdapterRuntime, parent: &Event, action: &ActionConfig
     let session = ctx.open_session(&token).map_err(SdkError::Core)?;
     let path = Path::new(&action.target_path)?;
     let schema = SchemaName::parse(&action.schema)?;
+    let thing_id = session.resolve_path(&path).ok_or_else(|| CoreError::PathNotFound(path.to_string()))?;
     let event = Event::derived_from(
         parent,
-        ThingId::mint(),
+        thing_id,
         path,
         schema,
         action.payload.clone(),

@@ -660,15 +660,17 @@ impl PrincipalSession {
     /// Ordinary telemetry may be outside a narrow token. A secondary reading
     /// must never reveal a protected Thing whose defining schemas are hidden.
     fn visible(&self, record: &ThingRecord, fallback: &SchemaName) -> bool {
-        let readable = if record.schemas_emitted.is_empty() {
+        self.readable(record, fallback) && record.schemas_emitted.iter().chain(&record.schemas_accepted)
+            .all(|schema| self.bus.schema_hazard(schema) != crate::safety::HazardClass::Critical
+                || self.receives(record, schema))
+    }
+
+    fn readable(&self, record: &ThingRecord, fallback: &SchemaName) -> bool {
+        if record.schemas_emitted.is_empty() {
             self.receives(record, fallback)
         } else {
             record.schemas_emitted.iter().any(|schema| self.receives(record, schema))
-        };
-        readable && record.schemas_emitted.iter().chain(&record.schemas_accepted).all(|schema| {
-            self.bus.schema_hazard(schema) != crate::safety::HazardClass::Critical
-                || self.receives(record, schema)
-        })
+        }
     }
 
     /// Policy for visible sensors too, even when they accept no commands.
@@ -771,7 +773,7 @@ impl PrincipalSession {
         let fallback_schema = SchemaName::parse("state@1").expect("static schema valid");
         let mut visible = Vec::new();
         for rec in self.bus.paths().list() {
-            if self.visible(&rec, &fallback_schema) {
+            if self.readable(&rec, &fallback_schema) {
                 visible.push(rec);
             }
         }
