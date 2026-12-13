@@ -1,0 +1,59 @@
+[[identify]]
+reply = '{"thermostatList":[{"identifier":"101","name":"Hall","settings":{"hvacMode":"heat","heatCoolMinDelta":50},"runtime":{"desiredHeat":680,"desiredCool":770},"remoteSensors":[{"type":"thermostat","id":"self"},{"id":"rs:1","name":"Study","type":"ecobee3_remote_sensor"}]}]}'
+found = [
+  { id = "101", profile = "thermostat", name = "Hall", data = { mode = "heat", gap = 50, heat = 680, cool = 770 } },
+  { id = "101-rs:1", profile = "sensor", name = "Study", data = { parent = "101", sensor = "rs:1" } }
+]
+
+[[state]]
+profile = "thermostat"
+reply = '{"thermostatList":[{"identifier":"101","settings":{"hvacMode":"auxHeatOnly"},"runtime":{"desiredHeat":680,"desiredCool":770,"actualTemperature":701,"actualHumidity":42}}]}'
+facts = { thermostat = { mode = "heat", current_celsius = 21.2, heat_celsius = 20, cool_celsius = 25, target_celsius = 20 }, temperature = { celsius = 21.2 }, humidity = { percent = 42 } }
+
+[[state]]
+profile = "thermostat"
+reply = '{"thermostatList":[{"identifier":"101","settings":{"hvacMode":"auto"},"runtime":{"desiredHeat":680,"desiredCool":770,"actualTemperature":689,"actualHumidity":45}}]}'
+facts = { thermostat = { mode = "auto", current_celsius = 20.5, heat_celsius = 20, cool_celsius = 25, target_celsius = 22.5 }, temperature = { celsius = 20.5 }, humidity = { percent = 45 } }
+
+[[state]]
+profile = "sensor"
+reply = '{"thermostatList":[{"identifier":"101","remoteSensors":[{"id":"rs:1","capability":[{"type":"temperature","value":"716"},{"type":"occupancy","value":"true"}]}]}]}'
+facts = { temperature = { celsius = 22 }, occupancy = { occupied = true } }
+
+[[state]]
+profile = "sensor"
+reply = '{"thermostatList":[{"identifier":"101","remoteSensors":[{"id":"rs:1","capability":[{"type":"temperature","value":"unknown"},{"type":"occupancy","value":"false"}]}]}]}'
+facts = { occupancy = { occupied = false } }
+
+[[poll]]
+profile = "thermostat"
+sends = { path = "/1/thermostat", query = { format = "json", body = '{"selection":{"selectionType":"thermostats","selectionMatch":"101","includeRuntime":true,"includeSettings":true,"includeSensors":true}}' } }
+
+[[poll]]
+profile = "sensor"
+sends = { path = "/1/thermostat", query = { format = "json", body = '{"selection":{"selectionType":"thermostats","selectionMatch":"101","includeRuntime":true,"includeSettings":true,"includeSensors":true}}' } }
+
+[[command]]
+profile = "thermostat"
+request = { schema = "thermostat@1", payload = { mode = "cool" } }
+sends = { method = "POST", path = "/1/thermostat", query = { format = "json" }, body = { selection = { selectionType = "thermostats", selectionMatch = "101" }, thermostat = { settings = { hvacMode = "cool" } } } }
+
+[[command]]
+profile = "thermostat"
+request = { schema = "thermostat@1", payload = { target_celsius = 21.5 } }
+sends = { method = "POST", path = "/1/thermostat", query = { format = "json" }, body = { selection = { selectionType = "thermostats", selectionMatch = "101" }, functions = [{ type = "setHold", params = { holdType = "nextTransition", heatHoldTemp = 707, coolHoldTemp = 770 } }] } }
+
+[[command]]
+profile = "thermostat"
+request = { schema = "thermostat@1", payload = { mode = "auto", target_celsius = 22 } }
+sends = { method = "POST", path = "/1/thermostat", query = { format = "json" }, body = { selection = { selectionType = "thermostats", selectionMatch = "101" }, thermostat = { settings = { hvacMode = "auto" } }, functions = [{ type = "setHold", params = { holdType = "nextTransition", heatHoldTemp = 691, coolHoldTemp = 741 } }] } }
+
+[[command]]
+profile = "thermostat"
+request = { schema = "thermostat@1", payload = { heat_celsius = 19, cool_celsius = 24 } }
+sends = { method = "POST", path = "/1/thermostat", query = { format = "json" }, body = { selection = { selectionType = "thermostats", selectionMatch = "101" }, functions = [{ type = "setHold", params = { holdType = "nextTransition", heatHoldTemp = 662, coolHoldTemp = 752 } }] } }
+
+[[command]]
+profile = "thermostat"
+request = { schema = "thermostat@1", payload = { mode = "auto", heat_celsius = 21, cool_celsius = 22 } }
+unsupported = true

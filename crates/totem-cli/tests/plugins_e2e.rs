@@ -1,4 +1,4 @@
-//! `totem plugins` end to end: the real binary on the seven example plugins and on broken
+//! `totem plugins` end to end: the real binary on the nine example plugins and on broken
 //! copies of them. Offline: no hub, no network.
 
 use std::fs;
@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-const EXAMPLES: [&str; 7] = [
+const EXAMPLES: [&str; 9] = [
     "wiz",
     "shelly",
     "govee-cloud",
@@ -15,6 +15,8 @@ const EXAMPLES: [&str; 7] = [
     "nuki",
     "yeelight",
     "somfy-tahoma",
+    "ecobee",
+    "came-connect",
 ];
 
 fn example(id: &str) -> PathBuf {

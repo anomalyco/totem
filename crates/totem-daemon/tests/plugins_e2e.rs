@@ -959,3 +959,189 @@ fn missing_folder_for_saved_plugin_logs_plain_warning_and_records_problem() {
         assert_eq!(logs.matches(warning).count(), 1, "{logs}");
     }
 }
+
+#[path = "../../totem-plugin-host/tests/support/oauth.rs"]
+mod oauth;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_grants_stay_in_the_vault_and_only_the_owner_can_open_the_gate_directly() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use totem_core::{BusAction, GrantEffect, GrantTarget, SchemaPattern};
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, cloud) = oauth::start().await;
+    install(dir.path(), "ecobee", oauth::ECOBEE, &origin);
+    install(dir.path(), "came-connect", oauth::CAME, &origin);
+    let options = DaemonOptions {
+        plugin_network: Some(PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".into()],
+            bind: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+        }),
+        ..DaemonOptions::default()
+    };
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options)
+        .await
+        .unwrap();
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let store = daemon.vault_store().unwrap();
+    let gate = "/came-connect/d-42";
+    for (id, path, values, keys) in [
+        (
+            "ecobee",
+            "/ecobee/d-101",
+            json!({"api_key":"test-key","refresh_token":"test-initial"}),
+            vec!["refresh_token"],
+        ),
+        (
+            "came-connect",
+            gate,
+            json!({"client_id":"app","client_secret":"private","username":"tester","password":"test-password"}),
+            vec!["client_secret", "password"],
+        ),
+    ] {
+        let route = format!("/v1/integrations/{id}");
+        let (status, added) = api
+            .call(
+                ROOT_TOKEN,
+                reqwest::Method::POST,
+                &route,
+                Some(json!({"values":values})),
+            )
+            .await;
+        assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+        api.device(path).await;
+        let principal = PrincipalId::new(format!("/adapters/{id}")).unwrap();
+        let access = store.get(&principal, OAUTH_ACCESS).unwrap().unwrap();
+        assert_eq!(access.metadata.allowed_hosts, ["127.0.0.1"]);
+        let settings = api.get(&format!("{route}/settings")).await;
+        for key in keys {
+            assert_eq!(settings["secrets"][key]["saved"], true);
+            assert!(settings["values"].get(key).is_none());
+            assert!(
+                store.get(&principal, key).unwrap().is_none(),
+                "no separate injectable input"
+            );
+        }
+        let kept =
+            std::fs::read_to_string(dir.path().join(format!("plugin-settings/{id}.json"))).unwrap();
+        let devices = api.get("/v1/devices").await.to_string();
+        for secret in [
+            "test-password",
+            "private",
+            "test-initial",
+            "test-rotated",
+            "test-access",
+            "test-fresh",
+        ] {
+            assert!(
+                !kept.contains(secret)
+                    && !settings.to_string().contains(secret)
+                    && !devices.contains(secret)
+            );
+        }
+    }
+    api.device("/ecobee/d-101-rs-1").await;
+    let (kind, body) = api
+        .request(
+            ROOT_TOKEN,
+            "/ecobee/d-101",
+            "thermostat@1",
+            json!({"target_celsius":21.5}),
+        )
+        .await;
+    assert_eq!(kind, "response", "{body}");
+
+    let cover = SchemaName::parse("cover@1").unwrap();
+    assert_eq!(
+        daemon.bus().schemas().get(&cover).unwrap().safety,
+        SafetyClass::Critical
+    );
+    let thing = daemon
+        .bus()
+        .paths()
+        .resolve(&totem_core::Path::new(gate).unwrap())
+        .unwrap();
+    for (principal, action) in [
+        (PrincipalId::root(), BusAction::Request),
+        (
+            PrincipalId::new("/adapters/came-connect").unwrap(),
+            BusAction::Receive,
+        ),
+    ] {
+        assert!(daemon
+            .bus()
+            .grants()
+            .list_for_principal(&principal)
+            .iter()
+            .any(|g| g.action == action
+                && g.target == GrantTarget::Thing(thing)
+                && g.schema == SchemaPattern::Exact(cover.clone())
+                && g.effect == GrantEffect::Allow));
+    }
+    let agent = mint(&daemon, "assistant", PrincipalRole::Agent);
+    let (kind, body) = api
+        .request(&agent, gate, "cover@1", json!({"action":"open"}))
+        .await;
+    assert_eq!(kind, "http 403 Forbidden", "{body}");
+    assert_eq!(body["error"]["code"], "not_allowed");
+    assert_eq!(cloud.gate_command.load(SeqCst), 0);
+    let (kind, body) = api
+        .request(ROOT_TOKEN, gate, "cover@1", json!({"action":"open"}))
+        .await;
+    assert_eq!(kind, "response", "{body}");
+    assert_eq!(cloud.gate_command.load(SeqCst), 2);
+    // Rebuilding the supervised adapter must reuse the sealed rotation, never the form.
+    for enabled in [false, true] {
+        let (status, body) = api
+            .call(
+                ROOT_TOKEN,
+                reqwest::Method::PATCH,
+                "/v1/integrations/came-connect",
+                Some(json!({"enabled":enabled})),
+            )
+            .await;
+        assert!(status.is_success(), "{body}");
+    }
+    api.device(gate).await;
+    let (kind, body) = api
+        .request(ROOT_TOKEN, gate, "cover@1", json!({"action":"stop"}))
+        .await;
+    assert_eq!(kind, "response", "{body}");
+    assert_eq!(cloud.gate_command.load(SeqCst), 129);
+    assert_eq!(cloud.codes.load(SeqCst), 1);
+    assert_eq!(cloud.refreshes.load(SeqCst), 2);
+
+    for id in ["ecobee", "came-connect"] {
+        let principal = PrincipalId::new(format!("/adapters/{id}")).unwrap();
+        let bundle = format!("__oauth_bundle:{OAUTH_ACCESS}");
+        assert_eq!(
+            store
+                .get(&principal, OAUTH_ACCESS)
+                .unwrap()
+                .unwrap()
+                .value
+                .as_str()
+                .unwrap(),
+            "test-fresh"
+        );
+        assert!(store.get(&principal, &bundle).unwrap().is_some());
+        let (status, body) = api
+            .call(
+                ROOT_TOKEN,
+                reqwest::Method::DELETE,
+                &format!("/v1/integrations/{id}"),
+                None,
+            )
+            .await;
+        assert!(status.is_success(), "{body}");
+        for key in [OAUTH_ACCESS, &bundle] {
+            assert!(store.get(&principal, key).unwrap().is_none());
+        }
+    }
+    daemon.shutdown().await.unwrap();
+}

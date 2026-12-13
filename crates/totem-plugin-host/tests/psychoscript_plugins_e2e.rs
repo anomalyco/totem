@@ -1,4 +1,4 @@
-//! The five real plugins under `examples/plugins/`, each two files (`plugin.toml` and a plain
+//! The plugins under `examples/plugins/`, each two files (`plugin.toml` and a plain
 //! JavaScript `codec.js`), run by the host engine against fake devices on loopback: real
 //! datagrams through the host's UDP broker, real HTTP through the vault's egress broker, and a
 //! real bus whose hub decides what is Critical. No plugin here has a line of Rust.
@@ -69,16 +69,29 @@ static COPIES: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
 fn every_example_is_two_small_files_that_replay_their_recorded_replies() {
-    for id in ["wiz", "shelly", "govee-cloud", "kasa", "nuki"] {
+    for id in [
+        "wiz",
+        "shelly",
+        "govee-cloud",
+        "kasa",
+        "nuki",
+        "ecobee",
+        "came-connect",
+    ] {
         let loaded = load_plugin(&example(id), None).unwrap_or_else(|e| panic!("{id}: {e}"));
         let codec_lines = loaded.files.codec_text.lines().count();
         let manifest_lines = loaded.files.manifest_text.lines().count();
+        let (max_codec, max_manifest) = match id {
+            "ecobee" => (75, 40),
+            "came-connect" => (65, 55),
+            _ => (65, 32),
+        };
         assert!(
-            (30..=65).contains(&codec_lines),
+            (30..=max_codec).contains(&codec_lines),
             "{id}: codec.js has {codec_lines} lines"
         );
         assert!(
-            (18..=32).contains(&manifest_lines),
+            (18..=max_manifest).contains(&manifest_lines),
             "{id}: plugin.toml has {manifest_lines} lines"
         );
         let text = std::fs::read_to_string(example(id).join("tests/replies.toml")).unwrap();
@@ -125,6 +138,7 @@ fn outputs(loaded: &LoadedPlugin, clock: &psychoscript::TestClock, seed: u64) ->
         ("color", json!({ "hue": 33.0, "saturation": 0.5 })),
     ] {
         let cmd = Command {
+            current: None,
             trait_name: trait_name.into(),
             payload,
         };
@@ -953,4 +967,111 @@ async fn govee_gets_its_api_key_header_from_the_vault_and_answers_from_the_comma
             "the engine and the codec only ever held the name of the key: {headers:?}"
         );
     }
+}
+
+#[path = "support/oauth.rs"]
+mod oauth;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oauth_plugins_receive_only_redacted_api_replies_and_confirm_their_commands() {
+    use totem_adapter_vault::{OAuthCredential, PkceBootstrap};
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let (origin, cloud) = oauth::start().await;
+    for (id, base, path, schema) in [
+        ("ecobee", oauth::ECOBEE, "/ecobee/d-101", "thermostat@1"),
+        ("came-connect", oauth::CAME, "/came-connect/d-42", "cover@1"),
+    ] {
+        let loaded = load_with(id, &[(base, &origin)]);
+        let derived = &loaded.derived;
+        let plan = derived.http.oauth.as_ref().unwrap();
+        let gate = plan.bootstrap.is_some();
+        let broker = Arc::new(EgressBroker::with_http_oauth(Arc::new(
+            VaultStore::in_memory(),
+        )));
+        broker
+            .oauth()
+            .store_credential(
+                derived.principal(),
+                OAUTH_ACCESS,
+                OAuthCredential {
+                    token_url: plan.token_url.clone(),
+                    token_auth: plan.token_auth,
+                    client_id: if gate { "app" } else { "test-key" }.into(),
+                    client_secret: gate.then(|| SecretValue::from_utf8("private")),
+                    pkce_bootstrap: plan.bootstrap.as_ref().map(|p| PkceBootstrap {
+                        auth_code_url: p.auth_code_url.clone(),
+                        redirect_uri: p.redirect_uri.clone(),
+                        username: "tester".into(),
+                        password: SecretValue::from_utf8("test-password"),
+                    }),
+                    refresh_token: (!gate).then(|| SecretValue::from_utf8("test-initial")),
+                    access_token: SecretValue::new(Vec::new()),
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    expires_at: None,
+                    scopes: vec![],
+                },
+            )
+            .unwrap();
+        let transport = HostTransport::http(
+            broker,
+            derived.adapter_manifest("0.1.0"),
+            derived.egress_options(),
+        );
+        let (adapter, ticks) = PluginAdapter::new(
+            derived.clone(),
+            "0.1.0",
+            loaded.codec,
+            Arc::new(transport),
+            Arc::new(MemoryKv::new()),
+            vec![],
+        )
+        .unwrap()
+        .with_clock(hub::clock())
+        .with_manual_ticks();
+        let harness = hub::hub();
+        harness.mount_adapter(Arc::new(adapter)).await.unwrap();
+        ticks.tick().await;
+        let name = harness
+            .next_fact_matching(path, hub::schema("name@1"), WAIT)
+            .await
+            .unwrap();
+        assert_eq!(name.payload["name"], "[REDACTED]");
+        ticks.tick().await;
+        let fact = harness
+            .next_fact_matching(path, hub::schema(schema), WAIT)
+            .await
+            .unwrap();
+        if gate {
+            assert_eq!(fact.payload["state"], "closed");
+            let member = hub::family_member(&harness, "/came-connect");
+            for (action, state) in [
+                ("open", "opening"),
+                ("stop", "stopped"),
+                ("close", "closing"),
+            ] {
+                let answer = harness
+                    .assert_ask_required(
+                        &member,
+                        path,
+                        hub::schema(schema),
+                        json!({"action":action}),
+                    )
+                    .await
+                    .approve()
+                    .await
+                    .unwrap();
+                assert_eq!(answer.payload["state"], state, "{answer:?}");
+            }
+        } else {
+            assert_eq!(fact.payload["current_celsius"], 21.2);
+            let answer = harness
+                .request(path, hub::schema(schema), json!({"target_celsius":21.5}))
+                .await
+                .unwrap();
+            assert_eq!(answer.payload["target_celsius"], 21.5);
+        }
+    }
+    assert_eq!(cloud.codes.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.refreshes.load(Ordering::SeqCst), 2);
 }

@@ -1,0 +1,52 @@
+id = "came-connect"
+name = "CAME Connect"
+category = "security"
+summary = "Check and control gates through your CAME Connect account."
+
+[http]
+base_url = "https://app.cameconnect.net"
+
+[http.auth]
+scheme = "oauth2"
+token_auth = "basic"
+token_url = "https://app.cameconnect.net/api/oauth/token"
+auth_code_url = "https://app.cameconnect.net/api/oauth/auth-code"
+redirect_uri = "https://www.cameconnect.net/role"
+client_id = "field://client_id"
+client_secret = "secret://client_secret"
+username = "field://username"
+password = "secret://password"
+
+[discovery]
+probe = "/api/sites"
+every_secs = 900
+
+[poll]
+every_secs = 30
+
+[profiles]
+gate = ["cover"]
+
+[[fields]]
+key = "client_id"
+label = "Client ID"
+kind = "text"
+required = true
+
+[[fields]]
+key = "client_secret"
+label = "Client secret"
+kind = "secret"
+required = true
+
+[[fields]]
+key = "username"
+label = "CAME Connect username"
+kind = "text"
+required = true
+
+[[fields]]
+key = "password"
+label = "CAME Connect password"
+kind = "secret"
+required = true

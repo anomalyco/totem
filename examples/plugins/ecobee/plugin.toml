@@ -1,0 +1,38 @@
+id = "ecobee"
+name = "Ecobee"
+category = "climate"
+summary = "Ecobee thermostats and SmartSensors for homes with an existing developer key."
+
+[http]
+base_url = "https://api.ecobee.com"
+
+[http.auth]
+scheme = "oauth2"
+token_url = "https://api.ecobee.com/token"
+token_auth = "body"
+client_id = "field://api_key"
+secret = "secret://refresh_token"
+
+[discovery]
+probe = '/1/thermostat?format=json&body={"selection":{"selectionType":"registered","selectionMatch":"","includeRuntime":true,"includeSettings":true,"includeSensors":true}}'
+every_secs = 1800
+
+[poll]
+every_secs = 180
+
+[profiles]
+thermostat = ["thermostat", "temperature", "humidity"]
+sensor = ["temperature", "occupancy"]
+
+[[fields]]
+key = "api_key"
+label = "Ecobee API key"
+kind = "text"
+required = true
+
+[[fields]]
+key = "refresh_token"
+label = "Refresh token"
+kind = "secret"
+required = true
+help = "Use the refresh token from authorizing your Ecobee application."

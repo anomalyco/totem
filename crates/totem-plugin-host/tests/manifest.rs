@@ -474,3 +474,75 @@ required = true
 "#;
     assert!(problem(digest_sse).contains("digest"));
 }
+
+#[test]
+fn oauth_fields_are_bound_at_setup_and_only_the_bearer_is_injectable() {
+    let example = |id| {
+        std::fs::read_to_string(format!(
+            "{}/../../examples/plugins/{id}/plugin.toml",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let ecobee = example("ecobee");
+    let came = example("came-connect");
+    for manifest in [&ecobee, &came] {
+        let derived = derive(manifest);
+        let handles: Vec<_> = caps(&derived)
+            .into_iter()
+            .filter(|c| c["kind"] == "secret")
+            .collect();
+        assert_eq!(
+            handles,
+            [
+                json!({"kind":"secret","spec":{"mode":"opaque_handle","handle":"secret://__oauth_access"}})
+            ]
+        );
+        assert_eq!(derived.http.auth.unwrap().secret(), "__oauth_access");
+        assert!(!derived.http.cleartext);
+    }
+    let literal = ecobee
+        .replace("field://api_key", "public-client")
+        .replace("token_auth = \"body\"", "");
+    assert_eq!(
+        derive(&literal).http.oauth.unwrap().token_auth,
+        totem_adapter_vault::TokenAuthMethod::Body
+    );
+    for (text, from, to) in [
+        (&ecobee, "token_url = \"https:", "token_url = \"http:"),
+        (
+            &ecobee,
+            "https://api.ecobee.com/token",
+            "http://127.0.0.1/token",
+        ),
+        (
+            &ecobee,
+            "https://api.ecobee.com/token",
+            "https://user:pass@example.test/token",
+        ),
+        (
+            &ecobee,
+            "base_url = \"https://api.ecobee.com\"",
+            "port = 80",
+        ),
+        (&ecobee, "field://api_key", "field://refresh_token"),
+        (&ecobee, "secret://refresh_token", "secret://api_key"),
+        (&ecobee, "secret://refresh_token", "refresh_token"),
+        (&ecobee, "secret = \"secret://refresh_token\"", ""),
+        (
+            &ecobee,
+            "[http]",
+            "[http]\nquery = { key = \"secret://refresh_token\" }",
+        ),
+        (&came, "token_auth = \"basic\"", "token_auth = \"unknown\""),
+        (&came, "auth_code_url = \"https:", "auth_code_url = \"http:"),
+        (&came, "redirect_uri = \"https:", "redirect_uri = \"http:"),
+        (&came, "username = \"field://username\"", ""),
+        (&came, "field://username", "field://password"),
+        (&came, "secret://password", "secret://missing"),
+        (&came, "secret://client_secret", "field://username"),
+    ] {
+        assert!(text.contains(from));
+        problem(&text.replace(from, to));
+    }
+}

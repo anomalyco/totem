@@ -1,0 +1,67 @@
+[[identify]]
+reply = '{"Data":[{"Name":"Home","Devices":[{"Id":42,"Type":"Gate","Name":"Driveway"},{"Id":21,"Type":"Gateway"}]},{"Devices":[{"Id":43,"Type":"Automation","Name":"Side"}]}]}'
+found = [{ id = "42", name = "Driveway", profile = "gate" }, { id = "43", name = "Side", profile = "gate" }]
+
+[[poll]]
+profile = "gate"
+sends = { path = "/api/devicestatus", query = { devices = "[42]" } }
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":43,"Status":0},{"Id":42,"Status":1,"Online":true}]}'
+facts = { cover = { state = "open", position = 1 } }
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":42,"Status":0,"Moving":false}]}'
+facts = { cover = { state = "closed", position = 0 } }
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":42,"Status":2,"Position":15}]}'
+facts = { cover = { state = "opening", position = 0.15 } }
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":42,"Status":3}]}'
+facts = { cover = { state = "closing" } }
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":42,"Status":1,"Moving":true}]}'
+facts = { cover = { state = "closing" } }
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":42,"Status":4,"Position":50}]}'
+facts = { cover = { state = "stopped", position = 0.5 } }
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":42,"Status":1,"Online":false}]}'
+facts = { availability = { status = "down" } }
+
+[[state]]
+profile = "gate"
+reply = '{"Data":[{"Id":42,"Status":99}]}'
+none = true
+
+[[command]]
+profile = "gate"
+request = { schema = "cover@1", payload = { action = "open" } }
+sends = { method = "POST", path = "/api/automations/42/commands/2" }
+
+[[command]]
+profile = "gate"
+request = { schema = "cover@1", payload = { action = "close" } }
+sends = { method = "POST", path = "/api/automations/42/commands/5" }
+
+[[command]]
+profile = "gate"
+request = { schema = "cover@1", payload = { action = "stop" } }
+sends = { method = "POST", path = "/api/automations/42/commands/129" }
+
+[[command]]
+profile = "gate"
+request = { schema = "cover@1", payload = { action = "toggle" } }
+unsupported = true

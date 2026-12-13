@@ -854,6 +854,35 @@ bind_addr = "0.0.0.0:51826"
 bridge_name = "Totem"
 ```
 
+### Ecobee
+
+**Start with [HomeKit accessories](#homekit-accessories)** if your thermostat supports HomeKit.
+Pair it on your home network using its HomeKit setup code. This works locally without the
+Ecobee cloud or a developer key.
+
+If you already have an [Ecobee API key](https://www.ecobee.com/home/developer/api/), you can
+use the [Ecobee plugin](../examples/plugins/ecobee/) instead. With the hub's vault enabled,
+run `totem plugins install examples/plugins/ecobee` from the repository, then add **Ecobee**
+in **Settings > Integrations**. Enter your API key and the refresh token issued when you
+authorized your application. The vault renews the sign-in.
+
+Each thermostat reports temperature and humidity. Change its mode or hold a temperature
+until the next scheduled change. Remote SmartSensors report temperature and occupancy.
+
+### CAME Connect
+
+The [CAME Connect plugin](../examples/plugins/came-connect/) lists gates from your
+[CAME Connect account](https://www.cameconnect.net/). Enable the hub's vault, then run
+`totem plugins install examples/plugins/came-connect` from the repository. Add **CAME Connect**
+in **Settings > Integrations** and enter your client ID, client secret, username and password.
+The vault handles sign-in and renewal.
+
+You can see whether the gate is open, closed, moving or offline, and ask it to open, close
+or stop. The hub protects each gate as a **Critical** device as soon as it appears. Family
+members need approval to move it. Assistants cannot open it.
+
+Both cloud plugins have been tested with simulated services only.
+
 ### Genie Aladdin Connect
 
 `[aladdin]`. Connects to Genie garage door openers through the Aladdin Connect cloud service.
