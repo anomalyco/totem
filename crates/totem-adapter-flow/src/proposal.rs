@@ -21,7 +21,7 @@ pub(super) fn is_request(schema: &SchemaName) -> bool {
     schema.as_str().ends_with(".request@1") || schema.as_str() == QUERY
 }
 
-pub(super) fn schemas() -> Vec<Schema> {
+pub fn schemas() -> Vec<Schema> {
     [
         PROPOSE,
         PROMOTE,
@@ -123,8 +123,7 @@ pub(super) struct Draft {
     mode: Mode,
     access: PrincipalSession,
     details: Value,
-    state: FlowRuntimeState,
-    observed: ObservedStates,
+    shadow: Shadow,
     targets: BTreeMap<String, ThingId>,
     scenes: Vec<SceneSpec>,
     runs: usize,
@@ -207,51 +206,11 @@ impl Drafts {
             if !spec.enabled || draft.access.verify_active().is_err() {
                 continue;
             }
-            let relevant = spec.conditions.iter().any(|c| reads(c, event));
-            let triggered = spec.trigger_route.filter.matches(event);
-            if !(triggered || relevant) || !draft.access.may_replay(event) {
-                continue;
-            }
-            if relevant {
-                draft.observed.observe(event);
-            }
-            if !triggered || !evaluate_predicates(&spec.filter_predicates, event, zone) {
-                continue;
-            }
-            // A script would begin here. Never run its steps or dispatch its outputs.
-            let (TransformOutcome::Emit { provenance, .. }
-            | TransformOutcome::Script { provenance, .. }) = apply_transform_at_elapsed(
-                &spec.transform,
-                &mut draft.state,
-                event,
-                event.payload.clone(),
-                event.provenance,
-                now,
-                zone,
-            )
-            else {
+            let Some((run, payload, provenance)) = draft.shadow.observe(
+                spec, event, zone, now, || draft.access.may_replay(event),
+            ) else {
                 continue;
             };
-            if first_unmet_condition(
-                &spec.conditions,
-                event,
-                event.timestamp,
-                &draft.observed,
-                zone,
-            )
-            .is_some()
-            {
-                continue;
-            }
-            let run = RoutineRun {
-                outcome: RunOutcome::Ran,
-                at: event.timestamp,
-                due_at: None,
-                summary: "Shadow match. No changes were sent.".into(),
-            };
-            let mut payload =
-                timing::routine_run_payload(&spec.id, &timing::routine_display_name(spec), &run);
-            payload["mode"] = json!("shadow");
             let mut fact = Event::derived_from(
                 event,
                 thing,
@@ -269,6 +228,76 @@ impl Drafts {
                 draft.recent.record(Some(event.id), run);
             }
         }
+    }
+}
+
+/// The shadow interpreter has no command sink. Its only possible output
+/// is a run record with the inherited provenance of the match.
+#[derive(Default)]
+pub struct Shadow {
+    state: FlowRuntimeState,
+    observed: ObservedStates,
+}
+
+impl Shadow {
+    pub fn observe(
+        &mut self,
+        spec: &FlowSpec,
+        event: &Event,
+        zone: &HomeZone,
+        now: Duration,
+        may_replay: impl FnOnce() -> bool,
+    ) -> Option<(RoutineRun, Value, Provenance)> {
+        if !spec.enabled || !matches!(event.kind, EventKind::Fact) {
+            return None;
+        }
+        let relevant = spec.conditions.iter().any(|c| reads(c, event));
+        let triggered = spec.trigger_route.filter.matches(event);
+        if !(triggered || relevant) || !may_replay() {
+            return None;
+        }
+        if relevant {
+            self.observed.observe(event);
+        }
+        if !triggered || !evaluate_predicates(&spec.filter_predicates, event, zone) {
+            return None;
+        }
+        // A script would begin here. Never run its steps or dispatch its outputs.
+        let (TransformOutcome::Emit { provenance, .. }
+        | TransformOutcome::Script { provenance, .. }) = apply_transform_at_elapsed(
+            &spec.transform,
+            &mut self.state,
+            event,
+            event.payload.clone(),
+            event.provenance,
+            now,
+            zone,
+        )
+        else {
+            return None;
+        };
+        if first_unmet_condition(
+            &spec.conditions,
+            event,
+            event.timestamp,
+            &self.observed,
+            zone,
+        )
+        .is_some()
+        {
+            return None;
+        }
+        let run = RoutineRun {
+            outcome: RunOutcome::Ran,
+            at: event.timestamp,
+            due_at: None,
+            summary: "Shadow match. No changes were sent.".into(),
+        };
+        let mut payload =
+            timing::routine_run_payload(&spec.id, &timing::routine_display_name(spec), &run);
+        payload["mode"] = json!("shadow");
+
+        Some((run, payload, provenance))
     }
 }
 
@@ -688,7 +717,7 @@ impl Job {
             return Err("This draft is too large to keep.".into());
         }
         let draft = Draft {
-            observed,
+            shadow: Shadow { observed, ..Shadow::default() },
             targets,
             scenes,
             spec,
@@ -696,7 +725,6 @@ impl Job {
             base,
             access: self.access.clone(),
             details: details.clone(),
-            state: FlowRuntimeState::new(),
             runs: 0,
             recent: timing::RecentRuns::default(),
         };

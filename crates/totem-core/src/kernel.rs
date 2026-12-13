@@ -4427,6 +4427,14 @@ fn now_ns(now: DateTime<Utc>) -> u64 {
         .max(0) as u64
 }
 
+struct RequestPlan {
+    pre_dispatch_visited: Vec<BusId>,
+    withheld: Option<WithheldHops>,
+    decision: GrantDecision,
+    rate_limits: Vec<(PrincipalId, Uuid, RateLimit)>,
+    plan: ActuationPlan,
+}
+
 impl KernelState {
     /// Creates a fresh pure core state with `/system/bus` mounted.
     ///
@@ -4897,6 +4905,52 @@ impl KernelState {
         Ok(())
     }
 
+    /// Preview a direct request without reserving a correlation, budget or revision.
+    pub fn preview(&self, mut event: Event, now: DateTime<Utc>) -> Result<ActuationPlan, CoreError> {
+        let descriptor = self.schemas.get_arc(&event.schema);
+        let resolved = self.paths.resolve(&event.path);
+        let schema = validate_request_shape(&mut event, descriptor, resolved)?;
+        Ok(self.plan_request(&mut event, &schema, now)?.plan)
+    }
+
+    fn plan_request(&self, event: &mut Event, schema_desc: &Schema, now: DateTime<Utc>)
+        -> Result<RequestPlan, CoreError> {
+        let emitter_kind = self.grants.principal_kind(&event.emitter);
+        let emitter_class = self.grants.subscriber_class(&event.emitter);
+        let parent = event
+            .causality
+            .caused_by
+            .and_then(|id| self.causality.get(id).cloned());
+
+        // C4 & M3: Causality loop check + bus-stamped provenance & hop_count.
+        let CausalityOutcome {
+            pre_dispatch_visited,
+            mut withheld,
+        } = enforce_causality_and_provenance(
+            CausalityInputs {
+                bus_id: &self.bus_id,
+                emitter_kind,
+                parent,
+            },
+            event,
+        )?;
+
+        let grant_inputs = RequestGrantInputs {
+            emitter_class,
+            schema: schema_desc,
+            thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
+            now,
+        };
+        if let Some(held) = fit_first_hand_hop_budget(&self.grants, grant_inputs, event) {
+            withheld = Some(held);
+        }
+        let (decision, rate_limits) = decide_request_grant(&self.grants, grant_inputs, event);
+
+        let plan = self.actuation(event, schema_desc, &decision, &rate_limits, now);
+
+        Ok(RequestPlan { pre_dispatch_visited, withheld, decision, rate_limits, plan })
+    }
+
     fn step_request(
         &mut self,
         event: Event,
@@ -4953,25 +5007,13 @@ impl KernelState {
             None => event.emitter.clone(),
         };
 
-        let emitter_kind = self.grants.principal_kind(&event.emitter);
-        let emitter_class = self.grants.subscriber_class(&event.emitter);
-        let parent = event
-            .causality
-            .caused_by
-            .and_then(|id| self.causality.get(id).cloned());
-
-        // C4 & M3: Causality loop check + bus-stamped provenance & hop_count.
-        let CausalityOutcome {
+        let RequestPlan {
             pre_dispatch_visited,
-            mut withheld,
-        } = match enforce_causality_and_provenance(
-            CausalityInputs {
-                bus_id: &self.bus_id,
-                emitter_kind,
-                parent,
-            },
-            &mut event,
-        ) {
+            withheld,
+            decision,
+            rate_limits,
+            plan,
+        } = match self.plan_request(&mut event, &schema_desc, now) {
             Ok(outcome) => outcome,
             Err(CoreError::LoopDetected(detail)) => {
                 self.emit_rejection(
@@ -5005,18 +5047,6 @@ impl KernelState {
             EventKind::Request { deadline_ms, .. } => deadline_ms,
             _ => clamp_request_deadline_ms(1),
         };
-        let grant_inputs = RequestGrantInputs {
-            emitter_class,
-            schema: &schema_desc,
-            thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path),
-            now,
-        };
-        if let Some(held) = fit_first_hand_hop_budget(&self.grants, grant_inputs, &mut event) {
-            withheld = Some(held);
-        }
-        let (decision, rate_limits) = decide_request_grant(&self.grants, grant_inputs, &event);
-
-        let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now);
         match plan.admission(approval_reason.is_some()) {
             Ok(false) => {}
             Err(refusal) => {

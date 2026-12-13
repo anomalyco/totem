@@ -42,6 +42,12 @@ pub struct StateSnapshot {
 }
 
 impl StateSnapshot {
+    /// An isolated kernel owns its ledger. A live session instead consumes
+    /// these through UndoTarget, which holds the bus guard at admission.
+    pub fn settings(&self) -> impl Iterator<Item = (&crate::Path, &SchemaName, &Value)> {
+        self.settings.iter().map(|s| (&self.path, &s.schema, &s.restore))
+    }
+
     fn covered(&self, token: &StreamCapabilityToken) -> bool {
         self.principal == token.principal
             && self.epoch == token.grant_epoch
@@ -229,7 +235,7 @@ impl SafetyState {
 
     /// Seal exactly the confirmed set. A later report cannot enlarge a
     /// receipt already given out, and a retry cannot extend its deadline.
-    pub(crate) fn receipt(
+    pub fn receipt(
         &mut self,
         token: &StreamCapabilityToken,
         request: EventId,
@@ -289,7 +295,7 @@ impl SafetyState {
         receipt
     }
 
-    pub(crate) fn take_snapshot(
+    pub fn take_snapshot(
         &mut self,
         token: &StreamCapabilityToken,
         handle: UndoHandle,

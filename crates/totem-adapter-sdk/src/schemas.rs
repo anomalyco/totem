@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use totem_core::{AdapterContext, CoreError, SafetyClass, Schema, SchemaName};
 
-mod home_safety;
+pub mod home_safety;
 pub use home_safety::install_home_safety;
 
 pub use crate::names::{name_payload, MAX_NAME_LEN, NAME_SCHEMA};

@@ -855,7 +855,12 @@ pub fn settable_part(schema: &SchemaName, payload: &Value) -> Option<Value> {
 pub const LEFT_OUT_ONLY_READINGS: &str = "it only reports readings, nothing a scene can set back";
 
 impl SceneSpec {
-    pub(crate) fn activation_entries(&self) -> impl Iterator<Item = &SceneEntry> {
+    /// Provenance for one admitted member, including capture and author.
+    pub fn activation_provenance(&self, entry: &SceneEntry, parent: Provenance) -> Provenance {
+        parent.merge_parent(&entry.provenance).merge_parent(&self.capture_provenance)
+    }
+
+    pub fn activation_entries(&self) -> impl Iterator<Item = &SceneEntry> {
         self.entries
             .iter()
             .take(MAX_SCENE_ENTRIES)
@@ -863,7 +868,7 @@ impl SceneSpec {
     }
 }
 
-pub(crate) fn activation_deadline(deadline_ms: u64) -> u64 {
+pub fn activation_deadline(deadline_ms: u64) -> u64 {
     deadline_ms.clamp(MIN_FLOW_REQUEST_DEADLINE_MS, MAX_FLOW_REQUEST_DEADLINE_MS)
 }
 
@@ -999,8 +1004,7 @@ pub fn build_scene_activation_events(
 
         // Monotonic: an entry captured from untrusted input taints every activation,
         // and so does the provenance of whoever authored the Scene itself.
-        ev.provenance = ev.provenance.merge_parent(&entry.provenance);
-        ev.provenance = ev.provenance.merge_parent(&scene.capture_provenance);
+        ev.provenance = scene.activation_provenance(entry, ev.provenance);
         for extra in extra_provenances {
             ev.provenance = ev.provenance.merge_parent(extra);
         }
