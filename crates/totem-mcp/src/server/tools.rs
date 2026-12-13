@@ -16,9 +16,9 @@ impl McpServer {
         let boolean = json!({"type":"boolean"});
         let event_id = json!({"type":"string","format":"uuid"});
         let cause = json!({"oneOf":[event_id,{"type":"array","minItems":1,"maxItems":1,"items":event_id}]});
-        let key = json!({"type":"string","minLength":1,"maxLength":128,"description":"Reuse for retries of this exact change."});
+        let key = json!({"type":"string","minLength":1,"maxLength":128,"description":"Reuse only for exact retries."});
         let mut tools = vec![
-            json!({"name":"home_status","description":"Rooms, health issues, overrides and pending approvals.","inputSchema":no_args}),
+            json!({"name":"home_status","description":"Rooms, health, overrides and approvals.","inputSchema":no_args}),
             json!({"name":"list_devices","description":"Find devices. Continue with next_cursor.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{
                     "room":string,"kind":string,"hazard":{"enum":["normal","protected_load","critical"]},
@@ -27,7 +27,7 @@ impl McpServer {
                 }}}),
             json!({"name":"get_device","description":"Inspect actions and limits by id, path, name or Room/Name.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"device":string},"required":["device"]}}),
-            json!({"name":"control_device","description":"Change one device. Inspect its actions first. Use Celsius for temperature, kelvin for color temperature and percent for levels.",
+            json!({"name":"control_device","description":"Preview or change one device. Units: Celsius, kelvin, percent.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action"],"properties":{
                     "device":string,"action":{"type":"string","enum":CONTROL_ACTIONS},
                     "dry_run":boolean,"idempotency_key":key,"caused_by":cause,
@@ -35,24 +35,24 @@ impl McpServer {
                     "seconds":{"type":"integer","minimum":control::MIN_IDENTIFY_SECS,
                         "maximum":control::MAX_IDENTIFY_SECS,"default":control::DEFAULT_IDENTIFY_SECS}
                 }}}),
-            json!({"name":"list_scenes","description":"List saved scenes and their device counts.",
+            json!({"name":"list_scenes","description":"List scenes and optional members.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean,"cursor":string,"limit":{"type":"integer"}}}}),
-            json!({"name":"activate_scene","description":"Activate a saved scene by id or name.",
+            json!({"name":"activate_scene","description":"Run or preview a scene by id or name.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"scene":string,"dry_run":boolean,"caused_by":cause},"required":["scene"]}}),
             json!({"name":"undo_action","description":"Restore unchanged devices within five minutes.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["undo_token"],"properties":{"undo_token":string}}}),
-            json!({"name":"request_approval","description":"Ask an administrator for a protected change. Give a reason.",
+            json!({"name":"request_approval","description":"Ask an admin for a protected change.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action","reason"],
                     "properties":{"device":string,"action":string,"value":{"type":"number"},"option":string,"reason":string,"caused_by":cause}}}),
             json!({"name":"list_routines","description":"List routines and drafts.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"cursor":string,"limit":{"type":"integer"},
                     "lifecycle":{"enum":["active","paused","shadow","pending_approval"]}}}}),
-            json!({"name":"get_routine","description":"Read a routine or draft by list id.",
+            json!({"name":"get_routine","description":"Inspect a routine or draft by id.",
                 "inputSchema":{"type":"object","required":["routine"],"additionalProperties":false,"properties":{"routine":string}}}),
             json!({"name":"simulate_routine","description":"Replay a routine or spec. See totem://spec/flow-v1.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"routine":string,"spec":{"type":"object"},
                     "window":{"enum":["24h","7d"]},"synthetic_events":{"type":"array"},"initial_states":{"type":"array"}}}}),
-            json!({"name":"propose_routine","description":"Stage a draft after seven-day replay. Admin activation only.",
+            json!({"name":"propose_routine","description":"Replay seven days and stage for admin review.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["spec","reason"],"properties":{
                     "spec":{"type":"object"},"reason":string,"replaces":string,"mode":{"enum":["shadow","pending_approval"]},"caused_by":cause}}}),
             json!({"name":"explain_causality","description":"Trace a device or routine. Use 24h, 7d, RFC3339 or start/end.",

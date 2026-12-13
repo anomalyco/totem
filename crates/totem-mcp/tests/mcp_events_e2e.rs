@@ -389,6 +389,12 @@ async fn initialize_and_discover_advertise_events_and_resource_subscriptions() {
             .await;
         assert_eq!(listed["result"]["resultType"], "complete");
         assert_eq!(listed["result"]["events"].as_array().unwrap().len(), 7);
+        let catalog = session.ask(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"})).await;
+        assert_eq!(catalog["result"]["resultType"],"complete");
+        assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(),13);
+        let bytes = serde_json::to_vec(&catalog).unwrap().len();
+        eprintln!("Modern catalog: {bytes} bytes ({} estimated tokens)",bytes.div_ceil(4));
+        assert!(bytes.div_ceil(4) < 1300);
 
         session.finish().await;
     }
