@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Library for talking to a Totem hub's HTTP API."
 
+[features]
+in-process = ["tokio/sync"]
+
 [dependencies]
 unicode-normalization.workspace = true
 totem-protocol = { path = "../totem-protocol" }
