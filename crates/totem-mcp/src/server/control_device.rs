@@ -120,7 +120,7 @@ impl McpServer {
         // Ensure the SSE watcher for `grant.ask@1` is connected and resolve our
         // exact authenticated principal before submitting the request.
         if let Err(err) = self.index.read().await { return Sent::from_error(err); }
-        let my_principal = self.authenticated.get().map(|(principal,_)|principal.clone());
+        let my_principal = self.authenticated.get().map(|access| access.principal.clone());
         let mut ask_rx = self.index.asks.subscribe();
 
         let path = body.path.clone();

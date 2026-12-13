@@ -35,6 +35,8 @@ use totem_server::ServerAdapter;
 mod layout;
 #[path = "mcp_events_e2e/reconnect.rs"]
 mod reconnect;
+#[path = "mcp_events_e2e/replay.rs"]
+mod replay;
 use reconnect::{check_reconnect, Interruption};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -447,7 +449,8 @@ async fn device_changed_filters_correctly_and_stops_on_cancel() {
     assert_eq!(ev["params"]["name"], "device.changed");
     assert!(ev["params"]["eventId"].is_string());
     assert!(ev["params"]["timestamp"].is_string());
-    assert_eq!(ev["params"]["cursor"], Value::Null);
+    assert!(ev["params"]["cursor"].is_string());
+    assert_ne!(ev["params"]["cursor"], active["params"]["cursor"]);
     assert_eq!(ev["params"]["data"]["path"], "/home/kitchen/lamp");
     assert_eq!(ev["params"]["data"]["device"], "Kitchen Lamp");
     assert_eq!(ev["params"]["data"]["schema"], "switch@1");
@@ -735,6 +738,12 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
         m["method"] == "notifications/events/event" && m["params"]["name"] == "routine.ran"
     }).await;
     assert_eq!(shadow["params"]["data"]["mode"], "shadow");
+
+    let resume = replay::open(&mut session, 29, json!({"name":"routine.ran","cursor":ev["params"]["cursor"],"arguments":{"routine":"shadow-evening"}})).await;
+    assert_eq!(resume["replayed"], 1);
+    let replayed = replay::next(&mut session, 29).await;
+    assert_eq!(replayed["data"], shadow["params"]["data"]);
+    assert_eq!(replayed["cursor"], shadow["params"]["cursor"]);
 
     // 3. Trigger integration.status
     hub.emit_fact(
@@ -1043,7 +1052,8 @@ async fn quiet_stream_emits_periodic_heartbeat() {
         .wait_for("heartbeat", |m| m["method"] == "notifications/events/heartbeat")
         .await;
     assert_eq!(hb["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 33);
-    assert_eq!(hb["params"]["cursor"], Value::Null);
+    assert!(hb["params"]["cursor"].is_string());
+    assert_eq!(hb["params"]["cursor"], active["params"]["cursor"]);
 
     session.finish().await;
     hub.shutdown().await;

@@ -63,6 +63,8 @@ const LIVE_SSE_CAPACITY: usize = 256;
 
 mod catalog;
 mod projection;
+mod replay;
+use replay::Replay;
 pub use catalog::{event_types_list, parse_event_stream_params, parse_resource_uri_params, EventFilter, EventStreamRequest, ResourceUri, EVENT_TYPE_NAMES};
 use projection::{
     changes_directory, classify_event, in_room, is_device_report, is_non_device_path,
@@ -72,9 +74,16 @@ use projection::{
 #[derive(Debug, Clone)]
 struct StreamSub {
     id: Value,
-    filter: EventFilter,
+    request: Arc<EventStreamRequest>,
     active_sent: bool,
-    truncated_on_next_active: bool,
+    force_gap: bool,
+}
+
+#[derive(Default)]
+struct Feed {
+    replay: Replay,
+    approvals: ApprovalCache,
+    seen_paths: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -92,7 +101,7 @@ struct HubState {
 /// Manages active SEP-3415 event streams, MCP resource subscriptions, and the single
 /// shared background hub SSE pump for one stdio session.
 pub struct EventHub {
-    identity: (totem_core::PrincipalId,totem_core::GrantEpoch),
+    identity: Arc<totem_protocol::GrantsResponse>,
     index: McpIndex,
     client: TotemClient,
     out_tx: mpsc::Sender<String>,
@@ -102,7 +111,7 @@ pub struct EventHub {
 }
 
 impl EventHub {
-    pub(crate) fn new(client: TotemClient, out_tx: mpsc::Sender<String>, heartbeat_ms: u64, index: McpIndex, identity:(totem_core::PrincipalId,totem_core::GrantEpoch)) -> Arc<Self> {
+    pub(crate) fn new(client: TotemClient, out_tx: mpsc::Sender<String>, heartbeat_ms: u64, index: McpIndex, identity:Arc<totem_protocol::GrantsResponse>) -> Arc<Self> {
         let hub = Arc::new(Self {
             identity,
             index,
@@ -157,9 +166,9 @@ impl EventHub {
                 key,
                 StreamSub {
                     id,
-                    filter: req.filter,
+                    request: Arc::new(req),
                     active_sent: false,
-                    truncated_on_next_active: req.requested_resume,
+                    force_gap: false,
                 },
             );
             should_wake = guard.pump_connected;
@@ -251,81 +260,25 @@ impl EventHub {
         guard.pump_handle = Some(handle);
     }
 
+    fn encode_notification(method: &str, params: Value) -> String {
+        let notification = JsonRpcNotification::new(method, params);
+        escape_invisible_json(serde_json::to_string(&notification).expect("JSON notification"))
+    }
+
     async fn send_notification(&self, method: &str, params: Value) -> bool {
-        let notif = JsonRpcNotification::new(method, params);
-        let Ok(encoded) = serde_json::to_string(&notif) else {
-            return true;
-        };
-        let safe = escape_invisible_json(encoded);
-        self.out_tx.send(safe).await.is_ok()
+        self.out_tx.send(Self::encode_notification(method, params)).await.is_ok()
     }
 
-    /// Emits `notifications/events/active` for every open stream that has not yet received one.
-    async fn flush_pending_active(&self) -> bool {
-        let pending: Vec<(Value, bool)> = {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for sub in guard.streams.values_mut() {
-                if !sub.active_sent {
-                    sub.active_sent = true;
-                    let truncated = sub.truncated_on_next_active;
-                    sub.truncated_on_next_active = false;
-                    out.push((sub.id.clone(), truncated));
-                }
-            }
-            out
-        };
-        for (id, truncated) in pending {
-            let ok = self
-                .send_notification(
-                    "notifications/events/active",
-                    json!({
-                        "cursor": Value::Null,
-                        "truncated": truncated,
-                        "heartbeatMs": self.heartbeat_ms,
-                        "_meta": { SUBSCRIPTION_ID_META_KEY: id }
-                    }),
-                )
-                .await;
-            if !ok {
-                return false;
-            }
+    fn mark_gap(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for sub in guard.streams.values_mut() {
+            sub.active_sent = false;
+            sub.force_gap = true;
         }
-        true
-    }
-
-    /// Re-emits `notifications/events/active` with `truncated: true` on hub lag.
-    async fn send_lagged_active(&self) -> bool {
-        let ids: Vec<Value> = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .streams
-                .values()
-                .filter(|s| s.active_sent)
-                .map(|s| s.id.clone())
-                .collect()
-        };
-        for id in ids {
-            let ok = self
-                .send_notification(
-                    "notifications/events/active",
-                    json!({
-                        "cursor": Value::Null,
-                        "truncated": true,
-                        "heartbeatMs": self.heartbeat_ms,
-                        "_meta": { SUBSCRIPTION_ID_META_KEY: id }
-                    }),
-                )
-                .await;
-            if !ok {
-                return false;
-            }
-        }
-        true
     }
 
     /// Emits `notifications/events/heartbeat` for every active stream.
-    async fn send_heartbeats(&self) -> bool {
+    async fn send_heartbeats(&self, replay: &Replay) -> bool {
         let ids: Vec<Value> = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -340,7 +293,7 @@ impl EventHub {
                 .send_notification(
                     "notifications/events/heartbeat",
                     json!({
-                        "cursor": Value::Null,
+                        "cursor": replay.head(),
                         "_meta": { SUBSCRIPTION_ID_META_KEY: id }
                     }),
                 )
@@ -364,7 +317,7 @@ impl EventHub {
                 if sub.active_sent {
                     out.push(sub.id.clone());
                     sub.active_sent = false;
-                    sub.truncated_on_next_active = true;
+                    sub.force_gap = true;
                 }
             }
             out
@@ -425,7 +378,6 @@ impl EventHub {
     async fn run_sse_pump(self: Arc<Self>, generation: u64, mut stop_rx: watch::Receiver<bool>) {
         let mut backoff_ms = INITIAL_BACKOFF_MS;
 
-        let mut seen_paths: HashSet<String> = HashSet::new();
         let mut out_closed = false;
 
         let query = EventStreamQuery {
@@ -477,7 +429,7 @@ impl EventHub {
 
             match initial_frame {
                 Ok(Some(Ok(SseMessage::Control(StreamControl::Connected { principal, grant_epoch }))))
-                    if principal == self.identity.0 && grant_epoch == self.identity.1 => {}
+                    if principal == self.identity.principal && grant_epoch == self.identity.grant_epoch => {}
                 Ok(Some(Ok(SseMessage::Control(StreamControl::Revoked { reason })))) => {
                     self.terminate_all_streams(
                         "This assistant's access was revoked.",
@@ -507,12 +459,10 @@ impl EventHub {
             self.index.reseed();
             let mut fetch = Box::pin(self.index.fetch(&self.client));
             let mut pending = Pending::default();
-            let mut lagged = false;
             let mut seeded = false;
             let mut early = VecDeque::<Box<EventFrame>>::new();
             let mut expiry = None;
-            seen_paths.clear();
-            let mut approvals = ApprovalCache::default();
+            let mut feed = Feed::default();
 
             let mut heartbeat = tokio::time::interval(Duration::from_millis(self.heartbeat_ms));
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -541,23 +491,16 @@ impl EventHub {
                                     }
                                     seeded = true;
                                     backoff_ms = INITIAL_BACKOFF_MS;
-                                    seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
-                                    if !self.flush_pending_active().await {
+                                    feed.seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
+                                    if !self.flush_pending_active(&feed.replay).await {
                                         out_closed = true;
                                         break 'reconnect;
                                     }
                                     while let Some(frame) = early.pop_front() {
-                                        if !self.dispatch_frame(&frame,&devices,&mut approvals,&mut seen_paths).await {
+                                        if !self.dispatch_frame(&frame, &devices, &mut feed).await {
                                             out_closed = true;
                                             break 'reconnect;
                                         }
-                                    }
-                                }
-                                if lagged {
-                                    lagged = false;
-                                    if !self.send_lagged_active().await {
-                                        out_closed = true;
-                                        break 'reconnect;
                                     }
                                 }
                             }
@@ -593,17 +536,17 @@ impl EventHub {
                         }
                     }
                     () = self.wake_pump.notified(), if seeded => {
-                        if !self.flush_pending_active().await {
+                        if !self.flush_pending_active(&feed.replay).await {
                             out_closed = true;
                             break 'reconnect;
                         }
                     }
                     _ = heartbeat.tick(), if seeded => {
-                        if !self.flush_pending_active().await {
+                        if !self.flush_pending_active(&feed.replay).await {
                             out_closed = true;
                             break 'reconnect;
                         }
-                        if !self.send_heartbeats().await {
+                        if !self.send_heartbeats(&feed.replay).await {
                             out_closed = true;
                             break 'reconnect;
                         }
@@ -629,16 +572,16 @@ impl EventHub {
                                 if !seeded {
                                     if early.len() == LIVE_SSE_CAPACITY {
                                         early.pop_front();
-                                        lagged = true;
+                                        self.mark_gap();
                                     }
                                     early.push_back(frame);
                                     continue;
                                 }
-                                if !self.flush_pending_active().await {
+                                if !self.flush_pending_active(&feed.replay).await {
                                     out_closed = true;
                                     break 'reconnect;
                                 }
-                                if !self.dispatch_frame(&frame, &self.index.labels(), &mut approvals, &mut seen_paths).await {
+                                if !self.dispatch_frame(&frame, &self.index.labels(), &mut feed).await {
                                     out_closed = true;
                                     break 'reconnect;
                                 }
@@ -653,8 +596,10 @@ impl EventHub {
                             Some(Ok(SseMessage::Control(StreamControl::Lagged { .. }))) => {
                                 pending = Pending::default();
                                 early.clear();
-                                approvals = ApprovalCache::default();
-                                lagged = true;
+                                feed = Feed::default();
+                                expiry = None;
+                                seeded = false;
+                                self.mark_gap();
                                 self.index.reseed();
                             }
                             Some(Ok(SseMessage::Control(StreamControl::DevicePolicyChanged { id }))) => {
@@ -664,7 +609,11 @@ impl EventHub {
                                     break 'reconnect;
                                 }
                             }
-                            Some(Ok(SseMessage::Control(_))) => {}
+                            Some(Ok(SseMessage::Control(StreamControl::Connected { .. }))) => {
+                                self.terminate_all_streams("The hub stream changed identity.", None).await;
+                                break 'reconnect;
+                            }
+                            Some(Ok(SseMessage::Control(StreamControl::Heartbeat { .. }))) => {}
                             Some(Err(_)) | None => {
                                 if !self.notify_transient_disconnect(
                                     "Lost connection to the Totem hub; reconnecting.",
@@ -729,8 +678,7 @@ impl EventHub {
         &self,
         frame: &EventFrame,
         devices: &Inventory,
-        approvals: &mut ApprovalCache,
-        seen_paths: &mut HashSet<String>,
+        feed: &mut Feed,
     ) -> bool {
         let event = &frame.event;
         if !matches!(event.kind, EventKind::Fact) {
@@ -749,8 +697,8 @@ impl EventHub {
         }
 
         let path_str = event.path.as_str();
-        if seen_paths.len() >= MAX_DEVICES { seen_paths.clear(); }
-        let is_new_path = seen_paths.insert(path_str.to_owned());
+        if feed.seen_paths.len() >= MAX_DEVICES { feed.seen_paths.clear(); }
+        let is_new_path = feed.seen_paths.insert(path_str.to_owned());
         let schema_family = event.schema.family();
 
         // A replacement can reuse the path. Never route the new device's
@@ -765,46 +713,15 @@ impl EventHub {
             Vec::new()
         } else if identity_changed {
             // Never label a replacement using the previous occupant's name.
-            classify_event(frame, &Inventory::default(), approvals)
-        } else { classify_event(frame, devices, approvals) };
-        let (stream_deliveries, resource_uris) = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut deliveries = Vec::new();
-            for candidate in &matched_events {
-                for sub in guard.streams.values() {
-                    if sub.active_sent && candidate.matches(&sub.filter) {
-                        deliveries.push((
-                            sub.id.clone(),
-                            candidate.name,
-                            candidate.event_id.clone(),
-                            candidate.timestamp.clone(),
-                            candidate.data.clone(),
-                        ));
-                    }
-                }
-            }
-            let uris = matching_resource_uris(&guard.resources, event, is_new_path || identity_changed, devices);
-            (deliveries, uris)
-        };
-
-        for (sub_id, name, event_id, timestamp, data) in stream_deliveries {
-            let ok = self
-                .send_notification(
-                    "notifications/events/event",
-                    json!({
-                        "eventId": event_id,
-                        "name": name,
-                        "timestamp": timestamp,
-                        "data": data,
-                        "cursor": Value::Null,
-                        "_meta": { SUBSCRIPTION_ID_META_KEY: sub_id }
-                    }),
-                )
-                .await;
-            if !ok {
-                return false;
-            }
+            classify_event(frame, &Inventory::default(), &mut feed.approvals)
+        } else { classify_event(frame, devices, &mut feed.approvals) };
+        for event in matched_events {
+            if !self.publish_event(&mut feed.replay, event).await { return false; }
         }
+        let resource_uris = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            matching_resource_uris(&guard.resources, event, is_new_path || identity_changed, devices)
+        };
 
         for uri in resource_uris {
             let ok = self

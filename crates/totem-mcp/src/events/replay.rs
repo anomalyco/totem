@@ -1,0 +1,216 @@
+//! One window per uninterrupted, scoped hub feed. Only the SSE pump owns it.
+//! Keep projected notifications, never raw bus frames or per-stream copies.
+use super::*;
+use projection::ClassifiedEvent;
+use tokio::time::Instant;
+
+const CAPACITY: usize = 2048;
+const BYTE_LIMIT: usize = totem_client::MAX_HTTP_RESPONSE_BYTES;
+
+pub(super) struct Replay {
+    epoch: Uuid,
+    seq: u64,
+    entries: VecDeque<Entry>,
+    bytes: usize,
+}
+
+struct Entry {
+    event: ClassifiedEvent,
+    cursor: String,
+    at: Instant,
+    bytes: usize,
+}
+
+impl Default for Replay {
+    fn default() -> Self {
+        Self {
+            epoch: Uuid::now_v7(),
+            seq: 0,
+            entries: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl Replay {
+    pub(super) fn head(&self) -> String {
+        format!("{}:{:08x}", self.epoch.simple(), self.seq)
+    }
+
+    /// The last evicted cursor itself is still resumable. A foreign, malformed,
+    /// future or older position never silently returns a suffix.
+    fn after(&self, raw: &str) -> Option<impl Iterator<Item = &Entry>> {
+        let (epoch, seq) = raw.split_once(':')?;
+        if epoch != self.epoch.simple().to_string()
+            || !(8..=16).contains(&seq.len())
+            || !seq.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let seq = u64::from_str_radix(seq, 16).ok()?;
+        let count = usize::try_from(self.seq.checked_sub(seq)?).ok()?;
+        Some(
+            self.entries
+                .iter()
+                .skip(self.entries.len().checked_sub(count)?),
+        )
+    }
+
+    fn record(&mut self, entry: Entry) {
+        // Each source is a bounded SSE frame or a scoped directory row. Cap
+        // retained payload bytes as well as count for unusually large reports.
+        let bytes = entry.bytes;
+        while self.entries.len() >= CAPACITY || self.bytes + bytes > BYTE_LIMIT {
+            let Some(old) = self.entries.pop_front() else {
+                return;
+            };
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        self.entries.push_back(entry);
+    }
+}
+
+impl EventHub {
+    /// Send only to the original registration. A slow writer can give a
+    /// cancellation and reuse of the same JSON-RPC id time to overtake replay.
+    async fn push(&self, sub: &StreamSub, method: &str, mut params: Value) -> bool {
+        let Ok(permit) = self.out_tx.reserve().await else {
+            return false;
+        };
+        let current = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .streams
+                .get(&sub.id.to_string())
+                .is_some_and(|s| Arc::ptr_eq(&s.request, &sub.request))
+        };
+        if current && !self.index.revoked() {
+            params["_meta"] = json!({ SUBSCRIPTION_ID_META_KEY: sub.id });
+            permit.send(Self::encode_notification(method, params));
+        }
+        true
+    }
+
+    async fn deliver(&self, sub: &StreamSub, entry: &Entry) -> bool {
+        let event = &entry.event;
+        self.push(
+            sub,
+            "notifications/events/event",
+            json!({
+                "eventId":event.event_id, "name":event.name, "timestamp":event.timestamp,
+                "data":event.data, "cursor":entry.cursor
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn publish_event(&self, replay: &mut Replay, event: ClassifiedEvent) -> bool {
+        replay.seq += 1;
+        let entry = Entry {
+            bytes: event.data.to_string().len(),
+            event,
+            cursor: replay.head(),
+            at: Instant::now(),
+        };
+        let subscribers: Vec<_> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .streams
+                .values()
+                .filter(|s| s.active_sent && entry.event.matches(&s.request.filter))
+                .cloned()
+                .collect()
+        };
+        for sub in subscribers {
+            if !self.deliver(&sub, &entry).await {
+                return false;
+            }
+        }
+        replay.record(entry);
+        true
+    }
+
+    /// The hub is the sole authority. An added denial or an expired grant
+    /// need not bump the epoch. Require the whole authenticated scope to
+    /// still match. Delegated grants can also depend on an unlisted ancestor.
+    async fn replay_allowed(&self) -> Result<bool, ClientError> {
+        let current = self.client.list_grants().await?;
+        if current.principal != self.identity.principal
+            || current.grant_epoch != self.identity.grant_epoch
+        {
+            return Err(ClientError::StreamRevoked {
+                reason: "The assistant session changed.".into(),
+            });
+        }
+        Ok(
+            current == *self.identity
+                && !current.grants.iter().any(|g| g.parent_grant_id.is_some()),
+        )
+    }
+
+    /// No live append can interleave activation and catch-up: the same pump
+    /// owns both. Reuse the original projection and the live filter matcher.
+    pub(super) async fn flush_pending_active(&self, replay: &Replay) -> bool {
+        let pending: Vec<_> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .streams
+                .values_mut()
+                .filter(|s| !s.active_sent)
+                .map(|s| {
+                    s.active_sent = true;
+                    let pending = s.clone();
+                    s.force_gap = false;
+                    pending
+                })
+                .collect()
+        };
+        for sub in pending {
+            let request = &sub.request;
+            let mut truncated = sub.force_gap;
+            let mut items = Vec::new();
+            if let Some(raw) = request.cursor.as_deref().filter(|_| !truncated) {
+                truncated = true;
+                if let Some(entries) = replay.after(raw) {
+                    match self.replay_allowed().await {
+                        Ok(true) => {
+                            items.extend(entries.filter(|e| e.event.matches(&request.filter)));
+                            truncated = request.max_age_ms.is_some_and(|ms| {
+                                items
+                                    .first()
+                                    .is_some_and(|e| e.at.elapsed() > Duration::from_millis(ms))
+                            });
+                            if truncated {
+                                items.clear();
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            if let Some((message, reason)) = fatal_auth_error(&err) {
+                                self.terminate_all_streams(message, reason).await;
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            // An interrupted replay must be resumable even when the client
+            // received only the active frame and no event yet.
+            let cursor = if items.is_empty() {
+                Some(replay.head())
+            } else {
+                request.cursor.clone()
+            };
+            if !self.push(&sub,"notifications/events/active",json!({
+                "cursor":cursor,"truncated":truncated,"replayed":items.len(),"heartbeatMs":self.heartbeat_ms
+            })).await { return false }
+            for entry in items {
+                if !self.deliver(&sub, entry).await {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}

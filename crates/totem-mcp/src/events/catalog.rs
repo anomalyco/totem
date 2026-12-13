@@ -293,8 +293,8 @@ impl EventFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventStreamRequest {
     pub filter: EventFilter,
-    /// True when the caller supplied a non-null `cursor` that cannot be replayed on a live stream.
-    pub requested_resume: bool,
+    pub cursor: Option<String>,
+    pub max_age_ms: Option<u64>,
 }
 
 /// Parses and validates `events/stream` request params.
@@ -331,13 +331,13 @@ pub fn parse_event_stream_params(
         ));
     }
 
-    let requested_resume = match obj.get("cursor") {
-        None | Some(Value::Null) => false,
+    let cursor = match obj.get("cursor") {
+        None | Some(Value::Null) => None,
         Some(Value::String(cursor)) => {
             if cursor.chars().count() > MAX_CURSOR_CHARS || cursor.chars().any(char::is_control) {
                 return Err(invalid("The cursor must be short plain text.".to_owned()));
             }
-            !cursor.is_empty()
+            (!cursor.is_empty()).then(|| cursor.clone())
         }
         Some(_) => return Err(invalid("The cursor must be text or null.".to_owned())),
     };
@@ -363,7 +363,8 @@ pub fn parse_event_stream_params(
     let filter = parse_event_filter(name, &args_map)?;
     Ok(EventStreamRequest {
         filter,
-        requested_resume,
+        cursor,
+        max_age_ms: obj.get("maxAgeMs").and_then(Value::as_u64),
     })
 }
 

@@ -36,7 +36,7 @@ use totem_core::compute_request_payload_hash;
 use totem_protocol::answer::{device_answer_words, effective_kind, kind_of_schema, SlowChange};
 use totem_protocol::{
     Device, DeviceKind, Event, EventId, EventKind,
-    IntegrationState, Path, PrincipalId, RejectionReason, RequestResponse,
+    IntegrationState, Path, RejectionReason, RequestResponse,
     SchemaName, SubmitRequestBody,
 };
 use uuid::Uuid;
@@ -199,7 +199,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
 pub struct McpServer {
     raw_bus: bool,
     privileged_dev: bool,
-    authenticated: tokio::sync::OnceCell<(PrincipalId, totem_core::GrantEpoch)>,
+    authenticated: tokio::sync::OnceCell<Arc<totem_protocol::GrantsResponse>>,
     client: TotemClient,
     index: McpIndex,
     raw_pump: tokio::sync::OnceCell<Arc<EventHub>>,
@@ -358,7 +358,7 @@ impl McpServer {
         })
     }
 
-    async fn verify_agent(&self) -> Result<(PrincipalId, totem_core::GrantEpoch), AuthRefused> {
+    async fn verify_agent(&self) -> Result<Arc<totem_protocol::GrantsResponse>, AuthRefused> {
         use totem_core::household::PrincipalRole;
         let access = self.client.list_grants().await.map_err(|err| match err {
             ClientError::Api { status:403, ref code, .. } if code == "privileged_token_rejected" =>
@@ -373,11 +373,11 @@ impl McpServer {
         if access.role != Some(agent) || access.kind != Some(agent.principal_kind())
             || access.subscriber_class != Some(agent.subscriber_class())
             || access.critical_rule != Some(agent.critical_rule()) || access.principal.is_root()
-            || self.authenticated.get().is_some_and(|(id,epoch)| id != &access.principal || *epoch != access.grant_epoch)
+            || self.authenticated.get().is_some_and(|old| old.principal != access.principal || old.grant_epoch != access.grant_epoch)
         {
             return Err(AuthRefused::AgentRequired);
         }
-        Ok((access.principal,access.grant_epoch))
+        Ok(Arc::new(access))
     }
 
     /// Overrides the heartbeat interval advertised by SEP-3415 event streams (minimum 50 ms).
