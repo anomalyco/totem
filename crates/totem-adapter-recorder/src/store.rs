@@ -547,6 +547,22 @@ impl QueryScope {
     }
 }
 
+/// A host may supply a narrower, live grant check for recorded events. Apply it
+/// before counting or limiting results, including when a path has been reused.
+pub trait EventScope {
+    fn allows_event(&self, event:&Event)->bool;
+    fn static_scope(&self)->Option<&QueryScope> { None }
+}
+
+impl EventScope for QueryScope {
+    fn allows_event(&self, event:&Event)->bool { self.allows(event) }
+    fn static_scope(&self)->Option<&QueryScope> { Some(self) }
+}
+
+impl<F: Fn(&Event)->bool> EventScope for F {
+    fn allows_event(&self, event:&Event)->bool { self(event) }
+}
+
 /// Response payload for `recorder.query.response@1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecorderQueryResponse {
@@ -1007,7 +1023,7 @@ impl RecorderStore {
     pub fn query_scoped(
         &self,
         req: &RecorderQueryRequest,
-        scope: &QueryScope,
+        scope: &impl EventScope,
     ) -> Result<RecorderQueryResponse, CoreError> {
         let mut clauses: Vec<String> = Vec::new();
         let mut params: Vec<SqlValue> = Vec::new();
@@ -1051,7 +1067,7 @@ impl RecorderStore {
 
         // M5: a restricted scope missing either dimension matches nothing. Return early so a
         // fail-closed policy can never scan (or leak) the store.
-        if scope.is_fail_closed() {
+        if scope.static_scope().is_some_and(QueryScope::is_fail_closed) {
             return Ok(RecorderQueryResponse {
                 ok: true,
                 events: Vec::new(),
@@ -1062,7 +1078,7 @@ impl RecorderStore {
         }
 
         let needs_post_filter =
-            req.path_glob.is_some() || req.schema_pattern.is_some() || !scope.is_unrestricted();
+            req.path_glob.is_some() || req.schema_pattern.is_some() || !scope.static_scope().is_some_and(QueryScope::is_unrestricted);
 
         let conn = self.conn.lock();
 
@@ -1143,7 +1159,7 @@ impl RecorderStore {
                 CoreError::Adapter(format!("corrupt event JSON in recorder store: {e}"))
             })?;
 
-            if !scope.allows(&event) {
+            if !scope.allows_event(&event) {
                 continue;
             }
             if let Some(glob) = &req.path_glob {

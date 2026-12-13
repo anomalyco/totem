@@ -2951,9 +2951,18 @@ fn for_each_candidate<'a, E, I, F>(
             continue;
         }
         // The effective subscriber class (C5).
-        let (_, registered_class) = grants.principal_meta_of(route.subscriber);
+        let (kind, registered_class) = grants.principal_meta_of(route.subscriber);
         let effective_class =
             effective_subscriber_class(route.subscriber_class, registered_class);
+        // A scoped routine reply is for its correlated waiter, never another
+        // household member's stream. Observers still see activity facts.
+        if inputs.event.path.as_str() == "/adapters/flow"
+            && !matches!(inputs.event.kind, EventKind::Fact)
+            && (effective_class == SubscriberClass::Agent
+                || (kind == PrincipalKind::Human && route.subscriber != &inputs.event.emitter))
+        {
+            continue;
+        }
         // To its registered owner a Thing is never newly mounted (as in `decide_emit`): the
         // owner hearing a request for its own Thing is the Thing being asked, which the
         // requester's own grant decision has already allowed. Without this a request to a

@@ -805,6 +805,23 @@ impl PrincipalSession {
         Ok(visible)
     }
 
+    /// Read a recorded row only at its original, still-mounted identity and exact path.
+    /// System payloads have a separate live projection and are never raw replay inputs.
+    pub fn may_replay(&self, event: &Event) -> bool {
+        if event.path.as_str() == "/system" || event.path.as_str().starts_with("/system/")
+            || self.verify_active().is_err()
+            || !self.token.allows_event(event.thing_id, &event.path, &event.schema)
+            || self.resolve_path(&event.path) != Some(event.thing_id)
+        {
+            return false;
+        }
+        let Some(schema) = self.bus.schemas().get_arc(&event.schema) else { return false };
+        !schema.ephemeral && crate::kernel::decide_receive(
+            self.bus.grants().as_ref(), self.principal(), self.bus.grants().subscriber_class(self.principal()),
+            event, Utc::now(), &schema, self.bus.paths().mounted_at(event.thing_id, &event.path),
+        )
+    }
+
     /// Whether this session may receive `schema` from the Thing `rec`, at any of its paths:
     /// its token's scope and its principal's live `Receive` grants both allow it. `false` for a
     /// session no longer active.
@@ -812,7 +829,21 @@ impl PrincipalSession {
         self.verify_active().is_ok() && self.receives(rec, schema)
     }
 
+    /// Unlike directory visibility, recorded state and proposed targets must be
+    /// readable at the precise path the routine names, not at a different alias.
+    pub fn may_receive_at(&self, path: &Path, schema: &SchemaName) -> bool {
+        let Some(rec) = self.resolve_path(path).and_then(|id| self.thing_record(id)) else {return false};
+        self.verify_active().is_ok()
+            && (rec.schemas_emitted.contains(schema) || rec.schemas_accepted.contains(schema))
+            && self.bus.schemas().get_arc(schema).is_some_and(|s| !s.ephemeral)
+            && self.receives_at(&rec, schema, std::iter::once(path))
+    }
+
     fn receives(&self, rec: &ThingRecord, schema: &SchemaName) -> bool {
+        self.receives_at(rec, schema, std::iter::once(&rec.primary_path).chain(rec.aliases.iter()))
+    }
+
+    fn receives_at<'a>(&self, rec:&ThingRecord, schema:&SchemaName, mut paths:impl Iterator<Item=&'a Path>) -> bool {
         let now = Utc::now();
         let grants = self.bus.grants();
         let (principal_kind, registered_class) = grants.principal_meta(&self.token.principal);
@@ -823,7 +854,7 @@ impl PrincipalSession {
             Some(desc) => (desc.ephemeral, desc.safety),
             None => (false, SafetyClass::Standard),
         };
-        std::iter::once(&rec.primary_path).chain(rec.aliases.iter()).any(|p| {
+        paths.any(|p| {
             if !self.token.allows_event(rec.thing_id, p, schema) {
                 return false;
             }
