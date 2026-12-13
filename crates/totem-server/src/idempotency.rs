@@ -59,6 +59,10 @@ pub(super) struct Claim {
     permit: Option<mpsc::OwnedPermit<Command>>,
 }
 
+fn prune(entries: &mut HashMap<Key, Entry>, now: Instant) {
+    entries.retain(|_, entry| entry.reply.as_ref().is_none_or(|(at, _)| now.duration_since(*at) < TTL));
+}
+
 impl Ledger {
     pub(super) fn start() -> Self {
         let (tx, mut rx) = mpsc::channel(2 * CAPACITY);
@@ -69,19 +73,15 @@ impl Ledger {
                 let command = tokio::select! {
                     next = rx.recv() => match next { Some(cmd) => cmd, None => break },
                     _ = ticker.tick() => {
-                        entries.retain(|_, entry| entry.reply.as_ref().is_none_or(|(at,_)| at.elapsed() < TTL));
+                        prune(&mut entries, Instant::now());
                         continue;
                     }
                 };
                 match command {
                     Command::Begin(key, binding, permit, ack) => {
-                        if entries
-                            .get(&key)
-                            .and_then(|e| e.reply.as_ref())
-                            .is_some_and(|(at, _)| at.elapsed() >= TTL)
-                        {
-                            entries.remove(&key);
-                        }
+                        // The ticker is for idle periods. Admission must account
+                        // for all expired keys, including a full principal quota.
+                        prune(&mut entries, Instant::now());
                         let decision = if let Some(entry) = entries.get(&key) {
                             if entry.binding != binding {
                                 Err(ApiError::new(
@@ -194,5 +194,42 @@ impl Drop for Claim {
                 )),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use totem_core::{GrantTarget, PathGlob, SchemaPattern};
+
+    async fn begin(ledger: &Ledger, number: usize) -> Result<Decision, ApiError> {
+        let (tx, rx) = oneshot::channel();
+        let binding = Binding {
+            epoch: GrantEpoch(1),
+            scope: RouteFilter::new(GrantTarget::PathGlob(PathGlob::any()), SchemaPattern::Any),
+            digest: "one change".into(),
+        };
+        let permit = ledger.0.clone().try_reserve_owned().unwrap();
+        ledger.0.try_send(Command::Begin((PrincipalId::root(), number.to_string()), binding, permit, tx)).unwrap();
+        rx.await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_answers_free_quota_between_ticks_but_pending_commands_stay_claimed() {
+        let ledger = Ledger::start();
+        let Submit(pending) = begin(&ledger, 0).await.unwrap() else { panic!() };
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for i in 1..PER_PRINCIPAL {
+            let Submit(claim) = begin(&ledger, i).await.unwrap() else { panic!() };
+            claim.finish(&Err(busy()));
+        }
+        assert!(matches!(begin(&ledger, 1).await, Ok(Replay(_))));
+        assert_eq!(begin(&ledger, PER_PRINCIPAL).await.err().unwrap().code, "busy");
+        tokio::time::advance(TTL - Duration::from_secs(1)).await;
+        assert_eq!(begin(&ledger, PER_PRINCIPAL).await.err().unwrap().code, "busy");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(begin(&ledger, PER_PRINCIPAL).await, Ok(Submit(_))));
+        assert_eq!(begin(&ledger, 0).await.err().unwrap().code, "in_flight");
+        drop(pending);
     }
 }
