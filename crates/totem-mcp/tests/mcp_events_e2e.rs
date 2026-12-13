@@ -12,13 +12,11 @@
 //! - Hub SSE drop reconnect without stalling stdio + `notifications/events/terminated` on revoke
 //! - Periodic `notifications/events/heartbeat` on a quiet stream
 
-use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 use tokio::net::TcpListener;
 use totem_core::{
     BusAction, DeliveryClass, Event, EventBus, Grant, GrantApprovalPayload, GrantAskPayload,
@@ -35,6 +33,9 @@ use totem_server::ServerAdapter;
 
 #[path = "mcp_events_e2e/layout.rs"]
 mod layout;
+#[path = "mcp_events_e2e/reconnect.rs"]
+mod reconnect;
+use reconnect::{check_reconnect, Interruption};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIET_WINDOW: Duration = Duration::from_millis(250);
@@ -986,268 +987,17 @@ async fn invalid_event_and_resource_params_return_expected_error_codes() {
 
 #[tokio::test]
 async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() {
-    check_reconnect(false).await;
+    check_reconnect(Interruption::Revoke).await;
 }
 
 #[tokio::test]
 async fn replacements_refresh_once_and_revocation_during_lag_terminates() {
-    check_reconnect(true).await;
+    check_reconnect(Interruption::Replace).await;
 }
 
-async fn check_reconnect(revoke_on_refresh: bool) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr: SocketAddr = listener.local_addr().unwrap();
-    let sse_connections = Arc::new(AtomicUsize::new(0));
-    let sse_counter = Arc::clone(&sse_connections);
-
-    let drop_first = Arc::new(tokio::sync::Notify::new());
-    let revoke = Arc::new(tokio::sync::Notify::new());
-    let device_reads = Arc::new(AtomicUsize::new(0));
-    let submit_count = Arc::new(AtomicUsize::new(0));
-    let lamp = ThingId::mint();
-    let (directory, current) = tokio::sync::watch::channel(Some(lamp));
-    let replace = Arc::new(tokio::sync::Notify::new());
-    let emit = Arc::new(tokio::sync::Notify::new());
-    let fetching = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let gates = (emit.clone(),fetching.clone(),release.clone(),drop_first.clone(), revoke.clone(), device_reads.clone(), submit_count.clone(),
-        replace.clone(), current);
-    let mock_hub = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
-            let sse_counter = Arc::clone(&sse_counter);
-            let (emit,fetching,release,drop_first, revoke, device_reads, submit_count, replace, current) = gates.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                if first_line.starts_with("GET /v1/devices") || first_line.starts_with("GET /v1/grants")
-                    || first_line.starts_with("POST /v1/requests ") {
-                    let mut status = "200 OK";
-                    let identity = *current.borrow();
-                    let lamp = identity.unwrap_or(lamp);
-                    let body = if first_line.starts_with("GET /v1/grants") {
-                        json!({"role":"agent","kind":"llm_agent","subscriber_class":"agent","critical_rule":"never",
-                            "principal":"/principals/assistant","grant_epoch":1,"grants":[]})
-                    } else if identity.is_none() {
-                        status = "401 Unauthorized";
-                        json!({"error":{"code":"invalid_token","message":"Access was revoked."}})
-                    } else if first_line.starts_with("POST") && !req.to_ascii_lowercase().contains(
-                        &format!("{}: {}", totem_protocol::EXPECTED_DEVICE, lamp.id))
-                    {
-                        status = "409 Conflict";
-                        json!({"error":{"code":"device_replaced","message":"This device changed."}})
-                    } else if first_line.starts_with("POST") {
-                        submit_count.fetch_add(1,Ordering::SeqCst);
-                        let req = Event::request(lamp,p("/home/den/lamp"),schema("switch@1"),json!({"on":true}),5000,
-                            principal("/principals/assistant"),Origin::LlmDerived);
-                        let response = Event::response_to(&req,schema("switch@1"),json!({"on":true}),
-                            principal("/adapters/sim"),Origin::Adapter);
-                        json!({"correlation_id":req.correlation_id(),"outcome":response})
-                    } else {
-                        let before = device_reads.fetch_add(1,Ordering::SeqCst);
-                        if before == 2 && revoke_on_refresh {
-                            fetching.notify_one();
-                            release.notified().await;
-                        }
-                        json!({"devices":[{"id":lamp.id,"path":"/home/den/lamp","name":"Lamp","room":"Den",
-                            "integration":"sim","kind":"switch","available":true,"summary":"On","state":{"on":true},
-                            "capabilities":["switch@1"]}],
-                            "policies":[{"id":lamp.id,"hazard":"normal","commands":[{"schema":"switch@1","plan":{
-                                "revision":{"thing_id":lamp,"state_rev":1},"hazard":"normal","gate":{"gate":"allow"},
-                                "rate_remaining":null,"active_override":null,"now_ms":1,"clamps":[]}}]}]})
-                    }.to_string();
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                    return;
-                }
-                if first_line.starts_with("GET /v1/events") {
-                    let conn_num = sse_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    let header = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
-                    if socket.write_all(header.as_bytes()).await.is_err() {
-                        return;
-                    }
-                    let connected = StreamControl::Connected {
-                        principal: principal("/principals/assistant"),
-                        grant_epoch: GrantEpoch(1),
-                    };
-                    let connected_frame = format!(
-                        "event: control\ndata: {}\n\n",
-                        serde_json::to_string(&connected).unwrap()
-                    );
-                    let _ = socket.write_all(connected_frame.as_bytes()).await;
-                    let _ = socket.flush().await;
-
-                    if conn_num == 1 {
-                        // Drop the first SSE connection abruptly after sending Connected.
-                        drop_first.notified().await;
-                        let _ = socket.shutdown().await;
-                        return;
-                    }
-
-                    // Send the live fact only after reconnect has seeded the index.
-                    emit.notified().await;
-                    let ev = Event::fact(
-                        lamp,
-                        p("/home/den/lamp"),
-                        schema("switch@1"),
-                        json!({ "on": true }),
-                        principal("/adapters/sim"),
-                        Origin::Adapter,
-                    );
-                    let frame = EventFrame { id: ev.id, event: ev };
-                    let sse_ev = format!(
-                        "id: {}\nevent: totem\ndata: {}\n\n",
-                        frame.id.0,
-                        serde_json::to_string(&frame).unwrap()
-                    );
-                    let _ = socket.write_all(sse_ev.as_bytes()).await;
-                    let _ = socket.flush().await;
-
-                    if revoke_on_refresh {
-                        replace.notified().await;
-                        let replacement = current.borrow().unwrap();
-                        let event = Event::fact(replacement, p("/home/den/lamp"), schema("switch@1"),
-                            json!({"on":false}), principal("/adapters/sim"), Origin::Adapter);
-                        let data = serde_json::to_string(&EventFrame { id: event.id, event }).unwrap();
-                        socket.write_all(format!("event: totem\ndata: {data}\n\n").as_bytes()).await.unwrap();
-                    }
-                    revoke.notified().await;
-                    let revoked = if revoke_on_refresh {
-                        StreamControl::Lagged { dropped: 1 }
-                    } else {
-                        StreamControl::Revoked { reason: "grant epoch invalidated".to_owned() }
-                    };
-                    let revoked_frame = format!(
-                        "event: control\ndata: {}\n\n",
-                        serde_json::to_string(&revoked).unwrap()
-                    );
-                    let _ = socket.write_all(revoked_frame.as_bytes()).await;
-                    let _ = socket.flush().await;
-                }
-            });
-        }
-    });
-
-    let url = format!("http://{addr}");
-    let mut session = Session::start(McpServer::try_new(&url, "totem_mock_token_123").unwrap());
-
-    session
-        .send(&json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "events/stream",
-            "params": { "name": "device.changed" }
-        }))
-        .await;
-
-    // 1. First active notification.
-    let first_active = session
-        .wait_for("first active", |m| m["method"] == "notifications/events/active")
-        .await;
-    assert_eq!(first_active["params"]["truncated"], false);
-
-    let discovery = |id, name, arguments| json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-        "params":{"name":name,"arguments":arguments}});
-    let list = session.ask(discovery(91,"list_devices",json!({}))).await;
-    assert_eq!(list["result"]["isError"],false,"{list}");
-    let warm = device_reads.load(Ordering::SeqCst);
-    for request in [discovery(92,"list_devices",json!({})), discovery(93,"get_device",json!({"device":"Lamp"}))] {
-        let result = session.ask(request).await;
-        assert_eq!(result["result"]["isError"],false,"{result}");
-    }
-    assert_eq!(device_reads.load(Ordering::SeqCst),warm,"warm discovery fetched the directory");
-    for id in 11..14 {
-        let reply = session.ask(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-            "name":"control_device","arguments":{"device":lamp.id,"action":"turn_on"}}})).await;
-        assert_eq!(reply["result"]["isError"],false,"{reply}");
-    }
-    assert_eq!(submit_count.load(Ordering::SeqCst),3);
-    assert_eq!(device_reads.load(Ordering::SeqCst), warm,"control fetched the directory");
-    eprintln!("warm reads=2 controls=3 preflight directory requests={}",device_reads.load(Ordering::SeqCst)-warm);
-    drop_first.notify_one();
-
-    // 2. While the first SSE drops and reconnects, stdio ping still answers immediately!
-    let pong = session
-        .ask(json!({ "jsonrpc": "2.0", "id": 50, "method": "ping" }))
-        .await;
-    assert_eq!(pong["result"], json!({}));
-
-    // 3. Transient disconnect emits notifications/events/error, then reconnect emits active
-    //    with truncated: true and delivers the event on connection #2.
-    let transient_err = session
-        .wait_for("transient error", |m| m["method"] == "notifications/events/error")
-        .await;
-    assert_eq!(transient_err["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
-    assert_eq!(transient_err["params"]["error"]["code"], -32603);
-
-    let reconnected_active = session
-        .wait_for("reconnected active", |m| {
-            m["method"] == "notifications/events/active" && m["params"]["truncated"] == true
-        })
-        .await;
-    assert_eq!(reconnected_active["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
-
-    assert_eq!(device_reads.load(Ordering::SeqCst),warm+1,"reconnect needs a fresh inventory");
-    emit.notify_one();
-    let ev = session
-        .wait_for("reconnected event", |m| m["method"] == "notifications/events/event")
-        .await;
-    assert_eq!(ev["params"]["data"]["path"], "/home/den/lamp");
-
-    if revoke_on_refresh {
-        // Hold a pre-replacement GET. A second frame must still be drained,
-        // and the old response cannot release the next reader.
-        tokio::time::timeout(IO_TIMEOUT, fetching.notified()).await.unwrap();
-        let replacement = lamp.mint_replacement();
-        directory.send_replace(Some(replacement));
-        replace.notify_one();
-        session.wait_for("replacement", |m| m["method"] == "notifications/events/event"
-            && m["params"]["data"]["state"]["on"] == false).await;
-        assert_eq!(device_reads.load(Ordering::SeqCst), warm + 2);
-        release.notify_one();
-        let control = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
-            "name":"control_device","arguments":{"device":"Lamp","action":"turn_on"}}});
-        let reply = session.ask(control(41)).await;
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
-
-        assert_eq!(device_reads.load(Ordering::SeqCst), warm + 3);
-        // Another replacement, this time before any SSE report. The failed
-        // change must not be replayed automatically against new hardware.
-        directory.send_replace(Some(replacement.mint_replacement()));
-        let conflict = session.ask(control(42)).await;
-        assert!(conflict.to_string().contains("device_replaced"), "{conflict}");
-        assert_eq!(submit_count.load(Ordering::SeqCst), 4);
-        let reply = session.ask(control(43)).await;
-        assert_eq!(reply["result"]["isError"], false, "{reply}");
-        assert_eq!(device_reads.load(Ordering::SeqCst), warm + 4);
-        directory.send_replace(None);
-    }
-    revoke.notify_one();
-    // 4. Revocation sends notifications/events/terminated with SEP-3415 -32024 Forbidden.
-    let term = session
-        .wait_for("terminated", |m| matches!(m["method"].as_str(),
-            Some("notifications/events/terminated" | "notifications/events/active")))
-        .await;
-    assert_eq!(term["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
-    assert_eq!(term["params"]["error"]["code"], -32024);
-    assert!(sse_connections.load(Ordering::SeqCst) >= 2);
-
-    let denied = session.ask(json!({"jsonrpc":"2.0","id":51,"method":"tools/call","params":{
-        "name":"get_device","arguments":{"device":lamp.id}}})).await;
-    assert_eq!(denied["error"]["code"],-32001,"{denied}");
-    assert!(!denied.to_string().contains("Lamp"));
-    session.finish().await;
-    mock_hub.abort();
+#[tokio::test]
+async fn a_second_disconnect_during_seed_unblocks_directory_readers() {
+    check_reconnect(Interruption::Outage).await;
 }
 
 #[tokio::test]

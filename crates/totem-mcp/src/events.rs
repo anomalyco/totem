@@ -29,7 +29,7 @@ use totem_protocol::{
 };
 use uuid::Uuid;
 
-use crate::index::{Inventory, McpIndex, MAX_DEVICES};
+use crate::index::{Inventory, McpIndex, Pending, MAX_DEVICES};
 use crate::jsonrpc::{
     JsonRpcNotification, ERR_EVENT_FORBIDDEN, ERR_EVENT_NOT_FOUND, ERR_INTERNAL, ERR_INVALID_PARAMS,
 };
@@ -64,7 +64,10 @@ const LIVE_SSE_CAPACITY: usize = 256;
 mod catalog;
 mod projection;
 pub use catalog::{event_types_list, parse_event_stream_params, parse_resource_uri_params, EventFilter, EventStreamRequest, ResourceUri, EVENT_TYPE_NAMES};
-use projection::{affects_inventory, classify_event, is_non_device_path, matching_resource_uris, ApprovalCache};
+use projection::{
+    changes_directory, classify_event, in_room, is_device_report, is_non_device_path,
+    matching_resource_uris, ApprovalCache,
+};
 
 #[derive(Debug, Clone)]
 struct StreamSub {
@@ -422,9 +425,7 @@ impl EventHub {
     async fn run_sse_pump(self: Arc<Self>, generation: u64, mut stop_rx: watch::Receiver<bool>) {
         let mut backoff_ms = INITIAL_BACKOFF_MS;
 
-
         let mut seen_paths: HashSet<String> = HashSet::new();
-        let mut reported_outage = false;
         let mut out_closed = false;
 
         let query = EventStreamQuery {
@@ -453,17 +454,9 @@ impl EventHub {
                         self.terminate_all_streams(msg, reason).await;
                         break;
                     }
-                    if !reported_outage {
-                        reported_outage = true;
-                        if !self
-                            .notify_transient_disconnect(
-                                "Lost connection to the Totem hub; reconnecting.",
-                            )
-                            .await
-                        {
-                            out_closed = true;
-                            break;
-                        }
+                    if !self.notify_transient_disconnect("Lost connection to the Totem hub; reconnecting.").await {
+                        out_closed = true;
+                        break;
                     }
                     let wait = Duration::from_millis(backoff_ms);
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
@@ -498,17 +491,9 @@ impl EventHub {
                     break;
                 }
                 Err(_) | Ok(Some(Err(_)) | None) => {
-                    if !reported_outage {
-                        reported_outage = true;
-                        if !self
-                            .notify_transient_disconnect(
-                                "Lost connection to the Totem hub; reconnecting.",
-                            )
-                            .await
-                        {
-                            out_closed = true;
-                            break;
-                        }
+                    if !self.notify_transient_disconnect("Lost connection to the Totem hub; reconnecting.").await {
+                        out_closed = true;
+                        break;
                     }
                     let wait = Duration::from_millis(backoff_ms);
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
@@ -519,9 +504,9 @@ impl EventHub {
                     }
                 }
             }
-            self.index.dirty();
+            self.index.reseed();
             let mut fetch = Box::pin(self.index.fetch(&self.client));
-            let mut devices = Arc::new(Inventory::default());
+            let mut pending = Pending::default();
             let mut lagged = false;
             let mut seeded = false;
             let mut early = VecDeque::<Box<EventFrame>>::new();
@@ -546,8 +531,7 @@ impl EventHub {
                         fetch = Box::pin(self.index.fetch(&self.client));
                         match result {
                             Ok(inventory) => {
-                                let Some(next) = self.index.publish(&ticket,inventory,&devices) else { continue };
-                                devices = next;
+                                let Some(devices) = self.index.publish(&ticket, inventory, &mut pending) else { continue };
                                 expiry = devices.next_expiry();
                                 if !seeded {
                                     {
@@ -557,14 +541,13 @@ impl EventHub {
                                     }
                                     seeded = true;
                                     backoff_ms = INITIAL_BACKOFF_MS;
-                                    reported_outage = false;
                                     seen_paths.extend(devices.devices.iter().map(|d| d.path.to_string()));
                                     if !self.flush_pending_active().await {
                                         out_closed = true;
                                         break 'reconnect;
                                     }
                                     while let Some(frame) = early.pop_front() {
-                                        if !self.dispatch_frame(&frame,&mut devices,&mut approvals,&mut seen_paths).await {
+                                        if !self.dispatch_frame(&frame,&devices,&mut approvals,&mut seen_paths).await {
                                             out_closed = true;
                                             break 'reconnect;
                                         }
@@ -587,7 +570,6 @@ impl EventHub {
                                     out_closed = true;
                                     break 'reconnect;
                                 }
-                                reported_outage = true;
                                 let wait = Duration::from_millis(backoff_ms);
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
                                 tokio::select! {
@@ -605,7 +587,7 @@ impl EventHub {
                     } => {
                         expiry = None;
                         self.index.dirty();
-                        if !self.notify_policy(None,&devices).await {
+                        if !self.notify_policy(None, &self.index.labels()).await {
                             out_closed = true;
                             break 'reconnect;
                         }
@@ -637,8 +619,12 @@ impl EventHub {
                                         let _ = self.index.asks.send(ask);
                                     }
                                 }
-                                if matches!(event.kind,EventKind::Fact) && affects_inventory(event) {
-                                    self.index.dirty();
+                                if matches!(event.kind, EventKind::Fact) {
+                                    if changes_directory(event) {
+                                        self.index.dirty();
+                                    } else if is_device_report(event) || event.schema.family() == "device.health" {
+                                        self.index.observe(event, &mut pending);
+                                    }
                                 }
                                 if !seeded {
                                     if early.len() == LIVE_SSE_CAPACITY {
@@ -652,7 +638,7 @@ impl EventHub {
                                     out_closed = true;
                                     break 'reconnect;
                                 }
-                                if !self.dispatch_frame(&frame, &mut devices, &mut approvals, &mut seen_paths).await {
+                                if !self.dispatch_frame(&frame, &self.index.labels(), &mut approvals, &mut seen_paths).await {
                                     out_closed = true;
                                     break 'reconnect;
                                 }
@@ -665,28 +651,26 @@ impl EventHub {
                                 break 'reconnect;
                             }
                             Some(Ok(SseMessage::Control(StreamControl::Lagged { .. }))) => {
-                                devices = Arc::default();
+                                pending = Pending::default();
+                                early.clear();
                                 approvals = ApprovalCache::default();
                                 lagged = true;
-                                self.index.dirty();
+                                self.index.reseed();
                             }
                             Some(Ok(SseMessage::Control(StreamControl::DevicePolicyChanged { id }))) => {
                                 self.index.dirty();
-                                if !self.notify_policy(id, &devices).await {
+                                if !self.notify_policy(id, &self.index.labels()).await {
                                     out_closed = true;
                                     break 'reconnect;
                                 }
                             }
                             Some(Ok(SseMessage::Control(_))) => {}
                             Some(Err(_)) | None => {
-                                if !reported_outage {
-                                    reported_outage = true;
-                                    if !self.notify_transient_disconnect(
-                                        "Lost connection to the Totem hub; reconnecting.",
-                                    ).await {
-                                        out_closed = true;
-                                        break 'reconnect;
-                                    }
+                                if !self.notify_transient_disconnect(
+                                    "Lost connection to the Totem hub; reconnecting.",
+                                ).await {
+                                    out_closed = true;
+                                    break 'reconnect;
                                 }
                                 let wait = Duration::from_millis(backoff_ms);
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
@@ -726,11 +710,12 @@ impl EventHub {
         let uris: Vec<_> = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.resources.iter().filter(|uri| match uri {
-                ResourceUri::DeviceId(target) => id.is_none_or(|id| id == *target),
-                ResourceUri::Device(path) => id.is_none_or(|id| devices.get(path.as_str()).is_some_and(|d|d.id == id)),
+                ResourceUri::DeviceId(target) => id.is_none_or(|id| id == *target)
+                    && devices.by_id(*target).is_some(),
+                ResourceUri::Device(path) => devices.get(path.as_str()).is_some_and(|d| id.is_none_or(|id| d.id == id)),
                 ResourceUri::Rooms => id.is_none(),
-                ResourceUri::Directory | ResourceUri::Devices | ResourceUri::Status |
-                    ResourceUri::Access | ResourceUri::Room(_) => true,
+                ResourceUri::Room(room) => id.is_none_or(|id| devices.by_id(id).is_some_and(|d| in_room(d, room))),
+                ResourceUri::Directory | ResourceUri::Devices | ResourceUri::Status | ResourceUri::Access => true,
                 _ => false,
             }).map(ResourceUri::as_uri).collect()
         };
@@ -743,7 +728,7 @@ impl EventHub {
     async fn dispatch_frame(
         &self,
         frame: &EventFrame,
-        devices: &mut Arc<Inventory>,
+        devices: &Inventory,
         approvals: &mut ApprovalCache,
         seen_paths: &mut HashSet<String>,
     ) -> bool {
@@ -754,7 +739,7 @@ impl EventHub {
             {
                 let uris = {
                     let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    matching_resource_uris(&guard.resources, event, false)
+                    matching_resource_uris(&guard.resources, event, false, devices)
                 };
                 for uri in uris {
                     if !self.send_notification("notifications/resources/updated",json!({"uri":uri})).await {return false;}
@@ -767,10 +752,6 @@ impl EventHub {
         if seen_paths.len() >= MAX_DEVICES { seen_paths.clear(); }
         let is_new_path = seen_paths.insert(path_str.to_owned());
         let schema_family = event.schema.family();
-
-        if schema_family == "device.health" {
-            self.index.record_health(devices, &event.payload);
-        }
 
         // A replacement can reuse the path. Never route the new device's
         // reports or commands using the previous occupant's identity.
@@ -802,7 +783,7 @@ impl EventHub {
                     }
                 }
             }
-            let uris = matching_resource_uris(&guard.resources, event, is_new_path || identity_changed);
+            let uris = matching_resource_uris(&guard.resources, event, is_new_path || identity_changed, devices);
             (deliveries, uris)
         };
 

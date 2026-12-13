@@ -501,30 +501,56 @@ pub(super) fn classify_event(
     out
 }
 
+/// Match the same room names, slugs and abbreviations as a resource read.
+pub(super) fn in_room(device: &totem_protocol::Device, query: &str) -> bool {
+    use totem_client::home::find::{find_room, Found};
+    let Some(name) = device.room.as_ref() else { return false };
+    let room = totem_protocol::Room {
+        name: name.clone(),
+        id: device.room_id.clone().unwrap_or_default(),
+        device_count: 1,
+    };
+    matches!(find_room(&[room], query), Found::One(_))
+}
+
 pub(super) fn matching_resource_uris(
     resources: &HashSet<ResourceUri>,
     event: &Event,
     is_new_path: bool,
+    devices: &Inventory,
 ) -> Vec<String> {
     if resources.is_empty() {
         return Vec::new();
     }
     let path_str = event.path.as_str();
     let family = event.schema.family();
-    let is_device_event = !is_non_device_path(path_str) && !is_internal_schema(family);
+    let is_device_event = is_device_report(event);
+    let layout = family.starts_with("room") || family.starts_with("home.layout");
+    let subject = if family == "device.health" {
+        crate::index::health_subject(&event.payload)
+            .filter(|(path, id)| devices.get(path).is_some_and(|d| d.id == *id))
+    } else {
+        None
+    };
     let mut matched = Vec::new();
     for res in resources {
         let hit = match res {
             ResourceUri::Status => is_device_event || family.starts_with("home.layout")
                 || family.starts_with("grant.") || family.starts_with("room")
                 || matches!(family,"adapter.health"|"integration.status"|"device.health"|"name"),
-            ResourceUri::Room(_) | ResourceUri::Directory | ResourceUri::Devices => is_device_event
+            ResourceUri::Room(room) => layout || matches!(family, "name" | "adapter.health")
+                || subject.is_some_and(|(path, _)| devices.get(path).is_some_and(|d| in_room(d, room)))
+                || is_device_event && devices.get(path_str)
+                    .is_none_or(|d| d.id != event.thing_id.id || in_room(d, room)),
+            ResourceUri::Directory | ResourceUri::Devices => is_device_event
                 || family.starts_with("room") || family.starts_with("home.layout")
                 || matches!(family,"name"|"device.health"|"adapter.health"),
-            ResourceUri::DeviceId(id) => event.thing_id.id == *id || family.starts_with("room")
-                || family.starts_with("home.layout") || family == "device.health",
+            ResourceUri::DeviceId(id) => event.thing_id.id == *id
+                || subject.is_some_and(|(_, subject)| subject == *id)
+                || layout && devices.by_id(*id).is_some(),
             ResourceUri::Device(target) => {
-                family.starts_with("home.layout") || family.starts_with("room")
+                layout && devices.get(target.as_str()).is_some()
+                    || subject.is_some_and(|(path, _)| target.as_str() == path)
                     || target.as_str() == path_str && (is_device_event || family == "name")
             }
             ResourceUri::Rooms => {
@@ -571,12 +597,19 @@ fn extract_motion_detected(family: &str, payload: &Value) -> Option<bool> {
     }
 }
 
-pub(super) fn affects_inventory(event: &Event) -> bool {
+pub(super) fn changes_directory(event: &Event) -> bool {
     let family = event.schema.family();
     matches!(family, "name" | "room" | "rooms" | "adapter.health")
         || family.starts_with("thing.") || family.starts_with("schema.")
         || family.starts_with("room.") || family.starts_with("home.layout")
-        || (!is_non_device_path(event.path.as_str()) && !is_internal_schema(family) && family != "device.health")
+        || event.provenance.origin == totem_core::Origin::PhysicalControl
+}
+
+pub(super) fn is_device_report(event: &Event) -> bool {
+    let family = event.schema.family();
+    !is_non_device_path(event.path.as_str()) && !is_internal_schema(family)
+        && family != "device.health"
+        && totem_routines::names::listed_device(event.path.as_str(), std::iter::once(event.schema.as_str()))
 }
 
 pub(super) fn is_non_device_path(path: &str) -> bool {

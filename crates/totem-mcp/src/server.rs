@@ -1187,9 +1187,12 @@ fn tool_client_err(err: &ClientError, url: &str) -> Value {
             "status": "access_changed",
             "message": "This assistant's access changed. Try again.",
         })),
+        ClientError::Sse(_) => tool_error(&json!({
+            "status": "hub_unavailable",
+            "message": "The device stream is disconnected. Try again after the hub reconnects.",
+        })),
         ClientError::InvalidBaseUrl(_)
-        | ClientError::Decode(_)
-        | ClientError::Sse(_) => tool_error(&json!({
+        | ClientError::Decode(_) => tool_error(&json!({
             "status": "client_error",
             "message": "The hub's answer could not be read. Check that totem-mcp and totemd are the same version.",
         })),

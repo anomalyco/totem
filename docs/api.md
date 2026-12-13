@@ -154,7 +154,14 @@ After `notifications/resources/updated`, read the URI again; `resources/unsubscr
 stops updates. A single scoped hub stream feeds the device index, approval matching and
 notifications. A `device_policy_changed` control frame invalidates the agent directory
 when protection changes. Room edits and device renames invalidate the whole directory
-without putting names or paths on the control frame. A gap invalidates the index and reconnect rebuilds it.
+without putting names or paths on the control frame. A gap invalidates the index and
+reconnect rebuilds it. During a disconnect, device tools return `hub_unavailable`.
+
+On the agent session's initial `GET /v1/devices?policy=true`, each visible device's
+policy includes its readable retained schema names and the reading fields needed to
+rebuild its state. The same projection handles live facts. Ordinary telemetry and
+command echoes update the index locally, including reports received during a refresh.
+A replacement, physical control, or changed command limit needs a fresh hub decision.
 
 The stdio server supports 2024-11-05, 2025-03-26 and 2026-07-28, with modern discovery
 and `events/stream`. Unknown legacy versions are offered 2025-03-26. `ping`, request
