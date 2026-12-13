@@ -8,11 +8,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::RwLock;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use totem_core::PrincipalId;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -32,6 +34,31 @@ const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 3_155_760_000;
 /// Refresh lead time before `expires_at` when an access token is proactively refreshed.
 const DEFAULT_REFRESH_SKEW_SECS: i64 = 30;
 
+/// How a confidential OAuth client authenticates to its token endpoint (RFC 6749).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenAuthMethod {
+    #[default]
+    Body,
+    Basic,
+}
+
+/// Account credentials for a provider that issues authorization codes directly over HTTPS.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PkceBootstrap {
+    pub auth_code_url: String,
+    pub redirect_uri: String,
+    pub username: String,
+    pub password: SecretValue,
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct PersistedBootstrap {
+    auth_code_url: String,
+    redirect_uri: String,
+    username: String,
+    password_b64: String,
+}
 /// Sealed OAuth 2.0 credential record held exclusively by the vault broker.
 ///
 /// The refresh token and optional client secret never leave the vault or enter
@@ -41,6 +68,8 @@ pub struct OAuthCredential {
     #[zeroize(skip)]
     pub token_url: String,
     #[zeroize(skip)]
+    pub token_auth: TokenAuthMethod,
+    pub pkce_bootstrap: Option<PkceBootstrap>,
     pub client_id: String,
     pub client_secret: Option<SecretValue>,
     pub access_token: SecretValue,
@@ -57,7 +86,11 @@ pub struct OAuthCredential {
 struct PersistedOAuthBundle {
     #[zeroize(skip)]
     token_url: String,
+    #[serde(default)]
     #[zeroize(skip)]
+    token_auth: TokenAuthMethod,
+    #[serde(default)]
+    pkce_bootstrap: Option<PersistedBootstrap>,
     client_id: String,
     client_secret_b64: Option<String>,
     access_token_b64: String,
@@ -74,6 +107,13 @@ impl PersistedOAuthBundle {
     fn from_credential(cred: &OAuthCredential) -> Self {
         Self {
             token_url: cred.token_url.clone(),
+            token_auth: cred.token_auth,
+            pkce_bootstrap: cred.pkce_bootstrap.as_ref().map(|p| PersistedBootstrap {
+                auth_code_url: p.auth_code_url.clone(),
+                redirect_uri: p.redirect_uri.clone(),
+                username: p.username.clone(),
+                password_b64: BASE64.encode(p.password.as_bytes()),
+            }),
             client_id: cred.client_id.clone(),
             client_secret_b64: cred
                 .client_secret
@@ -92,29 +132,43 @@ impl PersistedOAuthBundle {
 
     fn into_credential(self) -> Result<OAuthCredential, VaultError> {
         let client_secret = match &self.client_secret_b64 {
-            Some(b64) => Some(SecretValue::new(
-                BASE64
-                    .decode(b64)
-                    .map_err(|e| VaultError::Crypto(format!("corrupt oauth client_secret: {e}")))?,
-            )),
+            Some(b64) => {
+                Some(SecretValue::new(BASE64.decode(b64).map_err(|_| {
+                    VaultError::Crypto("corrupt oauth client_secret".into())
+                })?))
+            }
             None => None,
         };
         let access_token = SecretValue::new(
             BASE64
                 .decode(&self.access_token_b64)
-                .map_err(|e| VaultError::Crypto(format!("corrupt oauth access_token: {e}")))?,
+                .map_err(|_| VaultError::Crypto("corrupt oauth access_token".into()))?,
         );
         let refresh_token = match &self.refresh_token_b64 {
-            Some(b64) => Some(SecretValue::new(
-                BASE64
-                    .decode(b64)
-                    .map_err(|e| VaultError::Crypto(format!("corrupt oauth refresh_token: {e}")))?,
-            )),
+            Some(b64) => {
+                Some(SecretValue::new(BASE64.decode(b64).map_err(|_| {
+                    VaultError::Crypto("corrupt oauth refresh_token".into())
+                })?))
+            }
             None => None,
         };
 
         Ok(OAuthCredential {
             token_url: self.token_url.clone(),
+            token_auth: self.token_auth,
+            pkce_bootstrap: match &self.pkce_bootstrap {
+                Some(p) => Some(PkceBootstrap {
+                    auth_code_url: p.auth_code_url.clone(),
+                    redirect_uri: p.redirect_uri.clone(),
+                    username: p.username.clone(),
+                    password: SecretValue::new(
+                        BASE64
+                            .decode(&p.password_b64)
+                            .map_err(|_| VaultError::Crypto("corrupt OAuth password".into()))?,
+                    ),
+                }),
+                None => None,
+            },
             client_id: self.client_id.clone(),
             client_secret,
             access_token,
@@ -156,15 +210,15 @@ impl OAuthRefresher for DisabledOAuthRefresher {
 
 /// Generic HTTP OAuth 2.0 refresh transport.
 ///
-/// Supports the two refresh shapes Totem deployments actually meet:
+/// Supports PKCE code exchange and two refresh shapes:
 ///
-/// - **JSON-brokered refresh** — when the credential names neither a client id nor a client
+/// - **JSON-brokered refresh**: when the credential names neither a client id nor a client
 ///   secret, the refresh token is POSTed as `{"refresh_token":"<rt>"}` with
 ///   `Content-Type: application/json`. A vault broker that front-ends the vendor's token
 ///   endpoint accepts this shape.
-/// - **RFC 6749 refresh grant** — otherwise the standard form-urlencoded body
+/// - **RFC 6749 refresh grant**: otherwise the standard form-urlencoded body
 ///   (`grant_type=refresh_token`, `refresh_token`, `client_id`, optional `client_secret`) is
-///   POSTed.
+///   POSTed. Basic clients send their credentials in the Authorization header instead.
 ///
 /// The token endpoint must be `https://`, or a loopback `http://127.0.0.1`, `http://[::1]` or
 /// `http://localhost` origin so local tests can use a mock server. Redirects are never followed
@@ -196,88 +250,207 @@ impl HttpOAuthRefresher {
             .expect("reqwest client for OAuth refresh should build");
         Self { client }
     }
+    fn post<'a>(
+        &self,
+        cred: &'a OAuthCredential,
+        url: &str,
+        mut form: Vec<(&str, &'a str)>,
+    ) -> Result<reqwest::RequestBuilder, VaultError> {
+        let mut request = self.client.post(url);
+        let secret = cred
+            .client_secret
+            .as_ref()
+            .map(SecretValue::as_str)
+            .transpose()?;
+        match cred.token_auth {
+            TokenAuthMethod::Body => {
+                if !cred.client_id.is_empty() {
+                    form.push(("client_id", &cred.client_id));
+                }
+                if let Some(secret) = secret {
+                    form.push(("client_secret", secret));
+                }
+            }
+            TokenAuthMethod::Basic => {
+                if cred.client_id.is_empty() {
+                    return Err(refresh_failed("Basic authentication needs a client id"));
+                }
+                // RFC 6749 section 2.3.1: encode each component before joining with ':'.
+                let encode = |s: &str| {
+                    Zeroizing::new(
+                        url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>(),
+                    )
+                };
+                let id = encode(&cred.client_id);
+                let password = encode(secret.unwrap_or_default());
+                request = request.basic_auth(id.as_str(), Some(password.as_str()));
+            }
+        }
+        Ok(request.form(&form))
+    }
+
+    async fn bootstrap(&self, cred: &OAuthCredential) -> Result<reqwest::Response, VaultError> {
+        let pkce = cred
+            .pkce_bootstrap
+            .as_ref()
+            .ok_or_else(|| refresh_failed("no refresh token is sealed"))?;
+        if !is_allowed_token_url(&pkce.auth_code_url) || !is_allowed_token_url(&pkce.redirect_uri) {
+            return Err(refresh_failed(
+                "auth_code_url and redirect_uri must use https or loopback",
+            ));
+        }
+        // RFC 7636 sections 4.1 and 4.2. Each exchange gets independent 256-bit values.
+        let verifier = random_value()?;
+        let state = random_value()?;
+        let nonce = random_value()?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut form = vec![
+            ("response_type", "code"),
+            ("username", pkce.username.as_str()),
+            ("password", pkce.password.as_str()?),
+            ("redirect_uri", pkce.redirect_uri.as_str()),
+            ("code_challenge_method", "S256"),
+            ("code_challenge", &challenge),
+            ("state", state.as_str()),
+            ("nonce", nonce.as_str()),
+        ];
+        if cred.token_auth == TokenAuthMethod::Basic {
+            form.push(("client_id", &cred.client_id));
+        }
+        let response = send(self.post(cred, &pkce.auth_code_url, form)?).await?;
+        if !response.status().is_success() {
+            return Err(refresh_failed("authorization code request was refused"));
+        }
+        let reply: CodeResponse = response
+            .json()
+            .await
+            .map_err(|_| refresh_failed("invalid authorization code response"))?;
+        if reply.code.trim().is_empty() || reply.state.as_ref().is_some_and(|s| s != state.as_str())
+        {
+            return Err(refresh_failed(
+                "missing authorization code or mismatched state",
+            ));
+        }
+        send(self.post(
+            cred,
+            &cred.token_url,
+            vec![
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", &pkce.redirect_uri),
+                ("code", &reply.code),
+                ("code_verifier", &verifier),
+            ],
+        )?)
+        .await
+    }
+}
+
+fn random_value() -> Result<Zeroizing<String>, VaultError> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng
+        .try_fill_bytes(bytes.as_mut())
+        .map_err(|_| refresh_failed("randomness unavailable"))?;
+    Ok(Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
+}
+
+async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, VaultError> {
+    request
+        .send()
+        .await
+        .map_err(|_| refresh_failed("OAuth endpoint request failed"))
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct CodeResponse {
+    code: String,
+    state: Option<String>,
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct GrantError {
+    error: String,
 }
 
 #[async_trait]
 impl OAuthRefresher for HttpOAuthRefresher {
-    async fn refresh(&self, credential: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
-        let token_url = credential.token_url.trim();
-        if !is_allowed_token_url(token_url) {
+    async fn refresh(&self, cred: &OAuthCredential) -> Result<RefreshedToken, VaultError> {
+        if !is_allowed_token_url(&cred.token_url) {
             return Err(refresh_failed(
-                "token_url must use https://, or loopback http:// for a local endpoint",
+                "token_url must use https:// or loopback http://",
             ));
         }
-
-        let refresh_token = credential
-            .refresh_token
-            .as_ref()
-            .ok_or_else(|| refresh_failed("no refresh token is sealed"))?
-            .as_str()
-            .map_err(|err| refresh_failed(&err.to_string()))?
-            .to_string();
-
-        let request = if credential.client_id.is_empty() && credential.client_secret.is_none() {
-            self.client
-                .post(token_url)
-                .json(&serde_json::json!({ "refresh_token": refresh_token }))
-        } else {
-            let mut form: Vec<(&str, &str)> = vec![
-                ("grant_type", "refresh_token"),
-                ("refresh_token", refresh_token.as_str()),
-                ("client_id", credential.client_id.as_str()),
-            ];
-            if let Some(secret) = credential.client_secret.as_ref() {
-                form.push((
-                    "client_secret",
-                    secret
-                        .as_str()
-                        .map_err(|err| refresh_failed(&err.to_string()))?,
-                ));
+        let mut keep_refresh = None;
+        let response = if let Some(token) = cred.refresh_token.as_ref().filter(|t| !t.is_empty()) {
+            let token = token.as_str()?;
+            let request = if cred.client_id.is_empty()
+                && cred.client_secret.is_none()
+                && cred.token_auth == TokenAuthMethod::Body
+                && cred.pkce_bootstrap.is_none()
+            {
+                // Preserve the existing clientless JSON broker protocol.
+                self.client
+                    .post(&cred.token_url)
+                    .json(&HashMap::from([("refresh_token", token)]))
+            } else {
+                self.post(
+                    cred,
+                    &cred.token_url,
+                    vec![("grant_type", "refresh_token"), ("refresh_token", token)],
+                )?
+            };
+            let response = send(request).await?;
+            if matches!(response.status().as_u16(), 400 | 401) && cred.pkce_bootstrap.is_some() {
+                // Only a rejected grant warrants sending the account password again.
+                if !response
+                    .json::<GrantError>()
+                    .await
+                    .is_ok_and(|e| e.error == "invalid_grant")
+                {
+                    return Err(refresh_failed("token endpoint refused refresh"));
+                }
+                self.bootstrap(cred).await?
+            } else {
+                if cred.pkce_bootstrap.is_some() {
+                    keep_refresh = cred.refresh_token.clone();
+                }
+                response
             }
-            self.client.post(token_url).form(&form)
+        } else {
+            self.bootstrap(cred).await?
         };
-
-        let response = request
-            .send()
-            .await
-            .map_err(|err| refresh_failed(&format!("token endpoint request failed: {err}")))?;
-
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
+        if !response.status().is_success() {
             return Err(refresh_failed(&format!(
-                "token endpoint answered HTTP {status}"
+                "token endpoint answered HTTP {}",
+                response.status().as_u16()
             )));
         }
-
-        let payload: TokenEndpointResponse = response.json().await.map_err(|err| {
-            refresh_failed(&format!("token response was not the expected JSON: {err}"))
-        })?;
-
+        let payload: TokenEndpointResponse = response
+            .json()
+            .await
+            .map_err(|_| refresh_failed("invalid token response"))?;
         if payload.access_token.trim().is_empty() {
             return Err(refresh_failed(
                 "token response carried an empty access_token",
             ));
         }
-
         let ttl = payload
             .expires_in
             .unwrap_or(DEFAULT_ACCESS_TOKEN_TTL_SECS)
             .min(MAX_ACCESS_TOKEN_TTL_SECS);
-        let expires_at = Utc::now().checked_add_signed(Duration::seconds(ttl as i64));
-
         Ok(RefreshedToken {
-            access_token: SecretValue::from_utf8(payload.access_token),
+            access_token: SecretValue::from_utf8(&payload.access_token),
             refresh_token: payload
                 .refresh_token
+                .as_ref()
                 .filter(|token| !token.is_empty())
-                .map(SecretValue::from_utf8),
-            expires_at,
+                .map(SecretValue::from_utf8)
+                .or(keep_refresh),
+            expires_at: Utc::now().checked_add_signed(Duration::seconds(ttl as i64)),
         })
     }
 }
-
 /// Token endpoint success payload; unrelated fields are ignored.
-#[derive(Deserialize)]
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
 struct TokenEndpointResponse {
     access_token: String,
     #[serde(default)]
@@ -296,17 +469,15 @@ fn refresh_failed(reason: &str) -> VaultError {
 
 /// Accepts `https://` anywhere and plain `http://` only on a loopback origin.
 fn is_allowed_token_url(token_url: &str) -> bool {
-    let lower = token_url.trim().to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return true;
-    }
-    ["http://127.0.0.1", "http://[::1]", "http://localhost"]
-        .iter()
-        .any(|base| {
-            lower
-                .strip_prefix(base)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/', '?', '#']))
-        })
+    let Ok(url) = url::Url::parse(token_url) else {
+        return false;
+    };
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && (url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))))
 }
 
 /// Manages OAuth 2.0 credentials, persisting sealed bundles inside [`VaultStore`]
@@ -347,9 +518,10 @@ impl OAuthBroker {
         credential: &OAuthCredential,
     ) -> Result<(), VaultError> {
         let bundle = PersistedOAuthBundle::from_credential(credential);
-        let serialized = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| {
-            VaultError::Crypto(format!("failed serializing oauth bundle: {e}"))
-        })?);
+        let serialized =
+            Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| {
+                VaultError::Crypto(format!("failed serializing oauth bundle: {e}"))
+            })?);
 
         let bundle_entry = SecretEntry::new(
             adapter_id.clone(),
@@ -365,7 +537,9 @@ impl OAuthBroker {
         self.store.put(bundle_entry)
     }
 
-    fn load_persisted_bundle(
+    /// For host-side credential edits only. Read the current sealed bundle so an edit
+    /// never replaces a rotated grant with the original form value.
+    pub fn load_persisted_bundle(
         &self,
         adapter_id: &PrincipalId,
         secret_name: &str,
@@ -377,7 +551,7 @@ impl OAuthBroker {
             return Ok(None);
         };
         let bundle: PersistedOAuthBundle = serde_json::from_slice(entry.value.as_bytes())
-            .map_err(|e| VaultError::Crypto(format!("corrupt persisted oauth bundle: {e}")))?;
+            .map_err(|_| VaultError::Crypto("corrupt persisted oauth bundle".into()))?;
         Ok(Some(bundle.into_credential()?))
     }
 
@@ -473,7 +647,7 @@ impl OAuthBroker {
             };
 
             if let Some(mut cred) = snapshot {
-                if cred.refresh_token.is_none() {
+                if cred.refresh_token.is_none() && cred.pkce_bootstrap.is_none() {
                     return Err(VaultError::OAuthRefreshFailed {
                         secret_name: secret_name.to_string(),
                         reason: "access token expired and no refresh token is sealed".to_string(),
@@ -488,25 +662,12 @@ impl OAuthBroker {
                 })?;
 
                 cred.access_token = refreshed.access_token;
-                if let Some(rotated_refresh) = refreshed.refresh_token {
-                    cred.refresh_token = Some(rotated_refresh);
+                if refreshed.refresh_token.is_some() || cred.pkce_bootstrap.is_some() {
+                    cred.refresh_token = refreshed.refresh_token;
                 }
                 cred.expires_at = refreshed.expires_at;
 
-                let entry = SecretEntry::new(
-                    adapter_id.clone(),
-                    secret_name,
-                    cred.allowed_hosts.clone(),
-                    SecretKind::OAuthToken {
-                        token_url: cred.token_url.clone(),
-                        scopes: cred.scopes.clone(),
-                    },
-                    cred.access_token.clone(),
-                    cred.expires_at,
-                );
-                self.store.put(entry)?;
-                self.persist_bundle(adapter_id, secret_name, &cred)?;
-                self.credentials.write().insert(key.clone(), cred);
+                self.store_credential(adapter_id.clone(), secret_name, cred)?;
             }
         }
 
@@ -514,8 +675,10 @@ impl OAuthBroker {
     }
 
     fn is_expiring(&self, cred: &OAuthCredential) -> bool {
-        cred.expires_at
-            .is_some_and(|exp| Utc::now() + self.refresh_skew >= exp)
+        cred.access_token.is_empty()
+            || cred
+                .expires_at
+                .is_some_and(|exp| Utc::now() + self.refresh_skew >= exp)
     }
 
     fn lock_for(&self, key: &SecretKey) -> Arc<Mutex<()>> {
@@ -524,5 +687,172 @@ impl OAuthBroker {
             .entry(key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use axum::{Form, Json, Router};
+    use serde_json::json;
+
+    type Fields = Form<HashMap<String, String>>;
+
+    async fn serve(router: Router) -> OAuthCredential {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        OAuthCredential {
+            token_url: format!("{origin}/token"),
+            client_id: "key".into(),
+            client_secret: None,
+            token_auth: TokenAuthMethod::Body,
+            pkce_bootstrap: None,
+            access_token: SecretValue::new(Vec::new()),
+            refresh_token: Some(SecretValue::from_utf8("initial")),
+            allowed_hosts: vec!["api.example.test".into()],
+            scopes: vec![],
+            expires_at: None,
+        }
+    }
+
+    fn basic(cred: &mut OAuthCredential) {
+        cred.token_auth = TokenAuthMethod::Basic;
+        cred.client_secret = Some(SecretValue::from_utf8("private:+"));
+    }
+
+    fn check_basic(headers: HeaderMap, form: &HashMap<String, String>) {
+        assert_eq!(
+            headers["authorization"],
+            format!("Basic {}", BASE64.encode("key:private%3A%2B"))
+        );
+        assert!(!form.contains_key("client_secret"));
+    }
+
+    #[tokio::test]
+    async fn legacy_bundle_and_body_and_basic_grants() {
+        let mut cred = serve(Router::new().route(
+            "/token",
+            post(|headers: HeaderMap, Form(form): Fields| async move {
+                assert_eq!(form["grant_type"], "refresh_token");
+                assert_eq!(form["refresh_token"], "initial");
+                if headers.contains_key("authorization") {
+                    check_basic(headers, &form);
+                    assert_eq!(form.len(), 2);
+                } else {
+                    assert_eq!(form["client_id"], "key");
+                    assert_eq!(form.len(), 3);
+                }
+                Json(json!({"access_token":"fresh"}))
+            }),
+        ))
+        .await;
+        let mut legacy =
+            serde_json::to_value(PersistedOAuthBundle::from_credential(&cred)).unwrap();
+        legacy.as_object_mut().unwrap().remove("token_auth");
+        legacy.as_object_mut().unwrap().remove("pkce_bootstrap");
+        let old: PersistedOAuthBundle = serde_json::from_value(legacy).unwrap();
+        let refresher = HttpOAuthRefresher::new();
+        refresher
+            .refresh(&old.into_credential().unwrap())
+            .await
+            .unwrap();
+        basic(&mut cred);
+        refresher.refresh(&cred).await.unwrap();
+    }
+
+    fn bootstrap(cred: &mut OAuthCredential) {
+        basic(cred);
+        cred.refresh_token = None;
+        cred.pkce_bootstrap = Some(PkceBootstrap {
+            auth_code_url: cred.token_url.replace("/token", "/auth-code"),
+            redirect_uri: "https://example.test/role".into(),
+            username: "account".into(),
+            password: SecretValue::from_utf8("private-password"),
+        });
+    }
+
+    #[tokio::test]
+    async fn pkce_bootstrap_seals_rotated_grant_and_recovers_from_invalid_grant() {
+        let router = Router::new().route("/auth-code", post(|headers: HeaderMap, Form(form): Fields| async move {
+            check_basic(headers, &form);
+            assert_eq!(form["username"], "account");
+            assert_eq!(form["password"], "private-password");
+            assert_eq!(form["code_challenge_method"], "S256");
+            assert_ne!(form["nonce"], form["state"]);
+            for key in ["state", "nonce", "code_challenge"] {
+                assert_eq!(URL_SAFE_NO_PAD.decode(&form[key]).unwrap().len(), 32);
+            }
+            // Echo the challenge as the code to verify the binding on the second request.
+            Json(json!({"code":form["code_challenge"],"state":form["state"]}))
+        })).route("/token", post(|headers: HeaderMap, Form(form): Fields| async move {
+            check_basic(headers, &form);
+            assert!(!form.contains_key("client_id"));
+            let body = match form["grant_type"].as_str() {
+                "authorization_code" => {
+                    assert_eq!(form["redirect_uri"], "https://example.test/role");
+                    assert_eq!(form["code"], URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())));
+                    json!({"access_token":"first","refresh_token":"rotated","expires_in":1})
+                }
+                "refresh_token" if form["refresh_token"] == "rotated" => json!({"access_token":"second","refresh_token":"expired","expires_in":1}),
+                "refresh_token" if form["refresh_token"] == "expired" => return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid_grant"}))),
+                _ => panic!("unexpected grant"),
+            };
+            (StatusCode::OK, Json(body))
+        }));
+        let mut cred = serve(router).await;
+        bootstrap(&mut cred);
+        let store = Arc::new(VaultStore::in_memory());
+        let principal = PrincipalId::new("/adapters/test").unwrap();
+        OAuthBroker::disabled(store.clone())
+            .store_credential(principal.clone(), "access", cred)
+            .unwrap();
+        for want in ["first", "second", "first"] {
+            let broker = OAuthBroker::new(store.clone(), Arc::new(HttpOAuthRefresher::new()));
+            let entry = broker
+                .resolve_if_oauth(&principal, "access")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.value.as_str().unwrap(), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoints_and_errors_are_fail_closed() {
+        let mut cred = serve(
+            Router::new()
+                .route(
+                    "/auth-code",
+                    post(|| async { Json(json!({"code":"private-code","state":"wrong"})) }),
+                )
+                .route(
+                    "/token",
+                    post(|| async {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            "private-password private-code initial",
+                        )
+                    }),
+                ),
+        )
+        .await;
+        let refresher = HttpOAuthRefresher::new();
+        let err = refresher.refresh(&cred).await.err().unwrap().to_string();
+        assert!(err.contains("400") && !err.contains("private") && !err.contains("initial"));
+        bootstrap(&mut cred);
+        let err = refresher.refresh(&cred).await.err().unwrap().to_string();
+        assert!(err.contains("state") && !err.contains("private"));
+        for url in [
+            "http://127.0.0.1:80@other.example/",
+            "http://example.test/",
+            "https://private@example.test/",
+        ] {
+            cred.pkce_bootstrap.as_mut().unwrap().auth_code_url = url.into();
+            let err = refresher.refresh(&cred).await.err().unwrap().to_string();
+            assert!(err.contains("auth_code_url") && !err.contains("private"));
+        }
     }
 }

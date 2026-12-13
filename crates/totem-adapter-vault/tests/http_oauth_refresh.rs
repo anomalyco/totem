@@ -104,6 +104,8 @@ async fn spawn_token_server(server: TokenServer) -> String {
 
 fn credential(token_url: &str) -> OAuthCredential {
     OAuthCredential {
+        token_auth: Default::default(),
+        pkce_bootstrap: None,
         token_url: token_url.to_string(),
         client_id: String::new(),
         client_secret: None,

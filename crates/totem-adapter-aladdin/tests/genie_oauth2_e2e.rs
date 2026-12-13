@@ -617,6 +617,8 @@ async fn boot(initial_state: &str, register_credential: bool) -> Fixture {
                 adapter_principal.clone(),
                 SECRET_NAME,
                 OAuthCredential {
+                    token_auth: Default::default(),
+                    pkce_bootstrap: None,
                     token_url: format!("{token_base_url}/oauth2/token"),
                     client_id: CLIENT_ID.to_string(),
                     client_secret: None,

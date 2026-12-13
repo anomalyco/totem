@@ -107,6 +107,8 @@ pub fn seal_oauth(
 
     let store = open_vault(config_path)?;
     let credential = OAuthCredential {
+        token_auth: Default::default(),
+        pkce_bootstrap: None,
         token_url: token_url.to_string(),
         client_id: client_id.unwrap_or_default().to_string(),
         client_secret: client_secret

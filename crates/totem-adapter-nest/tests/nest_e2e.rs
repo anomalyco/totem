@@ -333,6 +333,8 @@ fn broker_with_static_token(store: &Arc<VaultStore>) -> Arc<EgressBroker> {
             principal,
             SECRET_NAME,
             OAuthCredential {
+                token_auth: Default::default(),
+                pkce_bootstrap: None,
                 token_url: "https://oauth2.example.test/token".to_string(),
                 client_id: String::new(),
                 client_secret: None,
@@ -483,6 +485,8 @@ async fn an_expiring_token_is_refreshed_before_the_first_poll() {
             principal,
             SECRET_NAME,
             OAuthCredential {
+                token_auth: Default::default(),
+                pkce_bootstrap: None,
                 token_url: format!("{base}/token"),
                 client_id: String::new(),
                 client_secret: None,

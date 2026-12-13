@@ -192,6 +192,8 @@ async fn oauth_broker_persists_sealed_bundle_across_restarts_and_serializes_refr
                 adapter_id.clone(),
                 "oauth_main",
                 OAuthCredential {
+                    token_auth: Default::default(),
+                    pkce_bootstrap: None,
                     token_url: "https://auth.example.test/token".to_string(),
                     client_id: "client-1".to_string(),
                     client_secret: Some(SecretValue::from_utf8("client-secret")),
