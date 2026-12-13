@@ -698,9 +698,31 @@ mod tests {
                 device_count: 0,
             })
             .collect();
-        Inventory::default().digest(&rooms, &mut body);
+        let mut devices = Vec::new();
+        let mut policies = Vec::new();
+        for n in 0..20 {
+            let id = ThingId::mint();
+            let state = match n / 5 {
+                0 => json!({"liveness":"offline"}),
+                1 => json!({"battery_percent":10}),
+                2 => json!({"lqi":10}),
+                _ => json!({"liveness":"stale"}),
+            };
+            devices.push(json!({"id":id.id,"path":format!("/home/room/lamp{n}"),
+                "name":long,"integration":"sim","kind":"switch","available":true,
+                "state":state,"summary":"On","capabilities":[]}));
+            if n < 8 {
+                policies.push(json!({"id":id.id,"hazard":"normal","commands":[],
+                    "active_override":{"thing_id":id,"started_at_ms":1,"expires_at_ms":300001,"anchor_rev":1}}));
+            }
+        }
+        let inventory = Inventory::new(serde_json::from_value(json!({"devices":devices,"policies":policies})).unwrap()).unwrap();
+        inventory.digest(&rooms, &mut body);
+        assert_eq!(body["issue_count"],20);
+        assert_eq!(body["override_count"],8);
         let response = crate::JsonRpcResponse::ok(json!(1), super::super::tool_ok(&body));
         let bytes = serde_json::to_vec(&response).unwrap().len();
+        eprintln!("status: 20 rooms, 16 integrations, 20 issues, 8 overrides and 5 approvals: {bytes} bytes");
         assert!(bytes <= 7200, "{bytes}");
         assert_eq!(body["room_count"], 20);
         assert_eq!(body["truncated"], true);

@@ -480,6 +480,16 @@ async fn owner_protection_survives_restart_and_preview_never_spends_or_asks() {
     let member = mint(&daemon, "member", PrincipalRole::Family);
     let id = daemon.bus().paths().resolve(&p(PUMP)).unwrap();
     let path = format!("http://{addr}/v1/devices/{}/protected-load", id.id);
+    for (name,commandable,status) in [("fan@1",true,204),("thermostat@1",true,204),
+        ("valve@1",true,422),("temperature@1",false,422)] {
+        let schema = schema(name);
+        let target = p(&format!("/home/{}",schema.family()));
+        let accepted = commandable.then_some(schema.clone()).into_iter().collect();
+        let thing = daemon.bus().paths().register(target,vec![schema],accepted).unwrap();
+        let result = client.put(format!("http://{addr}/v1/devices/{}/protected-load",thing.id))
+            .bearer_auth(ROOT_TOKEN).json(&json!({"protected":true})).send().await.unwrap();
+        assert_eq!(result.status().as_u16(),status,"{name}: {}",result.text().await.unwrap());
+    }
     let preview = json!({"path": PUMP, "schema":"switch@1","payload":{"on":true}});
     let before = daemon.bus().state_revision(id);
     for _ in 0..2 {

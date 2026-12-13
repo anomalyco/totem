@@ -4386,6 +4386,30 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
     while let Some(sent) = device.try_recv() {
         assert!(!matches!(sent.event.kind, EventKind::Request { .. }));
     }
+
+    // Same race as pure_kernel_simulation: an ordinary Ask cannot authorize
+    // a load the owner protects while deciding.
+    grants.add_grant(Grant::new(agent.clone(), BusAction::Request,
+        GrantTarget::Thing(id), SchemaPattern::Exact(command.clone()),
+        GrantEffect::Ask, owner.clone())).unwrap();
+    let mut ordinary = std::pin::pin!(session.request(change()));
+    let raised = tokio::select! {
+        result = &mut ordinary => panic!("no ordinary approval: {result:?}"),
+        raised = asks.recv() => raised.unwrap(),
+    };
+    let ask: GrantAskPayload = serde_json::from_value(raised.event.payload).unwrap();
+    bus.protect_load(id,true).unwrap();
+    bus.submit_approval(&owner, GrantApprovalPayload {
+        approval_id:ask.approval_id,correlation_id:ask.correlation_id,
+        payload_hash:ask.payload_hash,expires_at:ask.expires_at,approved:true,reason:None,
+    }).unwrap();
+    let answer = tokio::select! {
+        answer = &mut ordinary => answer.unwrap(),
+        delivery = device.recv() => panic!("stale approval released a command: {delivery:?}"),
+    };
+    assert!(matches!(answer.kind, EventKind::Rejection { reason: RejectionReason::Denied { detail }, .. }
+        if detail == PolicyRefusal::GrantDenied.to_string()));
+    assert!(device.try_recv().is_none());
     supervisor.shutdown_all();
 }
 
