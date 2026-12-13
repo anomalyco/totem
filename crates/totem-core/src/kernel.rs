@@ -1749,6 +1749,10 @@ impl KernelGrantState {
             return (GrantDecision::Deny(DenyReason::AgentCeiling), Vec::new());
         }
 
+        // A broad home read is never authority to inspect system status.
+        // Audit events at /system/bus retain their separate grant rules.
+        let mut needs_status_grant = agent && req.action == BusAction::Receive && system_status_path(req.path);
+
         // A principal that must ask before it acts on a Critical Thing, or may never act on one,
         // never answers an approval: otherwise it could allow what it was told to ask for.
         let protected_rule = self.protected_rules.get(req.principal).copied();
@@ -1802,6 +1806,13 @@ impl KernelGrantState {
                 );
             }
 
+            if needs_status_grant && matches!(g.schema, SchemaPattern::Exact(_)) {
+                needs_status_grant = match &g.target {
+                    GrantTarget::Thing(_) | GrantTarget::ExactPath(_) => false,
+                    GrantTarget::PathGlob(glob) => !glob.as_str().starts_with("/system/"),
+                };
+            }
+
             // 3. M1: Combine restrictive constraints across ALL matching grants.
             combined_constraints = combined_constraints.intersect(&g.constraints);
             if g.constraints.deny_tainted_llm && tainted_blocker.is_none() {
@@ -1830,6 +1841,9 @@ impl KernelGrantState {
             };
         }
 
+        if needs_status_grant {
+            return (GrantDecision::Deny(DenyReason::AgentCeiling), Vec::new());
+        }
         // No matching non-Deny grant at all: default deny.
         let Some(winner) = winner else {
             return (GrantDecision::Deny(DenyReason::NoMatchingGrant), Vec::new());
@@ -2885,11 +2899,38 @@ pub struct FanoutInputs<'a> {
 /// One route the pure fan-out decision selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryDecision {
+    subscriber_class: SubscriberClass,
     /// Index into the `routes` slice the decision was made over.
     pub route_index: usize,
     pub route_id: RouteId,
     /// Whether an accepted delivery counts as a request handler delivery (M4).
     pub counts_as_handler: bool,
+}
+
+fn system_status_path(path: &Path) -> bool {
+    let path = path.as_str();
+    path == "/system" || (path.starts_with("/system/") && path != "/system/bus")
+}
+
+/// Status explanations can include private endpoints. Project both live
+/// and retained deliveries before the event leaves the hub, never altering
+/// the original fact that an operator can inspect.
+fn subscriber_event(mut event: Arc<Event>, class: SubscriberClass) -> Arc<Event> {
+    if class == SubscriberClass::Agent && system_status_path(&event.path) {
+        let payload = &mut Arc::make_mut(&mut event).payload;
+        if let Some(fields) = payload.as_object_mut() {
+            fields.retain(|key, _| matches!(key.as_str(), "id" | "name" | "state" | "since_ms" | "retry_at_ms"));
+        } else {
+            *payload = serde_json::Value::Null;
+        }
+    }
+    event
+}
+
+impl DeliveryDecision {
+    pub(crate) fn project(&self, event: &Arc<Event>) -> Arc<Event> {
+        subscriber_event(Arc::clone(event), self.subscriber_class)
+    }
 }
 
 fn for_each_candidate<'a, E, I, F>(
@@ -2935,6 +2976,7 @@ fn for_each_candidate<'a, E, I, F>(
             continue;
         }
         on_delivery(DeliveryDecision {
+            subscriber_class: effective_class,
             route_index,
             route_id: route.id,
             // The LIVE effective class decides, so a principal re-registered as `Storage`
@@ -3124,7 +3166,7 @@ where
             mounted_at,
         ) {
             plan.deliveries.push(RetainedDelivery {
-                event: Arc::new(replayed),
+                event: subscriber_event(Arc::new(replayed), effective_class),
             });
         }
     }
@@ -4554,7 +4596,7 @@ impl KernelState {
         for decision in decisions {
             effects.push(KernelEffect::DeliverEvent {
                 route_id: decision.route_id,
-                event: Arc::clone(event),
+                event: decision.project(event),
             });
         }
         delivered
@@ -5174,7 +5216,7 @@ impl KernelState {
             }
             effects.push(KernelEffect::DeliverEvent {
                 route_id: decision.route_id,
-                event: Arc::clone(&dispatched),
+                event: decision.project(&dispatched),
             });
         }
 

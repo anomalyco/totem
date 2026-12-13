@@ -872,3 +872,24 @@ fn an_assistant_may_change_what_lives_in_the_hub_within_its_one_budget() {
         assert_eq!(budget_of(&name), Some(switch_budget), "{name} shares the one budget");
     }
 }
+
+#[test]
+fn assistants_read_integration_status_but_not_system_or_bus_details() {
+    let bus = EventBus::new("system-read");
+    let agent = principal("/principals/assistant");
+    install_role_grants(&bus,&agent,PrincipalRole::Agent);
+    let receives = |at:&str, name:&str| {
+        matches!(bus.grants().evaluate(&GrantCheck {
+            principal:&agent, subscriber_class:SubscriberClass::Agent, action:BusAction::Receive,
+            thing_id:ThingId::mint(),path:&path(at),schema:&schema(name),
+            schema_ephemeral:false,schema_safety:SafetyClass::Standard,thing_mounted_at:None,
+            provenance:Provenance::from_origin(Origin::Adapter),hop_count:1,now:Utc::now(),
+        }), GrantDecision::Allow {..})
+    };
+    assert!(receives("/system/integrations/hue","integration.status@1"));
+    assert!(!receives("/system/integrations/hue","integration.status@2"));
+    assert!(!receives("/system/integrations/hue","state@1"));
+    assert!(!receives("/system/other","integration.status@1"));
+    assert!(!receives("/system/bus","grant.ask@1"));
+    assert!(!receives("/system","state@1"));
+}

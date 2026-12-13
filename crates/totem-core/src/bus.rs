@@ -1372,7 +1372,7 @@ impl EventBus {
 
                     let mut delivered_to_handler = 0usize;
                     for (entry, decision) in candidate_routes.iter().zip(candidate_decisions.iter()) {
-                        let outcome = entry.queue.push(Arc::clone(&dispatched));
+                        let outcome = entry.queue.push(decision.project(&dispatched));
                         if matches!(outcome, PushOutcome::Enqueued | PushOutcome::Deduplicated)
                             && decision.counts_as_handler
                         {
@@ -1539,7 +1539,7 @@ impl EventBus {
         let views = entries.iter().map(|entry| Self::route_view(entry));
         kernel::for_each_delivery(&self.grants, views, inputs, |decision| {
             let entry = &entries[decision.route_index];
-            match entry.queue.push(Arc::clone(event)) {
+            match entry.queue.push(decision.project(event)) {
                 PushOutcome::Enqueued | PushOutcome::Deduplicated => {
                     outcome.delivered += 1;
                 }

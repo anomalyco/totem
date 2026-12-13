@@ -293,7 +293,18 @@ impl GrantDefaults {
         ));
         // The routines engine is readable so an assistant hears its answers about routines and
         // scenes; it can only ask the questions granted below.
-        for denied_path in ["/adapters/vault/**", "/adapters/state/**", "/system/**"] {
+        // The core bounds system reads to status summaries and the bus.
+        // Keep the bus itself denied, including approval binding material.
+        // Existing explicit /system/** denials remain authoritative.
+        grants.push(rule(
+            principal,
+            BusAction::Receive,
+            glob_target("/system/integrations/**"),
+            SchemaPattern::Exact(SchemaName::parse("integration.status@1").expect("status schema")),
+            GrantEffect::Allow,
+            true,
+        ));
+        for denied_path in ["/adapters/vault/**", "/adapters/state/**", "/system/bus/**"] {
             grants.push(rule(
                 principal,
                 BusAction::Receive,

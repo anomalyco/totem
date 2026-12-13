@@ -198,6 +198,13 @@ impl TestHub {
             .unwrap();
 
 
+        bus.grants().add_grant(Grant::new(
+            agent.clone(), BusAction::Receive,
+            GrantTarget::PathGlob(PathGlob::new("/system/integrations/**").unwrap()),
+            SchemaPattern::Exact(schema("integration.status@1")),
+            GrantEffect::Allow, PrincipalId::root(),
+        )).unwrap();
+
         let agent_token = bus
             .grants()
             .mint_stream_token(
@@ -717,7 +724,7 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
             "id": "hue",
             "name": "Philips Hue",
             "state": "failed",
-            "message": "Bridge unreachable.",
+            "message": "Bridge unreachable at 192.0.2.10.",
             "since_ms": 1765200000000i64
         }),
     );
@@ -731,7 +738,11 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
     assert_eq!(ev["params"]["data"]["integration"], "hue");
     assert_eq!(ev["params"]["data"]["name"], "Philips Hue");
     assert_eq!(ev["params"]["data"]["state"], "failed");
-    assert_eq!(ev["params"]["data"]["message"], "Bridge unreachable.");
+    assert!(ev["params"]["data"]["message"].is_null(), "{ev}");
+    let statuses = reqwest::Client::new().get(format!("{}/v1/integrations",hub.url))
+        .bearer_auth(&hub.agent_token).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(statuses["integrations"][0]["name"],"Philips Hue");
+    assert!(!statuses.to_string().contains("192.0.2.10"),"{statuses}");
 
     // 4. Trigger real approval.requested and approval.resolved on the bus!
     let req_bus = Arc::clone(&hub.bus);

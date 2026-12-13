@@ -332,8 +332,8 @@ async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
     let (failed, body) = call(&assistant, "hub_status", json!({})).await;
     assert!(!failed, "{body}");
     assert!(
-        body["integrations"].as_array().is_some_and(|list| !list.is_empty())
-            || body["integrations_running"].as_u64().is_some_and(|n| n > 0),
+        body["integrations"].as_array().is_some_and(|list| !list.is_empty()
+            && list.iter().all(|item| item["name"].is_string() && item.get("message").is_none())),
         "the hub runs the sun integration, but the assistant was told there are none: {body}"
     );
 
