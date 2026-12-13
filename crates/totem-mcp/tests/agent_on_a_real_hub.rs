@@ -311,10 +311,12 @@ async fn an_assistant_on_a_real_hub_keeps_to_its_role_and_says_what_happened() {
     let (_,overridden) = call(&assistant,"list_devices",json!({"overridden":true})).await;
     assert_eq!(overridden["total_matched"],1,"{overridden}");
     for dry_run in [false,true] {
-        let (_,answer) = call(&assistant,"control_device",json!({"device":PORCH_ONE,
-            "action":"turn_off","dry_run":dry_run})).await;
-        assert_eq!(answer["outcome"],"blocked_by_override","{answer}");
-        assert_eq!(answer["lease"]["expires_at_ms"],overridden["items"][0]["override_until_ms"]);
+        for action in ["turn_off", "toggle"] {
+            let (_,answer) = call(&assistant,"control_device",json!({"device":PORCH_ONE,
+                "action":action,"dry_run":dry_run})).await;
+            assert_eq!(answer["outcome"],"blocked_by_override","{answer}");
+            assert_eq!(answer["lease"]["expires_at_ms"],overridden["items"][0]["override_until_ms"]);
+        }
         let (_,answer) = call(&assistant,"control_device",json!({"device":"Lamp",
             "action":"turn_off","dry_run":dry_run,"caused_by":Uuid::now_v7()})).await;
         assert_eq!(answer["reason"],"tainted_causal_chain","{answer}");

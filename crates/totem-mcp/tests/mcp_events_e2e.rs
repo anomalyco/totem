@@ -956,6 +956,15 @@ async fn invalid_event_and_resource_params_return_expected_error_codes() {
 
 #[tokio::test]
 async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() {
+    check_reconnect(false).await;
+}
+
+#[tokio::test]
+async fn replacements_refresh_once_and_revocation_during_lag_terminates() {
+    check_reconnect(true).await;
+}
+
+async fn check_reconnect(revoke_on_refresh: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
     let sse_connections = Arc::new(AtomicUsize::new(0));
@@ -966,14 +975,17 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
     let device_reads = Arc::new(AtomicUsize::new(0));
     let submit_count = Arc::new(AtomicUsize::new(0));
     let lamp = ThingId::mint();
-    let gates = (drop_first.clone(),revoke.clone(),device_reads.clone(),submit_count.clone());
+    let (directory, current) = tokio::sync::watch::channel(Some(lamp));
+    let replace = Arc::new(tokio::sync::Notify::new());
+    let gates = (drop_first.clone(), revoke.clone(), device_reads.clone(), submit_count.clone(),
+        replace.clone(), current);
     let mock_hub = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             let sse_counter = Arc::clone(&sse_counter);
-            let (drop_first,revoke,device_reads,submit_count) = gates.clone();
+            let (drop_first, revoke, device_reads, submit_count, replace, current) = gates.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = socket.read(&mut buf).await.unwrap_or(0);
@@ -984,9 +996,20 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
                 let first_line = req.lines().next().unwrap_or("");
                 if first_line.starts_with("GET /v1/devices") || first_line.starts_with("GET /v1/grants")
                     || first_line.starts_with("POST /v1/requests ") {
+                    let mut status = "200 OK";
+                    let identity = *current.borrow();
+                    let lamp = identity.unwrap_or(lamp);
                     let body = if first_line.starts_with("GET /v1/grants") {
                         json!({"role":"agent","kind":"llm_agent","subscriber_class":"agent","critical_rule":"never",
                             "principal":"/principals/assistant","grant_epoch":1,"grants":[]})
+                    } else if identity.is_none() {
+                        status = "401 Unauthorized";
+                        json!({"error":{"code":"invalid_token","message":"Access was revoked."}})
+                    } else if first_line.starts_with("POST") && !req.to_ascii_lowercase().contains(
+                        &format!("{}: {}", totem_protocol::EXPECTED_DEVICE, lamp.id))
+                    {
+                        status = "409 Conflict";
+                        json!({"error":{"code":"device_replaced","message":"This device changed."}})
                     } else if first_line.starts_with("POST") {
                         submit_count.fetch_add(1,Ordering::SeqCst);
                         let req = Event::request(lamp,p("/home/den/lamp"),schema("switch@1"),json!({"on":true}),5000,
@@ -1004,7 +1027,7 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
                                 "rate_remaining":null,"active_override":null,"now_ms":1,"clamps":[]}}]}]})
                     }.to_string();
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = socket.write_all(resp.as_bytes()).await;
@@ -1052,9 +1075,19 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
                     let _ = socket.write_all(sse_ev.as_bytes()).await;
                     let _ = socket.flush().await;
 
+                    if revoke_on_refresh {
+                        replace.notified().await;
+                        let replacement = current.borrow().unwrap();
+                        let event = Event::fact(replacement, p("/home/den/lamp"), schema("switch@1"),
+                            json!({"on":false}), principal("/adapters/sim"), Origin::Adapter);
+                        let data = serde_json::to_string(&EventFrame { id: event.id, event }).unwrap();
+                        socket.write_all(format!("event: totem\ndata: {data}\n\n").as_bytes()).await.unwrap();
+                    }
                     revoke.notified().await;
-                    let revoked = StreamControl::Revoked {
-                        reason: "grant epoch invalidated".to_owned(),
+                    let revoked = if revoke_on_refresh {
+                        StreamControl::Lagged { dropped: 1 }
+                    } else {
+                        StreamControl::Revoked { reason: "grant epoch invalidated".to_owned() }
                     };
                     let revoked_frame = format!(
                         "event: control\ndata: {}\n\n",
@@ -1122,10 +1155,34 @@ async fn sse_drop_reconnects_without_stalling_stdio_and_revocation_terminates() 
     assert_eq!(ev["params"]["data"]["path"], "/home/den/lamp");
 
     assert_eq!(device_reads.load(Ordering::SeqCst),warm+1,"reconnect needs a fresh inventory");
+    if revoke_on_refresh {
+        let replacement = lamp.mint_replacement();
+        directory.send_replace(Some(replacement));
+        replace.notify_one();
+        session.wait_for("replacement", |m| m["method"] == "notifications/events/event"
+            && m["params"]["data"]["state"]["on"] == false).await;
+        assert_eq!(device_reads.load(Ordering::SeqCst), warm + 2);
+        let control = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"control_device","arguments":{"device":"Lamp","action":"turn_on"}}});
+        let reply = session.ask(control(41)).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+
+        // Another replacement, this time before any SSE report. The failed
+        // change must not be replayed automatically against new hardware.
+        directory.send_replace(Some(replacement.mint_replacement()));
+        let conflict = session.ask(control(42)).await;
+        assert!(conflict.to_string().contains("device_replaced"), "{conflict}");
+        assert_eq!(submit_count.load(Ordering::SeqCst), 4);
+        let reply = session.ask(control(43)).await;
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(device_reads.load(Ordering::SeqCst), warm + 3);
+        directory.send_replace(None);
+    }
     revoke.notify_one();
     // 4. Revocation sends notifications/events/terminated with SEP-3415 -32024 Forbidden.
     let term = session
-        .wait_for("terminated", |m| m["method"] == "notifications/events/terminated")
+        .wait_for("terminated", |m| matches!(m["method"].as_str(),
+            Some("notifications/events/terminated" | "notifications/events/active")))
         .await;
     assert_eq!(term["params"]["_meta"][SUBSCRIPTION_ID_META_KEY], 7);
     assert_eq!(term["params"]["error"]["code"], -32024);

@@ -103,6 +103,15 @@ impl McpIndex {
         else {
             return;
         };
+        // Diagnostics serializes ThingId as UUID#generation. Replacement
+        // always mints a fresh UUID, even at the same primary path.
+        let Some((uuid, generation)) = payload["subject_thing_id"].as_str()
+            .and_then(|id| id.split_once('#')) else { return };
+        if Uuid::parse_str(uuid).ok() != Some(inventory.devices[i].id)
+            || generation.parse::<u64>().is_err()
+        {
+            return;
+        }
         let Some(state @ ("online" | "offline" | "stale")) = payload["state"].as_str() else {
             return;
         };
@@ -169,5 +178,37 @@ impl McpIndex {
                 "The device stream is disconnected.".into(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use totem_core::ThingId;
+
+    #[test]
+    fn late_health_does_not_follow_a_reused_path() {
+        let index = McpIndex::default();
+        let old = ThingId::mint();
+        let replacement = old.mint_replacement();
+        let path = "/home/den/lamp";
+        let response = serde_json::from_value(json!({
+            "devices": [{
+                "id": replacement.id, "path": path, "name":"Lamp", "room":"Den",
+                "integration":"sim", "kind":"switch", "available":true, "summary":"On",
+                "state":{"on":true}, "capabilities":["switch@1"]
+            }]
+        })).unwrap();
+        let mut inventory = Arc::new(Inventory::new(response).unwrap());
+        let mut health = json!({"subject_path":path, "state":"offline"});
+        index.record_health(&mut inventory, &health);
+        assert!(!inventory.devices[0].state.contains_key("liveness"));
+        health["subject_thing_id"] = json!(old.to_string());
+        index.record_health(&mut inventory, &health);
+        assert!(!inventory.devices[0].state.contains_key("liveness"));
+        health["subject_thing_id"] = json!(replacement.to_string());
+        index.record_health(&mut inventory, &health);
+        assert_eq!(inventory.devices[0].state["liveness"], "offline");
     }
 }

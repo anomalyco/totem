@@ -133,5 +133,15 @@ async fn toggles_at_once_each_flip_the_switch_and_answer_the_state_they_left() {
     let (failed, body) = call(&agent, "control_device", json!({ "device": "Porch light", "action": "turn_on" })).await;
     assert!(!failed, "{body}");
     assert!(porch_light_on(&daemon));
+    let light = daemon.bus().paths().resolve(&Path::new("/helpers/porch-light").unwrap()).unwrap();
+    daemon.state_store().set_protected_load(daemon.bus(), light, true).unwrap();
+    for dry_run in [true, false] {
+        let (_, body) = call(&agent, "control_device", json!({
+            "device": "Porch light", "action": "toggle", "dry_run": dry_run
+        })).await;
+        assert_eq!(body["reason"], "protected_load_requires_approval", "{body}");
+        assert!(porch_light_on(&daemon));
+        assert_eq!(daemon.bus().pending_ask_count(), 0);
+    }
     daemon.shutdown().await.unwrap();
 }

@@ -1175,6 +1175,10 @@ impl EventHub {
                             Some(Ok(SseMessage::Control(StreamControl::Lagged { .. }))) => {
                                 self.index.invalidate(false);
                                 devices = self.index.publish(&self.client).await;
+                                if self.index.revoked() {
+                                    self.terminate_all_streams("This assistant's access was revoked.", None).await;
+                                    break 'reconnect;
+                                }
                                 if !self.send_lagged_active().await {
                                     out_closed = true;
                                     break 'reconnect;
@@ -1262,14 +1266,15 @@ impl EventHub {
             self.index.record_health(devices, &event.payload);
         }
 
-        // Refresh device metadata when a new device path appears or naming/rooms change.
+        // A replacement can reuse the path. Never route the new device's
+        // reports or commands using the previous occupant's identity.
+        let identity_changed = !is_non_device_path(path_str)
+            && devices.get(path_str).is_none_or(|d| d.id != event.thing_id.id);
         let is_device_meta_update = matches!(schema_family, "name" | "room" | "rooms")
             || schema_family.starts_with("thing.") || schema_family.starts_with("schema.")
             || schema_family.starts_with("room.")
             || schema_family.starts_with("home.layout");
-        if is_device_meta_update
-            || (is_new_path && !is_non_device_path(path_str) && devices.get(path_str).is_none())
-        {
+        if is_device_meta_update || identity_changed {
             *devices = self.index.publish(&self.client).await;
         }
 
@@ -1296,7 +1301,7 @@ impl EventHub {
                     }
                 }
             }
-            let uris = matching_resource_uris(&guard.resources, event, is_new_path);
+            let uris = matching_resource_uris(&guard.resources, event, is_new_path || identity_changed);
             (deliveries, uris)
         };
 

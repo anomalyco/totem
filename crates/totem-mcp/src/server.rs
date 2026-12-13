@@ -1227,6 +1227,13 @@ impl McpServer {
         }
     }
 
+    /// Refresh through the sole SSE writer. Never repeat a command against
+    /// the replacement: the caller chose the original device.
+    async fn device_replaced(&self) -> Value {
+        let _ = self.index.read(true).await;
+        tool_error(&json!({"status":"device_replaced","message":"This device has changed. Check the device directory."}))
+    }
+
     async fn exec_hub_status(&self, id: Value) -> JsonRpcResponse {
         let (hub, integrations, waiting, rooms, inventory) = match tokio::try_join!(
             self.client.hub(), self.client.list_integrations(), self.client.list_approvals(),
@@ -1414,20 +1421,35 @@ impl McpServer {
             let result = match self.client.preview_request(&request).await {
                 Ok(gate) if gate.revision.thing_id.id == device.id =>
                     outcomes::preview(&gate,&request,&device,&plan.doing),
-                Ok(_) => tool_error(&json!({"status":"device_replaced","message":"Refresh the device directory."})),
+                Ok(_) => self.device_replaced().await,
                 Err(err) => self.client_err(&err),
             };
             return JsonRpcResponse::ok(id,result);
         }
         let sent = self.send_watching(request.clone(), (!plan.is_toggle()).then_some(device.id),
             if parsed.dry_run { None } else { key.clone() }).await;
-        if parsed.dry_run {
+        let replaced = match &sent {
+            Sent::Failed(ClientError::Api { status: 409, code, .. }) => code == "device_replaced",
+            Sent::Reply(reply) if plan.is_toggle() => reply.outcome.payload["code"] == "device_replaced",
+            _ => false,
+        };
+        if replaced {
+            return JsonRpcResponse::ok(id, self.device_replaced().await);
+        }
+        // The toggle deputy returns the same planned child on a live
+        // policy refusal as it does on preview. Never replay a toggle.
+        let toggle_refused = plan.is_toggle() && matches!(&sent, Sent::Reply(reply)
+            if reply.outcome.payload["ok"] == false
+                && reply.outcome.payload["code"] == "not_allowed"
+                && reply.outcome.payload["preview"].is_object());
+        if parsed.dry_run || toggle_refused {
             let result = match sent {
                 Sent::Reply(reply) => {
                     let preview = &reply.outcome.payload["preview"];
                     match (serde_json::from_value::<totem_core::safety::ActuationPlan>(preview["plan"].clone()),
                         serde_json::from_value::<SchemaName>(preview["schema"].clone())) {
-                        (Ok(gate),Ok(schema)) if gate.revision.thing_id.id == device.id => {
+                        (Ok(gate), Ok(schema)) if gate.revision.thing_id.id == device.id
+                            && (parsed.dry_run || gate.admission(false).is_err()) => {
                             request.schema=schema;
                             request.payload=preview["payload"].clone();
                             outcomes::preview(&gate,&request,&device,&plan.doing)
@@ -1440,7 +1462,9 @@ impl McpServer {
             };
             return JsonRpcResponse::ok(id,result);
         }
-        if matches!(sent, Sent::Denied) && !plan.is_toggle() {
+        let refused = matches!(sent, Sent::Denied)
+            || matches!(&sent, Sent::Failed(ClientError::Api { status: 422, code, .. }) if code == "invalid_payload");
+        if refused && !plan.is_toggle() {
             if let Ok(gate) = self.client.preview_request(&request).await {
                 if gate.revision.thing_id.id == device.id && gate.admission(false).is_err() {
                     return JsonRpcResponse::ok(id,outcomes::preview(&gate,&request,&device,&plan.doing));
