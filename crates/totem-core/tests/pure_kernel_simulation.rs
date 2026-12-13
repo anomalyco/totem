@@ -1183,6 +1183,23 @@ fn expired_and_tampered_approvals_are_rejected_by_the_pure_binding_check() {
     )
     .is_err());
 
+    // A valid answer for the original classification must not authorize a
+    // higher hazard, even when the answer comes from the owner.
+    let mut promoted = state.clone();
+    promoted.grants_mut().set_critical_rule(c.human.clone(), totem_core::CriticalRule::Owner);
+    let mut handler = observer_route(99, &c.sub, SubscriberClass::Standard, GrantTarget::Thing(thing), false);
+    handler.role = RouteRole::Handler;
+    step(&mut promoted, KernelInput::Subscribe { route: handler }, at(1)).unwrap();
+    promoted.safety_mut().protect(thing, true).unwrap();
+    let effects = step(&mut promoted, KernelInput::SubmitApproval {
+        approver: c.human.clone(), approval: honest.clone(), caused_by: None,
+    }, at(2)).unwrap();
+    assert!(effects.iter().any(|effect| matches!(effect,
+        KernelEffect::ResolveRequest { event, .. } if matches!(&event.kind,
+            EventKind::Rejection { reason: totem_core::RejectionReason::Denied { detail }, .. }
+                if detail == "grant denied"))), "{effects:?}");
+    assert_eq!(promoted.pending_request_count(), 0);
+
     // The genuine approval releases the request and resumes it (M5).
     let effects = step(
         &mut state,

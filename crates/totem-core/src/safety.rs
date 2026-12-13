@@ -200,6 +200,18 @@ pub struct BatchPlan {
 }
 
 impl ActuationPlan {
+    /// An approval authorizes the hazard originally presented to the owner.
+    /// No earlier Allow can satisfy a new Ask at commit time.
+    pub(crate) fn readmit(&self, approved: Option<HazardClass>) -> Result<(), PolicyRefusal> {
+        match self.gate {
+            ActionGate::Refuse { refusal } => Err(refusal),
+            ActionGate::Ask { .. } if approved.is_none_or(|prior| self.hazard > prior) => {
+                Err(PolicyRefusal::GrantDenied)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// An explicit request for approval must never become a direct command.
     pub fn admission(&self, explicit: bool) -> Result<bool, PolicyRefusal> {
         match self.gate {

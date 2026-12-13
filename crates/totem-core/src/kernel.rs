@@ -40,7 +40,7 @@ use crate::grant::{
 };
 use crate::path::{KnownThing, Path, PathGlob, ReplacementResult, ThingId, ThingRecord};
 use crate::route::{Route, RouteFilter, RouteId, RouteRole};
-use crate::safety::{ActuationInputs, ActuationPlan, HazardClass, SafetyState, ActionGate};
+use crate::safety::{ActuationInputs, ActuationPlan, HazardClass, SafetyState};
 use crate::schema::{SafetyClass, Schema, SchemaName, SchemaPattern, SubscriberClass};
 
 /// Upper bound on any single request deadline to prevent arithmetic overflow (H5).
@@ -4193,6 +4193,7 @@ pub struct PendingRequest {
 /// A suspended `Ask`, as the pure core models it (Invariants 6 & 8, C3, H5, M5).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAsk {
+    pub hazard: HazardClass,
     pub ask: GrantAskPayload,
     /// Whose per-principal request cap the resumed request counts against.
     pub charged_to: PrincipalId,
@@ -4352,7 +4353,7 @@ pub struct KernelState {
     pending_requests: BTreeMap<CorrelationId, PendingRequest>,
     pending_asks: BTreeMap<Uuid, PendingAsk>,
     rate_limiter: KernelRateLimiter,
-    safety: SafetyState,
+    changes: crate::settled::ChangeLedger,
     ids: IdGen,
     clock: MonotonicClock,
 }
@@ -4400,7 +4401,7 @@ impl KernelState {
             pending_requests: BTreeMap::new(),
             pending_asks: BTreeMap::new(),
             rate_limiter: KernelRateLimiter::default(),
-            safety: SafetyState::default(),
+            changes: crate::settled::ChangeLedger::default(),
             ids,
             clock,
         }
@@ -4664,11 +4665,11 @@ impl KernelState {
     }
 
     pub fn safety_mut(&mut self) -> &mut SafetyState {
-        &mut self.safety
+        &mut self.changes.safety
     }
 
     pub fn safety(&self) -> &SafetyState {
-        &self.safety
+        &self.changes.safety
     }
 
     fn critical(&self, name: &SchemaName) -> bool {
@@ -4682,7 +4683,7 @@ impl KernelState {
                 HazardClass::intrinsic(&record, |name| self.critical(name)),
             _ => HazardClass::Critical,
         };
-        self.safety.plan_actuation(ActuationInputs {
+        self.changes.safety.plan_actuation(ActuationInputs {
             schema, intrinsic,
             kind: self.grants.principal_kind(&event.emitter),
             rule: self.grants.critical_rule(&event.emitter),
@@ -4722,7 +4723,7 @@ impl KernelState {
         // Invariant 1: the owner-fact rule needs the Thing's registered owner, if any.
         let thing_owner = self.paths.owner_of(event.thing_id);
 
-        self.safety.mark_external(&mut event);
+        self.changes.safety.mark_external(&mut event);
         let mut decision = decide_emit(
             &self.grants,
             EmitInputs {
@@ -4755,7 +4756,7 @@ impl KernelState {
 
         if matches!(decision.event.kind, EventKind::Fact) {
             let hazard = if self.critical(&decision.event.schema) { HazardClass::Critical } else { HazardClass::Normal };
-            self.safety.reported(&decision.event, hazard, now_ns(now)/NANOS_PER_MS)?;
+            self.changes.report(&decision.event, hazard, now_ns(now)/NANOS_PER_MS)?;
         }
         let event_id = decision.event.id;
         self.causality.record(event_id, decision.causality_record);
@@ -5001,6 +5002,7 @@ impl KernelState {
                 self.pending_asks.insert(
                     approval_id,
                     PendingAsk {
+                        hazard: plan.hazard,
                         ask: ask.clone(),
                         charged_to: charged_to.clone(),
                         request: event.clone(),
@@ -5133,9 +5135,7 @@ impl KernelState {
             &charged_to,
         );
         check_pending_request_cap(active_for_principal, &charged_to)?;
-        let previous = self.retained.get(&event.thing_id)
-            .and_then(|states| states.get(&event.schema)).map(Arc::as_ref);
-        self.safety.dispatched(&event, previous, plan, || self.ids.next_uuid())?;
+        self.changes.dispatch(&event, &self.retained, plan, || self.ids.next_uuid())?;
         let asked = AskedOf {
             requester: event.emitter.clone(),
             handlers: handler_responders.clone(),
@@ -5245,7 +5245,7 @@ impl KernelState {
             thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path), now,
         }, &event);
         let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now);
-        if let ActionGate::Refuse { refusal } = plan.gate {
+        if let Err(refusal) = plan.readmit(Some(pending.hazard)) {
             self.emit_rejection(&event, correlation_id, refusal.rejection(), now, effects);
             return;
         }
@@ -5315,7 +5315,7 @@ impl KernelState {
         )?;
 
         if let Some(ask) = &ask_snapshot {
-            if self.safety.hazard(ask.thing_id, HazardClass::Normal) == HazardClass::ProtectedLoad
+            if self.changes.safety.hazard(ask.thing_id, HazardClass::Normal) == HazardClass::ProtectedLoad
                 && !approver.is_root() && self.grants.critical_rule(&approver) != Some(CriticalRule::Owner) {
                 return Err(CoreError::Denied("only the owner can approve a protected load".into()));
             }

@@ -22,7 +22,7 @@ use crate::path::ThingId;
 /// is still unsettled, so dropping one never makes a Thing look settled sooner.
 pub const MAX_UNCONFIRMED_PER_THING: usize = 16;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Mark {
     /// Changes to the Thing that have not finished yet (held for approval or awaiting an answer).
     in_flight: usize,
@@ -31,13 +31,42 @@ struct Mark {
 }
 
 /// The changes in flight to each Thing, and those it has not yet confirmed.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct ChangeLedger {
     pub(crate) safety: crate::safety::SafetyState,
     marks: HashMap<ThingId, Mark>,
 }
 
 impl ChangeLedger {
+    /// Compare against the last confirmed report and reserve the command
+    /// together, before a handler could report or another command could start.
+    pub(crate) fn dispatch(
+        &mut self,
+        event: &crate::Event,
+        retained: &crate::kernel::RetainedMap,
+        plan: &crate::safety::ActuationPlan,
+        mint: impl FnOnce() -> uuid::Uuid,
+    ) -> Result<(), crate::CoreError> {
+        let previous = retained.get(&event.thing_id)
+            .and_then(|states| states.get(&event.schema))
+            .filter(|_| self.settled(event.thing_id))
+            .map(std::sync::Arc::as_ref);
+        self.safety.dispatched(event, previous, plan, mint)?;
+        self.delivered(event.thing_id, event.payload.clone());
+        Ok(())
+    }
+
+    pub(crate) fn report(
+        &mut self,
+        event: &crate::Event,
+        hazard: crate::safety::HazardClass,
+        now_ms: u64,
+    ) -> Result<(), crate::CoreError> {
+        self.safety.reported(event, hazard, now_ms)?;
+        self.reported(event.thing_id, &event.payload);
+        Ok(())
+    }
+
     /// A change to `thing` started (it may still wait for approval).
     pub fn started(&mut self, thing: ThingId) {
         self.marks.entry(thing).or_default().in_flight += 1;

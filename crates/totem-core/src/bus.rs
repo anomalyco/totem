@@ -808,7 +808,7 @@ impl EventBus {
                 );
                 // Snapshot readers take retained then changes in this same order.
                 if matches!(original.kind, EventKind::Fact) {
-                    self.changes.write().safety.reported(&original, self.schema_hazard(&original.schema), self.rate_now_ns()/1_000_000)?;
+                    self.changes.write().report(&original, self.schema_hazard(&original.schema), self.rate_now_ns()/1_000_000)?;
                 }
                 kernel::apply_retained_update(&mut retained_guard, &original, update);
                 self.routes.read().values().cloned().collect()
@@ -823,7 +823,7 @@ impl EventBus {
             );
         } else {
             if matches!(original.kind, EventKind::Fact) {
-                self.changes.write().safety.reported(&original, self.schema_hazard(&original.schema), self.rate_now_ns()/1_000_000)?;
+                self.changes.write().report(&original, self.schema_hazard(&original.schema), self.rate_now_ns()/1_000_000)?;
             }
             let entries: Vec<Arc<RouteEntry>> = self.routes.read().values().cloned().collect();
             let fanout_mounted_at = self.paths.mounted_at(original.thing_id, &original.path);
@@ -834,11 +834,6 @@ impl EventBus {
                 &schema_desc,
                 fanout_mounted_at,
             );
-        }
-
-        // A Thing's own report confirms the changes it shows (decision 0013).
-        if matches!(original.kind, EventKind::Fact) && !self.changes.read().is_empty() {
-            self.changes.write().reported(original.thing_id, &original.payload);
         }
 
         // H2, C4, & C5: Resolve awaiting request waiter ONLY if authorized AND requester can receive it.
@@ -1339,18 +1334,13 @@ impl EventBus {
                 policy_active: self.grants.is_policy_active(), budget: Ok(None),
                 now_ms: self.rate_now_ns()/1_000_000, expected,
             }, &event);
-            let approved = matches!(plan.gate, ActionGate::Ask { .. });
-            let result = match live.gate {
-                ActionGate::Refuse { refusal } => Err(refusal),
-                ActionGate::Ask { .. } if !approved || live.hazard > plan.hazard => Err(PolicyRefusal::GrantDenied),
+            let approved = matches!(plan.gate, ActionGate::Ask { .. }).then_some(plan.hazard);
+            let result = match live.readmit(approved) {
+                Err(refusal) => Err(refusal),
                 _ if self.paths.resolve(&event.path) != Some(event.thing_id) => Err(PolicyRefusal::RevisionConflict),
                 _ => {
-                    let previous = retained.get(&event.thing_id)
-                        .and_then(|states| states.get(&event.schema))
-                        .filter(|_| ledger.settled(event.thing_id)).map(Arc::as_ref);
-                    ledger.safety.dispatched(&event, previous, &live, Uuid::now_v7)?;
+                    ledger.dispatch(&event, &retained, &live, Uuid::now_v7)?;
                     drop(retained);
-                    ledger.delivered(event.thing_id, event.payload.clone());
 
                     // Record causality/provenance for the request so responses and downstream hops inherit it.
                     self.causality_ring.write().record(
