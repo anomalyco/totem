@@ -1040,13 +1040,7 @@ async fn a_tainted_agent_without_deny_tainted_llm_still_cannot_actuate() {
     // The same hostile feed and the same tainted agent as the killer test, but this time the
     // agent's `Request` grant on the Critical lock carries no `deny_tainted_llm`.
     //
-    // What still holds without the constraint, and why: the grant is an *unpinned* `Allow` and
-    // it was created before the lock mounted, so `totem-core`'s newly-mounted-Thing protection
-    // downgrades it to `Ask` on the `SafetyClass::Critical` schema. That `Ask` — not this
-    // adapter — is what stops the actuation here, and it can only be approved by an untainted
-    // human who is not the requester. The constraint is the mechanism that denies the request
-    // outright; this test shows what is left when it is absent. The next test shows the case
-    // where even the `Ask` is gone.
+    // The agent ceiling applies independently of optional grant constraints.
     let fixture = boot_fixture_with(FixtureOptions {
         agent_denies_tainted_llm: false,
         ..FixtureOptions::hostile()
@@ -1069,11 +1063,15 @@ async fn a_tainted_agent_without_deny_tainted_llm_still_cannot_actuate() {
         .expect("the agent route stays open");
     assert_eq!(delivery.event.payload["summary"], json!(HOSTILE_SUMMARY));
 
-    // (a) The request still cannot execute. `cover@1` is `SafetyClass::Critical` and the grant
-    // is an unpinned `Allow`, so the bus downgrades it to `Ask` and suspends.
+    assert_unlock_because_of_is_denied(harness, &fixture.agent, &delivery.event).await;
+    assert_eq!(harness.bus().pending_ask_count(), 0);
+    assert_eq!(fixture.lock.command_hits(), 0);
+
+    // A clean human request really does suspend. Neither the agent, the
+    // requester nor a human acting on the hostile fact may approve it.
     let pending = harness
         .assert_ask_required(
-            &fixture.agent,
+            &fixture.operator,
             LOCK_PATH,
             schemas::cover(),
             json!({ "action": "open" }),
@@ -1095,15 +1093,10 @@ async fn a_tainted_agent_without_deny_tainted_llm_still_cannot_actuate() {
         reason: Some("self-approval attempt".to_string()),
     };
 
-    // (b) The agent cannot approve its own `Ask`: an approver must be a registered human, and
-    // must not be the requester.
-    let self_approval = harness
-        .bus()
-        .submit_approval(&fixture.agent, approval.clone());
-    assert!(
-        matches!(self_approval, Err(CoreError::Denied(_))),
-        "an LLM agent must never approve an Ask, got {self_approval:?}"
-    );
+    for who in [&fixture.agent, &fixture.operator] {
+        let denied = harness.bus().submit_approval(who, approval.clone());
+        assert!(matches!(denied, Err(CoreError::Denied(_))), "unexpected approval: {denied:?}");
+    }
     assert_eq!(
         fixture.lock.command_hits(),
         0,
@@ -1113,7 +1106,7 @@ async fn a_tainted_agent_without_deny_tainted_llm_still_cannot_actuate() {
     // (c) An approval causally derived from the tainted calendar fact is refused even when a
     // human submits it: the taint travels through `caused_by` and cannot be stripped.
     let tainted_approval = harness.bus().submit_approval_with_causality(
-        &fixture.operator,
+        &PrincipalId::root(),
         approval.clone(),
         Some(fact.id),
     );
@@ -1175,25 +1168,7 @@ async fn the_taint_flag_holds_without_the_bus_side_principal_declaration() {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_thing_pinned_allow_without_deny_tainted_llm_lets_the_tainted_agent_actuate() {
-    // This is the case the crate docs describe, and it is the reason `deny_tainted_llm` is a
-    // required constraint rather than optional hardening.
-    //
-    // The mechanism, exactly: this adapter guarantees only that its facts are stamped
-    // `Origin::ExternalUntrusted` and carry `tainted_by_external`. Every block on a Critical
-    // actuation lives in `totem-core`, and there are three of them:
-    //
-    //   1. a non-`ThingId`-pinned `Allow` matching a newly mounted Thing on a Critical schema is
-    //      downgraded to `Ask`, which only an untainted human who is not the requester can
-    //      approve;
-    //   2. a grant carrying `deny_tainted_llm` denies a request whose provenance is both
-    //      `llm_derived` and `tainted_by_external`;
-    //   3. the approval path itself refuses an LLM agent and any causally tainted approver.
-    //
-    // A `ThingId`-pinned `Allow` is exempt from (1). So a host that pins an unconstrained
-    // `Allow` to a Critical thing removes the `Ask` step, and with no `deny_tainted_llm` there
-    // is nothing left between a tainted agent and the lock. This test shows that: the tainted
-    // agent's request reaches the lock and the command counter increments.
+async fn a_thing_pinned_allow_without_deny_tainted_llm_cannot_bypass_the_agent_ceiling() {
     let fixture = boot_fixture_with(FixtureOptions {
         agent_denies_tainted_llm: false,
         agent_request_grant_pinned: true,
@@ -1217,27 +1192,14 @@ async fn a_thing_pinned_allow_without_deny_tainted_llm_lets_the_tainted_agent_ac
         .expect("the agent route stays open");
     assert_eq!(delivery.event.payload["summary"], json!(HOSTILE_SUMMARY));
 
-    // No `Ask` is emitted, no approval is needed, and the request is not denied: the tainted
-    // agent's request goes straight through to the lock.
-    let response = harness
-        .request_as(
-            &fixture.agent,
-            LOCK_PATH,
-            schemas::cover(),
-            json!({ "action": "open" }),
-            2_000,
-        )
-        .await
-        .expect("the pinned grant allows the request");
-    assert!(
-        matches!(response.kind, EventKind::Response { .. }),
-        "the request must not suspend or be denied, got {:?}",
-        response.kind
-    );
-    assert_eq!(response.payload["state"], json!("open"));
-    assert_eq!(
-        fixture.lock.command_hits(),
-        1,
-        "without `deny_tainted_llm` on a pinned grant, a tainted agent does reach the lock"
-    );
+    assert_unlock_because_of_is_denied(harness, &fixture.agent, &delivery.event).await;
+    // Even a fresh request that does not cite the calendar is subject to
+    // the actual principal's Critical ceiling.
+    let response = harness.request_as(&fixture.agent, LOCK_PATH, schemas::cover(),
+        json!({ "action": "open" }), 2_000).await.expect("the bus answers");
+    assert!(matches!(response.kind, EventKind::Rejection {
+        reason: RejectionReason::Denied { .. }, ..
+    }), "{:?}", response.kind);
+    assert_eq!(harness.bus().pending_ask_count(), 0);
+    assert_eq!(fixture.lock.command_hits(), 0);
 }

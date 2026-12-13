@@ -48,7 +48,8 @@
 //! [`crate::matcher::action_allowed_for_kind`] before the guard runs, and the proposed path is
 //! resolved only against the targets that were actually listed in the request. This is the
 //! defence invariant 9 describes against prompt injection through untrusted text: taint follows
-//! the session, and physical-safety grants can refuse tainted requests.
+//! the causal chain. A satellite transcript cannot drive an LLM-proposed actuation or start
+//! an approval. Ordinary local matches can still change a normal device.
 //!
 //! # Safety: who may claim to be verified
 //!
@@ -78,12 +79,13 @@
 //! this adapter never relies on it. For every target whose configured safety is Critical it
 //! declares its `Request` grant with [`GrantEffect::Ask`], and on the offline-match path, before
 //! submitting a request to a target whose effective class is Critical, it proves, from its own
-//! grants read through the public session API, that the bus decision will be `Ask`: every grant of
+//! grants read through the public session API, that the grant requires `Ask`: every grant of
 //! this principal that matches `(BusAction::Request, target path, request schema)` must be `Ask`,
 //! and at least one must exist. If that cannot be proven nothing is submitted and the refusal is
 //! emitted with [`REASON_CRITICAL_ASK_UNAVAILABLE`]. An incidental bus downgrade — which only
 //! applies to a registry-Critical schema on a Thing mounted after the grant, and never to an
 //! operator-declared Critical target on a Standard schema — is never the control.
+//! The hub checks the exact command again before the adapter announces an approval.
 //!
 //! # Safety: reading a Critical target's answer needs an operator-approved pin
 //!
@@ -1609,15 +1611,6 @@ async fn handle_matched(turn: &Turn<'_>, views: &RegistryView, local: &LocalInte
                         );
                         return;
                     }
-                    emit_intent(
-                        turn.rt,
-                        IntentEmission {
-                            action: Some(action.clone()),
-                            target_path: Some(view.target.path.clone()),
-                            reply_text: Some(REPLY_ASK.to_string()),
-                            ..turn.emission(IntentRoute::AskRequired)
-                        },
-                    );
                     let outcome =
                         submit_target_request(turn, view, Some(thing_id), &action, false).await;
                     emit_submission(
@@ -2018,6 +2011,22 @@ async fn submit_target_request(
     )
     .with_causality(Causality::caused_by_event(turn.parent));
 
+    if view.safety == SafetyClass::Critical {
+        // A configured Ask can still be refused, for example when the
+        // transcript carries external taint. Do not promise a prompt then.
+        if !turn.rt.ctx().would_ask(request.clone(), false) {
+            return SubmitOutcome::Denied;
+        }
+        emit_intent(
+            turn.rt,
+            IntentEmission {
+                action: Some(action.clone()),
+                target_path: Some(view.target.path.clone()),
+                reply_text: Some(REPLY_ASK.to_string()),
+                ..turn.emission(IntentRoute::AskRequired)
+            },
+        );
+    }
     await_request(turn.rt, request, deadline_ms).await
 }
 

@@ -47,26 +47,10 @@
 //! 2. it never accepts a command, so no request can make it act;
 //! 3. it copies feed text as data, never as instructions, and never rewrites it.
 //!
-//! What it does *not* do is block an actuation. The block on a `SafetyClass::Critical` thing
-//! comes from `totem-core`, and it is conditional on the grants the host issues:
-//!
-//! - a non-`ThingId`-pinned `Allow` grant that matches a newly mounted Thing on a Critical
-//!   schema is downgraded to `Ask`, and an `Ask` can only be approved by a registered,
-//!   untainted human who is not the requester;
-//! - a grant carrying
-//!   [`deny_tainted_llm`](totem_adapter_sdk::totem_core::GrantConstraints::deny_tainted_llm)
-//!   denies outright a request whose provenance is both `llm_derived` and
-//!   `tainted_by_external` — which is what a tainted LLM agent's request is;
-//! - a `ThingId`-pinned `Allow` grant is exempt from that downgrade. A host that pins an
-//!   unconstrained `Allow` to a Critical thing therefore removes the `Ask` step, and
-//!   `deny_tainted_llm` is then the only constraint between a tainted agent and the actuation.
-//!
-//! So `deny_tainted_llm: true` is not optional hardening for a Critical schema: it is the
-//! constraint that must be present on **any** grant an LLM agent holds over one.
-//! `tests/calendar_e2e.rs` demonstrates each step: with the constraint the request is denied
-//! outright; without it, an unpinned grant still suspends as `Ask` that neither the agent nor a
-//! causally tainted approver can satisfy; and with a `ThingId`-pinned `Allow` and no constraint,
-//! the same tainted request does reach the lock.
+//! The hub refuses a Critical request from an agent even with a pinned Allow.
+//! External ancestry also prevents an agent-derived actuation or an approval
+//! prompt. A clean human request can still require a separate human decision.
+//! Neither an agent nor a tainted approval can release that request.
 //!
 //! ## Host requirement: `provenance.origin`
 //!

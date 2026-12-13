@@ -1141,8 +1141,39 @@ async fn an_unverified_voice_cannot_unlock_a_critical_lock() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Invariant 8: Ask suspends for a human, and only a human can release it
+// 4. A clean transcript can suspend for a human. A satellite is external.
 // ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn satellite_input_cannot_start_an_approval_or_drive_an_agent_action() {
+    for (text, options) in [
+        ("unlock front door", Options::new("unlock front door").with_critical_policy(CriticalVoicePolicy::Ask)),
+        ("open garage", Options::new("open garage").with_critical_policy(CriticalVoicePolicy::Ask)),
+        ("is garage open?", Options::new("is garage open?").with_unverified_queries(true)),
+        ("do the clever thing", Options::new("do the clever thing").with_agent_response(AgentFallbackResponse {
+            reply_text: None,
+            action: Some(IntentAction::Switch { on: true }),
+            target_path: Some(KITCHEN_LIGHT_PATH.to_string()),
+        })),
+    ] {
+        let fallback = options.agent_response.is_some();
+        let pipeline = start_pipeline(TestHarness::new(), options).await;
+        let harness = &pipeline.harness;
+        harness.drain_events();
+        pipeline.source.push(captured_wake(SpeakerClaim::unverified()));
+        if fallback {
+            next_intent_with_route(harness, IntentRoute::AgentFallback, BUS_TIMEOUT).await;
+        }
+        let event = harness.next_fact_matching(INTENT_PATH, voice_intent(), BUS_TIMEOUT).await.unwrap();
+        let intent: VoiceIntent = serde_json::from_value(event.payload).unwrap();
+        assert_eq!(intent.route, IntentRoute::Denied, "{text}");
+        assert!(event.provenance.tainted_by_external);
+        assert!(pipeline.targets.lock_log.lock().is_empty());
+        assert!(pipeline.targets.garage_log.lock().is_empty());
+        assert!(pipeline.targets.kitchen_log.lock().is_empty());
+        assert_eq!(harness.bus().pending_ask_count(), 0);
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_critical_actuation_from_an_unverified_voice_is_downgraded_to_ask() {
@@ -1153,7 +1184,7 @@ async fn a_critical_actuation_from_an_unverified_voice_is_downgraded_to_ask() {
     .await;
     let harness = &pipeline.harness;
     harness.drain_events();
-    pipeline.source.push(captured_wake(SpeakerClaim::unverified()));
+    emit_transcript_as(harness, &PrincipalId::root(), "unlock front door", SpeakerClaim::unverified());
 
     let ask_intent = next_intent_with_route(harness, IntentRoute::AskRequired, BUS_TIMEOUT).await;
     assert_eq!(
@@ -1215,7 +1246,7 @@ async fn an_operator_declared_critical_cover_is_never_actuated_before_approval()
     .await;
     let harness = &pipeline.harness;
     harness.drain_events();
-    pipeline.source.push(captured_wake(SpeakerClaim::unverified()));
+    emit_transcript_as(harness, &PrincipalId::root(), "open garage", SpeakerClaim::unverified());
 
     // `cover.request@1` is registered `Standard`, so the bus's own newly-mounted-Thing downgrade
     // cannot suspend this request: only the adapter's explicit `Ask` grant and its own proof can.
@@ -1296,7 +1327,7 @@ async fn a_lock_mounted_before_the_intent_adapter_is_never_actuated_before_appro
     );
 
     harness.drain_events();
-    pipeline.source.push(captured_wake(SpeakerClaim::unverified()));
+    emit_transcript_as(harness, &PrincipalId::root(), "unlock front door", SpeakerClaim::unverified());
 
     next_intent_with_route(harness, IntentRoute::AskRequired, BUS_TIMEOUT).await;
     let ask = next_ask(harness).await;
@@ -1343,7 +1374,7 @@ async fn an_llm_proposed_action_is_submitted_on_a_standard_target_and_refused_on
     .await;
     let harness = &standard.harness;
     harness.drain_events();
-    standard.source.push(captured_wake(SpeakerClaim::unverified()));
+    emit_transcript_as(harness, &PrincipalId::root(), "do the clever thing", SpeakerClaim::unverified());
 
     let submitted = next_intent_with_route(harness, IntentRoute::Completed, BUS_TIMEOUT).await;
     assert_eq!(
@@ -2178,7 +2209,7 @@ async fn a_critical_query_is_answered_when_the_operator_allows_unverified_querie
     .await;
     let harness = &pipeline.harness;
     harness.drain_events();
-    pipeline.source.push(captured_wake(SpeakerClaim::unverified()));
+    emit_transcript_as(harness, &PrincipalId::root(), "is garage open?", SpeakerClaim::unverified());
 
     // The garage door is a Critical target, so the query suspends for a human like any other
     // request to it; once approved the answer is spoken.
