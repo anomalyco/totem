@@ -5,6 +5,9 @@
 //! runs when a plugin is tested, installed and loaded, so the three can never disagree. Every
 //! mistake is refused with one plain sentence.
 
+mod oauth;
+pub use oauth::{BootstrapPlan, ClientId, OAuthDecl, OAuthPlan, OAUTH_ACCESS};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -159,12 +162,12 @@ pub struct HttpSection {
 
 /// `[http] auth`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthDecl {
-    pub scheme: String,
-    #[serde(default)]
-    pub user: Option<String>,
-    pub secret: String,
+#[serde(tag = "scheme", rename_all = "lowercase", deny_unknown_fields)]
+pub enum AuthDecl {
+    Basic { user: String, secret: String },
+    Digest { user: String, secret: String },
+    Bearer { secret: String },
+    OAuth2(Box<OAuthDecl>),
 }
 
 /// `[discovery]`.
@@ -363,6 +366,7 @@ pub struct HttpPlan {
     /// Added to every call's query; `secret://<field>` values are injected by the broker.
     pub query: BTreeMap<String, String>,
     pub auth: Option<HttpAuth>,
+    pub oauth: Option<OAuthPlan>,
     pub cleartext: bool,
     /// Optional host-owned SSE or WebSocket push stream.
     pub stream: Option<StreamPlan>,
@@ -524,7 +528,11 @@ impl Derived {
 
     /// The broker's rules for this plugin's HTTP calls.
     pub fn egress_options(&self) -> EgressOptions {
-        EgressOptions::plugin(self.http.auth.clone(), self.http.cleartext)
+        let mut options = EgressOptions::plugin(self.http.auth.clone(), self.http.cleartext);
+        if self.http.oauth.is_some() {
+            options.unset_secret = totem_adapter_vault::egress::UnsetSecret::Refuse;
+        }
+        options
     }
 }
 
@@ -802,7 +810,7 @@ impl PluginManifest {
             }
             (None, None, Some(section)) => {
                 let (transport, cidrs, http) =
-                    http_transport(section, lan_override.as_ref(), &secret_fields)?;
+                    http_transport(section, lan_override.as_ref(), &fields)?;
                 (transport, None, cidrs, http)
             }
         };
@@ -813,7 +821,8 @@ impl PluginManifest {
         // Every secret field is sent somewhere.
         for secret in &secret_fields {
             let named = |value: &String| secrets_named(value).iter().any(|s| s == secret);
-            let used = http.headers.values().any(named)
+            let used = http.oauth.as_ref().is_some_and(|o| o.uses_secret(secret))
+                || http.headers.values().any(named)
                 || http.query.values().any(named)
                 || http
                     .auth
@@ -881,11 +890,21 @@ impl PluginManifest {
             }
         }
 
+        let mut handles = secret_fields.clone();
+        if let Some(oauth) = &http.oauth {
+            for field in &mut fields {
+                if oauth.requires(&field.key) {
+                    field.required = true;
+                }
+            }
+            handles.retain(|key| !oauth.uses_secret(key));
+            handles.push(OAUTH_ACCESS.into());
+        }
         let capabilities = capabilities_for(
             &transport,
             &lan_cidrs,
             self.discovery.broadcast,
-            &secret_fields,
+            &handles,
             self.poll.every_secs,
         )?;
         let request_timeout = if tcp_plan.is_some() {
@@ -1081,14 +1100,15 @@ fn capabilities_for(
             ports: vec![*port],
             broadcast,
         }),
-        Transport::LanHttp { .. } => {
-            capabilities.push(SandboxCapability::Egress(EgressRule::LocalOnly {
-                cidrs: lan_cidrs.to_vec(),
-            }));
-        }
-        Transport::CloudHttp { host, .. } => {
+        Transport::CloudHttp { host, .. } if lan_cidrs.is_empty() => {
             capabilities.push(SandboxCapability::Egress(EgressRule::HostPattern {
                 hosts: vec![host.clone()],
+            }));
+        }
+        // Cloud test rigs get only the explicit loopback address.
+        Transport::LanHttp { .. } | Transport::CloudHttp { .. } => {
+            capabilities.push(SandboxCapability::Egress(EgressRule::LocalOnly {
+                cidrs: lan_cidrs.to_vec(),
             }));
         }
     }
@@ -1107,12 +1127,43 @@ fn capabilities_for(
     Ok(capabilities)
 }
 
+fn cloud_url(name: &str, raw: &str, loopback: bool) -> Result<url::Url, ManifestProblem> {
+    let url =
+        url::Url::parse(raw).map_err(|_| ManifestProblem(format!("[http] {name} is not a URL")))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw.contains('\\')
+        || raw.chars().any(char::is_whitespace)
+        || raw.starts_with("https:///")
+    {
+        return problem(format!(
+            "[http] {name} carries no credentials, query or fragment"
+        ));
+    }
+    if loopback && url.scheme() == "http" && url.host_str() == Some("127.0.0.1") {
+        return Ok(url);
+    }
+    if !raw.starts_with("https://") || url.scheme() != "https" {
+        return problem(format!("[http] {name} must use https"));
+    }
+    if !matches!(url.host(), Some(url::Host::Domain(_))) {
+        return problem(format!("[http] {name} must name its host, not an address"));
+    }
+    Ok(url)
+}
+
 fn http_transport(
     section: &HttpSection,
     lan_override: Option<&Vec<String>>,
-    secret_fields: &[String],
+    fields: &[FieldSpec],
 ) -> Result<(Transport, Vec<String>, HttpPlan), ManifestProblem> {
-    let is_secret = |name: &str| secret_fields.iter().any(|s| s == name);
+    let is_secret = |name: &str| {
+        fields
+            .iter()
+            .any(|f| f.kind == FieldKind::Secret && f.key == name)
+    };
     // Headers and query: a secret names a declared secret field.
     for (name, value) in &section.headers {
         if !is_header_name(name) {
@@ -1145,33 +1196,61 @@ fn http_transport(
             None => {}
         }
     }
+    let loopback = lan_override.is_some_and(|ranges| {
+        totem_adapter_vault::ip_in_cidrs(std::net::Ipv4Addr::LOCALHOST.into(), ranges)
+    });
+    let checked_secret = |raw: &str| {
+        let key = raw.strip_prefix("secret://").unwrap_or(raw);
+        if !is_secret(key) {
+            return problem(format!(
+                "[http] auth names '{key}', which is not a secret field"
+            ));
+        }
+        Ok(key.to_string())
+    };
+    let checked_user = |user: &str| {
+        if user.trim().is_empty() {
+            return problem("basic and digest auth need a user");
+        }
+        Ok(user.to_string())
+    };
+    let mut oauth = None;
     let auth = match &section.auth {
         None => None,
-        Some(decl) => {
-            let secret = decl.secret.trim_start_matches("secret://").to_string();
-            if !is_secret(&secret) {
-                return problem(format!(
-                    "[http] auth names '{secret}', which is not a secret field"
-                ));
+        Some(AuthDecl::OAuth2(decl)) => {
+            if section.base_url.is_none() {
+                return problem("oauth2 needs a cloud base_url");
             }
-            let user = decl.user.clone().unwrap_or_default();
-            Some(match decl.scheme.as_str() {
-                "digest" | "basic" if user.trim().is_empty() => {
-                    return problem(format!("{} auth needs a user", decl.scheme));
-                }
-                "digest" => HttpAuth::Digest { user, secret },
-                "basic" => HttpAuth::Basic { user, secret },
-                "bearer" if decl.user.is_some() => {
-                    return problem("bearer auth sends a token, not a user: remove user");
-                }
-                "bearer" => HttpAuth::Bearer { secret },
-                other => {
-                    return problem(format!(
-                        "'{other}' is not an auth scheme; use digest, basic or bearer"
-                    ));
-                }
+            let plan = decl.derive(fields, loopback)?;
+            if section
+                .headers
+                .values()
+                .chain(section.query.values())
+                .flat_map(|value| secrets_named(value))
+                .any(|key| plan.uses_secret(&key))
+                || section
+                    .headers
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("authorization"))
+            {
+                return problem("oauth2 credentials belong only in [http.auth]");
+            }
+            oauth = Some(plan);
+            Some(HttpAuth::Bearer {
+                secret: OAUTH_ACCESS.into(),
             })
         }
+        Some(AuthDecl::Bearer { secret }) => Some(HttpAuth::Bearer {
+            secret: checked_secret(secret)?,
+        }),
+        Some(AuthDecl::Digest { user, secret }) => Some(HttpAuth::Digest {
+            user: checked_user(user)?,
+            secret: checked_secret(secret)?,
+        }),
+        Some(AuthDecl::Basic { user, secret }) => Some(HttpAuth::Basic {
+            user: checked_user(user)?,
+            secret: checked_secret(secret)?,
+        }),
     };
     let stream = match &section.stream {
         None => None,
@@ -1205,6 +1284,7 @@ fn http_transport(
         headers: section.headers.clone(),
         query: section.query.clone(),
         auth: auth.clone(),
+        oauth: oauth.clone(),
         cleartext,
         stream: stream.clone(),
     };
@@ -1213,30 +1293,18 @@ fn http_transport(
         if section.port.is_some() || section.cidrs.is_some() || section.cleartext {
             return problem("port, cidrs and cleartext are for devices on the local network; a cloud plugin has only base_url");
         }
-        let url = url::Url::parse(base_url).map_err(|e| {
-            ManifestProblem(format!("[http] base_url '{base_url}' is not a URL: {e}"))
-        })?;
-        if url.scheme() != "https" {
-            return problem(format!("[http] base_url '{base_url}' must use https"));
-        }
-        let host = match url.host() {
-            Some(url::Host::Domain(host)) => host.to_ascii_lowercase(),
-            _ => {
-                return problem(format!(
-                    "[http] base_url '{base_url}' must name its host, not an address"
-                ));
-            }
-        };
-        if !url.username().is_empty() || url.password().is_some() || url.query().is_some() {
-            return problem(format!(
-                "[http] base_url '{base_url}' carries no credentials or query; use headers, query or auth"
-            ));
-        }
+        let url = cloud_url("base_url", base_url, loopback)?;
+        let host = url.host_str().expect("validated cloud host").to_string();
+        let local = url.scheme() == "http";
         let base_url = base_url.trim_end_matches('/').to_string();
         return Ok((
             Transport::CloudHttp { base_url, host },
-            Vec::new(),
-            plan(false),
+            if local {
+                vec!["127.0.0.1/32".into()]
+            } else {
+                Vec::new()
+            },
+            plan(local),
         ));
     }
 

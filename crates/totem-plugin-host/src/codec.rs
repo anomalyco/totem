@@ -154,6 +154,8 @@ pub type FactMap = BTreeMap<String, Value>;
 /// (`color_temp` to `[ranges] kelvin`), for a trait the device's profile accepts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Command {
+    /// Last reported value of this trait, for protocols that write a whole set of settings.
+    pub current: Option<Value>,
     pub trait_name: String,
     pub payload: Value,
 }

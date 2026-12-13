@@ -26,13 +26,15 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
-use totem_adapter_vault::{EgressBroker, VaultStore};
+use totem_adapter_vault::{EgressBroker, OAuthCredential, VaultStore};
 use totem_core::{
     Adapter, AdapterContext, AdapterManifest, BusAction, CoreError, Grant, GrantEffect, GrantTable,
     GrantTarget, MountHook, PrincipalId, SafetyClass, SchemaName, SchemaPattern,
 };
 use totem_plugin_host::engine::{PluginAdapter, Target};
-use totem_plugin_host::manifest::{Derived, FieldKind as PluginFieldKind, FieldSpec, Transport};
+use totem_plugin_host::manifest::{
+    Derived, FieldKind as PluginFieldKind, FieldSpec, OAuthPlan, Transport, OAUTH_ACCESS,
+};
 use totem_plugin_host::package::load_plugin;
 use totem_plugin_host::tcp::{TcpLanBroker, TcpLanPolicy};
 use totem_plugin_host::transport::HostTransport;
@@ -694,6 +696,15 @@ impl Adapter for PinCritical {
     }
 }
 
+/// A replacement manifest cannot move previously sealed inputs to another service.
+fn same_service(plan: &OAuthPlan, credential: &OAuthCredential, hosts: &[String]) -> bool {
+    credential.allowed_hosts == hosts
+        && credential.token_url == plan.token_url
+        && credential.token_auth == plan.token_auth
+        && credential.pkce_bootstrap.as_ref().map(|p| (&p.auth_code_url, &p.redirect_uri))
+            == plan.bootstrap.as_ref().map(|p| (&p.auth_code_url, &p.redirect_uri))
+}
+
 /// Builds the Adapter that runs `installed` with its saved settings: its own socket or the
 /// vault's broker, its private store on disk, and its Critical Things pinned as they mount.
 pub async fn build(
@@ -737,6 +748,16 @@ pub async fn build(
                     Some(store) => EgressBroker::with_http_oauth(Arc::clone(store)),
                     None => EgressBroker::new(Arc::new(VaultStore::in_memory())),
                 };
+                if let Some(plan) = &derived.http.oauth {
+                    let hosts = secret_hosts(derived, &settings.values);
+                    let saved = broker
+                        .oauth()
+                        .load_persisted_bundle(&derived.principal(), OAUTH_ACCESS)
+                        .map_err(|e| e.to_string())?;
+                    if saved.is_none_or(|cred| !same_service(plan, &cred, &hosts)) {
+                        return Err(format!("Sign in to {} again from its settings.", derived.name));
+                    }
+                }
                 HostTransport::http(
                     Arc::new(broker),
                     derived.adapter_manifest(env!("CARGO_PKG_VERSION")),

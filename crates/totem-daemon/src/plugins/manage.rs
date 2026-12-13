@@ -6,12 +6,15 @@
 //! only its name is kept beside the settings. The plugin then runs under the hub's supervision
 //! like any integration, and reports on the same status board.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use totem_adapter_vault::{SecretEntry, SecretKind, SecretValue, VaultStore};
+use totem_adapter_vault::{
+    OAuthBroker, OAuthCredential, PkceBootstrap, SecretEntry, SecretKind, SecretValue, VaultStore,
+};
+use totem_plugin_host::manifest::{ClientId, OAuthPlan, OAUTH_ACCESS};
 use totem_protocol::{
     AddIntegrationRequest, ChangeIntegrationRequest, IntegrationChangeResponse,
     IntegrationSettings, RemovedIntegrationResponse, SecretState, SettingsSource,
@@ -76,6 +79,15 @@ fn principal(installed: &Installed) -> totem_core::PrincipalId {
     installed.derived.principal()
 }
 
+fn is_oauth_input(installed: &Installed, key: &str) -> bool {
+    installed
+        .derived
+        .http
+        .oauth
+        .as_ref()
+        .is_some_and(|p| p.uses_secret(key))
+}
+
 fn seal(
     vault: &VaultStore,
     installed: &Installed,
@@ -83,6 +95,9 @@ fn seal(
     value: &str,
     hosts: &[String],
 ) -> AdminResult<()> {
+    if is_oauth_input(installed, key) {
+        return Ok(());
+    }
     vault
         .put(SecretEntry::new(
             principal(installed),
@@ -95,6 +110,95 @@ fn seal(
         .map_err(not_kept)
 }
 
+/// Only the bundle holds OAuth inputs. In particular the initial refresh token is never
+/// stored under a second, injectable handle or replayed after the provider rotates it.
+fn seal_oauth(
+    store: &Arc<VaultStore>,
+    installed: &Installed,
+    plan: &OAuthPlan,
+    settings: &PluginSettings,
+    submitted: &BTreeMap<String, String>,
+) -> AdminResult<()> {
+    let broker = OAuthBroker::disabled(Arc::clone(store));
+    let principal = principal(installed);
+    let saved = broker
+        .load_persisted_bundle(&principal, OAUTH_ACCESS)
+        .map_err(not_kept)?;
+    let hosts = secret_hosts(&installed.derived, &settings.values);
+    let previous = saved
+        .as_ref()
+        .filter(|old| super::same_service(plan, old, &hosts));
+    let text = |key: &str| {
+        settings
+            .values
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let secret = |key: &str, kept: Option<&SecretValue>| {
+        submitted
+            .get(key)
+            .map(SecretValue::from_utf8)
+            .or_else(|| kept.cloned())
+            .ok_or_else(|| {
+                form_error(FormProblem {
+                    field: key.into(),
+                    message: "Enter this value again to connect to the service.".into(),
+                })
+            })
+    };
+    let client_id = match &plan.client_id {
+        Some(ClientId::Field(key)) => text(key),
+        Some(ClientId::Literal(id)) => id.clone(),
+        None => String::new(),
+    };
+    let client_secret = plan
+        .client_secret
+        .as_deref()
+        .map(|key| secret(key, previous.and_then(|p| p.client_secret.as_ref())))
+        .transpose()?;
+    let pkce_bootstrap = match &plan.bootstrap {
+        Some(p) => Some(PkceBootstrap {
+            auth_code_url: p.auth_code_url.clone(),
+            redirect_uri: p.redirect_uri.clone(),
+            username: text(&p.username),
+            password: secret(
+                &p.password,
+                previous
+                    .and_then(|c| c.pkce_bootstrap.as_ref())
+                    .map(|b| &b.password),
+            )?,
+        }),
+        None => None,
+    };
+    let refresh_token = match &plan.refresh_token {
+        Some(key) if settings.secrets.contains(key) => Some(secret(
+            key,
+            previous.and_then(|p| p.refresh_token.as_ref()),
+        )?),
+        _ => None,
+    };
+    broker
+        .store_credential(
+            principal,
+            OAUTH_ACCESS,
+            OAuthCredential {
+                token_url: plan.token_url.clone(),
+                token_auth: plan.token_auth,
+                client_id,
+                client_secret,
+                pkce_bootstrap,
+                access_token: SecretValue::new(Vec::new()),
+                refresh_token,
+                scopes: Vec::new(),
+                allowed_hosts: hosts,
+                expires_at: None,
+            },
+        )
+        .map_err(not_kept)
+}
+
 /// Binds each secret already sealed to the addresses the settings name now.
 fn rebind(
     vault: &VaultStore,
@@ -103,6 +207,9 @@ fn rebind(
     hosts: &[String],
 ) -> AdminResult<()> {
     for key in keys {
+        if is_oauth_input(installed, key) {
+            continue;
+        }
         if let Ok(Some(mut entry)) = vault.get(&principal(installed), key) {
             if entry.metadata.allowed_hosts != hosts {
                 entry.metadata.allowed_hosts = hosts.to_vec();
@@ -115,6 +222,15 @@ fn rebind(
 
 fn forget_secrets(vault: Option<&Arc<VaultStore>>, installed: &Installed, keys: &[String]) {
     let Some(vault) = vault else { return };
+    if installed.derived.http.oauth.is_some() {
+        let broker = OAuthBroker::disabled(Arc::clone(vault));
+        if let Err(err) = broker.revoke(&principal(installed), OAUTH_ACCESS) {
+            tracing::warn!(
+                "Could not delete the saved sign-in for {}: {err}",
+                installed.derived.name
+            );
+        }
+    }
     for key in keys {
         if let Err(err) = vault.delete(&principal(installed), key) {
             tracing::warn!(
@@ -129,8 +245,30 @@ async fn apply(
     runtime: &IntegrationRuntime,
     installed: &Installed,
     settings: &PluginSettings,
+    submitted: &BTreeMap<String, String>,
 ) -> AdminResult<IntegrationChangeResponse> {
     let id = installed.id;
+    if let Some(plan) = &installed.derived.http.oauth {
+        let previous = runtime.plugins().settings(id);
+        let store = runtime.vault().ok_or_else(vault_off)?;
+        let changed = previous.as_ref().is_none_or(|old| {
+            installed.derived.fields.iter().any(|field| {
+                let key = &field.key;
+                (plan.uses_secret(key)
+                    && old.secrets.contains(key) != settings.secrets.contains(key))
+                    || (plan.requires(key) && old.values.get(key) != settings.values.get(key))
+            })
+        }) || submitted.keys().any(|key| plan.uses_secret(key));
+        if changed {
+            runtime.stop(id).await;
+            if let Err(error) = seal_oauth(store, installed, plan, settings, submitted) {
+                if previous.is_some_and(|s| s.enabled) {
+                    runtime.spawn(id);
+                }
+                return Err(error);
+            }
+        }
+    }
     runtime
         .plugins()
         .keep_settings(id, settings)
@@ -208,7 +346,7 @@ pub(crate) async fn add(
         values: checked.values,
         secrets: sealed.clone(),
     };
-    let result = apply(runtime, installed, &settings).await;
+    let result = apply(runtime, installed, &settings, &checked.secrets).await;
     if result.is_err() {
         forget_secrets(vault.as_ref(), installed, &sealed);
         let _ = runtime.plugins().forget(installed.id);
@@ -267,14 +405,18 @@ pub(crate) async fn change(
             seal(store, installed, key, value, &hosts)?;
             secrets.insert(key.clone());
         }
+        for key in &request.clear_secrets {
+            if !secrets.contains(key) && !is_oauth_input(installed, key) {
+                store.delete(&principal(installed), key).map_err(not_kept)?;
+            }
+        }
     }
-    forget_secrets(vault.as_ref(), installed, &request.clear_secrets);
     let settings = PluginSettings {
         enabled,
         values: checked.values,
         secrets: secrets.into_iter().collect(),
     };
-    apply(runtime, installed, &settings).await
+    apply(runtime, installed, &settings, &checked.secrets).await
 }
 
 /// Removes the plugin's settings, secrets and devices. Its folder stays installed.
@@ -315,10 +457,15 @@ pub(crate) fn settings(
         .secret_fields
         .iter()
         .map(|key| {
+            let handle = if is_oauth_input(installed, key) {
+                OAUTH_ACCESS
+            } else {
+                key
+            };
             let usable = saved.secrets.contains(key)
                 && runtime.vault().is_none_or(|vault| {
                     vault
-                        .get(&principal(installed), key)
+                        .get(&principal(installed), handle)
                         .is_ok_and(|e| e.is_some())
                 });
             (key.clone(), SecretState { saved: usable })

@@ -834,7 +834,7 @@ impl CodecRunner for PsychoScriptCodec {
         args.insert("dev".to_string(), Self::device(dev));
         args.insert(
             "cmd".to_string(),
-            json!({ "trait": cmd.trait_name, "payload": cmd.payload }),
+            json!({ "trait": cmd.trait_name, "payload": cmd.payload, "current": cmd.current }),
         );
         let value = self.call("encodeCommand", args, ctx)?;
         self.request(value)?.ok_or(CodecError::Unsupported)

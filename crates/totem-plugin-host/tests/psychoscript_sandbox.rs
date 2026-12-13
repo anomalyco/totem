@@ -217,6 +217,7 @@ fn errors_refusals_and_bad_replies_say_what_happened() {
     );
     let unsupported = codec("return null;");
     let cmd = Command {
+        current: None,
         trait_name: "lock".into(),
         payload: json!({ "locked": true }),
     };
