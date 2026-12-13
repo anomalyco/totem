@@ -176,7 +176,7 @@ fn default_request_deadline_ms() -> u64 {
 }
 
 /// Subscription route triggering a Flow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerRoute {
     pub filter: RouteFilter,
     #[serde(default)]
@@ -208,7 +208,7 @@ impl TriggerRoute {
 }
 
 /// Event kind selector used in [`FilterPredicate::EventKindIs`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKindMatch {
     Fact,
@@ -218,7 +218,7 @@ pub enum EventKindMatch {
 }
 
 /// Timezone interpretation for [`FilterPredicate::TimeOfDay`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimeZoneSpec {
     /// Interpret time-of-day in UTC.
@@ -231,7 +231,7 @@ pub enum TimeZoneSpec {
 }
 
 /// A day of the week for [`FilterPredicate::DayOfWeek`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DayOfWeek {
     Mon,
@@ -270,7 +270,7 @@ impl DayOfWeek {
 }
 
 /// Data-driven predicate evaluated purely over an incoming `Event`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FilterPredicate {
     /// Field at JSON pointer or dot-path equals `value`.
@@ -342,11 +342,11 @@ pub enum FilterPredicate {
         timestamp_pointer: Option<String>,
     },
     /// Logical negation of a nested predicate.
-    Not { predicate: Box<FilterPredicate> },
+    Not { #[schema(no_recursion)] predicate: Box<FilterPredicate> },
     /// Logical OR across nested predicates.
-    Any { predicates: Vec<FilterPredicate> },
+    Any { #[schema(no_recursion)] predicates: Vec<FilterPredicate> },
     /// Logical AND across nested predicates.
-    All { predicates: Vec<FilterPredicate> },
+    All { #[schema(no_recursion)] predicates: Vec<FilterPredicate> },
 }
 
 impl FilterPredicate {
@@ -406,7 +406,7 @@ impl FilterPredicate {
 }
 
 /// Transformation operation applied to a single field in [`TransformSpec::Map`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum MapOp {
     /// Copies the source JSON value verbatim.
@@ -424,7 +424,7 @@ pub enum MapOp {
 }
 
 /// Single source-to-target field mapping inside [`TransformSpec::Map`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldMapping {
     /// Target key in the output JSON object.
     pub to: String,
@@ -439,7 +439,7 @@ pub struct FieldMapping {
 }
 
 /// Debounce scheduling mode for [`TransformSpec::Debounce`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DebounceMode {
     /// Emits the first event immediately and suppresses subsequent events for `window_ms`.
@@ -451,7 +451,7 @@ pub enum DebounceMode {
 }
 
 /// Pure, declarative transform specification applied to events passing all predicates.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TransformSpec {
     /// Passes the incoming payload through unmodified.
@@ -497,7 +497,7 @@ pub enum TransformSpec {
         retrigger: bool,
     },
     /// Chains multiple transforms sequentially.
-    Pipeline { steps: Vec<TransformSpec> },
+    Pipeline { #[schema(no_recursion)] steps: Vec<TransformSpec> },
     /// Runs a bounded multi-step Script (`Delay`, `WaitForEvent`, `Condition`,
     /// `Parallel`, `Retry`, `EmitRequest`, `EmitFact`) before the Flow's terminal
     /// `emit_actions` run. Every Script emission preserves the trigger's causality
@@ -509,7 +509,7 @@ pub enum TransformSpec {
 ///
 /// Target Thing identity is ALWAYS resolved authoritatively from `target_path` at
 /// emit time (never caller-supplied `ThingId`), and unresolved paths are skipped.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EmitAction {
     /// Emits a derived `Fact` event onto the bus.
@@ -546,7 +546,7 @@ impl EmitAction {
 }
 
 /// Serializable declarative Flow definition.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowSpec {
     pub id: String,
     /// The name a person gave the routine, as they typed it ("Anna's lamp"). Routines saved
@@ -570,6 +570,56 @@ pub struct FlowSpec {
 }
 
 impl FlowSpec {
+    /// Self-contained JSON Schema, generated from the same types the engine reads.
+    /// Runtime constraints and current device access are checked by simulation.
+    pub fn authoring_guide() -> serde_json::Value {
+        use utoipa::{PartialSchema, ToSchema};
+        let mut definitions = Vec::new();
+        Self::schemas(&mut definitions);
+        let mut schema = json!(Self::schema());
+        schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+        schema["components"] = json!({"schemas": definitions.into_iter().collect::<std::collections::BTreeMap<_,_>>()});
+        let example = |id: &str, source: &str, input: &str, predicate, conditions, output: &str, payload| {
+            json!({
+                "id":id,
+                "trigger_route":{"filter":{
+                    "target":{"kind":"exact_path","value":source},
+                    "schema":{"kind":"exact","value":input},
+                    "include_retained":false
+                }},
+                "filter_predicates":[predicate],
+                "conditions":conditions,
+                "emit_actions":[{"kind":"emit_request","target_path":"/home/hall/lamp",
+                    "schema":output,"payload_override":payload}]
+            })
+        };
+        json!({
+            "schema":schema,
+            "guidance":"Use visible paths and exact schemas. Replace sample paths and simulate before proposing. The hub checks permissions, limits and current targets.",
+            "examples":[
+                example("motion-light","/home/hall/motion","motion@1",
+                    json!({"op":"field_equals","pointer":"/detected","value":true}),
+                    json!([]),"switch@1",json!({"on":true})),
+                example("door-after-dark","/home/hall/door","contact@1",
+                    json!({"op":"field_equals","pointer":"/open","value":true}),
+                    json!([{"kind":"sun","daytime":false}]),"switch@1",json!({"on":true})),
+                example("night-dim","/home/hall/motion","motion@1",
+                    json!({"op":"field_equals","pointer":"/detected","value":true}),
+                    json!([{"kind":"time","predicate":{"op":"time_of_day","hour":22,"minute":0,
+                        "end_hour":6,"end_minute":0,"timezone":{"kind":"local"}}}]),
+                    "brightness@1",json!({"level":0.15})),
+                example("morning-off","/adapters/clock/minute","clock.tick@1",
+                    json!({"op":"time_of_day","hour":8,"minute":0,"timezone":{"kind":"local"}}),
+                    json!([]),"switch@1",json!({"on":false})),
+                example("porch-welcome","/home/porch/light","switch@1",
+                    json!({"op":"field_equals","pointer":"/on","value":true}),
+                    json!([{"kind":"state","path":"/home/hall/door","schema":"contact@1",
+                        "predicate":{"op":"field_equals","pointer":"/open","value":true}}]),
+                    "color_temp@1",json!({"kelvin":2700}))
+            ]
+        })
+    }
+
     /// Validates structural invariants and resource bounds on a `FlowSpec`.
     pub fn validate(&self) -> Result<(), String> {
         if self.id.trim().is_empty() {

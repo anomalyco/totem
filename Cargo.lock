@@ -3860,6 +3860,7 @@ dependencies = [
  "totem-adapter-sdk",
  "totem-core",
  "tracing",
+ "utoipa",
  "uuid",
 ]
 

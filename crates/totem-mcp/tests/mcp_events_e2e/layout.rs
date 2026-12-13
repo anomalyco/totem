@@ -314,3 +314,63 @@ async fn retained_reports_rebuild_only_the_subject_and_preserve_health() {
     session.finish().await;
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn authoring_resource_is_the_typed_flow_contract_over_stdio() {
+    let hub = TestHub::start().await;
+    let mut session = Session::start(McpServer::new(&hub.url, &hub.agent_token));
+    let list = session
+        .ask(json!({"jsonrpc":"2.0","id":1,"method":"resources/list"}))
+        .await;
+    let resources = list["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources.len(), 7);
+    for resource in [
+        "home/status",
+        "home/devices",
+        "home/routines",
+        "home/scenes",
+        "home/approvals",
+        "home/access",
+        "spec/flow-v1",
+    ] {
+        assert!(resources
+            .iter()
+            .any(|r| r["uri"] == format!("totem://{resource}")));
+    }
+    let uri = "totem://spec/flow-v1";
+    let response = session
+        .ask(json!({"jsonrpc":"2.0","id":2,"method":"resources/read",
+        "params":{"uri":uri}}))
+        .await;
+    let content = &response["result"]["contents"][0];
+    assert_eq!(content["uri"], uri, "{response}");
+    let contract: Value = serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
+    let schema = &contract["schema"];
+    assert!(schema["properties"]["trigger_route"].is_object());
+    assert!(schema["properties"]["emit_actions"].is_object());
+    fn check_refs(schema: &Value, node: &Value) {
+        if let Some(reference) = node["$ref"].as_str() {
+            assert!(
+                schema
+                    .pointer(reference.strip_prefix('#').unwrap())
+                    .is_some(),
+                "{reference}"
+            );
+        }
+        match node {
+            Value::Array(a) => a.iter().for_each(|v| check_refs(schema, v)),
+            Value::Object(m) => m.values().for_each(|v| check_refs(schema, v)),
+            _ => {}
+        }
+    }
+    check_refs(schema, schema);
+    assert_eq!(schema["required"], json!(["id", "trigger_route"]));
+    let examples = contract["examples"].as_array().unwrap();
+    assert_eq!(examples.len(), 5);
+    for example in examples {
+        let spec: totem_adapter_flow::FlowSpec = serde_json::from_value(example.clone()).unwrap();
+        spec.validate().unwrap();
+    }
+    session.finish().await;
+    hub.shutdown().await;
+}

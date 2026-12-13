@@ -536,6 +536,7 @@ pub(super) fn matching_resource_uris(
     let mut matched = Vec::new();
     for res in resources {
         let hit = match res {
+            ResourceUri::FlowSpec => false,
             ResourceUri::Status => is_device_event || family.starts_with("home.layout")
                 || family.starts_with("grant.") || family.starts_with("room")
                 || matches!(family,"adapter.health"|"integration.status"|"device.health"|"name"),

@@ -342,6 +342,7 @@ impl McpServer {
             (ResourceUri::Status,"Home status"),(ResourceUri::Directory,"Devices"),
             (ResourceUri::HomeApprovals,"Pending approvals"),(ResourceUri::HomeRoutines,"Routines"),
             (ResourceUri::Scenes,"Scenes"),(ResourceUri::Access,"Assistant access"),
+            (ResourceUri::FlowSpec,"Routine schema and examples"),
             (ResourceUri::Paths,"Technical paths"),
             (ResourceUri::Schemas, "Message types"), (ResourceUri::Grants, "Access rules")
         ].into_iter().filter(|(uri, _)| self.resource_enabled(uri))
@@ -362,6 +363,7 @@ impl McpServer {
         let uri_str = parsed.as_uri();
 
         let body = match parsed {
+            ResourceUri::FlowSpec => JsonRpcResponse::ok(id.clone(),tool_ok(&totem_adapter_flow::FlowSpec::authoring_guide())),
             ResourceUri::Status => self.exec_hub_status(id.clone()).await,
             ResourceUri::Directory | ResourceUri::Devices => self.exec_list_devices(id.clone(),json!({})).await,
             ResourceUri::HomeApprovals | ResourceUri::Approvals => self.exec_list_approvals(id.clone()).await,

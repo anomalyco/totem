@@ -75,7 +75,7 @@ fn default_script_deadline_ms() -> u64 {
 /// `TransformSpec::Script` step processes every trigger independently, exactly as
 /// before this type existed (its `Debounce`/`Hold`/`Coalesce` transforms already
 /// implement per-key coalescing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ExecutionMode {
     /// While a run is in flight, further triggers are dropped.
@@ -167,7 +167,7 @@ impl ExecutionMode {
 /// Every step that emits preserves the triggering Event's causality (`trace_id`,
 /// `caused_by`, remaining `hop_count`) and monotonically merges provenance,
 /// including installer provenance and the provenance of any awaited Event.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScriptStep {
     /// Submits a derived correlated `Request`; nothing writes another adapter's state.
@@ -201,17 +201,20 @@ pub enum ScriptStep {
     Condition {
         predicate: FilterPredicate,
         #[serde(default)]
+        #[schema(no_recursion)]
         then_steps: Vec<ScriptStep>,
         #[serde(default)]
+        #[schema(no_recursion)]
         else_steps: Vec<ScriptStep>,
     },
     /// Runs every branch concurrently and merges their provenances monotonically.
-    Parallel { branches: Vec<Vec<ScriptStep>> },
+    Parallel { #[schema(no_recursion)] branches: Vec<Vec<ScriptStep>> },
     /// Retries `step` up to `max_attempts` times, sleeping `backoff_ms` between attempts.
     Retry {
         max_attempts: u32,
         #[serde(default)]
         backoff_ms: u64,
+        #[schema(no_recursion)]
         step: Box<ScriptStep>,
     },
     /// Activates the stored Scene `scene_id` as it is when this step runs (a reference,

@@ -24,7 +24,7 @@ use crate::spec::{validate_predicate_public, FilterPredicate};
 pub const SUN_STATE_SCHEMA: &str = "sun@1";
 
 /// A check on the home's current state.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(utoipa::ToSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StateCondition {
     /// The time the flow is about to act matches `predicate`: a `time_of_day` window, a
