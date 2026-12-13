@@ -1,8 +1,6 @@
 //! The home tools (`list_devices`, `control_device`, `list_approvals`, ...) against a real
-//! hub API. The point of these tests is that rewording the tools changed no policy: a
-//! critical change asked for through MCP still waits for a person's approval, is marked as
-//! coming from an assistant, and the assistant can neither see the approval's binding
-//! details nor approve it itself.
+//! hub API. An assistant cannot act on a Critical target, even with an Ask.
+//! An ordinary Ask still needs a person and never exposes approval bindings.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -151,8 +149,7 @@ async fn start_home() -> Home {
 }
 
 impl Home {
-    /// An assistant that may see everything and turn the lamp on, and whose door changes
-    /// need a person's approval.
+    /// Even a pinned grant on the door cannot override the assistant ceiling.
     fn assistant(&self, door_effect: GrantEffect) -> McpServer {
         let agent = PrincipalId::new("/principals/assistant").unwrap();
         let grants = self.bus.grants();
@@ -206,7 +203,7 @@ async fn next_request(home: &mut Home) -> (String, Value, Origin) {
 }
 
 #[tokio::test]
-async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
+async fn the_hub_refuses_a_critical_ask_and_holds_an_ordinary_one_for_the_owner() {
     let mut home = start_home().await;
     let assistant = home.assistant(GrantEffect::Ask);
 
@@ -221,7 +218,7 @@ async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
         .expect("the door is listed")
         .clone();
     assert_eq!(door["state"], json!("Locked"));
-    assert_eq!(door["can"], json!(["lock", "unlock"]));
+    assert_eq!(door["can"], json!([]));
 
     let (is_error, asked) = call(
         &assistant,
@@ -229,24 +226,35 @@ async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
         json!({ "device": "front door", "action": "unlock" }),
     )
     .await;
+    assert!(is_error, "{asked}");
+    assert_eq!(asked["status"], "denied");
+    assert_eq!(home.bus.pending_ask_count(), 0);
+    assert!(home.received.try_recv().is_err());
+
+    home.bus.grants().add_grant(grant(
+        &PrincipalId::new("/principals/assistant").unwrap(), BusAction::Request,
+        GrantTarget::Thing(home.lamp), GrantEffect::Ask,
+    )).unwrap();
+    let (is_error, asked) = call(&assistant, "control_device",
+        json!({"device": "ceiling lamp", "action":"turn_on"})).await;
     assert!(!is_error, "{asked}");
     assert_eq!(asked["status"], json!("pending_approval"));
     let approval_id = asked["approval_id"].as_str().unwrap().to_owned();
     let summary = asked["summary"].as_str().unwrap();
-    assert!(summary.starts_with("Unlocking Front Door needs a person's approval"), "{summary}");
+    assert!(summary.starts_with("Turning on Ceiling Lamp needs a person's approval"), "{summary}");
     for secret in ["correlation_id", "payload_hash", "approve_command"] {
         assert!(asked.get(secret).is_none(), "{secret} must never reach the assistant: {asked}");
     }
 
     // Nothing happened yet.
-    assert!(home.received.try_recv().is_err(), "the door must not move before approval");
+    assert!(home.received.try_recv().is_err(), "the lamp must not change before approval");
 
     // The assistant can see that it is waiting, in words, without what answering needs.
     let (_, waiting) = call(&assistant, "list_approvals", json!({})).await;
     let entry = &waiting["approvals"][0];
     assert_eq!(entry["approval_id"], json!(approval_id));
-    assert_eq!(entry["change"], json!("Unlock"));
-    assert_eq!(entry["device"], json!("Front Door"));
+    assert_eq!(entry["change"], json!("Turn on"));
+    assert_eq!(entry["device"], json!("Ceiling Lamp"));
     let raw = waiting.to_string();
     for secret in ["correlation_id", "payload_hash", "expires_at", "\"payload\""] {
         assert!(!raw.contains(secret), "{secret} leaked: {raw}");
@@ -274,14 +282,14 @@ async fn a_critical_change_through_mcp_waits_for_a_persons_approval() {
         .iter()
         .find(|a| a.id.to_string() == approval_id)
         .expect("the person sees the approval");
-    assert_eq!(pending.change.as_deref(), Some("Unlock"));
-    assert_eq!(pending.payload, Some(json!({"locked": false})));
+    assert_eq!(pending.change.as_deref(), Some("Turn on"));
+    assert_eq!(pending.payload, Some(json!({"on": true})));
     person.answer_approval(pending, true, None).await.unwrap();
 
-    // Only now does the door get the request, marked as coming from an assistant.
+    // Only now does the lamp get the request, marked as coming from an assistant.
     let (path, payload, origin) = next_request(&mut home).await;
-    assert_eq!(path, DOOR);
-    assert_eq!(payload, json!({"locked": false}));
+    assert_eq!(path, LAMP);
+    assert_eq!(payload, json!({"on": true}));
     assert_eq!(origin, Origin::LlmDerived);
 }
 
@@ -325,7 +333,7 @@ async fn ordinary_changes_go_straight_through_and_mistakes_read_as_words() {
     assert_eq!(unknown["status"], json!("unknown_device"));
     let (is_error, wrong) = call(&assistant, "control_device", json!({ "device": "front door", "action": "set_brightness", "value": 40 })).await;
     assert!(is_error);
-    assert_eq!(wrong["message"], json!("Front Door can't change brightness. It can: lock, unlock."));
+    assert_eq!(wrong["message"], json!("Front Door can't change brightness."));
 
     let (is_error, rooms) = call(&assistant, "list_rooms", json!({})).await;
     assert!(!is_error);

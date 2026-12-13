@@ -87,11 +87,12 @@ definitions = []
     .unwrap()
 }
 
-fn things() -> [(&'static str, &'static str); 5] {
+fn things() -> [(&'static str, &'static str); 6] {
     [
         (LAMP, "switch@1"),
         (BROKEN, "switch@1"),
         (DOOR, "lock@1"),
+        ("/home/garage/garage-door", "cover@1"),
         (PORCH_ONE, "switch@1"),
         (PORCH_TWO, "switch@1"),
     ]
@@ -174,6 +175,9 @@ async fn start_home(daemon: &RunningDaemon) {
         Schema::new(schema("lock@1"), json!({ "type": "object" }))
             .with_retained(true)
             .with_safety(SafetyClass::Critical),
+        Schema::new(schema("cover@1"), json!({ "type": "object" }))
+            .with_retained(true)
+            .with_safety(SafetyClass::Critical),
         Schema::new(schema("home.confirmed@1"), json!({ "type": "object" })),
         Schema::new(schema("adapter.error@1"), json!({ "type": "object" })),
     ] {
@@ -194,7 +198,7 @@ async fn start_home(daemon: &RunningDaemon) {
         })
         .collect();
     let (ready, mut ready_rx) = watch::channel(false);
-    let names = vec![schema("switch@1"), schema("lock@1")];
+    let names = vec![schema("switch@1"), schema("lock@1"), schema("cover@1")];
     let home = SimHome {
         manifest: AdapterManifest {
             name: "sim-assistant-home".to_string(),
@@ -354,15 +358,17 @@ async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_u
     // Register additional protected kinds (cover, blind, valve, alarm) alongside the lock and lamp.
     let bus = daemon.bus();
     let owner = PrincipalId::new("/adapters/sim-assistant-home").unwrap();
-    for name in ["cover@1", "blind@1", "valve@1", "security_system@1"] {
+    for name in ["blind@1", "valve@1", "security_system@1"] {
         let _ = bus.schemas().register(
             Schema::new(schema(name), json!({ "type": "object" }))
                 .with_retained(true)
                 .with_safety(SafetyClass::Critical),
         );
     }
+    let garage = p("/home/garage/garage-door");
+    bus.emit(Event::fact(bus.paths().resolve(&garage).unwrap(), garage, schema("cover@1"),
+        json!({ "state": "closed", "position": 0.0 }), owner.clone(), Origin::Adapter)).unwrap();
     for (path, s, state) in [
-        ("/home/garage/garage-door", "cover@1", json!({ "state": "closed", "position": 0.0 })),
         ("/home/hall/hall-blind", "blind@1", json!({ "state": "closed", "position": 0.0 })),
         ("/home/garden/garden-valve", "valve@1", json!({ "active": false })),
         ("/home/hall/alarm", "security_system@1", json!({ "state": "disarmed" })),

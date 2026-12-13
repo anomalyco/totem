@@ -765,7 +765,7 @@ async fn common_schemas_cover_critical_ask_and_manifest_security_gates() {
     let agent = harness
         .register_principal(
             "/principals/shade-agent",
-            PrincipalKind::LlmAgent,
+            PrincipalKind::Adapter,
             SubscriberClass::Agent,
         )
         .unwrap();
@@ -828,6 +828,15 @@ async fn common_schemas_cover_critical_ask_and_manifest_security_gates() {
             SchemaPattern::Exact(schemas::cover()),
         )
         .unwrap();
+
+    // An assistant with a pinned grant cannot bypass the Critical ceiling.
+    let assistant = harness.register_principal("/principals/assistant", PrincipalKind::LlmAgent,
+        SubscriberClass::Agent).unwrap();
+    harness.pin_path(&assistant, BusAction::Request, "/shades/garage",
+        SchemaPattern::Exact(schemas::cover())).unwrap();
+    harness.assert_request_denied(&assistant, "/shades/garage", schemas::cover(),
+        json!({"position": 1.0})).await;
+    assert_eq!(harness.bus().pending_ask_count(), 0);
 
     // Because cover@1 is SafetyClass::Critical, agent's pre-existing PathGlob Allow downgrades to Ask!
     let pending_ask = harness
@@ -1516,7 +1525,7 @@ async fn critical_thing_helpers_pin_root_and_adapter_grants_without_blocking_ask
     let agent = harness
         .register_principal(
             "/principals/cover-agent",
-            PrincipalKind::LlmAgent,
+            PrincipalKind::Adapter,
             SubscriberClass::Agent,
         )
         .unwrap();

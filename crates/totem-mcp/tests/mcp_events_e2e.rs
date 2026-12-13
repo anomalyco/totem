@@ -582,11 +582,14 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
             ))
             .unwrap();
     }
-    let agent = principal("/principals/assistant");
+    // The assistant observes a household member's Ask. It cannot raise its
+    // own Critical ticket, even with a pinned grant.
+    let member = principal("/principals/member");
+    hub.bus.grants().register_principal(member.clone(), PrincipalKind::Human, SubscriberClass::Standard);
     hub.bus
         .grants()
         .add_grant(Grant::new(
-            agent.clone(),
+            principal("/principals/assistant"),
             BusAction::Receive,
             GrantTarget::Thing(lock),
             SchemaPattern::Any,
@@ -597,7 +600,7 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
     hub.bus
         .grants()
         .add_grant(Grant::new(
-            agent.clone(),
+            member.clone(),
             BusAction::Request,
             GrantTarget::Thing(lock),
             SchemaPattern::Exact(schema("lock@1")),
@@ -743,8 +746,8 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
             schema("lock@1"),
             json!({ "locked": false }),
             5_000,
-            agent,
-            Origin::LlmDerived,
+            member,
+            Origin::Human,
         );
         let _ = req_bus.request(req).await;
     });
