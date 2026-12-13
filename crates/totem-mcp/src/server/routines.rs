@@ -22,7 +22,14 @@ impl McpServer {
                     "message": rejection_message(reason, what),
                 }))),
                 _ => {
-                    let payload = reply.outcome.payload.clone();
+                    let mut payload = reply.outcome.payload.clone();
+                    // An integration's payload can never supply an undo token.
+                    if let Some(fields) = payload.as_object_mut() {
+                        fields.remove("undo");
+                        if let Some(undo) = outcomes::undo(reply.change) {
+                            fields.insert("undo".into(), undo);
+                        }
+                    }
                     if payload.get("ok").and_then(Value::as_bool) == Some(false) {
                         return Err(tool_error(&json!({
                             "status": "refused",
@@ -544,6 +551,9 @@ pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str)
             "not_sent": count("not_sent"),
         },
     });
+    if let Some(undo) = result.get("undo") {
+        body["undo"] = undo.clone();
+    }
     if !named.is_empty() {
         body["left_out"] = json!(named);
     }

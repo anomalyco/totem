@@ -364,6 +364,11 @@ async fn instructions_and_tool_list_speak_the_homes_language() {
         .unwrap()
         .result
         .unwrap();
+    let catalog = tools["tools"].as_array().unwrap();
+    assert_eq!(catalog.len(), 13);
+    for name in ["request_approval", "undo_action"] {
+        assert!(catalog.iter().any(|t|t["name"]==name));
+    }
     let all = format!("{instructions}{tools}");
     for word in ["EventBus", "Grant", "principal", "Thing", "Fact", "taint", "\u{2014}", "\u{00B7}"] {
         assert!(!all.contains(word), "{word} in: {all}");
@@ -551,4 +556,61 @@ async fn explicit_ticket_survives_disconnect_and_rechecks_the_change_for_an_admi
     assert_eq!(next_request(&mut home).await,(LAMP.into(),json!({"on":true}),Origin::LlmDerived));
     assert!(person.answer_approval(&waiting,true,None).await.is_err());
     assert!(home.received.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn late_device_confirmation_upgrades_a_retry_without_resending() {
+    let home = start_home().await;
+    let owner = PrincipalId::new("/adapters/thermostat").unwrap();
+    let path = p("/home/hall/climate");
+    let kind = schema("thermostat@1");
+    let bus = &home.bus;
+    bus.install_safety(&[],&[],&[("thermostat@1","target_celsius")]);
+    bus.schemas().register(Schema::new(kind.clone(),json!({})).with_retained(true)).unwrap();
+    let id = bus.paths().register_owned(path.clone(),vec![kind.clone()],vec![kind.clone()],owner.clone()).unwrap();
+    for action in [BusAction::Emit,BusAction::Receive] {
+        bus.grants().add_grant(grant(&owner,action,GrantTarget::Thing(id),GrantEffect::Allow)).unwrap();
+    }
+    bus.emit(Event::fact(id,path.clone(),kind.clone(),json!({"target_celsius":18}),owner.clone(),Origin::Adapter)).unwrap();
+    let agent = home.assistant(GrantEffect::Allow);
+    bus.grants().add_grant(grant(&PrincipalId::new("/principals/assistant").unwrap(),BusAction::Request,
+        GrantTarget::Thing(id),GrantEffect::Allow)).unwrap();
+    let sink = bus.subscribe(Route::new(owner.clone(),SubscriberClass::Standard,
+        RouteFilter::new(GrantTarget::Thing(id),SchemaPattern::Any).with_retained(false),
+        DeliveryClass::Reliable {capacity:16}));
+    let args = json!({"device":id.id,"action":"set_temperature","value":21,"idempotency_key":"motor"});
+    let mut first = std::pin::pin!(call(&agent,"control_device",args.clone()));
+    let request = tokio::select! {
+        result = &mut first => panic!("not dispatched: {result:?}"),
+        delivery = sink.recv() => delivery.unwrap().event,
+    };
+    let (_,pending) = call(&agent,"control_device",args.clone()).await;
+    assert_eq!(pending["settlement"]["state"],"in_flight_slow_change","{pending}");
+    let answer = |request: &Event| bus.emit(Event::response_to(request,kind.clone(),json!({"ok":true}),
+        owner.clone(),Origin::Adapter)).unwrap();
+    let confirm = |request: &Event| bus.emit(Event::derived_from(request,id,path.clone(),kind.clone(),
+        request.payload.clone(),EventKind::Fact,owner.clone(),Origin::Adapter)).unwrap();
+    answer(&request);
+    let (_,early) = first.await;
+    assert!(early.get("undo").is_none(),"{early}");
+    assert_eq!(early["settlement"]["state"],"in_flight_slow_change","{early}");
+    confirm(&request);
+    let (_,settled) = call(&agent,"control_device",args.clone()).await;
+    assert_eq!(settled["settlement"]["state"],"confirmed","{settled}");
+    assert!(settled["undo"]["undo_token"].is_string(),"{settled}");
+    assert_eq!(call(&agent,"control_device",args).await.1["undo"],settled["undo"]);
+    while let Some(d) = sink.try_recv() { assert!(!matches!(d.event.kind,EventKind::Request{..})); }
+    let undo = json!({"undo_token":settled["undo"]["undo_token"]});
+    let mut revert = std::pin::pin!(call(&agent,"undo_action",undo.clone()));
+    let sent = tokio::select! {
+        result = &mut revert => panic!("restore not dispatched: {result:?}"),
+        delivery = sink.recv() => delivery.unwrap().event,
+    };
+    assert_eq!(sent.payload["target_celsius"],18);
+    confirm(&sent);
+    answer(&sent);
+    let (failed,report) = revert.await;
+    assert!(!failed,"{report}");
+    assert_eq!(report["reverted"][0]["id"],json!(id.id));
+    assert!(call(&agent,"undo_action",undo).await.0);
 }

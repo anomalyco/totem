@@ -151,6 +151,25 @@ identity and grant epoch. A grant revocation ends access; reconnect with a new t
    can inspect `flow.list.request@1` and send `flow.promote.request@1` with
    `{"proposal_id":"..."}` to `/adapters/flow` to install the reviewed draft.
 
+9. `request_approval` takes `device`, `action`, optional `value`, `option` and
+   `caused_by`, plus a required one-line `reason` (up to 512 bytes). Ask for
+   an exact change, for example `{"device":"Garage/Freezer","action":"turn_off",
+   "reason":"The freezer is empty and ready to defrost"}`. A protected load
+   can return a pending ticket, never an immediate change. An administrator
+   must decide it outside MCP within five minutes. The hub holds the request
+   across client disconnects and checks the device again before acting.
+   The HTTP entry point is `POST /v1/approvals` with `device_id`, `request`
+   and `reason`. The decision uses the existing `POST /v1/approvals/{id}`.
+10. A settled `control_device` or `activate_scene` can return
+    `undo: {undo_token, expires_at_ms}`. Only reversible settings with a
+    known prior value and a matching device report are eligible. An early
+    answer from a slow device can be checked again with the same key.
+    Pass `{"undo_token":"..."}` once to `undo_action` (`POST /v1/requests/undo`)
+    within five minutes. The hub restores eligible targets under the caller's
+    current permissions. Check `reverted`, `skipped_modified` and, if present,
+    `unconfirmed`. Even a new report with the same value can invalidate a target.
+    The token and its expiry (Unix milliseconds) do not survive a hub restart.
+
 An owner can protect a controllable device with `PUT /v1/devices/{id}/protected-load`
 and `{"protected":true}`. Use `false` to remove that assignment. This setting cannot
 lower the protection of a critical device. A protected load needs separate owner approval.

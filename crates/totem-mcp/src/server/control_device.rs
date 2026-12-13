@@ -204,6 +204,34 @@ impl McpServer {
         (device_words(path), kind_of_schema(schema.as_str()))
     }
 
+    pub(super) async fn exec_undo_action(&self, id: Value, args: Value) -> JsonRpcResponse {
+        let Ok(undo) = serde_json::from_value::<totem_protocol::UndoAction>(args) else {
+            return JsonRpcResponse::ok(id,tool_error(&json!({"status":"invalid_arguments","message":"Use one undo token."})));
+        };
+        let result = match self.client.undo_action(&undo).await {
+            Ok(report) => {
+                let inventory = self.index.read().await.ok();
+                let targets = |ids: Vec<Uuid>| ids.into_iter().map(|id| {
+                    inventory.as_ref().and_then(|list|list.devices.iter().find(|d|d.id == id))
+                        .map_or_else(|| json!({"id":id}), |d| json!({"id":id,"name":d.name,"room":d.room}))
+                }).collect::<Vec<_>>();
+                let mut body = json!({"reverted":targets(report.reverted),"skipped_modified":targets(report.skipped_modified)});
+                if report.unconfirmed.is_empty() {
+                    tool_ok(&body)
+                } else {
+                    body["unconfirmed"] = json!(targets(report.unconfirmed));
+                    body["status"] = json!("not_confirmed");
+                    body["message"] = json!("Some changes could not be confirmed. Check those devices.");
+                    tool_error(&body)
+                }
+            }
+            Err(ClientError::Api {code, ..}) if code == "undo_expired_or_not_found" =>
+                tool_error(&json!({"status":code,"code":code,"message":"This change can no longer be undone."})),
+            Err(error) => self.client_err(&error),
+        };
+        JsonRpcResponse::ok(id,result)
+    }
+
     pub(super) async fn exec_control_device(&self, id: Value, args: Value, approval: Option<String>) -> JsonRpcResponse {
         let parsed: ControlToolArgs = match serde_json::from_value(args.clone()) {
             Ok(a) => a,
@@ -381,6 +409,11 @@ impl McpServer {
             Sent::Reply(reply) => device_answer_words(&reply.outcome.payload, &device.name, kind),
             _ => None,
         };
+        let change = match &sent { Sent::Reply(reply) => reply.change, _ => None };
+        let applied = |mut body:Value| {
+            if let Some(undo) = outcomes::undo(change) { body["undo"] = undo; }
+            tool_ok(&body)
+        };
         let result = match sent {
             Sent::Reply(_) if group.is_some() => {
                 let group = group.unwrap_or(control::GroupOutcome { changed: Vec::new(), not_done: Vec::new() });
@@ -433,7 +466,7 @@ impl McpServer {
                             "message": message,
                             "device": device_json,
                         })),
-                        (None, Some(done)) => tool_ok(&json!({
+                        (None, Some(done)) => applied(json!({
                             "status": "ok",
                             "outcome":ActionOutcome::Applied,"settlement":Settlement::Confirmed,
                             "idempotency_key":key,"applied":[{"target":device_json,"schema":request.schema,"payload":request.payload}],
@@ -466,7 +499,14 @@ impl McpServer {
                             "device": device_json,
                         }))
                     } else {
-                        tool_ok(&json!({
+                        if let (Some(totem_core::safety::ChangeReceipt::AwaitingReport),Some(key)) = (change,key.as_deref()) {
+                            return JsonRpcResponse::ok(id,tool_ok(&json!({
+                                "outcome":ActionOutcome::InFlight,"status":"in_flight","device":device_json,
+                                "settlement":Settlement::InFlightSlowChange{idempotency_key:key},
+                                "message":"Waiting for the device to confirm. Check again with the same key."
+                            })));
+                        }
+                        applied(json!({
                             "status": "ok",
                             "outcome":ActionOutcome::Applied,"settlement":Settlement::Confirmed,
                             "idempotency_key":key,"applied":[{"target":device_json,"schema":request.schema,"payload":request.payload}],

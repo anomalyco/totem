@@ -25,6 +25,14 @@ pub enum Settlement<'a> {
     InFlightSlowChange { idempotency_key: &'a str },
 }
 
+pub(super) fn undo(change: Option<totem_core::safety::ChangeReceipt>) -> Option<Value> {
+    match change {
+        Some(totem_core::safety::ChangeReceipt::Confirmed { undo_token, expires_at_ms }) =>
+            Some(json!({"undo_token":undo_token,"expires_at_ms":expires_at_ms})),
+        _ => None,
+    }
+}
+
 pub(super) fn preview(
     plan: &ActuationPlan,
     request: &SubmitRequestBody,

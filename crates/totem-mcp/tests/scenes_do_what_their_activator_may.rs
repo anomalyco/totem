@@ -172,22 +172,26 @@ fn settings() -> Vec<Setting> {
     ]
 }
 
+const LIGHTS: [&str; 6] = ["/house/a", "/house/b", "/house/c", "/house/d", "/house/e", "/house/f"];
+
 /// The devices of the simulated house: `(path, the kinds it reports and takes, protected)`.
 fn house() -> Vec<(&'static str, Vec<&'static str>, bool)> {
-    vec![
+    let mut devices = vec![
         ("/house/lamp", vec!["switch@1", "brightness@1"], false),
         ("/house/thermostat", vec!["thermostat@1"], false),
         ("/house/front-door", vec!["lock@1"], true),
         ("/house/garage", vec!["cover@1"], true),
         ("/house/sprinkler", vec!["valve@1"], true),
         ("/house/alarm", vec!["security_system@1"], true),
-    ]
+    ];
+    devices.extend(LIGHTS.map(|path| (path,vec!["brightness@1","color_temp@1"],false)));
+    devices
 }
 
 /// A house whose devices take every change they are asked for and say so.
 struct SimHouse {
     manifest: AdapterManifest,
-    ready: watch::Sender<bool>,
+    ready: watch::Sender<Option<Arc<AdapterContext>>>,
 }
 
 #[async_trait]
@@ -201,6 +205,11 @@ impl Adapter for SimHouse {
         for (path, kinds, _) in house() {
             let kinds: Vec<SchemaName> = kinds.into_iter().map(schema).collect();
             let thing = ctx.register_thing(p(path), kinds.clone(), kinds)?;
+            if LIGHTS.contains(&path) {
+                for (name, state) in [("brightness@1",json!({"level":0.75})),("color_temp@1",json!({"kelvin":4500}))] {
+                    ctx.emit(Event::fact(thing,p(path),schema(name),state,ctx.principal().clone(),Origin::Adapter))?;
+                }
+            }
             subs.push((
                 thing,
                 ctx.subscribe(
@@ -209,7 +218,7 @@ impl Adapter for SimHouse {
                 ),
             ));
         }
-        let _ = self.ready.send(true);
+        let _ = self.ready.send(Some(Arc::new(ctx.clone())));
         let mut tasks = Vec::new();
         for (thing, sub) in subs {
             let ctx = ctx.clone();
@@ -217,14 +226,19 @@ impl Adapter for SimHouse {
                 while let Some(delivery) = sub.recv().await {
                     let request = delivery.event;
                     if matches!(request.kind, EventKind::Request { .. }) {
-                        let _ = ctx.emit(Event::fact(
-                            thing,
-                            request.path.clone(),
-                            request.schema.clone(),
-                            request.payload.clone(),
-                            ctx.principal().clone(),
-                            Origin::Adapter,
-                        ));
+                        if LIGHTS.contains(&request.path.as_str()) {
+                            ctx.emit(Event::derived_from(&request,thing,request.path.clone(),request.schema.clone(),
+                                request.payload.clone(),EventKind::Fact,ctx.principal().clone(),Origin::Adapter)).unwrap();
+                        } else {
+                            let _ = ctx.emit(Event::fact(
+                                thing,
+                                request.path.clone(),
+                                request.schema.clone(),
+                                request.payload.clone(),
+                                ctx.principal().clone(),
+                                Origin::Adapter,
+                            ));
+                        }
                         let _ = ctx.emit(Event::response_to(
                             &request,
                             schema("home.confirmed@1"),
@@ -247,7 +261,7 @@ impl Adapter for SimHouse {
     }
 }
 
-async fn start_house(daemon: &RunningDaemon) {
+async fn start_house(daemon: &RunningDaemon) -> Arc<AdapterContext> {
     let bus = daemon.bus();
     for (path, kinds, protected) in house() {
         let _ = path;
@@ -273,7 +287,7 @@ async fn start_house(daemon: &RunningDaemon) {
         })
         .collect();
     let names: Vec<SchemaName> = house().into_iter().flat_map(|(_, kinds, _)| kinds).map(schema).collect();
-    let (ready, mut ready_rx) = watch::channel(false);
+    let (ready, mut ready_rx) = watch::channel(None);
     let sim = SimHouse {
         manifest: AdapterManifest {
             name: "sim-house".to_string(),
@@ -291,9 +305,9 @@ async fn start_house(daemon: &RunningDaemon) {
         ready,
     };
     daemon.start_adapter(Arc::new(sim)).unwrap();
-    while !*ready_rx.borrow() {
-        ready_rx.changed().await.unwrap();
-    }
+    ready_rx.changed().await.unwrap();
+    let controls = ready_rx.borrow_and_update().clone().unwrap();
+    controls
 }
 
 fn the_scene() -> SceneSpec {
@@ -561,5 +575,60 @@ async fn a_scene_does_for_each_role_exactly_what_that_role_may_do_directly() {
             }
         }
     }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scene_undo_compares_each_light_and_restores_both_settings() {
+    let dir = TempDir(std::env::temp_dir().join(format!("scene-undo-{}", Uuid::now_v7())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut scene = the_scene();
+    scene.entries.clear();
+    for path in LIGHTS {
+        for (name, payload) in [("brightness@1",json!({"level":0.25})),("color_temp@1",json!({"kelvin":2700}))] {
+            scene.entries.push(SceneEntry {
+                target_path:p(path),schema:schema(name),payload,provenance:Provenance::from_origin(Origin::Human),
+            });
+        }
+    }
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    daemon.state_store().upsert_scene(&scene).unwrap();
+    daemon.shutdown().await.unwrap();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    let controls = start_house(&daemon).await;
+    let url = format!("http://{}",daemon.http_addr());
+    let agent = |who: &str| {
+        let token = daemon.state_store().mint_principal(PrincipalId::new(format!("/principals/{who}")).unwrap(),
+            PrincipalRole::Agent,who).unwrap().bearer_token;
+        McpServer::try_new(&url,&token).unwrap()
+    };
+    let assistant = agent("assistant");
+    let other = agent("other");
+    let bus = daemon.bus();
+    let id = |path| bus.paths().resolve(&p(path)).unwrap();
+    let state = |path,name| bus.retained_event(id(path),&schema(name)).unwrap().payload;
+    let preview = call(&assistant,"activate_scene",json!({"scene":SCENE,"dry_run":true})).await;
+    assert_eq!(preview["outcome"],"dry_run_preview","{preview}");
+    assert!(preview.get("undo").is_none());
+    let result = call(&assistant,"activate_scene",json!({"scene":SCENE})).await;
+    assert_eq!(result["status"],"ok","{result}");
+    for path in LIGHTS {
+        assert_eq!(state(path,"brightness@1")["level"],0.25);
+        assert_eq!(state(path,"color_temp@1")["kelvin"],2700);
+    }
+    let undo = json!({"undo_token":result["undo"]["undo_token"]});
+    assert!(undo["undo_token"].is_string(),"{result}");
+    assert_eq!(call(&other,"undo_action",undo.clone()).await["status"],"undo_expired_or_not_found");
+    let changed = LIGHTS[2];
+    controls.report_physical_control(Event::fact(id(changed),p(changed),schema("brightness@1"),
+        json!({"level":0.9}),controls.principal().clone(),Origin::Adapter)).unwrap();
+    let report = call(&assistant,"undo_action",undo.clone()).await;
+    assert_eq!(report["skipped_modified"][0]["id"],json!(id(changed).id),"{report}");
+    assert_eq!(report["reverted"].as_array().unwrap().len(),5,"{report}");
+    for path in LIGHTS {
+        assert_eq!(state(path,"brightness@1")["level"],if path==changed {0.9} else {0.75});
+        assert_eq!(state(path,"color_temp@1")["kelvin"],if path==changed {2700} else {4500});
+    }
+    assert_eq!(call(&assistant,"undo_action",undo).await["status"],"undo_expired_or_not_found");
     daemon.shutdown().await.unwrap();
 }

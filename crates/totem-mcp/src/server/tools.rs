@@ -35,6 +35,8 @@ impl McpServer {
                     "seconds":{"type":"integer","minimum":control::MIN_IDENTIFY_SECS,
                         "maximum":control::MAX_IDENTIFY_SECS,"default":control::DEFAULT_IDENTIFY_SECS}
                 }}}),
+            json!({"name":"undo_action","description":"Restore unchanged devices within five minutes.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["undo_token"],"properties":{"undo_token":string}}}),
             json!({"name":"request_approval","description":"Ask an administrator for a protected change. Give a reason.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action","reason"],
                     "properties":{"device":string,"action":string,"value":{"type":"number"},"option":string,"reason":string,"caused_by":cause}}}),
@@ -188,6 +190,7 @@ impl McpServer {
                 Ok(resp) => JsonRpcResponse::ok(id, tool_ok(&resp)),
                 Err(err) => JsonRpcResponse::ok(id, self.client_err(&err)),
             },
+            "undo_action" => self.exec_undo_action(id,args).await,
             "control_device" => self.exec_control_device(id, args, None).await,
             "request_approval" => {
                 let reason = args.as_object_mut().and_then(|m| m.remove("reason"));
