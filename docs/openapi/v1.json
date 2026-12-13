@@ -836,6 +836,24 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "readings": {
+            "additionalProperties": {},
+            "description": "Readable retained inputs for the agent's live projection, by schema family.\nAbsent from ordinary listings. Never expose these as tool output.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "retained": {
+            "description": "Only these readable facts can replace a retained reading. In particular,\na momentary button press is not a new device state.",
+            "items": {
+              "$ref": "#/components/schemas/SchemaName"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [

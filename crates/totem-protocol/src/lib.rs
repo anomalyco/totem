@@ -245,6 +245,14 @@ pub struct DevicesResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct DevicePolicy {
+    /// Readable retained inputs for the agent's live projection, by schema family.
+    /// Absent from ordinary listings. Never expose these as tool output.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub readings: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Only these readable facts can replace a retained reading. In particular,
+    /// a momentary button press is not a new device state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained: Option<Vec<SchemaName>>,
     pub hazard: safety::HazardClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_override: Option<safety::HumanOverrideLease>,

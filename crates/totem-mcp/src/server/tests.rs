@@ -211,7 +211,7 @@ fn what_every_kind_of_device_says_it_can_do_is_what_it_takes() {
         }).collect();
         let inventory = crate::index::Inventory::new(DevicesResponse {
             devices:vec![device.clone()],
-            policies:vec![DevicePolicy { id:device.id,hazard:HazardClass::Normal,active_override:None,commands }],
+            policies:vec![DevicePolicy { readings:Default::default(),retained:None,id:device.id,hazard:HazardClass::Normal,active_override:None,commands }],
         }).unwrap();
         let can = inventory.actions(&device);
         for word in some {

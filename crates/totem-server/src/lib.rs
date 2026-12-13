@@ -1175,7 +1175,7 @@ async fn handle_list_integrations(
 fn session_devices(
     session: &PrincipalSession,
     layout: &totem_routines::rooms::HomeLayout,
-) -> Result<Vec<totem_protocol::Device>, ApiError> {
+) -> Result<(Vec<totem_protocol::Device>, devices::RetainedState), ApiError> {
     let records = session.list_paths().map_err(ApiError::from_core)?;
     let sub = session
         .subscribe(session.scope_filter(), snapshot_delivery())
@@ -1225,7 +1225,7 @@ fn session_devices(
                     devices::protected_kind_schemas(record).all(|schema| session.may_receive(record, schema))
                 })
     });
-    Ok(listed)
+    Ok((listed, retained))
 }
 
 #[derive(serde::Deserialize)]
@@ -1241,24 +1241,43 @@ async fn handle_list_devices(
 ) -> Result<Json<DevicesResponse>, ApiError> {
     let session = authenticate(&state, &headers)?;
     let layout = rooms::current_layout(&state).await;
-    let devices = session_devices(&session, &layout)?;
+    let (devices, mut retained) = session_devices(&session, &layout)?;
     let mut policies = Vec::new();
     if query.policy {
+        let live = if headers.contains_key(totem_protocol::AGENT_SESSION_HEADER) {
+            Some(session.list_schemas().map_err(ApiError::from_core)?.into_iter()
+                .filter(totem_core::kernel::is_retained_schema)
+                .map(|s| s.name).collect::<std::collections::HashSet<_>>())
+        } else {
+            None
+        };
         for device in &devices {
             let Some(id) = session.resolve_path(&device.path).filter(|id| id.id == device.id) else {
                 continue;
             };
             let Some(record) = session.thing_record(id) else { continue };
-            let commands: Vec<_> = record.schemas_accepted.into_iter().filter_map(|schema| {
+            let commands: Vec<_> = record.schemas_accepted.iter().filter_map(|schema| {
                 let event = Event::request(id, device.path.clone(), schema.clone(),
                     serde_json::json!({}), totem_core::MAX_REQUEST_DEADLINE_MS,
                     session.principal().clone(), Origin::Adapter);
                 let plan = session.preview(event).ok()?;
-                (plan.revision.thing_id == id).then_some(totem_protocol::CommandPolicy { schema, plan })
+                (plan.revision.thing_id == id).then_some(totem_protocol::CommandPolicy { schema: schema.clone(), plan })
             }).collect();
             let Some((hazard, active_override)) = session.thing_safety(id).or_else(||
                 commands.first().map(|c| (c.plan.hazard, c.plan.active_override))) else { continue };
-            policies.push(totem_protocol::DevicePolicy { id: device.id, commands, hazard, active_override });
+            // Seed from the very same scoped replay as the listing, after visibility
+            // checks. Never include the layout, system facts or other Things.
+            let readings = if live.is_some() {
+                totem_protocol::readings::seed(device.kind, retained.remove(&id).unwrap_or_default())
+            } else {
+                BTreeMap::new()
+            };
+            let retained = live.as_ref().map(|names| record.schemas_emitted.iter()
+                .filter(|schema| names.contains(*schema) && session.may_receive(&record, schema))
+                .cloned().collect());
+            policies.push(totem_protocol::DevicePolicy {
+                id: device.id, commands, hazard, active_override, readings, retained,
+            });
         }
     }
     Ok(Json(DevicesResponse { devices, policies }))
@@ -1275,7 +1294,7 @@ async fn handle_list_rooms(
         None => (None, Vec::new()),
     };
     Ok(Json(RoomsResponse {
-        rooms: devices::derive_rooms(&session_devices(&session, &layout)?, &layout),
+        rooms: devices::derive_rooms(&session_devices(&session, &layout)?.0, &layout),
         not_loaded,
         notes,
     }))
@@ -1296,7 +1315,7 @@ async fn handle_list_approvals(
 
     let layout = rooms::current_layout(&state).await;
     let device_names: BTreeMap<_, _> = session_devices(&session, &layout)
-        .unwrap_or_default()
+        .unwrap_or_default().0
         .into_iter()
         .map(|device| (device.path.as_str().to_owned(), device.name))
         .collect();

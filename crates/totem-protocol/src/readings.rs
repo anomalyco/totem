@@ -1,8 +1,8 @@
 //! One pure projection of scoped device facts for directory snapshots and live updates.
 use std::collections::BTreeMap;
 
-use serde_json::{Map, Value};
 use crate::DeviceKind;
+use serde_json::{Map, Value};
 
 /// Summary used whenever nothing is known about a device's state.
 pub const NO_DATA: &str = "No data";
@@ -23,32 +23,66 @@ pub fn project(
     retained: Option<&BTreeMap<String, Value>>,
     not_answering_since: Option<i64>,
 ) -> Reading {
-    let facts = Facts {
-        by_family: retained,
+    let mut facts = Facts {
+        source: Source::Snapshot(retained),
+        fields: None,
     };
+    render(kind, &mut facts, not_answering_since)
+}
+
+/// Keep just the fields used by the device model. Inspect families separately:
+/// a higher priority source today can stop reporting a field tomorrow.
+pub fn seed(kind: DeviceKind, mut retained: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    retained.retain(|family, payload| {
+        let Some(value) = input(kind, family, payload) else {
+            return false;
+        };
+        *payload = value;
+        true
+    });
+    retained
+}
+
+/// Extract a single family's typed projection inputs without copying the
+/// rest of an adapter's payload. The hub still computes all command limits.
+pub fn input(kind: DeviceKind, family: &str, payload: &Value) -> Option<Value> {
+    let mut fields = Map::new();
+    let mut facts = Facts {
+        source: Source::Report(family, payload),
+        fields: Some(&mut fields),
+    };
+    render(kind, &mut facts, None);
+    // Repeated advertised bounds do not represent a policy change.
+    for key in ["min", "max"] {
+        facts.num(family, key);
+    }
+    (!fields.is_empty()).then_some(Value::Object(fields))
+}
+
+fn render(kind: DeviceKind, facts: &mut Facts<'_>, not_answering_since: Option<i64>) -> Reading {
     let mut projection = Projection::new();
     match kind {
-        DeviceKind::Light => project_light(&facts, &mut projection),
-        DeviceKind::Switch | DeviceKind::Outlet => project_switch(&facts, &mut projection),
-        DeviceKind::Lock => project_lock(&facts, &mut projection),
-        DeviceKind::Cover | DeviceKind::GarageDoor => project_cover(&facts, &mut projection),
-        DeviceKind::Thermostat => project_thermostat(&facts, &mut projection),
-        DeviceKind::Fan => project_fan(&facts, &mut projection),
-        DeviceKind::MediaPlayer => project_media(&facts, &mut projection),
-        DeviceKind::Camera => project_camera(&facts, &mut projection),
-        DeviceKind::Vacuum => project_vacuum(&facts, &mut projection),
-        DeviceKind::Valve => project_valve(&facts, &mut projection),
-        DeviceKind::Alarm => project_alarm(&facts, &mut projection),
-        DeviceKind::Printer => project_printer(&facts, &mut projection),
+        DeviceKind::Light => project_light(facts, &mut projection),
+        DeviceKind::Switch | DeviceKind::Outlet => project_switch(facts, &mut projection),
+        DeviceKind::Lock => project_lock(facts, &mut projection),
+        DeviceKind::Cover | DeviceKind::GarageDoor => project_cover(facts, &mut projection),
+        DeviceKind::Thermostat => project_thermostat(facts, &mut projection),
+        DeviceKind::Fan => project_fan(facts, &mut projection),
+        DeviceKind::MediaPlayer => project_media(facts, &mut projection),
+        DeviceKind::Camera => project_camera(facts, &mut projection),
+        DeviceKind::Vacuum => project_vacuum(facts, &mut projection),
+        DeviceKind::Valve => project_valve(facts, &mut projection),
+        DeviceKind::Alarm => project_alarm(facts, &mut projection),
+        DeviceKind::Printer => project_printer(facts, &mut projection),
         DeviceKind::Sensor | DeviceKind::Other => {}
     }
-    project_group(&facts, &mut projection);
-    project_helpers(&facts, &mut projection);
+    project_group(facts, &mut projection);
+    project_helpers(facts, &mut projection);
     // Sensors lead with their readings; other kinds only add hazards, power and low battery.
     let lead = matches!(kind, DeviceKind::Sensor | DeviceKind::Other);
-    project_readings(&facts, &mut projection, lead);
+    project_readings(facts, &mut projection, lead);
 
-    let offline = reports_offline(&facts);
+    let offline = reports_offline(facts);
     let available = !facts.is_empty() && !offline && not_answering_since.is_none();
     // What it said before it stopped answering is not its state now, and nothing it offers can
     // be done until it answers.
@@ -64,37 +98,64 @@ pub fn project(
     } else {
         projection.parts.join(", ")
     };
-    Reading { available, summary, state: projection.state }
+    Reading {
+        available,
+        summary,
+        state: projection.state,
+    }
 }
 
 /// Read access to one device's retained payloads by schema family.
+enum Source<'a> {
+    Snapshot(Option<&'a BTreeMap<String, Value>>),
+    Report(&'a str, &'a Value),
+}
+
 struct Facts<'a> {
-    by_family: Option<&'a BTreeMap<String, Value>>,
+    source: Source<'a>,
+    fields: Option<&'a mut Map<String, Value>>,
 }
 
 impl<'a> Facts<'a> {
     fn get(&self, family: &str) -> Option<&'a Map<String, Value>> {
-        self.by_family?.get(family)?.as_object()
+        match self.source {
+            Source::Snapshot(retained) => retained?.get(family)?.as_object(),
+            Source::Report(name, value) => (name == family).then_some(value)?.as_object(),
+        }
     }
 
-    fn bool(&self, family: &str, key: &str) -> Option<bool> {
-        self.get(family)?.get(key)?.as_bool()
+    fn read<T>(
+        &mut self,
+        family: &str,
+        key: &str,
+        parse: impl FnOnce(&'a Value) -> Option<T>,
+    ) -> Option<T> {
+        let value = self.get(family)?.get(key)?;
+        let parsed = parse(value)?;
+        if let Some(fields) = self.fields.as_mut() {
+            fields.insert(key.into(), value.clone());
+        }
+        Some(parsed)
     }
 
-    fn num(&self, family: &str, key: &str) -> Option<f64> {
-        self.get(family)?.get(key)?.as_f64()
+    fn bool(&mut self, family: &str, key: &str) -> Option<bool> {
+        self.read(family, key, Value::as_bool)
     }
 
-    fn int(&self, family: &str, key: &str) -> Option<i64> {
-        self.get(family)?.get(key)?.as_i64()
+    fn num(&mut self, family: &str, key: &str) -> Option<f64> {
+        self.read(family, key, Value::as_f64)
     }
 
-    fn str(&self, family: &str, key: &str) -> Option<&'a str> {
-        self.get(family)?.get(key)?.as_str()
+    fn int(&mut self, family: &str, key: &str) -> Option<i64> {
+        self.read(family, key, Value::as_i64)
+    }
+
+    fn str(&mut self, family: &str, key: &str) -> Option<&'a str> {
+        self.read(family, key, Value::as_str)
     }
 
     fn is_empty(&self) -> bool {
-        self.by_family.is_none_or(BTreeMap::is_empty)
+        matches!(self.source, Source::Snapshot(retained) if retained.is_none_or(BTreeMap::is_empty))
     }
 }
 
@@ -171,11 +232,11 @@ impl Projection {
 }
 
 /// Switch-like `on` from whichever schema carries it.
-fn power_on(facts: &Facts<'_>, families: &[&str]) -> Option<bool> {
+fn power_on(facts: &mut Facts<'_>, families: &[&str]) -> Option<bool> {
     families.iter().find_map(|family| facts.bool(family, "on"))
 }
 
-fn project_light(facts: &Facts<'_>, p: &mut Projection) {
+fn project_light(facts: &mut Facts<'_>, p: &mut Projection) {
     let on = power_on(facts, &["switch", "light.state"]).or_else(|| group_on(facts, "group.light"));
     let level = facts
         .num("brightness", "level")
@@ -203,7 +264,7 @@ fn project_light(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_switch(facts: &Facts<'_>, p: &mut Projection) {
+fn project_switch(facts: &mut Facts<'_>, p: &mut Projection) {
     if let Some(on) = power_on(facts, &["switch", "outlet"]) {
         p.set("on", on);
         p.part(on_off(on));
@@ -214,7 +275,7 @@ fn project_switch(facts: &Facts<'_>, p: &mut Projection) {
 }
 
 /// Whether a group is on: any member on, once at least one member has reported.
-fn group_on(facts: &Facts<'_>, family: &str) -> Option<bool> {
+fn group_on(facts: &mut Facts<'_>, family: &str) -> Option<bool> {
     let members = facts.int(family, "member_count")?;
     let unknown = facts.int(family, "unknown_count").unwrap_or(0);
     facts.bool(family, "any_on").filter(|_| members > unknown)
@@ -225,8 +286,11 @@ const GROUP_FAMILIES: &[&str] = &["group.light", "group.switch", "group.binary_s
 
 /// A group's combined state: on when any member is on, how many are on when they differ, and
 /// how many have not reported. A group whose members have all not reported is not "Off".
-fn project_group(facts: &Facts<'_>, p: &mut Projection) {
-    let Some(family) = GROUP_FAMILIES.iter().copied().find(|family| facts.get(family).is_some())
+fn project_group(facts: &mut Facts<'_>, p: &mut Projection) {
+    let Some(family) = GROUP_FAMILIES
+        .iter()
+        .copied()
+        .find(|family| facts.get(family).is_some())
     else {
         return;
     };
@@ -277,7 +341,7 @@ fn with_unit(value: f64, unit: Option<&str>) -> String {
 
 /// The values that live in the hub: numbers, choices, counters, timers, meters and readings
 /// combined from other devices.
-fn project_helpers(facts: &Facts<'_>, p: &mut Projection) {
+fn project_helpers(facts: &mut Facts<'_>, p: &mut Projection) {
     if let Some(value) = facts.num("helper.number", "value") {
         let unit = facts.str("helper.number", "unit");
         p.set("value", value);
@@ -293,7 +357,7 @@ fn project_helpers(facts: &Facts<'_>, p: &mut Projection) {
     }
     if let Some(option) = facts.str("helper.select", "option") {
         p.set("option", option);
-        if let Some(options) = facts.get("helper.select").and_then(|f| f.get("options")) {
+        if let Some(options) = facts.read("helper.select", "options", Some) {
             p.set("options", options.clone());
         }
         p.part(sentence_word(option));
@@ -377,7 +441,11 @@ fn project_helpers(facts: &Facts<'_>, p: &mut Projection) {
                     facts.num("derived.aggregate", "max"),
                 ) {
                     if min != max {
-                        p.part(format!("{} to {}", with_unit(min, unit), with_unit(max, unit)));
+                        p.part(format!(
+                            "{} to {}",
+                            with_unit(min, unit),
+                            with_unit(max, unit)
+                        ));
                     }
                 }
             }
@@ -387,7 +455,7 @@ fn project_helpers(facts: &Facts<'_>, p: &mut Projection) {
 }
 
 /// HomeKit lock states: 0 unsecured, 1 secured, 2 jammed, 3 unknown.
-fn project_lock(facts: &Facts<'_>, p: &mut Projection) {
+fn project_lock(facts: &mut Facts<'_>, p: &mut Projection) {
     let numeric = facts
         .int("lock", "current_state")
         .or_else(|| facts.int("lock", "state"));
@@ -403,7 +471,10 @@ fn project_lock(facts: &Facts<'_>, p: &mut Projection) {
         return;
     }
     // On its way: still where it was (`locked` says so), and said as moving.
-    if let Some(moving) = word.as_deref().filter(|word| matches!(*word, "locking" | "unlocking")) {
+    if let Some(moving) = word
+        .as_deref()
+        .filter(|word| matches!(*word, "locking" | "unlocking"))
+    {
         if let Some(locked) = facts.bool("lock", "locked") {
             p.set("locked", locked);
         }
@@ -423,7 +494,7 @@ fn project_lock(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_cover(facts: &Facts<'_>, p: &mut Projection) {
+fn project_cover(facts: &mut Facts<'_>, p: &mut Projection) {
     let family = ["cover", "blind", "door", "window"]
         .into_iter()
         .find(|family| facts.get(family).is_some());
@@ -486,7 +557,7 @@ fn hap_mode(value: i64) -> Option<&'static str> {
     }
 }
 
-fn project_thermostat(facts: &Facts<'_>, p: &mut Projection) {
+fn project_thermostat(facts: &mut Facts<'_>, p: &mut Projection) {
     let family = ["thermostat", "heater_cooler", "climate.state"]
         .into_iter()
         .find(|family| facts.get(family).is_some());
@@ -534,7 +605,7 @@ fn project_thermostat(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_fan(facts: &Facts<'_>, p: &mut Projection) {
+fn project_fan(facts: &mut Facts<'_>, p: &mut Projection) {
     let family = ["fan", "air_purifier"]
         .into_iter()
         .find(|family| facts.get(family).is_some());
@@ -553,7 +624,7 @@ fn project_fan(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_media(facts: &Facts<'_>, p: &mut Projection) {
+fn project_media(facts: &mut Facts<'_>, p: &mut Projection) {
     if let Some(word) = facts
         .str("media_player", "state")
         .map(str::to_ascii_lowercase)
@@ -586,7 +657,7 @@ fn project_media(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_camera(facts: &Facts<'_>, p: &mut Projection) {
+fn project_camera(facts: &mut Facts<'_>, p: &mut Projection) {
     if let Some(online) = facts.bool("camera.status", "online") {
         p.set("online", online);
         p.part(if online { "Online" } else { "Offline" });
@@ -602,7 +673,7 @@ fn project_camera(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_vacuum(facts: &Facts<'_>, p: &mut Projection) {
+fn project_vacuum(facts: &mut Facts<'_>, p: &mut Projection) {
     if let Some(word) = facts.str("vacuum", "state").filter(|w| !w.is_empty()) {
         p.set("state", word);
         p.part(sentence_word(word));
@@ -612,7 +683,7 @@ fn project_vacuum(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_valve(facts: &Facts<'_>, p: &mut Projection) {
+fn project_valve(facts: &mut Facts<'_>, p: &mut Projection) {
     let active = facts
         .bool("valve", "active")
         .or_else(|| facts.bool("valve", "on"));
@@ -631,7 +702,7 @@ fn project_valve(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_alarm(facts: &Facts<'_>, p: &mut Projection) {
+fn project_alarm(facts: &mut Facts<'_>, p: &mut Projection) {
     let Some(word) = facts
         .str("security_system", "state")
         .map(str::to_ascii_lowercase)
@@ -662,7 +733,7 @@ fn project_alarm(facts: &Facts<'_>, p: &mut Projection) {
     }
 }
 
-fn project_printer(facts: &Facts<'_>, p: &mut Projection) {
+fn project_printer(facts: &mut Facts<'_>, p: &mut Projection) {
     if let Some(word) = facts.str("printer3d", "state").filter(|w| !w.is_empty()) {
         p.set("state", word);
         p.part(sentence_word(word));
@@ -679,7 +750,7 @@ fn project_printer(facts: &Facts<'_>, p: &mut Projection) {
 }
 
 /// Readings any device may carry. Hazards come first so a firing alarm leads the summary.
-fn project_readings(facts: &Facts<'_>, p: &mut Projection, lead: bool) {
+fn project_readings(facts: &mut Facts<'_>, p: &mut Projection, lead: bool) {
     let hazards = [("smoke", "Smoke"), ("co", "CO"), ("leak", "Leak")];
     let mut any_hazard_known = false;
     let mut detected_any = false;
@@ -827,8 +898,10 @@ fn project_readings(facts: &Facts<'_>, p: &mut Projection, lead: bool) {
     }
     // Only typed, bounded radio readings become part of the home view.
     for (field, min, max) in [("lqi", 0, 255), ("rssi_dbm", -127, 20)] {
-        if let Some(value) = ["link_quality", "signal", "battery"].into_iter()
-            .find_map(|family| facts.int(family, field)).filter(|n| (min..=max).contains(n))
+        if let Some(value) = ["link_quality", "signal", "battery"]
+            .into_iter()
+            .find_map(|family| facts.int(family, field))
+            .filter(|n| (min..=max).contains(n))
         {
             p.set(field, value);
         }
@@ -846,7 +919,7 @@ fn project_readings(facts: &Facts<'_>, p: &mut Projection, lead: bool) {
 }
 
 /// Whether the device itself says it is unreachable.
-fn reports_offline(facts: &Facts<'_>) -> bool {
+fn reports_offline(facts: &mut Facts<'_>) -> bool {
     facts.bool("camera.status", "online") == Some(false)
         || facts
             .str("availability", "status")
