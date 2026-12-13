@@ -92,7 +92,7 @@ impl McpServer {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|f| f["id"] == wanted)
+            .filter(|f| f["id"] == wanted && f["details_unavailable"] != true)
             .map(|s| json!({"spec":s,"last_run":data["runs"][wanted]}))
             .chain(
                 data["proposals"]

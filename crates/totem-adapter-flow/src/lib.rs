@@ -3745,6 +3745,7 @@ impl Adapter for FlowEngineAdapter {
                         );
                         let _ = ctx.emit(resp_ev);
                     } else if req.schema == list_schema {
+                        let mut disconnected = Vec::new();
                         let response_payload = match self.authorize_list(&req) {
                             Ok(()) => {
                                 // The detail resource uses this same list. Neither it nor
@@ -3756,7 +3757,22 @@ impl Adapter for FlowEngineAdapter {
                                     scenes: access.as_ref().map(|a|proposal::visible_scenes(a,&scenes)).unwrap_or_default(),
                                 };
                                 let flows: Vec<FlowSpec> = active.values()
-                                    .filter(|r| !scoped || access.as_ref().is_some_and(|a|proposal::visible(a,&r.spec,&world)))
+                                    .filter(|r| {
+                                        if !scoped { return true; }
+                                        let Some(reader) = access.as_ref() else { return false; };
+                                        // An offline trigger is still in the household's directory.
+                                        // Without a mount we cannot grant access to its definition.
+                                        if let GrantTarget::ExactPath(path) = &r.spec.trigger_route.filter.target {
+                                            if reader.resolve_path(path).is_none() {
+                                                disconnected.push(serde_json::json!({
+                                                    "id":r.spec.id, "name":r.spec.name,
+                                                    "enabled":r.spec.enabled, "details_unavailable":true
+                                                }));
+                                                return false;
+                                            }
+                                        }
+                                        proposal::visible(reader,&r.spec,&world)
+                                    })
                                     .map(|r| r.spec.clone()).collect();
                                 let runs = engine.runs
                                     .iter()
@@ -3783,6 +3799,7 @@ impl Adapter for FlowEngineAdapter {
                             {
                                 let mut payload=serde_json::to_value(&response_payload).unwrap_or_default();
                                 if response_payload.ok {
+                                    if let Some(flows) = payload["flows"].as_array_mut() { flows.extend(disconnected); }
                                     payload["proposals"]=serde_json::json!(engine.drafts.list(&req,self.is_untainted_root(&req)));
                                 }
                                 payload

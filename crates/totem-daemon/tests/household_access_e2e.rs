@@ -702,6 +702,10 @@ async fn an_admin_does_what_the_owner_does_and_others_see_routines_and_scenes() 
         let routines = ask_routines(&client, addr, token, "flow.list.request@1", json!({})).await;
         assert_eq!(routines["ok"], json!(true), "{who} lists routines: {routines}");
         assert_eq!(routines["flows"][0]["id"], json!("hall-on"), "{who}: {routines}");
+        if who == "agent" {
+            assert_eq!(routines["flows"][0]["details_unavailable"], true);
+            assert!(!routines.to_string().contains("/home/never"));
+        }
         let scenes = ask_routines(&client, addr, token, "scene.list.request@1", json!({})).await;
         assert!(scenes.get("error").is_none_or(Value::is_null), "{who} lists scenes: {scenes}");
     }
