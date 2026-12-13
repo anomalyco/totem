@@ -204,10 +204,11 @@ pub fn event_types_list() -> Value {
                         "timestamp": { "type": "string" },
                         "path": { "type": "string" },
                         "routine": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["active", "shadow"] },
                         "outcome": { "type": "string" },
                         "summary": { "type": "string" }
                     },
-                    "required": ["event_id", "timestamp", "path", "routine", "outcome", "summary"],
+                    "required": ["event_id", "timestamp", "path", "routine", "mode", "outcome", "summary"],
                     "additionalProperties": false
                 }
             },

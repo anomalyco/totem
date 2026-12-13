@@ -486,3 +486,72 @@ async fn assistant_list_devices_does_not_advertise_protected_actions_it_cannot_u
     assert!(guest.list_devices().await.unwrap().devices.iter().all(|d| d.name != "Front Door"));
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assistant_replays_visible_history_and_stages_a_review_only() {
+    let dir = TempDir(std::env::temp_dir().join(format!("totem-mcp-replay-{}", Uuid::now_v7())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let mut config = hub_config(&dir.0);
+    config.recorder = Some(totem_daemon::config::RecorderSection {
+        enabled: true,
+        ..Default::default()
+    });
+    let daemon = DaemonRuntime::start(config).await.unwrap();
+    start_home(&daemon).await;
+    let token = daemon
+        .state_store()
+        .mint_principal(
+            PrincipalId::new("/principals/author").unwrap(),
+            PrincipalRole::Agent,
+            "Author",
+        )
+        .unwrap()
+        .bearer_token;
+    let assistant = McpServer::new(format!("http://{}", daemon.http_addr()), token);
+    let spec = json!({"id":"entry", "trigger_route":{"filter":{
+        "target":{"kind":"exact_path","value":PORCH_ONE},"schema":{"kind":"exact","value":"switch@1"},
+        "include_retained":false}},
+        "emit_actions":[{"kind":"emit_request","target_path":LAMP,"schema":"switch@1",
+            "payload_override":{"on":true}}]});
+    let (failed, dry) = call(
+        &assistant,
+        "simulate_routine",
+        json!({"spec":spec,"window":"24h"}),
+    )
+    .await;
+    assert!(!failed, "{dry}");
+    assert_eq!(dry["source"], "recorder");
+    assert_eq!(dry["fire_count"], 1, "{dry}");
+    let (failed, trace) = call(&assistant, "explain_causality", json!({"device":PORCH_ONE})).await;
+    assert!(!failed, "{trace}");
+    assert_eq!(trace["root_cause"]["origin"], "physical_control", "{trace}");
+    let (failed, _) = call(
+        &assistant,
+        "propose_routine",
+        json!({"spec":spec,"reason":"Test",
+        "caused_by":[Uuid::now_v7(),Uuid::now_v7()]}),
+    )
+    .await;
+    assert!(failed);
+    let (failed, draft) = call(
+        &assistant,
+        "propose_routine",
+        json!({"spec":spec,"reason":"Test"}),
+    )
+    .await;
+    assert!(!failed, "{draft}");
+    assert_eq!(draft["simulation"]["window"], "7d");
+    assert_eq!(draft["mode"], "pending_approval");
+    let (failed, detail) = call(
+        &assistant,
+        "get_routine",
+        json!({"routine":draft["proposal_id"]}),
+    )
+    .await;
+    assert!(!failed, "{detail}");
+    assert_eq!(detail["spec"]["id"], "entry");
+    let (failed, list) = call(&assistant, "list_routines", json!({"lifecycle":"active"})).await;
+    assert!(!failed, "{list}");
+    assert_eq!(list["total_matched"], 0);
+    daemon.shutdown().await.unwrap();
+}

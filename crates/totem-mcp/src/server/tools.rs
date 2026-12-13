@@ -35,8 +35,20 @@ impl McpServer {
                     "seconds":{"type":"integer","minimum":control::MIN_IDENTIFY_SECS,
                         "maximum":control::MAX_IDENTIFY_SECS,"default":control::DEFAULT_IDENTIFY_SECS}
                 }}}),
-            json!({"name":"list_routines","description":"List routines and whether they are enabled.",
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"cursor":string,"limit":{"type":"integer"}}}}),
+            json!({"name":"list_routines","description":"List routines and drafts.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"cursor":string,"limit":{"type":"integer"},
+                    "lifecycle":{"enum":["active","paused","shadow","pending_approval"]}}}}),
+            json!({"name":"get_routine","description":"Read a routine or draft by list id.",
+                "inputSchema":{"type":"object","required":["routine"],"additionalProperties":false,"properties":{"routine":string}}}),
+            json!({"name":"simulate_routine","description":"Replay one routine id or spec on recorded or synthetic events. No changes.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"routine":string,"spec":{"type":"object"},
+                    "window":{"enum":["24h","7d"]},"synthetic_events":{"type":"array"},"initial_states":{"type":"array"}}}}),
+            json!({"name":"propose_routine","description":"Replay seven days and stage a draft. Only an administrator can activate it.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["spec","reason"],"properties":{
+                    "spec":{"type":"object"},"reason":string,"replaces":string,"mode":{"enum":["shadow","pending_approval"]},"caused_by":cause}}}),
+            json!({"name":"explain_causality","description":"Trace a device change or explain a routine's missed triggers.",
+                "inputSchema":{"type":"object","additionalProperties":false,"properties":{"device":string,"routine":string,
+                    "window":{"enum":["24h","7d"]},"at":{"type":"string","format":"date-time"},"event_id":event_id}}}),
             json!({"name":"list_scenes","description":"List saved scenes and their device counts.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"room":string,"include_members":boolean,"cursor":string,"limit":{"type":"integer"}}}}),
             json!({"name":"activate_scene","description":"Activate a saved scene by id or name.",
@@ -138,7 +150,7 @@ impl McpServer {
         }
         // The hub tracks one immediate parent. Never silently discard a second
         // cause, or turn an invalid parent into an untainted root request.
-        if matches!(call.name.as_str(), "activate_scene" | "control_device") {
+        if matches!(call.name.as_str(), "activate_scene" | "control_device" | "propose_routine") {
             if let Some(Value::Array(causes)) = args.get_mut("caused_by") {
                 if causes.len() != 1 {
                     return JsonRpcResponse::ok(id,tool_error(&json!({"status":"invalid_arguments",
@@ -174,6 +186,7 @@ impl McpServer {
                 Err(err) => JsonRpcResponse::ok(id, self.client_err(&err)),
             },
             "control_device" => self.exec_control_device(id, args).await,
+            "simulate_routine" | "get_routine" | "propose_routine" | "explain_causality" => self.exec_replay(id,name,args).await,
             "list_routines" => self.exec_list_routines(id,args).await,
             "list_scenes" => self.exec_list_scenes(id, args).await,
             "activate_scene" => self.exec_activate_scene(id, args).await,
@@ -349,15 +362,7 @@ impl McpServer {
                 };
                 JsonRpcResponse::ok(id.clone(),tool_ok(&json!({"room":inventory.room(room),"devices":page})))
             }
-            ResourceUri::Routine(wanted) => {
-                let Ok(data) = self.manage(ROUTINE_LIST,json!({}),"Routines",None).await else {
-                    return JsonRpcResponse::err(id,ERR_INTERNAL,"The routines could not be read.",None);
-                };
-                let Some(spec) = data["flows"].as_array().into_iter().flatten().find(|f|f["id"]==wanted) else {
-                    return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Choose a routine from list_routines.",None);
-                };
-                JsonRpcResponse::ok(id.clone(),tool_ok(&json!({"spec":spec,"last_run":data["runs"][&wanted]})))
-            }
+            ResourceUri::Routine(wanted) => JsonRpcResponse::ok(id.clone(),self.get_routine(&wanted).await),
             ResourceUri::Device(_) | ResourceUri::DeviceId(_) => {
                 let Ok(inventory) = self.index.read().await else {
                     return JsonRpcResponse::err(id,ERR_INTERNAL,"The device could not be read.",None);

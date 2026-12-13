@@ -335,6 +335,7 @@ pub(super) fn classify_event(
                 "timestamp": timestamp,
                 "path": event.path.as_str(),
                 "routine": routine_name,
+                "mode": if event.payload["mode"] == "shadow" { "shadow" } else { "active" },
                 "outcome": outcome,
                 "summary": summary,
             }),

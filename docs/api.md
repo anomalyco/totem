@@ -129,6 +129,27 @@ identity and grant epoch. A grant revocation ends access; reconnect with a new t
    optional `dry_run` and `caused_by`. A preview asks the routines engine to plan the
    stored settings with the activator's permissions. A live result names settings left
    out and why. `list_routines` shows which routines are enabled.
+6. `list_routines` also accepts `lifecycle` (`active`, `paused`, `shadow` or
+   `pending_approval`). Pass a returned id to `get_routine` to inspect the definition.
+   `simulate_routine` takes a `routine` id or `spec` and a `window` of `24h` or `7d`
+   (default). For a synthetic run, provide `synthetic_events` as event envelopes
+   and optionally `initial_states` as `{path,schema,payload}` entries. The newest
+   synthetic event ends that window. Otherwise the recorder supplies events and
+   pre-window state. Reports compare enabled routines, flag potential route cycles
+   and opposing requests within 60 seconds, and show gaps and truncated detail.
+   Replay approximates elapsed time from recorded timestamps and uses today's
+   routine definitions and target protection. It is not proof of device delivery.
+7. `explain_causality` accepts a `device` (optionally `event_id`) or a `routine`
+   id, plus `window` and an optional RFC 3339 end time `at`. Only recorded parent
+   links identify causes. A routine explanation replays its current definition.
+8. `propose_routine` takes `spec`, `reason`, optional `replaces` (same id), `mode`
+   and `caused_by`. It always requests seven days of real history. Turn on the
+   recorder for this; unavailable, empty or truncated replay cannot stage a draft.
+   `pending_approval` is the default. `shadow` reports immediate matches as
+   `routine.ran` without executing actions. Use pending approval for deferred
+   triggers. Drafts expire on engine restart or after seven days. An administrator
+   can inspect `flow.list.request@1` and send `flow.promote.request@1` with
+   `{"proposal_id":"..."}` to `/adapters/flow` to install the reviewed draft.
 
 An owner can protect a controllable device with `PUT /v1/devices/{id}/protected-load`
 and `{"protected":true}`. Use `false` to remove that assignment. This setting cannot

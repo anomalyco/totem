@@ -719,6 +719,17 @@ async fn motion_approval_routine_and_integration_events_deliver_end_to_end() {
     assert_eq!(ev["params"]["data"]["routine"], "Evening Lights");
     assert_eq!(ev["params"]["data"]["outcome"], "ran");
 
+    assert_eq!(ev["params"]["data"]["mode"], "active");
+    hub.emit_fact(flow_thing, "/adapters/flow", "routine.run@1", json!({
+        "routine_id":"shadow-evening", "routine_name":"Evening Lights",
+        "mode":"shadow", "outcome":"ran", "summary":"Shadow match. No changes were sent.",
+        "at":"2026-12-08T19:00:01Z"
+    }));
+    let shadow = session.wait_for("shadow routine", |m| {
+        m["method"] == "notifications/events/event" && m["params"]["name"] == "routine.ran"
+    }).await;
+    assert_eq!(shadow["params"]["data"]["mode"], "shadow");
+
     // 3. Trigger integration.status
     hub.emit_fact(
         hue_thing,

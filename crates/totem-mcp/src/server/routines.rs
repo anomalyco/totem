@@ -44,31 +44,129 @@ impl McpServer {
         }
     }
 
-    pub(super) async fn exec_list_routines(&self, id: Value, args:Value) -> JsonRpcResponse {
+    pub(super) async fn exec_list_routines(&self, id: Value, mut args: Value) -> JsonRpcResponse {
+        let lifecycle = args.as_object_mut().and_then(|m| m.remove("lifecycle"));
+        if lifecycle.as_ref().is_some_and(|v| {
+            !matches!(
+                v.as_str(),
+                Some("active" | "paused" | "shadow" | "pending_approval")
+            )
+        }) {
+            return JsonRpcResponse::err(
+                id,
+                ERR_INVALID_PARAMS,
+                "Choose an available lifecycle.",
+                None,
+            );
+        }
         let Ok(page) = serde_json::from_value::<discovery::ListPage>(args) else {
-            return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Use an optional limit and cursor.",None);
+            return JsonRpcResponse::err(
+                id,
+                ERR_INVALID_PARAMS,
+                "Use an optional limit and cursor.",
+                None,
+            );
         };
-        let payload = match self.manage(ROUTINE_LIST, json!({}), "Routines",None).await {
-            Ok(payload) => payload,
-            Err(result) => return JsonRpcResponse::ok(id, result),
+        let data = match self.manage(ROUTINE_LIST, json!({}), "Routines", None).await {
+            Ok(v) => v,
+            Err(e) => return JsonRpcResponse::ok(id, e),
         };
-        let list: Vec<Value> = payload
-            .get("flows")
-            .and_then(Value::as_array)
-            .map(|flows| {
-                flows
-                    .iter()
-                    .map(|f| {
-                        json!({
-                            "id": f.get("id"),
-                            "name": display_name(f),
-                            "on": f.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut list:Vec<_>=data["flows"].as_array().into_iter().flatten().map(|f|{
+            let on=f["enabled"].as_bool().unwrap_or(true);
+            json!({"id":f["id"],"name":display_name(f),"on":on,"lifecycle":if on {"active"} else {"paused"}})
+        }).chain(data["proposals"].as_array().into_iter().flatten().map(|p|json!({
+            "id":p["proposal_id"],"name":display_name(&p["spec"]),"on":false,"lifecycle":p["mode"]
+        }))).collect();
+        if let Some(filter) = lifecycle {
+            list.retain(|v| v["lifecycle"] == filter);
+        }
         JsonRpcResponse::ok(id, page.render("routines", list))
+    }
+
+    pub(super) async fn get_routine(&self, wanted: &str) -> Value {
+        let data = match self.manage(ROUTINE_LIST, json!({}), "Routines", None).await {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut matches = data["flows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["id"] == wanted)
+            .map(|s| json!({"spec":s,"last_run":data["runs"][wanted]}))
+            .chain(
+                data["proposals"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["proposal_id"] == wanted)
+                    .cloned(),
+            );
+        match (matches.next(), matches.next()) {
+            (Some(item), None) => routine_result(item),
+            _ => tool_error(
+                &json!({"status":"unknown_routine","message":"Choose one id from list_routines."}),
+            ),
+        }
+    }
+
+    pub(super) async fn exec_replay(
+        &self,
+        id: Value,
+        name: &str,
+        mut args: Value,
+    ) -> JsonRpcResponse {
+        let mut cause = None;
+        let schema = match name {
+            "get_routine" => {
+                let Some(wanted) = args["routine"]
+                    .as_str()
+                    .filter(|_| args.as_object().is_some_and(|m| m.len() == 1))
+                else {
+                    return JsonRpcResponse::err(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Give one routine id.",
+                        None,
+                    );
+                };
+                return JsonRpcResponse::ok(id, self.get_routine(wanted).await);
+            }
+            "explain_causality" => {
+                if let Some(query) = args["device"].as_str() {
+                    let inventory = match self.index.read().await {
+                        Ok(v) => v,
+                        Err(e) => return JsonRpcResponse::ok(id, self.client_err(&e)),
+                    };
+                    let path = match discovery::resolve(&inventory.devices, query) {
+                        Ok(d) => d.path.clone(),
+                        Err(e) => return JsonRpcResponse::ok(id, tool_error(&e)),
+                    };
+                    args["device"] = json!(path);
+                }
+                "causality.query@1"
+            }
+            "propose_routine" => {
+                if let Some(parent) = args.as_object_mut().and_then(|m| m.remove("caused_by")) {
+                    let Ok(event) = serde_json::from_value::<Uuid>(parent) else {
+                        return JsonRpcResponse::ok(
+                            id,
+                            tool_error(
+                                &json!({"status":"invalid_arguments","message":"Give one event id."}),
+                            ),
+                        );
+                    };
+                    cause = Some(event);
+                }
+                "flow.propose.request@1"
+            }
+            _ => "flow.simulate.request@1",
+        };
+        let result = match self.manage(schema, args, "Routines", cause).await {
+            Ok(v) => routine_result(v),
+            Err(e) => e,
+        };
+        JsonRpcResponse::ok(id, result)
     }
 
     /// The scenes this assistant may see, and for each that sets a device no longer in the
@@ -457,4 +555,55 @@ pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str)
     } else {
         tool_ok(&body)
     }
+}
+
+/// Keep the verdict, totals and gap disclosure even if only a few samples fit.
+fn routine_result(mut value: Value) -> Value {
+    let size = |body: &Value| json!(json_text(body)).to_string().len();
+    if size(&value) > 6700 {
+        let prefix = if value.get("simulation").is_some() {
+            "/simulation"
+        } else {
+            ""
+        };
+        let sections = [
+            "actions",
+            "traces",
+            "suppressed",
+            "conflicts",
+            "near_misses",
+            "coincided_unrelated",
+            "blast_radius/devices_touched",
+        ]
+        .map(|name| format!("{prefix}/{name}"));
+        value["details_truncated"] = json!(true);
+        while size(&value) > 6700 {
+            let Some(key) = sections
+                .iter()
+                .filter(|k| {
+                    value
+                        .pointer(k)
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                })
+                .max_by_key(|k| value.pointer(k).map_or(0, size))
+            else {
+                break;
+            };
+            if let Some(rows) = value.pointer_mut(key).and_then(Value::as_array_mut) {
+                rows.truncate(rows.len() / 2);
+            }
+        }
+    }
+    if size(&value) > 6700 {
+        if value["proposal_id"].is_string() {
+            value = json!({"proposal_id":value["proposal_id"],"mode":value["mode"],"details_truncated":true,
+                "verdict":value["simulation"]["verdict"],"history_gap":value["simulation"]["history_gap"]});
+        } else {
+            return tool_error(
+                &json!({"status":"too_large","message":"This routine is too large to show here."}),
+            );
+        }
+    }
+    tool_ok(&value)
 }
