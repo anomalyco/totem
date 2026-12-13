@@ -16,6 +16,7 @@ use totem_core::{
 
 const LOCK: &str = "/simulated/rooms/living-room/front-door-lock";
 const PATIO_LIGHT: &str = "/simulated/rooms/patio/patio-light";
+const CEILING_LAMP: &str = "/simulated/rooms/living-room/ceiling-lamp";
 /// Bounds every wait so a broken build fails instead of hanging; never asserted on.
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -189,7 +190,7 @@ fn lamp_on(home: &RunningSimulatedHome) -> bool {
     house
         .devices()
         .iter()
-        .find(|device| device.path.as_str() == "/simulated/rooms/living-room/ceiling-lamp")
+        .find(|device| device.path.as_str() == CEILING_LAMP)
         .expect("the demo has a ceiling lamp")
         .state
         .on
@@ -199,9 +200,13 @@ fn lamp_on(home: &RunningSimulatedHome) -> bool {
 async fn running_a_demo_routine_by_hand_does_what_it_says() {
     // No simulated motion while the test runs: only the run by hand can turn the lamp on.
     let home = boot_ticking(3_600_000).await;
+    let lamp = home.bus.paths().resolve(&path(CEILING_LAMP)).expect("mounted");
+    let initial = home.bus.retained_event(lamp, &schema("switch@1"))
+        .expect("the lamp has reported its state before boot returns");
+    assert_eq!(initial.payload["on"], lamp_on(&home));
     owner_request(
         &home,
-        "/simulated/rooms/living-room/ceiling-lamp",
+        CEILING_LAMP,
         "switch.request@1",
         json!({ "on": false }),
     )

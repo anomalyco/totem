@@ -40,8 +40,8 @@ use totem_adapter_homekit::{
     InMemoryPairingStore, MdnsSdAdvertiser, PairingStore, PairingStoreError,
 };
 use totem_core::{
-    Adapter, BusAction, CoreError, EventBus, Grant, GrantEffect, GrantTarget, Path, PathGlob,
-    PrincipalId, RouteFilter, SchemaName, SchemaPattern,
+    Adapter, BusAction, CoreError, DeliveryClass, EventBus, Grant, GrantEffect, GrantTarget,
+    Path, PathGlob, PrincipalId, Route, RouteFilter, SchemaName, SchemaPattern, SubscriberClass,
     Supervisor,
 };
 use totem_server::{generate_csprng_root_token, provision_root_token, ServerAdapter};
@@ -570,6 +570,24 @@ pub async fn start_simulated_home(
     // A boot that fails after the adapters started must not leave them running for the life
     // of the process: tear them down before surfacing the error.
     let bound = async {
+        // The house reports running after all command routes and initial facts are in place.
+        // A bound socket alone can race registration of the state-named command handlers.
+        let health = bus.subscribe(Route::observer(
+            PrincipalId::root(),
+            SubscriberClass::Standard,
+            RouteFilter::new(
+                GrantTarget::ExactPath(Path::new(devices::HEALTH_PATH)?),
+                SchemaPattern::Exact(SchemaName::adapter_health()),
+            )
+            .with_retained(true),
+            DeliveryClass::Latest { capacity: 1 },
+        ));
+        let report = tokio::time::timeout(Duration::from_secs(5), health.recv())
+            .await
+            .map_err(|_| SimulatedHomeError::Startup("house adapter readiness timed out".into()))?;
+        if !report.is_some_and(|d| d.event.payload["status"] == "running") {
+            return Err(SimulatedHomeError::Startup("house adapter failed to start".into()));
+        }
         let http_addr = wait_for_bound(&mut http_bound, "http").await?;
         let homekit_addr = wait_for_bound(&mut bridge_bound, "homekit").await?;
         tokio::time::timeout(Duration::from_secs(5), flow_adapter.wait_ready())
