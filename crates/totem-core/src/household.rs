@@ -75,6 +75,44 @@ impl PrincipalRole {
     }
 }
 
+/// The delegation kernel accepts only fully covered scopes. Where a role
+/// grant is broader than all of the parent's remaining grants, request the
+/// covered pieces instead. The kernel still applies Deny, Ask, constraints
+/// and live ancestry to every piece.
+pub(crate) fn scoped_ceiling(
+    ceiling: &[Grant],
+    parent: &[Grant],
+    paths: &crate::PathTree,
+) -> Vec<Grant> {
+    let mut requested = Vec::new();
+    for rule in ceiling {
+        let covering = parent.iter().filter(|g| g.action == rule.action && g.effect != GrantEffect::Deny);
+        if rule.effect == GrantEffect::Deny || covering.clone().any(|g| {
+            rule.target.is_subset_of(&g.target, paths) && rule.schema.is_subset_of(&g.schema)
+        }) {
+            requested.push(rule.clone());
+            continue;
+        }
+        for grant in covering {
+            let mut piece = rule.clone();
+            if !piece.target.is_subset_of(&grant.target, paths) {
+                if !grant.target.is_subset_of(&piece.target, paths) {
+                    continue;
+                }
+                piece.target = grant.target.clone();
+            }
+            if !piece.schema.is_subset_of(&grant.schema) {
+                if !grant.schema.is_subset_of(&piece.schema) {
+                    continue;
+                }
+                piece.schema = grant.schema.clone();
+            }
+            requested.push(piece);
+        }
+    }
+    requested
+}
+
 /// Every action the owner may take, everywhere.
 const OWNER_ACTIONS: [BusAction; 7] = [
     BusAction::Emit,

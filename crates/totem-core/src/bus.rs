@@ -415,6 +415,24 @@ impl EventBus {
     pub(crate) fn thing_safety(&self, record: &crate::ThingRecord)
         -> (HazardClass, Option<crate::safety::HumanOverrideLease>) {
         let intrinsic = HazardClass::intrinsic(record, |name| self.schema_hazard(name) == HazardClass::Critical);
+    /// Install an agent ceiling as a child of a household credential. The
+    /// normal grant evaluator also checks the live parent on every decision,
+    /// including delivery, deputy actions, Ask constraints and rate debits.
+    pub fn delegate_household_agent(&self, owner: &PrincipalId, agent: &PrincipalId,
+        ceiling: &[crate::Grant]) -> Result<(), CoreError> {
+        use crate::household::PrincipalRole;
+        if !matches!(self.grants.household_role(owner), Some(PrincipalRole::Admin | PrincipalRole::Family))
+            || self.grants.household_role(agent) != Some(PrincipalRole::Agent)
+            || self.grants.has_any_grants(agent)
+        {
+            return Err(CoreError::Denied("invalid household delegation".into()));
+        }
+        let parent = self.grants.list_for_principal(owner);
+        let requested = crate::household::scoped_ceiling(ceiling, &parent, &self.paths);
+        let effective = self.grants.delegate_for_child(owner, agent, &requested, &[], &[], self.paths.as_ref())?;
+        self.grants.install_delegated_grants(owner, agent, &effective)
+    }
+
         let state = self.changes.read();
         (state.safety.hazard(record.thing_id, intrinsic),
             state.safety.active_override(record.thing_id, self.rate_now_ns() / 1_000_000))

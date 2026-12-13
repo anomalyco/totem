@@ -1040,6 +1040,12 @@ impl KernelGrantState {
                 list.retain(|indexed| !ids.contains(&indexed.grant.id));
             }
         }
+        // A long-lived parent can be delegated repeatedly. Discard links
+        // to children that were revoked independently of the parent.
+        self.derived_grants.retain(|_, children| {
+            children.retain(|child| !ids.contains(child));
+            !children.is_empty()
+        });
         // Drop principals that no longer hold any grant so a long-lived table cannot
         // accumulate one empty entry per churned principal.
         self.by_principal.retain(|_, list| !list.is_empty());

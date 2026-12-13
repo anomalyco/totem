@@ -518,3 +518,58 @@ async fn owner_protection_survives_restart_and_preview_never_spends_or_asks() {
     assert_eq!(daemon.bus().pending_ask_count(), 0);
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn local_stdio_inherits_family_denials_and_rebinds_after_revocation() {
+    let dir = TempDir::new();
+    let daemon = DaemonRuntime::start(hub_config(&dir.0)).await.unwrap();
+    let addr = daemon.http_addr();
+    let token = mint(&daemon, "member", PrincipalRole::Family);
+    let member = PrincipalId::new("/principals/member").unwrap();
+    let denied = |action, target| Grant::new(member.clone(), action, target, SchemaPattern::Any,
+        GrantEffect::Deny, PrincipalId::root());
+    let office = "/home/office/lamp";
+    let switch = schema("switch@1");
+    daemon.bus().paths().register(p(office), vec![switch.clone()], vec![switch]).unwrap();
+    for action in [BusAction::Receive, BusAction::Request] {
+        daemon.state_store().upsert_grant(&denied(action,
+            GrantTarget::PathGlob(PathGlob::new("/home/office/**").unwrap()))).unwrap();
+    }
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(totem_protocol::AGENT_SESSION_HEADER, totem_protocol::AGENT_DEV_SESSION.parse().unwrap());
+    let client = reqwest::Client::builder().default_headers(headers).build().unwrap();
+    let get = |route: &str| client.get(format!("http://{addr}/v1/{route}")).bearer_auth(&token);
+    let access: Value = get("grants").send().await.unwrap().json().await.unwrap();
+    assert_eq!(access["role"], "agent", "{access}");
+    let directory: Value = get("devices").send().await.unwrap().json().await.unwrap();
+    let paths = directory["devices"].as_array().unwrap();
+    assert!(paths.iter().any(|device| device["path"] == LAMP));
+    assert!(paths.iter().all(|device| device["path"] != office));
+    let (kind, _) = request(&client, addr, &token, office, "switch@1", json!({"on":true})).await;
+    assert!(kind.starts_with("http 403"), "{kind}");
+    answered(&client, addr, &token, LAMP, "switch@1", json!({"on":true})).await;
+    daemon.bus().grants().add_revoking_deny(denied(BusAction::Request, GrantTarget::ExactPath(p(LAMP)))).unwrap();
+    let rebound: Value = get("grants").send().await.unwrap().json().await.unwrap();
+    assert_eq!(rebound["role"], "agent", "{rebound}");
+    assert_ne!(rebound["grant_epoch"], access["grant_epoch"]);
+    let (kind, _) = request(&client, addr, &token, LAMP, "switch@1", json!({"on":false})).await;
+    assert!(kind.starts_with("http 403"), "{kind}");
+    assert!(is_on(&daemon, LAMP));
+
+    // Remove the broad request grant. Only one explicitly pinned switch
+    // remains available to the human, and therefore to their local agent.
+    let grants = daemon.bus().grants();
+    let blanket = grants.list_for_principal(&member).into_iter().find(|grant| {
+        grant.action == BusAction::Request && grant.effect == GrantEffect::Allow
+            && grant.target == GrantTarget::PathGlob(PathGlob::any())
+            && grant.schema == SchemaPattern::Any
+    }).unwrap();
+    let fan = daemon.bus().paths().resolve(&p(DESK_FAN)).unwrap();
+    grants.add_grant(Grant::new(member.clone(), BusAction::Request, GrantTarget::Thing(fan),
+        SchemaPattern::Exact(schema("switch@1")), GrantEffect::Allow, PrincipalId::root())).unwrap();
+    grants.revoke_grant(blanket.id, &PrincipalId::root()).unwrap();
+    let (kind, _) = request(&client, addr, &token, PUMP, "switch@1", json!({"on":true})).await;
+    assert!(kind.starts_with("http 403"), "{kind}");
+    answered(&client, addr, &token, DESK_FAN, "switch@1", json!({"on":true})).await;
+    daemon.shutdown().await.unwrap();
+}

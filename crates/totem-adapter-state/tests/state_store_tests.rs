@@ -308,6 +308,8 @@ fn restores_thing_pinned_grants_rebound_to_the_runtime_identity() {
         .get(&mount.thing_id)
         .expect("runtime identity");
 
+    assert_eq!(bus.grants().household_role(&owner), Some(PrincipalRole::Family));
+    assert_eq!(bus.grants().critical_rule(&owner), Some(PrincipalRole::Family.critical_rule()));
     let restored = bus.grants().list_for_principal(&owner);
     assert!(report.grants_restored >= 1);
     assert!(restored

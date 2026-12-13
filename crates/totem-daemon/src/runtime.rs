@@ -5915,38 +5915,56 @@ fn spawn_revocation_watcher(
     })
 }
 
-/// Developer access never reuses a human's grants. Create one isolated
-/// agent per local credential owner on first use, bounded for this hub boot.
+/// Keep one bounded child identity per credential. An epoch change revokes
+/// the old child tokens and rebuilds its grant intersection before reuse.
 #[derive(Clone)]
 struct DevAgents(mpsc::Sender<(PrincipalId, tokio::sync::oneshot::Sender<PrincipalId>)>);
 
 impl DevAgents {
-    fn start(grants: Arc<GrantTable>) -> Self {
-        let (tx,mut rx) = mpsc::channel::<(PrincipalId,tokio::sync::oneshot::Sender<PrincipalId>)>(32);
+    fn start(bus: Arc<EventBus>) -> Self {
+        let (tx, mut rx) = mpsc::channel::<(PrincipalId, tokio::sync::oneshot::Sender<PrincipalId>)>(32);
         tokio::spawn(async move {
-            let mut agents = BTreeMap::new();
-            while let Some((owner,reply)) = rx.recv().await {
-                if !agents.contains_key(&owner) && agents.len() < 32 {
-                    let Ok(id) = PrincipalId::new(format!("/local/stdio/{}",uuid::Uuid::now_v7())) else {continue};
-                    grants.register_household(id.clone(), PrincipalRole::Agent);
-                    if deny_setup_step_receive(&grants, &id).is_err()
-                        || PrincipalRole::Agent.default_grants(&id).into_iter().any(|g| grants.add_grant(g).is_err()) {
-                        let _ = grants.revoke_all_for_principal(&id,&PrincipalId::root());
-                        break;
+            let grants = bus.grants();
+            let mut agents = BTreeMap::<PrincipalId, (PrincipalId, totem_core::GrantEpoch)>::new();
+            while let Some((owner, reply)) = rx.recv().await {
+                let epoch = grants.current_epoch(&owner);
+                let id = match agents.get(&owner) {
+                    Some((id, bound)) if *bound == epoch => {
+                        let _ = reply.send(id.clone());
+                        continue;
                     }
-                    agents.insert(owner.clone(),id);
+                    Some((id, _)) => {
+                        if grants.revoke_all_for_principal(id, &PrincipalId::root()).is_err() {
+                            continue;
+                        }
+                        id.clone()
+                    }
+                    None if agents.len() < 32 => {
+                        let Ok(id) = PrincipalId::new(format!("/local/stdio/{}", uuid::Uuid::now_v7())) else {
+                            continue;
+                        };
+                        grants.register_household(id.clone(), PrincipalRole::Agent);
+                        id
+                    }
+                    None => continue,
+                };
+                let ceiling = PrincipalRole::Agent.default_grants(&id);
+                if bus.delegate_household_agent(&owner, &id, &ceiling).is_err()
+                    || deny_setup_step_receive(grants, &id).is_err()
+                {
+                    let _ = grants.revoke_all_for_principal(&id, &PrincipalId::root());
+                    break;
                 }
-                if let Some(id) = agents.get(&owner) {
-                    let _ = reply.send(id.clone());
-                }
+                agents.insert(owner, (id.clone(), epoch));
+                let _ = reply.send(id);
             }
         });
         Self(tx)
     }
 
     async fn for_owner(&self, owner: PrincipalId) -> Option<PrincipalId> {
-        let (tx,rx) = tokio::sync::oneshot::channel();
-        self.0.try_send((owner,tx)).ok()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.try_send((owner, tx)).ok()?;
         rx.await.ok()
     }
 }
@@ -5977,7 +5995,7 @@ impl HttpAuthState {
 pub struct DaemonHttpAdapter {
     manifest: AdapterManifest,
     bind_addr: SocketAddr,
-    grants: Arc<GrantTable>,
+    bus: Arc<EventBus>,
     store: Arc<StateStore>,
     root_token_sha256: [u8; 32],
     ui: UiAssets,
@@ -6024,7 +6042,7 @@ impl DaemonHttpAdapter {
         Ok(Self {
             manifest,
             bind_addr,
-            grants: Arc::clone(bus.grants()),
+            bus,
             store,
             root_token_sha256,
             ui: UiAssets::None,
@@ -6097,10 +6115,10 @@ impl Adapter for DaemonHttpAdapter {
         // No bearer is ever issued to the developer. The normal HTTP gateway
         // exchanges the original credential on every request, including SSE.
         let dev_agent = self.bind_addr.ip().is_loopback()
-            .then(|| DevAgents::start(Arc::clone(&self.grants)));
+            .then(|| DevAgents::start(Arc::clone(&self.bus)));
         let auth_state = HttpAuthState {
             dev_agent,
-            grants: Arc::clone(&self.grants),
+            grants: Arc::clone(self.bus.grants()),
             store: Arc::clone(&self.store),
             root_token_sha256: self.root_token_sha256,
             access_records: Arc::default(),
@@ -6174,6 +6192,18 @@ async fn verify_principal_token(state: &HttpAuthState, bearer: &str) -> Option<P
         let _ = state
             .grants
             .revoke_all_for_principal(&record.principal, &PrincipalId::root());
+    }
+    // Role migration is a boot/first-use operation. Reinstalling defaults
+    // on each bearer exchange would undo a live grant revocation, including
+    // when deriving a more restricted child of this credential.
+    if !replaced && state.grants.household_role(&record.principal) == Some(record.role) {
+        if record.kind != record.role.principal_kind()
+            || record.subscriber_class != record.role.subscriber_class()
+            || state.grants.critical_rule(&record.principal) != Some(record.role.critical_rule())
+        {
+            return None;
+        }
+        return Some(record.principal);
     }
     let registered_as = state
         .grants
@@ -6267,6 +6297,9 @@ async fn authorize_request(
         let Some(agents) = state.dev_agent.as_ref() else { return unauthorized_response() };
         let epoch = state.grants.watch_epoch(&principal);
         let Some(agent) = agents.for_owner(principal).await else {return unauthorized_response()};
+        if !matches!(epoch.has_changed(), Ok(false)) {
+            return unauthorized_response();
+        }
         request.extensions_mut().insert(totem_server::ParentEpoch(epoch));
         agent
     } else {
