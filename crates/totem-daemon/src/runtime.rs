@@ -5927,6 +5927,15 @@ impl DevAgents {
             let grants = bus.grants();
             let mut agents = BTreeMap::<PrincipalId, (PrincipalId, totem_core::GrantEpoch)>::new();
             while let Some((owner, reply)) = rx.recv().await {
+                if agents.len() == 32 && !agents.contains_key(&owner) {
+                    agents.retain(|parent, (child, _)| {
+                        grants.has_any_grants(parent)
+                            || grants.revoke_all_for_principal(child, &PrincipalId::root()).is_err()
+                    });
+                }
+                if !grants.has_any_grants(&owner) {
+                    continue;
+                }
                 let epoch = grants.current_epoch(&owner);
                 let id = match agents.get(&owner) {
                     Some((id, bound)) if *bound == epoch => {
@@ -5953,7 +5962,7 @@ impl DevAgents {
                     || deny_setup_step_receive(grants, &id).is_err()
                 {
                     let _ = grants.revoke_all_for_principal(&id, &PrincipalId::root());
-                    break;
+                    continue;
                 }
                 agents.insert(owner, (id.clone(), epoch));
                 let _ = reply.send(id);
@@ -8149,6 +8158,35 @@ mod tests {
         );
         assert_eq!(first_schedule_matching("/adapters/clock/hourly", &schedules), None);
         assert_eq!(first_schedule_matching("/adapters/clock/**", &[]), None);
+    }
+
+    #[tokio::test]
+    async fn dev_delegation_survives_a_failed_owner_and_reclaims_revoked_slots() {
+        let bus = EventBus::new("local-delegation");
+        let agents = DevAgents::start(bus.clone());
+        let grants = bus.grants();
+        let invalid = PrincipalId::new("/principals/unknown").unwrap();
+        grants.register_household(invalid.clone(), PrincipalRole::Guest);
+        for grant in PrincipalRole::Guest.default_grants(&invalid) {
+            grants.add_grant(grant).unwrap();
+        }
+        assert!(agents.for_owner(invalid).await.is_none());
+        let mut owners = Vec::new();
+        for n in 0..33 {
+            let owner = PrincipalId::new(format!("/principals/member{n}")).unwrap();
+            grants.register_household(owner.clone(), PrincipalRole::Family);
+            for grant in PrincipalRole::Family.default_grants(&owner) {
+                grants.add_grant(grant).unwrap();
+            }
+            owners.push(owner);
+        }
+        for owner in &owners[..32] {
+            assert!(agents.for_owner(owner.clone()).await.is_some(), "{owner}");
+        }
+        assert!(agents.for_owner(owners[32].clone()).await.is_none());
+        grants.revoke_all_for_principal(&owners[0], &PrincipalId::root()).unwrap();
+        assert!(agents.for_owner(owners[32].clone()).await.is_some());
+        assert!(agents.for_owner(owners[0].clone()).await.is_none());
     }
 
     fn setup_step_denies(grants: &GrantTable, principal: &PrincipalId) -> usize {
