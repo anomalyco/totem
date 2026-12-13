@@ -1,0 +1,460 @@
+use super::*;
+
+impl McpServer {
+    /// Sends one routines-engine request and returns the answer's payload, or a tool error.
+    pub(super) async fn manage(&self, schema: &str, payload: Value, what: &str, caused_by: Option<Uuid>) -> Result<Value, Value> {
+        let (Ok(path), Ok(schema)) = (Path::new(ROUTINES_PATH), SchemaName::parse(schema)) else {
+            return Err(worker_stopped());
+        };
+        let unavailable = || {
+            tool_error(&json!({
+                "status": "routines_unavailable",
+                "message": format!("{what} are not available on this hub: its routines engine is not running."),
+            }))
+        };
+        match self.send_watching(SubmitRequestBody {
+            path,schema,payload,deadline_ms:30_000,caused_by:caused_by.map(EventId),
+        }, None, None).await {
+            Sent::Reply(reply) => match &reply.outcome.kind {
+                EventKind::Rejection { reason: RejectionReason::NoRoute, .. } => Err(unavailable()),
+                EventKind::Rejection { reason, .. } => Err(tool_error(&json!({
+                    "status": rejection_status(reason),
+                    "message": rejection_message(reason, what),
+                }))),
+                _ => {
+                    let payload = reply.outcome.payload.clone();
+                    if payload.get("ok").and_then(Value::as_bool) == Some(false) {
+                        return Err(tool_error(&json!({
+                            "status": "refused",
+                            "message": payload.get("error").and_then(Value::as_str).unwrap_or("The routines engine refused the request."),
+                        })));
+                    }
+                    Ok(payload)
+                }
+            },
+            Sent::Pending { approval_id } => Err(pending_result(approval_id, what)),
+            Sent::Denied => Err(denied_result(what)),
+            Sent::Failed(ClientError::Api { status: 400 | 404, code, .. })
+                if code == "unknown_path" || code == "unknown_device" =>
+            {
+                Err(unavailable())
+            }
+            Sent::Failed(err) => Err(self.client_err(&err)),
+            Sent::Stopped => Err(worker_stopped()),
+        }
+    }
+
+    pub(super) async fn exec_list_routines(&self, id: Value, args:Value) -> JsonRpcResponse {
+        let Ok(page) = serde_json::from_value::<discovery::ListPage>(args) else {
+            return JsonRpcResponse::err(id,ERR_INVALID_PARAMS,"Use an optional limit and cursor.",None);
+        };
+        let payload = match self.manage(ROUTINE_LIST, json!({}), "Routines",None).await {
+            Ok(payload) => payload,
+            Err(result) => return JsonRpcResponse::ok(id, result),
+        };
+        let list: Vec<Value> = payload
+            .get("flows")
+            .and_then(Value::as_array)
+            .map(|flows| {
+                flows
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "id": f.get("id"),
+                            "name": display_name(f),
+                            "on": f.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        JsonRpcResponse::ok(id, page.render("routines", list))
+    }
+
+    /// The scenes this assistant may see, and for each that sets a device no longer in the
+    /// hub, those devices' paths (by scene id).
+    async fn scenes(&self) -> Result<(Vec<Value>, Value), Value> {
+        let payload = self.manage(SCENE_LIST, json!({}), "Scenes",None).await?;
+        let scenes = payload
+            .get("scenes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok((scenes, payload.get("gone").cloned().unwrap_or(Value::Null)))
+    }
+
+    /// Names devices by path: the name the hub has for it now, else words from its path (a
+    /// device no longer in the hub has no name there).
+    async fn device_namer(&self) -> impl Fn(&str) -> String {
+        let inventory = self.index.read().await.unwrap_or_default();
+        move |path: &str| {
+            inventory.get(path)
+                .map(|device| device.name.clone())
+                .unwrap_or_else(|| name_from_path(path))
+        }
+    }
+
+    pub(super) async fn exec_list_scenes(&self, id: Value, args: Value) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SceneFilter {
+            room: Option<String>, #[serde(default)] include_members: bool,
+            cursor:Option<String>, limit:Option<u16>,
+        }
+        let Ok(filter) = serde_json::from_value::<SceneFilter>(args) else {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a room name and a boolean include_members.", None);
+        };
+        let inventory = match self.index.read().await {
+            Ok(list) => list,
+            Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
+        };
+        let (scenes, gone) = match self.scenes().await {
+            Ok(found) => found,
+            Err(result) => return JsonRpcResponse::ok(id, result),
+        };
+        let list: Vec<Value> = scenes
+            .iter()
+            .filter(|s| filter.room.as_deref().is_none_or(|room| {
+                s["entries"].as_array().into_iter().flatten().any(|entry|
+                    entry["target_path"].as_str().and_then(|p|inventory.get(p)).is_some_and(|d|
+                        [d.room.as_deref(), d.room_id.as_deref()].into_iter().flatten()
+                            .any(|r|find::normalize(r)==find::normalize(room))))
+            }))
+            .map(|s| {
+                let mut item = json!({
+                    "id": s.get("id"),
+                    "name": display_name(s),
+                    "devices": scene_devices(s),
+                });
+                if filter.include_members {
+                    item["members"] = Value::Array(s["entries"].as_array().into_iter().flatten().filter_map(|entry| {
+                        let device = inventory.get(entry["target_path"].as_str()?)?;
+                        Some(json!({"id":device.id,"name":device.name,"schema":entry["schema"],"settings":entry["payload"]}))
+                    }).collect());
+                }
+                let missing = gone_paths(&gone, s);
+                if !missing.is_empty() {
+                    let names: Vec<String> = missing.iter().map(|path| name_from_path(path)).collect();
+                    item["devices_no_longer_in_the_hub"] = json!(names);
+                    item["note"] = json!(format!(
+                        "{} of its devices {} no longer in the hub: {}. Activating it sets the rest.",
+                        names.len(),
+                        if names.len() == 1 { "is" } else { "are" },
+                        names.join(", ")
+                    ));
+                }
+                item
+            })
+            .collect();
+        let page = discovery::ListPage { cursor:filter.cursor, limit:filter.limit };
+        JsonRpcResponse::ok(id, page.render("scenes", list))
+    }
+
+    pub(super) async fn exec_activate_scene(&self, id: Value, args: Value) -> JsonRpcResponse {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Activation { scene: String, #[serde(default)] dry_run:bool, caused_by:Option<Uuid> }
+        let Ok(args) = serde_json::from_value::<Activation>(args) else {
+            return JsonRpcResponse::err(id, ERR_INVALID_PARAMS, "Use a scene name or id, optional dry_run and one event id.", None);
+        };
+        let wanted = find::normalize(&args.scene);
+        if wanted.is_empty() {
+            return JsonRpcResponse::ok(id,tool_error(&McpError::new(McpErrorCode::UnknownScene,
+                "Choose a scene by name or id.".into())));
+        }
+        let (scenes, _) = match self.scenes().await {
+            Ok(found) => found,
+            Err(result) => return JsonRpcResponse::ok(id, result),
+        };
+        let found: Vec<&Value> = scenes
+            .iter()
+            .filter(|s| {
+                find::normalize(&display_name(s)) == wanted
+                    || s.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|sid| find::normalize(sid) == wanted)
+            })
+            .collect();
+        let [scene] = found.as_slice() else {
+            let mut problem = McpError::new(McpErrorCode::UnknownScene,
+                "No single scene has that name. Call list_scenes to see them.".into());
+            problem.did_you_mean = scenes.iter()
+                .filter(|s|find::normalize(&display_name(s)).contains(&wanted))
+                .take(5).filter_map(|s|Some(discovery::CandidateSuggestion {
+                    id:s["id"].as_str()?.to_string(),label:echo(&display_name(s)),
+                })).collect();
+            return JsonRpcResponse::ok(id,tool_error(&problem));
+        };
+        let scene_id = scene.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let name = display_name(scene);
+        let what = format!("Activating the scene {name}");
+        if args.dry_run {
+            // Check this token's exact activation scope before asking the
+            // read-only directory operation to project the stored members.
+            let (Ok(path), Ok(schema)) = (Path::new(ROUTINES_PATH), SchemaName::parse(SCENE_ACTIVATE)) else {
+                return JsonRpcResponse::ok(id,worker_stopped());
+            };
+            let activation = SubmitRequestBody {
+                path,schema,payload:json!({"id":scene_id}),deadline_ms:30_000,
+                caused_by:args.caused_by.map(EventId),
+            };
+            match self.client.preview_request(&activation).await {
+                Err(err) => return JsonRpcResponse::ok(id,self.client_err(&err)),
+                Ok(plan) => match plan.admission(false) {
+                    Err(reason) => return JsonRpcResponse::ok(id,outcomes::refusal(reason,&plan,
+                        json!({"scene":scene_id}),&what,None)),
+                    Ok(true) => return JsonRpcResponse::ok(id,tool_ok(&json!({
+                        "outcome":ActionOutcome::DryRunPreview,"would_apply":[],
+                        "excluded":[{"scene":scene_id,"reason":"approval_required"}]
+                    }))),
+                    Ok(false) => {}
+                },
+            }
+            let reply = self.manage(SCENE_LIST,json!({"preview_activation":activation.payload}),&what,args.caused_by).await;
+            let result = match reply {
+                Err(problem) => problem,
+                Ok(data) => {
+                    let mut preview = data["preview"].clone();
+                    if preview["gate"]["gate"] != "allow" {
+                        tool_error(&json!({"outcome":ActionOutcome::Refused, "status":"denied",
+                            "reason":preview["gate"]["refusal"]["reason"], "message":"This scene cannot be activated."}))
+                    } else {
+                        preview["outcome"] = json!(ActionOutcome::DryRunPreview);
+                        preview["status"] = json!("preview");
+                        tool_ok(&preview)
+                    }
+                }
+            };
+            return JsonRpcResponse::ok(id,result);
+        }
+        match self
+            .manage(SCENE_ACTIVATE, json!({ "id": scene_id }), &what, args.caused_by)
+            .await
+        {
+            Ok(result) => {
+                let name_of = self.device_namer().await;
+                JsonRpcResponse::ok(id, scene_result(scene, &result, &name_of))
+            }
+            Err(result) => JsonRpcResponse::ok(id, result),
+        }
+    }
+}
+
+/// The name a routine or scene was saved with, or a calm title from its id. A routine saved
+/// before names were stored reads the way the app and `totem routines` show it
+/// (`flow-garage-motion` -> `Garage motion`).
+pub(super) fn display_name(item: &Value) -> String {
+    if let Some(name) = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        return name.to_owned();
+    }
+    let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+    if id.starts_with(totem_routines::routine_name::ROUTINE_ID_PREFIX) {
+        return totem_routines::routine_name::name_from_id(id);
+    }
+    let id = id
+        .strip_prefix("flow-")
+        .or_else(|| id.strip_prefix("scene-"))
+        .unwrap_or(id);
+    id.split(['-', '_', '.'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How many devices `scene` sets: a device kept as several settings (a switch held in the hub
+/// is kept as a switch and as itself) is one device.
+pub(super) fn scene_devices(scene: &Value) -> usize {
+    scene
+        .get("entries")
+        .and_then(Value::as_array)
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter_map(|entry| entry.get("target_path").and_then(Value::as_str))
+                .collect::<HashSet<_>>()
+                .len()
+        })
+}
+
+/// The paths `gone` (the routines engine's list, by scene id) names for `scene`.
+pub(super) fn gone_paths(gone: &Value, scene: &Value) -> Vec<String> {
+    scene
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| gone.get(id))
+        .and_then(Value::as_array)
+        .map(|paths| paths.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// A device's name from its path, for a device the hub no longer has:
+/// `/helpers/old-switch` -> `Old switch`.
+pub(super) fn name_from_path(path: &str) -> String {
+    let words = path.rsplit('/').next().unwrap_or(path).replace(['-', '_', '.'], " ");
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// Why a scene left a device out, in words for an assistant.
+pub(super) fn left_out_reason(reason: &str) -> String {
+    match reason.trim() {
+        "not allowed for the one who activated the scene" => {
+            "this assistant may not change it directly either".to_owned()
+        }
+        "" => "it did not take the setting".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// What activating `scene` did, device by device: which it set, which it left out and why,
+/// and which wait for a person's approval. `name_of` names a device by its path.
+pub(super) fn scene_result(scene: &Value, result: &Value, name_of: &dyn Fn(&str) -> String) -> Value {
+    let name = display_name(scene);
+    let count = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let paths = |key: &str| -> Vec<String> {
+        result
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    let (requested, confirmed) = (count("requested"), count("confirmed"));
+    let devices = scene_devices(scene).max(usize::from(requested > 0));
+
+    // Each device left out once, with every reason it gave.
+    fn leave_out(left_out: &mut Vec<(String, Vec<String>)>, path: &str, reason: String) {
+        match left_out.iter_mut().find(|(p, _)| p == path) {
+            Some((_, reasons)) => {
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
+            }
+            None => left_out.push((path.to_owned(), vec![reason])),
+        }
+    }
+    let mut left_out: Vec<(String, Vec<String>)> = Vec::new();
+    for path in paths("unresolved_paths") {
+        leave_out(&mut left_out, &path, "it is no longer in the hub".to_owned());
+    }
+    for refused in result.get("refused").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(path) = refused.get("path").and_then(Value::as_str) {
+            let reason = left_out_reason(refused.get("reason").and_then(Value::as_str).unwrap_or(""));
+            leave_out(&mut left_out, path, reason);
+        }
+    }
+    for path in paths("refused_paths") {
+        if !left_out.iter().any(|(p, _)| *p == path) {
+            leave_out(&mut left_out, &path, "it did not take the setting".to_owned());
+        }
+    }
+    for path in paths("no_answer_paths") {
+        let reason = "it did not answer in time, so it may or may not have changed".to_owned();
+        leave_out(&mut left_out, &path, reason);
+    }
+    for path in paths("not_sent_paths") {
+        leave_out(&mut left_out, &path, "the scene ran out of time before reaching it".to_owned());
+    }
+    let waiting: Vec<String> = paths("waiting_approval_paths")
+        .iter()
+        .filter(|path| !left_out.iter().any(|(p, _)| p == *path))
+        .map(|path| name_of(path))
+        .collect();
+    let named: Vec<Value> = left_out
+        .iter()
+        .map(|(path, reasons)| json!({ "device": name_of(path), "reason": reasons.join("; ") }))
+        .collect();
+    let left_out_words = left_out
+        .iter()
+        .map(|(path, reasons)| format!("{} ({})", name_of(path), reasons.join("; ")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let waiting_words = if waiting.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Waiting for a person's approval: {}. Do not ask again; only a person can allow it.",
+            waiting.join(", ")
+        )
+    };
+    // Settings were left out even when no device is named for them.
+    let unnamed = left_out.is_empty() && confirmed + waiting.len() as u64 > 0 && confirmed + (waiting.len() as u64) < requested;
+    let not_confirmed = if unnamed { 1 } else { left_out.len() }.min(devices);
+    let plural = |n: usize| if n == 1 { "device" } else { "devices" };
+    let (status, message) = if requested == 0 && left_out.is_empty() {
+        (
+            "nothing_changed",
+            format!("Nothing was changed: none of the devices in {name} could be reached."),
+        )
+    } else if confirmed == 0 && waiting.is_empty() {
+        let why = if left_out_words.is_empty() {
+            "no device in it confirmed the change".to_owned()
+        } else {
+            format!("every device was left out: {left_out_words}")
+        };
+        ("nothing_changed", format!("Nothing was changed by {name}: {why}."))
+    } else if left_out.is_empty() && !unnamed {
+        let status = if waiting.is_empty() { "ok" } else { "pending_approval" };
+        (status, format!("Activated {name}: {devices} {} set.{waiting_words}", plural(devices)))
+    } else {
+        let which = if left_out_words.is_empty() {
+            "did not confirm every setting".to_owned()
+        } else {
+            format!("did not change: {left_out_words}")
+        };
+        (
+            "partly_done",
+            format!(
+                "{name} was only partly activated: {not_confirmed} of its {devices} {} {which}.{waiting_words}",
+                plural(devices)
+            ),
+        )
+    };
+    let mut body = json!({
+        "status": status,
+        "message": message,
+        "devices": devices,
+        "devices_not_confirmed": not_confirmed,
+        "outcome":match status {
+            "ok" => ActionOutcome::Applied,
+            "pending_approval" => ActionOutcome::ApprovalRequired,
+            "partly_done" => ActionOutcome::Partial,
+            _ => ActionOutcome::Refused,
+        },
+        "applied": paths("confirmed_paths").iter().map(|path|json!({"path":path,"device":name_of(path)})).collect::<Vec<_>>(),
+        "excluded": named,
+        "settings": {
+            "requested": requested,
+            "confirmed": confirmed,
+            "rejected": count("rejected"),
+            "no_answer": count("no_answer"),
+            "not_sent": count("not_sent"),
+        },
+    });
+    if !named.is_empty() {
+        body["left_out"] = json!(named);
+    }
+    if !waiting.is_empty() {
+        body["waiting_for_approval"] = json!(waiting);
+    }
+    if confirmed == 0 && waiting.is_empty() {
+        tool_error(&body)
+    } else {
+        tool_ok(&body)
+    }
+}
