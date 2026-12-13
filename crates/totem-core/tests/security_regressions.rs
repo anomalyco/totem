@@ -4377,6 +4377,27 @@ async fn protected_load_needs_a_clean_explicit_ask_and_single_owner_consent() {
     assert!(matches!(waiting.await.unwrap().kind, EventKind::Response { .. }));
     assert_ne!(bus.state_revision(id), preview.revision);
 
+    // Even an ordinary report while the owner is deciding invalidates the
+    // exact revision reviewed. A decision cannot cross that boundary.
+    while device.try_recv().is_some() {}
+    let mut held = std::pin::pin!(session.request_approval(change(), "Defrost again".into()));
+    let notice = tokio::select! {
+        result = &mut held => panic!("no approval: {result:?}"),
+        raised = asks.recv() => raised.unwrap(),
+    };
+    let ask: GrantAskPayload = serde_json::from_value(notice.event.payload).unwrap();
+    bus.emit(Event::fact(id, path.clone(), command.clone(), json!({"on":true}),
+        owner.clone(), Origin::Human)).unwrap();
+    bus.submit_approval(&owner, GrantApprovalPayload {
+        approval_id:ask.approval_id, correlation_id:ask.correlation_id,
+        payload_hash:ask.payload_hash, expires_at:ask.expires_at, approved:true, reason:None,
+    }).unwrap();
+    assert!(matches!(held.await.unwrap().kind, EventKind::Rejection { reason: RejectionReason::Denied { detail }, .. }
+        if detail == PolicyRefusal::RevisionConflict.to_string()));
+    while let Some(sent) = device.try_recv() {
+        assert!(!matches!(sent.event.kind, EventKind::Request { .. }));
+    }
+
     bus.protect_load(id, false).unwrap();
     let expected = session.preview(change()).unwrap().revision;
     bus.emit(Event::fact(id, path.clone(), command.clone(), json!({"on":true}), owner.clone(), Origin::Human)).unwrap();

@@ -724,7 +724,7 @@ impl PrincipalSession {
     /// Suspend the exact change for an owner. This never sends an Allow directly.
     pub async fn request_approval(&self, event: Event, reason: String) -> Result<Event, CoreError> {
         crate::safety::validate_reason(&reason)?;
-        self.bus.submit_request(self.bind_request(event)?, false, Some(reason), None).await.map(|result| result.outcome)
+        self.bus.submit_request(self.bind_request(event)?, false, Some((reason, &self.token)), None).await.map(|result| result.outcome)
     }
 
     /// An undo receipt exists only once the target has confirmed the exact

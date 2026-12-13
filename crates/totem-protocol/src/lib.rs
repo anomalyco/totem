@@ -395,6 +395,27 @@ fn default_deadline_ms() -> u64 {
     5_000
 }
 
+/// Queue the exact change for an administrator. A request never grants permission.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestApproval {
+    pub device_id: Uuid,
+    pub request: SubmitRequestBody,
+    pub reason: String,
+}
+
+/// Public reference only. The fields used to sign a decision stay in the owner's queue.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApprovalTicket {
+    pub approval_id: Uuid,
+    pub device_id: Uuid,
+    pub requested_by: String,
+    pub requested_change: String,
+    pub reason: String,
+    pub expires_at_ms: i64,
+    pub hazard: safety::HazardClass,
+}
+
 /// Response body for `POST /v1/requests` containing either the adapter's `Response`
 /// or the bus's synthetic `Rejection` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -675,6 +696,16 @@ mod openapi_paths {
     pub fn preview_request() {}
 
     #[utoipa::path(
+        post, path = "/v1/approvals", tag = "requests",
+        request_body = RequestApproval, security(("bearer_capability" = [])),
+        responses(
+            (status = 202, description = "Change waiting for an administrator", body = ApprovalTicket),
+            (status = 403, description = "This change cannot be queued", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn request_approval() {}
+
+    #[utoipa::path(
         put, path = "/v1/devices/{id}/protected-load", tag = "home",
         params(("id" = Uuid, Path, description = "The device UUID")),
         request_body = SetProtectedLoad, security(("bearer_capability" = [])),
@@ -789,6 +820,7 @@ impl Modify for BearerSecurityAddon {
         openapi_paths::emit_event,
         openapi_paths::submit_request,
         openapi_paths::preview_request,
+        openapi_paths::request_approval,
         openapi_paths::set_protected_load,
         openapi_paths::list_paths,
         openapi_paths::list_schemas,
@@ -850,6 +882,8 @@ impl Modify for BearerSecurityAddon {
         EmitEventRequest,
         EmitEventResponse,
         SubmitRequestBody,
+        RequestApproval,
+        ApprovalTicket,
         RequestResponse,
         PathsResponse,
         SchemasResponse,

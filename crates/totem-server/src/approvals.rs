@@ -131,6 +131,10 @@ impl ApprovalIndex {
         self.entries.retain(|entry| entry.ask.expires_at > now);
     }
 
+    pub(crate) fn for_request(&self, id: totem_core::EventId) -> Option<TrackedAsk> {
+        self.entries.iter().rev().find(|entry| entry.ask.request_event_id == id).cloned()
+    }
+
     /// Remembered asks, oldest first.
     pub fn tracked(&self) -> Vec<TrackedAsk> {
         self.entries.iter().cloned().collect()
@@ -490,6 +494,7 @@ pub fn to_pending_approval(tracked: &TrackedAsk, payload: Option<&Value>) -> Pen
                 "Part of the scene {name}, activated by {}.",
                 requester_text(&ask.principal)
             ),
+            None if ask.explicit => ask.reason.clone(),
             None => reason_text(&ask.reason),
         },
         created_ms: tracked.announced_at.timestamp_millis(),
@@ -528,6 +533,7 @@ mod tests {
             path: Path::new(path).unwrap(),
             schema: SchemaName::parse("lock.request@1").unwrap(),
             request_event_id: EventId(id),
+            explicit: false,
             reason: "grant requires explicit human approval".to_owned(),
         }
     }

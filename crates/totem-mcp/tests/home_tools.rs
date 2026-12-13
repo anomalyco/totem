@@ -499,3 +499,56 @@ async fn health_digest_and_issues_use_only_visible_telemetry() {
     let (_,detail) = call(&assistant,"get_device",json!({"device":"/home/hall/relay"})).await;
     assert_eq!(detail["health"]["lqi"],24);
 }
+
+#[tokio::test]
+async fn explicit_ticket_survives_disconnect_and_rechecks_the_change_for_an_admin() {
+    let mut home = start_home().await;
+    let agent = home.assistant(GrantEffect::Allow);
+    let person = home.person();
+    let args = json!({"device":LAMP,"action":"turn_on","reason":"Defrost finished"});
+    assert!(call(&agent,"request_approval",args.clone()).await.0);
+    home.bus.protect_load(home.lamp,true).unwrap();
+    for invalid in [
+        json!({"device":LAMP,"action":"turn_on"}),
+        json!({"device":LAMP,"action":"turn_on","reason":"  "}),
+        json!({"device":LAMP,"action":"turn_on","reason":"a\nb"}),
+        json!({"device":LAMP,"action":"turn_on","reason":"a","caused_by":[uuid::Uuid::now_v7()]}),
+        json!({"device":DOOR,"action":"unlock","reason":"a"}),
+    ] {
+        assert!(call(&agent,"request_approval",invalid).await.0);
+    }
+    assert_eq!(home.bus.pending_ask_count(),0);
+    let (failed, ticket) = call(&agent,"request_approval",args.clone()).await;
+    assert!(!failed,"{ticket}");
+    assert_eq!(ticket["status"],"pending");
+    assert_eq!(ticket["device_id"],json!(home.lamp.id));
+    assert_eq!(ticket["reason"],args["reason"]);
+    for secret in ["correlation_id","payload_hash","\"payload\""] {
+        assert!(!ticket.to_string().contains(secret));
+    }
+    assert!(call(&agent,"request_approval",args.clone()).await.0);
+    assert_eq!(home.bus.pending_ask_count(),1);
+    let waiting = person.list_approvals().await.unwrap().approvals.remove(0);
+    assert_eq!(ticket["approval_id"],json!(waiting.id));
+    assert_eq!(waiting.reason,"Defrost finished");
+    assert!((299_000..=300_000).contains(&(waiting.expires_ms-waiting.created_ms)));
+    let grants = home.bus.grants();
+    let other = PrincipalId::new("/principals/other").unwrap();
+    grants.register_principal(other.clone(),totem_core::PrincipalKind::Human,SubscriberClass::Standard);
+    grants.set_critical_rule(other.clone(),totem_core::CriticalRule::Owner);
+    grants.add_grant(grant(&other,BusAction::Approve,GrantTarget::Thing(home.lamp),GrantEffect::Allow)).unwrap();
+    let token = grants.mint_stream_token(&other,GrantTarget::PathGlob(PathGlob::any()),SchemaPattern::Any,600).unwrap();
+    let other = TotemClient::new(&home.url,Some(token.encode_bearer().unwrap())).unwrap();
+    assert!(other.answer_approval(&waiting,true,None).await.is_err());
+    assert!(home.received.try_recv().is_err());
+    person.answer_approval(&waiting,false,None).await.unwrap();
+    assert!(person.answer_approval(&waiting,true,None).await.is_err());
+    let (failed,ticket) = call(&agent,"request_approval",args).await;
+    assert!(!failed,"{ticket}");
+    drop(agent);
+    let waiting = person.list_approvals().await.unwrap().approvals.remove(0);
+    person.answer_approval(&waiting,true,None).await.unwrap();
+    assert_eq!(next_request(&mut home).await,(LAMP.into(),json!({"on":true}),Origin::LlmDerived));
+    assert!(person.answer_approval(&waiting,true,None).await.is_err());
+    assert!(home.received.try_recv().is_err());
+}

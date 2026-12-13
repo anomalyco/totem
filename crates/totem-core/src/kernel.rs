@@ -3583,6 +3583,7 @@ pub fn build_ask_payload(
     now: DateTime<Utc>,
     deadline_ms: u64,
     reason: &str,
+    explicit: bool,
 ) -> GrantAskPayload {
     GrantAskPayload {
         approval_id,
@@ -3594,6 +3595,7 @@ pub fn build_ask_payload(
         path: event.path.clone(),
         schema: event.schema.clone(),
         request_event_id: event.id,
+        explicit,
         reason: reason.to_string(),
     }
 }
@@ -3828,6 +3830,7 @@ pub fn check_pending_ask_cap(
 pub struct ApprovalInputs<'a> {
     pub approver: &'a PrincipalId,
     pub approver_kind: PrincipalKind,
+    pub approver_role: Option<crate::household::PrincipalRole>,
     pub approver_class: SubscriberClass,
     /// The `caused_by` parent the approval claims, if any.
     pub caused_by: Option<EventId>,
@@ -3883,6 +3886,12 @@ pub fn authorize_approval<E: GrantEvaluator + ?Sized>(
     let ask_snapshot = inputs
         .ask
         .ok_or(CoreError::ApprovalNotFound(approval.approval_id))?;
+
+    if ask_snapshot.explicit && !inputs.approver.is_root()
+        && inputs.approver_role != Some(crate::household::PrincipalRole::Admin)
+    {
+        return Err(CoreError::Denied("Only a household administrator can decide this request.".into()));
+    }
 
     // C3: Approver MUST NOT equal the requester.
     if inputs.approver == &ask_snapshot.principal {
@@ -3976,7 +3985,7 @@ pub fn verify_approval_binding(
         });
     }
 
-    if now > ask.expires_at || now > approval.expires_at {
+    if now >= ask.expires_at || now >= approval.expires_at {
         return Err(ApprovalBindingError {
             error: CoreError::InvalidApproval {
                 approval_id: approval.approval_id,
@@ -4245,6 +4254,7 @@ pub struct PendingRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingAsk {
     pub hazard: HazardClass,
+    pub revision: crate::safety::StateRevision,
     pub ask: GrantAskPayload,
     /// Whose per-principal request cap the resumed request counts against.
     pub charged_to: PrincipalId,
@@ -4673,7 +4683,7 @@ impl KernelState {
         let expired_asks: Vec<Uuid> = self
             .pending_asks
             .iter()
-            .filter(|(id, entry)| now > entry.ask.expires_at && Some(**id) != skip_approval)
+            .filter(|(id, entry)| now >= entry.ask.expires_at && Some(**id) != skip_approval)
             .map(|(id, _)| *id)
             .collect();
         for approval_id in expired_asks {
@@ -5018,6 +5028,7 @@ impl KernelState {
                 return Ok(());
             }
             Ok(true) => {
+                let explicit = approval_reason.is_some();
                 let reason = approval_reason.unwrap_or_else(|| match decision {
                     GrantDecision::Ask { reason, .. } => reason.to_string(),
                     _ => "The owner must approve this protected change.".to_string(),
@@ -5031,6 +5042,7 @@ impl KernelState {
                     now,
                     deadline_ms,
                     &reason,
+                    explicit,
                 );
 
                 if same_change_waiting(self.pending_asks.values().map(|entry| &entry.ask), &ask) {
@@ -5054,6 +5066,7 @@ impl KernelState {
                     approval_id,
                     PendingAsk {
                         hazard: plan.hazard,
+                        revision: plan.revision,
                         ask: ask.clone(),
                         charged_to: charged_to.clone(),
                         request: event.clone(),
@@ -5296,6 +5309,10 @@ impl KernelState {
             thing_mounted_at: self.paths.mounted_at(event.thing_id, &event.path), now,
         }, &event);
         let plan = self.actuation(&event, &schema_desc, &decision, &rate_limits, now);
+        if pending.ask.explicit && plan.revision != pending.revision {
+            self.emit_rejection(&event, correlation_id, crate::safety::PolicyRefusal::RevisionConflict.rejection(), now, effects);
+            return;
+        }
         if let Err(refusal) = plan.readmit(Some(pending.hazard)) {
             self.emit_rejection(&event, correlation_id, refusal.rejection(), now, effects);
             return;
@@ -5354,6 +5371,7 @@ impl KernelState {
             ApprovalInputs {
                 approver: &approver,
                 approver_kind,
+                approver_role: self.grants.household_role(&approver),
                 approver_class,
                 caused_by,
                 parent,

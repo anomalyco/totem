@@ -204,7 +204,7 @@ impl McpServer {
         (device_words(path), kind_of_schema(schema.as_str()))
     }
 
-    pub(super) async fn exec_control_device(&self, id: Value, args: Value) -> JsonRpcResponse {
+    pub(super) async fn exec_control_device(&self, id: Value, args: Value, approval: Option<String>) -> JsonRpcResponse {
         let parsed: ControlToolArgs = match serde_json::from_value(args.clone()) {
             Ok(a) => a,
             Err(_) => {
@@ -288,6 +288,25 @@ impl McpServer {
             request.payload["dry_run"] = json!(parsed.dry_run);
         }
         let device_json = json!({ "id": device.id, "name": device.name, "room": device.room });
+        if let Some(reason) = approval {
+            if plan.is_toggle() {
+                return JsonRpcResponse::ok(id,tool_error(&json!({"status":"invalid_arguments",
+                    "message":"Ask for an exact setting, such as turn_on or turn_off."})));
+            }
+            let body = totem_protocol::RequestApproval { device_id: device.id, request, reason };
+            let result = match self.client.request_approval(&body).await {
+                Ok(ticket) => {
+                    let mut ticket = json!(ticket);
+                    ticket["status"] = json!("pending");
+                    ticket["device_name"] = json!(device.name);
+                    ticket["room"] = json!(device.room);
+                    tool_ok(&ticket)
+                }
+                Err(ClientError::Api { code, .. }) if code == "device_replaced" => self.device_replaced().await,
+                Err(error) => self.client_err(&error),
+            };
+            return JsonRpcResponse::ok(id,result);
+        }
         if parsed.dry_run && !plan.is_toggle() {
             let result = match self.client.preview_request(&request).await {
                 Ok(gate) if gate.revision.thing_id.id == device.id => {

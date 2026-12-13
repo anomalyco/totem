@@ -613,6 +613,12 @@ impl TotemClient {
         self.parse_json_response(resp).await
     }
 
+    /// Leave a change with the hub for an administrator to decide.
+    pub async fn request_approval(&self, body: &totem_protocol::RequestApproval)
+        -> Result<totem_protocol::ApprovalTicket, ClientError> {
+        self.post_json("/v1/approvals", body).await
+    }
+
     /// Calls `POST /v1/approvals/{approval_id}`.
     pub async fn approve(
         &self,

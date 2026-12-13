@@ -219,6 +219,7 @@ impl ActuationPlan {
             ActionGate::Ask { explicit: true, .. } if !explicit => {
                 Err(PolicyRefusal::ProtectedLoadRequiresApproval)
             }
+            ActionGate::Ask { explicit: false, .. } if explicit => Err(PolicyRefusal::GrantDenied),
             ActionGate::Ask { .. } => Ok(true),
             ActionGate::Allow if explicit => Err(PolicyRefusal::GrantDenied),
             ActionGate::Allow => Ok(false),
@@ -658,7 +659,7 @@ impl SafetyState {
     }
 }
 
-pub(crate) fn validate_reason(reason: &str) -> Result<(), CoreError> {
+pub fn validate_reason(reason: &str) -> Result<(), CoreError> {
     if reason.trim().is_empty() || reason.len() > 512 || reason.chars().any(char::is_control) {
         return Err(CoreError::Denied(
             "provide a short, single-line reason for approval".into(),

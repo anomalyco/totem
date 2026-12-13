@@ -35,6 +35,9 @@ impl McpServer {
                     "seconds":{"type":"integer","minimum":control::MIN_IDENTIFY_SECS,
                         "maximum":control::MAX_IDENTIFY_SECS,"default":control::DEFAULT_IDENTIFY_SECS}
                 }}}),
+            json!({"name":"request_approval","description":"Ask an administrator for a protected change. Give a reason.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["device","action","reason"],
+                    "properties":{"device":string,"action":string,"value":{"type":"number"},"option":string,"reason":string,"caused_by":cause}}}),
             json!({"name":"list_routines","description":"List routines and drafts.",
                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"cursor":string,"limit":{"type":"integer"},
                     "lifecycle":{"enum":["active","paused","shadow","pending_approval"]}}}}),
@@ -150,7 +153,7 @@ impl McpServer {
         }
         // The hub tracks one immediate parent. Never silently discard a second
         // cause, or turn an invalid parent into an untainted root request.
-        if matches!(call.name.as_str(), "activate_scene" | "control_device" | "propose_routine") {
+        if matches!(call.name.as_str(), "activate_scene" | "control_device" | "request_approval" | "propose_routine") {
             if let Some(Value::Array(causes)) = args.get_mut("caused_by") {
                 if causes.len() != 1 {
                     return JsonRpcResponse::ok(id,tool_error(&json!({"status":"invalid_arguments",
@@ -185,7 +188,19 @@ impl McpServer {
                 Ok(resp) => JsonRpcResponse::ok(id, tool_ok(&resp)),
                 Err(err) => JsonRpcResponse::ok(id, self.client_err(&err)),
             },
-            "control_device" => self.exec_control_device(id, args).await,
+            "control_device" => self.exec_control_device(id, args, None).await,
+            "request_approval" => {
+                let reason = args.as_object_mut().and_then(|m| m.remove("reason"));
+                let Some(Value::String(reason)) = reason else {
+                    return JsonRpcResponse::ok(id, tool_error(&json!({"status":"invalid_arguments","message":"Give the administrator a reason."})));
+                };
+                if totem_core::safety::validate_reason(&reason).is_err()
+                    || ["dry_run","idempotency_key","color","seconds"].iter().any(|field| args.get(field).is_some())
+                {
+                    return JsonRpcResponse::ok(id, tool_error(&json!({"status":"invalid_arguments","message":"Use a short single-line reason and an exact change."})));
+                }
+                self.exec_control_device(id, args, Some(reason)).await
+            }
             "simulate_routine" | "get_routine" | "propose_routine" | "explain_causality" => self.exec_replay(id,name,args).await,
             "list_routines" => self.exec_list_routines(id,args).await,
             "list_scenes" => self.exec_list_scenes(id, args).await,

@@ -972,7 +972,7 @@ impl EventBus {
                 }
             }
             ActionGate::Ask { ttl_ms, .. } => {
-                let candidate = kernel::build_ask_payload(Uuid::nil(), &event, correlation, now, ttl_ms, "");
+                let candidate = kernel::build_ask_payload(Uuid::nil(), &event, correlation, now, ttl_ms, "", false);
                 let pending = self.pending_asks.read();
                 if kernel::same_change_waiting(pending.values().map(|entry| &entry.ask), &candidate) {
                     return Err(CoreError::Denied(kernel::ALREADY_WAITING_FOR_APPROVAL.into()));
@@ -1122,7 +1122,7 @@ impl EventBus {
     }
 
     pub(crate) async fn submit_request(&self, mut event: Event, for_caller: bool,
-        approval_reason: Option<String>, expected: Option<StateRevision>) -> Result<Submission, CoreError> {
+        approval: Option<(String, &crate::StreamCapabilityToken)>, mut expected: Option<StateRevision>) -> Result<Submission, CoreError> {
         let request_schema = self.schemas.get_arc(&event.schema);
         let request_resolved = self.paths.resolve(&event.path);
         let schema_desc = kernel::validate_request_shape(&mut event, request_schema, request_resolved)?;
@@ -1159,7 +1159,7 @@ impl EventBus {
                 Err(other) => return Ok(self.emit_synthetic_rejection(&event, correlation_id,
                     RejectionReason::Denied { detail: other.to_string() })),
             };
-        match plan.admission(approval_reason.is_some()) {
+        match plan.admission(approval.is_some()) {
             Ok(false) => {}
             Err(refusal) => {
                 let rejection = match decision {
@@ -1171,7 +1171,8 @@ impl EventBus {
                 return Ok(result);
             }
             Ok(true) => {
-                let reason = approval_reason.unwrap_or_else(|| match decision {
+                let (reason, token) = approval.unzip();
+                let reason = reason.unwrap_or_else(|| match decision {
                     GrantDecision::Ask { reason, .. } => reason.to_string(),
                     _ => "The owner must approve this protected change.".to_string(),
                 });
@@ -1183,6 +1184,7 @@ impl EventBus {
                     now,
                     deadline_ms,
                     &reason,
+                    token.is_some(),
                 );
 
                 let (ask_tx, ask_rx) = oneshot::channel();
@@ -1227,6 +1229,10 @@ impl EventBus {
                 let remaining = total_deadline.saturating_sub(start.elapsed());
                 match tokio::time::timeout(remaining, ask_rx).await {
                     Ok(Ok(AskOutcome::Approved)) => {
+                        if let Some(token) = token {
+                            self.grants.verify_stream_token_for(token, event.thing_id, &event.path, &event.schema)?;
+                            expected = Some(plan.revision);
+                        }
                         // M5: Re-verify path binding AND re-evaluate grants after Ask approval.
                         // The emitter's class is re-read here, so the re-check sees the live
                         // registration rather than a pre-wait snapshot.
@@ -1452,6 +1458,7 @@ impl EventBus {
             ApprovalInputs {
                 approver,
                 approver_kind,
+                approver_role: self.grants.household_role(approver),
                 approver_class: kernel::principal_subscriber_class(approver_class),
                 caused_by,
                 parent,

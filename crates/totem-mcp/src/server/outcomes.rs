@@ -87,7 +87,7 @@ pub(super) fn refusal(
         }
         ProtectedLoadRequiresApproval => {
             body["message"] = json!(format!("{doing} requires separate owner approval."));
-            body["next_action"] = json!({"hint":"Ask the owner to review this protected load."});
+            body["next_action"] = json!({"tool":"request_approval","hint":"Ask the owner to review this protected load."});
             tool_ok(&body)
         }
         ValueOutOfRange => {

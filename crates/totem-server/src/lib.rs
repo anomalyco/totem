@@ -247,6 +247,7 @@ struct ApprovalActor {
 }
 
 enum ApprovalCmd {
+    Request(Box<ApprovalJob>),
     Track(CorrelationId, serde_json::Value),
     Untrack(CorrelationId),
     Refresh(chrono::DateTime<Utc>, oneshot::Sender<()>),
@@ -259,6 +260,7 @@ impl ApprovalActor {
         let (published, index) = watch::channel(Arc::new(ApprovalIndex::new()));
         let task = tokio::spawn(async move {
             use ApprovalCmd::*;
+            let mut held = tokio::task::JoinSet::new();
             let observe = |sub: &Subscription, event: Event| {
                 if sub.is_lagged() {
                     tracing::warn!(schema = %event.schema, dropped = sub.dropped_count(),
@@ -276,10 +278,18 @@ impl ApprovalActor {
             };
             loop {
                 tokio::select! {
+                    Some(_) = held.join_next(), if !held.is_empty() => {}
                     Some(d) = routines.recv() => observe(&routines, d.event),
                     Some(d) = asks.recv() => observe(&asks, d.event),
                     command = rx.recv() => match command {
                         None => break,
+                        Some(Request(job)) => {
+                            if held.len() >= approvals::MAX_TRACKED_APPROVALS {
+                                let _ = job.reply.send(Err(approval_busy()));
+                            } else {
+                                held.spawn(job.run(published.subscribe()));
+                            }
+                        }
                         Some(Track(id, payload)) => published.send_modify(|i| {
                             Arc::make_mut(i).in_flight.insert(id, payload);
                         }),
@@ -418,7 +428,7 @@ fn build_router_inner(
         .route("/v1/integrations", get(handle_list_integrations))
         .route("/v1/devices", get(handle_list_devices))
         .route("/v1/rooms", get(handle_list_rooms))
-        .route("/v1/approvals", get(handle_list_approvals))
+        .route("/v1/approvals", get(handle_list_approvals).post(handle_request_approval))
         .route("/v1/approvals/{id}", post(handle_submit_approval))
         .merge(integration_admin::routes())
         .merge(rooms::routes())
@@ -1298,6 +1308,92 @@ async fn handle_list_rooms(
         not_loaded,
         notes,
     }))
+}
+
+struct ApprovalJob {
+    session: PrincipalSession,
+    event: Event,
+    reason: String,
+    hazard: totem_core::safety::HazardClass,
+    reply: oneshot::Sender<Result<totem_protocol::ApprovalTicket, ApiError>>,
+}
+
+fn approval_busy() -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "The hub could not queue this request.")
+}
+
+impl ApprovalJob {
+    /// The actor owns the suspended request, including after the client disconnects.
+    /// A ticket is returned only for this exact admission, never an earlier identical ask.
+    async fn run(self, mut index: watch::Receiver<Arc<ApprovalIndex>>) {
+        let id = self.event.id;
+        let request = self.session.request_approval(self.event, self.reason);
+        tokio::pin!(request);
+        let announced = async {
+            loop {
+                index.changed().await.ok()?;
+                let found = index.borrow().for_request(id);
+                if let Some(entry) = found {
+                    return Some(entry);
+                }
+            }
+        };
+        let entry = tokio::select! {
+            result = &mut request => {
+                let error = result.err().map(ApiError::from_core).unwrap_or_else(||
+                    ApiError::new(StatusCode::FORBIDDEN,"not_allowed","This change cannot be queued."));
+                let _ = self.reply.send(Err(error));
+                return;
+            }
+            result = tokio::time::timeout(std::time::Duration::from_secs(5), announced) => result.ok().flatten(),
+        };
+        let ticket = entry.and_then(|entry| {
+            let ask = &entry.ask;
+            let payload = self.session.pending_ask_payload(ask.approval_id).ok()??;
+            let pending = approvals::to_pending_approval(&entry, Some(&payload));
+            Some(totem_protocol::ApprovalTicket {
+                approval_id: pending.id,
+                device_id: ask.thing_id.id,
+                requested_by: pending.requested_by,
+                requested_change: pending.change?,
+                reason: pending.reason,
+                expires_at_ms: pending.expires_ms,
+                hazard: self.hazard,
+            })
+        });
+        let Some(ticket) = ticket else {
+            let _ = self.reply.send(Err(approval_busy()));
+            return;
+        };
+        let _ = self.reply.send(Ok(ticket));
+        if let Err(error) = request.await {
+            tracing::debug!(%error, "held change could not be released");
+        }
+    }
+}
+
+async fn handle_request_approval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(mut body): ApiJson<totem_protocol::RequestApproval>,
+) -> Result<(StatusCode, Json<totem_protocol::ApprovalTicket>), ApiError> {
+    let session = authenticate(&state, &headers)?;
+    if !session.is_household_agent() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "not_allowed", "An assistant account is required."));
+    }
+    body.request.deadline_ms = 300_000;
+    let event = request_event(&session, body.request)?;
+    if event.thing_id.id != body.device_id {
+        return Err(ApiError::new(StatusCode::CONFLICT, "device_replaced", "Refresh the device directory."));
+    }
+    let plan = session.preview(event.clone()).map_err(ApiError::from_core)?;
+    if plan.admission(true).is_err() {
+        return Err(ApiError::new(StatusCode::FORBIDDEN,"not_allowed","This change cannot be queued."));
+    }
+    let (reply, ready) = oneshot::channel();
+    let job = ApprovalJob { session, event, reason: body.reason, hazard: plan.hazard, reply };
+    state.approvals.commands.try_send(ApprovalCmd::Request(Box::new(job))).map_err(|_| approval_busy())?;
+    Ok((StatusCode::ACCEPTED, Json(ready.await.map_err(ApiError::internal)??)))
 }
 
 async fn handle_list_approvals(

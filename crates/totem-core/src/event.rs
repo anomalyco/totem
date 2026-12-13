@@ -385,6 +385,9 @@ pub struct GrantAskPayload {
     pub path: Path,
     pub schema: SchemaName,
     pub request_event_id: EventId,
+    /// A protected-load request with the requester's own explanation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit: bool,
     pub reason: String,
 }
 
