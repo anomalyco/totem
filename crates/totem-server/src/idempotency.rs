@@ -9,7 +9,7 @@ use tokio::{
     time::Instant,
 };
 use totem_core::{
-    compute_request_payload_hash, Event, GrantEpoch, PrincipalId, PrincipalSession, RouteFilter,
+    compute_request_payload_hash, Event, EventId, GrantEpoch, PrincipalId, PrincipalSession, RouteFilter,
 };
 use totem_protocol::RequestResponse;
 
@@ -25,7 +25,7 @@ type Answer = Result<Json<RequestResponse>, ApiError>;
 
 pub(super) enum Decision {
     Submit(Claim),
-    Replay(Box<Answer>),
+    Replay(EventId, Box<Answer>),
 }
 use Decision::{Replay, Submit};
 
@@ -39,16 +39,18 @@ struct Binding {
 enum Command {
     Begin(
         Key,
+        EventId,
         Binding,
         mpsc::OwnedPermit<Command>,
         oneshot::Sender<Result<Decision, ApiError>>,
     ),
-    Finish(Key, Answer),
+    Finish(Key, Box<Answer>),
 }
 
 struct Entry {
+    request: EventId,
     binding: Binding,
-    reply: Option<(Instant, Answer)>,
+    reply: Option<(Instant, Box<Answer>)>,
 }
 
 #[derive(Clone)]
@@ -78,7 +80,7 @@ impl Ledger {
                     }
                 };
                 match command {
-                    Command::Begin(key, binding, permit, ack) => {
+                    Command::Begin(key, request, binding, permit, ack) => {
                         // The ticker is for idle periods. Admission must account
                         // for all expired keys, including a full principal quota.
                         prune(&mut entries, Instant::now());
@@ -90,7 +92,7 @@ impl Ledger {
                                     "That key was used for a different change.",
                                 ))
                             } else if let Some((_, reply)) = &entry.reply {
-                                Ok(Replay(Box::new(reply.clone())))
+                                Ok(Replay(entry.request, reply.clone()))
                             } else {
                                 Err(ApiError::new(
                                     StatusCode::CONFLICT,
@@ -106,6 +108,7 @@ impl Ledger {
                             entries.insert(
                                 key.clone(),
                                 Entry {
+                                    request,
                                     binding,
                                     reply: None,
                                 },
@@ -154,7 +157,7 @@ impl Ledger {
         let (ack, rx) = oneshot::channel();
         let permit = self.0.clone().try_reserve_owned().map_err(|_| busy())?;
         self.0
-            .try_send(Command::Begin(key, binding, permit, ack))
+            .try_send(Command::Begin(key, event.id, binding, permit, ack))
             .map_err(|_| busy())?;
         rx.await.map_err(|_| busy())?
     }
@@ -176,7 +179,7 @@ impl Claim {
         };
         if small {
             if let (Some(key), Some(permit)) = (self.key.take(), self.permit.take()) {
-                permit.send(Command::Finish(key, answer.clone()));
+                permit.send(Command::Finish(key, Box::new(answer.clone())));
             }
         }
     }
@@ -187,11 +190,11 @@ impl Drop for Claim {
         if let (Some(key), Some(permit)) = (self.key.take(), self.permit.take()) {
             permit.send(Command::Finish(
                 key,
-                Err(ApiError::new(
+                Box::new(Err(ApiError::new(
                     StatusCode::CONFLICT,
                     "already_submitted",
                     "That change was submitted. Check the device before asking again.",
-                )),
+                ))),
             ));
         }
     }
@@ -210,7 +213,7 @@ mod tests {
             digest: "one change".into(),
         };
         let permit = ledger.0.clone().try_reserve_owned().unwrap();
-        ledger.0.try_send(Command::Begin((PrincipalId::root(), number.to_string()), binding, permit, tx)).unwrap();
+        ledger.0.try_send(Command::Begin((PrincipalId::root(), number.to_string()), EventId::mint(), binding, permit, tx)).unwrap();
         rx.await.unwrap()
     }
 
@@ -223,7 +226,7 @@ mod tests {
             let Submit(claim) = begin(&ledger, i).await.unwrap() else { panic!() };
             claim.finish(&Err(busy()));
         }
-        assert!(matches!(begin(&ledger, 1).await, Ok(Replay(_))));
+        assert!(matches!(begin(&ledger, 1).await, Ok(Replay(_, _))));
         assert_eq!(begin(&ledger, PER_PRINCIPAL).await.err().unwrap().code, "busy");
         tokio::time::advance(TTL - Duration::from_secs(1)).await;
         assert_eq!(begin(&ledger, PER_PRINCIPAL).await.err().unwrap().code, "busy");

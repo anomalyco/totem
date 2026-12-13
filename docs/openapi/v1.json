@@ -369,6 +369,45 @@
         ],
         "type": "object"
       },
+      "ApprovalTicket": {
+        "description": "Public reference only. The fields used to sign a decision stay in the owner's queue.",
+        "properties": {
+          "approval_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expires_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "hazard": {
+            "$ref": "#/components/schemas/HazardClass"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "requested_by": {
+            "type": "string"
+          },
+          "requested_change": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "approval_id",
+          "device_id",
+          "requested_by",
+          "requested_change",
+          "reason",
+          "expires_at_ms",
+          "hazard"
+        ],
+        "type": "object"
+      },
       "ApprovalsResponse": {
         "description": "Response returned by `GET /v1/approvals`.",
         "properties": {
@@ -577,6 +616,47 @@
           }
         },
         "type": "object"
+      },
+      "ChangeReceipt": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "enum": [
+                  "awaiting_report"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "expires_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "state": {
+                "enum": [
+                  "confirmed"
+                ],
+                "type": "string"
+              },
+              "undo_token": {
+                "$ref": "#/components/schemas/UndoHandle"
+              }
+            },
+            "required": [
+              "undo_token",
+              "expires_at_ms",
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "CommandPolicy": {
         "properties": {
@@ -1633,6 +1713,10 @@
           "expires_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "explicit": {
+            "description": "A protected-load request with the requester's own explanation.",
+            "type": "boolean"
           },
           "path": {
             "$ref": "#/components/schemas/Path"
@@ -2778,9 +2862,42 @@
         ],
         "type": "object"
       },
+      "RequestApproval": {
+        "additionalProperties": false,
+        "description": "Queue the exact change for an administrator. A request never grants permission.",
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "request": {
+            "$ref": "#/components/schemas/SubmitRequestBody"
+          }
+        },
+        "required": [
+          "device_id",
+          "request",
+          "reason"
+        ],
+        "type": "object"
+      },
       "RequestResponse": {
         "description": "Response body for `POST /v1/requests` containing either the adapter's `Response`\nor the bus's synthetic `Rejection` event.",
         "properties": {
+          "change": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChangeReceipt",
+                "description": "Set only by the hub, outside the integration's answer."
+              }
+            ]
+          },
           "correlation_id": {
             "$ref": "#/components/schemas/CorrelationId"
           },
@@ -3560,6 +3677,53 @@
         ],
         "type": "object"
       },
+      "UndoAction": {
+        "additionalProperties": false,
+        "properties": {
+          "undo_token": {
+            "$ref": "#/components/schemas/UndoHandle"
+          }
+        },
+        "required": [
+          "undo_token"
+        ],
+        "type": "object"
+      },
+      "UndoHandle": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "UndoReport": {
+        "properties": {
+          "reverted": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "skipped_modified": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unconfirmed": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "reverted",
+          "skipped_modified",
+          "unconfirmed"
+        ],
+        "type": "object"
+      },
       "ValueClamp": {
         "properties": {
           "field": {
@@ -3892,6 +4056,89 @@
         ],
         "tags": [
           "grants"
+        ]
+      },
+      "post": {
+        "operationId": "request_approval",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestApproval"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalTicket"
+                }
+              }
+            },
+            "description": "Change waiting for an administrator"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "This change cannot be queued"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "requests"
         ]
       }
     },
@@ -6171,6 +6418,91 @@
               }
             },
             "description": "The target is outside this access"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`payload_too_large`: the body is larger than the hub takes"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`unsupported_media_type`: the body was not sent as `application/json`"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_body`: a member is missing or has a value of the wrong type, such as a path or schema name that is not well formed"
+          }
+        },
+        "security": [
+          {
+            "bearer_capability": []
+          }
+        ],
+        "tags": [
+          "requests"
+        ]
+      }
+    },
+    "/v1/requests/undo": {
+      "post": {
+        "operationId": "undo_action",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UndoAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UndoReport"
+                }
+              }
+            },
+            "description": "Device outcomes"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "`invalid_json`: the body is not valid JSON"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "No live receipt for this caller"
           },
           "413": {
             "content": {

@@ -422,6 +422,22 @@ pub struct ApprovalTicket {
 pub struct RequestResponse {
     pub correlation_id: CorrelationId,
     pub outcome: Event,
+    /// Set only by the hub, outside the integration's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<safety::ChangeReceipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UndoAction {
+    pub undo_token: safety::UndoHandle,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct UndoReport {
+    pub reverted: Vec<Uuid>,
+    pub skipped_modified: Vec<Uuid>,
+    pub unconfirmed: Vec<Uuid>,
 }
 
 /// Response body for `GET /v1/paths` (filtered by the authenticated principal's grants).
@@ -706,6 +722,16 @@ mod openapi_paths {
     pub fn request_approval() {}
 
     #[utoipa::path(
+        post, path = "/v1/requests/undo", tag = "requests",
+        request_body = UndoAction, security(("bearer_capability" = [])),
+        responses(
+            (status = 200, description = "Device outcomes", body = UndoReport),
+            (status = 404, description = "No live receipt for this caller", body = ApiErrorEnvelope)
+        )
+    )]
+    pub fn undo_action() {}
+
+    #[utoipa::path(
         put, path = "/v1/devices/{id}/protected-load", tag = "home",
         params(("id" = Uuid, Path, description = "The device UUID")),
         request_body = SetProtectedLoad, security(("bearer_capability" = [])),
@@ -821,6 +847,7 @@ impl Modify for BearerSecurityAddon {
         openapi_paths::submit_request,
         openapi_paths::preview_request,
         openapi_paths::request_approval,
+        openapi_paths::undo_action,
         openapi_paths::set_protected_load,
         openapi_paths::list_paths,
         openapi_paths::list_schemas,
@@ -884,6 +911,10 @@ impl Modify for BearerSecurityAddon {
         SubmitRequestBody,
         RequestApproval,
         ApprovalTicket,
+        UndoAction,
+        UndoReport,
+        safety::ChangeReceipt,
+        safety::UndoHandle,
         RequestResponse,
         PathsResponse,
         SchemasResponse,

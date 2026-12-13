@@ -2994,6 +2994,7 @@ mod tests {
 
         for code in ["not_confirmed", "device_unreachable"] {
             let reply = RequestResponse {
+                change: None,
                 correlation_id: totem_protocol::CorrelationId::mint(),
                 outcome: totem_protocol::Event::response_to(
                     &req,
@@ -3016,6 +3017,7 @@ mod tests {
 
         let correlation_id = req.correlation_id().unwrap_or_else(totem_protocol::CorrelationId::mint);
         let timeout = RequestResponse {
+            change: None,
             correlation_id,
             outcome: totem_protocol::Event::derived_from(
                 &req,

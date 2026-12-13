@@ -422,6 +422,7 @@ fn build_router_inner(
         .route("/v1/events", get(handle_stream_events).post(handle_emit_event))
         .route("/v1/requests", post(handle_submit_request))
         .route("/v1/requests/preview", post(handle_preview_request))
+        .route("/v1/requests/undo", post(handle_undo_action))
         .route("/v1/paths", get(handle_list_paths))
         .route("/v1/schemas", get(handle_list_schemas))
         .route("/v1/grants", get(handle_list_grants))
@@ -1839,6 +1840,31 @@ async fn handle_preview_request(
     session.preview(event).map(Json).map_err(ApiError::from_core)
 }
 
+async fn handle_undo_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<totem_protocol::UndoAction>,
+) -> Result<Json<totem_protocol::UndoReport>, ApiError> {
+    use futures_util::StreamExt;
+    use totem_core::adapter::UndoFailure;
+    let session = authenticate(&state, &headers)?;
+    let targets = session.take_undo(body.undo_token).map_err(|_| ApiError::new(
+        StatusCode::NOT_FOUND, "undo_expired_or_not_found", "No current undo receipt for this change.",
+    ))?;
+    let mut work = futures_util::stream::iter(targets).map(|target| async move {
+        (target.id().id, target.restore().await)
+    }).buffered(8);
+    let mut report = totem_protocol::UndoReport::default();
+    while let Some((id, outcome)) = work.next().await {
+        match outcome {
+            Ok(_) => report.reverted.push(id),
+            Err(UndoFailure::Modified) => report.skipped_modified.push(id),
+            Err(UndoFailure::Unconfirmed) => report.unconfirmed.push(id),
+        }
+    }
+    Ok(Json(report))
+}
+
 async fn handle_submit_request(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1855,8 +1881,15 @@ async fn handle_submit_request(
         let key = key.to_str().map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "Use a plain text key."))?;
         match state.changes.begin(&session,&event,key).await? {
             idempotency::Decision::Submit(claim) => Some(claim),
-            idempotency::Decision::Replay(answer) => {
+            idempotency::Decision::Replay(request, mut answer) => {
                 session.verify_active().map_err(ApiError::from_core)?;
+                if let Ok(Json(reply)) = answer.as_mut() {
+                    // The device can report after its first answer. Never resubmit
+                    // the command, or return a consumed receipt from a cached reply.
+                    if reply.change.is_some() {
+                        reply.change = session.change_receipt(request).map_err(ApiError::from_core)?;
+                    }
+                }
                 return *answer;
             }
         }
@@ -1878,6 +1911,7 @@ async fn submit_bound_request(state:&AppState, session:&PrincipalSession, event:
     let _in_flight = state
         .approvals
         .track_request(correlation_id, event.payload.clone());
+    let request_id = event.id;
     let result = session.submit(event).await.map_err(ApiError::from_core)?;
     let outcome = result.outcome;
     if let Some(command) = result.refused {
@@ -1951,7 +1985,16 @@ async fn submit_bound_request(state:&AppState, session:&PrincipalSession, event:
              schema takes.",
         ));
     }
+    let change = if matches!(outcome.kind, EventKind::Response { .. })
+        && totem_protocol::answer::Refusal::of(&outcome.payload).is_none()
+        && session.is_household_agent()
+    {
+        session.change_receipt(request_id).map_err(ApiError::from_core)?
+    } else {
+        None
+    };
     Ok(Json(RequestResponse {
+        change,
         correlation_id,
         outcome,
     }))

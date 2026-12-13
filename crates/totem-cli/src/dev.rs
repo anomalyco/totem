@@ -276,7 +276,7 @@ mod tests {
             PrincipalId::root(),
             Origin::Adapter,
         );
-        RequestResponse { correlation_id: CorrelationId::mint(), outcome }
+        RequestResponse { change: None, correlation_id: CorrelationId::mint(), outcome }
     }
 
     fn timed_out(path: &str, schema: &str) -> RequestResponse {
@@ -300,7 +300,7 @@ mod tests {
             PrincipalId::root(),
             Origin::Adapter,
         );
-        RequestResponse { correlation_id, outcome }
+        RequestResponse { change: None, correlation_id, outcome }
     }
 
     fn answered_for(path: &str, schema: &str, payload: serde_json::Value) -> RequestResponse {
@@ -320,7 +320,7 @@ mod tests {
             PrincipalId::root(),
             Origin::Adapter,
         );
-        RequestResponse { correlation_id: CorrelationId::mint(), outcome }
+        RequestResponse { change: None, correlation_id: CorrelationId::mint(), outcome }
     }
 
     #[test]
