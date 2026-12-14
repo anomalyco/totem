@@ -54,6 +54,11 @@
 //! one lane, a task that owns its sessions and runs them one after another in the order they
 //! were asked for; see `vidaa_lane`. A poll's session ends as soon as its reads are answered,
 //! so a command waits milliseconds behind it, not the two seconds a silent television is given.
+//! A command is answered once the television's broker confirms it has it (it answers a ping
+//! sent after the command): what the television says next is listened for only while nothing
+//! else is waiting. A session nobody waits for any more (its request ran out of time) or asked
+//! of an adapter that has since stopped is never opened, so a television is not sent a command,
+//! and no pairing is kept, after the request or the integration is gone.
 //!
 //! # Starting does not wait on every television
 //!
@@ -1077,6 +1082,8 @@ enum VidaaRead {
     ConnAck(u8),
     /// One published document.
     Publish { topic: String, payload: Vec<u8> },
+    /// The answer to a PINGREQ: the broker has read everything sent before it.
+    PingResp,
     /// A packet this shell does not act on.
     Other,
 }
@@ -1089,7 +1096,8 @@ type VidaaStream = Box<dyn AsyncReadWrite>;
 /// How long a session keeps listening after the television accepted a pairing code, for the
 /// tokens current firmware publishes next.
 const VIDAA_TOKEN_WAIT: Duration = Duration::from_secs(2);
-/// How long a command's session listens for the state broadcast that usually follows it.
+/// How long a command's session listens, after the command is answered, for the state
+/// broadcast that usually follows it; see [`vidaa_overhear`].
 const VIDAA_COMMAND_WAIT: Duration = Duration::from_millis(600);
 
 /// What one Vidaa session is for, which decides how long it listens and for what.
@@ -1150,6 +1158,24 @@ struct VidaaJob {
     answer: oneshot::Sender<SdkResult<Vec<TvUpdate>>>,
 }
 
+impl VidaaJob {
+    /// Whether the session should still be opened: its asker is waiting for the answer, and the
+    /// adapter it was asked of is running.
+    ///
+    /// A request handler is dropped when its request runs out of time, and every handler and
+    /// the poll loop when the adapter stops. Either way the television must not be touched for
+    /// it afterwards.
+    fn wanted(&self) -> bool {
+        !self.answer.is_closed() && !*self.runtime.shutdown().borrow()
+    }
+}
+
+/// Resolves once the adapter a session was asked of has stopped.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    // An error means the adapter's own end of the signal is gone, which is stopped too.
+    let _ = stop.wait_for(|stopped| *stopped).await;
+}
+
 /// Runs one Vidaa session for a television, after every session asked for before it.
 ///
 /// Every session signs in with the television's one client identifier, and an MQTT broker lets
@@ -1186,11 +1212,23 @@ async fn run_vidaa(
 /// Owns one television's broker sessions: one at a time, in the order they were asked for.
 ///
 /// The lane holds nothing between sessions, so it ends when the adapter that feeds it is gone.
-/// A session whose asker stopped waiting is still finished: the television already has it.
+/// It outlives one run of the adapter, so each session is checked against the run that asked
+/// for it: one that is no longer [wanted](VidaaJob::wanted) when its turn comes is dropped
+/// unopened, however many were waiting.
 async fn vidaa_lane(id: String, mut jobs: mpsc::Receiver<VidaaJob>) {
-    while let Some(job) = jobs.recv().await {
-        let outcome = vidaa_session(&job.shell, &job.runtime, &id, &job.publishes).await;
-        let _ = job.answer.send(outcome);
+    // The session asked for while a command's session was still listening.
+    let mut waiting: Option<VidaaJob> = None;
+    loop {
+        let job = match waiting.take() {
+            Some(job) => job,
+            None => match jobs.recv().await {
+                Some(job) => job,
+                None => return,
+            },
+        };
+        if job.wanted() {
+            waiting = vidaa_session(job, &id, &mut jobs).await;
+        }
     }
 }
 
@@ -1200,12 +1238,96 @@ async fn vidaa_lane(id: String, mut jobs: mpsc::Receiver<VidaaJob>) {
 /// answering, so a missed reply is the only reliable sign it is asleep; closing after each round
 /// also means no socket stays open for every television in the house. The pairing the
 /// television issued is the only thing that survives, in the vault.
+///
+/// The session ends at once, and keeps nothing, when the adapter that asked for it stops.
+/// Returns the session asked for while a command's session was listening, for the lane to run
+/// next.
 async fn vidaa_session(
+    job: VidaaJob,
+    id: &str,
+    jobs: &mut mpsc::Receiver<VidaaJob>,
+) -> Option<VidaaJob> {
+    let VidaaJob {
+        shell,
+        runtime,
+        publishes,
+        mut answer,
+    } = job;
+    let mut stop = runtime.shutdown();
+    let session = VidaaSession::of(&publishes);
+
+    let opened = tokio::select! {
+        biased;
+        () = stopped(&mut stop) => return None,
+        opened = vidaa_subscribed(&shell, &runtime, id) => opened,
+    };
+    let (mut stream, client_id) = match opened {
+        Ok(opened) => opened,
+        Err(err) => {
+            let _ = answer.send(Err(err));
+            return None;
+        }
+    };
+    // Signing in can take a television seconds. If the asker gave up meanwhile, nothing is said.
+    if answer.is_closed() {
+        let _ = stream.write_all(&vidaa::encode_disconnect()).await;
+        return None;
+    }
+    for (topic, payload) in &publishes {
+        // The planner addressed the television's stable client id; the broker knows this session
+        // by the identity it signed in with, which wraps that id.
+        let topic = topic.replacen(&vidaa::client_id(id), &client_id, 1);
+        let packet = vidaa::encode_publish(&topic, payload.as_bytes());
+        if let Err(err) = write_vidaa(&mut stream, packet).await {
+            let _ = answer.send(Err(err));
+            return None;
+        }
+    }
+
+    if session == VidaaSession::Command {
+        let mut buffer: Vec<u8> = Vec::new();
+        let received = tokio::select! {
+            biased;
+            () = stopped(&mut stop) => return None,
+            received = vidaa_received(&mut stream, id, shell.request_timeout, &mut buffer) => received,
+        };
+        // The television has the command, which is all its asker waits for.
+        let said = match received {
+            Ok(said) => said,
+            Err(err) => {
+                let _ = answer.send(Err(err));
+                return None;
+            }
+        };
+        let _ = answer.send(Ok(said));
+        let (heard, next) = vidaa_overhear(&mut stream, id, jobs, &mut stop, &mut buffer).await;
+        let _ = stream.write_all(&vidaa::encode_disconnect()).await;
+        if !heard.is_empty() && !*stop.borrow() {
+            let _ = fold_and_publish(&shell, &runtime, heard).await;
+        }
+        return next;
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        () = stopped(&mut stop) => return None,
+        // Nobody is left to tell what a poll read or whether a code is showing. The answer to
+        // a code is still waited for: the television may accept it, and then it is paired.
+        () = answer.closed(), if session != VidaaSession::AnswerCode => return None,
+        outcome = vidaa_listen(&shell, &runtime, id, session, &mut stream) => outcome,
+    };
+    let _ = stream.write_all(&vidaa::encode_disconnect()).await;
+    let _ = answer.send(outcome);
+    None
+}
+
+/// Opens a session for one television, subscribed to what the television says, and returns it
+/// with the client identity the broker accepted.
+async fn vidaa_subscribed(
     shell: &Arc<Shell>,
     runtime: &AdapterRuntime<Arc<Shell>>,
     id: &str,
-    publishes: &[(String, String)],
-) -> SdkResult<Vec<TvUpdate>> {
+) -> SdkResult<(VidaaStream, String)> {
     let endpoint = shell.endpoint(id)?;
     if endpoint.dialect != TvDialect::Vidaa {
         return Err(SdkError::Protocol(
@@ -1216,7 +1338,6 @@ async fn vidaa_session(
         .policy
         .check_host_only(&endpoint.host)
         .map_err(|err| SdkError::EgressDenied(err.to_string()))?;
-    let session = VidaaSession::of(publishes);
 
     let (mut stream, client_id) = open_vidaa(shell, runtime, id).await?;
     shell.hear(id);
@@ -1224,24 +1345,97 @@ async fn vidaa_session(
     let broadcast = format!("{}/broadcast/#", vidaa::FEEDBACK_ROOT);
     let topics = [broadcast.as_str(), own_root.as_str()];
     write_vidaa(&mut stream, vidaa::encode_subscribe(1, &topics)).await?;
-    for (topic, payload) in publishes {
-        // The planner addressed the television's stable client id; the broker knows this session
-        // by the identity it signed in with, which wraps that id.
-        let topic = topic.replacen(&vidaa::client_id(id), &client_id, 1);
-        write_vidaa(&mut stream, vidaa::encode_publish(&topic, payload.as_bytes())).await?;
-    }
+    Ok((stream, client_id))
+}
 
-    // A poll needs its answers, and is done the moment it has them all; a command only needs
-    // the television to have received it, and a state broadcast usually follows within a few
-    // hundred milliseconds. Pairing waits for the television's own word.
+/// Waits until the television's broker has a command: it answers a PINGREQ sent after the
+/// command only once it has read everything before it.
+///
+/// Without this, a command could be written to a session the broker has already dropped, or be
+/// lost when the next session signs in: a broker drops the older session of a client
+/// identifier without reading what it had not read yet. Returns what the television said in the
+/// meantime.
+async fn vidaa_received(
+    stream: &mut VidaaStream,
+    id: &str,
+    patience: Duration,
+    buffer: &mut Vec<u8>,
+) -> SdkResult<Vec<TvUpdate>> {
+    stream
+        .write_all(&vidaa::encode_pingreq())
+        .await
+        .map_err(io_error)?;
+    let deadline = tokio::time::Instant::now() + patience;
+    let mut said: Vec<TvUpdate> = Vec::new();
+    loop {
+        let packet = tokio::time::timeout_at(deadline, read_vidaa(stream, buffer))
+            .await
+            .map_err(|_| {
+                SdkError::Timeout(
+                    "the television did not confirm that it received the command".to_owned(),
+                )
+            })??;
+        match packet {
+            VidaaRead::PingResp => return Ok(said),
+            VidaaRead::Publish { topic, payload } => {
+                said.extend(codec::updates_from_vidaa_message(id, &topic, &payload));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Listens on a command's session for what the television says next: usually its new state,
+/// within a few hundred milliseconds.
+///
+/// Nobody waits for this. It ends when the television has had [`VIDAA_COMMAND_WAIT`], and at
+/// once when another session is asked for (returned for the lane to run next) or the adapter
+/// stops, so commands sent one after another are not held up by each other's listening.
+async fn vidaa_overhear(
+    stream: &mut VidaaStream,
+    id: &str,
+    jobs: &mut mpsc::Receiver<VidaaJob>,
+    stop: &mut watch::Receiver<bool>,
+    buffer: &mut Vec<u8>,
+) -> (Vec<TvUpdate>, Option<VidaaJob>) {
+    let deadline = tokio::time::Instant::now() + VIDAA_COMMAND_WAIT;
+    let mut heard: Vec<TvUpdate> = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            () = stopped(stop) => return (Vec::new(), None),
+            next = jobs.recv() => return (heard, next),
+            packet = tokio::time::timeout_at(deadline, read_vidaa(stream, buffer)) => {
+                match packet {
+                    Ok(Ok(VidaaRead::Publish { topic, payload })) => {
+                        heard.extend(codec::updates_from_vidaa_message(id, &topic, &payload));
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => return (heard, None),
+                }
+            }
+        }
+    }
+}
+
+/// Collects what a poll or a pairing session is answered with.
+///
+/// A poll needs its answers, and is done the moment it has them all. Pairing waits for the
+/// television's own word.
+async fn vidaa_listen(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    id: &str,
+    session: VidaaSession,
+    stream: &mut VidaaStream,
+) -> SdkResult<Vec<TvUpdate>> {
     let mut unanswered: Vec<vidaa::MessageKind> = match session {
         VidaaSession::Poll => vidaa::SNAPSHOT_ANSWERS.to_vec(),
         _ => Vec::new(),
     };
     let patience = match session {
         VidaaSession::Poll => shell.request_timeout.min(Duration::from_secs(2)),
-        VidaaSession::Command => VIDAA_COMMAND_WAIT,
-        VidaaSession::ShowCode | VidaaSession::AnswerCode => shell.request_timeout,
+        _ => shell.request_timeout,
     };
     let mut deadline = tokio::time::Instant::now() + patience;
     let mut buffer: Vec<u8> = Vec::new();
@@ -1251,8 +1445,7 @@ async fn vidaa_session(
     let mut already_paired = false;
     let mut answer: Option<vidaa::AuthResult> = None;
     let mut pairing: Option<vidaa::Pairing> = None;
-    while let Ok(packet) =
-        tokio::time::timeout_at(deadline, read_vidaa(&mut stream, &mut buffer)).await
+    while let Ok(packet) = tokio::time::timeout_at(deadline, read_vidaa(stream, &mut buffer)).await
     {
         let VidaaRead::Publish { topic, payload } = packet? else {
             continue;
@@ -1296,7 +1489,6 @@ async fn vidaa_session(
             _ => {}
         }
     }
-    let _ = stream.write_all(&vidaa::encode_disconnect()).await;
 
     match session {
         VidaaSession::Poll if !heard => Err(SdkError::Protocol(
@@ -1545,9 +1737,8 @@ fn take_vidaa_packet(buffer: &mut Vec<u8>) -> SdkResult<Option<VidaaRead>> {
             topic: topic.to_owned(),
             payload: payload.to_vec(),
         },
-        vidaa::Packet::SubAck { .. } | vidaa::Packet::PingResp | vidaa::Packet::Other { .. } => {
-            VidaaRead::Other
-        }
+        vidaa::Packet::PingResp => VidaaRead::PingResp,
+        vidaa::Packet::SubAck { .. } | vidaa::Packet::Other { .. } => VidaaRead::Other,
     };
     buffer.drain(..used);
     Ok(Some(owned))

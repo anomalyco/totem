@@ -1709,6 +1709,10 @@ where
             Some(8) => {
                 let _ = stream.write_all(&[0x90, 0x04, 0x00, 0x01, 0x00, 0x00]).await;
             }
+            // PINGREQ: answered once everything before it has been read, as a broker does.
+            Some(12) => {
+                let _ = stream.write_all(&[0xd0, 0x00]).await;
+            }
             Some(3) => {
                 let Some((vidaa::Packet::Publish { topic, payload }, _)) =
                     vidaa::decode_packet(&packet).ok().flatten()
@@ -2017,7 +2021,9 @@ async fn a_vidaa_television_pairs_with_the_code_on_its_screen_and_keeps_its_toke
 
 /// The poll loop, commands and a pairing request all want one television at the same moment.
 /// Its broker gives the television's client identifier to one session at a time and drops the
-/// older when a second signs in, so they take turns: none is cut off, and every one is answered.
+/// older when a second signs in, so they take turns: none is cut off, and every one is performed
+/// inside the two seconds a request is given, because a command is answered once the television
+/// has it and does not hold the next one up while it listens for what the television says.
 #[tokio::test]
 async fn sessions_for_one_vidaa_television_take_turns_on_its_broker() {
     let (fake, addr) = start_fake_vidaa(VidaaFirmware::Older, None).await;
@@ -2040,11 +2046,12 @@ async fn sessions_for_one_vidaa_television_take_turns_on_its_broker() {
     .await;
     for (payload, answer) in asks.iter().zip(answers) {
         let response = answer.expect("the request is answered");
-        assert_ne!(
-            response.schema.as_str(),
-            "adapter.error@1",
-            "{payload} was cut off or refused: {}",
-            response.payload
+        // A request that ran out of time is answered too, with a rejection: only the adapter's
+        // own word that it was performed counts.
+        assert_eq!(
+            response.payload["ok"], true,
+            "{payload} was cut off, refused or not performed in time: {} {}",
+            response.schema, response.payload
         );
     }
     assert!(fake.saw("sendkey", "KEY_HOME").is_some());
@@ -2131,6 +2138,124 @@ async fn five_unpaired_vidaa_televisions_do_not_hold_up_the_start_and_can_then_b
         assert_eq!(response.payload["ok"], true, "{path}: {} {}", response.schema, response.payload);
         assert!(fake.actions().iter().any(|packet| packet.action == "vidaa_app_connect"), "{path}");
     }
+}
+
+/// A current television that is not paired, polled so often that its lane is always busy: each
+/// poll listens for the whole of `listening` before it gives up.
+async fn start_busy_vidaa(
+    listening: Duration,
+) -> (Arc<FakeVidaa>, Arc<VaultStore>, TestHarness, Arc<TvAdapter>) {
+    let (fake, addr) = start_fake_vidaa(VidaaFirmware::Current, None).await;
+    let vault = Arc::new(VaultStore::in_memory());
+    let mut configuration = config(vec![vidaa_endpoint(addr)]);
+    configuration.poll_interval = Duration::from_millis(50);
+    configuration.request_timeout = listening;
+    with_vault(&mut configuration, Arc::clone(&vault));
+    let (harness, adapter) = start_adapter(configuration).await;
+    (fake, vault, harness, adapter)
+}
+
+/// Waits until the television's lane has just begun a poll, which it will listen to for the
+/// whole of the configured request timeout.
+async fn a_poll_just_begun(fake: &FakeVidaa) {
+    let polls = |fake: &FakeVidaa| {
+        fake.actions().iter().filter(|packet| packet.action == "gettvstate").count()
+    };
+    let before = polls(fake);
+    await_until("the next poll", || (polls(fake) > before).then_some(())).await;
+}
+
+/// Submits one `tv.request@1` with its own deadline.
+async fn ask_within(harness: &TestHarness, payload: Value, deadline_ms: u64) -> (String, Value) {
+    let response = harness
+        .request_as(
+            &PrincipalId::root(),
+            TV_PATH,
+            tv_request_schema_name().expect("schema"),
+            payload,
+            deadline_ms,
+        )
+        .await
+        .expect("the request is answered");
+    (response.schema.as_str().to_owned(), response.payload)
+}
+
+/// A command waits its turn behind a session in progress. When its request runs out of time
+/// first, its asker has been told it was not performed, so the television is never sent it:
+/// not when its turn comes, and not before a later command that was still wanted.
+#[tokio::test]
+async fn a_vidaa_command_whose_request_ran_out_of_time_is_never_sent() {
+    let (fake, _vault, harness, _adapter) = start_busy_vidaa(Duration::from_millis(800)).await;
+
+    a_poll_just_begun(&fake).await;
+    let (schema, answer) =
+        ask_within(&harness, json!({ "action": "remote_key", "remote_key": "home" }), 150).await;
+    assert_eq!(schema, "request.rejected@1", "{answer}");
+    assert_eq!(answer["reason"]["code"], "timeout", "{answer}");
+
+    // The next command is still wanted when its turn comes, after the one that was not.
+    let (schema, answer) =
+        ask_within(&harness, json!({ "action": "set_volume", "level": 0.3 }), 5_000).await;
+    assert_eq!(answer["ok"], true, "{schema} {answer}");
+    assert!(fake.saw("changevolume", "30").is_some());
+    assert_eq!(
+        fake.saw("sendkey", "KEY_HOME"),
+        None,
+        "a command was sent to the television after its request had run out of time"
+    );
+}
+
+/// The integration is turned off or removed while a command and the answer to a pairing code
+/// wait their turn. Neither reaches the television afterwards, and no pairing is kept for an
+/// integration that is gone.
+#[tokio::test]
+async fn nothing_waiting_for_a_vidaa_television_is_done_after_the_adapter_stops() {
+    let listening = Duration::from_millis(800);
+    let (fake, vault, harness, _adapter) = start_busy_vidaa(listening).await;
+    let harness = Arc::new(harness);
+    let (schema, shown) = ask_within(&harness, json!({ "action": "pair" }), 5_000).await;
+    assert_eq!(shown["ok"], true, "{schema} {shown}");
+
+    a_poll_just_begun(&fake).await;
+    let waiting: Vec<_> = [
+        json!({ "action": "pair", "code": VIDAA_CODE }),
+        json!({ "action": "remote_key", "remote_key": "home" }),
+    ]
+    .into_iter()
+    .map(|payload| {
+        let harness = Arc::clone(&harness);
+        tokio::spawn(async move { ask_within(&harness, payload, 5_000).await })
+    })
+    .collect();
+    // Both are in the lane, behind the poll, before the adapter is stopped.
+    tokio::time::sleep(listening / 4).await;
+    let sessions = fake.sign_ins().len();
+    harness.shutdown();
+    for asked in waiting {
+        let (schema, answer) = asked.await.expect("the request task");
+        assert_ne!(answer["ok"], true, "performed after the adapter stopped: {schema} {answer}");
+    }
+
+    // Long enough for the poll to have ended and both to have had their turn.
+    tokio::time::sleep(listening * 2).await;
+    assert_eq!(
+        fake.saw("sendkey", "KEY_HOME"),
+        None,
+        "a command was sent to the television after its adapter had stopped"
+    );
+    assert!(
+        !fake.actions().iter().any(|packet| packet.action == "authenticationcode"),
+        "a pairing code was answered after the adapter had stopped"
+    );
+    assert!(
+        vault.get(&tv_principal(), SECRET_NAME).expect("vault").is_none(),
+        "a pairing was kept for an adapter that had stopped"
+    );
+    assert_eq!(
+        fake.sign_ins().len(),
+        sessions,
+        "a session was opened after the adapter had stopped"
+    );
 }
 
 /// A television that accepts the session and then drops it: the integration is not working, and
