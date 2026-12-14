@@ -1310,10 +1310,21 @@ impl AdminActor {
         let kept: BTreeSet<&String> = keep.values().collect();
         for (key, handle) in old.iter().filter(|(_, handle)| !kept.contains(handle)) {
             let place = Self::secret_place(id, key, handle);
-            // A Hue pairing also sealed the bridge's streaming key next to the app key.
-            let client = handle.strip_suffix(".application_key").filter(|_| id == "hue")
-                .and_then(|stem| totem_adapter_setup::parse_vault_handle(&format!("{stem}.client_key")).ok());
-            for (owner, name) in place.into_iter().chain(client) {
+            // A Hue pairing also sealed the bridge's streaming key and TLS certificate next to
+            // the app key.
+            let mut paired = Vec::new();
+            if id == "hue" {
+                if let Some(stem) = handle.strip_suffix(".application_key") {
+                    for suffix in [".client_key", ".bridge_cert_pem"] {
+                        if let Ok(secret) =
+                            totem_adapter_setup::parse_vault_handle(&format!("{stem}{suffix}"))
+                        {
+                            paired.push(secret);
+                        }
+                    }
+                }
+            }
+            for (owner, name) in place.into_iter().chain(paired) {
                 if let Err(problem) = vault.delete(&owner, &name) {
                     tracing::warn!(
                         "Could not delete a saved secret of {}: {problem}",
@@ -1708,6 +1719,7 @@ impl AdminActor {
                 let mut handles = BTreeMap::new();
                 for (suffix, key) in [
                     (".application_key", "application_key"),
+                    (".bridge_cert_pem", "pinned_ca"),
                     (".leap_ca_pem", "ca_cert"),
                     (".leap_client_cert_pem", "client_cert"),
                     (".leap_client_key_pem", "client_key"),

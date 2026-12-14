@@ -176,6 +176,7 @@ pub fn secret_uses(config: &DaemonConfig) -> Vec<SecretUse> {
     }
     if let Some(s) = on!(hue) {
         c.hub("hue", "application_key", Some(&s.application_key), "/adapters/hue");
+        c.hub("hue", "pinned_ca_secret", s.pinned_ca_secret.as_deref(), "/adapters/hue");
     }
     if let Some(s) = on!(lutron) {
         c.hub("lutron", "ca_cert_secret", s.ca_cert_secret.as_deref(), "/adapters/lutron");
@@ -477,10 +478,16 @@ mod tests {
     fn hub_resolved_handles_may_name_their_owner() {
         let config = config(
             "[hue]\nenabled = true\nbase_url = \"https://192.168.1.11\"\napplication_key = \"secret://hue-key\"\n\
+             pinned_ca_secret = \"secret://adapters/hue/hue.hue.bridge_cert_pem\"\n\
              allowed_cidrs = [\"192.168.1.11/32\"]\n",
         );
         let uses = secret_uses(&config);
         assert_eq!((uses[0].owner.as_str(), uses[0].name.as_str()), ("/adapters/hue", "hue-key"));
+        // The bridge certificate pairing saved is read by the hub like the key beside it.
+        assert_eq!(
+            (uses[1].setting.as_str(), uses[1].owner.as_str(), uses[1].name.as_str()),
+            ("pinned_ca_secret", "/adapters/hue", "hue.hue.bridge_cert_pem")
+        );
         assert_eq!(hub_resolved("adapters/other/k", "/adapters/hue"), ("/adapters/other".into(), "k".into()));
         assert_eq!(notify_owner("k"), ("/adapters/notify".into(), "k".into()));
         assert_eq!(notify_owner("mail/k"), ("/adapters/mail".into(), "k".into()));

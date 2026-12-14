@@ -185,6 +185,24 @@ async fn start(dir: &FsPath, bridge: &Arc<SimulatedBridge>) -> RunningDaemon {
     .expect("hub starts")
 }
 
+/// A simulated Hue bridge whose pairing trusted and captured a bridge certificate.
+struct CertificateBridge {
+    cert_pem: String,
+}
+
+#[async_trait]
+impl HuePairer for CertificateBridge {
+    async fn pair(
+        &self,
+        config: totem_adapter_hue::HuePairingConfig,
+        _shutdown: watch::Receiver<bool>,
+    ) -> Result<HueCredentials, String> {
+        assert!(config.base_url.starts_with("https://127.0.0.1"), "{}", config.base_url);
+        Ok(HueCredentials::new(HUE_APPLICATION_KEY, None)
+            .with_captured_cert_pem(self.cert_pem.clone()))
+    }
+}
+
 struct Api {
     client: reqwest::Client,
     base: String,
@@ -485,6 +503,143 @@ async fn add_pair_restart_change_and_remove_integrations_through_the_api() {
     let api = Api::new(&daemon, ROOT_TOKEN);
     let (_, listed) = api.get("/v1/integrations").await;
     assert_eq!(listed["integrations"], json!([]));
+    daemon.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn hue_pairing_keeps_the_bridge_certificate_and_starts_pinned() {
+    // A real BSB002 presents a certificate from Philips' private CA, so pairing captures the
+    // leaf. It must be kept: the adapter refuses to send the application key to an unpinned
+    // bridge.
+    let mut params = rcgen::CertificateParams::default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "001788fffe123456");
+    let key_pair = rcgen::KeyPair::generate().expect("generate key");
+    let cert = params.self_signed(&key_pair).expect("self-sign bridge cert");
+    let cert_pem = cert.pem();
+    let bridge = Arc::new(CertificateBridge { cert_pem: cert_pem.clone() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = DaemonRuntime::start_with_options(
+        load(dir.path()),
+        DaemonOptions {
+            hue_pairer: Some(Arc::clone(&bridge) as Arc<dyn HuePairer>),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .expect("hub starts");
+    let api = Api::new(&daemon, ROOT_TOKEN);
+
+    let (status, pairing) = api
+        .post("/v1/integrations/hue/pairing", json!({"values":{"host":"127.0.0.1"}}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{pairing}");
+    let pairing_id = pairing["pairing_id"].as_str().unwrap().to_string();
+    let (status, _) = api
+        .post(&format!("/v1/integrations/pairing/{pairing_id}"), json!({"values":{}}))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let done = api.settle(&pairing_id).await;
+    assert_eq!(done["status"], "done", "{done}");
+
+    // The certificate lives in the vault; the saved section only names it.
+    let hue_file = std::fs::read_to_string(dir.path().join("integrations/hue.toml")).expect("hue file");
+    assert!(
+        hue_file.contains("pinned_ca_secret = \"secret://adapters/hue/hue.hue.bridge_cert_pem\""),
+        "{hue_file}"
+    );
+    assert!(!hue_file.contains("BEGIN CERTIFICATE"), "{hue_file}");
+    let vault = daemon.vault_store().expect("vault");
+    let hue_scope = PrincipalId::new("/adapters/hue").unwrap();
+    let saved = vault
+        .get(&hue_scope, "hue.hue.bridge_cert_pem")
+        .expect("vault read")
+        .expect("the bridge certificate is sealed");
+    assert_eq!(
+        String::from_utf8(saved.value.as_bytes().to_vec()).expect("pem is text"),
+        cert_pem
+    );
+
+    // Turning it off and on again rewrites its section from the saved settings; the vault
+    // handle must survive that rewrite.
+    for enabled in [false, true] {
+        let (status, changed) = api
+            .call(
+                reqwest::Method::PATCH,
+                "/v1/integrations/hue",
+                Some(json!({"enabled": enabled})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        let rewritten = std::fs::read_to_string(dir.path().join("integrations/hue.toml")).unwrap();
+        assert!(
+            rewritten.contains(
+                "pinned_ca_secret = \"secret://adapters/hue/hue.hue.bridge_cert_pem\""
+            ),
+            "{rewritten}"
+        );
+    }
+
+    daemon.shutdown().await.expect("clean shutdown");
+
+    // Point the saved bridge at a port nothing answers on. If the certificate were not read
+    // back from the vault, startup would refuse the unpinned bridge instead of retrying it.
+    let hue_file = dir.path().join("integrations/hue.toml");
+    let edited = std::fs::read_to_string(&hue_file)
+        .unwrap()
+        .replace("https://127.0.0.1\"", "https://127.0.0.1:1\"");
+    assert!(edited.contains("https://127.0.0.1:1\""), "{edited}");
+    std::fs::write(&hue_file, edited).unwrap();
+
+    let daemon = DaemonRuntime::start_with_options(
+        load(dir.path()),
+        DaemonOptions {
+            hue_pairer: Some(Arc::clone(&bridge) as Arc<dyn HuePairer>),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .expect("hub starts");
+    let api = Api::new(&daemon, ROOT_TOKEN);
+    let fact = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut board = daemon.integration_watcher();
+        board
+            .wait_for(|statuses| {
+                statuses
+                    .get("hue")
+                    .is_some_and(|status| status.state == totem_daemon::integrations::IntegrationState::Retrying)
+            })
+            .await
+            .unwrap();
+        loop {
+            let fact = api.status_of("hue").await.expect("status fact");
+            if fact["state"] == "retrying" {
+                break fact;
+            }
+        }
+    })
+    .await
+    .expect("the pinned bridge must start and retry, not fail certificate validation");
+    let message = fact["message"].as_str().unwrap_or_default();
+    assert!(!message.contains("pinned_ca_secret"), "{fact}");
+    assert!(!message.contains("needs its certificate pinned"), "{fact}");
+
+    // Removing the integration takes the certificate out of the vault with the keys.
+    let (status, _) = api.call(reqwest::Method::DELETE, "/v1/integrations/hue", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let vault = daemon.vault_store().expect("vault");
+    for name in [
+        "hue.hue.application_key",
+        "hue.hue.client_key",
+        "hue.hue.bridge_cert_pem",
+    ] {
+        assert!(
+            vault.get(&hue_scope, name).expect("vault read").is_none(),
+            "{name} must be deleted with the integration"
+        );
+    }
     daemon.shutdown().await.expect("clean shutdown");
 }
 

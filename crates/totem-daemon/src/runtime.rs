@@ -1140,7 +1140,7 @@ async fn start_integration(
                 "/adapters/hue",
                 &hue.application_key,
             )?;
-            start_hue_adapter(supervisor, grants, &hue, &config.daemon.data_dir).await
+            start_hue_adapter(supervisor, grants, &hue, &config.daemon.data_dir, vault).await
         }
         "lutron" => start_lutron_adapter(supervisor, grants, section!(lutron), vault).await,
         "insteon" => start_insteon_adapter(supervisor, grants, section!(insteon)).await,
@@ -2600,6 +2600,7 @@ async fn start_hue_adapter(
     grants: &GrantTable,
     hue: &crate::config::HueSection,
     data_dir: &FsPath,
+    vault: Option<&Arc<VaultStore>>,
 ) -> Result<(), DaemonError> {
     let mut config = HueAdapterConfig::new(hue.base_url.clone(), hue.application_key.clone())
         .with_owned_prefix(hue.owned_prefix.clone())
@@ -2608,7 +2609,11 @@ async fn start_hue_adapter(
     if !hue.allowed_cidrs.is_empty() {
         config = config.with_allowed_cidrs(hue.allowed_cidrs.clone());
     }
-    if let Some(path) = hue.pinned_ca_pem_path.as_ref() {
+    // Paired from the app, the bridge certificate lives in the vault; set by hand, in a file.
+    if let Some(handle) = hue.pinned_ca_secret.as_deref() {
+        let pem = resolve_config_secret(vault, "hue.pinned_ca_secret", "/adapters/hue", handle)?;
+        config = config.with_pinned_ca_pem(pem.into_bytes());
+    } else if let Some(path) = hue.pinned_ca_pem_path.as_ref() {
         let pem = read_configured_file("hue.pinned_ca_pem_path", path).await?;
         config = config.with_pinned_ca_pem(pem);
     }

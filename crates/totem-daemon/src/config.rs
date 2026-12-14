@@ -1386,6 +1386,13 @@ max_active_candidates = 128
                         "hue.pinned_ca_pem_path must not be empty when set".to_string(),
                     ));
                 }
+                if let Some(handle) = hue.pinned_ca_secret.as_deref() {
+                    if !is_vault_handle(handle) {
+                        return Err(ConfigError::Validation(
+                            "hue.pinned_ca_secret must be a secret:// vault handle".to_string(),
+                        ));
+                    }
+                }
             }
         }
 
@@ -5168,6 +5175,9 @@ pub struct HueSection {
     pub allowed_cidrs: Vec<String>,
     /// Optional pinned CA certificate for the bridge.
     pub pinned_ca_pem_path: Option<PathBuf>,
+    /// The bridge certificate captured while pairing from the app, as a `secret://` vault
+    /// handle, used instead of `pinned_ca_pem_path`.
+    pub pinned_ca_secret: Option<String>,
     /// Explicitly allow cleartext `http://` to a local bridge or emulator.
     /// Defaults to `false` so bridges use pinned HTTPS unless opted in.
     pub allow_insecure_http: bool,
@@ -5182,6 +5192,7 @@ impl Default for HueSection {
             owned_prefix: "/hue".to_string(),
             allowed_cidrs: Vec::new(),
             pinned_ca_pem_path: None,
+            pinned_ca_secret: None,
             allow_insecure_http: false,
         }
     }
@@ -5196,6 +5207,7 @@ impl fmt::Debug for HueSection {
             .field("owned_prefix", &self.owned_prefix)
             .field("allowed_cidrs", &self.allowed_cidrs)
             .field("pinned_ca_pem_path", &self.pinned_ca_pem_path)
+            .field("pinned_ca_secret", &self.pinned_ca_secret)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
@@ -11432,6 +11444,29 @@ mod tests {
         assert!(!is_vault_handle("secret://adapters/hue"));
         assert!(!is_vault_handle("secret://a/b"));
         assert!(!is_vault_handle("${ENV}"));
+    }
+
+    #[test]
+    fn hue_pinned_certificate_secret_must_be_a_vault_handle() {
+        let valid = "[vault]\nenabled = true\n[hue]\nenabled = true\nbase_url = \"https://192.0.2.11\"\napplication_key = \"secret://hue.home.application_key\"\npinned_ca_secret = \"secret://adapters/hue/hue.home.bridge_cert_pem\"\n";
+        let config = DaemonConfig::from_toml_str_with_env(valid, |_| None)
+            .expect("a pinned certificate handle is accepted");
+        assert_eq!(
+            config
+                .hue
+                .as_ref()
+                .and_then(|hue| hue.pinned_ca_secret.as_deref()),
+            Some("secret://adapters/hue/hue.home.bridge_cert_pem")
+        );
+
+        let invalid = "[vault]\nenabled = true\n[hue]\nenabled = true\nbase_url = \"https://192.0.2.11\"\napplication_key = \"secret://hue.home.application_key\"\npinned_ca_secret = \"hue.home.bridge_cert_pem\"\n";
+        let err = DaemonConfig::from_toml_str_with_env(invalid, |_| None)
+            .expect_err("a bare name is not a vault handle");
+        assert!(
+            err.to_string()
+                .contains("hue.pinned_ca_secret must be a secret:// vault handle"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -106,6 +106,8 @@ pub const HA_TOKEN_SECRET_NAME: &str = "access_token";
 pub const HUE_APPLICATION_KEY_SECRET_NAME: &str = "application_key";
 /// Secret-name suffix a Hue entertainment `clientkey` is sealed under.
 pub const HUE_CLIENT_KEY_SECRET_NAME: &str = "client_key";
+/// Secret-name suffix the bridge's TLS certificate captured while pairing is sealed under.
+pub const HUE_BRIDGE_CERT_SECRET_NAME: &str = "bridge_cert_pem";
 /// Secret-name suffix a HomeKit setup code is sealed under.
 pub const HOMEKIT_SETUP_CODE_SECRET_NAME: &str = "setup_code";
 /// Secret-name suffix an ESPHome Noise PSK is sealed under.
@@ -2447,6 +2449,7 @@ impl FlowRegistry {
                     HUE_APPLICATION_KEY_SECRET_NAME,
                 ),
                 instance_secret_name(HUE_SECRET_PREFIX, &instance, HUE_CLIENT_KEY_SECRET_NAME),
+                instance_secret_name(HUE_SECRET_PREFIX, &instance, HUE_BRIDGE_CERT_SECRET_NAME),
             ];
             match self.any_secret_sealed(HUE_ADAPTER_ID, &targets) {
                 Ok(true) => return StepAdvance::Retry(SECRET_ALREADY_EXISTS.to_string()),
@@ -2491,9 +2494,23 @@ impl FlowRegistry {
                     &instance,
                     HUE_CLIENT_KEY_SECRET_NAME,
                 ),
-                allowed_hosts: vec![host],
+                allowed_hosts: vec![host.clone()],
                 kind: SecretKind::StaticToken,
                 value: Zeroizing::new(client_key.to_string()),
+            });
+        }
+        // The certificate is the only trust anchor for the bridge's private CA. Pairing is
+        // trust-on-first-use; keeping this certificate makes every later connection pinned.
+        if let Some(cert_pem) = credentials.captured_cert_pem() {
+            pending.push(PendingSecret {
+                name: instance_secret_name(
+                    HUE_SECRET_PREFIX,
+                    &instance,
+                    HUE_BRIDGE_CERT_SECRET_NAME,
+                ),
+                allowed_hosts: vec![host],
+                kind: SecretKind::StaticToken,
+                value: Zeroizing::new(String::from_utf8_lossy(cert_pem).into_owned()),
             });
         }
 

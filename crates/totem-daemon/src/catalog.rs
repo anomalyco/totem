@@ -2270,6 +2270,9 @@ pub fn build_section(
         "hue" => {
             put_str(&mut table, "base_url", format!("https://{}", url_host(&host)));
             put_str(&mut table, "application_key", handle("application_key")?);
+            if let Some(handle) = handle("pinned_ca") {
+                put_str(&mut table, "pinned_ca_secret", handle);
+            }
             pin(&mut table);
         }
         "lutron" => {
@@ -2914,6 +2917,7 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
                 "application_key".into(),
                 Some(section.application_key.clone()).filter(|t| !t.is_empty()),
             ));
+            secrets.push(("pinned_ca".into(), section.pinned_ca_secret.clone()));
             section.enabled
         }
         "lutron" => {
@@ -3238,7 +3242,10 @@ pub fn values_from_config(id: &str, config: &DaemonConfig) -> Option<SavedValues
     saved.enabled = enabled;
     for (key, value) in secrets {
         let value = value.filter(|value| !value.trim().is_empty());
-        if !matches!(key.as_str(), "application_key" | "ca_cert" | "client_cert" | "client_key") {
+        if !matches!(
+            key.as_str(),
+            "application_key" | "pinned_ca" | "ca_cert" | "client_cert" | "client_key"
+        ) {
             saved.secrets.insert(key.clone(), value.is_some());
         }
         if let Some(handle) = value.filter(|value| crate::config::is_vault_handle(value)) {
@@ -3363,7 +3370,11 @@ mod tests {
     fn handles_for(id: &str, checked: &Validated) -> BTreeMap<String, String> {
         let mut handles: BTreeMap<String, String> = match id {
             "ha_bridge" => [("token", "secret://adapters/ha-bridge/ha.x.access_token")].into(),
-            "hue" => [("application_key", "secret://adapters/hue/hue.x.application_key")].into(),
+            "hue" => [
+                ("application_key", "secret://adapters/hue/hue.x.application_key"),
+                ("pinned_ca", "secret://adapters/hue/hue.x.bridge_cert_pem"),
+            ]
+            .into(),
             "lutron" => [
                 ("ca_cert", "secret://adapters/lutron/lutron.lutron.leap_ca_pem"),
                 ("client_cert", "secret://adapters/lutron/lutron.lutron.leap_client_cert_pem"),
