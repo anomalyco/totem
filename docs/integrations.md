@@ -130,7 +130,16 @@ Enter the bridge's address, press the round link button on top of the bridge, th
 
 **You need:** the bridge's address. In the configuration file you also need an application key
 from the bridge; [Add your first devices](adding-devices.md#4-store-the-key-or-password) shows
-how to get one by pressing the bridge's link button.
+how to get one by pressing the bridge's link button. A real bridge's certificate is issued by
+Philips' private CA, so a configuration-file setup also pins the bridge's certificate. The app
+saves that certificate in the vault while pairing and needs no file.
+
+Save the bridge's certificate once (the command works on macOS and Linux):
+
+```sh
+openssl s_client -connect 192.168.1.11:443 </dev/null 2>/dev/null \
+  | openssl x509 -outform PEM > hue-bridge.pem
+```
 
 **Devices that appear:** every light, grouped by the rooms you set up in the Hue app, with
 on and off, brightness and color temperature. Changes made in the Hue app show up right away.
@@ -140,6 +149,7 @@ on and off, brightness and color temperature. Changes made in the Hue app show u
 enabled = true
 base_url = "https://192.168.1.11"
 application_key = "secret://hue-key"
+pinned_ca_pem_path = "/etc/totem/hue-bridge.pem"
 allowed_cidrs = ["192.168.1.11/32"]
 ```
 
@@ -151,7 +161,8 @@ totemd vault seal-secret --adapter /adapters/hue --name hue-key --kind api-key -
 | --- | --- | --- |
 | `base_url` | none | The bridge's address, starting with `https://`. |
 | `application_key` | none | The bridge key: `"secret://<name>"` from the vault, or `"${VARIABLE}"`. |
-| `pinned_ca_pem_path` | none | A certificate file to trust for the bridge, if you have one. |
+| `pinned_ca_pem_path` | none | The bridge's certificate in PEM form. Required for a real bridge set up in this file; pairing in the app stores the same certificate in the vault. |
+| `pinned_ca_secret` | none | The vault handle pairing writes for that certificate; leave it out when using `pinned_ca_pem_path`. |
 | `allow_insecure_http` | `false` | Explicitly allow cleartext `http://` for a local bridge or emulator. Keep `false` so real bridges stay on pinned HTTPS. |
 
 ### Lutron Caseta

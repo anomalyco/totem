@@ -113,8 +113,13 @@ Open the file in a text editor and paste the example at the end. For a Philips H
 enabled = true
 base_url = "https://192.168.1.11"
 application_key = "secret://hue-key"
+pinned_ca_pem_path = "/home/you/hue-bridge.pem"
 allowed_cidrs = ["192.168.1.11/32"]
 ```
+
+A real Hue bridge uses a certificate from Philips' private CA, so the example also pins the
+bridge's certificate; [Philips Hue](integrations.md#philips-hue) shows the one command that
+saves it. Pairing in the app saves the same certificate in the vault for you.
 
 `allowed_cidrs` lists the only addresses this integration may contact. `192.168.1.11/32` means
 "this one address". The hub refuses to send your devices' data anywhere else.

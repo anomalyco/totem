@@ -230,7 +230,7 @@ cd_trust_dir = "/var/lib/totem/matter/cd"
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `paa_trust_dir` | built-in roots | Folder of Matter Product Attestation Authority (PAA) root certificates (`.der` and `.pem`) verified when commissioning devices in `"native"` mode. Relative paths resolve from `totem.toml`'s folder, and `totemd check` verifies that every certificate loads cleanly. |
+| `paa_trust_dir` | none | Folder of Matter Product Attestation Authority (PAA) root certificates (`.der` and `.pem`) verified when commissioning devices in `"native"` mode. Commissioning a new device needs one; already-commissioned devices keep working without it. Relative paths resolve from `totem.toml`'s folder, and `totemd check` verifies that every certificate loads cleanly. |
 | `cd_trust_dir` | none | Optional folder of Matter Certification Declaration (CD) signing certificates (`.der` and `.pem`) for `"native"` mode. Relative paths resolve from `totem.toml`'s folder. |
 
 For Matter over Thread, the hub must accept the border router's IPv6 route information

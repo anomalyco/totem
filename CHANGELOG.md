@@ -95,6 +95,8 @@ The first version.
 - MQTT supports TLS (`tls = true` and `ca_pem_path`), skips Zigbee2MQTT bridge duplicates by
   default when `[zigbee]` runs in Z2M mode (`skip_z2m_bridge_devices`), and enforces
   `SafetyClass::Critical` on legacy `lock.command.request@1` and `cover.command.request@1` schemas.
+- Pairing a Philips Hue bridge from the app keeps the bridge's certificate in the vault, so the
+  bridge stays pinned afterwards with no certificate file to save.
 - Philips Hue keeps pinned HTTPS by default and adds an explicit `allow_insecure_http = true`
   opt-in for local `http://` bridges or emulators.
 - Helpers adds device proxies (`[[helpers.proxies]]`) with fallback targets and linear or invert

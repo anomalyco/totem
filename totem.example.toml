@@ -53,4 +53,5 @@ ssdp = false
 # enabled = true
 # base_url = "https://192.168.1.11"
 # application_key = "secret://hue-key"
+# pinned_ca_pem_path = "/etc/totem/hue-bridge.pem"
 # allowed_cidrs = ["192.168.1.11/32"]
