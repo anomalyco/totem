@@ -55,6 +55,13 @@
 //! were asked for; see `vidaa_lane`. A poll's session ends as soon as its reads are answered,
 //! so a command waits milliseconds behind it, not the two seconds a silent television is given.
 //!
+//! # Starting does not wait on every television
+//!
+//! The first poll round reads every television at once and is given [`STARTUP_POLL_WAIT`] in
+//! all, so the adapter is ready in bounded time however many televisions there are and whether
+//! they answer, are off, or are waiting to be paired. One that has not answered by then is read
+//! again by the poll loop.
+//!
 //! # Only what answered is listed
 //!
 //! A configured television is not a device until it has answered: an address where nothing
@@ -76,6 +83,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -818,7 +826,7 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
             mount_entered(&shell, &runtime);
             let configured: Vec<TvUpdate> = shell.endpoints.values().map(configured).collect();
             fold_and_publish(&shell, &runtime, configured).await?;
-            let _ = poll_round(&shell, &runtime).await;
+            let _ = poll_round(&shell, &runtime, Some(STARTUP_POLL_WAIT)).await;
             Ok(())
         }
     });
@@ -2041,43 +2049,98 @@ fn persist_secret(
         .map_err(|err| SdkError::Protocol(err.to_string()))
 }
 
+/// How long the adapter waits, while it starts, for the televisions' first answers.
+///
+/// The hub gives an integration ten seconds to start. A television that is off takes a whole
+/// request timeout to say nothing, and one waiting to be paired takes two seconds, so the first
+/// round reads them all at once and stops waiting here: the time to start does not grow with
+/// the number of televisions.
+pub const STARTUP_POLL_WAIT: Duration = Duration::from_secs(6);
+
+/// Why one television's read produced nothing.
+enum Unread {
+    /// No read could be planned for it.
+    Unplanned,
+    /// It was asked, and the read failed.
+    Failed(SdkError),
+}
+
+/// Reads one television's snapshot.
+async fn poll_one(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    id: &str,
+) -> Result<Vec<TvUpdate>, Unread> {
+    let endpoint = shell.endpoint(id).map_err(|_| Unread::Unplanned)?;
+    let calls = codec::snapshot_calls(endpoint.dialect, id).map_err(|_| Unread::Unplanned)?;
+    // Taken before the read asks anything: a command sent after this makes its answer stale.
+    let stamp = shell.lock_fence().read_started();
+    let produced = perform_all(shell, runtime, id, &calls)
+        .await
+        .map_err(Unread::Failed)?;
+    // A stale answer is dropped whole; the next round reports the television again.
+    if shell.lock_fence().is_current(id, stamp) {
+        Ok(produced)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// One poll round: every television's snapshot, plus the adapter's own health.
-async fn poll_round(shell: &Arc<Shell>, runtime: &AdapterRuntime<Arc<Shell>>) -> bool {
+///
+/// The televisions are read at the same time, each on its own connection, so one that is slow
+/// or silent holds up nobody else. With `patience`, the round stops waiting when it runs out:
+/// a television still unanswered is given up on for this round and reported as not connected.
+async fn poll_round(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    patience: Option<Duration>,
+) -> bool {
+    let mut reads: FuturesUnordered<_> = shell
+        .endpoints
+        .keys()
+        .map(|id| async move { (id, poll_one(shell, runtime, id).await) })
+        .collect();
+    let deadline = patience.map(|patience| tokio::time::Instant::now() + patience);
+    let mut answered = BTreeMap::new();
+    loop {
+        let next = match deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, reads.next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+            None => reads.next().await,
+        };
+        let Some((id, outcome)) = next else {
+            break;
+        };
+        answered.insert(id, outcome);
+    }
+    // Whatever is still being read is given up on here.
+    drop(reads);
+
     let mut updates: Vec<TvUpdate> = Vec::new();
     let mut ok = true;
     let mut failed: Option<String> = None;
-
-    let ids: Vec<String> = shell.endpoints.keys().cloned().collect();
-    for id in &ids {
-        let Ok(endpoint) = shell.endpoint(id) else {
-            ok = false;
-            continue;
-        };
-        let calls = match codec::snapshot_calls(endpoint.dialect, id) {
-            Ok(calls) => calls,
-            Err(_) => {
-                ok = false;
-                failed = Some(id.clone());
-                continue;
-            }
-        };
-        // Taken before the round asks anything: a command sent after this makes its answer stale.
-        let stamp = shell.lock_fence().read_started();
-        match perform_all(shell, runtime, id, &calls).await {
-            Ok(mut produced) => {
+    for id in shell.endpoints.keys() {
+        let unread = match answered.remove(id) {
+            Some(Ok(mut produced)) => {
                 // Each television answers or not on its own, so the status can say which.
                 runtime.device_connected(id);
-                // A stale answer is dropped whole; the next round reports the television again.
-                if shell.lock_fence().is_current(id, stamp) {
-                    updates.append(&mut produced);
-                }
+                updates.append(&mut produced);
+                continue;
             }
-            Err(err) => {
-                runtime.device_not_connected(id, &err);
-                ok = false;
-                failed = Some(id.clone());
-            }
+            Some(Err(Unread::Unplanned)) => None,
+            Some(Err(Unread::Failed(err))) => Some(err),
+            None => Some(SdkError::Timeout(
+                "the television had not answered when the round stopped waiting".to_owned(),
+            )),
+        };
+        if let Some(err) = unread {
+            runtime.device_not_connected(id, &err);
         }
+        ok = false;
+        failed = Some(id.clone());
     }
 
     updates.push(if ok {
@@ -2220,7 +2283,7 @@ async fn run_poll_loop(shell: Arc<Shell>, runtime: AdapterRuntime<Arc<Shell>>) -
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let _ = poll_round(&shell, &runtime).await;
+                let _ = poll_round(&shell, &runtime, None).await;
             }
             _ = shutdown.changed() => {
                 return Ok(());

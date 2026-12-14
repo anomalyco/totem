@@ -2094,6 +2094,45 @@ async fn five_vidaa_televisions_that_answer_are_all_read_well_inside_the_time_to
     }
 }
 
+/// Five current televisions, none paired yet: each accepts the session and answers no read, so
+/// each read ends only when its two seconds run out. They are read at once, not one after
+/// another, so the adapter is ready well inside the ten seconds the hub gives an integration to
+/// start, and a request to pair is taken at once.
+#[tokio::test]
+async fn five_unpaired_vidaa_televisions_do_not_hold_up_the_start_and_can_then_be_paired() {
+    let mut fakes = Vec::new();
+    let mut endpoints = Vec::new();
+    for n in 1..=5 {
+        let (fake, addr) = start_fake_vidaa(VidaaFirmware::Current, None).await;
+        endpoints.push(
+            TvEndpoint::new(format!("den-{n}"), TvDialect::Vidaa, addr.ip().to_string())
+                .expect("endpoint")
+                .with_port(addr.port()),
+        );
+        fakes.push(fake);
+    }
+    let started = Instant::now();
+    let (harness, _adapter) = start_adapter(config(endpoints)).await;
+    let took = started.elapsed();
+    // One after another they would take ten seconds: two for each television.
+    assert!(took < Duration::from_secs(5), "five unpaired televisions took {took:?} to start");
+
+    for (n, fake) in fakes.iter().enumerate() {
+        let path = format!("/tv/tvs/den-{}", n + 1);
+        assert!(mounted(&harness, &path), "{path} is not listed");
+        assert_eq!(told_power_at(&harness, &path), None, "{path} is not paired");
+        let asked: Vec<String> = fake.actions().into_iter().map(|packet| packet.action).collect();
+        assert_eq!(asked, ["gettvstate", "getvolume", "sourcelist", "applist"], "{path}");
+
+        let response = harness
+            .request(&path, tv_request_schema_name().expect("schema"), json!({ "action": "pair" }))
+            .await
+            .expect("the request is answered");
+        assert_eq!(response.payload["ok"], true, "{path}: {} {}", response.schema, response.payload);
+        assert!(fake.actions().iter().any(|packet| packet.action == "vidaa_app_connect"), "{path}");
+    }
+}
+
 /// A television that accepts the session and then drops it: the integration is not working, and
 /// the television is listed with nothing said about its state.
 #[tokio::test]
