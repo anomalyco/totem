@@ -40,6 +40,11 @@ pub struct Cloud {
     pub ring_reads: AtomicUsize,
     /// How many times a replaced Ring refresh token was used.
     pub ring_refreshes: AtomicUsize,
+    /// When set, Ring's device list says the doorbell is offline.
+    pub ring_offline: AtomicBool,
+    /// When not zero, the second of 22:13 UTC at which the doorbell's presses happened;
+    /// otherwise ten seconds before the hub's test clock starts.
+    pub ring_pressed_at: AtomicUsize,
     heat: AtomicUsize,
 }
 
@@ -269,12 +274,13 @@ fn ring_caller(headers: &HeaderMap) -> &str {
         .unwrap()
 }
 
-async fn ring_devices(headers: HeaderMap) -> Json<Value> {
+async fn ring_devices(State(cloud): State<Arc<Cloud>>, headers: HeaderMap) -> Json<Value> {
     let token = ring_caller(&headers);
     assert!(matches!(token, "ring-access" | "ring-fresh"));
+    let connection = if cloud.ring_offline.load(SeqCst) { "offline" } else { "online" };
     // Deliberately echo the access token as the name: the codec must see only [REDACTED].
     Json(json!({"doorbots":[{"id":7001,"description":token,"kind":"doorbell_v4","battery_life":"87",
-        "alerts":{"connection":"online"}}],"authorized_doorbots":[],"chimes":[{"id":7003}]}))
+        "alerts":{"connection":connection}}],"authorized_doorbots":[],"chimes":[{"id":7003}]}))
 }
 
 async fn ring_history(
@@ -287,12 +293,17 @@ async fn ring_history(
     assert_eq!(id, 7001);
     assert_eq!(query["limit"], "10");
     cloud.ring_reads.fetch_add(1, SeqCst);
-    // Ten seconds before the hub's test clock (2023-11-14 22:13:20 UTC), newest first: a press
-    // stays in the history for every read that follows it.
+    // Ten seconds before the hub's test clock (2023-11-14 22:13:20 UTC) unless a test says
+    // when, newest first: a press stays in the history for every read that follows it.
+    let second = match cloud.ring_pressed_at.load(SeqCst) {
+        0 => 10,
+        second => second,
+    };
+    let pressed = format!("2023-11-14T22:13:{second:02}.000Z");
     let presses = cloud.ring_presses.load(SeqCst);
     let events: Vec<Value> = (1..=presses)
         .rev()
-        .map(|n| json!({"id":9000 + n,"created_at":"2023-11-14T22:13:10.000Z","kind":"ding","answered":false}))
+        .map(|n| json!({"id":9000 + n,"created_at":pressed,"kind":"ding","answered":false}))
         .collect();
     Json(Value::Array(events))
 }

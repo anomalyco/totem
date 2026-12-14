@@ -916,7 +916,9 @@ newest, so a token saved here cannot also be used anywhere else.
 A press shows as a button press on the doorbell, up to 20 seconds after it happened, and can
 start a routine. Every press does, also when two come close together. Motion shows for a
 minute after Ring records it. Battery level and whether the doorbell is online are read every
-15 minutes. There is no video, and nothing on the doorbell can be changed from the hub.
+15 minutes. A doorbell that was offline then shows as back as soon as Ring records a press or
+motion from it, and a press is passed on either way. There is no video, and nothing on the
+doorbell can be changed from the hub.
 
 ### Genie Aladdin Connect
 
