@@ -46,6 +46,15 @@
 //! command is still answered; only its updates are withheld, and the next poll reports the
 //! television again.
 //!
+//! # One session at a time for a Vidaa television
+//!
+//! A Vidaa television's broker knows this adapter by one client identifier, and MQTT lets a
+//! client identifier hold one session: a second sign-in drops the first. The poll loop, the
+//! request handlers and pairing therefore never open a session themselves. Each television has
+//! one lane, a task that owns its sessions and runs them one after another in the order they
+//! were asked for; see `vidaa_lane`. A poll's session ends as soon as its reads are answered,
+//! so a command waits milliseconds behind it, not the two seconds a silent television is given.
+//!
 //! # Only what answered is listed
 //!
 //! A configured television is not a device until it has answered: an address where nothing
@@ -63,7 +72,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -71,7 +80,7 @@ use futures_util::{SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use totem_adapter_media::schema::MediaCommand;
 use totem_adapter_sdk::app::{
@@ -623,6 +632,8 @@ struct Shell {
     /// Which televisions have answered, and which of those are listed; see the module
     /// documentation.
     listing: Mutex<Listing>,
+    /// One lane for each Vidaa television, started at its first session; see [`vidaa_lane`].
+    vidaa_lanes: BTreeMap<String, OnceLock<mpsc::Sender<VidaaJob>>>,
 }
 
 /// Which televisions have answered, and which are listed.
@@ -737,6 +748,12 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
         .map(|tv| (tv.id.clone(), tv.clone()))
         .collect();
 
+    let vidaa_lanes = endpoints
+        .values()
+        .filter(|tv| tv.dialect == TvDialect::Vidaa)
+        .map(|tv| (tv.id.clone(), OnceLock::new()))
+        .collect();
+
     let shell = Arc::new(Shell {
         codec: TvCodec::new(),
         state: Mutex::new(TvCodecState::default()),
@@ -752,6 +769,7 @@ pub fn build_tv_adapter(config: TvConfig) -> SdkResult<TvAdapter> {
         broadcast_port: config.broadcast_port,
         fence: Mutex::new(StateFence::new()),
         listing: Mutex::new(Listing::default()),
+        vidaa_lanes,
     });
 
     let mut builder: AdapterAppBuilder<Arc<Shell>> =
@@ -1113,13 +1131,68 @@ struct VidaaTlsBundle {
     client_key_pem: Option<String>,
 }
 
+/// How many sessions may wait for one television before the next asker waits to join them.
+const VIDAA_LANE_DEPTH: usize = 8;
+
+/// One Vidaa session waiting its turn on a television's lane.
+struct VidaaJob {
+    shell: Arc<Shell>,
+    runtime: AdapterRuntime<Arc<Shell>>,
+    publishes: Vec<(String, String)>,
+    answer: oneshot::Sender<SdkResult<Vec<TvUpdate>>>,
+}
+
+/// Runs one Vidaa session for a television, after every session asked for before it.
+///
+/// Every session signs in with the television's one client identifier, and an MQTT broker lets
+/// a client identifier hold one session: when a second signs in, the first is dropped. The poll
+/// loop, the request handlers and pairing would cut each other off, so each television has one
+/// lane, and a session is handed to it instead of being opened by whoever wants it.
+async fn run_vidaa(
+    shell: &Arc<Shell>,
+    runtime: &AdapterRuntime<Arc<Shell>>,
+    id: &str,
+    publishes: &[(String, String)],
+) -> SdkResult<Vec<TvUpdate>> {
+    let lane = shell.vidaa_lanes.get(id).ok_or_else(|| {
+        SdkError::Protocol("an mqtt call was planned for a non-vidaa television".to_owned())
+    })?;
+    let lane = lane.get_or_init(|| {
+        let (lane, jobs) = mpsc::channel(VIDAA_LANE_DEPTH);
+        tokio::spawn(vidaa_lane(id.to_owned(), jobs));
+        lane
+    });
+    let stopped = || SdkError::Disconnected("the television's sessions have stopped".to_owned());
+    let (answer, answered) = oneshot::channel();
+    lane.send(VidaaJob {
+        shell: Arc::clone(shell),
+        runtime: runtime.clone(),
+        publishes: publishes.to_vec(),
+        answer,
+    })
+    .await
+    .map_err(|_| stopped())?;
+    answered.await.map_err(|_| stopped())?
+}
+
+/// Owns one television's broker sessions: one at a time, in the order they were asked for.
+///
+/// The lane holds nothing between sessions, so it ends when the adapter that feeds it is gone.
+/// A session whose asker stopped waiting is still finished: the television already has it.
+async fn vidaa_lane(id: String, mut jobs: mpsc::Receiver<VidaaJob>) {
+    while let Some(job) = jobs.recv().await {
+        let outcome = vidaa_session(&job.shell, &job.runtime, &id, &job.publishes).await;
+        let _ = job.answer.send(outcome);
+    }
+}
+
 /// Performs one short-lived Vidaa MQTT session: connect, subscribe, publish, collect feedback.
 ///
 /// A session is deliberately short. A television in standby keeps a TCP connection open without
 /// answering, so a missed reply is the only reliable sign it is asleep; closing after each round
-/// also means no long-lived task owns a socket for every television in the house. The pairing
-/// the television issued is the only thing that survives, in the vault.
-async fn run_vidaa(
+/// also means no socket stays open for every television in the house. The pairing the
+/// television issued is the only thing that survives, in the vault.
+async fn vidaa_session(
     shell: &Arc<Shell>,
     runtime: &AdapterRuntime<Arc<Shell>>,
     id: &str,
@@ -1150,9 +1223,13 @@ async fn run_vidaa(
         write_vidaa(&mut stream, vidaa::encode_publish(&topic, payload.as_bytes())).await?;
     }
 
-    // A poll needs its answers; a command only needs the television to have received it, and a
-    // state broadcast usually follows within a few hundred milliseconds. Pairing waits for the
-    // television's own word.
+    // A poll needs its answers, and is done the moment it has them all; a command only needs
+    // the television to have received it, and a state broadcast usually follows within a few
+    // hundred milliseconds. Pairing waits for the television's own word.
+    let mut unanswered: Vec<vidaa::MessageKind> = match session {
+        VidaaSession::Poll => vidaa::SNAPSHOT_ANSWERS.to_vec(),
+        _ => Vec::new(),
+    };
     let patience = match session {
         VidaaSession::Poll => shell.request_timeout.min(Duration::from_secs(2)),
         VidaaSession::Command => VIDAA_COMMAND_WAIT,
@@ -1174,7 +1251,14 @@ async fn run_vidaa(
         };
         heard = true;
         updates.extend(codec::updates_from_vidaa_message(id, &topic, &payload));
-        match (session, vidaa::message_kind(&topic)) {
+        let kind = vidaa::message_kind(&topic);
+        if session == VidaaSession::Poll {
+            unanswered.retain(|awaited| *awaited != kind);
+            if unanswered.is_empty() {
+                break;
+            }
+        }
+        match (session, kind) {
             (VidaaSession::ShowCode, vidaa::MessageKind::Authentication) => {
                 code_shown = true;
                 break;

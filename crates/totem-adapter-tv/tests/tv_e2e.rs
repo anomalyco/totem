@@ -21,9 +21,11 @@
 //!   into a payload;
 //! - a command a dialect cannot express is refused without touching the television.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -1528,6 +1530,14 @@ struct FakeVidaa {
     firmware: VidaaFirmware,
     packets: Mutex<Vec<RecordedVidaa>>,
     sign_ins: Mutex<Vec<VidaaSignIn>>,
+    /// The open session of each client identifier, as a broker keeps them: one each.
+    holders: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Sessions the broker dropped, still in use, because another signed in with their
+    /// client identifier.
+    cut_off: AtomicUsize,
+    /// For each session that asked the four snapshot reads: how long it stayed after the last
+    /// was answered.
+    lingered: Mutex<Vec<Duration>>,
 }
 
 impl FakeVidaa {
@@ -1553,6 +1563,31 @@ impl FakeVidaa {
         self.actions()
             .into_iter()
             .find(|packet| packet.action == action && packet.payload == payload)
+    }
+
+    fn lingered(&self) -> Vec<Duration> {
+        self.lingered.lock().expect("linger log").clone()
+    }
+
+    /// Gives `client_id` to `session`. MQTT 3.1.1 lets a client identifier hold one session:
+    /// the one that held it is told to go.
+    fn hold(&self, client_id: &str, session: &Arc<tokio::sync::Notify>) {
+        let older = self
+            .holders
+            .lock()
+            .expect("holders")
+            .insert(client_id.to_owned(), Arc::clone(session));
+        if let Some(older) = older {
+            older.notify_one();
+        }
+    }
+
+    /// Frees `client_id` if `session` still holds it.
+    fn release(&self, client_id: &str, session: &Arc<tokio::sync::Notify>) {
+        let mut holders = self.holders.lock().expect("holders");
+        if holders.get(client_id).is_some_and(|held| Arc::ptr_eq(held, session)) {
+            holders.remove(client_id);
+        }
     }
 }
 
@@ -1616,8 +1651,40 @@ where
     // Whether this session may command the television, not just pair with it.
     let mut obeyed = false;
     let mut buffer = Vec::new();
-    while let Some(packet) = read_mqtt(&mut stream, &mut buffer).await {
+    let session = Arc::new(tokio::sync::Notify::new());
+    // The snapshot reads still unanswered, and when the last of them was answered.
+    let mut unread = vec!["gettvstate", "getvolume", "sourcelist", "applist"];
+    let mut answered: Option<Instant> = None;
+    loop {
+        let packet = tokio::select! {
+            packet = read_mqtt(&mut stream, &mut buffer) => packet,
+            () = session.notified() => {
+                // Another session signed in with this client identifier. A session that had
+                // not yet said goodbye was cut off while its client was still using it.
+                let goodbye = tokio::time::timeout(
+                    Duration::from_millis(50),
+                    read_mqtt(&mut stream, &mut buffer),
+                )
+                .await;
+                let leaving = matches!(&goodbye, Ok(None))
+                    || matches!(&goodbye, Ok(Some(last)) if last.first().map(|byte| byte >> 4) == Some(14));
+                if !leaving {
+                    fake.cut_off.fetch_add(1, Ordering::SeqCst);
+                }
+                return;
+            }
+        };
+        let Some(packet) = packet else {
+            break;
+        };
         match packet.first().map(|byte| byte >> 4) {
+            // DISCONNECT: the session is over, and its client identifier is free again.
+            Some(14) => {
+                if let Some(answered) = answered.take() {
+                    fake.lingered.lock().expect("linger log").push(answered.elapsed());
+                }
+                fake.release(&client_id, &session);
+            }
             Some(1) => {
                 let sign_in = sign_in_of(&packet).expect("a CONNECT with three strings");
                 client_id.clone_from(&sign_in.client_id);
@@ -1637,6 +1704,7 @@ where
                 if !accepted || fake.firmware == VidaaFirmware::Dropping {
                     return;
                 }
+                fake.hold(&client_id, &session);
             }
             Some(8) => {
                 let _ = stream.write_all(&[0x90, 0x04, 0x00, 0x01, 0x00, 0x00]).await;
@@ -1654,6 +1722,10 @@ where
                 let action = topic.rsplit('/').next().unwrap_or("").to_owned();
                 fake.record(&action, payload);
                 let own = |kind: &str| format!("/remoteapp/mobile/{client_id}/ui_service/data/{kind}");
+                if obeyed {
+                    unread.retain(|read| *read != action);
+                }
+                let last_read = obeyed && unread.is_empty() && answered.is_none();
 
                 match action.as_str() {
                     "vidaa_app_connect" => {
@@ -1737,10 +1809,14 @@ where
                     }
                     _ => {}
                 }
+                if last_read {
+                    answered = Some(Instant::now());
+                }
             }
             _ => {}
         }
     }
+    fake.release(&client_id, &session);
 }
 
 /// Starts a fake television, behind `tls` when one is given.
@@ -1752,6 +1828,9 @@ async fn start_fake_vidaa(
         firmware,
         packets: Mutex::new(Vec::new()),
         sign_ins: Mutex::new(Vec::new()),
+        holders: Mutex::new(HashMap::new()),
+        cut_off: AtomicUsize::new(0),
+        lingered: Mutex::new(Vec::new()),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("address");
@@ -1788,7 +1867,12 @@ fn vidaa_endpoint(addr: SocketAddr) -> TvEndpoint {
 
 /// The power state retained for the television, if one was told.
 fn told_power(harness: &TestHarness) -> Option<bool> {
-    let path = totem_adapter_sdk::totem_core::Path::new(TV_PATH).expect("a valid path");
+    told_power_at(harness, TV_PATH)
+}
+
+/// The power state retained for the television at `path`, if one was told.
+fn told_power_at(harness: &TestHarness, path: &str) -> Option<bool> {
+    let path = totem_adapter_sdk::totem_core::Path::new(path).expect("a valid path");
     let bus = harness.bus();
     let thing = bus.paths().resolve(&path)?;
     let event = bus.retained_event(thing, &tv_schema_name().expect("schema"))?;
@@ -1929,6 +2013,85 @@ async fn a_vidaa_television_pairs_with_the_code_on_its_screen_and_keeps_its_toke
 
     // Another brand has no code to take.
     assert!(fake.sign_ins().iter().all(|sign_in| sign_in.username != vidaa::STATIC_USERNAME));
+}
+
+/// The poll loop, commands and a pairing request all want one television at the same moment.
+/// Its broker gives the television's client identifier to one session at a time and drops the
+/// older when a second signs in, so they take turns: none is cut off, and every one is answered.
+#[tokio::test]
+async fn sessions_for_one_vidaa_television_take_turns_on_its_broker() {
+    let (fake, addr) = start_fake_vidaa(VidaaFirmware::Older, None).await;
+    // Polled far more often than a real television would be (the builder allows no less than
+    // `MIN_POLL_INTERVAL`), so a poll is always due while a command's session is listening.
+    let mut configuration = config(vec![vidaa_endpoint(addr)]);
+    configuration.poll_interval = Duration::from_millis(50);
+    let (harness, _adapter) = start_adapter(configuration).await;
+
+    let asks = [
+        json!({ "action": "remote_key", "remote_key": "home" }),
+        json!({ "action": "set_volume", "level": 0.3 }),
+        json!({ "action": "pair" }),
+        json!({ "action": "remote_key", "remote_key": "back" }),
+        json!({ "action": "set_volume", "level": 0.4 }),
+    ];
+    let answers = futures_util::future::join_all(asks.iter().map(|payload| {
+        harness.request(TV_PATH, tv_request_schema_name().expect("schema"), payload.clone())
+    }))
+    .await;
+    for (payload, answer) in asks.iter().zip(answers) {
+        let response = answer.expect("the request is answered");
+        assert_ne!(
+            response.schema.as_str(),
+            "adapter.error@1",
+            "{payload} was cut off or refused: {}",
+            response.payload
+        );
+    }
+    assert!(fake.saw("sendkey", "KEY_HOME").is_some());
+    assert!(fake.saw("changevolume", "30").is_some() && fake.saw("changevolume", "40").is_some());
+    assert!(fake.actions().iter().any(|packet| packet.action == "vidaa_app_connect"));
+    // The poll that came due meanwhile waited its turn, got it, and was not cut off either.
+    let polls = || fake.actions().iter().filter(|packet| packet.action == "applist").count();
+    await_until("the poll that waited its turn", || (polls() >= 3).then_some(())).await;
+    assert_eq!(
+        fake.cut_off.load(Ordering::SeqCst),
+        0,
+        "a session signed in while another was still using the television's client identifier"
+    );
+    assert_eq!(told_power(&harness), Some(true));
+}
+
+/// A poll is over as soon as its four reads are answered, not when its two seconds run out.
+/// Five televisions that all answer are therefore read, one after another, well inside the ten
+/// seconds the hub gives an integration to start.
+#[tokio::test]
+async fn five_vidaa_televisions_that_answer_are_all_read_well_inside_the_time_to_start() {
+    let mut fakes = Vec::new();
+    let mut endpoints = Vec::new();
+    for n in 1..=5 {
+        let (fake, addr) = start_fake_vidaa(VidaaFirmware::Older, None).await;
+        endpoints.push(
+            TvEndpoint::new(format!("den-{n}"), TvDialect::Vidaa, addr.ip().to_string())
+                .expect("endpoint")
+                .with_port(addr.port()),
+        );
+        fakes.push(fake);
+    }
+    let started = Instant::now();
+    let (harness, _adapter) = start_adapter(config(endpoints)).await;
+    let took = started.elapsed();
+    // Waiting out every poll would take ten seconds: two for each television.
+    assert!(took < Duration::from_secs(5), "five televisions took {took:?} to start");
+
+    for (n, fake) in fakes.iter().enumerate() {
+        let path = format!("/tv/tvs/den-{}", n + 1);
+        assert_eq!(told_power_at(&harness, &path), Some(true), "{path} was not read at startup");
+        let asked: Vec<String> = fake.actions().into_iter().map(|packet| packet.action).collect();
+        assert_eq!(asked, ["gettvstate", "getvolume", "sourcelist", "applist"], "{path}");
+        // The session said goodbye once the last read was answered, not two seconds later.
+        let lingered = await_until("the end of the poll", || fake.lingered().first().copied()).await;
+        assert!(lingered < Duration::from_secs(1), "{path} was listened to for {lingered:?} after its last answer");
+    }
 }
 
 /// A television that accepts the session and then drops it: the integration is not working, and

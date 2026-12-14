@@ -462,6 +462,15 @@ pub fn snapshot_publishes(client_id: &str) -> Vec<Publish> {
     .collect()
 }
 
+/// The feedback documents that answer [`snapshot_publishes`], one for each read. A session that
+/// has heard all of them has the whole snapshot and nothing left to wait for.
+pub const SNAPSHOT_ANSWERS: [MessageKind; 4] = [
+    MessageKind::State,
+    MessageKind::Volume,
+    MessageKind::SourceList,
+    MessageKind::AppList,
+];
+
 /// The publish that asks the television to show its pairing code.
 #[must_use]
 pub fn app_connect_publish(client_id: &str) -> Publish {
@@ -998,6 +1007,22 @@ pub fn decode_packet(bytes: &[u8]) -> Result<Option<(Packet<'_>, usize)>, VidaaE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_snapshot_read_has_an_answer_a_session_can_wait_for() {
+        assert_eq!(snapshot_publishes("aa:bb").len(), SNAPSHOT_ANSWERS.len());
+        // The topics a television answers the four reads on.
+        let answers = [
+            ("/remoteapp/mobile/broadcast/ui_service/state", MessageKind::State),
+            ("/remoteapp/mobile/broadcast/platform_service/actions/volumechange", MessageKind::Volume),
+            ("/remoteapp/mobile/aa:bb/ui_service/data/sourcelist", MessageKind::SourceList),
+            ("/remoteapp/mobile/aa:bb/ui_service/data/applist", MessageKind::AppList),
+        ];
+        for (topic, kind) in answers {
+            assert_eq!(message_kind(topic), kind, "{topic}");
+            assert!(SNAPSHOT_ANSWERS.contains(&kind), "{topic}");
+        }
+    }
 
     #[test]
     fn the_client_id_is_stable_and_mac_shaped() {
