@@ -892,12 +892,31 @@ is set up again and its list changes, the gate follows the new numbers. If the n
 longer run the gate, the gate stays in the app and still shows its state, but the hub sends it
 nothing until its list names all three again.
 
-Both cloud plugins have been tested with simulated services only. The CAME replies they are
-tested against follow what owners have published: a
+The Ecobee and CAME Connect plugins have been tested with simulated services only. The CAME
+replies they are tested against follow what owners have published: a
 [ZN7 board's command list](https://github.com/sdeagh/came_connect/pull/27) and
 [status entries](https://github.com/sdeagh/came_connect/pull/26), the
 [status codes](https://community.home-assistant.io/t/came-connect-new-custom-integration/927639/7)
 and an [installation numbered the other way round](https://github.com/jasonmadigan/came-connect#commands).
+
+### Ring
+
+The [Ring plugin](../examples/plugins/ring/) lists the doorbells in your Ring account. Each one
+reports a press of its button, motion and its battery level. The plugin reads Ring's cloud the
+way Ring's own app does. Ring publishes no interface for this, so it can stop working whenever
+Ring changes its service, and it has so far been tested only against a simulated service.
+
+Enable the hub's vault, then run `totem plugins install examples/plugins/ring` from the
+repository. Add **Ring** in **Settings > Integrations** and enter a refresh token for your
+account and the hardware ID it was created with. The hub does not sign in to Ring for you:
+Ring asks for a verification code when you sign in, so the token comes from a tool that
+signs in on your behalf. Ring replaces the token every time it is used and the vault keeps the
+newest, so a token saved here cannot also be used anywhere else.
+
+A press shows as a button press on the doorbell, up to 20 seconds after it happened, and can
+start a routine. Motion shows for a minute after Ring records it. Battery level and whether
+the doorbell is online are read every 15 minutes. There is no video, and nothing on the
+doorbell can be changed from the hub.
 
 ### Genie Aladdin Connect
 

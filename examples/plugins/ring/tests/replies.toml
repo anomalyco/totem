@@ -1,0 +1,46 @@
+# Every id, name and time here is made up. `now_ms` is 2023-11-14 22:13:20 UTC.
+now_ms = 1700000000000
+
+[[identify]]
+reply = '{"doorbots":[{"id":7001,"description":"Front Door","kind":"doorbell_v4","battery_life":"87","alerts":{"connection":"online"}}],"authorized_doorbots":[{"id":7002,"description":"Side Gate","kind":"lpd_v1","battery_life":null,"alerts":{"connection":"offline"}}],"chimes":[{"id":7003,"description":"Hall"}]}'
+found = [{ id = "7001", name = "Front Door", profile = "doorbell", data = { online = true, battery = 87 } }, { id = "7002", name = "Side Gate", profile = "doorbell", data = { online = false } }]
+
+[[poll]]
+profile = "doorbell"
+sends = { path = "/clients_api/doorbots/7001/history", query = { limit = "5" } }
+
+[[state]]
+profile = "doorbell"
+reply = '[{"id":9002,"created_at":"2023-11-14T22:13:05.000Z","kind":"ding","answered":false},{"id":9001,"created_at":"2023-11-14T22:12:50.000Z","kind":"motion"}]'
+facts = { button = { action = "press", event = "9002" }, motion = { detected = true }, battery = { level = 87 } }
+
+[[state]]
+profile = "doorbell"
+reply = '[{"id":9002,"created_at":"2023-11-14T22:10:00.000Z","kind":"ding"},{"id":9001,"created_at":"2023-11-14T22:09:00.000Z","kind":"motion"}]'
+facts = { motion = { detected = false }, battery = { level = 87 } }
+
+[[state]]
+profile = "doorbell"
+reply = '[{"id":9004,"created_at":"2023-11-14T22:13:10.000Z","kind":"on_demand"},{"id":9003,"created_at":"2023-11-14T22:12:10.000Z","kind":"ding"}]'
+facts = { button = { action = "press", event = "9003" }, motion = { detected = false }, battery = { level = 87 } }
+
+[[state]]
+profile = "doorbell"
+reply = '[]'
+facts = { motion = { detected = false }, battery = { level = 87 } }
+
+[[state]]
+profile = "doorbell"
+reply = '[{"id":9005,"created_at":"not a time","kind":"ding"},{"id":9006,"created_at":"2023-11-14T22:20:00.000Z","kind":"ding"}]'
+facts = { motion = { detected = false }, battery = { level = 87 } }
+
+[[state]]
+profile = "doorbell"
+device = { id = "7002", data = { online = false } }
+reply = '[{"id":9007,"created_at":"2023-11-14T22:13:05.000Z","kind":"ding"}]'
+facts = { availability = { status = "down" } }
+
+[[state]]
+profile = "doorbell"
+reply = '{"error":"unexpected"}'
+none = true

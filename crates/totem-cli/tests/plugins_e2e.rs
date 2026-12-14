@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-const EXAMPLES: [&str; 9] = [
+const EXAMPLES: [&str; 10] = [
     "wiz",
     "shelly",
     "govee-cloud",
@@ -17,6 +17,7 @@ const EXAMPLES: [&str; 9] = [
     "somfy-tahoma",
     "ecobee",
     "came-connect",
+    "ring",
 ];
 
 fn example(id: &str) -> PathBuf {

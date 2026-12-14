@@ -1146,6 +1146,101 @@ async fn oauth_grants_stay_in_the_vault_and_only_the_owner_can_open_the_gate_dir
     daemon.shutdown().await.unwrap();
 }
 
+/// Ring is added with a refresh token and the hardware id it belongs to. The token becomes a
+/// grant only the hub can use, the hardware id is held for Ring's address alone, and both
+/// leave the vault when the plugin is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ring_grant_and_hardware_id_stay_in_the_vault_and_leave_with_the_plugin() {
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, _cloud) = oauth::start().await;
+    install(dir.path(), "ring", oauth::RING_API, &origin);
+    // Ring's token service lives at a second address.
+    let manifest = dir.path().join("plugins/ring/plugin.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    assert!(text.contains(oauth::RING_OAUTH));
+    std::fs::write(&manifest, text.replace(oauth::RING_OAUTH, &origin)).unwrap();
+    let options = DaemonOptions {
+        plugin_network: Some(PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".into()],
+            bind: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+        }),
+        ..DaemonOptions::default()
+    };
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir.path()), options)
+        .await
+        .unwrap();
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let store = daemon.vault_store().unwrap();
+
+    let (status, added) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::POST,
+            "/v1/integrations/ring",
+            Some(json!({"values":{"refresh_token":"ring-initial","hardware_id":"test-hardware"}})),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+    api.device("/ring/d-7001").await;
+
+    let principal = PrincipalId::new("/adapters/ring").unwrap();
+    let bundle = format!("__oauth_bundle:{OAUTH_ACCESS}");
+    let access = store.get(&principal, OAUTH_ACCESS).unwrap().unwrap();
+    assert_eq!(access.metadata.allowed_hosts, ["127.0.0.1"]);
+    assert!(store.get(&principal, &bundle).unwrap().is_some());
+    assert!(
+        store.get(&principal, "refresh_token").unwrap().is_none(),
+        "the refresh token is no separate injectable input"
+    );
+    let hardware = store.get(&principal, "hardware_id").unwrap().unwrap();
+    assert_eq!(hardware.metadata.allowed_hosts, ["127.0.0.1"]);
+
+    let settings = api.get("/v1/integrations/ring/settings").await;
+    for key in ["refresh_token", "hardware_id"] {
+        assert_eq!(settings["secrets"][key]["saved"], true, "{settings}");
+        assert!(settings["values"].get(key).is_none());
+    }
+    let kept = std::fs::read_to_string(dir.path().join("plugin-settings/ring.json")).unwrap();
+    let devices = api.get("/v1/devices").await.to_string();
+    for secret in [
+        "ring-initial",
+        "ring-rotated",
+        "ring-access",
+        "ring-fresh",
+        "test-hardware",
+    ] {
+        assert!(
+            !kept.contains(secret)
+                && !settings.to_string().contains(secret)
+                && !devices.contains(secret),
+            "{secret} left the vault"
+        );
+    }
+
+    let (status, body) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::DELETE,
+            "/v1/integrations/ring",
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    for key in [OAUTH_ACCESS, bundle.as_str(), "hardware_id"] {
+        assert!(
+            store.get(&principal, key).unwrap().is_none(),
+            "{key} outlived the plugin"
+        );
+    }
+    daemon.shutdown().await.unwrap();
+}
+
 /// A hub running the plugin `id` installed in `dir`, signed in from the app with `values`.
 async fn oauth_hub(dir: &FsPath, id: &str, values: Value) -> (RunningDaemon, Arc<Api>) {
     let options = DaemonOptions {

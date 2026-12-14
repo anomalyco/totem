@@ -14,6 +14,8 @@ use tokio::sync::Notify;
 
 pub const ECOBEE: &str = "https://api.ecobee.com";
 pub const CAME: &str = "https://app.cameconnect.net";
+pub const RING_API: &str = "https://api.ring.com";
+pub const RING_OAUTH: &str = "https://oauth.ring.com";
 type Fields = HashMap<String, String>;
 
 #[derive(Default)]
@@ -32,6 +34,12 @@ pub struct Cloud {
     pub second_sign_ins: AtomicUsize,
     /// How the gate's control board is set up: one of the `BOARD_` lists of commands.
     pub board: AtomicUsize,
+    /// How many times the Ring doorbell has been pressed.
+    pub ring_presses: AtomicUsize,
+    /// How many times Ring's history was read.
+    pub ring_reads: AtomicUsize,
+    /// How many times a replaced Ring refresh token was used.
+    pub ring_refreshes: AtomicUsize,
     heat: AtomicUsize,
 }
 
@@ -224,6 +232,70 @@ async fn command(
     Json(json!({"Success":true}))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Ring: a token service that replaces the refresh token at every use, and a device cloud that
+// wants the hardware id on every call. Every id and name is made up.
+// ---------------------------------------------------------------------------------------------
+
+async fn ring_token(
+    State(cloud): State<Arc<Cloud>>,
+    headers: HeaderMap,
+    Form(fields): Form<Fields>,
+) -> Json<Value> {
+    assert!(!headers.contains_key("authorization"));
+    assert_eq!(fields["client_id"], "ring_official_android");
+    assert_eq!(fields["grant_type"], "refresh_token");
+    assert!(!fields.contains_key("client_secret"));
+    match fields["refresh_token"].as_str() {
+        "ring-initial" => Json(
+            json!({"access_token":"ring-access","refresh_token":"ring-rotated","expires_in":1}),
+        ),
+        "ring-rotated" => {
+            cloud.ring_refreshes.fetch_add(1, SeqCst);
+            Json(json!({"access_token":"ring-fresh","refresh_token":"ring-rotated-again","expires_in":3600}))
+        }
+        other => panic!("a refresh token that was already replaced was offered again: {other}"),
+    }
+}
+
+/// The access token of a call that carries what the plugin's manifest promises.
+fn ring_caller(headers: &HeaderMap) -> &str {
+    assert_eq!(headers["hardware_id"], "test-hardware");
+    assert_eq!(headers["user-agent"], "android:com.ringapp");
+    headers["authorization"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap()
+}
+
+async fn ring_devices(headers: HeaderMap) -> Json<Value> {
+    let token = ring_caller(&headers);
+    assert!(matches!(token, "ring-access" | "ring-fresh"));
+    // Deliberately echo the access token as the name: the codec must see only [REDACTED].
+    Json(json!({"doorbots":[{"id":7001,"description":token,"kind":"doorbell_v4","battery_life":"87",
+        "alerts":{"connection":"online"}}],"authorized_doorbots":[],"chimes":[{"id":7003}]}))
+}
+
+async fn ring_history(
+    State(cloud): State<Arc<Cloud>>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Query(query): Query<Fields>,
+) -> Json<Value> {
+    assert_eq!(ring_caller(&headers), "ring-fresh");
+    assert_eq!(id, 7001);
+    assert_eq!(query["limit"], "5");
+    cloud.ring_reads.fetch_add(1, SeqCst);
+    // Ten seconds before the hub's test clock (2023-11-14 22:13:20 UTC), newest first: a press
+    // stays in the history for every read that follows it.
+    let presses = cloud.ring_presses.load(SeqCst);
+    let events: Vec<Value> = (1..=presses)
+        .rev()
+        .map(|n| json!({"id":9000 + n,"created_at":"2023-11-14T22:13:10.000Z","kind":"ding","answered":false}))
+        .collect();
+    Json(Value::Array(events))
+}
 pub async fn start() -> (String, Arc<Cloud>) {
     let cloud = Arc::new(Cloud::default());
     cloud.heat.store(680, SeqCst);
@@ -236,6 +308,9 @@ pub async fn start() -> (String, Arc<Cloud>) {
         .route("/api/devicestatus", get(status))
         .route("/api/automations/{id}/commands", get(commands))
         .route("/api/automations/42/commands/{cmd}", post(command))
+        .route("/oauth/token", post(ring_token))
+        .route("/clients_api/ring_devices", get(ring_devices))
+        .route("/clients_api/doorbots/{id}/history", get(ring_history))
         .with_state(cloud.clone());
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", socket.local_addr().unwrap());

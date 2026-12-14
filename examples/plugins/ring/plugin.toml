@@ -1,0 +1,39 @@
+id = "ring"
+name = "Ring"
+category = "security"
+summary = "Doorbell presses, motion and battery from the doorbells in your Ring account."
+
+[http]
+base_url = "https://api.ring.com"
+headers = { hardware_id = "secret://hardware_id", User-Agent = "android:com.ringapp" }
+
+[http.auth]
+scheme = "oauth2"
+token_url = "https://oauth.ring.com/oauth/token"
+token_auth = "body"
+client_id = "ring_official_android"
+secret = "secret://refresh_token"
+
+[discovery]
+probe = "/clients_api/ring_devices"
+every_secs = 900
+
+[poll]
+every_secs = 20
+
+[profiles]
+doorbell = ["button", "motion", "battery"]
+
+[[fields]]
+key = "refresh_token"
+label = "Refresh token"
+kind = "secret"
+required = true
+help = "A refresh token for your Ring account. Ring replaces it at every use; the hub keeps the newest."
+
+[[fields]]
+key = "hardware_id"
+label = "Hardware ID"
+kind = "secret"
+required = true
+help = "The device ID the refresh token was created with."
