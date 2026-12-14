@@ -3,6 +3,10 @@
 //! Persists full [`OAuthCredential`] bundles sealed inside [`VaultStore`] (encrypted
 //! at rest when backed by [`EncryptedFileVault`]) and serializes concurrent refreshes
 //! per `(adapter_id, secret_name)` so rotating refresh tokens are never raced.
+//!
+//! The sealed bundle is the only copy of a grant. Every broker on one store reads it there
+//! and takes its turn through the store's [`GrantGuards`], so a refresh one broker began is
+//! seen, and fenced, by a removal or a replacement made through another.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,7 +15,6 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
-use parking_lot::RwLock;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -177,6 +180,31 @@ impl PersistedOAuthBundle {
             allowed_hosts: self.allowed_hosts.clone(),
             expires_at: self.expires_at,
         })
+    }
+}
+
+impl OAuthCredential {
+    /// Everything a token endpoint is offered at a refresh: where it is, who asks, and the
+    /// grant. Two credentials that agree here would be answered alike.
+    fn offered(&self) -> impl PartialEq + '_ {
+        fn bytes(secret: &Option<SecretValue>) -> Option<&[u8]> {
+            secret.as_ref().map(SecretValue::as_bytes)
+        }
+        (
+            &self.token_url,
+            self.token_auth,
+            &self.client_id,
+            bytes(&self.client_secret),
+            bytes(&self.refresh_token),
+            self.pkce_bootstrap.as_ref().map(|p| {
+                (
+                    &p.auth_code_url,
+                    &p.redirect_uri,
+                    &p.username,
+                    p.password.as_bytes(),
+                )
+            }),
+        )
     }
 }
 
@@ -480,13 +508,30 @@ fn is_allowed_token_url(token_url: &str) -> bool {
                 && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))))
 }
 
+/// What every [`OAuthBroker`] on one [`VaultStore`] shares. Each plugin runs its own broker
+/// and the host seals, edits and removes a sign-in through another, so the order they act in
+/// is kept with the store they all hold, not inside any one of them.
+#[derive(Default)]
+pub(crate) struct GrantGuards {
+    // LOCK-JUSTIFICATION: `VaultBackend` is a synchronous trait locking one record a call; a grant is two records read and written as one.
+    records: parking_lot::Mutex<()>,
+    // LOCK-JUSTIFICATION: brokers meet only at the synchronous `VaultStore`; this map hands each the same turn for a grant's refresh.
+    refreshing: parking_lot::Mutex<HashMap<SecretKey, Arc<Mutex<()>>>>,
+}
+
+impl GrantGuards {
+    /// The turn every broker waits on to refresh `key`. It outlives a removal, so a refresh
+    /// still in flight keeps the next sign-in under that name from offering beside it.
+    fn refresh_turn(&self, key: &SecretKey) -> Arc<Mutex<()>> {
+        Arc::clone(self.refreshing.lock().entry(key.clone()).or_default())
+    }
+}
+
 /// Manages OAuth 2.0 credentials, persisting sealed bundles inside [`VaultStore`]
-/// and serializing refreshes per `(adapter_id, secret_name)`.
+/// and serializing refreshes per `(adapter_id, secret_name)` across every broker on it.
 pub struct OAuthBroker {
     store: Arc<VaultStore>,
     refresher: Arc<dyn OAuthRefresher>,
-    credentials: RwLock<HashMap<SecretKey, OAuthCredential>>,
-    refresh_locks: RwLock<HashMap<SecretKey, Arc<Mutex<()>>>>,
     refresh_skew: Duration,
 }
 
@@ -496,8 +541,6 @@ impl OAuthBroker {
         Self {
             store,
             refresher,
-            credentials: RwLock::new(HashMap::new()),
-            refresh_locks: RwLock::new(HashMap::new()),
             refresh_skew: Duration::seconds(DEFAULT_REFRESH_SKEW_SECS),
         }
     }
@@ -511,34 +554,42 @@ impl OAuthBroker {
         format!("{INTERNAL_OAUTH_BUNDLE_PREFIX}{secret_name}")
     }
 
-    fn persist_bundle(
+    /// Writes both records of a grant: the access token an adapter may name, and the bundle.
+    /// The caller holds the store's record guard.
+    fn seal(
         &self,
         adapter_id: &PrincipalId,
         secret_name: &str,
         credential: &OAuthCredential,
     ) -> Result<(), VaultError> {
+        let kind = SecretKind::OAuthToken {
+            token_url: credential.token_url.clone(),
+            scopes: credential.scopes.clone(),
+        };
+        self.store.put(SecretEntry::new(
+            adapter_id.clone(),
+            secret_name,
+            credential.allowed_hosts.clone(),
+            kind.clone(),
+            credential.access_token.clone(),
+            credential.expires_at,
+        ))?;
         let bundle = PersistedOAuthBundle::from_credential(credential);
         let serialized =
             Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| {
                 VaultError::Crypto(format!("failed serializing oauth bundle: {e}"))
             })?);
-
-        let bundle_entry = SecretEntry::new(
+        self.store.put(SecretEntry::new(
             adapter_id.clone(),
             Self::bundle_secret_name(secret_name),
             credential.allowed_hosts.clone(),
-            SecretKind::OAuthToken {
-                token_url: credential.token_url.clone(),
-                scopes: credential.scopes.clone(),
-            },
+            kind,
             SecretValue::new(serialized.as_slice().to_vec()),
             credential.expires_at,
-        );
-        self.store.put(bundle_entry)
+        ))
     }
 
-    /// For host-side credential edits only. Read the current sealed bundle so an edit
-    /// never replaces a rotated grant with the original form value.
+    /// The grant sealed under `(adapter_id, secret_name)` as it stands, rotations included.
     pub fn load_persisted_bundle(
         &self,
         adapter_id: &PrincipalId,
@@ -563,24 +614,8 @@ impl OAuthBroker {
         secret_name: impl Into<String>,
         credential: OAuthCredential,
     ) -> Result<(), VaultError> {
-        let secret_name = secret_name.into();
-        let key = SecretKey::new(adapter_id.clone(), secret_name.clone());
-
-        let entry = SecretEntry::new(
-            adapter_id.clone(),
-            secret_name.clone(),
-            credential.allowed_hosts.clone(),
-            SecretKind::OAuthToken {
-                token_url: credential.token_url.clone(),
-                scopes: credential.scopes.clone(),
-            },
-            credential.access_token.clone(),
-            credential.expires_at,
-        );
-        self.store.put(entry)?;
-        self.persist_bundle(&adapter_id, &secret_name, &credential)?;
-        self.credentials.write().insert(key, credential);
-        Ok(())
+        let _records = self.store.grants.records.lock();
+        self.seal(&adapter_id, &secret_name.into(), &credential)
     }
 
     /// Stores an OAuth credential under `(adapter_id, secret_name)`.
@@ -596,22 +631,43 @@ impl OAuthBroker {
         self.register(adapter_id, secret_name, credential)
     }
 
+    /// For host-side credential edits only. Hands `edit` the sealed grant as it stands and
+    /// seals what it returns, as one step: a refresh that finishes meanwhile lands wholly
+    /// before it or is checked against its result, so an edit never puts back a grant the
+    /// provider has just replaced. `edit` must not call the broker. What it refuses is
+    /// handed back inside `Ok`, and nothing is written.
+    pub fn edit<E>(
+        &self,
+        adapter_id: &PrincipalId,
+        secret_name: &str,
+        edit: impl FnOnce(Option<OAuthCredential>) -> Result<OAuthCredential, E>,
+    ) -> Result<Result<(), E>, VaultError> {
+        let _records = self.store.grants.records.lock();
+        let sealed = self.load_persisted_bundle(adapter_id, secret_name)?;
+        match edit(sealed) {
+            Ok(credential) => self.seal(adapter_id, secret_name, &credential).map(Ok),
+            Err(refused) => Ok(Err(refused)),
+        }
+    }
+
     /// Removes an OAuth credential and deletes both its access token and sealed refresh bundle.
+    ///
+    /// A refresh of it still in flight, on this broker or another, finds it gone when the
+    /// provider answers and seals nothing.
     pub fn revoke(&self, adapter_id: &PrincipalId, secret_name: &str) -> Result<bool, VaultError> {
-        let key = SecretKey::new(adapter_id.clone(), secret_name);
-        let removed_cred = self.credentials.write().remove(&key).is_some();
-        self.refresh_locks.write().remove(&key);
+        let _records = self.store.grants.records.lock();
         let removed_bundle = self
             .store
             .delete(adapter_id, &Self::bundle_secret_name(secret_name))?;
         let removed_store = self.store.delete(adapter_id, secret_name)?;
-        Ok(removed_cred || removed_bundle || removed_store)
+        Ok(removed_bundle || removed_store)
     }
 
     /// Returns a fresh access token entry for `(adapter_id, secret_name)` if registered as OAuth.
     ///
-    /// Automatically reloads persisted sealed OAuth bundles from [`VaultStore`] after restarts
-    /// and serializes concurrent refreshes under a per-secret async mutex.
+    /// The sealed bundle is read on every call, so a grant sealed, replaced or removed through
+    /// another broker (or by `totemd vault seal-oauth`) is the one this broker acts on.
+    /// Concurrent refreshes take turns per secret.
     ///
     /// A refresh runs on its own task. A provider that rotates the grant has retired the old
     /// one by the time it answers, so a caller that stops waiting (a poll dropped to serve a
@@ -621,22 +677,11 @@ impl OAuthBroker {
         adapter_id: &PrincipalId,
         secret_name: &str,
     ) -> Result<Option<SecretEntry>, VaultError> {
-        let key = SecretKey::new(adapter_id.clone(), secret_name);
-
-        let needs_refresh = {
-            let cached = self.credentials.read().get(&key).cloned();
-            if let Some(cred) = cached {
-                self.is_expiring(&cred)
-            } else if let Some(loaded) = self.load_persisted_bundle(adapter_id, secret_name)? {
-                let expiring = self.is_expiring(&loaded);
-                self.credentials.write().insert(key.clone(), loaded);
-                expiring
-            } else {
-                return Ok(None);
-            }
+        let Some(sealed) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+            return Ok(None);
         };
 
-        if needs_refresh {
+        if self.is_expiring(&sealed) {
             let broker = Arc::clone(self);
             let (adapter, name) = (adapter_id.clone(), secret_name.to_string());
             let registered = tokio::spawn(async move { broker.refresh(&adapter, &name).await })
@@ -653,50 +698,62 @@ impl OAuthBroker {
         self.store.get(adapter_id, secret_name)
     }
 
-    /// One refresh of `(adapter_id, secret_name)` under its lock, sealed before it returns.
-    /// `false` when the credential was revoked while this waited.
+    /// One refresh of `(adapter_id, secret_name)` in its turn, sealed before it returns.
+    /// `false` when the credential was removed before or while the provider answered.
+    ///
+    /// The provider's answer belongs to the grant that was offered. It is sealed only while
+    /// that grant is still the one sealed: after a removal it is dropped, and after a
+    /// replacement it is refused, so a late answer neither restores a sign-in that was taken
+    /// away nor writes over the one that took its place.
     async fn refresh(
         &self,
         adapter_id: &PrincipalId,
         secret_name: &str,
     ) -> Result<bool, VaultError> {
-        let key = SecretKey::new(adapter_id.clone(), secret_name);
-        let lock = self.lock_for(&key);
-        let _guard = lock.lock().await;
-
-        // Double-check after acquiring the per-secret refresh lock.
-        let snapshot = {
-            let guard = self.credentials.read();
-            match guard.get(&key) {
-                Some(cred) if self.is_expiring(cred) => Some(cred.clone()),
-                Some(_) => None,
-                None => return Ok(false),
-            }
+        let failed = |reason: String| VaultError::OAuthRefreshFailed {
+            secret_name: secret_name.to_string(),
+            reason,
         };
+        let turn = self
+            .store
+            .grants
+            .refresh_turn(&SecretKey::new(adapter_id.clone(), secret_name));
+        let _turn = turn.lock().await;
 
-        if let Some(mut cred) = snapshot {
-            if cred.refresh_token.is_none() && cred.pkce_bootstrap.is_none() {
-                return Err(VaultError::OAuthRefreshFailed {
-                    secret_name: secret_name.to_string(),
-                    reason: "access token expired and no refresh token is sealed".to_string(),
-                });
-            }
-
-            let refreshed = self.refresher.refresh(&cred).await.map_err(|e| {
-                VaultError::OAuthRefreshFailed {
-                    secret_name: secret_name.to_string(),
-                    reason: e.to_string(),
-                }
-            })?;
-
-            cred.access_token = refreshed.access_token;
-            if refreshed.refresh_token.is_some() || cred.pkce_bootstrap.is_some() {
-                cred.refresh_token = refreshed.refresh_token;
-            }
-            cred.expires_at = refreshed.expires_at;
-
-            self.store_credential(adapter_id.clone(), secret_name, cred)?;
+        // Read again in turn: whoever went first may have refreshed, replaced or removed it.
+        let Some(offered) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+            return Ok(false);
+        };
+        if !self.is_expiring(&offered) {
+            return Ok(true);
         }
+        if offered.refresh_token.is_none() && offered.pkce_bootstrap.is_none() {
+            return Err(failed(
+                "access token expired and no refresh token is sealed".to_string(),
+            ));
+        }
+
+        let refreshed = self
+            .refresher
+            .refresh(&offered)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+
+        let _records = self.store.grants.records.lock();
+        let Some(mut sealed) = self.load_persisted_bundle(adapter_id, secret_name)? else {
+            return Ok(false);
+        };
+        if sealed.offered() != offered.offered() {
+            return Err(failed(
+                "the sign-in was replaced while it was being refreshed".to_string(),
+            ));
+        }
+        sealed.access_token = refreshed.access_token;
+        if refreshed.refresh_token.is_some() || sealed.pkce_bootstrap.is_some() {
+            sealed.refresh_token = refreshed.refresh_token;
+        }
+        sealed.expires_at = refreshed.expires_at;
+        self.seal(adapter_id, secret_name, &sealed)?;
         Ok(true)
     }
 
@@ -705,14 +762,6 @@ impl OAuthBroker {
             || cred
                 .expires_at
                 .is_some_and(|exp| Utc::now() + self.refresh_skew >= exp)
-    }
-
-    fn lock_for(&self, key: &SecretKey) -> Arc<Mutex<()>> {
-        let mut locks = self.refresh_locks.write();
-        locks
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
     }
 }
 
@@ -849,7 +898,9 @@ mod tests {
         }
     }
 
-    /// Retires each grant the moment it is offered, and answers only when released.
+    /// Retires each grant the moment it is offered: the nth offer must be the grant numbered
+    /// n, and is answered with the next. The first answer is kept back until released.
+    #[derive(Default)]
     struct SlowRotation {
         offered: std::sync::atomic::AtomicUsize,
         started: tokio::sync::Notify,
@@ -863,64 +914,201 @@ mod tests {
                 .offered
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let offered = cred.refresh_token.as_ref().unwrap().as_str()?;
-            if offered != format!("grant-{n}") {
+            let Some(family) = offered.strip_suffix(&format!("-{n}")) else {
                 return Err(refresh_failed("invalid_grant"));
+            };
+            if n == 0 {
+                self.started.notify_one();
+                self.release.notified().await;
             }
-            self.started.notify_one();
-            self.release.notified().await;
             Ok(RefreshedToken {
                 access_token: SecretValue::from_utf8(format!("access-{}", n + 1)),
-                refresh_token: Some(SecretValue::from_utf8(format!("grant-{}", n + 1))),
+                refresh_token: Some(SecretValue::from_utf8(format!("{family}-{}", n + 1))),
                 expires_at: Utc::now().checked_add_signed(Duration::hours(1)),
             })
         }
     }
 
-    #[tokio::test]
-    async fn a_rotated_grant_is_sealed_although_its_caller_stopped_waiting() {
+    type Held = (
+        Arc<VaultStore>,
+        PrincipalId,
+        Arc<SlowRotation>,
+        Arc<OAuthBroker>,
+    );
+
+    /// `grant-0` sealed under `access`, on a broker whose first refresh is kept back.
+    async fn slow_rotation() -> Held {
         let mut cred = serve(Router::new()).await;
         cred.refresh_token = Some(SecretValue::from_utf8("grant-0"));
         let store = Arc::new(VaultStore::in_memory());
         let principal = PrincipalId::new("/adapters/test").unwrap();
-        let rotation = Arc::new(SlowRotation {
-            offered: Default::default(),
-            started: Default::default(),
-            release: Default::default(),
-        });
+        let rotation = Arc::new(SlowRotation::default());
         let broker = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
         broker
             .store_credential(principal.clone(), "access", cred)
             .unwrap();
+        (store, principal, rotation, broker)
+    }
+
+    /// A caller of `broker` whose refresh the provider has taken and not yet answered.
+    async fn held_refresh(
+        (_, principal, rotation, broker): &Held,
+    ) -> tokio::task::JoinHandle<Result<Option<SecretEntry>, VaultError>> {
+        let (broker, principal) = (broker.clone(), principal.clone());
+        let caller =
+            tokio::spawn(async move { broker.resolve_if_oauth(&principal, "access").await });
+        rotation.started.notified().await;
+        caller
+    }
+
+    fn sealed(store: &Arc<VaultStore>, principal: &PrincipalId) -> Option<OAuthCredential> {
+        OAuthBroker::disabled(store.clone())
+            .load_persisted_bundle(principal, "access")
+            .unwrap()
+    }
+
+    fn offers(rotation: &SlowRotation) -> usize {
+        rotation.offered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_rotated_grant_is_sealed_although_its_caller_stopped_waiting() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, broker) = &held;
 
         // The provider has retired grant-0 and not yet answered when the caller is dropped.
         tokio::select! {
             biased;
-            _ = broker.resolve_if_oauth(&principal, "access") => panic!("answered while held"),
+            _ = broker.resolve_if_oauth(principal, "access") => panic!("answered while held"),
             () = rotation.started.notified() => {}
         }
-        // The next caller waits for that same refresh instead of offering grant-0 again.
+        // The next caller waits for that same refresh instead of offering grant-0 again, on
+        // a broker of its own as much as on the same one.
         let next = tokio::spawn({
-            let (broker, principal) = (broker.clone(), principal.clone());
-            async move { broker.resolve_if_oauth(&principal, "access").await }
+            let other = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
+            let principal = principal.clone();
+            async move { other.resolve_if_oauth(&principal, "access").await }
         });
         rotation.release.notify_one();
         let entry = next.await.unwrap().unwrap().unwrap();
         assert_eq!(entry.value.as_str().unwrap(), "access-1");
-        assert_eq!(
-            rotation.offered.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(offers(rotation), 1);
 
         // Sealed, so a restart continues from the rotated grant.
-        let sealed = OAuthBroker::disabled(store)
-            .load_persisted_bundle(&principal, "access")
-            .unwrap()
-            .unwrap();
+        let sealed = sealed(store, principal).unwrap();
         assert_eq!(
             sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
             "grant-1"
         );
         assert_eq!(sealed.access_token.as_str().unwrap(), "access-1");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_answered_after_its_sign_in_was_removed_seals_nothing() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, broker) = &held;
+        let caller = held_refresh(&held).await;
+
+        // The host removes a plugin's sign-in through a broker of its own.
+        assert!(OAuthBroker::disabled(store.clone())
+            .revoke(principal, "access")
+            .unwrap());
+        rotation.release.notify_one();
+        assert!(
+            caller.await.unwrap().unwrap().is_none(),
+            "the late answer handed out a token for a sign-in that was removed"
+        );
+
+        for name in ["access", "__oauth_bundle:access"] {
+            assert!(
+                store.get(principal, name).unwrap().is_none(),
+                "the late answer put {name} back in the vault"
+            );
+        }
+        // The broker that refreshed kept no copy to hand out or seal later either.
+        assert!(broker
+            .resolve_if_oauth(principal, "access")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(offers(rotation), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_answered_after_its_sign_in_was_replaced_leaves_the_replacement() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, _) = &held;
+        let caller = held_refresh(&held).await;
+
+        // The host seals another account in its place, through a broker of its own.
+        OAuthBroker::disabled(store.clone())
+            .edit(principal, "access", |sealed| {
+                let mut other = sealed.expect("the first sign-in is sealed");
+                assert_eq!(
+                    other.refresh_token.as_ref().unwrap().as_str().unwrap(),
+                    "grant-0"
+                );
+                other.client_id = "other-key".into();
+                other.refresh_token = Some(SecretValue::from_utf8("other-1"));
+                Ok::<_, VaultError>(other)
+            })
+            .unwrap()
+            .unwrap();
+        // The plugin starts again on a new broker. It waits its turn rather than offering
+        // beside the answer still owed, and then refreshes the replacement, not the old grant.
+        let restarted = tokio::spawn({
+            let next = Arc::new(OAuthBroker::new(store.clone(), rotation.clone()));
+            let principal = principal.clone();
+            async move { next.resolve_if_oauth(&principal, "access").await }
+        });
+        rotation.release.notify_one();
+
+        let late = caller
+            .await
+            .unwrap()
+            .expect_err("the late answer is refused");
+        assert!(late.to_string().contains("replaced"), "{late}");
+        let entry = restarted.await.unwrap().unwrap().unwrap();
+        assert_eq!(entry.value.as_str().unwrap(), "access-2");
+        let sealed = sealed(store, principal).unwrap();
+        assert_eq!(sealed.client_id, "other-key");
+        assert_eq!(
+            sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
+            "other-2",
+            "the first sign-in's rotated grant was written over the replacement"
+        );
+        assert_eq!(offers(rotation), 2);
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_keeps_the_grant_keeps_the_rotation_answered_after_it() {
+        let held = slow_rotation().await;
+        let (store, principal, rotation, _) = &held;
+        let caller = held_refresh(&held).await;
+
+        // The same sign-in, bound to another address: the form left the grant as it was,
+        // and the provider has already retired that grant.
+        OAuthBroker::disabled(store.clone())
+            .edit(principal, "access", |sealed| {
+                let mut same = sealed.expect("the sign-in is sealed");
+                same.allowed_hosts = vec!["api.other.test".into()];
+                Ok::<_, VaultError>(same)
+            })
+            .unwrap()
+            .unwrap();
+        rotation.release.notify_one();
+
+        let entry = caller.await.unwrap().unwrap().unwrap();
+        assert_eq!(entry.value.as_str().unwrap(), "access-1");
+        assert_eq!(entry.metadata.allowed_hosts, ["api.other.test"]);
+        let sealed = sealed(store, principal).unwrap();
+        assert_eq!(sealed.allowed_hosts, ["api.other.test"]);
+        assert_eq!(
+            sealed.refresh_token.as_ref().unwrap().as_str().unwrap(),
+            "grant-1",
+            "the edit put back a grant the provider had retired"
+        );
+        assert_eq!(offers(rotation), 1);
     }
 
     #[tokio::test]

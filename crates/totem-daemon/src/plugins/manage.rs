@@ -111,7 +111,9 @@ fn seal(
 }
 
 /// Only the bundle holds OAuth inputs. In particular the initial refresh token is never
-/// stored under a second, injectable handle or replayed after the provider rotates it.
+/// stored under a second, injectable handle or replayed after the provider rotates it: what
+/// the form leaves out is taken from the grant as it is sealed at that moment, in one step
+/// with sealing the result.
 fn seal_oauth(
     store: &Arc<VaultStore>,
     installed: &Installed,
@@ -119,15 +121,7 @@ fn seal_oauth(
     settings: &PluginSettings,
     submitted: &BTreeMap<String, String>,
 ) -> AdminResult<()> {
-    let broker = OAuthBroker::disabled(Arc::clone(store));
-    let principal = principal(installed);
-    let saved = broker
-        .load_persisted_bundle(&principal, OAUTH_ACCESS)
-        .map_err(not_kept)?;
     let hosts = secret_hosts(&installed.derived, &settings.values);
-    let previous = saved
-        .as_ref()
-        .filter(|old| super::same_service(plan, old, &hosts));
     let text = |key: &str| {
         settings
             .values
@@ -148,55 +142,57 @@ fn seal_oauth(
                 })
             })
     };
-    let client_id = match &plan.client_id {
-        Some(ClientId::Field(key)) => text(key),
-        Some(ClientId::Literal(id)) => id.clone(),
-        None => String::new(),
+    let credential = |saved: Option<OAuthCredential>| {
+        let previous = saved
+            .as_ref()
+            .filter(|old| super::same_service(plan, old, &hosts));
+        let client_id = match &plan.client_id {
+            Some(ClientId::Field(key)) => text(key),
+            Some(ClientId::Literal(id)) => id.clone(),
+            None => String::new(),
+        };
+        let client_secret = plan
+            .client_secret
+            .as_deref()
+            .map(|key| secret(key, previous.and_then(|p| p.client_secret.as_ref())))
+            .transpose()?;
+        let pkce_bootstrap = match &plan.bootstrap {
+            Some(p) => Some(PkceBootstrap {
+                auth_code_url: p.auth_code_url.clone(),
+                redirect_uri: p.redirect_uri.clone(),
+                username: text(&p.username),
+                password: secret(
+                    &p.password,
+                    previous
+                        .and_then(|c| c.pkce_bootstrap.as_ref())
+                        .map(|b| &b.password),
+                )?,
+            }),
+            None => None,
+        };
+        let refresh_token = match &plan.refresh_token {
+            Some(key) if settings.secrets.contains(key) => Some(secret(
+                key,
+                previous.and_then(|p| p.refresh_token.as_ref()),
+            )?),
+            _ => None,
+        };
+        Ok(OAuthCredential {
+            token_url: plan.token_url.clone(),
+            token_auth: plan.token_auth,
+            client_id,
+            client_secret,
+            pkce_bootstrap,
+            access_token: SecretValue::new(Vec::new()),
+            refresh_token,
+            scopes: Vec::new(),
+            allowed_hosts: hosts.clone(),
+            expires_at: None,
+        })
     };
-    let client_secret = plan
-        .client_secret
-        .as_deref()
-        .map(|key| secret(key, previous.and_then(|p| p.client_secret.as_ref())))
-        .transpose()?;
-    let pkce_bootstrap = match &plan.bootstrap {
-        Some(p) => Some(PkceBootstrap {
-            auth_code_url: p.auth_code_url.clone(),
-            redirect_uri: p.redirect_uri.clone(),
-            username: text(&p.username),
-            password: secret(
-                &p.password,
-                previous
-                    .and_then(|c| c.pkce_bootstrap.as_ref())
-                    .map(|b| &b.password),
-            )?,
-        }),
-        None => None,
-    };
-    let refresh_token = match &plan.refresh_token {
-        Some(key) if settings.secrets.contains(key) => Some(secret(
-            key,
-            previous.and_then(|p| p.refresh_token.as_ref()),
-        )?),
-        _ => None,
-    };
-    broker
-        .store_credential(
-            principal,
-            OAUTH_ACCESS,
-            OAuthCredential {
-                token_url: plan.token_url.clone(),
-                token_auth: plan.token_auth,
-                client_id,
-                client_secret,
-                pkce_bootstrap,
-                access_token: SecretValue::new(Vec::new()),
-                refresh_token,
-                scopes: Vec::new(),
-                allowed_hosts: hosts,
-                expires_at: None,
-            },
-        )
-        .map_err(not_kept)
+    OAuthBroker::disabled(Arc::clone(store))
+        .edit(&principal(installed), OAUTH_ACCESS, credential)
+        .map_err(not_kept)?
 }
 
 /// Binds each secret already sealed to the addresses the settings name now.

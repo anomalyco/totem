@@ -1145,3 +1145,192 @@ async fn oauth_grants_stay_in_the_vault_and_only_the_owner_can_open_the_gate_dir
     }
     daemon.shutdown().await.unwrap();
 }
+
+/// A hub running the plugin `id` installed in `dir`, signed in from the app with `values`.
+async fn oauth_hub(dir: &FsPath, id: &str, values: Value) -> (RunningDaemon, Arc<Api>) {
+    let options = DaemonOptions {
+        plugin_network: Some(PluginNetwork {
+            lan_ranges: vec!["127.0.0.0/8".into()],
+            bind: Ipv4Addr::LOCALHOST,
+            broadcast: Ipv4Addr::LOCALHOST,
+        }),
+        ..DaemonOptions::default()
+    };
+    let daemon = DaemonRuntime::start_with_options(hub_config(dir), options)
+        .await
+        .unwrap();
+    let api = Api {
+        client: reqwest::Client::new(),
+        addr: daemon.http_addr(),
+    };
+    let (status, added) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::POST,
+            &format!("/v1/integrations/{id}"),
+            Some(json!({ "values": values })),
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{added}");
+    (daemon, Arc::new(api))
+}
+
+/// The refresh token sealed for the plugin `id` now, if it is signed in at all.
+fn sealed_grant(daemon: &RunningDaemon, id: &str) -> Option<String> {
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+    let principal = PrincipalId::new(format!("/adapters/{id}")).unwrap();
+    let store = Arc::clone(daemon.vault_store().unwrap());
+    let sealed = totem_adapter_vault::OAuthBroker::disabled(store)
+        .load_persisted_bundle(&principal, OAUTH_ACCESS)
+        .unwrap()?;
+    let grant = sealed.refresh_token.as_ref()?.as_str().unwrap().to_string();
+    Some(grant)
+}
+
+/// Checks `holds` again and again for as long as a late answer could take to be acted on.
+async fn stays(what: &str, holds: impl Fn() -> bool) {
+    for _ in 0..40 {
+        assert!(holds(), "{what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The service retires the plugin's grant and keeps its answer back; the plugin is removed
+/// meanwhile. The answer that then arrives belongs to nothing: it must not put the sign-in
+/// back in the vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_answered_after_the_plugin_was_removed_puts_no_sign_in_back() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, cloud) = oauth::start().await;
+    install(dir.path(), "ecobee", oauth::ECOBEE, &origin);
+    let values = json!({"api_key":"test-key","refresh_token":"test-initial"});
+    let (daemon, api) = oauth_hub(dir.path(), "ecobee", values).await;
+    api.device("/ecobee/d-101").await;
+    assert_eq!(sealed_grant(&daemon, "ecobee").as_deref(), Some("test-rotated"));
+
+    // A request needs a fresh token: the service takes the grant and does not answer yet.
+    cloud.rotate_slowly.store(true, SeqCst);
+    let waiting = tokio::spawn({
+        let api = Arc::clone(&api);
+        async move {
+            let wanted = json!({"target_celsius":21.5});
+            api.request(ROOT_TOKEN, "/ecobee/d-101", "thermostat@1", wanted)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), cloud.held.notified())
+        .await
+        .expect("the grant was never offered");
+
+    let (status, body) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::DELETE,
+            "/v1/integrations/ecobee",
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let store = daemon.vault_store().unwrap();
+    let principal = PrincipalId::new("/adapters/ecobee").unwrap();
+    let gone = || {
+        [OAUTH_ACCESS.to_string(), format!("__oauth_bundle:{OAUTH_ACCESS}")]
+            .iter()
+            .all(|name| store.get(&principal, name).unwrap().is_none())
+    };
+    assert!(gone(), "removing the plugin left its sign-in in the vault");
+
+    cloud.release.notify_one();
+    stays("a late answer put a removed plugin's sign-in back", gone).await;
+    let _ = waiting.await;
+    assert_eq!(cloud.retired_offered.load(SeqCst), 0);
+    let (status, _) = api
+        .call(
+            ROOT_TOKEN,
+            reqwest::Method::GET,
+            "/v1/integrations/ecobee/settings",
+            None,
+        )
+        .await;
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    daemon.shutdown().await.unwrap();
+}
+
+/// The same held answer, while the owner signs the plugin in to another account. The late
+/// answer is for the account that was replaced: the new sign-in stays as it was sealed, and
+/// the plugin runs on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_answered_after_the_sign_in_was_replaced_keeps_the_new_one() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use totem_plugin_host::manifest::OAUTH_ACCESS;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (origin, cloud) = oauth::start().await;
+    install(dir.path(), "ecobee", oauth::ECOBEE, &origin);
+    let values = json!({"api_key":"test-key","refresh_token":"test-initial"});
+    let (daemon, api) = oauth_hub(dir.path(), "ecobee", values).await;
+    api.device("/ecobee/d-101").await;
+
+    cloud.rotate_slowly.store(true, SeqCst);
+    let waiting = tokio::spawn({
+        let api = Arc::clone(&api);
+        async move {
+            let wanted = json!({"target_celsius":21.5});
+            api.request(ROOT_TOKEN, "/ecobee/d-101", "thermostat@1", wanted)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), cloud.held.notified())
+        .await
+        .expect("the grant was never offered");
+
+    // The new sign-in is sealed while the old one's answer is still owed, and only then
+    // does the service answer.
+    let changing = tokio::spawn({
+        let api = Arc::clone(&api);
+        async move {
+            api.call(
+                ROOT_TOKEN,
+                reqwest::Method::PATCH,
+                "/v1/integrations/ecobee",
+                Some(json!({"values":{"refresh_token":"test-second"}})),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while sealed_grant(&daemon, "ecobee").as_deref() != Some("test-second") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new sign-in was never sealed");
+    assert_eq!(cloud.second_sign_ins.load(SeqCst), 0, "offered beside the answer still owed");
+    cloud.release.notify_one();
+    let (status, body) = changing.await.unwrap();
+    assert!(status.is_success(), "{body}");
+    let _ = waiting.await;
+
+    // The plugin, started again, signs in with the new grant once the old answer is dealt
+    // with, and reads its thermostat with the token that grant gave it.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while cloud.second_sign_ins.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new sign-in was never used");
+    api.device("/ecobee/d-101").await;
+    let kept = || sealed_grant(&daemon, "ecobee").as_deref() == Some("test-second-rotated");
+    stays("the replaced sign-in's late answer was sealed over the new one", kept).await;
+    let store = daemon.vault_store().unwrap();
+    let principal = PrincipalId::new("/adapters/ecobee").unwrap();
+    let access = store.get(&principal, OAUTH_ACCESS).unwrap().unwrap();
+    assert_eq!(access.value.as_str().unwrap(), "test-fresh");
+    assert_eq!(cloud.second_sign_ins.load(SeqCst), 1);
+    assert_eq!(cloud.retired_offered.load(SeqCst), 0);
+    daemon.shutdown().await.unwrap();
+}

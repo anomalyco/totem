@@ -48,6 +48,8 @@ pub trait VaultBackend: Send + Sync {
 pub struct VaultStore {
     backend: Box<dyn VaultBackend>,
     audit_sink: RwLock<Option<Arc<dyn VaultAuditSink>>>,
+    /// The order every OAuth broker on this store keeps for one grant.
+    pub(crate) grants: crate::oauth::GrantGuards,
 }
 
 impl VaultStore {
@@ -56,6 +58,7 @@ impl VaultStore {
         Self {
             backend: Box::new(InMemoryVault::new()),
             audit_sink: RwLock::new(None),
+            grants: Default::default(),
         }
     }
 
@@ -69,6 +72,7 @@ impl VaultStore {
         Ok(Self {
             backend: Box::new(vault),
             audit_sink: RwLock::new(None),
+            grants: Default::default(),
         })
     }
 
@@ -84,6 +88,7 @@ impl VaultStore {
         Ok(Self {
             backend: Box::new(vault),
             audit_sink: RwLock::new(None),
+            grants: Default::default(),
         })
     }
 
@@ -92,6 +97,7 @@ impl VaultStore {
         Self {
             backend,
             audit_sink: RwLock::new(None),
+            grants: Default::default(),
         }
     }
 

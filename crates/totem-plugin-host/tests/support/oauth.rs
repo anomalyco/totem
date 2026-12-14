@@ -28,6 +28,8 @@ pub struct Cloud {
     pub release: Notify,
     /// Times a grant the service had already retired was offered again.
     pub retired_offered: AtomicUsize,
+    /// Times the sign-in that took the first one's place (`test-second`) was used.
+    pub second_sign_ins: AtomicUsize,
     heat: AtomicUsize,
 }
 
@@ -85,6 +87,12 @@ async fn token(
                 json!({"access_token":"test-fresh","refresh_token":"test-final","expires_in":3600}),
             );
         }
+        "refresh_token" if !gate && fields["refresh_token"] == "test-second" => {
+            cloud.second_sign_ins.fetch_add(1, SeqCst);
+            return granted(
+                json!({"access_token":"test-fresh","refresh_token":"test-second-rotated","expires_in":3600}),
+            );
+        }
         "refresh_token" if !gate => assert_eq!(fields["refresh_token"], "test-initial"),
         _ => panic!("unexpected token grant"),
     }
@@ -101,7 +109,10 @@ async fn thermostat(
     let selection = &body["selection"];
     assert_eq!(selection["includeSensors"], true);
     if selection["selectionType"] == "registered" {
-        assert_eq!(headers["authorization"], "Bearer test-access");
+        // The first sign-in lists its thermostats before its grant rotates; the second after.
+        let first = cloud.second_sign_ins.load(SeqCst) == 0;
+        let token = if first { "test-access" } else { "test-fresh" };
+        assert_eq!(headers["authorization"], format!("Bearer {token}"));
     } else {
         assert_eq!(headers["authorization"], "Bearer test-fresh");
         assert_eq!(selection["selectionMatch"], "101");
